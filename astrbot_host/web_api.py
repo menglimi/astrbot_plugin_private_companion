@@ -46,6 +46,7 @@ from .qzone_api import QzoneWebAPI
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
+from .delivery_audit_api import DeliveryAuditWebAPI
 from .log_api import LogWebAPI
 from .display_names import display_names
 from .huawei_health.api import HuaweiHealthWebAPI
@@ -111,6 +112,17 @@ def http_handler(handler):
             if inspect.isawaitable(value):
                 value = await value
         except Exception as error:  # noqa: BLE001 - the dashboard must get JSON, not a broken pipe
+            from companion_v2.storage.runtime import (
+                StorageReaderBusyError, StorageWriterBusyError,
+            )
+            if isinstance(error, (StorageReaderBusyError, StorageWriterBusyError)):
+                # Fast-fail instead of freezing the event loop. The page can
+                # retry; a retry after the pool drains succeeds normally.
+                logger.warning("[CompanionV2] 存储繁忙 handler=%s error_type=%s",
+                               getattr(handler, "__name__", "unknown"), type(error).__name__)
+                return {"status": "error", "message": "storage_busy",
+                        "reason": "the local store is busy; retry shortly",
+                        "data": {"code": "storage_busy"}}
             logger.warning("[CompanionV2] 面板接口未处理异常 handler=%s error_type=%s",
                            getattr(handler, "__name__", "unknown"), type(error).__name__)
             return {"status": "error", "message": "plugin_web_internal_error",
@@ -190,6 +202,7 @@ class StagingWebAPI:
             all_routes += HostOptionsWebAPI(self.controller).routes()
             all_routes += StorageWebAPI(self.controller).routes()
             all_routes += TuningWebAPI(self.controller).routes()
+            all_routes += DeliveryAuditWebAPI(self.controller).routes()
             for route, handler, methods, description in all_routes:
                 wrapped = http_handler(handler)
                 register(route, wrapped, methods, description)

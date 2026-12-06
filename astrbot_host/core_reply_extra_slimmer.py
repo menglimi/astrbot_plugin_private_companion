@@ -35,6 +35,11 @@ STRIPPED_METADATA_SHELL_KEYS = frozenset({
     "purpose",
 })
 
+# Volatile per-turn capture timestamps carried on slow-block metadata envelopes
+# (e.g. role_growth_context / self_review_context). Stripping them on pinned
+# Layer-2 blocks keeps system_prompt SHA-256 byte-identical across turns.
+VOLATILE_PINNED_CONTEXT_KEYS = frozenset({"context_at", "captured_at"})
+
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
 _SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
 _MAX_INSPIRATIONS_IN_CHAT = 1
@@ -72,11 +77,31 @@ def strip_metadata_shells(
 
 
 def _parse_item_time(item: Mapping[str, Any]) -> str:
-    for key in ("start_at", "start_time", "starts_at", "at", "time"):
+    for key in ("start", "start_at", "start_time", "starts_at", "at", "time"):
         val = item.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
+
+
+def _parse_item_end_time(item: Mapping[str, Any]) -> str:
+    for key in ("end", "end_at", "end_time", "ends_at"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _parse_iso_dt(value: str, fallback_tz=None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None and fallback_tz is not None:
+        parsed = parsed.replace(tzinfo=fallback_tz)
+    return parsed
 
 
 def _item_summary_label(item: Mapping[str, Any]) -> str:
@@ -89,14 +114,25 @@ def _item_summary_label(item: Mapping[str, Any]) -> str:
     return (title or when)[:28]
 
 
-def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str) -> str:
+def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str, now_dt: datetime | None = None) -> str:
     status = str(item.get("status") or item.get("state") or "").strip().casefold()
     if status in {"in_progress", "active", "ongoing", "current", "running"}:
         return "active"
     if status in {"completed", "done", "ended", "past", "skipped", "cancelled"}:
         return "past"
     start = _parse_item_time(item)
-    end = str(item.get("end_at") or item.get("end_time") or item.get("ends_at") or "").strip()
+    end = _parse_item_end_time(item)
+    if now_dt is not None:
+        start_dt = _parse_iso_dt(start, fallback_tz=now_dt.tzinfo)
+        end_dt = _parse_iso_dt(end, fallback_tz=now_dt.tzinfo)
+        if start_dt is not None and end_dt is not None:
+            if start_dt <= now_dt <= end_dt:
+                return "active"
+            if end_dt < now_dt:
+                return "past"
+            return "upcoming"
+        if start_dt is not None:
+            return "past" if start_dt < now_dt else "upcoming"
     if start and end and now_iso:
         if start <= now_iso <= end:
             return "active"
@@ -108,6 +144,47 @@ def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str) -> str:
     return "upcoming"
 
 
+def _window_schedule_list(
+    items: list[Any],
+    *,
+    now_iso: str,
+    now_dt: datetime | None,
+    prev_count: int,
+    next_count: int,
+) -> tuple[list[Any], str | None]:
+    safe_prev = max(0, int(prev_count))
+    safe_next = max(0, int(next_count))
+    if len(items) <= safe_prev + 1 + safe_next:
+        return items, None
+    past, active, upcoming = [], [], []
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            upcoming.append((idx, item))
+            continue
+        bucket = _schedule_item_bucket(item, now_iso, now_dt)
+        if bucket == "past":
+            past.append((idx, item))
+        elif bucket == "active":
+            active.append((idx, item))
+        else:
+            upcoming.append((idx, item))
+    prev_slice = past[-safe_prev:] if safe_prev > 0 else ()
+    next_slice = upcoming[:safe_next] if safe_next > 0 else ()
+    selected_indices = {
+        *(idx for idx, _ in prev_slice),
+        *(idx for idx, _ in active),
+        *(idx for idx, _ in next_slice),
+    }
+    kept = [item for idx, item in enumerate(items) if idx in selected_indices]
+    omitted = [item for idx, item in enumerate(items) if idx not in selected_indices]
+    summary = None
+    if omitted:
+        briefs = [_item_summary_label(item) for item in omitted if isinstance(item, Mapping)]
+        briefs = [b for b in briefs if b]
+        summary = f"其余 {len(omitted)} 项日程（可用日历工具查全天）：" + "；".join(briefs[:8])
+    return kept, summary
+
+
 def window_role_state_schedule(
     payload: Any,
     *,
@@ -117,42 +194,35 @@ def window_role_state_schedule(
 ) -> Any:
     """Window large day schedules to [prev 1 + active + next 2] plus a compact 1-line summary.
 
+    Supports both top-level schedule lists and nested ``payload["calendar"]["items"]``
+    (using ``start``/``end`` or ``start_at``/``end_at`` timestamps).
     Full-day schedules remain queryable on demand via ``companion_v2_calendar_query``.
     """
     if not isinstance(payload, Mapping):
         return payload
-    now_iso = now.isoformat() if isinstance(now, datetime) else ""
+    now_dt = now if isinstance(now, datetime) else None
+    now_iso = now_dt.isoformat() if now_dt is not None else ""
     out = dict(payload)
     for key in _SCHEDULE_LIST_KEYS:
         items = out.get(key)
-        if not isinstance(items, list) or len(items) <= prev_count + 1 + next_count:
+        if not isinstance(items, list):
             continue
-        past, active, upcoming = [], [], []
-        for idx, item in enumerate(items):
-            if not isinstance(item, Mapping):
-                upcoming.append((idx, item))
-                continue
-            bucket = _schedule_item_bucket(item, now_iso)
-            if bucket == "past":
-                past.append((idx, item))
-            elif bucket == "active":
-                active.append((idx, item))
-            else:
-                upcoming.append((idx, item))
-        selected_indices = {
-            *(idx for idx, _ in past[-prev_count:]),
-            *(idx for idx, _ in active),
-            *(idx for idx, _ in upcoming[:next_count]),
-        }
-        kept = [item for idx, item in enumerate(items) if idx in selected_indices]
-        omitted = [item for idx, item in enumerate(items) if idx not in selected_indices]
-        out[key] = kept
-        if omitted:
-            briefs = [_item_summary_label(item) for item in omitted if isinstance(item, Mapping)]
-            briefs = [b for b in briefs if b]
-            out["schedule_summary"] = (
-                f"其余 {len(omitted)} 项日程（可用日历工具查全天）：" + "；".join(briefs[:8])
-            )
+        kept, summary = _window_schedule_list(
+            items, now_iso=now_iso, now_dt=now_dt, prev_count=prev_count, next_count=next_count,
+        )
+        if summary is not None:
+            out[key] = kept
+            out["schedule_summary"] = summary
+    calendar = out.get("calendar")
+    if isinstance(calendar, Mapping) and isinstance(calendar.get("items"), list):
+        kept, summary = _window_schedule_list(
+            calendar["items"], now_iso=now_iso, now_dt=now_dt, prev_count=prev_count, next_count=next_count,
+        )
+        if summary is not None:
+            new_cal = dict(calendar)
+            new_cal["items"] = kept
+            out["calendar"] = new_cal
+            out["schedule_summary"] = summary
     return out
 
 
@@ -315,6 +385,8 @@ class DailyPinnedHoistCache:
         if cached is not None:
             return cached
         rendered = str(loader() or "")
+        if not rendered:
+            return ""
         with self._lock:
             if cache_key not in self._entries:
                 if len(self._entries) >= self._max_entries:
@@ -323,18 +395,32 @@ class DailyPinnedHoistCache:
                 self._entries[cache_key] = rendered
             return self._entries[cache_key]
 
-    def invalidate(self, *, role_key: str | None = None) -> None:
+    def invalidate(
+        self,
+        *,
+        role_key: str | None = None,
+        section: str | None = None,
+    ) -> int:
         with self._lock:
-            if role_key is None:
+            if role_key is None and section is None:
+                removed = len(self._entries)
                 self._entries.clear()
-                return
-            for key in [k for k in self._entries if k[0] == role_key]:
+                return removed
+            targets = [
+                key
+                for key in self._entries
+                if (role_key is None or key[0] == role_key)
+                and (section is None or key[3] == section)
+            ]
+            for key in targets:
                 self._entries.pop(key, None)
+            return len(targets)
 
 
 __all__ = [
     "DailyPinnedHoistCache",
     "STRIPPED_METADATA_SHELL_KEYS",
+    "VOLATILE_PINNED_CONTEXT_KEYS",
     "slim_group_participation_payload",
     "slim_proactive_inspirations_material",
     "slim_sent_messages_after_last_user",

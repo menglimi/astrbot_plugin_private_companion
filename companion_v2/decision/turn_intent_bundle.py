@@ -472,11 +472,54 @@ def render_turn_intent_state(
         "scope_kind": _normalize_scope_kind(facts.get("scope_kind")),
         "user_text": str(facts.get("user_text") or "")[:4000],
     }
-    for flag in ("mentioned", "native_wakeup", "mentions_others", "has_image", "has_audio", "has_video"):
+    for flag in ("mentioned", "native_wakeup", "mentions_others", "quoted_bot_message", "has_image", "has_audio", "has_video"):
         if facts.get(flag) is True:
             model_facts[flag] = True
+    if facts.get("speaker_id") is not None and str(facts.get("speaker_id")).strip():
+        model_facts["speaker_id"] = str(facts["speaker_id"]).strip()[:64]
     if facts.get("candidate_reason"):
         model_facts["candidate_reason"] = str(facts["candidate_reason"])[:64]
+    if model_facts["scope_kind"] == "group":
+        explicit_address = str(facts.get("address_context") or "").strip()
+        if explicit_address:
+            model_facts["address_context"] = explicit_address[:320]
+        else:
+            called_directly = facts.get("candidate_reason") in {
+                "direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote",
+            } or facts.get("quoted_bot_message") is True
+            address = (
+                "此消息@了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
+                if facts.get("mentioned")
+                else "此消息明确呼唤或回复了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
+                if called_directly
+                else "此消息没有@机器人，机器人未被点名，群成员之间的交流默认旁听。"
+            )
+            if facts.get("mentions_others"):
+                address += "此消息@了其他群成员。"
+            model_facts["address_context"] = address
+        raw_sends = facts.get("recent_bot_send_returns")
+        if isinstance(raw_sends, (list, tuple)) and raw_sends:
+            cleaned_sends = []
+            for item in raw_sends[-3:]:
+                if isinstance(item, str) and item.strip():
+                    cleaned_sends.append({"text": item.strip()[:240]})
+                    continue
+                if not isinstance(item, Mapping):
+                    continue
+                entry: dict[str, Any] = {}
+                if item.get("seconds_ago") is not None and not isinstance(item.get("seconds_ago"), bool):
+                    try:
+                        entry["seconds_ago"] = max(0, int(item["seconds_ago"]))
+                    except (TypeError, ValueError):
+                        pass
+                if item.get("addressed_speaker_id") is not None and str(item.get("addressed_speaker_id")).strip():
+                    entry["addressed_speaker_id"] = str(item["addressed_speaker_id"]).strip()[:64]
+                if isinstance(item.get("text"), str) and item["text"].strip():
+                    entry["text"] = item["text"].strip()[:240]
+                if entry:
+                    cleaned_sends.append(entry)
+            if cleaned_sends:
+                model_facts["recent_bot_send_returns"] = cleaned_sends
     if isinstance(facts.get("group_continuation"), Mapping):
         model_facts["group_continuation"] = {
             key: facts["group_continuation"][key]

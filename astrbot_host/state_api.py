@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from datetime import timedelta
 
 from astrbot.api.web import request
@@ -17,6 +18,10 @@ from .growth_api import _source
 from .management_identity import dashboard_operator
 
 PREFIX = "/astrbot_plugin_private_companion/state"
+# Status aggregates calendar, configuration, persona and presence reads under
+# one snapshot. A tiny cache plus single-flight keeps concurrent page tabs and
+# background refreshes from stacking that work and holding reader connections.
+STATE_STATUS_CACHE_SECONDS = 10.0
 
 
 class StateWebAPI:
@@ -25,6 +30,8 @@ class StateWebAPI:
         self._weather_application = None
         self._weather_reading = None
         self._alert_cache = None
+        self._status_lock = asyncio.Lock()
+        self._status_cache = None
 
     async def _alerts(self, app, location, now):
         """Current official alerts for the role location, cached for five minutes."""
@@ -80,6 +87,12 @@ class StateWebAPI:
             if data is None:
                 async with controller._control_lock:
                     session, runtime, observed_at, resolved_username = self._snapshot(username)
+                cache_key = (id(runtime), getattr(runtime, "installation_id", ""),
+                             getattr(runtime, "write_epoch", 0), resolved_username,
+                             repr(sorted(query.items())))
+                cached = self._status_cache
+                if cached is not None and cached[0] == cache_key and cached[1] > time.monotonic():
+                    return outcome_response(cached[2])
 
                 def execute():
                     operator = dashboard_operator(runtime, resolved_username, at=observed_at)
@@ -97,7 +110,16 @@ class StateWebAPI:
                             return result
                     return result
 
-                return outcome_response(await asyncio.to_thread(execute))
+                # Single-flight: a second tab waits for this computation instead
+                # of opening another minutes-long read snapshot.
+                async with self._status_lock:
+                    cached = self._status_cache
+                    if cached is not None and cached[0] == cache_key and cached[1] > time.monotonic():
+                        return outcome_response(cached[2])
+                    result = await asyncio.to_thread(execute)
+                    self._status_cache = (cache_key,
+                                          time.monotonic() + STATE_STATUS_CACHE_SECONDS, result)
+                    return outcome_response(result)
             async with controller._control_lock:
                 session, runtime, observed_at, resolved_username = self._snapshot(username)
 
@@ -106,7 +128,9 @@ class StateWebAPI:
                     manager = StateManagement(session.application, session.profile.target)
                     return manager.command(operator, data)
 
-                return outcome_response(await asyncio.to_thread(execute_mutation))
+                result = await asyncio.to_thread(execute_mutation)
+                self._status_cache = None
+                return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:

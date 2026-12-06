@@ -51,31 +51,104 @@ def _inflight_map(runtime):
     return mapping
 
 
-def begin_inflight_turn(runtime, context_key, turn_id):
+def _inflight_role_map(runtime):
+    mapping = getattr(runtime, "_native_inflight_role_turns", None)
+    if mapping is None:
+        mapping = {}
+        try:
+            setattr(runtime, "_native_inflight_role_turns", mapping)
+        except (AttributeError, TypeError):
+            return None
+    return mapping
+
+
+def _role_owner_key(context):
+    scope = getattr(context, "scope", None)
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    inst = getattr(scope, "installation_id", None)
+    bot = getattr(scope, "bot_id", None)
+    role_id = getattr(role, "subject_id", None)
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
+
+
+def _role_owner_from_json(raw_json):
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    try:
+        doc = json.loads(raw_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    rb = doc.get("role_binding") if "role_binding" in doc else doc
+    if not isinstance(rb, dict):
+        return None
+    scope = rb.get("scope") if isinstance(rb.get("scope"), dict) else {}
+    role = rb.get("role") if isinstance(rb.get("role"), dict) else {}
+    inst = scope.get("installation_id")
+    bot = scope.get("bot_id")
+    role_id = role.get("subject_id")
+    if not (inst and bot and role_id):
+        return None
+    return (str(inst), str(bot), str(role_id))
+
+
+def begin_inflight_turn(runtime, context_key, turn_id, *, role_owner=None):
     """Record an in-memory foreground admission before background SQLite writes land."""
     if runtime is None or not context_key or not turn_id:
         return
+    deadline = time.monotonic() + _INFLIGHT_TTL_SECONDS
+    owner_key = (
+        role_owner if isinstance(role_owner, tuple) and len(role_owner) == 3
+        else _role_owner_key(role_owner) if role_owner is not None
+        else None
+    )
     with _INFLIGHT_LOCK:
         mapping = _inflight_map(runtime)
         if mapping is None:
             return
-        mapping.setdefault(context_key, {})[turn_id] = time.monotonic() + _INFLIGHT_TTL_SECONDS
+        mapping.setdefault(context_key, {})[turn_id] = deadline
+        if owner_key is not None:
+            role_map = _inflight_role_map(runtime)
+            if role_map is not None:
+                role_map.setdefault(owner_key, {})[(context_key, turn_id)] = deadline
 
 
-def end_inflight_turn(runtime, context_key, turn_id):
+def end_inflight_turn(runtime, context_key, turn_id, *, role_owner=None):
     """Release an in-memory foreground admission once the turn reaches a terminal phase."""
     if runtime is None or not context_key or not turn_id:
         return
+    owner_key = (
+        role_owner if isinstance(role_owner, tuple) and len(role_owner) == 3
+        else _role_owner_key(role_owner) if role_owner is not None
+        else None
+    )
     with _INFLIGHT_LOCK:
         mapping = getattr(runtime, "_native_inflight_turns", None)
-        if not mapping:
-            return
-        turns = mapping.get(context_key)
-        if not turns:
-            return
-        turns.pop(turn_id, None)
-        if not turns:
-            mapping.pop(context_key, None)
+        if mapping:
+            turns = mapping.get(context_key)
+            if turns:
+                turns.pop(turn_id, None)
+                if not turns:
+                    mapping.pop(context_key, None)
+        role_map = getattr(runtime, "_native_inflight_role_turns", None)
+        if role_map:
+            if owner_key is not None:
+                rturns = role_map.get(owner_key)
+                if rturns:
+                    rturns.pop((context_key, turn_id), None)
+                    if not rturns:
+                        role_map.pop(owner_key, None)
+            else:
+                pair = (context_key, turn_id)
+                for rk in list(role_map):
+                    rturns = role_map.get(rk)
+                    if rturns and pair in rturns:
+                        rturns.pop(pair, None)
+                        if not rturns:
+                            role_map.pop(rk, None)
 
 
 def clear_inflight_turns(runtime):
@@ -86,6 +159,31 @@ def clear_inflight_turns(runtime):
         mapping = getattr(runtime, "_native_inflight_turns", None)
         if mapping:
             mapping.clear()
+        role_map = getattr(runtime, "_native_inflight_role_turns", None)
+        if role_map:
+            role_map.clear()
+
+
+def has_inflight_turn_for_role(runtime, context):
+    """True while any private or group turn for this role is admitted in memory."""
+    owner_key = _role_owner_key(context)
+    if runtime is None or owner_key is None:
+        return False
+    now = time.monotonic()
+    with _INFLIGHT_LOCK:
+        role_map = getattr(runtime, "_native_inflight_role_turns", None)
+        if not role_map:
+            return False
+        turns = role_map.get(owner_key)
+        if not turns:
+            return False
+        expired = [key for key, deadline in turns.items() if deadline <= now]
+        for key in expired:
+            turns.pop(key, None)
+        if not turns:
+            role_map.pop(owner_key, None)
+            return False
+        return True
 
 
 def has_inflight_turn(runtime, context_key):
@@ -455,11 +553,55 @@ def open_turn_cutoff(at):
     return stamp(at - timedelta(seconds=_INFLIGHT_TTL_SECONDS))
 
 
-def foreground_busy(runtime, context, *, at=None):
+def has_open_turn_for_role(runtime, context, *, after=None):
+    """True when ANY private or group native turn for this role is still prepared or running.
+
+    Scans only open rows via ``conversation_native_open_turn_idx`` (typically 0-3 rows)
+    so background maintenance never commits mid-group-turn or mid-private-turn, while
+    respecting the open-turn staleness cutoff when ``after`` is supplied.
+    """
+    owner_key = _role_owner_key(context)
+    if owner_key is None or not turns_available(runtime):
+        return False
+
+    def _load():
+        rows = runtime.read_all(
+            """SELECT context_json, role_binding_key, phase_at
+               FROM conversation_native_turns
+               WHERE generation_state IN ('prepared', 'running')""",
+            (),
+        )
+        latest_active = None
+        for row in rows:
+            candidate = _role_owner_from_json(row["role_binding_key"])
+            if candidate is None:
+                candidate = _role_owner_from_json(resolve_context_json(runtime, row["context_json"]))
+            if candidate == owner_key:
+                phase_at = row["phase_at"]
+                if latest_active is None or (phase_at and phase_at > latest_active):
+                    latest_active = phase_at or ""
+        return latest_active
+
+    active_at = cached_read(
+        runtime,
+        ("native_turns.has_open_turn_for_role", owner_key),
+        _NATIVE_SCOPE_TABLES,
+        _load,
+    )
+    if active_at is None:
+        return False
+    return bool(after is None or (active_at and active_at > after))
+
+
+def foreground_busy(runtime, context, *, at=None, role_wide=False):
     if has_inflight_turn(runtime, context.key):
+        return True
+    if role_wide and has_inflight_turn_for_role(runtime, context):
         return True
     cutoff = open_turn_cutoff(at) if at is not None else None
     if has_open_turn(runtime, context.key, scope_kind=context.scope.kind.value, after=cutoff):
+        return True
+    if role_wide and has_open_turn_for_role(runtime, context, after=cutoff):
         return True
     row = latest_scope(runtime, context.scope)
     return bool(row is not None and row["generation_state"] in OPEN_TURN_STATES
@@ -579,13 +721,25 @@ class NativeConversationTurns:
             end_inflight_turn(self.runtime, context.key, turn_id)
 
     def sent(self, turn_id, observed_at, *, observation_id=None):
+        stamped = stamp(observed_at)
+        closed_context_key = None
         with self.runtime.transaction() as connection:
             if observation_id is not None:
                 connection.execute("""INSERT INTO conversation_native_sends(observation_id, turn_id, sent_at)
-                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamp(observed_at)))
-            connection.execute("""UPDATE conversation_native_turns SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
-                generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END
-                WHERE turn_id = ?""", (stamp(observed_at), turn_id))
+                    VALUES (?, ?, ?) ON CONFLICT(observation_id) DO NOTHING""", (observation_id, turn_id, stamped))
+            row = connection.execute(
+                """SELECT context_key, generation_state FROM conversation_native_turns WHERE turn_id = ?""",
+                (turn_id,),
+            ).fetchone()
+            if row is not None and row["generation_state"] == "prepared":
+                closed_context_key = row["context_key"]
+            connection.execute("""UPDATE conversation_native_turns
+                SET last_sent_at = MAX(COALESCE(last_sent_at, ''), ?),
+                    generation_state = CASE WHEN generation_state = 'prepared' THEN 'completed' ELSE generation_state END,
+                    phase_at = CASE WHEN generation_state = 'prepared' THEN MAX(COALESCE(phase_at, ''), ?) ELSE phase_at END
+                WHERE turn_id = ?""", (stamped, stamped, turn_id))
+        if closed_context_key:
+            end_inflight_turn(self.runtime, closed_context_key, turn_id)
 
     def latest(self, context_key):
         return latest(self.runtime, context_key)

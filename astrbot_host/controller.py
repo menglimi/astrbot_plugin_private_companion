@@ -479,7 +479,12 @@ class AstrBotStagingController:
             bundled_extensions=bundled_extensions, bundled_issues=bundled_issues,
             managed_extensions=MANAGED_EXTENSIONS)
         weather_port, weather_alert_port = configured_weather_ports(self.config)
-        from .model_settings import conversation_provider_resolver, live_global_auto_provider
+        from .model_settings import (
+            background_reasoning_policy_resolver,
+            conversation_provider_resolver,
+            host_fallback_provider_resolver,
+            live_global_auto_provider,
+        )
         from .relay_tools import RelayToolPort
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
@@ -503,6 +508,9 @@ class AstrBotStagingController:
                                      native_tool_port=self.native_extensions,
                                      default_provider_resolver=conversation_provider_resolver(
                                          self.context, global_auto_provider=auto_provider),
+                                     default_fallback_resolver=host_fallback_provider_resolver(self.context),
+                                     reasoning_policy_resolver=background_reasoning_policy_resolver(
+                                         lambda: self.config),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,
                                      balance_port=configured_balance_port(
@@ -580,14 +588,36 @@ class AstrBotStagingController:
                                                                      configured_slang_search_port(self.context,
                                                                          deepseek_provider_resolver=search_provider_resolver)),
                                                   reaction_role_count=1)
-        from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-        from .laya_client import LayaDecisionClient
+        from companion_v2.decision import (
+            LAYA_DECISION_PORT_ATTR,
+            LayaDecisionPort,
+            register_laya_decision_port,
+        )
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
+
         def laya_for_context(context):
-            return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key,
-                client_factory=LayaDecisionClient, astrbot_context=self.context)
+            return build_laya_decision_service(
+                self.data_root,
+                runtime=self.session.application.runtime,
+                context=context,
+                client_factory=LayaDecisionClient,
+                astrbot_context=self.context,
+                config=lambda: getattr(self, "config", None),
+            )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
+            self._laya_decision_port = register_laya_decision_port(
+                LayaDecisionPort(lambda: build_laya_decision_service(
+                    self.data_root,
+                    runtime=getattr(getattr(self.session, "application", None), "runtime", None),
+                    origin_key="external_plugin_bus",
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=self.context,
+                    config=lambda: getattr(self, "config", None),
+                )),
+                host_context=self.context,
+            )
 
         from .decision_provider_adapter import wrap_host_decision_provider
 
@@ -626,7 +656,9 @@ class AstrBotStagingController:
                 if not self._same_binding(probe.configuration, pinned):
                     self._check_contract(probe.configuration, pinned)
                 async with self._control_lock:
-                    self._ensure_assembly(probe.configuration)
+                    # Opening the store includes WAL recovery and schema
+                    # migrations; never run it on the event loop.
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     await self._load_session()
                 self.last_failure = None
                 return Outcome.success(
@@ -663,7 +695,7 @@ class AstrBotStagingController:
                 if pinned is None:
                     self._write_intent(configuration)
                     pinned = configuration
-                self._ensure_assembly(configuration)
+                await asyncio.to_thread(self._ensure_assembly, configuration)
                 bootstrap = self.bootstrap
             assert bootstrap is not None
             initialized = await bootstrap.initialize()
@@ -718,7 +750,7 @@ class AstrBotStagingController:
                 async with self._control_lock:
                     if self._terminated:
                         raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-                    self._ensure_assembly(probe.configuration)
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     session = self.session
                 local_review = bool(review_only)
                 if session is not None and session.review_only != local_review:
@@ -846,7 +878,7 @@ class AstrBotStagingController:
         async with self._control_lock:
             if self._terminated:
                 raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-            self._ensure_assembly(pinned)
+            await asyncio.to_thread(self._ensure_assembly, pinned)
             if self.session is None or self.session.application.state == "stopped":
                 await self._load_session()
             if self.session.application.state != "new" or self._accepting:
@@ -1143,6 +1175,49 @@ class AstrBotStagingController:
             return await receive_poke(self, event)
         return await receive_notice(self, event)
 
+    async def _prepare_single_host_turn_bundle(self, event: object, session: object):
+        context = getattr(getattr(session, "profile", None), "target", None)
+        application = getattr(session, "application", None)
+        if context is None or application is None:
+            return None
+        scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
+        scope_kind = getattr(getattr(scope, "kind", None), "value", None) or "private"
+        voice_policy = getattr(getattr(session, "profile", None), "voice_policy", None)
+        try:
+            from .turn_intent_router import prepare_turn_intent_bundle
+            return await prepare_turn_intent_bundle(
+                event=event,
+                application=application,
+                context=context,
+                scope_kind=scope_kind,
+                at=self.now(),
+                voice_policy=voice_policy,
+                include_group_decision=(scope_kind == "group"),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 单宿主 Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
+            return None
+
+    async def prewarm_core_reply_static(self, plan):
+        """Proxy read-only debounce pre-warming when the active staging session supports it."""
+        session = self.session
+        if plan is None or not self._accepting or self._terminated or session is None:
+            return None
+        application = getattr(session, "application", None)
+        if application is not None and getattr(application, "state", "running") != "running":
+            return None
+        prewarm = getattr(session, "prewarm_core_reply_static", None)
+        if not callable(prewarm):
+            return None
+        try:
+            return await prewarm(plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 单宿主投机预热降级 error_type=%s", type(error).__name__)
+            return None
     async def receive_claimed(self, event: object, *, on_refusal=None) -> Outcome[str]:
         session = self.session
         if not self.claims(event) or session is None:
@@ -1150,6 +1225,7 @@ class AstrBotStagingController:
         command_result = await receive_calendar_command(self, event, session)
         if command_result is not None:
             return command_result
+        await self._prepare_single_host_turn_bundle(event, session)
         result = await session.receive(event)
         if result.is_success:
             self.latest_batch_id = result.unwrap()
@@ -1283,7 +1359,8 @@ class AstrBotStagingController:
                     if not stopped:
                         # Release SQLite even after an incomplete drain so a later staged restore can replace it.
                         logger.warning("[CompanionV2] staging 停机未达 stopped，仍关闭存储 runtime 释放文件句柄")
-                    self.runtime.close()
+                    # Draining readers can take seconds; keep the event loop responsive.
+                    await asyncio.to_thread(self.runtime.close)
                     self.runtime = None
         finally:
             from .exchange_rate import close_exchange_rate_services
@@ -1296,6 +1373,11 @@ class AstrBotStagingController:
                 await self.native_extensions.aclose()
                 self.native_extensions = None
             self._terminated = True
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                from companion_v2.decision import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=self.context)
             from .tuning_api import release_host_performance_tuning
             release_host_performance_tuning(self)
             self.unregister_routes()

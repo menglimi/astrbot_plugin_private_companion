@@ -239,7 +239,17 @@ class SelfReviewManagement:
         result = reviewer.set_enabled(enabled=enabled)
         if not result.is_success:
             raise TaskError(result.failure.code, result.failure.reason)
+        self._invalidate_pin_cache(context_key=None)
         return result.unwrap()
+
+    def _invalidate_pin_cache(self, *, context_key=None):
+        pin_cache = getattr(self.app, "_daily_pin_cache", None)
+        if pin_cache is None or not callable(getattr(pin_cache, "invalidate", None)):
+            return
+        try:
+            pin_cache.invalidate(role_key=context_key, section="self_review")
+        except TypeError:
+            pin_cache.invalidate(role_key=context_key)
 
     @outcome
     def command(self, *, operator, context, item_id, action, view_token, operation_key):
@@ -254,8 +264,10 @@ class SelfReviewManagement:
                 raise TaskError("self_review_view_stale", "refresh the self-review item before deciding")
             decision_key = digest([operator.subject, context.key, operation_key, item_id, action])
             if action == "retain":
-                return self._retain(connection, operator, context, row, at, decision_key,
-                                    owner=owner)
+                retained = self._retain(connection, operator, context, row, at, decision_key,
+                                        owner=owner)
+                self._invalidate_pin_cache(context_key=context.key)
+                return retained
             if action == "withdraw":
                 if row["state"] != "accepted":
                     raise TaskError("self_review_command_invalid", "only accepted guidance can be withdrawn")
@@ -266,6 +278,7 @@ class SelfReviewManagement:
                      item_id, digest(owner), digest(context.scope)))
                 if changed.rowcount != 1:
                     raise TaskError("self_review_decided", "self-review item changed during withdrawal")
+                self._invalidate_pin_cache(context_key=context.key)
                 self.app.notify()
                 return {"item_id": item_id, "state": "withdrawn", "replayed": False}
             if row["state"] != "pending":
@@ -291,6 +304,7 @@ class SelfReviewManagement:
                 WHERE run_id = ? AND state = 'pending' AND NOT EXISTS (
                     SELECT 1 FROM role_self_review_items WHERE run_id = ? AND state = 'pending')""",
                 (stamp(at), row["run_id"], row["run_id"]))
+            self._invalidate_pin_cache(context_key=context.key)
             self.app.notify()
             return {"item_id": item_id, "state": "accepted" if action == "accept" else "rejected",
                 "replayed": False}

@@ -12,7 +12,9 @@ from companion_v2.adapters.astrbot.native import NativeAudioLocator
 from companion_v2.conversation.media.audio.models import AudioDescriptor, CapturedAudio, MAX_AUDIO_BYTES, MAX_WAVE_BYTES
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
 from companion_v2.execution.models import TaskError
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..media import fetch_image as fetch_public_attachment
+from ..subprocess_kit import spawn_managed_subprocess_async
 
 
 DECODE_TIMEOUT = 8
@@ -20,14 +22,22 @@ DECODE_ERRORS = frozenset({"host_audio_invalid", "host_audio_format_unsupported"
                            "host_audio_decoder_unavailable"})
 
 
+def _b64decode_strict(encoded: str) -> bytes:
+    return base64.b64decode(encoded, validate=True)
+
+
 async def decode_audio(content, position):
     if not 0 < len(content) <= MAX_AUDIO_BYTES:
         raise TaskError("host_audio_limit", "voice exceeds the intake byte budget")
-    process = await asyncio.create_subprocess_exec(
+    managed = await spawn_managed_subprocess_async(
         sys.executable, "-X", "utf8", "-m", "astrbot_host.audio.worker",
-        cwd=str(Path(__file__).resolve().parents[2]),
-        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        cwd=Path(__file__).resolve().parents[2],
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        host_job_attacher=attach_process_to_host_job,
+    )
+    process = managed.process
     try:
         output, _ = await asyncio.wait_for(process.communicate(content), DECODE_TIMEOUT)
         if len(output) > MAX_WAVE_BYTES + 2048:
@@ -41,15 +51,11 @@ async def decode_audio(content, position):
     except asyncio.TimeoutError:
         raise TaskError("host_audio_decode_timeout", "voice decoding exceeded its bounded preparation time") from None
     finally:
-        # Cancellation and timeout must reap the decoder before capture ends.
+        # Cancellation and timeout must reap the decoder process tree before capture ends.
         if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            # Drain both pipes as well: wait() alone can hang when cancellation
-            # interrupts communicate() with stdout's transport buffer full.
-            await process.communicate()
+            await managed.terminate_tree(wait_timeout=3.0)
+        else:
+            await managed.finalize(wait_zero_timeout=1.5)
 
 
 async def load_native_audio(locator):
@@ -61,7 +67,7 @@ async def load_native_audio(locator):
             encoded = value[9:]
             if len(encoded) > (MAX_AUDIO_BYTES + 2) // 3 * 4:
                 raise TaskError("host_audio_limit", "voice exceeds the intake byte budget")
-            content = base64.b64decode(encoded, validate=True)
+            content = await asyncio.to_thread(_b64decode_strict, encoded)
         else:
             # The existing public attachment transport enforces this same byte
             # ceiling and checks redirects plus the actual connector DNS result.

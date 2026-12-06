@@ -1245,7 +1245,7 @@ def test_workers_ai_decisions_are_recorded_with_the_remote_ledger_mode(tmp_path,
         assert result["status"] == "ok"
         event = service.recent()["events"][0]
         assert event["status"] == "ok"
-        assert event["mode"] == "remote"
+        assert event["mode"] == "workers_ai"
         stored = runtime.read_one(
             "SELECT mode, request_json FROM laya_decision_events WHERE event_id = ?",
             (event["event_id"],))

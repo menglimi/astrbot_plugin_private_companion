@@ -1417,3 +1417,136 @@ test("ComfyUI append snapshot warning and cross-backend NAI weight preview warni
 
   windowObj.CompanionOutputPage.unmount();
 });
+
+test("Reconnect with reconnected_no_ops renders neutral notice without red error box, and ComfyUI idle_unload_seconds + slot mutual-exclusion warnings work", async () => {
+  const localHost = {innerHTML: ""};
+  const noticeClasses = new Set();
+  const noticeNode = {
+    textContent: "",
+    hidden: false,
+    dataset: {},
+    classList: {
+      toggle(name, force) { if (force) noticeClasses.add(name); else noticeClasses.delete(name); },
+    },
+  };
+  const nodes = new Map(selectors.map(selector => [
+    selector,
+    [selector === "[data-output-native-notice]" ? noticeNode : {textContent: "", hidden: false, classList: {toggle() {}}}],
+  ]));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputLocalWorkspace", localHost],
+    ["#outputPromptCaptureWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+  const listeners = new Map();
+  const savedBodies = [];
+  const activeSettings = {
+    backend: "comfyui",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["comfyui"], edit: []},
+    comfyui: {
+      base_url: "http://127.0.0.1:8188",
+      timeout_seconds: 300,
+      idle_unload_seconds: 0,
+      workflows: {
+        generate: {
+          workflow: {"1": {class_type: "LoadImage", inputs: {image: "ref.png"}}},
+          mapping: {fields: {reference_image_1: {node_id: "1", input_name: "image", kind: "image", mode: "replace"}}, output_node: "1"},
+        },
+      },
+    },
+    sd_webui: {},
+  };
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        if (endpoint === "model/image/output") return {settings: activeSettings, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/output/reconnect") {
+          return {
+            reconnected: true,
+            host_registered: false,
+            status: "reconnected_no_ops",
+            message: "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先添加模型或启用本地后端。",
+          };
+        }
+        if (endpoint === "model/image/output/save") {
+          savedBodies.push(body);
+          return {settings: body.changes, nai: null, revision: "r2", host_registered: false};
+        }
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // 1. Reconnect returns reconnected_no_ops -> neutral banner, NO is-error class.
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "reconnect"}})}});
+  await settle();
+  assert.match(noticeNode.textContent, /尚未配置或启用可用的生图后端/);
+  assert.equal(noticeClasses.has("is-error"), false, "reconnected_no_ops must NOT render red is-error box");
+  assert.equal(noticeClasses.has("is-neutral"), true, "reconnected_no_ops must render calm is-neutral class");
+  assert.equal(noticeNode.dataset.tone, "neutral");
+
+  // 2. ComfyUI idle_unload_seconds input + slot guide + live mismatch warning render cleanly.
+  assert.match(localHost.innerHTML, /data-output-native-field="comfyui\.idle_unload_seconds"/);
+  assert.match(localHost.innerHTML, /data-output-comfyui-slot-guide/);
+  assert.match(localHost.innerHTML, /文生图槽位（generate）与改图槽位（edit \/ mask_edit）互斥提醒/);
+  assert.match(localHost.innerHTML, /data-output-comfyui-slot-warnings/);
+  assert.match(localHost.innerHTML, /generate（文生图槽位）检测到图片或蒙版输入节点/);
+
+  // 3. Out-of-bounds idle_unload_seconds (10s) is blocked client-side before save; valid 240s saves cleanly.
+  const fieldTarget = value => ({
+    type: "number",
+    value: String(value),
+    dataset: {outputNativeField: "comfyui.idle_unload_seconds"},
+    matches: sel => sel === "[data-output-native-field]",
+    closest: () => null,
+  });
+  listeners.get("change")?.({type: "change", target: fieldTarget(10)});
+  assert.match(localHost.innerHTML, /data-output-idle-unload-error/);
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "save"}})}});
+  await settle();
+  assert.equal(savedBodies.length, 0);
+  assert.equal(noticeClasses.has("is-error"), true);
+
+  listeners.get("change")?.({type: "change", target: fieldTarget(240)});
+  assert.doesNotMatch(localHost.innerHTML, /data-output-idle-unload-error/);
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "save"}})}});
+  await settle();
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].changes.comfyui.idle_unload_seconds, 240);
+
+  windowObj.CompanionOutputPage.unmount();
+});

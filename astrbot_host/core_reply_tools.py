@@ -438,11 +438,13 @@ class CoreReplyToolSession:
         ).is_success
 
     def _omit_group_participation_choose(self) -> bool:
-        """Omit group.participation.choose when pre-admission already settled this turn."""
-        if self.context.scope.kind is not ScopeKind.GROUP:
-            return False
-        from .core_reply_decision import group_admission_settled
-        return group_admission_settled(self.prepared)
+        """Omit group.participation.choose strictly from static window pre-gate config.
+
+        Never depends on per-turn outcomes (@mention, image-request protection,
+        or transient Laya failures) so ``tools_hash`` remains invariant across
+        turns in a group and preserves KV-Cache prefixes.
+        """
+        return self._group_pre_gate_configured()
 
     def _group_pre_gate_configured(self) -> bool:
         """Window-level static check for whether a group pre-gate handles admission."""
@@ -518,13 +520,9 @@ class CoreReplyToolSession:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
         else:
             participation = getattr(tools, "group_participation", None)
-            # When Laya or an optional lightweight pre-gate has already settled
-            # group admission cleanly for this turn, omit the redundant
-            # group.participation.choose schema to save tool tokens and avoid an
-            # extra round-trip (history_guard already strips undeclared calls
-            # from prior turns). Whenever pre-admission was undecided (Laya off,
-            # action disabled, or transient failure), keep the tool mounted so
-            # the main model can still safely choose skip.
+            # Mount or omit group.participation.choose strictly by window-level
+            # static pre-gate configuration (never by per-turn inference outcomes)
+            # so req.func_tool and tools_hash stay 100% invariant across turns.
             if participation is not None:
                 omit_choose = self._omit_group_participation_choose()
                 offered.extend(
@@ -1061,7 +1059,9 @@ class CoreReplyToolSession:
                     if auto_outcome is not None:
                         return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
-                    offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
+                    artifact_ids = result.get("artifact_ids", ())
+                    if len(artifact_ids) == len(images):
+                        offer_generated_images(self, native_tool_name(action), call_id, artifact_ids)
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -1161,7 +1161,12 @@ class CoreReplyToolSession:
             self.state["send_returns"] += 1
 
         allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
-        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
+        delivered_indices = [index for index, (comp, _, _) in enumerate(image_pairs) if id(comp) in allowed_ids]
+        delivered_count = len(delivered_indices)
+        artifact_ids = result.get("artifact_ids", ())
+        if delivered_indices and len(artifact_ids) == len(image_pairs):
+            from .core_reply_image_delivery import record_auto_generated_images
+            record_auto_generated_images(self, artifact_ids, delivered_indices)
         result["delivered"] = True
         result["delivery_mode"] = "auto_send"
         result["delivered_image_count"] = delivered_count
@@ -1343,10 +1348,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
-            use_settled = (
-                session._group_pre_gate_configured()
-                or session._omit_group_participation_choose()
-            )
+            use_settled = session._group_pre_gate_configured()
             lean_instruction = LEAN_GROUP_SETTLED_INSTRUCTION if use_settled else LEAN_GROUP_INSTRUCTION
             other_instruction = LEAN_GROUP_INSTRUCTION if use_settled else LEAN_GROUP_SETTLED_INSTRUCTION
             if other_instruction in req.system_prompt:
@@ -1398,7 +1400,9 @@ async def inject_core_reply_tools_async(event, req, *, application):
     profile = session.private_tool_profile
     custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
     media_enabled = not private_chat or profile == "full" or "media" in custom_groups
-    if media_enabled:
+    if media_enabled and not (
+        isinstance(session.prepared, Mapping) and session.prepared.get("_prewarm_image_access_warmed") is True
+    ):
         from .image_access import ensure_image_access_async
         await ensure_image_access_async(application.runtime, session.context, observed_at=application.tasks.now())
     if any(item.spec.action in IMAGE_ACTIONS for item in session.catalog()):
@@ -1407,6 +1411,61 @@ async def inject_core_reply_tools_async(event, req, *, application):
         if image_scene_context_requested(session):
             await prepare_image_scene_context(session)
     return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
+
+
+async def prepare_group_turn_notes(event, prepared, *, application, now):
+    """Populate group-only ephemeral user turn notes (burst peer context & joke boundary).
+
+    Both notes ride ``_turn_notes`` -> ``extra_user_content_parts`` as temporary
+    parts so the system prompt prefix remains KV-cache identical across turns.
+    """
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(state, dict) or not isinstance(prepared, Mapping):
+        return
+    context = prepared.get("context")
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.GROUP:
+        return
+    notes = state.setdefault("_turn_notes", {})
+    if not isinstance(notes, dict):
+        notes = {}
+        state["_turn_notes"] = notes
+
+    from .group_debounce import format_group_burst_context, read_group_burst_context
+
+    burst_records = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
+    recalls = getattr(getattr(application, "messages", None), "recalls", None)
+    notes["group_burst_context"] = ""
+    if burst_records and recalls is not None:
+        def current_burst():
+            return format_group_burst_context([
+                item for item in burst_records
+                if item.get("message_id") and item.get("sender_id")
+                and not recalls.recalled(scope, item["message_id"], item["sender_id"])
+            ])
+
+        notes["group_burst_context"] = await asyncio.to_thread(current_burst)
+
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    principal = getattr(getattr(context, "actor", None), "principal", None)
+    speaker_id = str(getattr(principal, "native_account_id", "") or "").strip()
+    if runtime is None or not speaker_id:
+        notes["group_joke_boundary"] = ""
+        return
+
+    def _read_boundary_hint():
+        from companion_v2.conversation.group_joke_boundary import (
+            GroupJokeBoundaryStore,
+            joke_boundary_owner_key,
+        )
+
+        group_owner = joke_boundary_owner_key(context)
+        if not group_owner:
+            return ""
+        observed_at = now() if callable(now) else now
+        return GroupJokeBoundaryStore(runtime).boundary_hint(group_owner, speaker_id, at=observed_at)
+
+    notes["group_joke_boundary"] = await asyncio.to_thread(_read_boundary_hint)
 
 
 def inject_core_turn_notes(event, req):
@@ -1423,7 +1482,7 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("voice", "reactions", "image", "passive_cadence"):
+    for name in ("voice", "reactions", "image", "passive_cadence", "group_burst_context", "group_joke_boundary"):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 

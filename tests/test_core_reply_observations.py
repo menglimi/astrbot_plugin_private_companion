@@ -104,12 +104,19 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(queued), 1)
         input_ticket = queued[0][0]
-        await observer.output(prepared, "好，那就改到明天", state="send_returned")
+        # Multi-bubble send_returned outputs must NOT trigger per-bubble role_intervention bursts.
+        await observer.output(prepared, "好，先记一下", state="send_returned")
+        await observer.output(prepared, "那就改到明天", state="send_returned")
+        await asyncio.sleep(0)
+        self.assertEqual(len(queued), 1)
+
+        # Turn completion coalesces into a single post-reply role_intervention check after 2.5s.
+        await observer.phase(prepared, "completed")
         await asyncio.sleep(0)
 
         self.assertEqual(len(queued), 2)
         self.assertIsNot(queued[1][0], input_ticket)
-        self.assertEqual(queued[1][1], 0.2)
+        self.assertEqual(queued[1][1], 2.5)
 
     async def test_withdrawn_native_input_is_unavailable_to_memory(self):
         prepared = await self.prepared(identifier="native-recall-input")

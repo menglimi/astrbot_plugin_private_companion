@@ -69,7 +69,7 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         self.assertEqual(eco.resolved_profile, "eco")
         self.assertEqual(eco.values["cache_size_mb"], 8)
         self.assertEqual(eco.values["mmap_size_mb"], 0)
-        self.assertEqual(eco.values["reader_pool_size"], 2)
+        self.assertEqual(eco.values["reader_pool_size"], 4)
         self.assertEqual(eco.values["background_slots"], 2)
         self.assertEqual(eco.values["tts_max_concurrency"], 1)
         self.assertEqual(eco.values["telemetry_ttl_days"], 7)
@@ -77,13 +77,13 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         balanced = resolve_performance_plan({"profile": "balanced"}, total_memory_bytes=8 * GIB, cpu_count=8, is_32bit=False)
         self.assertEqual(balanced.values["cache_size_mb"], 32)
         self.assertEqual(balanced.values["mmap_size_mb"], 128)
-        self.assertEqual(balanced.values["reader_pool_size"], 4)
+        self.assertEqual(balanced.values["reader_pool_size"], 6)
         self.assertEqual(balanced.values["synchronous"], "NORMAL")
 
         turbo = resolve_performance_plan({"profile": "turbo"}, total_memory_bytes=32 * GIB, cpu_count=16, is_32bit=False)
         self.assertEqual(turbo.values["cache_size_mb"], 128)
         self.assertEqual(turbo.values["mmap_size_mb"], 1024)
-        self.assertEqual(turbo.values["reader_pool_size"], 8)
+        self.assertEqual(turbo.values["reader_pool_size"], 12)
         self.assertEqual(turbo.values["write_batch_window_ms"], 30)
         self.assertEqual(turbo.values["background_slots"], 5)
         self.assertEqual(turbo.values["tts_max_concurrency"], 4)
@@ -93,7 +93,7 @@ class PerformanceTuningConfigTests(unittest.TestCase):
         self.assertEqual(compat.values["mmap_size_mb"], 0)
         self.assertEqual(compat.values["sidecar_mmap_size_mb"], 0)
         self.assertEqual(compat.values["synchronous"], "FULL")
-        self.assertEqual(compat.values["reader_pool_size"], 2)
+        self.assertEqual(compat.values["reader_pool_size"], 4)
         self.assertEqual(compat.values["write_batch_window_ms"], 100)
         self.assertEqual(compat.sqlite_profile.effective_synchronous(), "FULL")
 
@@ -162,8 +162,8 @@ class PerformanceTuningConfigTests(unittest.TestCase):
 
         # Overriding back to baseline gets stripped by compact_sparse_overrides.
         hw = detect_hardware_profile(total_memory_bytes=8 * GIB, cpu_count=4, is_32bit=False)
-        compacted = compact_sparse_overrides("balanced", {"cache_size_mb": 32, "reader_pool_size": 6}, hardware=hw)
-        self.assertEqual(compacted, {"reader_pool_size": 6})
+        compacted = compact_sparse_overrides("balanced", {"cache_size_mb": 32, "reader_pool_size": 8}, hardware=hw)
+        self.assertEqual(compacted, {"reader_pool_size": 8})
 
         with self.assertRaises(ValueError):
             normalize_tuning_config({"profile": "unknown"}, strict=True)
@@ -333,7 +333,7 @@ class HotRefreshRuntimeAndSidecarsTests(unittest.TestCase):
                 write_batch_window_ms=0,
             )
             self.assertEqual(info["synchronous"], "FULL")
-            self.assertEqual(info["reader_pool_size"], 2)
+            self.assertEqual(info["reader_pool_size"], 4)
             self.assertEqual(runtime.batched_write_stats()["window_ms"], 0)
 
             # Let the old active reader finish cleanly and retire.
@@ -471,10 +471,12 @@ class TuningWebAPITests(unittest.IsolatedAsyncioTestCase):
         bad_override = await self._post({"profile": "balanced", "overrides": {"cache_size_mb": 1}})
         self.assertEqual(bad_override["data"]["code"], "tuning_request_invalid")
 
-    async def test_save_reset_and_lite_page_roundtrip(self):
+    async def test_save_and_reset_roundtrip_ignores_legacy_enabled(self):
+        self.config["performance"]["enabled"] = True
         initial = await self._get()
         self.assertEqual(initial["status"], "ok")
         self.assertEqual(initial["data"]["profile"], "auto")
+        self.assertNotIn("lite_page", initial["data"])
         self.assertEqual(len(initial["data"]["profiles"]), 5)
         self.assertEqual(len(initial["data"]["fields"]), 11)
 
@@ -493,20 +495,17 @@ class TuningWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.tuning_profile.effective_synchronous(), "FULL")
         self.assertEqual(self.config["performance"]["profile"], "compat")
         self.assertEqual(self.config["performance"]["overrides"], {"reader_pool_size": 3})
+        self.assertNotIn("enabled", self.config["performance"])
 
         # Reset overrides keeps profile=compat and clears overrides.
         reset = await self._post({"action": "reset", "profile": "compat"})
         self.assertEqual(reset["status"], "ok")
         self.assertEqual(reset["data"]["overrides"], {})
-        self.assertEqual(self.runtime.reader_pool_size, 2)
+        self.assertEqual(self.runtime.reader_pool_size, 4)
 
-        # Toggle lite_page preserves profile & overrides and flags reload_required.
-        lite = await self._post({"action": "lite_page", "lite_page_enabled": True})
-        self.assertEqual(lite["status"], "ok")
-        self.assertTrue(self.config["performance"]["enabled"])
-        self.assertEqual(self.config["performance"]["profile"], "compat")
-        self.assertTrue(lite["data"]["lite_page"]["saved_enabled"])
-        self.assertTrue(lite["data"]["lite_page"]["reload_required"])
+        # Removed lite_page backend action is rejected cleanly.
+        rejected = await self._post({"action": "lite_page", "lite_page_enabled": True})
+        self.assertEqual(rejected["data"]["code"], "tuning_request_invalid")
 
     async def test_routes_registered_in_both_multi_and_staging_web_apis(self):
         class FakeCtx:
@@ -527,15 +526,17 @@ class TuningWebAPITests(unittest.IsolatedAsyncioTestCase):
         multi_api.register()
         self.assertIn(TUNING_PREFIX, [row[0] for row in multi_ctx.registered_web_apis])
 
-        # Lite mode must not register TuningWebAPI.
+        # Legacy performance.enabled=True must still register TuningWebAPI (never drops management routes).
         lite_ctx = FakeCtx()
         lite_ctrl = NS(
             config={"performance": {"enabled": True}},
             context=lite_ctx,
             data_root=Path(self.tmp.name),
         )
-        MultiHostWebAPI(lite_ctrl).register()
-        self.assertNotIn(TUNING_PREFIX, [row[0] for row in lite_ctx.registered_web_apis])
+        lite_api = MultiHostWebAPI(lite_ctrl)
+        lite_api.target_inventory = lambda refresh_routes=False: []
+        lite_api.register()
+        self.assertIn(TUNING_PREFIX, [row[0] for row in lite_ctx.registered_web_apis])
 
         # StagingWebAPI also registers TuningWebAPI.
         staging_ctx = FakeCtx()

@@ -13,6 +13,7 @@ from companion_v2.sources.dependencies import validation_batch
 from .foreground import GroundedDraftReviewer
 from .media.reply import reply_manifest
 from .reply_preparation import observed_statements, prepare_reply
+from .markdown_stream_state import has_unclosed_inline_or_table
 from .segment_control import controlled_parts
 from .segmentation import part_gap_seconds
 
@@ -107,6 +108,8 @@ class StreamingReply:
             if end >= len(text) or not text[end:].strip():
                 continue
             if not explicit and sum(not c.isspace() for c in text[end:]) < self.policy.min_segment_chars:
+                continue
+            if not explicit and has_unclosed_inline_or_table(text, end):
                 continue
             if self.policy.rule_mode == "words":
                 words = json.loads(self.policy.split_words)

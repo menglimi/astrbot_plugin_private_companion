@@ -509,10 +509,9 @@ class ExternalToolRealtimeCaptureTests(HostFixture, unittest.IsolatedAsyncioTest
             step=fake_step,
             done=lambda: True,
         )
-        with patch.dict(
-            "astrbot.core.pipeline.process_stage.follow_up._ACTIVE_AGENT_RUNNERS",
-            {event.unified_msg_origin: runner},
-        ):
+        from tests.astrbot_test_compat import bind_active_core_runner
+
+        with bind_active_core_runner(event, run_context, runner):
             observe_core_tool_dispatch_begin(event, run_context)
             async for _ in runner._handle_function_tools():
                 pass

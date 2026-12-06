@@ -244,10 +244,11 @@ def _prepare_push_fields(
             metadata["user_name"] = user_name
         scope_value = "private"
         visibility = "private_pair"
+        is_dream_fragment = metadata.get("event_type") == "dream_fragment"
         extra_kwargs = {
             "memory_type": memory_type,
-            "sayability": "direct",
-            "reality_level": "bot_action",
+            "sayability": "indirect" if is_dream_fragment else "direct",
+            "reality_level": "fictional_content" if is_dream_fragment else "bot_action",
             "lifecycle": "stable_memory",
             "review_status": "auto",
         }

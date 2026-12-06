@@ -357,167 +357,18 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
   }
 });
 
-test("index.html 与 performance-gate.js 保证 bundle.css 始终在 ui-field-align.css 之前进入级联", async () => {
+test("index.html 直接加载样式并保证 bundle.css 始终在 ui-field-align.css 之前进入级联", () => {
   const indexHtml = read("index.html");
-  const start = indexHtml.indexOf('<template id="companion-full-assets">');
-  const end = indexHtml.indexOf("</template>", start);
-  assert.ok(start > 0 && end > start, "缺少 companion-full-assets 模板");
+  assert.doesNotMatch(indexHtml, /<template\s+id="companion-full-assets">/, "index.html 不应保留惰性 companion-full-assets 模板");
+  assert.doesNotMatch(indexHtml, /performance-gate\.js/, "index.html 不应引用已移除的 performance-gate.js");
 
-  const templateHtml = indexHtml.slice(start, end);
-  const templateLinks = [...templateHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"?]+)[^"]*"/g)].map((m) => m[1]);
-  assert.ok(templateLinks.includes("bundle.css"), "模板内缺少 bundle.css");
-  assert.ok(templateLinks.includes("ui-field-align.css"), "模板内缺少 ui-field-align.css");
+  const links = [...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"?]+)[^"]*"/g)].map((m) => m[1]);
+  assert.ok(links.includes("bundle.css"), "index.html 缺少 bundle.css");
+  assert.ok(links.includes("ui-field-align.css"), "index.html 缺少 ui-field-align.css");
   assert.ok(
-    templateLinks.indexOf("bundle.css") < templateLinks.indexOf("ui-field-align.css"),
-    `模板内 bundle.css 必须早于 ui-field-align.css，实际顺序：${templateLinks.join(" -> ")}`,
+    links.indexOf("bundle.css") < links.indexOf("ui-field-align.css"),
+    `index.html 内 bundle.css 必须早于 ui-field-align.css，实际顺序：${links.join(" -> ")}`,
   );
-
-  const outsideTemplate = indexHtml.slice(0, start) + indexHtml.slice(end);
-  assert.doesNotMatch(outsideTemplate, /href="ui-field-align\.css/, "ui-field-align.css 不应留在 template 之外");
-
-  const gateSource = read("performance-gate.js");
-
-  function makeNode(tagName, attrs = {}) {
-    const listeners = new Map();
-    const attrMap = new Map(Object.entries(attrs));
-    const node = {
-      nodeType: 1,
-      tagName,
-      parentNode: null,
-      async: true,
-      defer: true,
-      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
-      setAttribute(k, v) { attrMap.set(k, String(v)); },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      dispatch(type) {
-        for (const fn of (listeners.get(type) || []).splice(0)) fn();
-      },
-      cloneNode() {
-        return makeNode(tagName, Object.fromEntries(attrMap.entries()));
-      },
-    };
-    return node;
-  }
-
-  const headChildren = [];
-  const head = {
-    childNodes: headChildren,
-    appendChild(node) {
-      node.parentNode = head;
-      headChildren.push(node);
-      return node;
-    },
-    insertBefore(node, ref) {
-      node.parentNode = head;
-      const idx = ref ? headChildren.indexOf(ref) : -1;
-      if (idx >= 0) headChildren.splice(idx, 0, node);
-      else headChildren.push(node);
-      return node;
-    },
-  };
-
-  const templateNodes = templateLinks.map((href) => makeNode("LINK", { rel: "stylesheet", href }));
-  const templateEl = makeNode("TEMPLATE", { id: "companion-full-assets" });
-  templateEl.content = { childNodes: templateNodes };
-  const trailingStaticLink = makeNode("LINK", { rel: "stylesheet", href: "trailing-override.css" });
-  head.appendChild(templateEl);
-  head.appendChild(trailingStaticLink);
-
-  const rootAttrs = new Set(["data-companion-booting"]);
-  const rootEl = {
-    dataset: {},
-    removeAttribute(name) { rootAttrs.delete(name); },
-    hasAttribute(name) { return rootAttrs.has(name); },
-  };
-
-  const timers = [];
-  const sandbox = {
-    document: {
-      documentElement: rootEl,
-      head,
-      body: { replaceChildren() {}, className: "" },
-      getElementById(id) { return id === "companion-full-assets" ? templateEl : null; },
-      createElement(tag) { return makeNode(tag.toUpperCase()); },
-    },
-    window: {
-      AstrBotPluginPage: {
-        ready: async () => ({}),
-        apiGet: async (endpoint) => {
-          assert.equal(endpoint, "host/performance");
-          return { status: "ok", data: { enabled: false } };
-        },
-      },
-      location: { reload() {} },
-    },
-    setTimeout(fn, ms) {
-      const id = timers.length + 1;
-      timers.push({ id, fn, ms, cleared: false });
-      return id;
-    },
-    clearTimeout(id) {
-      const item = timers.find((t) => t.id === id);
-      if (item) item.cleared = true;
-    },
-  };
-
-  vm.runInNewContext(gateSource, sandbox);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const sheetOrder = headChildren
-    .filter((n) => n.tagName === "LINK" && n.getAttribute("rel") === "stylesheet")
-    .map((n) => n.getAttribute("href"));
-
-  assert.deepStrictEqual(sheetOrder, [...templateLinks, "trailing-override.css"]);
-  assert.ok(sheetOrder.indexOf("bundle.css") < sheetOrder.indexOf("ui-field-align.css"));
-
-  const activatedLinks = headChildren.filter((n) => n.tagName === "LINK" && n !== trailingStaticLink);
-  assert.equal(rootEl.hasAttribute("data-companion-booting"), true);
-  for (const link of activatedLinks) link.dispatch("load");
-  for (const t of timers.filter((item) => !item.cleared && item.ms === 0)) t.fn();
-  assert.equal(rootEl.hasAttribute("data-companion-booting"), false);
-
-  const liteHeadChildren = [];
-  const liteHead = {
-    childNodes: liteHeadChildren,
-    appendChild(node) { liteHeadChildren.push(node); return node; },
-    insertBefore(node) { liteHeadChildren.push(node); return node; },
-  };
-  const liteRootAttrs = new Set(["data-companion-booting"]);
-  const liteRoot = {
-    dataset: {},
-    removeAttribute(name) { liteRootAttrs.delete(name); },
-    hasAttribute(name) { return liteRootAttrs.has(name); },
-  };
-  const liteSandbox = {
-    document: {
-      title: "",
-      documentElement: liteRoot,
-      head: liteHead,
-      body: { replaceChildren() {}, className: "" },
-      getElementById(id) { return id === "companion-full-assets" ? templateEl : null; },
-      createElement(tag) {
-        const el = makeNode(tag.toUpperCase());
-        el.appendChild = () => el;
-        return el;
-      },
-    },
-    window: {
-      AstrBotPluginPage: {
-        ready: async () => ({}),
-        apiGet: async () => ({ status: "ok", data: { enabled: true } }),
-      },
-      location: { reload() {} },
-    },
-    setTimeout() { return 1; },
-    clearTimeout() {},
-  };
-  vm.runInNewContext(gateSource, liteSandbox);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(liteHeadChildren.length, 0, "性能模式开启时不应加载任何完整样式表");
-  assert.equal(liteRoot.dataset.companionPerformance, "1");
 });
 
 test("核心工作台采用容器驱动两行结构，ui-field-align.css 不再覆盖 .wb-field-main/.wb-control", () => {
@@ -825,8 +676,8 @@ test("视觉打磨回归：语音保存条跨列、搜索弹窗按钮/底栏、�
   );
   assert.match(
     indexHtml,
-    /<div class="search-hint"><span>↑ ↓ 选择 · Enter 打开<\/span><span[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
-    "搜索底部提示应把 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
+    /<div class="search-hint"><span class="search-hint-keys">[\s\S]*?<kbd>↑<\/kbd><kbd>↓<\/kbd>\s*选择[\s\S]*?<kbd>Enter<\/kbd>\s*打开[\s\S]*?<kbd>Alt\+Enter<\/kbd>\s*直切[\s\S]*?<kbd>Tab<\/kbd>\s*切范围[\s\S]*?<\/span><span class="search-hint-esc"[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
+    "搜索底部提示应使用统一 <kbd> 键帽并将 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
   );
 
   const exprRules = parseCssRules(read("expression-config.css"));

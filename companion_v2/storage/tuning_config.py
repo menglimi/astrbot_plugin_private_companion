@@ -241,7 +241,7 @@ TUNING_FIELDS: tuple[TuningFieldSpec, ...] = (
         kind="int",
         unit="个",
         minimum=1,
-        maximum=12,
+        maximum=24,
         step=1,
         hot_reload=True,
         effect_hint="允许几个页面或群聊同时查库不排队。调大：多群并发更顺，略增内存；调小：减少机械硬盘同时寻道卡顿。",
@@ -335,7 +335,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "sidecar_cache_size_mb": 4,
         "mmap_size_mb": 0,
         "sidecar_mmap_size_mb": 0,
-        "reader_pool_size": 2,
+        "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "NORMAL",
         "write_batch_window_ms": 80,
@@ -348,7 +348,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "sidecar_cache_size_mb": 8,
         "mmap_size_mb": 128,
         "sidecar_mmap_size_mb": 32,
-        "reader_pool_size": 4,
+        "reader_pool_size": 6,
         "journal_size_limit_mb": 32,
         "synchronous": "NORMAL",
         "write_batch_window_ms": 50,
@@ -361,7 +361,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "sidecar_cache_size_mb": 32,
         "mmap_size_mb": 512,
         "sidecar_mmap_size_mb": 256,
-        "reader_pool_size": 6,
+        "reader_pool_size": 12,
         "journal_size_limit_mb": 64,
         "synchronous": "NORMAL",
         "write_batch_window_ms": 30,
@@ -374,7 +374,7 @@ _CONCRETE_BASELINES: dict[str, dict[str, Any]] = {
         "sidecar_cache_size_mb": 8,
         "mmap_size_mb": 0,
         "sidecar_mmap_size_mb": 0,
-        "reader_pool_size": 2,
+        "reader_pool_size": 4,
         "journal_size_limit_mb": 16,
         "synchronous": "FULL",
         "write_batch_window_ms": 100,
@@ -463,8 +463,7 @@ class PerformancePlan:
     def override_count(self) -> int:
         return len(self.overrides)
 
-    def to_payload(self, *, lite_page_enabled: bool = False, lite_page_effective: bool | None = None) -> dict[str, Any]:
-        effective_lite = bool(lite_page_enabled if lite_page_effective is None else lite_page_effective)
+    def to_payload(self) -> dict[str, Any]:
         selected_meta = PROFILE_META_BY_ID[self.selected_profile]
         resolved_meta = PROFILE_META_BY_ID[self.resolved_profile]
         baselines = {
@@ -486,11 +485,6 @@ class PerformancePlan:
             "profiles": [item.to_dict() for item in PROFILE_CATALOG],
             "groups": [item.to_dict() for item in TUNING_GROUPS],
             "fields": [spec.to_dict() for spec in TUNING_FIELDS],
-            "lite_page": {
-                "saved_enabled": bool(lite_page_enabled),
-                "effective_enabled": effective_lite,
-                "reload_required": bool(lite_page_enabled) != effective_lite,
-            },
         }
 
 
@@ -642,7 +636,6 @@ def _baseline_for_profile(
     if resolved == "turbo":
         if hardware.effective_memory_bytes is not None and hardware.effective_memory_bytes >= 20 * _GIB:
             baseline["mmap_size_mb"] = 1024
-        baseline["reader_pool_size"] = min(8, max(6, hardware.cpu_count // 2))
     return resolved, baseline, None
 
 

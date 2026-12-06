@@ -437,7 +437,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
     selfReviewPayload: { enabled: true },
     catalogPayload: {
       plugin_config: [
-        { path: "performance.enabled", section: "performance", section_title: "性能模式", label: "启用性能模式", type: "bool", current_value: false },
+        { path: "storage.auto_backup_enabled", section: "storage", section_title: "存储与备份", label: "启用自动备份", type: "bool", current_value: false },
       ],
     },
   });
@@ -454,7 +454,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
   assert.equal(byKey.get("host_options.poke.enabled")?.value, false);
   assert.equal(byKey.get("host_options.forward_intake.enabled")?.value, true);
   assert.equal(byKey.get("self_review.enabled")?.value, true);
-  assert.equal(byKey.get("plugin_global.performance.enabled")?.value, false);
+  assert.equal(byKey.get("plugin_global.storage.auto_backup_enabled")?.value, false);
   assert.equal(rows.length, 12);
 });
 
@@ -464,7 +464,7 @@ test("CSS polish contracts: hides native search cancel buttons, enlarges 3-tier 
   assert.match(stylesCss, /#globalSearch::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\[data-all-feature-filter\]::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\.search-dialog\{[^}]*width:min\(860px,90vw\)/);
-  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in \.22s cubic-bezier\(\.22,1,\.36,1\)/);
+  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in 150ms cubic-bezier\(\.2,\.8,\.2,1\)/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing\{pointer-events:none;animation:search-dialog-out \.16s/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]::backdrop\{[^}]*animation:search-backdrop-in/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing::backdrop\{pointer-events:none;animation:search-backdrop-out/);

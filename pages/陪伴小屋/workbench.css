@@ -458,7 +458,7 @@
 /* 面板右下角还有那间小屋子（见 shell.css 的画中画）：动作条把文字让开，
    按钮始终在左边，不会被它压住。 */
 @media (min-width:761px){
-  #homeShell[data-away="true"] .wb-actions{padding-right:calc(var(--shell-pip-w, 0px) + var(--sp-4))}
+  #homeShell[data-away="true"] .wb-actions{padding-right:calc(var(--shell-pip-avoid-w, var(--shell-pip-w, 0px)) + var(--sp-4))}
 }
 .wb-actions-note{margin-left:auto;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.7}
 
@@ -898,4 +898,36 @@
   }
   :where(.wb-field:not(:has(.wb-switch)))>.wb-field-main>.wb-control>.wb-number{justify-content:flex-start}
   :where(.wb-field:not(:has(.wb-switch)))>.wb-field-main>.wb-field-error{grid-column:1;grid-row:auto}
+}
+
+/* 零术语 3 段式微词典（这是什么 / 推荐默认值 / 什么时候需要改） */
+.wb-glossary-btn{
+  display:inline-grid;place-items:center;
+  width:18px;height:18px;margin-left:var(--sp-1);padding:0;
+  border:1px solid var(--t-line-firm);border-radius:var(--r-pill);
+  background:var(--t-surface-soft);color:var(--t-text-soft);
+  font-size:var(--fs-micro);font-weight:600;line-height:1;cursor:pointer;
+  vertical-align:middle;
+  transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease;
+}
+.wb-glossary-btn:hover,.wb-glossary-btn.is-open{
+  border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink);
+}
+.wb-glossary-btn:focus-visible{
+  outline:2px solid var(--t-focus);outline-offset:2px;
+}
+.wb-glossary-card{
+  display:flex;flex-direction:column;gap:var(--sp-1);
+  margin-top:var(--sp-2);padding:var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-accent) 32%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-accent-quiet);
+  color:var(--t-text);
+  font-size:var(--fs-micro);font-weight:400;line-height:1.55;
+  width:100%;
+}
+.wb-glossary-card strong{color:var(--t-accent-ink);font-weight:600}
+:root[data-motion="off"] .wb-glossary-btn{transition:none}
+@media (prefers-reduced-motion: reduce){
+  .wb-glossary-btn{transition:none}
 }

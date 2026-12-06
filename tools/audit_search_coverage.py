@@ -79,6 +79,65 @@ def _extract_models_page_task_kinds() -> set[str]:
     return kinds
 
 
+def verify_json_no_duplicate_keys(json_path: Path) -> list[str]:
+    """Fail if any JSON object in *json_path* declares duplicate keys."""
+    duplicates: list[str] = []
+
+    def _check_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: set[str] = set()
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in seen:
+                duplicates.append(f"Duplicate JSON key '{key}' in {json_path.name}")
+            seen.add(key)
+            out[key] = value
+        return out
+
+    json.loads(json_path.read_text(encoding="utf-8-sig"), object_pairs_hook=_check_pairs)
+    return duplicates
+
+
+def verify_index_html_search_script_order(page_dir: Path | None = None) -> tuple[list[str], list[str]]:
+    """Verify every module calling CompanionSearchRegistry.register(...) loads AFTER search-engine.js in index.html."""
+    root = page_dir or (REPO_ROOT / "pages" / "陪伴小屋")
+    index_path = root / "index.html"
+    errors: list[str] = []
+    if not index_path.is_file():
+        return [f"Missing page entry HTML: {index_path}"], []
+    html = index_path.read_text(encoding="utf-8")
+    script_tags = re.findall(r"""<script\b[^>]*\bsrc=["']([^"'?#]+\.js)(?:\?[^"']*)?["']""", html, flags=re.IGNORECASE)
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for name in script_tags:
+        if name in seen:
+            duplicates.append(name)
+        seen.add(name)
+    if duplicates:
+        errors.append(f"Duplicate <script> entries in index.html: {sorted(set(duplicates))}")
+    if "search-engine.js" not in script_tags:
+        errors.append("search-engine.js is not loaded by pages/陪伴小屋/index.html")
+        return errors, []
+    engine_idx = script_tags.index("search-engine.js")
+    registrants: list[str] = []
+    for js_file in sorted(root.glob("*.js")):
+        if js_file.name == "search-engine.js":
+            continue
+        src = js_file.read_text(encoding="utf-8")
+        if not re.search(r"""CompanionSearchRegistry\s*\??\.\s*register\s*(?:\?\.)?\s*\(""", src):
+            continue
+        registrants.append(js_file.name)
+        if js_file.name not in script_tags:
+            errors.append(f"Search registrant {js_file.name} is missing from pages/陪伴小屋/index.html")
+            continue
+        mod_idx = script_tags.index(js_file.name)
+        if mod_idx < engine_idx:
+            errors.append(
+                f"index.html script order violation: {js_file.name} (index {mod_idx}) loads BEFORE "
+                f"search-engine.js (index {engine_idx})"
+            )
+    return errors, registrants
+
+
 NODE_AUDIT_SCRIPT = r"""
 "use strict";
 const fs = require("node:fs");
@@ -96,7 +155,8 @@ function makeSandbox() {
   const dialog = { open: false, showModal(){ this.open = true; }, close(){ this.open = false; } };
   const document = {
     hidden: false,
-    body: { classList: { contains: () => false, add(){}, remove(){}, toggle(){} } },
+    head: { appendChild(){} },
+    body: { classList: { contains: () => false, add(){}, remove(){}, toggle(){} }, appendChild(){} },
     documentElement: { dataset: {} },
     addEventListener() {},
     removeEventListener() {},
@@ -167,6 +227,9 @@ function makeSandbox() {
     requestAnimationFrame: cb => cb(),
     matchMedia: windowObj.matchMedia,
     localStorage: { getItem: () => null, setItem(){}, removeItem(){} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    WeakMap,
+    WeakSet,
     URLSearchParams,
     RegExp,
     Intl,
@@ -184,7 +247,13 @@ function makeSandbox() {
   });
   ctx.window = windowObj;
   windowObj.window = windowObj;
-  for (const file of [
+  const indexHtml = readPage("index.html");
+  const lazyTplMatch = indexHtml.match(/<template\s+id=["']companion-lazy-assets["'][^>]*>([\s\S]*?)<\/template>/i);
+  const lazyScriptSet = new Set(
+    [...String(lazyTplMatch ? lazyTplMatch[1] : "").matchAll(/<script\b[^>]*\bsrc=["']([^"'?#]+\.js)(?:\?[^"']*)?["']/gi)]
+      .map(m => m[1])
+  );
+  const moduleFiles = [
     "shell.js",
     "page-guards.js",
     "search-engine.js",
@@ -195,15 +264,31 @@ function makeSandbox() {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
-  ]) {
+    "appearance-page.js",
+    "models-page.js",
+    "image-materials-page.js",
+    "maintenance-page.js",
+    "decision-page.js",
+    "role-profile-transfer.js",
+  ];
+  const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
+  const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
+  for (const file of eagerFiles) {
     vm.runInContext(readPage(file), ctx, { filename: file });
   }
+  const coldRegistrySettings = windowObj.CompanionSearchRegistry.collectSettings();
+  const coldKeySet = new Set(coldRegistrySettings.map(e => `${e.group}|${e.section}|${e.field}`));
+  for (const file of lazyFiles) {
+    vm.runInContext(readPage(file), ctx, { filename: file });
+  }
+  const warmRegistrySettings = windowObj.CompanionSearchRegistry.collectSettings();
+  const coldMissingLazy = warmRegistrySettings.filter(e => !coldKeySet.has(`${e.group}|${e.section}|${e.field}`));
   windowObj.CompanionSearchRegistry.setCatalog(catalog);
   const appSrc = readPage("app.js");
   const cutoff = appSrc.indexOf("document.addEventListener('click'");
   if (cutoff < 0) throw new Error("Could not locate event bootstrap cutoff in app.js");
   vm.runInContext(appSrc.slice(0, cutoff), ctx, { filename: "app.js" });
-  return { ctx, win: windowObj };
+  return { ctx, win: windowObj, coldCount: coldRegistrySettings.length, warmCount: warmRegistrySettings.length, coldMissingLazy };
 }
 
 function extractIds(html) {
@@ -232,7 +317,7 @@ function parseSectionMap(html, markerRegex) {
   return map;
 }
 
-const { ctx, win } = makeSandbox();
+const { ctx, win, coldCount, warmCount, coldMissingLazy } = makeSandbox();
 
 /* Blind spot 1: Render REAL cottage templates & map per-panel visible DOM containers */
 const perceptionHtml = vm.runInContext("renderPerceptionOriginal()", ctx);
@@ -261,15 +346,16 @@ const understandingHtml = vm.runInContext("renderUnderstanding()", ctx);
 const decisionPageHtml = vm.runInContext("renderDecision()", ctx);
 const learningHtml = vm.runInContext("['overview','strategy','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); }).join('\\n')", ctx);
 const actionHtml = vm.runInContext("qzoneConfigMarkup()", ctx);
-const maintenanceHtml = vm.runInContext("renderMaintenancePageOriginal()", ctx);
+const maintenanceHtml = vm.runInContext("(() => { const prev = maintenancePane; const chunks = ['', 'patrol', 'reply-diagnostics', 'delivery-audit'].map(p => { maintenancePane = p; return renderMaintenancePageOriginal(); }); maintenancePane = prev; return chunks.join('\\n'); })()", ctx);
 const appearanceHtml = vm.runInContext("renderAppearancePage()", ctx);
 const setupHtml = vm.runInContext("renderSetupPageOriginal()", ctx);
+const allFunctionsHtml = vm.runInContext("renderAllFunctionsPage()", ctx);
 const memoryHtml = vm.runInContext("(() => { memoryWorkspaceRoute = 'settings'; const h = renderMemoryPage(); memoryWorkspaceRoute = 'records'; return h; })()", ctx);
 const diaryHtml = vm.runInContext("renderViewPanel('diary')", ctx);
 const stateHtml = vm.runInContext("renderViewPanel('state')", ctx);
 const dataSubtabIds = new Map();
 const dataChunks = [];
-for (const sub of ["storage", "tuning", "backup", "migration", "port"]) {
+for (const sub of ["storage", "tuning", "backup", "migration", "port", "layers"]) {
   const html = vm.runInContext(`(() => { dataPane = ${JSON.stringify(sub)}; return renderDataOriginal(); })()`, ctx);
   dataSubtabIds.set(sub, extractIds(html));
   dataChunks.push(html);
@@ -279,7 +365,7 @@ const staticSourceText = [
   perceptionHtml, outputHtml, expressionHtml, decisionHtml, governanceHtml,
   modelsHtml, contactHtml, phoneHtml, mobileHtml, identityHtml, understandingHtml,
   decisionPageHtml, learningHtml, actionHtml, maintenanceHtml, appearanceHtml,
-  setupHtml, memoryHtml, diaryHtml, stateHtml, ...dataChunks,
+  setupHtml, allFunctionsHtml, memoryHtml, diaryHtml, stateHtml, ...dataChunks,
   readPage("decision-page.js"),
   readPage("understanding-page.js"),
   readPage("learning-page.js"),
@@ -315,6 +401,62 @@ const entries = vm.runInContext("searchableConfigEntries()", ctx);
 const searchIndex = vm.runInContext("searchIndex", ctx);
 const rankedSearchResults = q => vm.runInContext(`rankedSearchResults(${JSON.stringify(q)})`, ctx);
 const errors = [];
+
+/* Gate 1: Cold-start zero-loss gate (lazy scripts must not hide first-screen search entries) */
+if (coldMissingLazy.length > 0) {
+  errors.push(
+    `Cold-start search loss: ${coldMissingLazy.length} entries only appear after lazy scripts load: `
+    + coldMissingLazy.map(e => `${e.group}.${e.field}`).join(", ")
+  );
+}
+
+/* Gate 2b: BUILTIN_MODEL_TASKS static fallback must stay 100% synced with backend catalog.model_tasks */
+const builtinTaskKinds = new Set((win.CompanionSearchRegistry.BUILTIN_MODEL_TASKS || []).map(row => row[0]));
+const backendTaskKinds = new Set((catalog.model_tasks || []).map(t => t && t.kind).filter(Boolean));
+for (const kind of backendTaskKinds) {
+  if (!builtinTaskKinds.has(kind)) {
+    errors.push(`BUILTIN_MODEL_TASKS drift: backend task "${kind}" missing from search-engine.js BUILTIN_MODEL_TASKS`);
+  }
+}
+for (const kind of builtinTaskKinds) {
+  if (!backendTaskKinds.has(kind)) {
+    errors.push(`BUILTIN_MODEL_TASKS drift: static task "${kind}" no longer exists in backend catalog.model_tasks`);
+  }
+}
+
+/* Gate 3: pluginConfigCanonicalOwner non-orphan gate */
+const canonicalOwnedSet = new Set(entries.map(r => `${r.entry.group}\0${r.entry.field}`));
+const checkOwner = win.CompanionSearchRegistry.pluginConfigCanonicalOwner;
+for (const item of catalog.plugin_config || []) {
+  const owner = typeof checkOwner === "function" ? checkOwner(item.path) : null;
+  if (owner && !canonicalOwnedSet.has(`${owner.group}\0${owner.field}`)) {
+    errors.push(
+      `Orphan pluginConfigCanonicalOwner for "${item.path}": target ${owner.group}.${owner.field} does not exist in frontend search entries`
+    );
+  }
+}
+
+/* Gate 5: visibleWhen dependency metadata gate for reply-page.js */
+const replySrc = readPage("reply-page.js");
+const visBlockMatch = replySrc.match(/visibility:\s*\{([\s\S]*?)\n\s*\},/);
+if (visBlockMatch) {
+  const visFields = [...visBlockMatch[1].matchAll(/^\s*([a-z0-9_]+)\s*:/gm)].map(m => m[1]);
+  if (typeof win.CompanionReplyPage?.dependencyOf !== "function") {
+    errors.push("CompanionReplyPage.dependencyOf(field) missing (required for visibleWhen hidden-field penetration)");
+  } else {
+    for (const vf of visFields) {
+      const dep = win.CompanionReplyPage.dependencyOf(vf);
+      if (!dep || !Array.isArray(dep.conditions) || !dep.conditions.length || !dep.conditions.every(c => c.field && c.label && c.expectedLabel)) {
+        errors.push(`Incomplete visibleWhen dependency metadata in reply-page.js for field "${vf}"`);
+      }
+    }
+  }
+}
+
+const VALID_MODELS_TABS = new Set(["fn", "voice", "image", "search", "laya", "pricing", "quota"]);
+const VALID_MODELS_SUBS = new Set(["cfg", "pol"]);
+const VALID_MODELS_POL_MODES = new Set(["kw", "peak", "refuse"]);
+const VALID_MAINT_SUBTABS = new Set(["overview", "diagnostics", "delivery", "reply-diagnostics", "delivery-audit", "cache", "efficiency", "recent", "prompts", "system-prompts", "logs", "patrol"]);
 
 const tuningCatalogKeys = new Set((catalog.performance_tuning || []).map(item => item && item.key).filter(Boolean));
 const byField = new Set(entries.map(r => r.entry.field));
@@ -394,6 +536,18 @@ for (const r of entries) {
         if (!panelIds.has(rootId) && !reparentedImageOutputOk) {
           errors.push(`Output panel mismatch: ${loc.root} is NOT inside output-panel-${loc.outputTab} for ${g}.${field}`);
         }
+      }
+      if (loc.modelsTab && !VALID_MODELS_TABS.has(loc.modelsTab)) {
+        errors.push(`Invalid modelsTab "${loc.modelsTab}" for ${g}.${field}`);
+      }
+      if (loc.modelsSub && !VALID_MODELS_SUBS.has(loc.modelsSub)) {
+        errors.push(`Invalid modelsSub "${loc.modelsSub}" for ${g}.${field}`);
+      }
+      if (loc.modelsPolMode && !VALID_MODELS_POL_MODES.has(loc.modelsPolMode)) {
+        errors.push(`Invalid modelsPolMode "${loc.modelsPolMode}" for ${g}.${field}`);
+      }
+      if (loc.tab === "maintenance" && loc.subtab && !VALID_MAINT_SUBTABS.has(loc.subtab)) {
+        errors.push(`Invalid maintenance subtab "${loc.subtab}" for ${g}.${field}`);
       }
     } else if (loc.root.startsWith(".")) {
       const cls = loc.root.slice(1);
@@ -593,7 +747,7 @@ for (const undId of [...new Set([...understandingHtml.matchAll(/data-understandi
 for (const mTab of ["fn", "voice", "image", "search", "pricing", "quota", "laya"]) {
   if (!coveredModelsTabs.has(mTab)) errors.push(`Uncovered models sub-tab: ${mTab}`);
 }
-for (const dSub of ["storage", "tuning", "backup", "migration", "port"]) {
+for (const dSub of ["storage", "tuning", "backup", "migration", "port", "layers"]) {
   if (!coveredDataSubtabs.has(dSub)) errors.push(`Uncovered data sub-tab: ${dSub}`);
 }
 for (const gPane of ["profile", "relationship", "questionnaire", "knowledge"]) {
@@ -621,7 +775,7 @@ const probes = [
   { q: "指定主站", expectField: "quota_awareness_primary_station" },
   { q: "主站", expectField: "quota_awareness_primary_station" },
   { q: "zhuzhan", expectField: "quota_awareness_primary_station" },
-  { q: "极简", expectField: "performance.enabled" },
+  { q: "极简", expectField: "performance_tuning_profile" },
   { q: "NewAPI 地址", expectField: "service_balance.url" },
   { q: "余额管理令牌", expectField: "service_balance.api_key" },
   { q: "余额脚本", expectField: "service_balance.advanced_script" },
@@ -652,18 +806,49 @@ const probes = [
   { q: "zdjs", expectPage: "主动检视" },
   { q: "系统提示词", expectPage: "系统提示词" },
   { q: "提示词预览", expectPage: "系统提示词" },
+  /* Newly indexed 7.5.4 surfaces (#1123 private_reply_decision, maintenance subtabs, colloquial & homophone recall) */
+  { q: "私聊接话判断", expectField: "private_reply_decision_enabled" },
+  { q: "等待与静默的最低置信度", expectField: "private_reply_decision_min_confidence" },
+  { q: "回复效率与阶段观测", expectPage: "回复效率与阶段观测" },
+  { q: "运行日志", expectPage: "运行日志" },
+  { q: "缓存诊断", expectPage: "缓存诊断" },
+  { q: "设置层管理", expectPage: "设置层管理" },
+  { q: "阶段观测", expectAnyField: ["maintenance_stage_p50_latency"] },
+  { q: "模型替换策略", expectAnyField: ["models_replacement_policy"] },
+  { q: "失效模型替换", expectAnyField: ["models_stale_health_replace"] },
+  { q: "角色档案导入导出", expectAnyField: ["role_profile_import_export"] },
+  { q: "放大辅助文字", expectAnyField: ["appearance_large_text"] },
+  { q: "QQ 回复前表情", expectAnyField: ["qq_pre_reply_reaction.enabled", "qq_pre_reply_reaction.picker_mode", "qq_pre_reply_reaction.emoji_id"] },
+  { q: "声图", expectAnyField: ["image_generation_providers", "image_gen_endpoints", "trigger_mode"] },
+  { q: "语因", expectAnyField: ["voice_channel_overrides", "voice_conversion_scope", "tts_providers", "voice_enabled", "voice_trigger_mode"] },
+  { q: "防豆", expectAnyField: ["private_debounce_enabled", "private_debounce_semantic_mode", "private_debounce_min_ms"] },
+  { q: "节加日", expectAnyField: ["holiday_enabled", "holiday_country"] },
+  /* Newly merged v7.5.5 surfaces (#1142 affect/worldview, #1146 multi-slot wardrobe, #1149 ComfyUI idle VRAM free, #1153 Laya control center & sandbox, #1155 delivery audit ledger) */
+  { q: "世界观时代适配", expectField: "worldview_adaptation" },
+  { q: "内心独白声线", expectField: "persona_inner_voice_prompt" },
+  { q: "互动情绪温度", expectField: "affect_enabled" },
+  { q: "关系里程碑", expectField: "show_milestone" },
+  { q: "多槽位衣柜", expectAnyField: ["materials_daily_outfit", "materials_base_identity_ref"] },
+  { q: "ComfyUI 释放显存", expectField: "comfyui_idle_unload_seconds" },
+  { q: "Laya 控制中心", expectField: "laya_control_center" },
+  { q: "试测一句话", expectField: "laya_health_pulse_and_sandbox" },
+  { q: "投递状态审计账本", expectPage: "投递状态审计账本" },
+  { q: "投递账本", expectAnyField: ["maintenance_delivery_audit_ledger"] },
+  { q: "关闭 3D", expectField: "appearance_lite_room_3d" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);
-  const top3 = hits.slice(0, 3);
+  const top5 = hits.slice(0, probe.expectAnyField ? 5 : 3);
   const matched = probe.expectPage
-    ? top3.some(h => h.kind === "page" && h.data[0] === probe.expectPage)
-    : top3.some(h => h.kind === "setting" && h.entry.field === probe.expectField
-      && (!probe.expectRoot || h.location?.root === probe.expectRoot));
+    ? top5.some(h => h.kind === "page" && h.data[0] === probe.expectPage)
+    : probe.expectAnyField
+      ? top5.some(h => h.kind === "setting" && probe.expectAnyField.includes(h.entry.field))
+      : top5.some(h => h.kind === "setting" && h.entry.field === probe.expectField
+        && (!probe.expectRoot || h.location?.root === probe.expectRoot));
   if (!matched) {
     errors.push(
-      `Probe failed for "${probe.q}": expected ${probe.expectPage ? `page:${probe.expectPage}` : probe.expectField} in top 3, got ${JSON.stringify(
-        top3.map(h => (h.kind === "setting" ? `${h.entry.field}(${h.score})` : `page:${h.data[0]}(${h.score})`))
+      `Probe failed for "${probe.q}": expected ${probe.expectPage ? `page:${probe.expectPage}` : (probe.expectAnyField ? probe.expectAnyField.join("|") : probe.expectField)} in top ${top5.length}, got ${JSON.stringify(
+        top5.map(h => (h.kind === "setting" ? `${h.entry.field}(${h.score})` : `page:${h.data[0]}(${h.score})`))
       )}`
     );
   }
@@ -699,6 +884,9 @@ if (!guoluHits.some(h => {
 }
 
 const summary = {
+  cold_registry_count: coldCount,
+  warm_registry_count: warmCount,
+  cold_missing_lazy_count: coldMissingLazy.length,
   total_searchable_settings: entries.length,
   total_searchable_pages: searchIndex.length,
   plugin_config_count: (catalog.plugin_config || []).length,
@@ -716,6 +904,15 @@ if (errors.length) process.exit(1);
 def run_audit() -> dict[str, Any]:
     errors: list[str] = []
     catalog = build_search_catalog()
+
+    # Gate 0 (Script Load Order): Every search registrant in index.html must load after search-engine.js
+    script_order_errors, registrants = verify_index_html_search_script_order()
+    errors.extend(script_order_errors)
+
+    # Gate 4 (JSON Duplicate Keys): Reject duplicate keys in _conf_schema.json & all 4 native extension schemas
+    errors.extend(verify_json_no_duplicate_keys(CONF_SCHEMA_PATH))
+    for ext_id in ("game", "live", "reality", "together"):
+        errors.extend(verify_json_no_duplicate_keys(NATIVE_EXTENSIONS_ROOT / ext_id / "settings-schema.json"))
 
     # 1. Verify _conf_schema.json 100% visible leaf coverage & secret safety
     conf_schema = json.loads(CONF_SCHEMA_PATH.read_text(encoding="utf-8-sig"))
@@ -806,6 +1003,7 @@ def run_audit() -> dict[str, Any]:
             ext_id: len(actual_exts[ext_id]["items"]) for ext_id in expected_exts if ext_id in actual_exts
         },
         "models_page_task_count": len(models_page_kinds),
+        "index_html_search_registrants": registrants,
         "frontend": node_summary,
         "errors": errors,
     }

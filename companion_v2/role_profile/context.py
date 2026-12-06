@@ -2,6 +2,7 @@
 
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError
+from companion_v2.role_work.worldview import DEFAULT_WORLDVIEW_MODE, worldview_grounding_note
 
 from .configuration import (CONTROL_FIELDS, FIELD_DEFAULTS, FIELD_LIMITS, GROUP, RoleProfileConfigurationOwner,
                              configuration_fields, target_for, validate_values)
@@ -11,7 +12,8 @@ ADDED_PROFILE_FIELDS = frozenset({"birthday", "first_person", "emotional_style",
                                  "reaction_patterns", "voice_examples", "signature_phrases",
                                  "main_companion_subject", "expression_private_source_mode",
                                  "expression_private_source_subject_ids", "expression_private_application_mode",
-                                 "expression_private_application_subject_ids", "avatar_data_url"})
+                                 "expression_private_application_subject_ids", "worldview_adaptation",
+                                 "worldview_custom_note", "persona_inner_voice_prompt", "avatar_data_url"})
 
 
 FIELD_LABELS = {
@@ -53,6 +55,9 @@ FIELD_LABELS = {
     "network": "世界观关系网",
     "world_extra": "其他世界补充",
     "world": "世界设定补充",
+    "worldview_adaptation": "世界观时代适配",
+    "worldview_custom_note": "自定义世界观说明",
+    "persona_inner_voice_prompt": "内心独白声线",
     "main_companion_subject": "主要陪伴对象",
 }
 INSTRUCTION = """这是当前角色自身及其世界的稳定档案，帮助延续身份、性格、边界与场景；与当前人格一致地使用，空缺或含糊处保留未知。
@@ -73,8 +78,14 @@ class ConversationRoleProfileContext:
             name: snapshot.fields[f"{GROUP}.{name}"].value.strip()
             for name in FIELD_LIMITS if name not in CONTROL_FIELDS
         }
-        if not any(values.values()):
+        worldview_mode = snapshot.fields[f"{GROUP}.worldview_adaptation"].value.strip() or DEFAULT_WORLDVIEW_MODE
+        worldview_custom = snapshot.fields[f"{GROUP}.worldview_custom_note"].value.strip()
+        has_worldview = worldview_mode != DEFAULT_WORLDVIEW_MODE or bool(worldview_custom)
+        if not any(values.values()) and not has_worldview:
             return None
+        if has_worldview:
+            values["worldview_adaptation"] = worldview_mode
+            values["worldview_custom_note"] = worldview_custom
         return {
             "role_id": context.role_binding.role.subject_id,
             "revision": snapshot.revision,
@@ -102,6 +113,10 @@ class ConversationRoleProfileContext:
             for name, value in values.items()
             if name not in CONTROL_FIELDS and value.strip()
         ]
-        if not lines:
+        worldview_note = worldview_grounding_note(values, scene="general")
+        if not lines and not worldview_note:
             return ""
-        return "\n\n【角色稳定档案】\n" + INSTRUCTION + "\n" + "\n".join(lines)
+        body = "\n".join(lines)
+        if worldview_note:
+            body = f"{body}\n{worldview_note}" if body else worldview_note
+        return "\n\n【角色稳定档案】\n" + INSTRUCTION + "\n" + body

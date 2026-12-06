@@ -430,11 +430,11 @@ class CoreReplyForwardDebounceAndMainTests(unittest.IsolatedAsyncioTestCase):
         """Reproduces the 8-forward burst in 15s + user question -> 1 turn, 0 dropped cards."""
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         now = [100.0]
-        # Default policy (min=1.5s, max=4.0s, total=8.0s); forward burst scales total -> 20.0s.
+        # Default policy (min=1.2s, max=3.0s, total=10.0s); forward burst scales total -> 25.0s.
         base_policy = Policy(enabled=True, min_seconds=0.04, max_seconds=0.08, total_seconds=0.20)
         self.assertEqual(
             forward_burst_debounce_policy(Policy(), has_forwards=True).total_seconds,
-            20.0,
+            25.0,
         )
         plugin._private_debounce = PrivateDebounce(log_enabled=False)
 

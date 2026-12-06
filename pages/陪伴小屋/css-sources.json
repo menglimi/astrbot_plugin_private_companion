@@ -35,6 +35,8 @@
   "perception-subpages.css",
   "understanding-page.css",
   "setup-guide.css",
+  "quickstart-wizard.css",
+  "companion-tour.css",
   "memory-companion-hint.css",
   "migration-config-table.css",
   "backup-page.css",
@@ -53,5 +55,6 @@
   "care.css",
   "learning-policy.css",
   "auto-scroll-loader.css",
-  "brand-icon.css"
+  "brand-icon.css",
+  "delivery-audit-panel.css"
 ]

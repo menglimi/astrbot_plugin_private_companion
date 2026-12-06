@@ -1,7 +1,23 @@
 (() => {
   "use strict";
 
-  const token = decodeURIComponent(window.location.pathname.split("/")[2] || "");
+  let token = decodeURIComponent((window.location?.pathname || "").split("/")[2] || "");
+  function readQueryParams(search) {
+    if (typeof URLSearchParams === "function") return new URLSearchParams(search || "");
+    const map = new Map();
+    String(search || "").replace(/^\?/, "").split("&").forEach((part) => {
+      if (!part) return;
+      const idx = part.indexOf("=");
+      const rawKey = idx >= 0 ? part.slice(0, idx) : part;
+      const rawVal = idx >= 0 ? part.slice(idx + 1) : "";
+      try {
+        map.set(decodeURIComponent(rawKey.replace(/\+/g, " ")), decodeURIComponent(rawVal.replace(/\+/g, " ")));
+      } catch (_) {}
+    });
+    return {get: (key) => (map.has(key) ? map.get(key) : null)};
+  }
+  const queryParams = readQueryParams(window.location?.search || "");
+  const THEME_STORAGE_KEY = "companion-game-theme";
   const $ = (id) => document.getElementById(id);
   const labels = {
     tictactoe: "井字棋", gomoku: "五子棋", xiangqi: "中国象棋", pig_dice: "掷骰竞分",
@@ -9,6 +25,9 @@
   };
   const stateLabel = {active: "对局进行中", finished: "本局结束", closed: "已关闭"};
   let game = null;
+  let partnerMeta = {name: "", avatar_url: ""};
+  let activeTheme = "light";
+  let emittedFinishedKey = "";
   let timer = 0;
   let busy = false;
   let selected = null;
@@ -18,6 +37,122 @@
   let requestSequence = 0;
   let loading = false;
   let renderedSignature = "";
+
+  function sanitizePartnerName(value) {
+    if (typeof value !== "string") return "";
+    const cleaned = value.replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 24);
+    if (!cleaned || cleaned === "陪伴者") return "";
+    return cleaned;
+  }
+
+  function sanitizeAvatarUrl(value) {
+    if (typeof value !== "string") return "";
+    const cleaned = value.trim();
+    if (!cleaned || cleaned.length > 512 || /[\x00-\x1f\x7f]/.test(cleaned)) return "";
+    if ((cleaned.startsWith("/") && !cleaned.startsWith("//")) || cleaned.startsWith("data:image/")) {
+      return cleaned;
+    }
+    return "";
+  }
+
+  const queryPartnerName = sanitizePartnerName(queryParams.get("partner") || "");
+
+  function partnerName() {
+    const serverName = sanitizePartnerName(partnerMeta?.name || "");
+    if (queryPartnerName && queryPartnerName !== "伙伴") return queryPartnerName;
+    if (serverName) return serverName;
+    if (queryPartnerName) return queryPartnerName;
+    return "伙伴";
+  }
+
+  function partnerAvatarUrl() {
+    return sanitizeAvatarUrl(partnerMeta?.avatar_url || "");
+  }
+
+  function partnerMonogram(name) {
+    const chars = Array.from(String(name || "伙伴").trim());
+    return chars[0] || "伴";
+  }
+
+  function safeStorageGet(key) {
+    try {
+      return window.localStorage?.getItem(key) ?? null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function safeStorageSet(key, value) {
+    try {
+      window.localStorage?.setItem(key, String(value));
+    } catch (_) {}
+  }
+
+  function normalizeTheme(value) {
+    const raw = String(value || "").trim().toLowerCase();
+    if (["dark", "night", "walnut"].includes(raw)) return "dark";
+    if (["light", "dawn", "courtyard", "dusk"].includes(raw)) return "light";
+    return "";
+  }
+
+  function detectInitialTheme() {
+    const fromQuery = normalizeTheme(queryParams.get("theme"));
+    if (fromQuery) return fromQuery;
+    const saved = normalizeTheme(safeStorageGet(THEME_STORAGE_KEY));
+    if (saved) return saved;
+    if (typeof window.matchMedia === "function") {
+      try {
+        const dark = Boolean(window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+        const light = Boolean(window.matchMedia("(prefers-color-scheme: light)")?.matches);
+        if (dark && !light) return "dark";
+      } catch (_) {}
+    }
+    return "light";
+  }
+
+  function applyTheme(mode, {persist = false} = {}) {
+    activeTheme = mode === "dark" ? "dark" : "light";
+    const root = document.documentElement;
+    if (root?.setAttribute) {
+      root.setAttribute("data-theme", activeTheme);
+      root.setAttribute("data-companion-theme", activeTheme);
+      root.setAttribute("data-native-theme-ready", "1");
+      root.setAttribute("data-companion-theme-native", "1");
+    }
+    const metaTheme = document.querySelector?.('meta[name="theme-color"]');
+    if (metaTheme?.setAttribute) {
+      metaTheme.setAttribute("content", activeTheme === "dark" ? "#111D18" : "#F6F8F5");
+    }
+    const toggle = $("themeToggle");
+    if (toggle) {
+      const nextIsDark = activeTheme !== "dark";
+      toggle.setAttribute("aria-label", nextIsDark ? "切换深翠暗夜主题" : "切换浅色暖纸主题");
+      toggle.setAttribute("aria-pressed", String(activeTheme === "dark"));
+      toggle.replaceChildren();
+      const iconEl = node("i");
+      iconEl.setAttribute("data-lucide", nextIsDark ? "moon" : "sun");
+      iconEl.setAttribute("aria-hidden", "true");
+      toggle.append(iconEl, node("span", "", nextIsDark ? "深翠暗夜" : "浅色暖纸"));
+      paintIcons();
+    }
+    if (persist) {
+      safeStorageSet(THEME_STORAGE_KEY, activeTheme);
+    }
+  }
+
+  function initThemeAndEmbed() {
+    const embedFlag = String(queryParams.get("embed") || "").trim().toLowerCase();
+    if ((embedFlag === "1" || embedFlag === "true") && document.documentElement?.setAttribute) {
+      document.documentElement.setAttribute("data-embed", "1");
+    }
+    applyTheme(detectInitialTheme(), {persist: false});
+    const toggle = $("themeToggle");
+    if (toggle?.addEventListener) {
+      toggle.addEventListener("click", () => {
+        applyTheme(activeTheme === "dark" ? "light" : "dark", {persist: true});
+      });
+    }
+  }
   const DRAW_COLORS = [
     {hex: "#1c2420", label: "墨黑"},
     {hex: "#d9483b", label: "朱红"},
@@ -49,6 +184,7 @@
     isBusy: () => busy, getSelectedPiece: () => selectedPiece,
     clearSelectedPiece: () => { selectedPiece = null; },
     setSelectedPiece: source => { selectedPiece = source; },
+    getPartnerName: partnerName,
     sendAction, render, setNotice, refreshControls: () => renderControls(game.state || {})});
 
   function node(tag, className = "", text = "") {
@@ -58,13 +194,39 @@
     return element;
   }
 
-  function iconButton(icon, label, action, className = "") {
+  function makeIconLabelButton(icon, label, className = "") {
     const button = node("button", `control-button ${className}`.trim());
     button.type = "button";
-    button.innerHTML = `<i data-lucide="${icon}" aria-hidden="true"></i><span>${label}</span>`;
+    const iconEl = node("i");
+    iconEl.setAttribute("data-lucide", icon);
+    iconEl.setAttribute("aria-hidden", "true");
+    button.append(iconEl, node("span", "", label));
+    return button;
+  }
+
+  function iconButton(icon, label, action, className = "") {
+    const button = makeIconLabelButton(icon, label, className);
     button.disabled = busy || game?.status !== "active";
     button.addEventListener("click", () => sendAction(action));
     return button;
+  }
+
+  function fillAvatarSlot(container, name, avatarUrl) {
+    if (!container) return;
+    container.replaceChildren();
+    const fallbackGlyph = partnerMonogram(name);
+    if (avatarUrl) {
+      const img = node("img");
+      img.setAttribute("src", avatarUrl);
+      img.setAttribute("alt", name);
+      img.addEventListener("error", () => {
+        container.replaceChildren();
+        container.textContent = fallbackGlyph;
+      });
+      container.appendChild(img);
+    } else {
+      container.textContent = fallbackGlyph;
+    }
   }
 
   function paintIcons() {
@@ -200,7 +362,7 @@
     const element = node("button", "floating-piece");
     element.type = "button";
     element.dataset.pieceId = piece.piece_id;
-    element.setAttribute("aria-label", `${piece.color === human ? "你的" : "Bot 的"}棋子，可拖动`);
+    element.setAttribute("aria-label", `${piece.color === human ? "你的" : `${partnerName()}的`}棋子，可拖动`);
     element.style.left = `${((piece.column + piece.x) / size) * 100}%`;
     element.style.top = `${((piece.row + piece.y) / size) * 100}%`;
     pieceVisual(element, piece.color, kind, human);
@@ -268,7 +430,7 @@
     if (!isBoardGame || game.status !== "active") return;
     tray.append(node("div", "piece-tray-heading", "棋盒"));
     const human = state.human_mark ?? state.human_color;
-    [[human, "你的棋"], [state.bot_mark ?? state.bot_color, "Bot 的棋"]].forEach(([color, label]) => {
+    [[human, "你的棋"], [state.bot_mark ?? state.bot_color, `${partnerName()}的棋`]].forEach(([color, label]) => {
       const piece = node("button", "tray-piece");
       piece.type = "button";
       piece.setAttribute("aria-label", `${label}，点击或拖动到棋盘`);
@@ -348,30 +510,31 @@
 
   function renderSummary(state) {
     const summary = $("gameSummary");
+    const partner = partnerName();
     summary.replaceChildren();
     if (game.game_type === "tictactoe" || game.game_type === "gomoku") {
       const pair = node("div", "score-pair");
       const isGomoku = game.game_type === "gomoku";
       pair.append(scoreItem("你", isGomoku ? (state.human_color === 1 ? "黑棋" : "白棋") : "×", "player"));
-      pair.append(scoreItem("陪伴者", isGomoku ? (state.bot_color === 1 ? "黑棋" : "白棋") : "○", "bot"));
+      pair.append(scoreItem(partner, isGomoku ? (state.bot_color === 1 ? "黑棋" : "白棋") : "○", "bot"));
       const phase = game.status !== "active" ? stateLabel[game.status]
-        : (isGomoku ? gomoku.phase() : (turnIsHuman(state) ? "轮到你了" : "对方思考中"));
+        : (isGomoku ? gomoku.phase() : (turnIsHuman(state) ? "轮到你了" : `${partner}思考中`));
       summary.append(pair, node("p", "summary-line", `已落子 ${state.move_count || 0} 手 · ${phase}`));
       if (isGomoku && state.last_move) summary.append(node("p", "summary-line", `最后一手：第 ${state.last_move[0] + 1} 行，第 ${state.last_move[1] + 1} 列`));
     } else if (game.game_type === "pig_dice") {
       const pair = node("div", "score-pair");
-      pair.append(scoreItem("你", state.human_score, "player"), scoreItem("陪伴者", state.bot_score, "bot"));
+      pair.append(scoreItem("你", state.human_score, "player"), scoreItem(partner, state.bot_score, "bot"));
       summary.append(pair, node("p", "summary-line", `当前回合 ${state.turn_total} 分 · ${state.target_score} 分获胜`));
     } else if (game.game_type === "blackjack") {
       const hand = state.hands?.["1"];
       const pair = node("div", "score-pair");
-      pair.append(scoreItem("你的点数", hand?.value ?? 0, "player"), scoreItem("庄家点数", state.dealer_total ?? 0, "bot"));
-      summary.append(pair, node("p", "summary-line", state.dealer_hidden ? "庄家底牌暂时盖住" : (state.phase === "dealer_turn" ? "庄家正在补牌" : "无下注单人对局")));
+      pair.append(scoreItem("你的点数", hand?.value ?? 0, "player"), scoreItem(`${partner}点数`, state.dealer_total ?? 0, "bot"));
+      summary.append(pair, node("p", "summary-line", state.dealer_hidden ? `${partner}底牌暂时盖住` : (state.phase === "dealer_turn" ? `${partner}正在补牌` : "无下注单人对局")));
     } else if (game.game_type === "xiangqi") {
       const pair = node("div", "score-pair");
       pair.append(scoreItem("你执", state.human_side === "red" ? "红" : "黑", "player"), scoreItem("已走", state.move_count || 0, "bot"));
       summary.append(pair, node("p", "summary-line", game.status === "active"
-        ? (turnIsHuman(state) ? "轮到你落子" : "对方正在应手") : stateLabel[game.status]));
+        ? (turnIsHuman(state) ? "轮到你落子" : `${partner}正在应手`) : stateLabel[game.status]));
     } else if (game.game_type === "turtle_soup") {
       const pair = node("div", "score-pair");
       pair.append(scoreItem("已提问", state.question_count || 0, "player"), scoreItem("已发现", `${state.discovered_fact_count || 0}/${state.key_fact_count || 0}`, "bot"));
@@ -387,7 +550,7 @@
       const result = game.game_type === "draw_guess"
         ? (game.outcome === "player" ? "合作猜中了" : (state.timed_out ? "作画超时，本轮未猜中" : "本轮未猜中"))
         : isPuzzle ? (game.outcome === "player" ? "你解答成功了" : "本局未解答成功")
-          : ({player: "你赢了", bot: "陪伴者赢了", draw: "本局平局"}[game.outcome] || "本局结束");
+          : ({player: "你赢了", bot: `${partner}赢了`, draw: "本局平局"}[game.outcome] || "本局结束");
       summary.append(node("p", "summary-line game-outcome", result));
     }
   }
@@ -404,7 +567,7 @@
   function renderBlackjack(state) {
     const table = node("div", "blackjack-table");
     const dealer = node("div", "hand-zone");
-    dealer.append(node("span", "hand-label", `庄家${state.dealer_hidden ? " · 暗牌" : ` · ${state.dealer_total} 点`}`));
+    dealer.append(node("span", "hand-label", `庄家（${partnerName()}）${state.dealer_hidden ? " · 暗牌" : ` · ${state.dealer_total} 点`}`));
     const dealerCards = node("div", "cards");
     (state.dealer_cards || []).forEach((card) => dealerCards.append(cardMarkup(card)));
     if (state.dealer_hidden) dealerCards.append(node("div", "playing-card", "?"));
@@ -511,7 +674,7 @@
   async function submitBotDrawGuess() {
     if (busy || game?.status !== "active") return;
     if (!drawState.strokes.length) {
-      setNotice("请先在画布上画几笔，再让陪伴者猜", true);
+      setNotice(`请先在画布上画几笔，再让${partnerName()}猜`, true);
       return;
     }
     if (drawState.activeStroke) {
@@ -546,7 +709,7 @@
     entriesPanel.appendChild(node("h2", "", "提示与推理记录"));
     const entries = Array.isArray(state.entries) ? state.entries : [];
     if (!entries.length) {
-      entriesPanel.appendChild(node("p", "summary-line", "还没有提示或提问记录；可点击下方获取提示，或在聊天中向陪伴者提问。"));
+      entriesPanel.appendChild(node("p", "summary-line", `还没有提示或提问记录；可点击下方获取提示，或在聊天中向${partnerName()}提问。`));
     } else {
       const list = node("ol", "soup-entry-list");
       const kindLabels = {hint: "提示", question: "提问", answer: "完整推理", reverse: "反猜回合"};
@@ -590,10 +753,11 @@
       promptCard.appendChild(promptMain);
     } else if (!isGuesser) {
       const wordText = state.answer ? (drawState.wordHidden ? "已隐藏（点击右侧显示）" : state.answer) : "题词加载中";
+      const partner = partnerName();
       promptMain.append(
         node("span", "eyebrow", "本题题词（仅作画方可见）"),
         node("div", "draw-prompt-word", wordText),
-        node("p", "draw-prompt-note", "陪伴者看不到题词，请作画后点击「让陪伴者猜」或在聊天中发送画作。"),
+        node("p", "draw-prompt-note", `${partner}看不到题词，请作画后点击「让${partner}猜」或在聊天中发送画作。`),
       );
       promptCard.appendChild(promptMain);
       const toggle = node("button", "control-button", drawState.wordHidden ? "显示题词" : "隐藏题词");
@@ -691,9 +855,10 @@
 
     const guesses = Array.isArray(state.guesses) ? state.guesses : [];
     const guessBox = node("section", "draw-guesses");
-    guessBox.appendChild(node("h2", "", isGuesser ? "猜测记录" : "陪伴者的猜测"));
+    const partner = partnerName();
+    guessBox.appendChild(node("h2", "", isGuesser ? "猜测记录" : `${partner}的猜测`));
     if (!guesses.length) {
-      guessBox.appendChild(node("p", "summary-line", isGuesser ? "还没有猜测" : "陪伴者还没有猜，画好后可点击下方「让陪伴者猜」"));
+      guessBox.appendChild(node("p", "summary-line", isGuesser ? "还没有猜测" : `${partner}还没有猜，画好后可点击下方「让${partner}猜」`));
     } else {
       const list = node("ul", "draw-guess-list");
       guesses.forEach((item, index) => {
@@ -720,7 +885,7 @@
     } else if (game.game_type === "pig_dice") {
       const dice = node("div", "dice-layout");
       const face = state.last_roll?.final ?? state.last_roll ?? "·";
-      dice.append(node("div", "die", String(face)), node("p", "summary-line", `本回合 ${state.turn_total || 0} 分 · ${state.turn === "human" ? "轮到你" : "对方掷骰中"}`));
+      dice.append(node("div", "die", String(face)), node("p", "summary-line", `本回合 ${state.turn_total || 0} 分 · ${state.turn === "human" ? "轮到你" : `${partnerName()}掷骰中`}`));
       host.appendChild(dice);
     } else if (game.game_type === "blackjack") {
       renderBlackjack(state);
@@ -765,9 +930,8 @@
           input.addEventListener("input", () => {
             drawState.guessDraft = input.value;
           });
-          const button = node("button", "control-button primary");
+          const button = makeIconLabelButton("send", "提交猜测", "primary");
           button.type = "submit";
-          button.innerHTML = '<i data-lucide="send" aria-hidden="true"></i><span>提交猜测</span>';
           button.disabled = busy;
           form.append(input, button);
           form.addEventListener("submit", (event) => {
@@ -783,9 +947,7 @@
           undoBtn.disabled = busy || drawState.syncing || !hasStrokes;
           const clearBtn = iconButton("trash-2", "清空画布", {action: "clear"});
           clearBtn.disabled = busy || drawState.syncing || !hasStrokes;
-          const guessBtn = node("button", "control-button primary");
-          guessBtn.type = "button";
-          guessBtn.innerHTML = '<i data-lucide="sparkles" aria-hidden="true"></i><span>让陪伴者猜</span>';
+          const guessBtn = makeIconLabelButton("sparkles", `让${partnerName()}猜`, "primary");
           guessBtn.disabled = busy || drawState.syncing || !hasStrokes;
           guessBtn.addEventListener("click", () => { void submitBotDrawGuess(); });
           controls.append(undoBtn, clearBtn, guessBtn);
@@ -793,7 +955,7 @@
         controls.append(iconButton("flag", "放弃本局", {action: "give_up"}, "warm"));
       } else if (game.game_type === "xiangqi") {
         const sideLabel = state.human_side === "black" ? "黑方" : "红方";
-        const hint = !turnIsHuman(state) ? "对方思考中，请稍候"
+        const hint = !turnIsHuman(state) ? `${partnerName()}思考中，请稍候`
           : (selected ? "选择要移动到的位置" : `点击${sideLabel}棋子开始选择`);
         controls.append(node("p", "summary-line", hint));
       }
@@ -807,6 +969,7 @@
 
   function renderHistory() {
     const list = $("gameHistory");
+    const partner = partnerName();
     list.replaceChildren();
     if (game.game_type === "turtle_soup" && Array.isArray(game.state?.entries)) {
       const entries = game.state.entries;
@@ -833,15 +996,15 @@
       let actor = `第 ${events.length - index} 手`;
       if (Array.isArray(event)) {
         if (["tictactoe", "gomoku"].includes(game.game_type)) {
-          actor = event[2] === (game.state.human_mark ?? game.state.human_color) ? "你" : "陪伴者";
+          actor = event[2] === (game.state.human_mark ?? game.state.human_color) ? "你" : partner;
           action = `第 ${event[0] + 1} 行，第 ${event[1] + 1} 列`;
         } else {
-          actor = event[0] === "human" ? "你" : "陪伴者";
+          actor = event[0] === "human" ? "你" : partner;
           action = event[1] === "cup_roll" ? `骰盅 ${event[2]?.[0]} → ${event[2]?.[1]}`
             : event[1] === "roll" ? `掷出 ${event[2]}` : event[1] === "hold" ? "存分" : String(event[1]);
         }
       } else if (event && typeof event === "object") {
-        actor = event.guess ? (game.state?.viewer_role === "guesser" ? "你" : "陪伴者") : (event.action || "进展");
+        actor = event.guess ? (game.state?.viewer_role === "guesser" ? "你" : partner) : (event.action || "进展");
         action = event.guess ? `${event.guess}${event.correct ? " · 命中" : " · 未命中"}`
           : (event.question || event.answer || event.action || "进展");
       } else if (typeof event === "string") {
@@ -858,6 +1021,219 @@
     if (!events.length) list.append(node("li", "", "等待第一步"));
   }
 
+  function resolveWinner(currentGame) {
+    const structured = currentGame?.result && typeof currentGame.result === "object" ? currentGame.result : null;
+    if (structured?.winner && ["user", "companion", "draw"].includes(structured.winner)) {
+      return structured.winner;
+    }
+    return {player: "user", bot: "companion", draw: "draw"}[currentGame?.outcome] || "";
+  }
+
+  function companionReactionLine(currentGame, winner, partner) {
+    const seed = String(currentGame?.game_id || currentGame?.game_type || "round");
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) hash = ((hash * 31) + seed.charCodeAt(i)) >>> 0;
+    const isCoop = ["turtle_soup", "draw_guess"].includes(currentGame?.game_type);
+    const pool = isCoop
+      ? (winner === "user"
+        ? [`${partner}：默契满分！我们配合得太棒了，再来一轮？`, `${partner}：一下子就对上电波啦，继续下一题吧～`]
+        : [`${partner}：差一点点就猜中啦，下一轮一定更有默契！`, `${partner}：这题挺有意思的，要不要换一题再来？`])
+      : winner === "user"
+        ? [`${partner}：这一局下得真漂亮，下局我要认真反击啦～`, `${partner}：被你稳稳拿捏住啦！要不要再来一局？`]
+        : winner === "companion"
+          ? [`${partner}：险胜一筹～刚刚那步好惊险，要不要复仇一局？`, `${partner}：这局归我啦！随时欢迎你再来挑战～`]
+          : [`${partner}：棋逢对手难分高下，再来一局分个胜负吧？`, `${partner}：势均力敌的一局！要不要再战一盘？`];
+    return pool[hash % pool.length];
+  }
+
+  function formatFinishedSummary(currentGame, winner, partner) {
+    const label = labels[currentGame?.game_type] || "对局";
+    if (currentGame?.game_type === "draw_guess") {
+      return winner === "user" ? "你画我猜结束：合作猜中"
+        : (currentGame?.state?.timed_out ? "你画我猜结束：作画超时，本轮未猜中" : "你画我猜结束：本轮未猜中");
+    }
+    if (currentGame?.game_type === "turtle_soup") {
+      return winner === "user" ? "海龟汤结束：成功解开汤底" : "海龟汤结束：汤底已揭晓";
+    }
+    if (winner === "user") return `${label}结束：你赢了`;
+    if (winner === "companion") return `${label}结束：${partner}赢了`;
+    return `${label}结束：双方平局`;
+  }
+
+  function renderCompanionPresence(state) {
+    const pill = $("companionPresence");
+    if (!pill) return;
+    const partner = partnerName();
+    pill.hidden = false;
+    const thinking = game.status === "active" && (
+      busy
+      || (game.game_type === "blackjack" ? state.phase === "dealer_turn" : !turnIsHuman(state))
+    );
+    pill.dataset.thinking = String(thinking);
+    fillAvatarSlot($("companionAvatar"), partner, partnerAvatarUrl());
+    const textEl = $("companionStatusText");
+    if (textEl) {
+      if (game.status === "finished") {
+        textEl.textContent = `与${partner}本局结束`;
+      } else if (game.status === "closed") {
+        textEl.textContent = `已结束与${partner}的对局`;
+      } else if (thinking) {
+        const verb = game.game_type === "draw_guess" ? "正在看画"
+          : game.game_type === "pig_dice" ? "正在掷骰"
+            : game.game_type === "blackjack" ? "正在补牌" : "思考中";
+        textEl.textContent = `${partner}${verb}`;
+      } else {
+        textEl.textContent = `与${partner}对弈中`;
+      }
+    }
+    const dots = $("companionThinkingDots");
+    if (dots) dots.hidden = !thinking;
+  }
+
+  function renderResultBanner(state) {
+    const banner = $("resultBanner");
+    if (!banner) return;
+    banner.replaceChildren();
+    if (game.status !== "finished" && game.status !== "closed") {
+      banner.hidden = true;
+      return;
+    }
+    const partner = partnerName();
+    const winner = game.status === "finished" ? (resolveWinner(game) || "draw") : "draw";
+    banner.hidden = false;
+    banner.dataset.winner = winner;
+
+    const main = node("div", "result-banner-main");
+    const avatar = node("span", "result-banner-avatar");
+    avatar.setAttribute("aria-hidden", "true");
+    fillAvatarSlot(avatar, partner, partnerAvatarUrl());
+
+    const copy = node("div", "result-banner-copy");
+    let headline = "本局已结束";
+    let reaction = `${partner}：随时可以再开一局呀～`;
+    if (game.status === "finished") {
+      if (game.game_type === "draw_guess") {
+        headline = winner === "user" ? "✨ 合作猜中啦！" : (state.timed_out ? "⏰ 作画超时，本轮未猜中" : "🎨 本轮未猜中");
+      } else if (game.game_type === "turtle_soup") {
+        headline = winner === "user" ? "🔍 你解开汤底了！" : "🍲 本局汤底已揭晓";
+      } else {
+        headline = winner === "user" ? "🎉 你赢了这一局"
+          : winner === "companion" ? `🌿 ${partner}赢了这一局` : "🤝 棋逢对手，本局平局";
+      }
+      reaction = companionReactionLine(game, winner, partner);
+    }
+    copy.append(node("h2", "result-banner-title", headline), node("p", "result-banner-reaction", reaction));
+    main.append(avatar, copy);
+
+    const actions = node("div", "result-banner-actions");
+    const rematchBtn = makeIconLabelButton("rotate-ccw", "🔄 再来一局", "primary rematch-button");
+    rematchBtn.id = "rematchButton";
+    rematchBtn.dataset.action = "rematch";
+    rematchBtn.dataset.focusKey = "game-rematch";
+    rematchBtn.disabled = busy;
+    rematchBtn.addEventListener("click", () => { void requestRematch(); });
+    actions.appendChild(rematchBtn);
+
+    banner.append(main, actions);
+    paintIcons();
+  }
+
+  function emitMatchFinishedIfNeeded() {
+    if (!game || game.status !== "finished") return;
+    const winner = resolveWinner(game);
+    if (!winner) return;
+    const structured = game.result && typeof game.result === "object" ? game.result : null;
+    const gameId = String(structured?.game_id || game.game_id || "");
+    const roomId = String(structured?.room_id || gameId || token || "");
+    const dedupKey = `${gameId || token}:${game.game_type}:${winner}`;
+    if (emittedFinishedKey === dedupKey) return;
+    emittedFinishedKey = dedupKey;
+    const partner = partnerName();
+    const summary = formatFinishedSummary(game, winner, partner);
+    const payload = {
+      type: "companion_game_finished",
+      game_id: gameId,
+      room_id: roomId,
+      game_type: String(structured?.game_type || game.game_type || ""),
+      winner,
+      summary,
+      finished_at: typeof structured?.finished_at === "number" ? structured.finished_at : Math.floor(Date.now() / 1000),
+    };
+    try {
+      if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage(payload, "*");
+      }
+    } catch (_) {}
+    try {
+      if (window.CompanionBridge && typeof window.CompanionBridge.onGameFinished === "function") {
+        window.CompanionBridge.onGameFinished(payload.winner, payload.summary);
+      }
+    } catch (_) {}
+    try {
+      if (typeof window.CustomEvent === "function" && typeof window.dispatchEvent === "function") {
+        window.dispatchEvent(new window.CustomEvent("companion_game_finished", {detail: payload}));
+      }
+    } catch (_) {}
+  }
+
+  async function requestRematch() {
+    if (busy || !token) return;
+    gomoku.clearPending();
+    selected = null;
+    selectedPiece = null;
+    busy = true;
+    requestSequence += 1;
+    render({force: true});
+    try {
+      const result = await fetchJSON(`/api/native/${encodeURIComponent(token)}/rematch`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({}),
+      });
+      if (result.ticket && typeof result.ticket === "string") {
+        token = result.ticket;
+        try {
+          const search = window.location?.search || "";
+          window.history?.replaceState?.(null, "", `/native/${encodeURIComponent(token)}${search}`);
+        } catch (_) {}
+      }
+      game = result.game;
+      if (result.partner && typeof result.partner === "object") partnerMeta = result.partner;
+      emittedFinishedKey = "";
+      drawState.strokes = [];
+      drawState.revision = -1;
+      drawState.dirty = false;
+      drawState.activeStroke = null;
+      drawState.guessDraft = "";
+      drawState.gameId = String(game?.game_id || "");
+      setNotice("已开启新一局！");
+      const rematchPayload = {
+        type: "companion_game_rematch",
+        game_id: String(game?.game_id || ""),
+        room_id: String(game?.game_id || ""),
+        previous_game_id: String(result.previous_game_id || ""),
+        game_type: String(game?.game_type || ""),
+        room_url: String(result.room_url || ""),
+      };
+      try {
+        if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+          window.parent.postMessage(rematchPayload, "*");
+        }
+      } catch (_) {}
+      try {
+        if (window.CompanionBridge && typeof window.CompanionBridge.onGameRematch === "function") {
+          window.CompanionBridge.onGameRematch(rematchPayload.game_id, rematchPayload.room_url);
+        }
+      } catch (_) {}
+    } catch (error) {
+      setNotice(errorMessage(error, "开启新一局失败，请稍后重试"), true);
+      await load({quiet: true, recovery: true});
+    } finally {
+      busy = false;
+      render({force: true});
+    }
+  }
+
   function render({force = true} = {}) {
     if (!game) return;
     if (game.game_type === "draw_guess") {
@@ -867,7 +1243,10 @@
       }
       drawState.gameId = currentId;
     }
-    const signature = JSON.stringify([game, busy, selected, game.game_type === "gomoku" ? null : selectedPiece]);
+    const signature = JSON.stringify([
+      game, busy, selected, game.game_type === "gomoku" ? null : selectedPiece,
+      partnerName(), partnerAvatarUrl(),
+    ]);
     if (!force && signature === renderedSignature) return;
     renderedSignature = signature;
     const activeEl = document.activeElement;
@@ -878,6 +1257,8 @@
     $("gameTitle").textContent = label;
     $("gameCode").textContent = game.game_type === "gomoku" ? "15 × 15 · 黑棋先行 · 无禁手" : "一起玩 · 游戏房间";
     $("roundState").textContent = stateLabel[game.status] || game.status;
+    renderCompanionPresence(game.state || {});
+    renderResultBanner(game.state || {});
     if (game.game_type === "gomoku") {
       gomoku.renderToolbar(game.state || {});
       $("roundState").textContent = game.status === "active" ? gomoku.phase() : (stateLabel[game.status] || game.status);
@@ -886,6 +1267,7 @@
     renderPieceTray(game.state || {});
     renderControls(game.state || {});
     renderHistory();
+    emitMatchFinishedIfNeeded();
     if (focusKey) {
       const restored = document.querySelector?.(`[data-focus-key="${focusKey}"]`);
       if (restored) {
@@ -907,21 +1289,26 @@
     return result.data ?? result;
   }
 
-  const errors = {
-    game_illegal_move: "这一步未落下，棋盘已同步，请重新选择空位",
-    game_target_occupied: "这个交叉点已有棋子，请选择空位",
-    game_web_link_expired: "对局链接已失效，请在聊天中重新打开房间",
-    game_not_found: "这局已不可用，请在聊天中打开当前房间",
-    game_not_active: "本局已结束，棋盘已同步",
-    game_not_found_in_scope: "这局已不可用，请在聊天中打开当前房间",
-    game_drawer_only: "只有作画方可以操作画布",
-    game_guesser_only: "只有猜测方可以提交猜词",
-    game_drawing_empty: "请先在画布上画几笔，再让陪伴者猜",
-    game_vision_unavailable: "当前未配置视觉模型，可将画作发到聊天让陪伴者猜",
-    invalid_game_arguments: "操作参数未被接受，请同步棋盘后重试",
-  };
-  const errorMessage = (error, fallback) => errors[error.message]
-    || (/[\u3400-\u9fff]/.test(error.message || "") ? error.message : fallback);
+  function errorMessage(error, fallback) {
+    const partner = partnerName();
+    const errors = {
+      game_illegal_move: "这一步未落下，棋盘已同步，请重新选择空位",
+      game_target_occupied: "这个交叉点已有棋子，请选择空位",
+      game_web_link_expired: "对局链接已失效，请在聊天中重新打开房间",
+      game_not_found: "这局已不可用，请在聊天中打开当前房间",
+      game_not_active: "本局已结束，棋盘已同步",
+      game_still_active: "当前对局仍在进行中，结束后即可再来一局",
+      game_not_found_in_scope: "这局已不可用，请在聊天中打开当前房间",
+      game_drawer_only: "只有作画方可以操作画布",
+      game_guesser_only: "只有猜测方可以提交猜词",
+      game_drawing_empty: `请先在画布上画几笔，再让${partner}猜`,
+      game_vision_unavailable: `当前未配置视觉模型，可将画作发到聊天让${partner}猜`,
+      game_xiangqi_engine_unavailable: "中国象棋引擎暂未就绪，请检查 Pikafish 设置",
+      invalid_game_arguments: "操作参数未被接受，请同步棋盘后重试",
+    };
+    return errors[error.message]
+      || (/[\u3400-\u9fff]/.test(error.message || "") ? error.message : fallback);
+  }
 
   async function load({quiet = true, recovery = false} = {}) {
     if (loading || dragState || drawState.activeStroke || drawState.syncing || drawState.dirty
@@ -933,6 +1320,7 @@
       if (sequence !== requestSequence || dragState || drawState.activeStroke
           || drawState.syncing || drawState.dirty || gomoku.isInteracting()) return;
       game = result.game;
+      if (result.partner && typeof result.partner === "object") partnerMeta = result.partner;
       $("connectionBadge").dataset.state = "online";
       $("connectionBadge").querySelector("span").textContent = "实时同步";
       render({force: false});
@@ -961,6 +1349,7 @@
         body: JSON.stringify(payload),
       });
       game = result.game;
+      if (result.partner && typeof result.partner === "object") partnerMeta = result.partner;
       if (game?.game_type === "draw_guess") {
         if (["undo", "clear"].includes(payload?.action)) {
           drawState.dirty = false;
@@ -980,6 +1369,7 @@
     }
   }
 
+  initThemeAndEmbed();
   if (!token) {
     setNotice("对局链接无效", true);
   } else {

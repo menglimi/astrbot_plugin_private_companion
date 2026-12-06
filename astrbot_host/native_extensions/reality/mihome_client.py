@@ -21,6 +21,7 @@ from urllib import parse
 import requests
 
 from astrbot.api import logger
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job, run_subprocess_in_host_job
 
 # mijiaAPI 4.1.3 的 DEBUG 日志会输出请求体与认证数据。必须在导入并创建
 # 任何上游实例前抑制，避免 DID、动作文本及登录令牌进入 AstrBot 日志。
@@ -702,7 +703,7 @@ class MiHomeClient:
                 prefix=".spec-",
                 dir=cache_dir,
             ) as temp_dir:
-                completed = subprocess.run(
+                completed = run_subprocess_in_host_job(
                     [
                         sys.executable,
                         "-I",
@@ -1179,6 +1180,7 @@ class MiHomeClient:
                     stderr=asyncio.subprocess.STDOUT,
                     env=self._worker_environment(),
                 )
+                attach_process_to_host_job(proc)
                 self._login_process = proc
                 if proc.stdout is None:
                     raise MiHomeClientError("Stdout 管道损坏")

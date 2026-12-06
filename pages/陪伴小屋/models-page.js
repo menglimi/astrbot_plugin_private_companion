@@ -17,7 +17,7 @@ window.CompanionModelsPage = (() => {
       ["conversation.poke_reply", "戳一戳回复", "收到戳一戳时生成简短自然的回应"],
       ["conversation.context_image_caption", "图片摘要", "为已授权的历史图片提取可见内容"],
       ["conversation.image_narration", "当前图片转述", "为本轮已授权图片生成简短文字描述"],
-      ["conversation.video_narration", "原生视频转述", "将原视频或压缩视频交给原生视频（如 Gemini）或 OpenAI 兼容视觉中转模型理解；支持主备降级与外置插件避让"]]],
+      ["conversation.video_narration", "原生视频转述", "可选任务：无视频模型时留空自动跳过，不影响日常聊天与测试。将原视频或压缩视频交给原生视频（如 Gemini）或 OpenAI 兼容视觉中转模型理解；支持主备降级与外置插件避让"]]],
     ["感知", [["screen.interpretation", "屏幕解读", "分析已授权截图与摄像头单帧，需要支持图片的模型"],
       ["conversation.image_review", "图片审核", "检查群聊成图的可见内容"],
       ["reality.text", "现实提醒文案", "现实提醒、唤醒回执和短回复的文字生成"]]],
@@ -58,9 +58,12 @@ window.CompanionModelsPage = (() => {
     model_image_store_failed: "生图开关保存失败，请检查插件数据目录权限。",
     model_image_output_unavailable: "生图扩展尚未提供配置接口。", model_image_output_conflict: "生图配置已在其他页面更新，请重新读取后再保存。",
     model_image_output_busy: "当前有生图任务正在执行，请稍后保存。", model_image_output_invalid: "生图配置未通过校验，请检查模型、地址、参数与优先级。",
+    model_image_output_idle_unload_invalid: "ComfyUI 空闲自动释放显存等待秒数仅支持 0（关闭）或 60–3600 秒的整数，请调整后再保存。",
     model_image_output_unconfigured: "还没有可用的生图模型：先添加并启用一个在线模型，或配置 ComfyUI / SD WebUI，再打开总开关。",
     model_image_output_store_failed: "配置已读取，但写不回插件数据目录。请检查目录权限或被其它程序占用后重试。",
     model_image_output_failed: "生图模型配置读取或保存失败。",
+    staging_session_still_stopping: "V2 当前会话仍在停止，请稍等片刻后再重连。",
+    staging_native_reconnect_failed: "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     model_request_invalid: "请求未通过校验，请刷新后重试。",
     staging_profile_conflict: "当前角色映射已变化，请在账号与会话重新读取。",
     tts_provider_invalid: "语音服务配置未通过校验，请核对必填项。", tts_provider_missing: "语音服务不存在，请刷新列表。",
@@ -3104,11 +3107,39 @@ window.CompanionModelsPage = (() => {
     if (l.logsUnavailable) return '<p class="model-laya-history-empty">当前群聊的近期决策记录暂不能按会话汇总；全局 Laya 配置仍可在此管理。</p>';
     if (!events.length) return '<p class="model-laya-history-empty">暂无 Laya 调用记录。</p>';
     const labels = {ok: "成功", skipped: "跳过", failed: "失败"},
-      sources = {conversation: "实际对话", dashboard_preview: "页面预览", probe: "连接测试",
-        role_intervention: "角色维护路由", private_debounce: "私聊补话判断",
-        harassment_guard: "防骚扰语义分诊", image_review_gate: "图片多模态预审",
-        proactive_judge_prescreen: "主动消息快筛", qq_pre_reply_reaction: "QQ 预回应选表情",
-        private_closing: "私聊自然收尾", followup_guard: "追发语义判断", group_repeat: "群复读玩梗判断"};
+      sources = {
+        conversation: "实际对话",
+        dashboard_preview: "页面预览",
+        probe: "连接测试",
+        dry_run: "试测沙盒",
+        role_intervention: "角色维护路由",
+        private_debounce: "私聊补话判断",
+        harassment_guard: "防骚扰语义分诊",
+        harassment_triage: "防骚扰边界语义分诊",
+        image_review_gate: "图片多模态预审",
+        proactive_judge_prescreen: "主动开场预筛",
+        proactive_cadence: "主动联系节奏",
+        qq_pre_reply_reaction: "QQ 预回应选表情",
+        private_closing: "私聊自然收尾",
+        followup_guard: "追发语义判断",
+        group_repeat: "群复读玩梗判断",
+        group_admission: "群聊准入复核",
+        group_wakeup_review: "群聊提问与兴趣复核",
+        expression_style_preseal: "表达风格预判",
+        passive_cadence: "日常防单调节奏",
+        multimodal_gate: "多模态触发门控",
+        state_background_gate: "后台状态与日记预筛",
+        qzone_gate: "QQ 空间动态分流",
+        poke: "戳一戳智能决策",
+        poke_decision: "戳一戳智能决策",
+        poke_action: "戳一戳动作选择",
+        poke_context_gate: "戳一戳语境门控",
+        turn_intent_bundle: "单次意图汇总加速",
+        recall_gate: "记忆召回门控",
+        "memory_companion.recall_gate": "记忆召回门控（外部记忆插件）",
+        external_plugin: "跨插件语义总线",
+        laya_gate: "通用 Laya 门控",
+      };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map(event => {
       const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
@@ -3120,7 +3151,7 @@ window.CompanionModelsPage = (() => {
       const diagnostics = hasDiagnostics
         ? `<div class="model-laya-diagnostics">${diagnostic("模型输入 · state 与分类问题", event.request, "未记录请求")}${diagnostic("模型原始响应", event.response, "未收到模型响应")}${diagnostic("处理结果 · 合同解析、范围修正与实际应用", event.processing, "未记录处理过程")}</div>`
         : '<small>该记录生成于详细诊断字段启用前。</small>';
-      const sourceLabel = sources[event.source] || event.source || "未知来源";
+      const sourceLabel = sources[event.source] || window.CompanionLayaControlCenter?.sourceLabel?.(event.source) || event.source || "未知来源";
       const scopeLabel = layaScopeLabel(event);
       const metaParts = [scopeLabel, scopeLabel === sourceLabel ? "" : sourceLabel, event.mode].filter(Boolean);
       const action = event.decision && typeof event.decision === "object" && event.decision.action ? String(event.decision.action) : "";
@@ -3247,7 +3278,15 @@ window.CompanionModelsPage = (() => {
             <button type="button" class="button small" data-laya-refresh ${disabled ? "disabled" : ""}>刷新</button>
           </div>
         </div>
-        <div class="model-kpis model-laya-kpis">${kpi(!l.data.enabled ? "未启用" : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热" : "已启用", "运行状态", l.data.enabled ? "g" : "a")}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
+        <div class="model-kpis model-laya-kpis">${kpi(
+          !l.data.enabled ? "未启用"
+            : l.data.breaker?.state === "open" ? "熔断冷却中"
+            : l.data.endpoint_configured === false ? "未就绪 · 待配置"
+            : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热"
+            : "已启用",
+          "运行状态",
+          l.data.enabled && l.data.breaker?.state !== "open" && l.data.endpoint_configured !== false ? "g" : "a"
+        )}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
         ${window.CompanionLayaControlCenter?.jumpBannerMarkup?.({
           text: "此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」",
           cta: "前往控制中心 ›",
@@ -3278,7 +3317,11 @@ window.CompanionModelsPage = (() => {
           <div class="model-laya-decision-grid">${LAYA_DECISION_FIELDS.map(([key, label, hint]) => `<label class="model-laya-option"><span><strong>${label}</strong><small>${hint}</small></span><span class="model-switch"><input type="checkbox" data-laya-decision="${key}" ${l.draft.decision_fields[key] ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></label>`).join("")}</div>
         </section>
         <div class="model-editor-actions"><button type="button" class="button primary" data-laya-save ${!dirty || disabled || l.stale ? "disabled" : ""}>保存 Laya 配置</button><button type="button" class="button" data-laya-test ${disabled || gpuUnavailable ? "disabled" : ""}>${mode === "local" && installed && !l.data.model_cache_ready ? "下载并验证模型" : "测试 Laya 调用"}</button></div>
-        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${l.notice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}
+        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${(() => {
+          const testErr = l.test && l.test.status !== "ok" ? layaErrorText(l.test, "Laya 结果未知。") : "";
+          const showNotice = Boolean(l.notice) && !(l.bad && testErr && String(l.notice).trim() === String(testErr).trim());
+          return `${showNotice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}`;
+        })()}
       </div>
       <div class="model-laya-workbench">
         <div class="model-card model-laya-test-card">
@@ -3494,12 +3537,42 @@ window.CompanionModelsPage = (() => {
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "无法读取生图模型配置。"); }
     finally { i.configLoading = false; if (current(ticket, s)) render(); }
   }
-  async function imageRefresh(s) { const i = s.image, ticket = version; if (i.loading) return; void loadImageSchema(s); i.loading = true; i.notice = "正在读取内置生图能力…"; render();
+  async function imageRefresh(s) { const i = s.image, ticket = version; if (i.loading) return; void loadImageSchema(s); i.loading = true; i.noticeTone = "info"; i.notice = "正在读取内置生图能力…"; render();
     try { const data = await api("GET", path + "/image"); if (!current(ticket, s)) return;
       if (!Array.isArray(data.actions) || !data.enabled || Object.keys(IMAGE_LABELS).some(action => typeof data.enabled[action] !== "boolean")) throw failure("invalid_response");
-      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i.bad = false; i.notice = "已读取当前内置动作状态。"; }
-    catch (err) { if (!current(ticket, s)) return; i.bad = true; i.notice = fail(err, "无法读取生图能力。"); }
+      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i.bad = false; i.noticeTone = "info"; i.notice = "已读取当前内置动作状态。"; }
+    catch (err) { if (!current(ticket, s)) return; i.bad = true; i.noticeTone = "error"; i.notice = fail(err, "无法读取生图能力。"); }
     finally { i.loading = false; if (current(ticket, s)) { render(); void imageConfigRefresh(s); } } }
+  async function imageReconnect(s) {
+    const i = s.image, ticket = version;
+    if (i.reconnecting || i.loading || i.busy) return;
+    i.reconnecting = true; i.bad = false; i.noticeTone = "info"; i.notice = "正在重连 V2 执行器…"; render();
+    try {
+      const data = await api("POST", path + "/image/output/reconnect", {}, 30000);
+      if (!current(ticket, s)) return;
+      const hostRegistered = Boolean(data?.reconnected && data?.host_registered);
+      if (i.config) i.config.host_registered = hostRegistered;
+      const isNoOps = data?.status === "reconnected_no_ops"
+        || (Boolean(data?.reconnected) && !hostRegistered && data?.status !== "reconnect_registration_incomplete");
+      if (hostRegistered) {
+        i.bad = false; i.noticeTone = "info";
+        i.notice = data?.message || "V2 执行器已重连，图片能力已接入当前会话。";
+      } else if (isNoOps) {
+        i.bad = false; i.noticeTone = "neutral";
+        i.notice = data?.message || "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先在下方添加在线模型或配置本地后端。";
+      } else {
+        i.bad = true; i.noticeTone = "error";
+        i.notice = data?.message || "V2 会话已重连，但生图能力尚未完成注册，请稍后刷新或查看 CompanionV2 日志。";
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      i.bad = true; i.noticeTone = "error";
+      i.notice = fail(err, "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。");
+    } finally {
+      i.reconnecting = false;
+      if (current(ticket, s)) render();
+    }
+  }
   async function imageSave(s) { const i = s.image; if (i.busy || i.loading || !imageDirty(i)) return;
     const ticket = version; i.busy = true; i.bad = false; i.notice = "正在保存内置生图开关…"; render();
     try { const data = await api("POST", path + "/image/save", {enabled: {...i.draft}}); if (!current(ticket, s)) return;
@@ -3611,8 +3684,65 @@ window.CompanionModelsPage = (() => {
       if (current(ticket, s)) render();
     }
   }
+  const COMFYUI_IDLE_UNLOAD_MIN = 60, COMFYUI_IDLE_UNLOAD_MAX = 3600;
+  function comfyuiIdleUnloadError(raw) {
+    if (raw === undefined || raw === null || raw === "" || raw === 0) return "";
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isInteger(n) || (n !== 0 && (n < COMFYUI_IDLE_UNLOAD_MIN || n > COMFYUI_IDLE_UNLOAD_MAX))) {
+      return "仅支持 0（关闭）或 60–3600 之间的整数秒。";
+    }
+    return "";
+  }
+  function comfyuiSlotMismatchWarnings(operation, rawText, fallbackFlow) {
+    let cfg = fallbackFlow;
+    if (typeof rawText === "string") {
+      const trimmed = rawText.trim();
+      if (!trimmed || trimmed === "{}") return [];
+      try { cfg = JSON.parse(trimmed); } catch { return []; }
+    }
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return [];
+    const graph = cfg.workflow && typeof cfg.workflow === "object" ? cfg.workflow : null;
+    const fields = cfg.mapping?.fields && typeof cfg.mapping.fields === "object" ? cfg.mapping.fields : null;
+    if (!graph || !Object.keys(graph).length) return [];
+    const graphNodes = Object.values(graph).filter(v => v && typeof v === "object");
+    const fieldValues = fields ? Object.values(fields).filter(v => v && typeof v === "object") : [];
+    const hasImageNode = graphNodes.some(n => ["LoadImage", "ETN_LoadImageBase64"].includes(n.class_type))
+      || fieldValues.some(f => f.kind === "image");
+    const hasMaskNode = graphNodes.some(n => n.class_type === "ETN_LoadMaskBase64")
+      || fieldValues.some(f => f.kind === "mask");
+    const out = [];
+    if (operation === "generate" && (hasImageNode || hasMaskNode)) {
+      out.push("文生图槽位（generate）检测到图片或蒙版输入节点，与文生图互斥：带参考图的编辑工作流请切换到「改图」页签导入 edit / mask_edit 槽位。");
+    }
+    if (operation === "edit") {
+      if (!hasImageNode) {
+        out.push("普通改图槽位（edit）未检测到图片输入节点（LoadImage / ETN_LoadImageBase64）：纯文生图工作流请切换到「文生图」页签导入 generate 槽位。");
+      }
+      if (hasMaskNode) {
+        out.push("普通改图槽位（edit）检测到蒙版节点（ETN_LoadMaskBase64）：蒙版局部改图请导入下方的 mask_edit 槽位。");
+      }
+    }
+    if (operation === "mask_edit" && (!hasImageNode || !hasMaskNode)) {
+      out.push("蒙版局部改图槽位（mask_edit）需同时包含底图输入（LoadImage / ETN_LoadImageBase64）与蒙版输入（ETN_LoadMaskBase64）。");
+    }
+    return out;
+  }
   function imageConfigSaveValue(i) {
     const value = JSON.parse(JSON.stringify(i.configDraft));
+    if (value.comfyui && Object.hasOwn(value.comfyui, "idle_unload_seconds")) {
+      const rawIdle = value.comfyui.idle_unload_seconds;
+      if (rawIdle === "" || rawIdle === null) {
+        value.comfyui.idle_unload_seconds = 0;
+      } else {
+        const idleErr = comfyuiIdleUnloadError(rawIdle);
+        if (idleErr) {
+          throw failure("model_image_output_idle_unload_invalid", false, {
+            reason: "ComfyUI 空闲自动释放显存等待秒数" + idleErr,
+          });
+        }
+        value.comfyui.idle_unload_seconds = Number(rawIdle);
+      }
+    }
     const parse = name => {
       try { const parsed = JSON.parse(i.configText[name] || "{}");
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
@@ -3772,14 +3902,24 @@ window.CompanionModelsPage = (() => {
     }
     const name = IMAGE_LOCAL_LABELS[ref], item = config[ref] || {}, workflows = item.workflows || {};
     const op = imageCurrentOperation(i), disable = disabled;
-    const flowFields = ref === "comfyui" ? (op === "generate" ? ["generate"] : ["edit", "mask_edit"]).map(operation => {
+    const comfySlotGuide = ref === "comfyui"
+      ? (op === "generate"
+        ? `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>文生图槽位（generate）与改图槽位互斥</strong><span>此处仅导入纯文生图 API 格式工作流，不能包含 LoadImage / ETN_LoadImageBase64 等参考图或蒙版输入节点；含参考图的工作流请切到上方「改图」页签导入 edit / mask_edit。若工作流内嵌了静态背景词（如 white background）且为 append 模式，可能会覆盖画面背景，请按需清理或改为 replace。</span></div>`
+        : `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>改图槽位（edit / mask_edit）与文生图槽位互斥</strong><span>普通改图（edit）必须包含参考图输入节点（LoadImage / ETN_LoadImageBase64）且不含蒙版节点；蒙版局部改图（mask_edit）需同时包含 1 个底图节点和 1 个 ETN_LoadMaskBase64 蒙版节点。纯文生图工作流请切到上方「文生图」页签导入 generate。</span></div>`)
+      : "";
+    const flowFields = ref === "comfyui" ? comfySlotGuide + (op === "generate" ? ["generate"] : ["edit", "mask_edit"]).map(operation => {
       const title = operation === "mask_edit" ? "蒙版局部改图工作流" : operation === "edit" ? "普通改图工作流" : "文生图工作流";
       const key = `comfy.${operation}`;
       const flow = workflows[operation], nodes = flow?.workflow && typeof flow.workflow === "object" ? Object.keys(flow.workflow).length : 0;
       const summary = nodes ? `已绑定 · ${nodes} 个节点` : "未绑定";
-      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary><label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
+      const slotWarnings = comfyuiSlotMismatchWarnings(operation, i.configText?.[key], flow);
+      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
     }).join("") : `<details class="model-img-field model-img-json model-img-advanced"><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
-    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const idleUnloadErr = ref === "comfyui" ? comfyuiIdleUnloadError(item.idle_unload_seconds) : "";
+    const idleUnloadField = ref === "comfyui"
+      ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
+      : "";
+    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
     const workflowSection = ref === "comfyui"
       ? `<fieldset class="model-schema-group"><legend>工作流</legend><div class="model-img-route-grid">${flowFields}</div></fieldset>`
       : flowFields;
@@ -3855,8 +3995,9 @@ window.CompanionModelsPage = (() => {
         <div class="model-img-overview-side"><div class="model-img-statusline"><span><b>${actions.length}</b>内置动作</span><span><b>${loaded}/${actions.length}</b>已加载</span><span><b>${ready}/${actions.length}</b>可调用</span><span><b>${i.data.authorization === "checked_for_each_invocation" ? "逐次" : "待确认"}</b>调用授权</span></div><button type="button" class="button small" data-img-refresh${i.loading || i.busy ? " disabled" : ""}>刷新状态</button></div>
       </section>
       ${imageModuleNotice(i.data) ? `<p class="model-img-module-note" role="status">${esc(imageModuleNotice(i.data))}</p>` : ""}
+      ${i.config?.host_registered === false ? `<div class="model-img-reconnect-bar" data-img-reconnect-bar role="status"><span>当前 V2 工具目录尚未接入图片提供方；配置好后端后可点击重连刷新。</span><button type="button" class="button small" data-img-reconnect${i.reconnecting || i.loading || i.busy ? " disabled" : ""}>${i.reconnecting ? "重连中…" : "重连 V2 执行器"}</button></div>` : ""}
       <section class="model-imgconfig"><header class="model-imgconfig-head"><div><span class="model-eb">按功能独立设置模型</span><h3>文生图与改图</h3><p>两个功能分别维护模型、连接参数与优先级；改图包含普通改图和蒙版局部改图。</p></div><span class="model-tag">${active.label}</span></header><div class="model-img-workbench"><nav class="model-img-nav" role="tablist" aria-label="生图功能">${Object.entries(IMAGE_VIEWS).map(([id, item], index) => `<button type="button" role="tab" data-img-view="${id}" aria-selected="${view === id}" class="${view === id ? "on" : ""}"><span class="model-img-nav-no">0${index + 1}</span><span><b>${item.label}</b><small>${id === "generate" ? "文本生成图片" : "普通与局部改图 · 共用模型顺序"}</small></span><i>›</i></button>`).join("")}</nav><div class="model-img-main"><section class="model-img-view model-img-capabilities"><div class="model-img-sectionhead"><div><b>${active.label}能力</b><span>${view === "generate" ? "检查文生图动作是否已注册并开启。" : "参考图改图与蒙版局部改图分别检查能力，模型队列共用。"}</span></div><span class="model-tag">${active.actions.length} 个动作</span></div><ul class="model-pvl">${active.actions.map((action, index) => imageActionRow(i, action, index)).join("")}</ul><div class="model-editor-actions"><button type="button" class="button primary" data-img-save${i.busy || i.loading || !imageDirty(i) ? " disabled" : ""}>保存能力开关</button></div>${imageConfigEditor(s)}</section></div></div></section>
-      ${i.bad ? `<div class="model-notice error" role="status">${esc(i.notice)}</div>` : i.notice ? `<div class="model-notice" role="status">${esc(i.notice)}</div>` : ""}
+      ${i.bad ? `<div class="model-notice error" data-img-notice data-tone="error" role="status">${esc(i.notice)}</div>` : i.notice ? `<div class="model-notice${i.noticeTone === "neutral" ? " is-neutral" : ""}" data-img-notice data-tone="${i.noticeTone === "neutral" ? "neutral" : "info"}" role="status">${esc(i.notice)}</div>` : ""}
     </div>`;
   }
   function imageInput(s, event) {
@@ -3879,7 +4020,9 @@ window.CompanionModelsPage = (() => {
     }
     if (t.matches("[data-img-config-json]") && i.configText && !i.configSaving) {
       i.configText[t.dataset.imgConfigJson] = t.value;
-      i.configBad = false; i.configNotice = ""; imageConfigSaveState(i);
+      i.configBad = false; i.configNotice = "";
+      if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) render();
+      else imageConfigSaveState(i);
     }
   }
   function imageConfigSaveState(i) {
@@ -3959,6 +4102,7 @@ window.CompanionModelsPage = (() => {
       render(); return;
     }
     if (t.closest("[data-img-refresh]")) { imageRefresh(s); return; }
+    if (t.closest("[data-img-reconnect]")) { void imageReconnect(s); return; }
     if (t.closest("[data-img-save]")) { imageSave(s); return; }
     if (t.closest("[data-img-config-refresh]")) { void imageConfigRefresh(s); return; }
     if (t.closest("[data-img-config-save]")) { void imageConfigSave(s); return; }
@@ -5222,15 +5366,28 @@ window.CompanionModelsPage = (() => {
     return true;
   }
   let pendingTaskFocus = null;
-  function selectSub(sub) {
+  function selectSub(sub, options = {}) {
     if (!state || !root?.isConnected || !["cfg", "pol"].includes(sub)) return false;
     selectTab("fn", { notify: false });
+    const nextMode = options && ["kw", "peak", "refuse"].includes(options.mode) ? options.mode : "";
+    let changed = false;
     if (state.sub !== sub) {
       state.sub = sub;
       state.expanded = null;
       state.drawer = null;
-      render();
+      changed = true;
     }
+    if (sub === "pol" && nextMode) {
+      if (state.pm !== nextMode) {
+        state.pm = nextMode;
+        changed = true;
+      }
+      if (nextMode === "peak" && state.peak && !state.peak.on) {
+        state.peak.on = true;
+        changed = true;
+      }
+    }
+    if (changed) render();
     return true;
   }
   function focusTask(kind, { openInspector = false } = {}) {
@@ -5424,7 +5581,7 @@ window.CompanionModelsPage = (() => {
   function imageChangedFields(i) {
     const changed = [], same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const labels = {enabled:'启用开关', backend:'后端模式', base_url:'API 地址', model:'模型 ID', name:'自定义名称',
-      platform:'协议', timeout_seconds:'超时秒数', api_key:'API Key', clear_api_key:'清除已保存密钥',
+      platform:'协议', timeout_seconds:'超时秒数', idle_unload_seconds:'空闲自动释放显存等待秒数', api_key:'API Key', clear_api_key:'清除已保存密钥',
       custom_headers:'自定义请求头', clear_custom_headers:'清除已保存请求头', quality:'图片质量',
       response_format:'返回格式',
       size_label:'尺寸标签', width:'宽度', height:'高度', max_reference_images:'最多参考图',
@@ -5546,5 +5703,63 @@ window.CompanionModelsPage = (() => {
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
+  window.CompanionSearchRegistry?.register?.("module.models", () => [
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "pol",
+      sectionTitle: "替换策略",
+      field: "models_replacement_policy",
+      label: "模型替换策略（关键词换模 / 高价时段替代 / 拒答兜底）",
+      help: "按关键词、高价高峰时段或模型拒答自动切换备选模型路由，保护体验与成本。",
+      aliases: ["替换策略", "关键词换模", "高价时段", "高价时段替代", "拒答兜底", "多备选模型链", "闲时省钱替代"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace", selector: '[data-model-pm="peak"], .model-pol-card, #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 模型体检",
+      section: "stale",
+      sectionTitle: "失效模型体检与一键替换",
+      field: "models_stale_health_replace",
+      label: "失效模型体检与一键全局替换（A → B）",
+      help: "自动检测已下线或失效的模型 Provider 绑定，支持显式选择新模型一键跨层替换，绝不静默降级。",
+      aliases: ["失效模型替换", "失效模型体检", "一键替换失效模型", "模型体检", "失效模型", "一键全局替换", "批量替换模型", "全站模型体检"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace", selector: "[data-stale-scan], #modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 决策模型",
+      section: "laya",
+      sectionTitle: "AstrBot 原生判断模型",
+      field: "laya_astrbot_provider_mode",
+      label: "Laya 接入 AstrBot 原生判断提供商（mode=astrbot）",
+      help: "无需独立部署 Laya 服务，直接复用 AstrBot 已配置的轻量判断模型提供方。",
+      aliases: ["AstrBot判断", "AstrBot判断提供商", "AstrBot原生判断", "Laya原生判断", "astrbot_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音分渠道覆盖",
+      field: "voice_channel_overrides",
+      label: "语音分渠道覆盖（私聊 / 群聊按语种独立指定 TTS）",
+      help: "为私聊或群聊场景及不同语种单独指定朗读语音提供方与发音人。",
+      aliases: ["语音渠道覆盖", "语音分渠道覆盖", "分语种语音", "渠道 TTS 覆盖"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 计价与汇率",
+      section: "pricing",
+      sectionTitle: "阶梯定价与按次计价",
+      field: "pricing_tier_and_turn_rules",
+      label: "模型阶梯定价、按调用轮次计价与缓存费率细项",
+      help: "按上下文长度分阶梯单价、固定按次计费以及提示词缓存读写费率精确核算费用。",
+      aliases: ["阶梯定价", "按调用轮次计价", "按次计价", "缓存费率", "阶梯费率"],
+      location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+    },
+  ]);
+
   return { mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
 })();

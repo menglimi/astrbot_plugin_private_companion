@@ -15,6 +15,13 @@ import tempfile
 import time
 
 from companion_v2.execution.models import TaskError
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
+from .container import (
+    SUPPORTED_MP4_VIDEO_FOURCCS,
+    Mp4FastPathProbe,
+    probe_mp4_duration_seconds,
+    probe_mp4_fast_path_info,
+)
 from .decoder import _ffmpeg_binary
 
 
@@ -77,25 +84,9 @@ def video_capabilities_status() -> dict[str, bool]:
 
 def _kill_process_tree(process: subprocess.Popen) -> None:
     """Terminate a child ffmpeg/ffprobe process and any descendants."""
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=3,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-        else:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-    except Exception:
-        try:
-            process.kill()
-        except Exception:
-            pass
+    from ..subprocess_kit import terminate_process_tree_sync
+
+    terminate_process_tree_sync(process, wait_timeout=3.0)
 
 
 def _run_subprocess(
@@ -103,25 +94,16 @@ def _run_subprocess(
     *,
     timeout: float,
 ) -> tuple[int, bytes, bytes]:
-    kwargs: dict = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    else:
-        kwargs["start_new_session"] = True
-    process = subprocess.Popen(args, **kwargs)
+    from ..subprocess_kit import run_managed_subprocess_sync
+
     try:
-        stdout, stderr = process.communicate(timeout=max(0.05, float(timeout)))
-        return process.returncode or 0, stdout or b"", stderr or b""
+        outcome = run_managed_subprocess_sync(
+            args,
+            timeout=max(0.05, float(timeout)),
+            host_job_attacher=attach_process_to_host_job,
+        )
+        return outcome.returncode, outcome.stdout, outcome.stderr
     except subprocess.TimeoutExpired:
-        _kill_process_tree(process)
-        try:
-            process.communicate(timeout=2)
-        except Exception:
-            pass
         raise TaskError("host_video_compress_timeout", "视频处理超时，请稍后重试或缩短视频。") from None
 
 
@@ -337,6 +319,12 @@ def classify(
             )
     if over_duration and action == "truncate":
         return CompressionDecision("truncate", True, truncate_to=float(max_duration_s))
+    if over_duration:
+        return CompressionDecision(
+            "reject",
+            False,
+            reason=f"视频时长（{duration_s:.1f} 秒）超过上限（{int(max_duration_s)} 秒）。",
+        )
     if over_size or force_transcode:
         return CompressionDecision("compress", True, truncate_to=None)
     return CompressionDecision("as-is", False, truncate_to=None)
@@ -443,17 +431,36 @@ def compress_video(
     safe_target = max(256 * 1024, min(int(target_bytes), MAX_DATA_URI_BYTES))
     magic_kind = sniff_video_container(raw)
     action = oversize_action if oversize_action in OVERSIZE_ACTIONS else "compress"
-    # Fast-path only verified ISO BMFF MP4 (ftyp) payloads within size budget (0 extra subprocesses).
-    if action == "compress" and ext == ".mp4" and magic_kind == "mp4" and len(raw) <= safe_target:
-        return CompressionResult(
-            content=raw,
-            mime_type="video/mp4",
-            compressed=False,
-            truncated=False,
-            duration_s=None,
-            original_duration_s=None,
-            original_bytes=len(raw),
+    mp4_probe = probe_mp4_fast_path_info(raw) if (ext == ".mp4" and magic_kind == "mp4") else Mp4FastPathProbe()
+    mp4_structure_compatible = (
+        not mp4_probe.fragmented
+        and (
+            not mp4_probe.has_moov
+            or (
+                mp4_probe.video_fourcc in SUPPORTED_MP4_VIDEO_FOURCCS
+                and mp4_probe.has_video_stts
+            )
         )
+    )
+    # Fast-path only verified self-contained ISO BMFF MP4 payloads with a supported
+    # video codec (H.264/HEVC/MPEG-4) within size and duration budgets (0 subprocesses).
+    if action == "compress" and ext == ".mp4" and magic_kind == "mp4" and len(raw) <= safe_target:
+        probed_duration = mp4_probe.duration_s
+        if probed_duration is not None and max_duration_s > 0 and probed_duration > max_duration_s:
+            raise TaskError(
+                "host_video_limit",
+                f"视频时长（{probed_duration:.1f} 秒）超过上限（{int(max_duration_s)} 秒）。",
+            )
+        if mp4_structure_compatible:
+            return CompressionResult(
+                content=raw,
+                mime_type="video/mp4",
+                compressed=False,
+                truncated=False,
+                duration_s=probed_duration,
+                original_duration_s=probed_duration,
+                original_bytes=len(raw),
+            )
     started = time.monotonic()
     ffmpeg, ffprobe = resolve_ffmpeg_tools()
 
@@ -461,8 +468,8 @@ def compress_video(
         src = Path(directory) / f"input{ext}"
         src.write_bytes(raw)
         media_info = probe_media_info(src, ffprobe=ffprobe, ffmpeg=ffmpeg, timeout=min(10.0, budget))
-        original_duration = media_info.duration_s
-        actual_is_mp4 = _resolve_actual_is_mp4(ext, magic_kind, media_info)
+        original_duration = media_info.duration_s if media_info.duration_s is not None else mp4_probe.duration_s
+        actual_is_mp4 = _resolve_actual_is_mp4(ext, magic_kind, media_info) and mp4_structure_compatible
         plan = classify(
             len(raw),
             original_duration,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -249,6 +250,10 @@ class StorageReaderBusyError(StorageOpenError):
     """All read connections remained occupied past the acquisition deadline."""
 
 
+class StorageWriterBusyError(StorageOpenError):
+    """The writer lock remained held past the acquisition deadline."""
+
+
 class StorageTransactionNestingError(StorageOpenError):
     """A durable receipt requires ownership of the actual outer COMMIT."""
 
@@ -265,6 +270,19 @@ LEGACY_PLUGIN_DIRECTORY_NAMES = frozenset(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _running_task_key():
+    """Identity of the coroutine that owns a synchronous storage call.
+
+    ``asyncio.current_task`` succeeds only on a thread that is currently
+    driving an event loop, which is exactly the thread whose blocking we must
+    contain. Worker threads return ``None`` and keep the historical behavior.
+    """
+    try:
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
 
 
 @dataclass(slots=True)
@@ -528,6 +546,13 @@ class StorageRuntime:
     _CONFIGURATION_WAL_TRUNCATE_MIN_BYTES = 256 * 1024
     SLOW_OPERATION_SECONDS = 2.0
     READER_POOL_WAIT_SECONDS = 5.0
+    # A synchronous read executed from an async coroutine runs on the event-loop
+    # thread. Waiting there freezes every other task, so it fails fast instead
+    # of reproducing the historical 30-114 s whole-bot stalls.
+    EVENT_LOOP_READER_WAIT_SECONDS = 0.5
+    EVENT_LOOP_WRITE_WAIT_SECONDS = 0.75
+    # A closing runtime must not wait forever for a leaked snapshot reader.
+    CLOSE_DRAIN_TIMEOUT_SECONDS = 5.0
     READER_POOL_WARNING_INTERVAL_SECONDS = 60.0
     SLOW_TRANSACTION_BODY_WARNING_SECONDS = 5.0
     # Same window as the two rate-limited diagnostics this repository already
@@ -552,6 +577,29 @@ class StorageRuntime:
     OPTIMIZE_INTERVAL_SECONDS = 21600.0
     OPTIMIZE_ANALYSIS_LIMIT = 400
     _PERFORMANCE_INDEX_STATEMENTS = (
+        (
+            "conversation_native_turns",
+            "idx_delivery_audit_turn_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_turn_time "
+            "ON conversation_native_turns(observed_at)",
+        ),
+        (
+            "conversation_native_sends",
+            "idx_delivery_audit_send_turn",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_send_turn "
+            "ON conversation_native_sends(turn_id, sent_at)",
+        ),
+        (
+            "background_deliveries",
+            "idx_delivery_audit_background_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_background_time "
+            "ON background_deliveries(COALESCE(delivered_at, dispatched_at, ''))",
+        ),
+        (
+            "inbound_no_replies",
+            "idx_delivery_audit_inbound_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_inbound_time ON inbound_no_replies(observed_at)",
+        ),
         (
             "execution_tasks",
             "idx_execution_tasks_origin_kind_id",
@@ -591,6 +639,31 @@ class StorageRuntime:
             "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
         ),
         (
+            "astrbot_core_reply_observations",
+            "idx_core_reply_context_key",
+            "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+            "ON astrbot_core_reply_observations(context_key)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_judge_pending",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_judge_pending "
+            "ON proactive_contacts(task_id) "
+            "WHERE json_extract(record_json, '$.decision') = 'judge_pending'",
+        ),
+        (
+            "execution_events",
+            "idx_execution_events_observed",
+            "CREATE INDEX IF NOT EXISTS idx_execution_events_observed "
+            "ON execution_events(observed_at, task_id)",
+        ),
+        (
+            "background_deliveries",
+            "idx_background_deliveries_owner_source_ref",
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_owner_source_ref "
+            "ON background_deliveries(owner, json_extract(request_json, '$.source_ref'), state)",
+        ),
+        (
             "operations",
             "idx_operations_owner_created",
             "CREATE INDEX IF NOT EXISTS idx_operations_owner_created "
@@ -606,6 +679,26 @@ class StorageRuntime:
             "json_extract(value, '$.state'), "
             "json_extract(value, '$.task_id')) "
             "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' AND json_valid(value)",
+        ),
+        (
+            "execution_tasks",
+            "idx_execution_tasks_origin_kind_created",
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_created "
+            "ON execution_tasks(origin_key, kind, created_at DESC, task_id)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_voice_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_voice_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.voice') IS NOT NULL",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_poke_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_poke_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.poke') IS NOT NULL",
         ),
     )
 
@@ -683,6 +776,11 @@ class StorageRuntime:
         return self._reader_pool_size
 
     @property
+    def write_epoch(self) -> int:
+        """Monotonic commit counter; cheap key for request-scoped caches."""
+        return self._write_epoch
+
+    @property
     def read_cache(self) -> RevisionReadCache:
         return self._read_cache
 
@@ -692,6 +790,24 @@ class StorageRuntime:
         config_store = self._configuration_store
         if config_store is not None and config_store is not self:
             config_store.invalidate_read_cache()
+
+    def _snapshot_diagnostic_map(self):
+        state = self._read_snapshot_diagnostics
+        mapping = getattr(state, "currents", None)
+        if mapping is None:
+            mapping = state.currents = {}
+        return state, mapping
+
+    def _current_snapshot_diagnostic(self):
+        """Diagnostics for the calling task, never a sibling on the same thread."""
+        mapping = getattr(self._read_snapshot_diagnostics, "currents", None)
+        if not mapping:
+            return None
+        return mapping.get(_running_task_key())
+
+    def current_read_snapshot(self):
+        """The innermost read snapshot owned by the calling task, if any."""
+        return self._current_snapshot_diagnostic()
 
     def apply_tuning_profile(
         self,
@@ -820,7 +936,7 @@ class StorageRuntime:
         opening epoch (preventing stale-snapshot false positives).
         """
         in_own_write = self._write_owner_thread_id == get_ident()
-        snapshot_diag = getattr(self._read_snapshot_diagnostics, "current", None)
+        snapshot_diag = self._current_snapshot_diagnostic()
         in_read_snapshot = snapshot_diag is not None and not snapshot_diag.get("writer_owned", False)
 
         if in_read_snapshot:
@@ -1106,17 +1222,43 @@ class StorageRuntime:
         with self._reader_condition:
             self._reader_closing = True
             self._reader_condition.notify_all()
+            deadline = time.monotonic() + self.CLOSE_DRAIN_TIMEOUT_SECONDS
             while self._active_readers or self._creating_readers:
-                self._reader_condition.wait()
-        self._lock.acquire()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.warning(
+                        "V2 SQLite close drain timed out active=%d creating=%d; "
+                        "active snapshot readers will close when their lease returns",
+                        self._active_readers, self._creating_readers,
+                    )
+                    break
+                self._reader_condition.wait(timeout=remaining)
+        if _running_task_key() is not None:
+            if not self._lock.acquire(timeout=self.EVENT_LOOP_WRITE_WAIT_SECONDS):
+                raise StorageWriterBusyError("V2 SQLite writer is busy while closing")
+        else:
+            self._lock.acquire()
         lock_acquired = time.perf_counter()
         try:
             with self._reader_condition:
-                readers = tuple(self._all_readers)
-                self._all_readers.clear()
+                # Only idle connections may be closed here. An active snapshot
+                # may still be executing queries on its lease; closing it would
+                # turn the next query into sqlite3.ProgrammingError. Bump the
+                # reader generation instead so the lease return retires and
+                # closes its own connection after the snapshot ends.
+                idle_ids = {id(reader) for reader in self._idle_readers}
+                closing_now = [reader for reader in self._all_readers if id(reader) in idle_ids]
+                deferred = [reader for reader in self._all_readers if id(reader) not in idle_ids]
+                for reader in closing_now:
+                    try:
+                        self._all_readers.remove(reader)
+                    except ValueError:
+                        pass
+                    self._reader_generations.pop(id(reader), None)
                 self._idle_readers.clear()
-                self._reader_generations.clear()
-            for reader in readers:
+                if deferred:
+                    self._reader_generation += 1
+            for reader in closing_now:
                 reader.close()
             if self._connection is not None:
                 self._run_pragma_optimize(self._connection)
@@ -1138,6 +1280,10 @@ class StorageRuntime:
             self._report_slow_operation("close", started, lock_acquired, finished)
         if configuration_store is not None:
             configuration_store.close()
+
+    async def aclose(self) -> None:
+        """Close from a worker thread so draining readers cannot freeze the loop."""
+        await asyncio.to_thread(self.close)
 
     def __enter__(self) -> "StorageRuntime":
         return self
@@ -1187,14 +1333,20 @@ class StorageRuntime:
     def transaction(self, *, require_outermost: bool = False) -> Iterator[sqlite3.Connection]:
         """Compose repository writes; nested success is not an outer commit."""
 
-        diagnostic = getattr(self._read_snapshot_diagnostics, "current", None)
+        diagnostic = self._current_snapshot_diagnostic()
         if diagnostic is not None and not diagnostic["writer_owned"]:
             raise StorageOpenError("a read snapshot cannot be promoted to a write transaction")
         with self._reader_condition:
             if self._reader_closing:
                 raise StorageOpenError("V2 storage runtime is closing")
         started = time.perf_counter()
-        self._lock.acquire()
+        if _running_task_key() is not None:
+            # A long background COMMIT must never freeze the event loop that is
+            # merely waiting for the writer lock.
+            if not self._lock.acquire(timeout=self.EVENT_LOOP_WRITE_WAIT_SECONDS):
+                raise StorageWriterBusyError("V2 SQLite writer is busy")
+        else:
+            self._lock.acquire()
         lock_acquired = time.perf_counter()
         begin_ms = body_ms = commit_ms = rollback_ms = 0
         try:
@@ -1265,7 +1417,7 @@ class StorageRuntime:
         """Keep related reads on one SQLite snapshot, also inside an owned write."""
 
         started = time.perf_counter()
-        diagnostic = getattr(self._read_snapshot_diagnostics, "current", None)
+        diagnostic = self._current_snapshot_diagnostic()
         owns_diagnostic = diagnostic is None
         writer_owned = self._write_owner_thread_id == get_ident()
         lock_acquired = started
@@ -1289,7 +1441,9 @@ class StorageRuntime:
                                                   if not writer_owned else None),
                         "table_cache": {},
                     }
-                    self._read_snapshot_diagnostics.current = diagnostic
+                    diag_state, diag_map = self._snapshot_diagnostic_map()
+                    diag_map[_running_task_key()] = diagnostic
+                    diag_state.current = diagnostic
                 with self._snapshot_on(connection):
                     yield connection
         finally:
@@ -1299,20 +1453,29 @@ class StorageRuntime:
                     if not diagnostic["slow_child"]:
                         self._report_slow_operation("read_snapshot", started, lock_acquired, finished)
                 finally:
-                    del self._read_snapshot_diagnostics.current
+                    diag_state, diag_map = self._snapshot_diagnostic_map()
+                    diag_map.pop(_running_task_key(), None)
+                    diag_state.current = next(iter(diag_map.values()), None)
 
     @contextmanager
     def _reader_connection(self) -> Iterator[sqlite3.Connection]:
-        depth = getattr(self._read_connections, "depth", 0)
-        if depth > 0:
-            connection = getattr(self._read_connections, "connection", None)
-            if connection is not None:
-                self._read_connections.depth = depth + 1
-                try:
-                    yield connection
-                finally:
-                    self._read_connections.depth = depth
-                return
+        owner = _running_task_key()
+        frames = getattr(self._read_connections, "frames", None)
+        if frames is None:
+            frames = self._read_connections.frames = {}
+        stack = frames.get(owner)
+        if stack:
+            # Only the same task may reuse a pinned snapshot connection. A
+            # sibling coroutine on the event-loop thread must get its own.
+            connection = stack[-1]
+            stack.append(connection)
+            try:
+                yield connection
+            finally:
+                stack.pop()
+                if not stack:
+                    frames.pop(owner, None)
+            return
 
         connection: sqlite3.Connection | None = None
         need_create = False
@@ -1321,6 +1484,9 @@ class StorageRuntime:
         wait_started = None
         timed_out = False
         warning = None
+        on_event_loop = owner is not None
+        wait_limit = (min(self.READER_POOL_WAIT_SECONDS, self.EVENT_LOOP_READER_WAIT_SECONDS)
+                      if on_event_loop else self.READER_POOL_WAIT_SECONDS)
         with self._reader_condition:
             while True:
                 if self._reader_closing or self._connection is None:
@@ -1339,7 +1505,7 @@ class StorageRuntime:
                 now = time.monotonic()
                 if wait_started is None:
                     wait_started = now
-                remaining = self.READER_POOL_WAIT_SECONDS - (now - wait_started)
+                remaining = wait_limit - (now - wait_started)
                 if remaining <= 0:
                     timed_out = True
                     if now - self._last_reader_pool_warning >= self.READER_POOL_WARNING_INTERVAL_SECONDS:
@@ -1397,13 +1563,22 @@ class StorageRuntime:
                 self._reader_condition.notify_all()
 
         assert connection is not None
+        frames.setdefault(owner, []).append(connection)
+        # Compatibility view for helpers that only ask whether this thread has
+        # any pinned snapshot open.
         self._read_connections.connection = connection
         self._read_connections.depth = 1
         try:
             yield connection
         finally:
-            self._read_connections.depth = 0
-            self._read_connections.connection = None
+            stack = frames.get(owner)
+            if stack:
+                stack.pop()
+                if not stack:
+                    frames.pop(owner, None)
+            remaining = next((values[-1] for values in frames.values() if values), None)
+            self._read_connections.connection = remaining
+            self._read_connections.depth = 1 if remaining is not None else 0
             retire = False
             try:
                 if connection.in_transaction:
@@ -1439,6 +1614,11 @@ class StorageRuntime:
             yield connection
             return
         connection.execute("BEGIN")
+        # A deferred BEGIN does not pin the WAL snapshot until the first real
+        # read. Pin it explicitly so a cache hit served before that read cannot
+        # let a later query in this snapshot observe frames committed after
+        # entry.
+        connection.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         try:
             yield connection
             connection.execute("COMMIT")
@@ -1461,7 +1641,7 @@ class StorageRuntime:
         finally:
             if finished is None:
                 finished = time.perf_counter()
-            diagnostic = getattr(self._read_snapshot_diagnostics, "current", None)
+            diagnostic = self._current_snapshot_diagnostic()
             if diagnostic is not None and finished - started >= self.SLOW_OPERATION_SECONDS:
                 diagnostic["slow_child"] = True
             self._report_slow_operation("read_one", started, lock_acquired, finished,
@@ -1481,7 +1661,7 @@ class StorageRuntime:
         finally:
             if finished is None:
                 finished = time.perf_counter()
-            diagnostic = getattr(self._read_snapshot_diagnostics, "current", None)
+            diagnostic = self._current_snapshot_diagnostic()
             if diagnostic is not None and finished - started >= self.SLOW_OPERATION_SECONDS:
                 diagnostic["slow_child"] = True
             self._report_slow_operation("read_all", started, lock_acquired, finished,
@@ -2545,7 +2725,15 @@ class StorageRuntime:
         for table_name, name, statement in StorageRuntime._PERFORMANCE_INDEX_STATEMENTS:
             if table_name in tables and name not in existing:
                 connection.execute(statement)
+                existing.add(name)
                 changed = True
+        from .hot_indexes import ensure_hot_table_indexes
+        if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
+            changed = True
+        if "wardrobe_items" in tables:
+            from .reference_asset_schema import WARDROBE_EXTENSION_TABLES, ensure_wardrobe_extension_tables
+            if not WARDROBE_EXTENSION_TABLES.issubset(tables):
+                changed |= ensure_wardrobe_extension_tables(connection)
         if "conversation_native_turns" in tables or "conversation_native_observations" in tables:
             from .native_conversation_schema import ensure_native_conversation_migrations
             if ensure_native_conversation_migrations(connection):

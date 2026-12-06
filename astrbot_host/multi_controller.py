@@ -1123,7 +1123,7 @@ class AstrBotMultiController:
             if self.runtime is None:
                 self.runtime, self.authority, self.last_restore = opened
             else:
-                opened[0].close()
+                await asyncio.to_thread(opened[0].close)
 
     async def _assemble(self, manifest):
         personas = tuple(HostPersona(item["bot_id"], item["persona_id"],
@@ -1203,16 +1203,36 @@ class AstrBotMultiController:
         self.session.application.attach_semantics(NativeSemanticModels(self.context, self.settings.common.provider_id,
             configured_slang_search_port(self.context, deepseek_provider_resolver=search_provider_resolver)),
             reaction_role_count=len({(item.bot_id, item.role_id) for item in self.settings.personas}))
-        from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-        from .laya_client import LayaDecisionClient
+        from companion_v2.decision import (
+            LAYA_DECISION_PORT_ATTR,
+            LayaDecisionPort,
+            register_laya_decision_port,
+        )
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
 
         def laya_for_context(context):
-            scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
-            return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key,
-                scope=scope, client_factory=LayaDecisionClient, astrbot_context=self.context)
+            return build_laya_decision_service(
+                self.data_root,
+                runtime=self.session.application.runtime,
+                context=context,
+                client_factory=LayaDecisionClient,
+                astrbot_context=self.context,
+                config=lambda: getattr(self, "config", None),
+            )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
+            self._laya_decision_port = register_laya_decision_port(
+                LayaDecisionPort(lambda: build_laya_decision_service(
+                    self.data_root,
+                    runtime=getattr(getattr(self.session, "application", None), "runtime", None),
+                    origin_key="external_plugin_bus",
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=self.context,
+                    config=lambda: getattr(self, "config", None),
+                )),
+                host_context=self.context,
+            )
 
         from .decision_provider_adapter import wrap_host_decision_provider
 
@@ -1305,7 +1325,7 @@ class AstrBotMultiController:
             path = str(getattr(old_runtime, "database_path", "") or "")
             logger.warning("[CompanionV2] 运行库无法写入，重新打开存储后重试初始化 path=%s", path)
             if old_runtime is not None:
-                old_runtime.close()
+                await asyncio.to_thread(old_runtime.close)
             self.runtime = self.authority = None
             await self._open_async()
             receipt = await asyncio.to_thread(self._initialize_manifest_storage, manifest, conversations)
@@ -1430,23 +1450,31 @@ class AstrBotMultiController:
                         StorageRuntime.open, data_root=root, installation_id=settings.installation_id)
                     self.runtime.backup_directory = backup_directory
                 try:
-                    if self.runtime is not None:
-                        authority = MultiAuthority(self.runtime, settings, now=self.now,
-                            platform_name=self._configured_platform_name,
-                            private_session_lookup=self._configured_private_session)
-                        with self.runtime.transaction():
-                            authority.initialize(manifest, reviewed=True,
-                                                 allow_legacy_staging=adopting_legacy_profile)
-                            self._migrate_role_configuration_layers(
-                                self.runtime, settings, previous_settings=previous_settings)
-                            save(candidate)
-                        self.runtime.close()
+                    runtime = self.runtime
+                    if runtime is not None:
+                        def initialize_reviewed():
+                            # The reviewed mapping commit and its migrations run
+                            # on a worker thread: a busy writer lock must never
+                            # freeze the event loop driving every plugin route.
+                            authority = MultiAuthority(runtime, settings, now=self.now,
+                                platform_name=self._configured_platform_name,
+                                private_session_lookup=self._configured_private_session)
+                            with runtime.transaction():
+                                authority.initialize(manifest, reviewed=True,
+                                                     allow_legacy_staging=adopting_legacy_profile)
+                                self._migrate_role_configuration_layers(
+                                    runtime, settings, previous_settings=previous_settings)
+                                save(candidate)
+                            return authority
+
+                        await asyncio.to_thread(initialize_reviewed)
+                        await asyncio.to_thread(runtime.close)
                         self.runtime = self.authority = None
                     else:
                         save(candidate)
                 except Exception:
                     if opened_here and self.runtime is not None:
-                        self.runtime.close()
+                        await asyncio.to_thread(self.runtime.close)
                         self.runtime = self.authority = None
                     raise
                 if self.native_extensions is not None:
@@ -1931,6 +1959,25 @@ class AstrBotMultiController:
             logger.error("[CompanionV2] 核心回复上下文解析失败 error_type=%s", type(error).__name__)
             return Outcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
 
+    async def prewarm_core_reply_static(self, plan):
+        """Proxy read-only debounce pre-warming to the active multi-host session."""
+        session = self.session
+        if plan is None or not self._accepting or self._terminated or session is None:
+            return None
+        application = getattr(session, "application", None)
+        if application is not None and getattr(application, "state", "running") != "running":
+            return None
+        prewarm = getattr(session, "prewarm_core_reply_static", None)
+        if not callable(prewarm):
+            return None
+        try:
+            return await prewarm(plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 核心回复投机预热降级 error_type=%s", type(error).__name__)
+            return None
+
     async def prepare_core_reply(self, event, target=None, *, group_admission=None, plan=None):
         try:
             session = self.session
@@ -2226,6 +2273,11 @@ class AstrBotMultiController:
                 await close_quota_watch_services(self)
             except Exception as error:
                 logger.warning("[CompanionV2] 多站点额度服务停机清理失败 error_type=%s", type(error).__name__)
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                from companion_v2.decision import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=self.context)
             from .tuning_api import release_host_performance_tuning
             release_host_performance_tuning(self)
             self.unregister_routes()
@@ -2238,7 +2290,7 @@ class AstrBotMultiController:
             self.native_extensions = None
         try:
             if runtime is not None:
-                runtime.close()
+                await asyncio.to_thread(runtime.close)
         finally:
             if extensions is not None:
                 await extensions.aclose()

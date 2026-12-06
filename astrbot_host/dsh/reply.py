@@ -79,10 +79,15 @@ def render_notice(notice):
 
 async def deliver_report(service, session, report):
     from astrbot.core.agent.tool import ToolSet
-    from astrbot.core.astr_main_agent import MainAgentBuildConfig, _get_session_conv, build_main_agent
     from astrbot.core.provider.entities import ProviderRequest
     from astrbot.core.message.message_event_result import ResultContentType
     from companion_v2.conversation.native_turns import end_inflight_turn, has_inflight_turn
+    from ..astrbot_compat import (
+        build_main_agent_config,
+        callable_accepts_kwarg,
+        load_session_conversation,
+        resolve_main_agent_api,
+    )
     from ..core_reply import prepare_core_reply_event, finish_core_reply_presence
     from ..core_reply_segmentation import prepare_core_reply_segmentation
 
@@ -150,36 +155,72 @@ async def deliver_report(service, session, report):
         callbacks["on_sent"] = lambda current, sent: sent_texts.append(sent)
         prepare_core_reply_event(event, prepared, owner=plugin._core_reply_owner_token(), **callbacks)
         prepare_core_reply_segmentation(event)
-        conversation = await _get_session_conv(event=event, plugin_context=service.context)
+        try:
+            MainAgentBuildConfig, build_main_agent, _get_session_conv = resolve_main_agent_api()
+        except ImportError as error:
+            raise BridgeError("无法构建角色任务汇报。") from error
+        conversation, contexts = await load_session_conversation(
+            event,
+            service.context,
+            get_session_conv=_get_session_conv,
+        )
         request = ProviderRequest()
         request.conversation = conversation
-        request.contexts = json.loads(conversation.history) if conversation.history else []
+        request.contexts = contexts
         request.prompt = REPORT_INSTRUCTION + "\n\n外部事件数据：\n" + json.dumps(
             {"task_id": session["externalSessionId"], "title": session.get("title"),
              "event": report["payload"], "progress": progress}, ensure_ascii=False)
-        config = MainAgentBuildConfig(tool_call_timeout=15, streaming_response=False,
-                                      computer_use_runtime="none", add_cron_tools=False,
-                                      provider_settings={}, subagent_orchestrator={})
+        supports_apply_reset = callable_accepts_kwarg(build_main_agent, "apply_reset")
+        config = build_main_agent_config(
+            MainAgentBuildConfig,
+            tool_call_timeout=45,
+            streaming_response=True,
+            computer_use_runtime="none",
+            add_cron_tools=False,
+            provider_settings={},
+            subagent_orchestrator={},
+            call_request_hook=not supports_apply_reset,
+        )
         from .report_gate import logger as gate_logger
         gate_logger.info("[CompanionV2] DSH chat model build report=%s kind=%s", report["id"], report["payload"].get("kind"))
-        built = await build_main_agent(event=event, plugin_context=service.context, config=config,
-                                       req=request, apply_reset=False)
-        if built is None or built.reset_coro is None:
+        if supports_apply_reset:
+            built = await build_main_agent(event=event, plugin_context=service.context, config=config,
+                                           req=request, apply_reset=False)
+        else:
+            built = await build_main_agent(event=event, plugin_context=service.context, config=config,
+                                           req=request)
+            if built is None and callable(getattr(event, "is_stopped", None)) and event.is_stopped():
+                return
+        if built is None:
             raise BridgeError("无法构建角色任务汇报。")
-        from astrbot.core.pipeline.context import call_event_hook
-        from astrbot.core.star.star_handler import EventType
-        try:
-            stopped = await call_event_hook(event, EventType.OnLLMRequestEvent, built.provider_request)
-        except BaseException:
-            built.reset_coro.close()
-            raise
-        if stopped:
-            built.reset_coro.close()
-            return
-        # Build and request hooks may append tools. Seal at the actual runner
-        # boundary, and also deny execution independently.
-        built.provider_request.func_tool = ToolSet()
-        await built.reset_coro
+        reset_coro = getattr(built, "reset_coro", None)
+        if supports_apply_reset and reset_coro is None:
+            raise BridgeError("无法构建角色任务汇报。")
+        if reset_coro is not None:
+            from astrbot.core.pipeline.context import call_event_hook
+            from astrbot.core.star.star_handler import EventType
+            try:
+                stopped = await call_event_hook(event, EventType.OnLLMRequestEvent, built.provider_request)
+            except BaseException:
+                reset_coro.close()
+                raise
+            if stopped:
+                reset_coro.close()
+                return
+            # Build and request hooks may append tools. Seal at the actual runner
+            # boundary, and also deny execution independently.
+            built.provider_request.func_tool = ToolSet()
+            await reset_coro
+        else:
+            # AstrBot 4.30+ runs OnLLMRequestEvent and resets the runner inside build_main_agent.
+            # Seal tools at every runner boundary, and deny execution independently.
+            built.provider_request.func_tool = ToolSet()
+            runner_req = getattr(built.agent_runner, "req", None)
+            if runner_req is not None:
+                runner_req.func_tool = ToolSet()
+            runner_ctx = getattr(built.agent_runner, "run_context", None)
+            if runner_ctx is not None:
+                runner_ctx.tools = ToolSet()
         built.agent_runner.tool_executor = NoReportTools()
         async for _ in built.agent_runner.step_until_done(2):
             pass

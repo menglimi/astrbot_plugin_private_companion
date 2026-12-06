@@ -9,6 +9,7 @@ and ``api_base`` when available.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import hashlib
 from io import BytesIO
@@ -185,7 +186,7 @@ class DeepSeekASRProvider:
         if not self.api_key:
             raise RuntimeError("DeepSeek ASR 缺少可用的 API Key")
         audio_path = Path(str(audio_url or ""))
-        audio_bytes, filename, mime = validate_deepseek_asr_audio(audio_path)
+        audio_bytes, filename, mime = await asyncio.to_thread(validate_deepseek_asr_audio, audio_path)
         endpoint = _deepseek_asr_endpoint(self.api_base)
         headers = {"Authorization": f"Bearer {self.api_key}"}
 

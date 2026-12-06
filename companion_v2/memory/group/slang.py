@@ -356,20 +356,23 @@ class GroupSlang:
         owner = self.service.owner(context)
         now = time.time()
         runtime = self.memory.runtime
-        rows = runtime.read_all("""SELECT i.*,b.context_json FROM conversation_inputs i JOIN conversation_batches b
+        # Slang learning runs on the reply path; keep its two scans off the
+        # event-loop thread so a busy reader pool cannot stall the bot.
+        rows = await runtime.read_all_async("""SELECT i.*,b.context_json FROM conversation_inputs i JOIN conversation_batches b
             ON b.batch_id=i.batch_id WHERE i.withdrawn=0
             AND json_extract(b.context_json,'$.role_binding.scope.native_scope_id')=?
             ORDER BY i.rowid DESC LIMIT 80""", (context.scope.native_scope_id,))
         # Context serialization is authoritative. The current batch is also included
         # when a host version stores the scope at another JSON path.
         if not rows:
-            rows = runtime.read_all("""SELECT i.*,b.context_json FROM conversation_inputs i JOIN conversation_batches b
+            rows = await runtime.read_all_async("""SELECT i.*,b.context_json FROM conversation_inputs i JOIN conversation_batches b
                 ON b.batch_id=i.batch_id WHERE i.batch_id=? AND i.withdrawn=0 ORDER BY i.position""", (batch_id,))
         examples, refs = [], []
         from companion_v2.conversation.native_observations import input_rows_for_context
         from companion_v2.conversation.native_tool_sources import group_reference
         candidates = [(row, False) for row in rows]
-        candidates.extend((row, True) for row in input_rows_for_context(runtime, context, limit=80))
+        candidates.extend((row, True) for row in await asyncio.to_thread(
+            input_rows_for_context, runtime, context, limit=80))
         candidates.sort(key=lambda item: (
             item[0]["observed_at"] if item[1] else json.loads(item[0]["event_json"])["received_at"]), reverse=True)
         for row, native in candidates:

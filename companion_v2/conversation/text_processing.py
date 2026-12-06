@@ -157,8 +157,8 @@ def _merged(ranges):
 
 def literal_ranges(text, statements=()):
     literals = tuple(match.span() for match in _LITERALS.finditer(text))
-    # Media wrappers and URL punctuation must not make adjacent prose Markdown.
-    markdown_text = "".join(re.sub(r"[^\r\n]", " ", chunk) if protected else chunk
+    # Mask literal markup without turning it into leading Markdown indentation.
+    markdown_text = "".join(re.sub(r"\S", "x", chunk) if protected else chunk
                             for chunk, protected in _chunks(text, literals))
     ranges = list(protected_ranges(markdown_text, explicit=True)) + list(control_token_ranges(text))
     ranges.extend(literals)
@@ -1017,6 +1017,18 @@ class InternalExpressionProtocolFilter:
             self._block_attrs = attrs
             self._block_open_raw = raw_tag
             self._block_close_pattern = _stream_close_pattern(close_family)
+        return "".join(visible)
+
+    def flush_segment(self):
+        """Flush safe pending plain text before an inline non-text component without ending the stream."""
+        if self._inside_block or not self._pending:
+            return ""
+        if _STREAM_TRUNCATED_CONTROL_HEAD.match(self._pending) is not None:
+            return ""
+        pending = self._pending
+        self._pending = ""
+        visible = []
+        self._emit_visible(visible, pending)
         return "".join(visible)
 
     def finish(self):

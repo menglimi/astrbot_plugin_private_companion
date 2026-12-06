@@ -7,6 +7,12 @@ import logging
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
+from companion_v2.capabilities.memory_push import (
+    build_daily_outfit_push_record,
+    build_generated_photo_push_record,
+    build_qzone_life_post_push_record,
+    push_memory,
+)
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
@@ -188,3 +194,100 @@ def external_memory_section(material, application, context):
     payload = json.dumps({"provider_id": material["provider_id"], "items": material["items"]},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return "\n\n【外部记忆参考】\n" + MEMORY_INSTRUCTION + "\n" + payload
+
+
+# --- Expanded living-stream push helpers (fail-open no-op when absent) ------
+
+def resolve_memory_push_port(application_or_port):
+    """Extract a ``MemoryPushPort`` from either an application object or direct port."""
+    if application_or_port is None:
+        return None
+    if callable(getattr(application_or_port, "push", None)):
+        return application_or_port
+    for attr in ("memory_push",):
+        candidate = getattr(application_or_port, attr, None)
+        if callable(getattr(candidate, "push", None)):
+            return candidate
+    for child in ("journal_writer", "proactive"):
+        nested = getattr(application_or_port, child, None)
+        candidate = getattr(nested, "memory_push", None) if nested is not None else None
+        if callable(getattr(candidate, "push", None)):
+            return candidate
+    return None
+
+
+async def push_daily_outfit_memory(
+    port_or_app,
+    context,
+    *,
+    local_date: str,
+    outfit_summary: str,
+    image_id: str = "",
+    weather: str = "",
+    occurred_at: str = "",
+) -> str | None:
+    """Push a confirmed daily outfit summary into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_daily_outfit_push_record(
+        context,
+        local_date=local_date,
+        outfit_summary=outfit_summary,
+        image_id=image_id,
+        weather=weather,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)
+
+
+async def push_generated_photo_memory(
+    port_or_app,
+    context,
+    *,
+    artifact_id: str,
+    caption: str,
+    prompt: str = "",
+    occurred_at: str = "",
+) -> str | None:
+    """Push a delivered generated photo caption into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_generated_photo_push_record(
+        context,
+        artifact_id=artifact_id,
+        caption=caption,
+        prompt=prompt,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)
+
+
+async def push_qzone_life_post_memory(
+    port_or_app,
+    context,
+    *,
+    operation_id: str,
+    text: str,
+    image_count: int = 0,
+    occurred_at: str = "",
+) -> str | None:
+    """Push a published QZone life post into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_qzone_life_post_push_record(
+        context,
+        operation_id=operation_id,
+        text=text,
+        image_count=image_count,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)

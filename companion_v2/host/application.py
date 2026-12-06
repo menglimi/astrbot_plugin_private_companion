@@ -74,6 +74,7 @@ from companion_v2.execution.waiting import BackgroundTaskQueue
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.model_gateway.budget import BudgetLedger, configuration_fields as budget_configuration_fields
 from companion_v2.model_gateway.routing import CONSUMER, ModelRouter
@@ -234,7 +235,7 @@ class CompanionApplication:
     WAL_CHECKPOINT_INTERVAL_SECONDS = 30.0
     TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS = 600.0
     TELEMETRY_RETENTION_INTERVAL_SECONDS = 21600.0
-    TELEMETRY_RETENTION_VACUUM_PAGES = 2048
+    TELEMETRY_RETENTION_VACUUM_PAGES = 512
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
     # How long one drive pass may occupy the loop before the rest of the
@@ -273,7 +274,8 @@ class CompanionApplication:
                  runtime_identity=None, presence_port=None, segmentation=SegmentationPolicy(), voice_policy=None,
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
-                 qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
+                 qzone_transport=None, default_provider_resolver=None, default_fallback_resolver=None,
+                 reasoning_policy_resolver=None, provider_lookup=None,
                  live_provider_ids=None, catalog_signature=None,
                  knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
                  external_memory_reader=None, wake_port=None,
@@ -525,6 +527,8 @@ class CompanionApplication:
         self.messages.reply_pokes = sender.supports_poke
         self.router = ModelRouter(self.configuration, profiles, providers,
                                   default_provider_resolver=default_provider_resolver,
+                                  default_fallback_resolver=default_fallback_resolver,
+                                  reasoning_policy_resolver=reasoning_policy_resolver,
                                   provider_lookup=provider_lookup,
                                   live_provider_ids=live_provider_ids,
                                   catalog_signature=catalog_signature)
@@ -1060,11 +1064,19 @@ class CompanionApplication:
         freed_pages = 0
         did_work = (
             archive_stats.get("core_rows_archived", 0) > 0
+            or archive_stats.get("live_core_rows_slimmed", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
             or task_prune.tasks_deleted > 0
         )
-        if did_work:
+        has_freelist = False
+        if not did_work:
+            try:
+                row = self.runtime.read_one("PRAGMA freelist_count", ())
+                has_freelist = bool(row and int(row[0] or 0) > 0)
+            except Exception:
+                has_freelist = False
+        if did_work or has_freelist:
             inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
             if callable(inc_vacuum):
                 try:
@@ -1074,11 +1086,14 @@ class CompanionApplication:
                         "[CompanionV2] 定时增量页回收跳过 error_type=%s",
                         type(error).__name__,
                     )
-            self._checkpoint_wal_stores()
+            if did_work or freed_pages > 0:
+                self._checkpoint_wal_stores()
+        if did_work or freed_pages > 0:
             logger.info(
-                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d laya_archived=%d "
+                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d live_slimmed=%d laya_archived=%d "
                 "metadata_pruned=%d tasks_pruned=%d task_child_rows=%d freed_pages=%d ttl_days=%d",
                 archive_stats.get("core_rows_archived", 0),
+                archive_stats.get("live_core_rows_slimmed", 0),
                 archive_stats.get("laya_payloads_archived", 0),
                 metadata_stats.get("total_pruned", 0),
                 task_prune.tasks_deleted,
@@ -1398,11 +1413,24 @@ class CompanionApplication:
 
     async def _advance_foreground(self):
         require(await self._run_in_thread(self.tasks.check_generation))
-        for task_id, (work, worker) in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    await self._run_in_thread(self.flow.completed, work.batch_id, worker.result())
-                del self._workers[task_id]
+        failed_foreground = []
+        reaped = reap_done_workers(
+            self._workers,
+            extract=lambda pair: pair[1],
+            on_error=lambda _task_id, pair, exc: failed_foreground.append(
+                (pair[0], getattr(exc, "code", None) or "foreground_worker_failed")
+            ),
+            log=logger,
+            label="foreground_worker",
+        )
+        for _task_id, (work, _worker), result in reaped:
+            await self._run_in_thread(self.flow.completed, work.batch_id, result)
+        for work, code in failed_foreground:
+            await self._run_in_thread(
+                self.flow.completed,
+                work.batch_id,
+                Outcome.failed(code, "foreground worker raised an unexpected exception"),
+            )
         available = self.worker_limit - len(self._workers)
         if available > 0:
             active = tuple(work for work, _ in self._workers.values())
@@ -1681,14 +1709,15 @@ class CompanionApplication:
                 await self.external.close()
             for task_id, (_, worker) in tuple(self._workers.items()):
                 if worker.done():
+                    self._workers.pop(task_id, None)
                     if not worker.cancelled():
                         worker.exception()
-                    del self._workers[task_id]
             handles = self.active_handles
             if not handles and not self._workers and not self.background.pending:
                 self.state = "stopped"
                 if self.owns_runtime:
-                    self.runtime.close()
+                    # Draining readers can take seconds; never do it on the loop.
+                    await asyncio.to_thread(self.runtime.close)
                     self._storage_closed = True
                 # An externally owned runtime keeps both stores for stopped views.
             return ShutdownReport(self.state, handles, self._storage_closed)

@@ -55,6 +55,10 @@
   padding-bottom:calc(var(--sp-7) + env(safe-area-inset-bottom,0px));
   scroll-padding-bottom:calc(var(--sp-7) + env(safe-area-inset-bottom,0px));
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .ct-main{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--shell-pad,var(--sp-6)) + var(--sp-6) + env(safe-area-inset-bottom,0px));
+  scroll-padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--shell-pad,var(--sp-6)) + var(--sp-7) + env(safe-area-inset-bottom,0px));
+}
 /* 换页容器。页头、提示、正文一起进出：它们是一屏的三段，
    只滑正文会出现「标题先换、内容后到」的两拍。 */
 .ct-view{display:flex;flex-direction:column;gap:var(--ct-v-section);min-width:0}

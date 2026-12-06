@@ -8,7 +8,7 @@ from typing import Callable
 
 import aiohttp
 
-from .comfyui_service import ComfyDownloadError, ComfyUIService
+from .comfyui_service import ComfyDownloadError, ComfyUIIdleUnloader, ComfyUIService
 from .comfyui_workflows import append_prompt_warnings, fill_workflow, validate_mapping
 from .image_operations import inspect_image
 from .image_preparation_task import PreparationError
@@ -19,11 +19,18 @@ class NativeRejected(PreparationError):
 
 
 class NativeClient:
-    def __init__(self, backend: str, config: dict, directory):
+    def __init__(self, backend: str, config: dict, directory, *, idle_unloader: ComfyUIIdleUnloader | None = None):
         self.backend, self.config = backend, config
-        self.comfy = ComfyUIService(config, directory) if backend == "comfyui" else None
+        self.comfy = ComfyUIService(config, directory, idle_unloader=idle_unloader) if backend == "comfyui" else None
         self.session = None
         self._pending_comfy_warnings: list[dict] = []
+
+    def schedule_comfy_idle_unload(self) -> bool:
+        return self.comfy.schedule_idle_unload() if self.comfy is not None else False
+
+    def cancel_comfy_idle_unload(self) -> None:
+        if self.comfy is not None:
+            self.comfy.cancel_idle_unload()
 
     async def close(self):
         if self.comfy is not None:
@@ -129,6 +136,7 @@ class NativeClient:
             boundary="prompt_workflow",
             warnings=comfy_warnings or None,
         )
+        self.cancel_comfy_idle_unload()
         result = await self.request("POST", "/prompt", json={"client_id": self.comfy.client_id, "prompt": workflow})
         task_id = result.get("prompt_id") if isinstance(result, dict) else None
         if not isinstance(task_id, str) or not 1 <= len(task_id) <= 256:
@@ -138,7 +146,10 @@ class NativeClient:
 
     async def poll_comfy(self, task_id: str, output_node: str) -> dict:
         self.comfy._tasks[task_id] = output_node
-        return await self.comfy.get_result(task_id)
+        result = await self.comfy.get_result(task_id)
+        if isinstance(result, dict) and result.get("status") in {"completed", "failed"}:
+            self.schedule_comfy_idle_unload()
+        return result
 
     async def download_comfy(self, url: str) -> bytes:
         base_url = (
@@ -158,10 +169,15 @@ class NativeClient:
             if exc.code == "output_redirect_blocked":
                 raise PreparationError("output_redirect_blocked") from exc
             raise PreparationError("output_unavailable") from exc
+        finally:
+            self.schedule_comfy_idle_unload()
 
     async def cancel_comfy(self, task_id: str, output_node: str) -> dict:
         self.comfy._tasks[task_id] = output_node
-        return await self.comfy.cancel(task_id)
+        try:
+            return await self.comfy.cancel(task_id)
+        finally:
+            self.schedule_comfy_idle_unload()
 
     async def generate_sd(self, plan: dict, prompt: dict, references: dict[str, bytes]) -> tuple[list[bytes], dict]:
         payload = {**plan["parameters"], "prompt": prompt["positive"], "negative_prompt": prompt["negative"],

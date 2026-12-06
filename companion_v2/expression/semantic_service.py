@@ -404,7 +404,9 @@ class SemanticService:
             # owner lock, so a previous fill cannot hold up this turn.
             if cfg["memory_enabled"]:
                 try:
-                    rows = self.app.runtime.read_all(
+                    # Reply-path reads must never run synchronously on the
+                    # event-loop thread when the shared reader pool is busy.
+                    rows = await self.app.runtime.read_all_async(
                         "SELECT event_json FROM conversation_inputs "
                         "WHERE batch_id=? AND withdrawn=0 ORDER BY position",
                         (run.task.spec.request_ref,),

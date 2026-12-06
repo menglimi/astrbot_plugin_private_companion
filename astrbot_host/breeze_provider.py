@@ -11,11 +11,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import io
 import json
 import logging
 import os
 import struct
 import tempfile
+import threading
+import time
 import weakref
 from copy import deepcopy
 from urllib.parse import quote, urlsplit
@@ -26,6 +30,7 @@ from .breeze_audio import BREEZE_FALLBACK_INSTRUCTION, BREEZE_PROVIDER_TYPE
 
 logger = logging.getLogger(__name__)
 _DEFAULT_LOGGER = logger
+_REF_BYTES_UNSET = object()
 
 DEFAULT_API_BASE = "https://api.breeze.blue/v1"
 DEFAULT_MODEL = "breeze-tts-2"
@@ -630,6 +635,59 @@ def _schedule_cleanup(path: str, delay: float = 60.0) -> None:
         pass
 
 
+_LOCAL_PROBE_CACHE_LOCK = threading.Lock()
+_LOCAL_PROBE_CACHE: dict[str, tuple[str, dict | None, float]] = {}
+_LOCAL_PROBE_TTL_SECONDS = 300.0
+_REF_AUDIO_CACHE_LOCK = threading.Lock()
+_REF_AUDIO_CACHE: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+_REF_AUDIO_CACHE_MAX_ITEMS = 8
+_REF_AUDIO_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def clear_local_probe_cache(api_base: str | None = None) -> None:
+    """Clear shared Breeze local probe cache (for tests or server switches)."""
+    with _LOCAL_PROBE_CACHE_LOCK:
+        if api_base is None:
+            _LOCAL_PROBE_CACHE.clear()
+        else:
+            _LOCAL_PROBE_CACHE.pop(str(api_base).rstrip("/"), None)
+
+
+def _read_ref_audio_cached(path: str) -> bytes | None:
+    """Read reference audio bytes off-loop with bounded (path, mtime_ns, size) caching."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_size <= 0 or st.st_size > MAX_RESPONSE_AUDIO_BYTES:
+        return None
+    cache_key = (path, st.st_mtime_ns, st.st_size)
+    if st.st_size <= _REF_AUDIO_CACHE_MAX_BYTES:
+        with _REF_AUDIO_CACHE_LOCK:
+            cached = _REF_AUDIO_CACHE.get(cache_key)
+            if cached is not None:
+                _REF_AUDIO_CACHE.move_to_end(cache_key)
+                return cached
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_RESPONSE_AUDIO_BYTES + 1)
+    except OSError:
+        return None
+    if not data or len(data) > MAX_RESPONSE_AUDIO_BYTES:
+        return None
+    if len(data) <= _REF_AUDIO_CACHE_MAX_BYTES:
+        with _REF_AUDIO_CACHE_LOCK:
+            _REF_AUDIO_CACHE[cache_key] = data
+            _REF_AUDIO_CACHE.move_to_end(cache_key)
+            while len(_REF_AUDIO_CACHE) > _REF_AUDIO_CACHE_MAX_ITEMS:
+                _REF_AUDIO_CACHE.popitem(last=False)
+    return data
+
+
+def _write_pcm_wav_file(pcm_body: bytes, sample_rate: int) -> str:
+    return _write_audio_file(_pcm_to_wav(pcm_body, sample_rate), "wav")
+
+
 def _write_audio_file(data: bytes, output_format) -> str:
     """把裸音频字节写入临时文件并返回路径。
 
@@ -946,6 +1004,7 @@ def ensure_breeze_provider(logger=None) -> str:
                 # 探测只判实现，不缓存采样率（采样率在合成响应头 X-Sample-Rate 里）。
                 self._local_impl = None
                 self._local_probe_info = None
+                self._shared_client_owner = None
                 self.client = None
                 set_model = getattr(self, "set_model", None)
                 if callable(set_model):
@@ -992,8 +1051,13 @@ def ensure_breeze_provider(logger=None) -> str:
                 return payload
 
             async def _session(self):
-                """延迟创建 aiohttp 会话，避免无请求时占用连接。"""
-                if self.client is None:
+                """延迟创建 aiohttp 会话，克隆体复用原型长连接并检查关闭状态。"""
+                if self.client is not None and not getattr(self.client, "closed", False):
+                    return self.client
+                owner = getattr(self, "_shared_client_owner", None)
+                if owner is not None and owner is not self:
+                    return await owner._session()
+                if self.client is None or getattr(self.client, "closed", False):
                     import aiohttp
 
                     # 不设请求级超时：合成超时由陪伴插件在调用侧接管
@@ -1004,26 +1068,36 @@ def ensure_breeze_provider(logger=None) -> str:
                 return self.client
 
             async def _probe_local(self) -> str:
-                """惰性探测本地引擎实现：命中官方判据即官方开源仓库，否则 MLX。
-
-                官方仓库有 GET /v1/model（JSON 里带 codec 帧率 frame_rate 与
-                model_digest），MLX 封装没有该路由（404）。判据是 200 + JSON dict +
-                含 frame_rate 或 model_digest，避免把任意返回 200 JSON 的服务误判成
-                官方实现。探测失败（超时/网络错）按 mlx 兜底，等价于本次改动之前的
-                唯一行为，因此探测本身不会让既有当地用户「连不上」。每个实例只探一次
-                并缓存结果。
-
-                探测只负责判实现，**不**缓存 frame_rate：它是 codec 帧率（每秒 token
-                数，官方 12.5），不是音频采样率；采样率取自合成响应头 X-Sample-Rate。
-                命中的 JSON 留一份供「测试连接」记诊断日志。
-                """
+                """惰性探测本地引擎实现：确定结果按 base_url 共享缓存，瞬时失败不永锁 mlx。"""
+                owner = getattr(self, "_shared_client_owner", None) or self
                 if self._local_impl is not None:
                     return self._local_impl
-                impl = LOCAL_IMPL_MLX
-                try:
-                    import aiohttp
+                if owner is not self and getattr(owner, "_local_impl", None) is not None:
+                    self._local_impl = owner._local_impl
+                    self._local_probe_info = getattr(owner, "_local_probe_info", None)
+                    return self._local_impl
 
-                    session = await self._session()
+                import aiohttp
+
+                session = await self._session()
+                real_session = isinstance(session, aiohttp.ClientSession)
+                base_key = str(self.api_base or "").rstrip("/")
+                now = time.monotonic()
+                if real_session and base_key:
+                    with _LOCAL_PROBE_CACHE_LOCK:
+                        cached = _LOCAL_PROBE_CACHE.get(base_key)
+                    if cached is not None and cached[2] > now:
+                        self._local_impl = cached[0]
+                        self._local_probe_info = cached[1]
+                        if owner is not self:
+                            owner._local_impl = cached[0]
+                            owner._local_probe_info = cached[1]
+                        return cached[0]
+
+                impl = LOCAL_IMPL_MLX
+                probe_info = None
+                deterministic = False
+                try:
                     async with session.get(
                         f"{self.api_base}/model",
                         headers=self._request_headers(),
@@ -1034,71 +1108,83 @@ def ensure_breeze_provider(logger=None) -> str:
                         body = await _read_body(response, MAX_RESPONSE_METADATA_BYTES) if status == 200 else b""
                     if status == 200:
                         info = json.loads(body)
+                        deterministic = True
                         if isinstance(info, dict) and (
                             "frame_rate" in info or "model_digest" in info
                         ):
                             impl = LOCAL_IMPL_OFFICIAL
-                            self._local_probe_info = info
-                except Exception as error:  # 探测只是择优，失败不能影响合成
-                    # 类定义嵌套在 ensure_breeze_provider 内，直接写 logger 会命中
-                    # 该函数的参数（默认 None），这里显式用模块级 logger。
+                            probe_info = info
+                    elif 400 <= status < 500:
+                        # 404/405/400 definitively indicate an MLX/non-official endpoint.
+                        deterministic = True
+                except Exception as error:  # 探测只是择优，瞬时失败当次按 mlx 兜底但不永锁
                     _DEFAULT_LOGGER.debug(
-                        "[Breeze TTS] 本地引擎能力探测失败，按 MLX 封装处理: %s",
+                        "[Breeze TTS] 本地引擎能力探测瞬时失败，本次按 MLX 兜底（不永久锁定）: %s",
                         type(error).__name__)
-                self._local_impl = impl
+                    return LOCAL_IMPL_MLX
+
+                if deterministic:
+                    self._local_impl = impl
+                    self._local_probe_info = probe_info
+                    if owner is not self:
+                        owner._local_impl = impl
+                        owner._local_probe_info = probe_info
+                    if real_session and base_key:
+                        with _LOCAL_PROBE_CACHE_LOCK:
+                            _LOCAL_PROBE_CACHE[base_key] = (
+                                impl,
+                                probe_info,
+                                now + _LOCAL_PROBE_TTL_SECONDS,
+                            )
                 return impl
 
-            def _official_form(self, text: str):
-                """构造官方 /audio/speech 的 multipart 表单，返回 (form, 文件句柄)。
-
-                aiohttp 的 FormData 只有文本字段时会被编码成 urlencoded，而官方
-                路由按 multipart 表单接收，所以给文本字段显式 content_type 强制
-                multipart。ref_audio 官方收的是**文件上传**（不是路径字符串），
-                句柄由调用方负责关闭。
-
-                官方要求 ref_audio 与 ref_text 成对出现（只给一个必 400）：配对判定
-                见 _official_ref_pair；只配其一时两者都不发，音频打不开时 ref_text
-                也一并不发。
-                """
+            def _official_form(self, text: str, *, ref_bytes: Any = _REF_BYTES_UNSET, ref_audio_name: str = ""):
+                """构造官方 /audio/speech 的 multipart 表单，返回 (form, 文件流句柄)。"""
                 import aiohttp
 
                 params = _request_params(self.config_values, "local")
                 ref_audio, ref_text = _official_ref_pair(params)
                 handle = None
+                uploaded_payload = None
+                uploaded_filename = ref_audio_name
                 if ref_audio:
-                    try:
-                        handle = open(ref_audio, "rb")
-                    except OSError as error:
-                        handle = None
+                    if ref_bytes is _REF_BYTES_UNSET:
+                        data = _read_ref_audio_cached(ref_audio)
+                    else:
+                        data = ref_bytes
+                    if data is not None:
+                        uploaded_payload = data
+                        uploaded_filename = uploaded_filename or os.path.basename(ref_audio) or "ref_audio.wav"
+                    else:
                         ref_text = ""  # 音频发不出去，ref_text 也不能单独发
                         _DEFAULT_LOGGER.debug(
-                            "[Breeze TTS] ref_audio 无法打开（%s），"
-                            "ref_audio/ref_text 本次都不发送",
-                            type(error).__name__)
+                            "[Breeze TTS] ref_audio 无法打开，ref_audio/ref_text 本次都不发送"
+                        )
                 form = aiohttp.FormData()
                 for name, value in _official_form_values(
                     text, self.instructions, params, ref_text
                 ).items():
                     form.add_field(name, value, content_type="text/plain")
-                if handle is not None:
+                if uploaded_payload is not None:
+                    handle = io.BytesIO(uploaded_payload)
                     form.add_field(
                         "ref_audio",
                         handle,
-                        filename=os.path.basename(ref_audio) or "ref_audio.wav",
+                        filename=uploaded_filename or "ref_audio.wav",
                         content_type="audio/wav",
                     )
                 return form, handle
 
             async def _get_audio_official(self, text: str) -> str:
-                """官方开源仓库合成路径：multipart /audio/speech + 裸 PCM 补 wav 头。
-
-                官方服务端是全局单并发（忙时 409 "An inference request is already
-                running"），而插件最多同时打 3 路分块，所以用模块级、按事件循环懒
-                创建的锁把 official 请求串行化；mlx 与云端路径不加锁。wav 采样率取
-                响应头 X-Sample-Rate（缺失/非法回落 24000），不能用 /model 的
-                frame_rate（codec 帧率 12.5）。
-                """
-                form, handle = self._official_form(text)
+                """官方开源仓库合成路径：multipart /audio/speech + 裸 PCM 补 wav 头。"""
+                params = _request_params(self.config_values, "local")
+                ref_audio, _ref_text = _official_ref_pair(params)
+                ref_bytes = await asyncio.to_thread(_read_ref_audio_cached, ref_audio) if ref_audio else None
+                form, handle = self._official_form(
+                    text,
+                    ref_bytes=ref_bytes,
+                    ref_audio_name=os.path.basename(ref_audio) if ref_audio else "",
+                )
                 try:
                     session = await self._session()
                     async with _official_request_lock():
@@ -1132,7 +1218,7 @@ def ensure_breeze_provider(logger=None) -> str:
                     )
                 if not body:
                     raise RuntimeError("Breeze TTS 返回了空音频数据。")
-                return _write_audio_file(_pcm_to_wav(body, sample_rate), "wav")
+                return await asyncio.to_thread(_write_pcm_wav_file, body, sample_rate)
 
             def _validate_cloud_config(self) -> None:
                 """云端前置校验（test 与 get_audio 共用同一组条件与文案）。
@@ -1180,7 +1266,7 @@ def ensure_breeze_provider(logger=None) -> str:
                     )
                 if not body:
                     raise RuntimeError("Breeze TTS 返回了空音频数据。")
-                return _write_audio_file(body, self.output_format)
+                return await asyncio.to_thread(_write_audio_file, body, self.output_format)
 
             async def test(self) -> None:
                 """连通性与鉴权自检：本地按探测结果选 /model（官方）或 /models（MLX）。

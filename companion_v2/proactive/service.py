@@ -81,7 +81,15 @@ from .reminder_events import reminder_voice_marker
 
 CONTACT_KIND = "proactive.compose"
 PLAN_KIND = "proactive.plan"
+CONTACT_BUDGET_SECONDS = 180
+CONTACT_MARGIN_SECONDS = 30
+CONTACT_PROVIDER_TIMEOUT_SECONDS = CONTACT_BUDGET_SECONDS - CONTACT_MARGIN_SECONDS
+PLAN_BUDGET_SECONDS = 90
+PLAN_MARGIN_SECONDS = 15
+PLAN_PROVIDER_TIMEOUT_SECONDS = PLAN_BUDGET_SECONDS - PLAN_MARGIN_SECONDS
 JUDGE_TIMEOUT_SECONDS = 90
+JUDGE_MARGIN_SECONDS = 15
+JUDGE_PROVIDER_TIMEOUT_SECONDS = JUDGE_TIMEOUT_SECONDS - JUDGE_MARGIN_SECONDS
 # A manual diagnostic composes on the same single background lane as automatic
 # contact work. Wait for a free slot instead of reporting the collision as an
 # admission denial; the bound keeps the operator's test from hanging on a long
@@ -195,16 +203,21 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
     return result or None
 
 
-def contact_profile(provider, *, max_output_tokens=1024):
+def contact_profile(provider, *, max_output_tokens=1024,
+                    timeout_seconds=CONTACT_PROVIDER_TIMEOUT_SECONDS):
     return ModelTaskProfile(CONTACT_KIND, Lane.BACKGROUND, provider,
         "保持原人格；按本轮生成方式和真实来源组织主动联系。",
-        max_output_tokens=max_output_tokens, prompt_sections=prompt_sections())
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        prompt_sections=prompt_sections())
 
 
-def plan_profile(provider, *, max_output_tokens=1024):
+def plan_profile(provider, *, max_output_tokens=1024,
+                 timeout_seconds=PLAN_PROVIDER_TIMEOUT_SECONDS,
+                 reasoning_policy="off"):
     return ModelTaskProfile(PLAN_KIND, Lane.BACKGROUND, provider,
         "只规划主动联系的时机与新回合切口，不写用户可见正文。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def _push_scope(kind):
@@ -218,7 +231,9 @@ def _push_scope(kind):
     return value if value in ("private", "group") else "unknown"
 
 
-def persona_judge_profile(provider, *, max_output_tokens=260):
+def persona_judge_profile(provider, *, max_output_tokens=260,
+                          timeout_seconds=JUDGE_PROVIDER_TIMEOUT_SECONDS,
+                          reasoning_policy="off"):
     """The post-draft persona judgement, as its own registered background task.
 
     The host registers this profile next to the contact profile; without it the
@@ -226,7 +241,9 @@ def persona_judge_profile(provider, *, max_output_tokens=260):
     of sending it unjudged.
     """
     return ModelTaskProfile(JUDGE_KIND, Lane.BACKGROUND, provider,
-        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。", max_output_tokens=max_output_tokens)
+        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def _segmentation_policy(settings):
@@ -387,9 +404,9 @@ class ProactiveContacts:
         self.gateway = self.runner = self.plan_runner = self.generation = self.judge_runner = None
         self.registrations = (TaskRegistration(TaskDefinition(CONTACT_KIND, GROUP, GROUP, Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(GROUP, "local", "1", "contact-worker-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=2), self.validate),
+            timeout_seconds=CONTACT_BUDGET_SECONDS, max_attempts=1, concurrency=2), self.validate),
             TaskRegistration(TaskDefinition(PLAN_KIND, GROUP, GROUP, Lane.BACKGROUND,
-                side_effect=SideEffect.NONE, timeout_seconds=90, max_attempts=1, concurrency=2),
+                side_effect=SideEffect.NONE, timeout_seconds=PLAN_BUDGET_SECONDS, max_attempts=1, concurrency=2),
                 self.validate_plan),
             TaskRegistration(TaskDefinition(JUDGE_KIND, GROUP, GROUP, Lane.BACKGROUND,
                 side_effect=SideEffect.LOCAL, binding=ProviderBinding(GROUP, "local", "1", "contact-judge-1"),
@@ -766,10 +783,15 @@ class ProactiveContacts:
 
     def _last_plan_at(self, context, name):
         """When this relationship last sealed a voice or poke plan, if ever."""
-        document_path = {"voice": "$.voice", "poke": "$.poke"}[name]
-        row = self.runtime.read_one("""SELECT created_at FROM proactive_contacts
-            WHERE origin_key = ? AND json_extract(record_json, ?) IS NOT NULL
-            ORDER BY created_at DESC LIMIT 1""", (context.key, document_path))
+        query = {
+            "voice": """SELECT created_at FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.voice') IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1""",
+            "poke": """SELECT created_at FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.poke') IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1""",
+        }[name]
+        row = self.runtime.read_one(query, (context.key,))
         return datetime.fromisoformat(row["created_at"]) if row is not None else None
 
     def _planned_pokes(self, context, preferences, at):
@@ -801,7 +823,7 @@ class ProactiveContacts:
         last = self._last_plan_at(context, "poke") if minutes > 0 else None
         return last is None or at >= last + timedelta(minutes=minutes)
 
-    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None):
+    def _expression_plans(self, context, preferences, body, decision, at, *, policy=None, voice_instructions=""):
         """Decide what may leave, from model intent plus the relationship's own accounting.
 
         The model only says that a voice note or a poke would suit the moment.
@@ -812,11 +834,13 @@ class ProactiveContacts:
         if body is None or not body.strip():
             return None, None
         voice = poke = None
+        instructions = voice_instructions.strip()[:500] if isinstance(voice_instructions, str) else ""
         voice_worthy = decision.get("voice_worthy")
         wants_voice = (
             voice_worthy is not False
             and (decision.get("voice_intent") is True
-                 or (voice_worthy is True and decision.get("voice_intent") is not False))
+                 or (voice_worthy is True and decision.get("voice_intent") is not False)
+                 or (bool(instructions) and decision.get("voice_intent") is not False))
         )
         if wants_voice and self._voice_available(context, preferences, at):
             policy = policy or VoiceReplyPolicy(position="after_text")
@@ -837,7 +861,8 @@ class ProactiveContacts:
                 voice = VoicePlan(speech, provider_id=policy.provider_for_language(
                         context.scope.kind.value,
                         language=detected_speech_language(speech) or None),
-                    timeout_seconds=policy.timeout_seconds, position=policy.position)
+                    timeout_seconds=policy.timeout_seconds, position=policy.position,
+                    instructions=instructions)
             else:
                 logger.info("V2 proactive voice omitted: speech unavailable or too long language=%s", policy.language)
         if decision.get("poke_intent") is True and self._poke_available(context, preferences, at):
@@ -1184,6 +1209,7 @@ class ProactiveContacts:
                             else:
                                 self._continuity(context, history, interaction, automatic_origin, at)
                             feasible, originals, records_by_id = [], {}, {}
+                            prior_by_purpose = {}
                             for intent in intents:
                                 if not explicit_reminder and preferences.reason(
                                         intent.purpose, ignore_time_restrictions=administrator_test,
@@ -1198,9 +1224,14 @@ class ProactiveContacts:
                                 # Preference weights affect this competition only, never rights or scheduling.
                                 weight = preferences.weight(intent.purpose)
                                 if automatic_origin is not None:
-                                    prior = self.runtime.read_one("""SELECT record_json FROM proactive_contacts
-                                        WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
-                                        ORDER BY created_at DESC LIMIT 1""", (context.key, intent.purpose))
+                                    if intent.purpose not in prior_by_purpose:
+                                        prior_by_purpose[intent.purpose] = self.runtime.read_one(
+                                            """SELECT record_json FROM proactive_contacts
+                                            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
+                                            ORDER BY created_at DESC LIMIT 1""",
+                                            (context.key, intent.purpose),
+                                        )
+                                    prior = prior_by_purpose[intent.purpose]
                                     if prior is not None:
                                         previous = json.loads(prior["record_json"])
                                         feedback = previous.get("silence_feedback", {})
@@ -1638,6 +1669,49 @@ class ProactiveContacts:
                         }
         return None
 
+    def _note_foreground_busy(self, context, *, at):
+        streaks = getattr(self, "_foreground_busy_streaks", None)
+        if streaks is None:
+            streaks = {}
+            self._foreground_busy_streaks = streaks
+        key = getattr(context, "key", None) or ""
+        streak = streaks.get(key, 0) + 1
+        if len(streaks) >= 1024 and key not in streaks:
+            streaks.clear()
+        streaks[key] = streak
+        if streak == 3:
+            turn_id = "unknown"
+            stalled_seconds = 0.0
+            try:
+                from companion_v2.conversation.native_turns import latest as latest_turn, latest_scope
+                row = latest_turn(self.runtime, key) or latest_scope(self.runtime, context.scope)
+                if isinstance(row, dict):
+                    turn_id = str(row.get("turn_id") or "unknown")
+                    ts_raw = row.get("phase_at") or row.get("observed_at")
+                    if isinstance(ts_raw, str) and ts_raw:
+                        iso_raw = ts_raw[:-1] + "+00:00" if ts_raw.endswith(("Z", "z")) else ts_raw
+                        started = datetime.fromisoformat(iso_raw)
+                        if started.tzinfo is None:
+                            started = started.replace(tzinfo=timezone.utc)
+                        now_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
+                        if now_at.tzinfo is None:
+                            now_at = now_at.replace(tzinfo=timezone.utc)
+                        stalled_seconds = max(0.0, (now_at - started).total_seconds())
+            except Exception:
+                pass
+            logger.warning(
+                "[CompanionV2] 主动联系连续被 foreground_busy 阻塞 context_key=%s streak=%d turn_id=%s stalled_seconds=%.1f",
+                key,
+                streak,
+                turn_id,
+                stalled_seconds,
+            )
+
+    def _clear_foreground_busy_streak(self, context):
+        streaks = getattr(self, "_foreground_busy_streaks", None)
+        if streaks:
+            streaks.pop(getattr(context, "key", None) or "", None)
+
     def _pre_compose_skip_reason(self, job, preferences, at):
         """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
 
@@ -1648,9 +1722,11 @@ class ProactiveContacts:
             return None
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if ((reminder_marker is None or reminder_marker["kind"] != "reminder_due")
-                and foreground_busy(self.runtime, job.context, at=at)):
-            return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+        if reminder_marker is None or reminder_marker["kind"] != "reminder_due":
+            if foreground_busy(self.runtime, job.context, at=at):
+                self._note_foreground_busy(job.context, at=at)
+                return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+            self._clear_foreground_busy_streak(job.context)
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
             return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
@@ -2067,9 +2143,18 @@ class ProactiveContacts:
                 cadence=cadence_payload, prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
-            variable_extra = (news_presentation_instruction(segmentation)
-                              if job.intent.purpose == "news"
-                              or source_origin is not None and "news_event" in source_origin else "")
+            news_extra = (news_presentation_instruction(segmentation)
+                          if job.intent.purpose == "news"
+                          or source_origin is not None and "news_event" in source_origin else "")
+            spill_signal, spill_extra = await asyncio.to_thread(
+                self._emotional_spill_for_contact,
+                job.context,
+                purpose=job.intent.purpose,
+                source_origin=source_origin,
+                administrator_test=job.administrator_test,
+                at=at,
+            )
+            variable_extra = "\n".join(text for text in (news_extra, spill_extra) if text)
             if stable_extra:
                 request = replace(request, instruction=request.instruction + "\n" + stable_extra)
             if variable_extra:
@@ -2444,6 +2529,8 @@ class ProactiveContacts:
             if provenance is not None:
                 document["news_provenance"] = provenance
                 document["request_hash"] = job.request_hash
+            if spill_signal is not None and spill_signal.active and body is not None:
+                document["emotional_spill_used"] = True
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
                 with self.runtime.transaction() as connection:
@@ -2495,8 +2582,14 @@ class ProactiveContacts:
                         if job.diagnostic_image_intent is not None and reaction is None:
                             raise TaskError("proactive_diagnostic_image_unavailable",
                                             "the authorized image changed or could not be sealed for delivery")
-                        voice, poke = self._expression_plans(job.context, preferences, body, decision_data, self.tasks.now(),
-                                                             policy=job.voice_policy)
+                        outfit_voice_cue = (
+                            outfit_event.get("voice_cue", "")
+                            if isinstance(outfit_event, dict) else ""
+                        )
+                        voice, poke = self._expression_plans(
+                            job.context, preferences, body, decision_data, self.tasks.now(),
+                            policy=job.voice_policy, voice_instructions=outfit_voice_cue,
+                        )
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
                         if body is not None:
                             if deferred_reaction_intent is not None:
@@ -2563,6 +2656,8 @@ class ProactiveContacts:
                                     delivery_id=part_request.delivery_id,
                                     at=self.tasks.now(),
                                 )
+                            if document.get("emotional_spill_used"):
+                                self._mark_emotional_spill_emitted(job.context, self.tasks.now())
                         run.record_operation(operation.operation_id)
 
             await asyncio.to_thread(_commit_generated_contact_sync)
@@ -3262,6 +3357,8 @@ class ProactiveContacts:
                     if send:
                         require(self.delivery.queue(self._part_request(contact_id, context, document, 0,
                             datetime.fromisoformat(document["opened_at"]))))
+                        if document.get("emotional_spill_used"):
+                            self._mark_emotional_spill_emitted(context, self.tasks.now())
                     require(self.operations.transition(operation.operation_id, expected_state=OperationState.ACCEPTED,
                         next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
                     run.record_operation(operation.operation_id)
@@ -3275,6 +3372,40 @@ class ProactiveContacts:
             await self._push_contact(context, contact_id, final_body, data.get("purpose"))
         return TaskResult("succeeded", effect="committed", result_ref=contact_id,
                           operation_id=operation.operation_id, receipt_ref=operation.operation_id)
+
+    _EMOTIONAL_SPILL_EXCLUDED_PURPOSES = frozenset({
+        "news", "official_alert", "reminder", "environment", "repair",
+    })
+
+    def _emotional_spill_for_contact(self, context, *, purpose, source_origin, administrator_test, at):
+        """Return ``(signal, round_guidance)`` for eligible private contacts (0 system-prefix impact)."""
+        if administrator_test or purpose in self._EMOTIONAL_SPILL_EXCLUDED_PURPOSES:
+            return None, ""
+        if isinstance(source_origin, dict) and any(
+            key in source_origin for key in ("news_event", "official_alert_event", "reminder_event")
+        ):
+            return None, ""
+        try:
+            from companion_v2.relationships.affect_dynamics import emotional_spill_context_for
+
+            signal = emotional_spill_context_for(self.runtime, context, at)
+        except Exception:
+            return None, ""
+        if not signal.active or not signal.owner_chat_hint:
+            return signal, ""
+        return signal, "【轻柔情绪外溢参考】" + signal.owner_chat_hint
+
+    def _mark_emotional_spill_emitted(self, context, at):
+        try:
+            from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
+
+            pair = pair_from_context(context)
+            if pair is None:
+                return
+            role_id, user_key, bot_id = pair
+            AffectDynamicsStore(self.runtime).mark_spill_emitted(role_id, user_key, at=at, bot_id=bot_id)
+        except Exception:
+            pass
 
     async def _push_contact(self, context, contact_id, body, purpose):
         """把刚排进投递的主动消息推给对外表达记忆的一方；失败不影响这次投递。
@@ -3379,7 +3510,9 @@ class ProactiveContacts:
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
             if foreground_busy(self.runtime, request.context, at=at):
+                self._note_foreground_busy(request.context, at=at)
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
+            self._clear_foreground_busy_streak(request.context)
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],
                                    administrator_test=administrator_test,
@@ -3413,7 +3546,7 @@ class ProactiveContacts:
                      else self.images.read(request.context, generated))
             if image_manifest(image) != generated["manifest"]:
                 raise TaskError("contact_image_changed", "the original proactive image changed before delivery")
-            return DeliveryContent(part_text, (image,))
+            return DeliveryContent(part_text, (image,), voice=voice, poke=poke)
         reaction = data.get("reaction")
         # A confirmed reaction may start its cooldown before the text parts are sent.
         if reaction is not None and request.sequence <= image_sequence:

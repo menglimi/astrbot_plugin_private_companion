@@ -35,7 +35,48 @@ def stamp_game_changes(previous, draft, now):
             room["updated_at"] = now
             if (room["status"] in {"finished", "closed"}
                     and (before is None or before["status"] != room["status"])):
-                room["ended_at"] = now
+                if recorded_time(room.get("ended_at")) is None:
+                    room["ended_at"] = now
+
+
+def structured_game_result(record, *, state=None, room_id=None):
+    """Build an authoritative match-result payload when a game is finished."""
+    if not isinstance(record, dict) or record.get("status") != "finished":
+        return None
+    outcome = record.get("outcome")
+    winner_map = {"player": "user", "bot": "companion", "draw": "draw"}
+    winner = winner_map.get(outcome)
+    if winner is None:
+        return None
+    kind = str(record.get("game_type") or "tictactoe")
+    label = GAME_LABELS.get(kind, kind)
+    game_id = str(record.get("game_id") or "")
+    resolved_room_id = str(room_id or game_id)
+    timed_out = bool(record.get("timed_out") or (isinstance(state, dict) and state.get("timed_out")))
+    if kind == "draw_guess":
+        summary = (
+            "你画我猜结束：合作猜中"
+            if winner == "user"
+            else ("你画我猜结束：作画超时，本轮未猜中" if timed_out else "你画我猜结束：本轮未猜中")
+        )
+    elif kind == "turtle_soup":
+        summary = "海龟汤结束：成功解开汤底" if winner == "user" else "海龟汤结束：汤底已揭晓"
+    else:
+        summary = {
+            "user": f"{label}结束：你赢了",
+            "companion": f"{label}结束：对方赢了",
+            "draw": f"{label}结束：双方平局",
+        }[winner]
+    return {
+        "type": "companion_game_finished",
+        "game_id": game_id,
+        "room_id": resolved_room_id,
+        "game_type": kind,
+        "winner": winner,
+        "outcome": outcome,
+        "summary": summary,
+        "finished_at": recorded_time(record.get("ended_at")),
+    }
 
 
 def conversation_records(rooms, kinds, *, now, result_ttl):

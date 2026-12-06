@@ -13,11 +13,13 @@ single turn considers, which keeps the read per turn fixed.
 
 from dataclasses import dataclass
 import json
+import sqlite3
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError, encode
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
+from companion_v2.storage.read_cache import _TransientReadError, cached_read, transient_read_error
 
 
 GROUP = "expression.learning"
@@ -310,27 +312,99 @@ def main_companion_subject(runtime, context):
 
 
 def _sole_private_participant(runtime, context):
-    """The role's only admitted private participant, or None when ambiguous."""
-    parameters = (context.role_binding.role.subject_id, context.scope.bot_id,
-                  context.scope.installation_id)
+    """The role's only admitted private participant, or None when ambiguous.
+
+    The four source tables are scanned once per role scope and the answer is
+    revision-cached: a transient read failure raises ``_TransientReadError`` from
+    the loader so nothing is cached, and fail-open returns None.
+
+    Two hot-path accelerations keep the per-turn read bounded: legacy scan tables
+    whose rows are already deduplicated are skipped outright, and
+    ``conversation_contexts`` pushes the private-scope predicate down onto its
+    indexed ``scope_kind`` column instead of evaluating JSON on every row.
+    """
+    from companion_v2.storage.native_dedup import has_unhashed_context_rows
+
+    role_subject = context.role_binding.role.subject_id
+    bot_id = context.scope.bot_id
+    installation_id = context.scope.installation_id
+    parameters = (role_subject, bot_id, installation_id)
     filter_sql = """json_extract(context_json, '$.role_binding.role.subject_id') = ?
         AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
         AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
         AND json_extract(context_json, '$.audience.scope.kind') = 'private'
         AND json_extract(context_json, '$.actor.subject.subject_id') IS NOT NULL"""
-    subjects = set()
-    for table in ("conversation_batches", "conversation_native_turns",
-                  "conversation_native_observations", "conversation_contexts"):
+    contexts_sql = """SELECT DISTINCT json_extract(context_json, '$.actor.subject.subject_id') AS subject
+        FROM conversation_contexts
+        WHERE json_extract(context_json, '$.role_binding.role.subject_id') = ?
+          AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+          AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+          AND scope_kind IN ('private', '')
+          AND (scope_kind = 'private' OR json_extract(context_json, '$.audience.scope.kind') = 'private')
+          AND json_extract(context_json, '$.actor.subject.subject_id') IS NOT NULL
+        LIMIT 64"""
+    tables = frozenset((
+        "conversation_batches",
+        "conversation_native_turns",
+        "conversation_native_observations",
+        "conversation_contexts",
+    ))
+    cache_key = ("expression.sole_private_participant", role_subject, bot_id, installation_id)
+
+    def load():
+        subjects = set()
         try:
             rows = runtime.read_all(f"""SELECT DISTINCT json_extract(context_json,
-                '$.actor.subject.subject_id') AS subject FROM {table}
+                '$.actor.subject.subject_id') AS subject FROM conversation_batches
                 WHERE {filter_sql} LIMIT 64""", parameters)
-        except Exception:
-            continue
-        subjects.update(row["subject"] for row in rows if row["subject"])
-        if len(subjects) > 1:
-            return None
-    return next(iter(subjects)) if len(subjects) == 1 else None
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        except _TransientReadError:
+            raise
+        except Exception as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                raise transient from error
+        can_probe_unhashed = (
+            isinstance(runtime, sqlite3.Connection)
+            or callable(getattr(runtime, "read_one", None))
+        )
+        for table in ("conversation_native_turns", "conversation_native_observations"):
+            try:
+                if can_probe_unhashed and not has_unhashed_context_rows(
+                        runtime, table, raise_on_transient=True):
+                    continue
+                rows = runtime.read_all(f"""SELECT DISTINCT json_extract(context_json,
+                    '$.actor.subject.subject_id') AS subject FROM {table}
+                    WHERE {filter_sql} LIMIT 64""", parameters)
+            except _TransientReadError:
+                raise
+            except Exception as error:
+                transient = transient_read_error(error)
+                if transient is not None:
+                    raise transient from error
+                continue
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        try:
+            rows = runtime.read_all(contexts_sql, parameters)
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        except _TransientReadError:
+            raise
+        except Exception as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                raise transient from error
+        return next(iter(subjects)) if len(subjects) == 1 else None
+
+    try:
+        return cached_read(runtime, cache_key, tables, load)
+    except _TransientReadError:
+        return None
 
 
 def resolve_role_source_gate(runtime, context):

@@ -419,6 +419,11 @@ class UnifiedCompanionExtensionAPI:
         return await self._mobile_game.create(session_token, request_id, game_type,
                                              via_mobile_gateway=via_mobile_gateway)
 
+    async def companion_v2_mobile_game_rematch(self, session_token, room_id, *, force=False,
+                                               via_mobile_gateway=False):
+        return await self._mobile_game.rematch(session_token, room_id, force=force,
+                                               via_mobile_gateway=via_mobile_gateway)
+
     def companion_v2_mobile_session_user(self, session_token: str) -> dict[str, str]:
         return self._mobile_together.mobile_session_user(session_token)
 
@@ -499,6 +504,35 @@ class UnifiedCompanionExtensionAPI:
         return {"api_version": self.api_version, "product_id": PRODUCT_ID,
                 "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
                 "lifecycle_state": "stopped" if self.controller._terminated else "ready"}
+
+    def get_companion_snapshot(self, *, context=None, now=None):
+        """Expose active continuity snapshot (life_lease / active_episode) for external world bridges."""
+        from datetime import datetime, timezone
+        from companion_v2.role_work.state.continuity import continuity_snapshot
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        runtime = getattr(app, "runtime", None) or getattr(self.controller, "runtime", None)
+        observed_at = now if isinstance(now, datetime) else (
+            app.tasks.now() if app is not None and getattr(app, "tasks", None) is not None
+            else datetime.now(timezone.utc)
+        )
+        target_ctx = context
+        if target_ctx is None and app is not None:
+            bindings = getattr(getattr(app, "state_maintenance", None), "bindings", None) or {}
+            # Only fall back to the sole binding on single-role hosts; multi-role hosts
+            # must pass an explicit context so one role's snapshot never leaks to another.
+            if len(bindings) == 1:
+                only = next(iter(bindings.values()), None)
+                target_ctx = only[0] if isinstance(only, tuple) and only else None
+        if runtime is None or target_ctx is None:
+            return {"life_lease": None, "active_episode": None}
+        return continuity_snapshot(runtime, target_ctx, now=observed_at)
+
+    def should_guard_external_presence_override(self, *, context=None, now=None) -> bool:
+        """True when an active ``life_lease`` guards against external presence/room overrides."""
+        snap = self.get_companion_snapshot(context=context, now=now)
+        return snap.get("life_lease") is not None
 
     def room_furniture_catalog(self):
         manifest = self.manifest()

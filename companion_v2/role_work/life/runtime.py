@@ -9,6 +9,7 @@ from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.execution.models import TERMINAL, TaskError, digest, require, stamp
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.sources.models import SourceRecord
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State
 from companion_v2.role_work.life.physiology import (nap_ready, night_sleep_ready,
@@ -19,6 +20,14 @@ from companion_v2.role_work.journal.models import JournalKind
 
 from .calendar_work import require_window, reserve_routine_slot, routine_for
 from .configuration import GROUP, target_for, values
+from .dream_fragments import (
+    DreamFragmentPool,
+    apply_post_wake_energy_delta,
+    compute_dream_energy_delta,
+    dream_owner_key,
+    read_role_mood_valence,
+    sanitize_fragment_text,
+)
 from .scheduling import (
     next_bedtime,
     next_bedtime_occurrence,
@@ -389,7 +398,7 @@ class RoleLifeRuntime:
         await self.preflight()
         zone = self.settings["timezone"]
         day = local_date or self.app.now().astimezone(ZoneInfo(zone)).date().isoformat()
-        event = self.event("diary-" + day, "生活执行端请求保存本日私人日记；这不是用户聊天内容。")
+        event = self.event("diary-" + day, "夜深安静下来了，想写下今天的私人日记。")
         result = await self.app.journal_triggers.daily(self.context, event, local_date=day, timezone=zone,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
         if result.is_success and result.unwrap().state == "written":
@@ -401,7 +410,7 @@ class RoleLifeRuntime:
         await self.preflight()
         zone = self.settings["timezone"]
         event = self.event("sleep-completed-" + activity.activity_id,
-            "生活执行端确认本段睡眠已结束，没有执行其他醒后动作。", at=activity.updated_at)
+            "刚睡醒，趁着梦里的光影与余温还没散，记下刚才的梦或醒来一瞬的感受。", at=activity.updated_at)
         result = await self.app.journal_triggers.sleep_completed(self.context, event,
             started_at=activity.started_at, completed_at=activity.updated_at, timezone=zone,
             role_instruction=self.instruction, retry_of=retry_of, retry_id=request_id if retry_of else None)
@@ -409,7 +418,100 @@ class RoleLifeRuntime:
             target = self.app.journal_triggers.target(self.context, JournalKind.DREAM,
                 activity.updated_at.astimezone(ZoneInfo(zone)).date().isoformat(), zone)
             await self.derive(target, event)
+            push_items = self._record_post_wake_dream_feedback(activity, target)
+            await self._push_dream_fragments(push_items, local_date=target.key.local_date)
         return result
+
+    async def _push_dream_fragments(self, items, *, local_date: str):
+        """Push grounded post-wake dream derivative snippets to external memory (fail-open)."""
+        if not items:
+            return
+        port = getattr(self.app, "memory_push", None)
+        if port is None:
+            writer = getattr(self.app, "journal_writer", None)
+            port = getattr(writer, "memory_push", None) if writer is not None else None
+        if port is None:
+            return
+        from companion_v2.capabilities.memory_push import build_dream_fragment_push_record, push_memory
+        for item in items:
+            record = build_dream_fragment_push_record(
+                self.context,
+                fragment_id=item["fragment_id"],
+                text=item["text"],
+                local_date=local_date,
+                valence=item["valence"],
+                occurred_at=item["occurred_at"],
+            )
+            if record is not None:
+                await push_memory(port, record)
+
+    def _record_post_wake_dream_feedback(self, activity, target):
+        """Compute bounded post-wake energy_delta (-8..+8) without dream-feeds-dream echo."""
+        push_items = []
+        try:
+            pool = DreamFragmentPool(self.runtime)
+            owner = dream_owner_key(self.context)
+            now = self.app.now()
+            active = pool.list_active(owner, at=now, exclude_dream_echo=True)
+            if active:
+                avg_valence = sum(item.valence for item in active[:4]) / min(4, len(active))
+            else:
+                avg_valence = read_role_mood_valence(self.runtime, self.context)
+            receipt = getattr(activity, "sleep", None)
+            sleep_quality = (
+                (receipt.quality_min + receipt.quality_max) / 2.0
+                if receipt is not None else None
+            )
+            interruptions = receipt.interruptions if receipt is not None else 0
+            afterglow_mode = (self.settings or {}).get("dream_afterglow_mode", "auto")
+            recall_clarity = "partial"
+            try:
+                entry = self.app.role_journal.get(target.key)
+                matching_scope = entry is not None and entry.draft.context.scope == self.context.scope
+                if matching_scope and entry.draft.recall is not None:
+                    recall_clarity = entry.draft.recall.value
+                derivatives = (self.app.role_journal.derivatives(target.key, _validated_entry=entry)
+                               if matching_scope else None)
+                if derivatives is not None:
+                    for raw_frag in derivatives.material.dream_fragments:
+                        cleaned = sanitize_fragment_text(raw_frag)
+                        if cleaned:
+                            push_items.append({
+                                "fragment_id": "df-" + digest([owner, target.key.local_date, cleaned.casefold()])[:24],
+                                "text": cleaned,
+                                "valence": round(max(-1.0, min(1.0, float(avg_valence))), 4),
+                                "occurred_at": now.isoformat(),
+                            })
+            except (NameError, UnboundLocalError):
+                raise
+            except Exception:
+                pass
+            effect = compute_dream_energy_delta(
+                sleep_quality=sleep_quality,
+                dream_valence=avg_valence,
+                recall_clarity=recall_clarity,
+                afterglow_mode=afterglow_mode,
+                interruptions=interruptions,
+                at=now,
+            )
+            pool.record_post_wake_effect(owner, effect)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception:
+            pass
+        return tuple(push_items)
+
+    def post_wake_energy_effect(self):
+        """Read the latest bounded post-wake dream energy_delta (-8..+8) for this role."""
+        if self.context is None:
+            return None
+        return DreamFragmentPool(self.runtime).latest_post_wake_effect(dream_owner_key(self.context))
+
+    def apply_post_wake_energy(self, current_energy: int | None) -> int | None:
+        effect = self.post_wake_energy_effect()
+        if effect is None:
+            return current_energy
+        return apply_post_wake_energy_delta(current_energy, effect.energy_delta)
 
     def launch(self, key, factory, *, timeout_seconds=None):
         if self._closed or key in self._workers:
@@ -428,9 +530,16 @@ class RoleLifeRuntime:
         self._workers[key] = asyncio.create_task(execute(), name="companion:life:" + key)
         def collect(done):
             if timeout_seconds is not None and self._workers.get(key) is done:
+                self._workers.pop(key, None)
                 if not done.cancelled():
-                    self.results[key] = done.result()
-                del self._workers[key]
+                    exc = done.exception()
+                    if exc is not None:
+                        self.results[key] = Outcome.failed(
+                            getattr(exc, "code", None) or "life_execution_failed",
+                            "routine stopped; inspect its recorded outcome",
+                        )
+                    else:
+                        self.results[key] = done.result()
             self.app.notify()
         self._workers[key].add_done_callback(collect)
         return True
@@ -438,11 +547,18 @@ class RoleLifeRuntime:
     def advance(self):
         if self.context is None or self._closed:
             return
-        for key, worker in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    self.results[key] = worker.result()
-                del self._workers[key]
+        reap_done_workers(
+            self._workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                Outcome.failed(
+                    getattr(exc, "code", None) or "life_execution_failed",
+                    "routine stopped; inspect its recorded outcome",
+                ),
+            ),
+            label="life_routine",
+        )
         if self.instruction is None or self._retired:
             return
         try:

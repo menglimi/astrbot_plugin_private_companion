@@ -7,6 +7,7 @@ import asyncio
 from companion_v2.execution.models import require
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.waiting import BackgroundTaskQueue
+from companion_v2.foundation.worker_reaping import reap_done_workers
 
 
 class BackgroundCoordinator:
@@ -44,14 +45,23 @@ class BackgroundCoordinator:
         if self._closed:
             return False
         require(self.tasks.check_generation())
-        for task_id, worker in tuple(self._workers.items()):
-            if worker.done():
-                del self._workers[task_id]
-                if not worker.cancelled():
-                    result = worker.result()
-                    if result.failure:
-                        # Exact claims can fail before mutating the queue after binding/permission changes.
-                        self.delivery.cancel_unstarted(task_id, reason=result.failure.code)
+        def _on_delivery_result(task_id, _worker, result):
+            if result.failure:
+                # Exact claims can fail before mutating the queue after binding/permission changes.
+                self.delivery.cancel_unstarted(task_id, reason=result.failure.code)
+
+        def _on_delivery_error(task_id, _worker, exc):
+            self.delivery.cancel_unstarted(
+                task_id,
+                reason=getattr(exc, "code", None) or "background_worker_failed",
+            )
+
+        reap_done_workers(
+            self._workers,
+            on_result=_on_delivery_result,
+            on_error=_on_delivery_error,
+            label="background_delivery",
+        )
         more = self.delivery.settle() == 32
         if planners:
             for planner in self.planners:
@@ -86,6 +96,6 @@ class BackgroundCoordinator:
         await self.runner.close()
         for task_id, worker in tuple(self._workers.items()):
             if worker.done():
+                self._workers.pop(task_id, None)
                 if not worker.cancelled():
                     worker.exception()
-                del self._workers[task_id]

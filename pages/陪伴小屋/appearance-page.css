@@ -114,6 +114,7 @@
 
 .ap-assist-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);min-width:0}
 .ap-assist-grid-single{grid-template-columns:minmax(0,1fr)}
+.ap-guidance-panel{gap:var(--sp-3)}
 .ap-pill{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-sunken);color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
 .ap-pill.on{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .ap-view-mode-panel{transition:border-color var(--dur-fast) ease,background-color var(--dur-fast) ease}

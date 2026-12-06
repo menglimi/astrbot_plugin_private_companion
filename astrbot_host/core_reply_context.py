@@ -85,6 +85,25 @@ def _ensure_daily_pin_cache(application):
         except (AttributeError, TypeError):
             return None
         return cache
+
+
+def invalidate_daily_pin_cache(
+    application,
+    *,
+    context_key: str | None = None,
+    section: str | None = None,
+) -> int:
+    """Explicitly evict daily-pinned Layer-2 blocks after permission or manual edits."""
+    if application is None:
+        return 0
+    cache = getattr(application, "_daily_pin_cache", None)
+    invalidate = getattr(cache, "invalidate", None)
+    if not callable(invalidate):
+        return 0
+    try:
+        return int(invalidate(role_key=context_key, section=section) or 0)
+    except TypeError:
+        return int(invalidate(role_key=context_key) or 0)
 GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
@@ -440,7 +459,16 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials, *, slim_shells=True, preserve_keys=frozenset(), transform=None):
+def _material_section(
+    title,
+    instruction,
+    materials,
+    *,
+    slim_shells=True,
+    preserve_keys=frozenset(),
+    extra_strip_keys=frozenset(),
+    transform=None,
+):
     from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
@@ -452,7 +480,11 @@ def _material_section(title, instruction, materials, *, slim_shells=True, preser
         except (TypeError, ValueError):
             payload = item.payload
         if slim_shells and isinstance(payload, (dict, list)):
-            payload = strip_metadata_shells(payload, preserve_keys=preserve_keys)
+            payload = strip_metadata_shells(
+                payload,
+                extra_strip_keys=extra_strip_keys,
+                preserve_keys=preserve_keys,
+            )
         if callable(transform):
             payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
@@ -627,19 +659,31 @@ def _input_received_at(native_input, fallback):
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
                             official_knowledge_hits=None, include_official_knowledge=None,
-                            laya_decision=None):
+                            laya_decision=None, prewarm=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
     measured, started = [], time.monotonic()
     messages = application.messages
     runtime = getattr(application, "runtime", None)
+    valid_prewarm = (
+        prewarm
+        if prewarm is not None
+        and callable(getattr(prewarm, "is_valid_for", None))
+        and prewarm.is_valid_for(getattr(context, "key", ""))
+        else None
+    )
     perception_snapshot = {}
-    try:
-        prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
-    except Exception as error:
-        logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
-        prompt_overrides = {}
+    if valid_prewarm is not None and isinstance(valid_prewarm.perception_settings, dict):
+        perception_snapshot["settings"] = dict(valid_prewarm.perception_settings)
+    if valid_prewarm is not None and isinstance(valid_prewarm.prompt_overrides, dict):
+        prompt_overrides = dict(valid_prewarm.prompt_overrides)
+    else:
+        try:
+            prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
+        except Exception as error:
+            logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
+            prompt_overrides = {}
 
     def system_text(key, default):
         value = str(prompt_overrides.get(key) or "").strip()
@@ -716,6 +760,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
     def expression_preferences():
+        if valid_prewarm is not None and valid_prewarm.expression_preferences_block is not None:
+            return valid_prewarm.expression_preferences_block
         from companion_v2.conversation.reply_settings import GROUP
         from companion_v2.conversation.text_processing import text_policy
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
@@ -728,6 +774,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     optional("expression_preferences", expression_preferences, stable=True)
 
     def task_prompt():
+        if valid_prewarm is not None and valid_prewarm.task_prompt_block is not None:
+            return valid_prewarm.task_prompt_block
         from companion_v2.configuration.models import ConfigLayer, ConfigTarget
         profile = application.router.profiles.get("conversation.reply")
         if profile is None:
@@ -1089,17 +1137,44 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
             def _load_section():
-                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
+                pin_context_key = str(getattr(context, "key", "") or "")
+                try:
+                    material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                except TaskError:
+                    if pin_cache is not None and pin_context_key:
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    raise
+                ready_material = _ready(material)
+                if not ready_material:
+                    if pin_cache is not None and pin_context_key:
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    return ""
                 if pin_cache is None:
-                    return _material_section(title, instruction, material)
-                # Resolve the current permissions and evidence before reusing rendered material.
-                # The context key keeps private windows separate even when they share a role.
-                key = digest([context.key, [item.payload for item in _ready(material)]])
+                    return _material_section(
+                        title, instruction, ready_material,
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    )
+                # Pin strictly by (context.key, pin_scope, pin_day, section_name) and
+                # strip volatile microsecond `context_at`/`captured_at` envelopes so
+                # Layer-2 system_prompt stays byte-identical across turns all day.
+                # Permission changes and manual adoptions explicitly invalidate the entry.
                 def render():
-                    section = _material_section(title, instruction, material)
+                    section = _material_section(
+                        title, instruction, ready_material,
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    )
                     return section.render() if isinstance(section, _MaterialSection) else section
                 return pin_cache.get_or_pin(
-                    role_key=key, scope_kind=pin_scope, local_day=pin_day, section=section_name, loader=render,
+                    role_key=pin_context_key,
+                    scope_kind=pin_scope,
+                    local_day=pin_day,
+                    section=section_name,
+                    loader=render,
                 )
 
             optional(section_name, _load_section, stable=pin_cache is not None)
@@ -1231,11 +1306,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             or any(type(value) is not bool for value in options)):
         options = None
     static_contract_features = None
-    try:
-        static_contract_features = _window_static_contract_features(
-            application, context, perception_settings(), at)
-    except Exception:
-        static_contract_features = None
+    if valid_prewarm is not None and isinstance(valid_prewarm.static_contract_features, dict):
+        static_contract_features = dict(valid_prewarm.static_contract_features)
+    else:
+        try:
+            static_contract_features = _window_static_contract_features(
+                application, context, perception_settings(), at)
+        except Exception:
+            static_contract_features = None
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -1271,6 +1349,7 @@ async def build_core_reply_prompt_async(
     include_official_knowledge=None,
     laya_decision=None,
     prefetch_readers: Mapping[str, Any] | None = None,
+    prewarm=None,
 ):
     """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
 
@@ -1298,4 +1377,5 @@ async def build_core_reply_prompt_async(
         official_knowledge_hits=official_knowledge_hits,
         include_official_knowledge=include_official_knowledge,
         laya_decision=laya_decision,
+        prewarm=prewarm,
     )

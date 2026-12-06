@@ -14,7 +14,7 @@ FUTURE_TOLERANCE = timedelta(minutes=5)
 SUPPORTED_PROVIDERS = frozenset({"open-meteo", "qweather"})
 
 
-def planning_weather_material(snapshot, location, at, *, max_age=MAX_AGE):
+def planning_weather_material(snapshot, location, at, *, max_age=MAX_AGE, worldview_note=None):
     if (type(snapshot) is not WeatherSnapshot or snapshot.provider not in SUPPORTED_PROVIDERS
             or snapshot.location != location.name or snapshot.observed_at.tzinfo is None
             or type(max_age) is not timedelta or not timedelta(0) < max_age <= MAX_AGE
@@ -34,4 +34,6 @@ def planning_weather_material(snapshot, location, at, *, max_age=MAX_AGE):
     }
     if snapshot.weather_code is not None:
         material["weather_code"] = snapshot.weather_code
+    if isinstance(worldview_note, str) and worldview_note.strip():
+        material["worldview_grounding"] = worldview_note.strip()[:360]
     return material

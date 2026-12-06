@@ -22,12 +22,18 @@ from .comfyui_workflows import (
     infer_mapping,
     validate_mapping,
 )
+from .output_configuration import normalize_comfyui_idle_unload_seconds
 from .reference_receipt import ReferenceReceipt
 
+LOGGER = logging.getLogger(__name__)
 
 COMFYUI_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 COMFYUI_MAX_REDIRECTS = 3
 COMFYUI_MAX_OUTPUT_BYTES = 50 * 1024 * 1024
+COMFYUI_IDLE_QUEUE_TIMEOUT_SECONDS = 5.0
+COMFYUI_IDLE_FREE_TIMEOUT_SECONDS = 10.0
+COMFYUI_IDLE_MAX_DEFERRALS = 12
+COMFYUI_IDLE_FREE_PAYLOAD = {"unload_models": True, "free_memory": True}
 _ALWAYS_BLOCKED_HOSTS = frozenset({
     "metadata.google.internal",
     "metadata.goog",
@@ -102,7 +108,72 @@ def _is_lan_private_host(hostname: str) -> bool:
     return bool(addr.is_private)
 
 
-def validate_comfyui_redirect(current_url: str, location: str, base_url: str) -> tuple[str, bool]:
+COMFYUI_MAX_TRACKED_TASKS = 100
+COMFYUI_TASK_TTL_SECONDS = 3600.0
+
+
+def _validate_resolved_ip(ip_text: str, *, base_is_loopback: bool, base_is_lan: bool) -> None:
+    if _is_always_blocked_host(ip_text):
+        raise ValueError("redirect_ssrf_blocked")
+    if _is_loopback_host(ip_text) and not base_is_loopback:
+        raise ValueError("redirect_ssrf_blocked")
+    if _is_lan_private_host(ip_text) and not (base_is_loopback or base_is_lan):
+        raise ValueError("redirect_ssrf_blocked")
+
+
+def validate_comfyui_redirect_dns(
+    next_url: str,
+    base_url: str,
+    *,
+    allow_unresolvable: bool = False,
+) -> list[str]:
+    """Resolve ``next_url`` hostname via DNS and enforce SSRF rules on every IP."""
+    import socket
+
+    dst = urlsplit(next_url)
+    host = dst.hostname or ""
+    if not host:
+        raise ValueError("redirect_target_invalid")
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return [host]
+    except ValueError:
+        pass
+    base = urlsplit(base_url)
+    base_host = base.hostname or ""
+    base_is_loopback = _is_loopback_host(base_host)
+    base_is_lan = _is_lan_private_host(base_host)
+    port = dst.port or (443 if dst.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if allow_unresolvable:
+            return []
+        raise ValueError("redirect_ssrf_blocked") from exc
+    resolved: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0])
+        _validate_resolved_ip(
+            ip_text,
+            base_is_loopback=base_is_loopback,
+            base_is_lan=base_is_lan,
+        )
+        resolved.append(ip_text)
+    if not resolved and not allow_unresolvable:
+        raise ValueError("redirect_ssrf_blocked")
+    return resolved
+
+
+def validate_comfyui_redirect(
+    current_url: str,
+    location: str,
+    base_url: str,
+    *,
+    resolved_ips: Any = None,
+) -> tuple[str, bool]:
     """Validate one ComfyUI /view redirect hop against SSRF and downgrade rules.
 
     Returns ``(next_url, is_cross_origin)``.  Cloud metadata and link-local
@@ -130,11 +201,288 @@ def validate_comfyui_redirect(current_url: str, location: str, base_url: str) ->
         raise ValueError("redirect_ssrf_blocked")
     if _is_lan_private_host(dst.hostname) and not (base_is_loopback or base_is_lan):
         raise ValueError("redirect_ssrf_blocked")
+    if resolved_ips is not None:
+        for ip_text in resolved_ips:
+            _validate_resolved_ip(
+                str(ip_text),
+                base_is_loopback=base_is_loopback,
+                base_is_lan=base_is_lan,
+            )
     return next_url, _url_origin(dst) != _url_origin(base)
 
 
+def _sanitized_endpoint_label(base_url: str) -> str:
+    parsed = urlsplit(str(base_url or "").strip())
+    if parsed.scheme and parsed.hostname:
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://{parsed.hostname}{port}"
+    return "comfyui"
+
+
+class ComfyUIIdleUnloader:
+    """Single-instance debounced ComfyUI idle VRAM unloader.
+
+    Strictly uses ComfyUI's official HTTP endpoints:
+      1. ``GET /queue`` (short bounded timeout) to verify both ``queue_running``
+         and ``queue_pending`` are empty;
+      2. ``POST /free`` with ``{"unload_models": true, "free_memory": true}``
+         to unload models and release VRAM safely without killing processes.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        idle_unload_seconds: int = 0,
+        *,
+        api_key: str = "",
+        queue_timeout_seconds: float = COMFYUI_IDLE_QUEUE_TIMEOUT_SECONDS,
+        free_timeout_seconds: float = COMFYUI_IDLE_FREE_TIMEOUT_SECONDS,
+        max_deferrals: int = COMFYUI_IDLE_MAX_DEFERRALS,
+        sleep_fn=None,
+        probe_queue_fn=None,
+        free_vram_fn=None,
+    ):
+        normalized_url = str(base_url or "").strip().rstrip("/")
+        if normalized_url and "://" not in normalized_url:
+            normalized_url = "http://" + normalized_url
+        self.base_url = normalized_url
+        self._log_endpoint = _sanitized_endpoint_label(normalized_url)
+        self.idle_unload_seconds = normalize_comfyui_idle_unload_seconds(idle_unload_seconds, strict=False)
+        self._api_key = str(api_key or "")
+        self._queue_timeout_seconds = max(0.1, float(queue_timeout_seconds))
+        self._free_timeout_seconds = max(0.1, float(free_timeout_seconds))
+        self._max_deferrals = max(1, int(max_deferrals))
+        self._sleep = sleep_fn or asyncio.sleep
+        self._probe_queue_fn = probe_queue_fn
+        self._free_vram_fn = free_vram_fn
+        self._closed = False
+        self._generation = 0
+        self._deferrals = 0
+        self._task: asyncio.Task | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._schedule_count = 0
+        self._free_count = 0
+
+    @property
+    def enabled(self) -> bool:
+        return not self._closed and self.idle_unload_seconds > 0 and bool(self.base_url)
+
+    @property
+    def active_tasks(self) -> tuple[asyncio.Task, ...]:
+        return tuple(task for task in self._tasks if not task.done())
+
+    def schedule(self) -> bool:
+        """Refresh the single-instance debounce timer after a ComfyUI run ends."""
+        if not self.enabled:
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self._generation += 1
+        generation = self._generation
+        self._deferrals = 0
+        previous = self._task
+        if previous is not None and not previous.done():
+            previous.cancel()
+        task = loop.create_task(
+            self._run(generation),
+            name="companion-v2:comfyui-idle-unload",
+        )
+        self._task = task
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        self._schedule_count += 1
+        return True
+
+    def cancel_pending(self) -> None:
+        """Cancel any pending debounce timer without closing the unloader."""
+        self._generation += 1
+        previous = self._task
+        self._task = None
+        if previous is not None and not previous.done():
+            previous.cancel()
+
+    def close_sync(self) -> None:
+        """Synchronously prevent new timers and cancel every in-flight timer task."""
+        self._closed = True
+        self._generation += 1
+        self._task = None
+        for task in tuple(self._tasks):
+            if not task.done():
+                task.cancel()
+
+    async def close(self) -> None:
+        """Cancel and await all timer tasks so shutdown leaves zero orphan tasks."""
+        self._closed = True
+        self._generation += 1
+        self._task = None
+        current = asyncio.current_task()
+        tasks = tuple(task for task in self._tasks if task is not current)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": "Bearer " + self._api_key} if self._api_key else {}
+
+    async def _check_queue(self) -> str:
+        import aiohttp
+        try:
+            if self._probe_queue_fn is not None:
+                payload = await asyncio.wait_for(
+                    self._probe_queue_fn(),
+                    timeout=self._queue_timeout_seconds,
+                )
+            else:
+                timeout = aiohttp.ClientTimeout(total=self._queue_timeout_seconds)
+                async with aiohttp.ClientSession(
+                    headers=self._headers(),
+                    timeout=timeout,
+                    trust_env=False,
+                ) as session:
+                    async with session.get(
+                        self.base_url + "/queue",
+                        allow_redirects=False,
+                    ) as response:
+                        raw = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            raw.extend(chunk)
+                            if len(raw) > 1024 * 1024:
+                                LOGGER.warning(
+                                    "[CompanionV2][ComfyUI] 空闲队列探测响应过大，跳过本次释放 (endpoint=%s)",
+                                    self._log_endpoint,
+                                )
+                                return "invalid"
+                        if response.status != 200:
+                            LOGGER.warning(
+                                "[CompanionV2][ComfyUI] 空闲队列探测返回异常状态，跳过本次释放 (status=%s, endpoint=%s)",
+                                response.status,
+                                self._log_endpoint,
+                            )
+                            return "offline"
+                        payload = json.loads(raw) if raw else {}
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+            LOGGER.debug(
+                "[CompanionV2][ComfyUI] 空闲队列探测未连通（ComfyUI 可能已离线），跳过释放 (endpoint=%s, error_type=%s)",
+                self._log_endpoint,
+                type(exc).__name__,
+            )
+            return "offline"
+        except (ValueError, TypeError) as exc:
+            LOGGER.warning(
+                "[CompanionV2][ComfyUI] 空闲队列探测响应无效，跳过释放 (endpoint=%s, error_type=%s)",
+                self._log_endpoint,
+                type(exc).__name__,
+            )
+            return "invalid"
+
+        if not isinstance(payload, Mapping):
+            return "invalid"
+        running = payload.get("queue_running")
+        pending = payload.get("queue_pending")
+        if not isinstance(running, list) or not isinstance(pending, list):
+            return "invalid"
+        return "busy" if (running or pending) else "empty"
+
+    async def _request_free(self) -> bool:
+        import aiohttp
+        try:
+            if self._free_vram_fn is not None:
+                result = await asyncio.wait_for(
+                    self._free_vram_fn(dict(COMFYUI_IDLE_FREE_PAYLOAD)),
+                    timeout=self._free_timeout_seconds,
+                )
+                return True if result is None else bool(result)
+            timeout = aiohttp.ClientTimeout(total=self._free_timeout_seconds)
+            async with aiohttp.ClientSession(
+                headers=self._headers(),
+                timeout=timeout,
+                trust_env=False,
+            ) as session:
+                async with session.post(
+                    self.base_url + "/free",
+                    json=COMFYUI_IDLE_FREE_PAYLOAD,
+                    allow_redirects=False,
+                ) as response:
+                    # ComfyUI POST /free typically replies 200 OK with an empty body.
+                    raw = bytearray()
+                    async for chunk in response.content.iter_chunked(16384):
+                        raw.extend(chunk)
+                        if len(raw) > 64 * 1024:
+                            break
+                    if 200 <= response.status < 300:
+                        return True
+                    LOGGER.warning(
+                        "[CompanionV2][ComfyUI] 调用 POST /free 释放显存未成功 (status=%s, endpoint=%s)",
+                        response.status,
+                        self._log_endpoint,
+                    )
+                    return False
+        except asyncio.CancelledError:
+            raise
+        except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+            LOGGER.warning(
+                "[CompanionV2][ComfyUI] 调用 POST /free 释放显存失败，不影响主流程 (endpoint=%s, error_type=%s)",
+                self._log_endpoint,
+                type(exc).__name__,
+            )
+            return False
+
+    async def _run(self, generation: int) -> None:
+        try:
+            while not self._closed and self._generation == generation:
+                await self._sleep(self.idle_unload_seconds)
+                if self._closed or self._generation != generation:
+                    return
+                queue_state = await self._check_queue()
+                if self._closed or self._generation != generation:
+                    return
+                if queue_state == "empty":
+                    if await self._request_free():
+                        self._free_count += 1
+                        LOGGER.info(
+                            "[CompanionV2][ComfyUI] 空闲满 %ds 且队列为空，已调用 POST /free 自动卸载模型并释放显存 (endpoint=%s)",
+                            self.idle_unload_seconds,
+                            self._log_endpoint,
+                        )
+                    return
+                if queue_state == "busy":
+                    self._deferrals += 1
+                    if self._deferrals > self._max_deferrals:
+                        LOGGER.info(
+                            "[CompanionV2][ComfyUI] 队列连续 %d 次繁忙，暂停自动释放检测直至下次出图 (endpoint=%s)",
+                            self._max_deferrals,
+                            self._log_endpoint,
+                        )
+                        return
+                    LOGGER.debug(
+                        "[CompanionV2][ComfyUI] 队列仍有运行或排队任务，顺延下一周期检测显存释放 (deferral=%d/%d, endpoint=%s)",
+                        self._deferrals,
+                        self._max_deferrals,
+                        self._log_endpoint,
+                    )
+                    continue
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.debug(
+                "[CompanionV2][ComfyUI] 空闲释放显存后台任务异常已安全忽略 (endpoint=%s, error_type=%s)",
+                self._log_endpoint,
+                type(exc).__name__,
+            )
+        finally:
+            if self._generation == generation:
+                self._task = None
+
+
 class ComfyUIService:
-    def __init__(self, config: Mapping[str, Any], data_dir: Path):
+    def __init__(self, config: Mapping[str, Any], data_dir: Path, *, idle_unloader: ComfyUIIdleUnloader | None = None):
         self.config = dict(config)
         self.base_url = str(config.get("base_url") or "").strip().rstrip("/")
         if self.base_url and "://" not in self.base_url:
@@ -150,9 +498,49 @@ class ComfyUIService:
         self._session: Any = None
         self._anonymous_session: Any = None
         self._tasks: dict[str, str] = {}
+        self._task_recorded_at: dict[str, float] = {}
         self._analysis_lock = asyncio.Lock()
+        if idle_unloader is not None:
+            self._idle_unloader = idle_unloader
+            self._owns_idle_unloader = False
+        else:
+            self._idle_unloader = ComfyUIIdleUnloader(
+                self.base_url,
+                normalize_comfyui_idle_unload_seconds(config.get("idle_unload_seconds"), strict=False),
+                api_key=str(config.get("api_key") or ""),
+            )
+            self._owns_idle_unloader = True
+
+    def schedule_idle_unload(self) -> bool:
+        return self._idle_unloader.schedule()
+
+    def cancel_idle_unload(self) -> None:
+        self._idle_unloader.cancel_pending()
+
+    def _prune_tasks(self, *, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else float(now)
+        expired = [
+            tid for tid, recorded_at in list(self._task_recorded_at.items())
+            if current - recorded_at > COMFYUI_TASK_TTL_SECONDS
+        ]
+        for tid in expired:
+            self._tasks.pop(tid, None)
+            self._task_recorded_at.pop(tid, None)
+        while len(self._tasks) > COMFYUI_MAX_TRACKED_TASKS:
+            oldest = next(iter(self._tasks))
+            self._tasks.pop(oldest, None)
+            self._task_recorded_at.pop(oldest, None)
+
+    def _remember_task(self, task_id: str, output_node: str) -> None:
+        now = time.monotonic()
+        self._tasks.pop(task_id, None)
+        self._tasks[task_id] = output_node
+        self._task_recorded_at[task_id] = now
+        self._prune_tasks(now=now)
 
     async def close(self) -> None:
+        if self._owns_idle_unloader:
+            await self._idle_unloader.close()
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -176,11 +564,36 @@ class ComfyUIService:
         import aiohttp
         if self._anonymous_session is None or self._anonymous_session.closed:
             timeout = int(self.config.get("timeout_seconds", 300))
-            self._anonymous_session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=timeout),
-                trust_env=False,
-                cookie_jar=aiohttp.DummyCookieJar(),
-            )
+            base = urlsplit(self.base_url)
+            base_host = base.hostname or ""
+            base_is_loopback = _is_loopback_host(base_host)
+            base_is_lan = _is_lan_private_host(base_host)
+
+            class _SafeRedirectResolver(aiohttp.ThreadedResolver):
+                async def resolve(self, host, port=0, family=0):
+                    records = await super().resolve(host, port, family)
+                    for item in records:
+                        _validate_resolved_ip(
+                            str(item["host"]),
+                            base_is_loopback=base_is_loopback,
+                            base_is_lan=base_is_lan,
+                        )
+                    return records
+
+            if isinstance(aiohttp.ClientSession, type):
+                connector = aiohttp.TCPConnector(resolver=_SafeRedirectResolver())
+                self._anonymous_session = aiohttp.ClientSession(
+                    connector=connector,
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    trust_env=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                )
+            else:
+                self._anonymous_session = aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                    trust_env=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                )
         return self._anonymous_session
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
@@ -303,11 +716,12 @@ class ComfyUIService:
 
     async def submit_generation(self, workflow_id: str, slots: Mapping[str, Any], *, mapping: Mapping[str, Any] | None = None) -> dict[str, Any]:
         workflow, report = self.prepare_generation(workflow_id, slots, mapping=mapping)
+        self.cancel_idle_unload()
         response = await self._request("POST", "/prompt", json={"client_id": self.client_id, "prompt": workflow})
         task_id = str(response.get("prompt_id") or "")
         if not task_id:
             raise WorkflowError("ComfyUI 未返回任务编号")
-        self._tasks[task_id] = report["output_node"]
+        self._remember_task(task_id, report["output_node"])
         return {"task_id": task_id, **report}
 
     async def get_status(self, task_id: str) -> dict[str, Any]:
@@ -336,6 +750,8 @@ class ComfyUIService:
             and message[0] in {"execution_error", "execution_interrupted"}
         ]
         if status_name in {"error", "failed", "cancelled", "interrupted"} or execution_errors:
+            self._tasks.pop(task_id, None)
+            self._task_recorded_at.pop(task_id, None)
             nodes = [
                 str(message[1].get("node_id", ""))
                 for message in execution_errors
@@ -344,6 +760,7 @@ class ComfyUIService:
             return {"status": "failed", "error": "ComfyUI 执行失败，节点：" + ",".join(nodes), "outputs": []}
         if status_name and status_name not in {"success", "completed"}:
             return {"status": "pending", "task_id": task_id, "outputs": []}
+        self._prune_tasks()
         selected = self._tasks.get(task_id)
         outputs = item.get("outputs", {}) if isinstance(item, dict) else {}
         outputs = outputs if isinstance(outputs, dict) else {}
@@ -391,6 +808,15 @@ class ComfyUIService:
                         )
                     try:
                         next_url, cross_origin = validate_comfyui_redirect(current_url, str(location), self.base_url)
+                        import aiohttp as _aiohttp
+                        session_cls = getattr(_aiohttp, "ClientSession", None)
+                        is_real_session = isinstance(session_cls, type) and isinstance(session, session_cls)
+                        await asyncio.to_thread(
+                            validate_comfyui_redirect_dns,
+                            next_url,
+                            self.base_url,
+                            allow_unresolvable=not is_real_session,
+                        )
                     except ValueError as exc:
                         raise ComfyDownloadError(
                             "output_redirect_blocked",
@@ -427,15 +853,13 @@ class ComfyUIService:
             raise WorkflowError("ComfyUI 未返回支持的图片")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         path = self.output_dir / (uuid.uuid4().hex + suffix)
-        temporary = path.with_suffix(path.suffix + ".part")
+        temporary = path.with_name(f"{path.name}.part.{uuid.uuid4().hex}")
+        from ...subprocess_kit import atomic_replace_win_safe, unlink_win_safe
         try:
             await asyncio.to_thread(temporary.write_bytes, data)
-            await asyncio.to_thread(temporary.replace, path)
+            await asyncio.to_thread(atomic_replace_win_safe, temporary, path)
         finally:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
+            unlink_win_safe(temporary)
         return str(path)
 
     async def _cancel_best_effort(self, task_id: str) -> None:
@@ -538,6 +962,7 @@ class ComfyUIService:
         # Submit the captured graph, not a second read after model analysis.
         prepared = fill_workflow(workflow, mapping, slots)
         receipt.attempting()
+        self.cancel_idle_unload()
         submitted = await self._request("POST", "/prompt", json={"client_id": self.client_id, "prompt": prepared})
         task_id = str(submitted.get("prompt_id") or "")
         if not task_id:
@@ -592,3 +1017,4 @@ class ComfyUIService:
             raise
         finally:
             self._tasks.pop(task_id, None)
+            self.schedule_idle_unload()

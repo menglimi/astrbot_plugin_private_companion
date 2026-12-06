@@ -315,18 +315,60 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent_block["materials"][0]["content"].get("owner"), "proactive.contact")
             self.assertIsNotNone(_confirmed_contact(sent_block["materials"][0]))
 
-            # Changed material is rendered from the current revision within the same day.
+            # Mid-day background mutation stays pinned to preserve Layer-2 KV-Cache,
+            # while per-turn expression_style updates immediately in context_instruction.
             growth_version["text"] = "晚间突变成长记录"
             expr_version["text"] = "晚间突变表达风格"
             p2 = build_core_reply_prompt(app, ctx, NS(text="晚上好", event_id="e2"), at=evening)
-            self.assertIn("晚间突变成长记录", p2.stable_instruction)
-            self.assertNotIn("上午版成长记录", p2.stable_instruction)
+            self.assertEqual(p1.stable_instruction, p2.stable_instruction)
+            self.assertIn("上午版成长记录", p2.stable_instruction)
+            self.assertNotIn("晚间突变成长记录", p2.stable_instruction)
             self.assertIn("晚间突变表达风格", p2.context_instruction)
 
-            # Next local day cleanly picks up the new pinned snapshot.
+            # Explicit invalidation (e.g. permission change or manual edit) refreshes same-day pin.
+            app._daily_pin_cache.invalidate(role_key=ctx.key, section="growth")
+            p2_refreshed = build_core_reply_prompt(app, ctx, NS(text="晚上好", event_id="e2b"), at=evening)
+            self.assertIn("晚间突变成长记录", p2_refreshed.stable_instruction)
+            self.assertNotIn("上午版成长记录", p2_refreshed.stable_instruction)
+
+            # Next local day cleanly picks up the new pinned snapshot without manual invalidation.
+            growth_version["text"] = "次日新版成长记录"
             p3 = build_core_reply_prompt(app, ctx, NS(text="新的一天", event_id="e3"), at=next_day)
-            self.assertIn("晚间突变成长记录", p3.stable_instruction)
+            self.assertIn("次日新版成长记录", p3.stable_instruction)
             self.assertIn("晚间突变表达风格", p3.context_instruction)
+
+    def test_daily_pinned_hoist_cache_does_not_pin_transient_empty_render(self):
+        cache = DailyPinnedHoistCache()
+        responses = iter(["", None, "有效成长记录", "不应覆盖的晚间内容"])
+        calls = 0
+
+        def _loader():
+            nonlocal calls
+            calls += 1
+            return next(responses)
+
+        common = {
+            "role_key": "role-1",
+            "scope_kind": "private",
+            "local_day": "2026-10-16",
+            "section": "role_growth",
+            "loader": _loader,
+        }
+        # First transient empty/None renders must NOT be pinned for the whole day.
+        self.assertEqual(cache.get_or_pin(**common), "")
+        self.assertEqual(cache.get_or_pin(**common), "")
+        self.assertEqual(calls, 2)
+
+        # First non-empty render succeeds and gets pinned for subsequent turns that day.
+        self.assertEqual(cache.get_or_pin(**common), "有效成长记录")
+        self.assertEqual(calls, 3)
+        self.assertEqual(cache.get_or_pin(**common), "有效成长记录")
+        self.assertEqual(calls, 3)
+
+        # After explicit invalidation, the next call loads fresh content.
+        cache.invalidate(role_key="role-1")
+        self.assertEqual(cache.get_or_pin(**common), "不应覆盖的晚间内容")
+        self.assertEqual(calls, 4)
 
     def test_external_memory_skipped_when_delegated_and_opt_out_flag_set(self):
         app = NS(

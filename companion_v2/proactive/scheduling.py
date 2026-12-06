@@ -15,6 +15,7 @@ from companion_v2.conversation.messages import event_from_document
 from companion_v2.execution.models import QUEUED, TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.delivery.history import VERSION as HISTORY_VERSION
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
@@ -96,7 +97,7 @@ SYNTHETIC_ENVIRONMENT_EVENTS = {
     "weather": SYNTHETIC_DIAGNOSTIC_EVENTS["environment"],
     "weather_change": "角色配置地点的两次天气观测情境是从多云变为晴；只聊这点变化，不说成预警、灾害或对方所在地天气。",
     "official_alert": "角色配置地点的预警情境是一则大风蓝色预警，适用范围明确覆盖该城市；只围绕这点关切表达，不增加灾情或对方所在地风险。",
-    "service_balance": "Bot 服务经费情境是余额较上次减少，但未提供金额或停服期限；角色想轻轻说说，不催充值或要求付款。",
+    "service_balance": "角色的零花钱快见底啦，但没有具体金额或停服期限；角色想顺口轻轻嘀咕或撒个娇，不催对方充值或掏钱。",
     "external_news": SYNTHETIC_DIAGNOSTIC_EVENTS["news"],
 }
 
@@ -1568,7 +1569,7 @@ class ContactSchedule:
                 lambda: (
                     row["at"]
                     if (row := self.runtime.read_one(
-                        "SELECT MAX(created_at) AS at FROM execution_tasks WHERE origin_key = ? AND kind = ?",
+                        "SELECT created_at AS at FROM execution_tasks WHERE origin_key = ? AND kind = ? ORDER BY created_at DESC LIMIT 1",
                         (context.key, CONTACT_KIND),
                     ))
                     else None
@@ -1582,10 +1583,11 @@ class ContactSchedule:
             lambda: (
                 row["at"]
                 if (row := self.runtime.read_one(
-                    """SELECT MAX(t.created_at) AS at FROM execution_tasks t
+                    """SELECT t.created_at AS at FROM execution_tasks t
                         LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
                         WHERE t.origin_key = ? AND t.kind = ?
-                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'""",
+                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'
+                        ORDER BY t.created_at DESC LIMIT 1""",
                     (context.key, CONTACT_KIND),
                 ))
                 else None
@@ -1979,16 +1981,8 @@ class ContactSchedule:
         return page
 
     def _reap_completed_workers(self):
-        for key, worker in tuple(self._workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self._workers[key]
-        for key, worker in tuple(self._judges.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self._judges[key]
+        reap_done_workers(self._workers, label="proactive_contact_worker")
+        reap_done_workers(self._judges, label="proactive_contact_judge")
 
     def _read_maintenance_preferences(self, contexts, at):
         ready = []

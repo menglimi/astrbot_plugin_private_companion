@@ -8,6 +8,12 @@ import re
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.role_work.worldview import (
+    DEFAULT_WORLDVIEW_MODE,
+    INNER_VOICE_MAX_CHARS,
+    WORLDVIEW_CUSTOM_MAX_CHARS,
+    WORLDVIEW_MODES,
+)
 
 
 GROUP = "role.profile"
@@ -58,6 +64,9 @@ FIELD_LIMITS = {
     "expression_private_source_subject_ids": 4000,
     "expression_private_application_mode": 16,
     "expression_private_application_subject_ids": 4000,
+    "worldview_adaptation": 16,
+    "worldview_custom_note": WORLDVIEW_CUSTOM_MAX_CHARS,
+    "persona_inner_voice_prompt": INNER_VOICE_MAX_CHARS,
     "avatar_data_url": MAX_AVATAR_DATA_URL_CHARS,
 }
 FIELD_DEFAULTS = {
@@ -65,6 +74,9 @@ FIELD_DEFAULTS = {
     "expression_private_source_subject_ids": "[]",
     "expression_private_application_mode": "all",
     "expression_private_application_subject_ids": "[]",
+    "worldview_adaptation": DEFAULT_WORLDVIEW_MODE,
+    "worldview_custom_note": "",
+    "persona_inner_voice_prompt": "",
     "avatar_data_url": "",
 }
 FIELD_LABELS = {
@@ -111,11 +123,15 @@ FIELD_LABELS = {
     "expression_private_source_subject_ids": "指定学习来源",
     "expression_private_application_mode": "私聊规则应用范围",
     "expression_private_application_subject_ids": "指定规则应用对象",
+    "worldview_adaptation": "世界观适配模式",
+    "worldview_custom_note": "世界观自定义说明",
+    "persona_inner_voice_prompt": "角色内心独白提示",
     "avatar_data_url": "角色头像",
 }
 CONTROL_FIELDS = frozenset({"main_companion_subject", "expression_private_source_mode",
     "expression_private_source_subject_ids", "expression_private_application_mode",
-    "expression_private_application_subject_ids", "avatar_data_url"})
+    "expression_private_application_subject_ids", "worldview_adaptation",
+    "worldview_custom_note", "persona_inner_voice_prompt", "avatar_data_url"})
 TOTAL_CHAR_LIMIT = 30000
 
 
@@ -243,7 +259,22 @@ def validate_values(values):
                 f"「{label}」的选项不受支持，请重新选择",
                 f"{name} is unsupported",
             )
-
+    if type(normalized["worldview_adaptation"]) is str and normalized["worldview_adaptation"] not in WORLDVIEW_MODES:
+        label = FIELD_LABELS.get("worldview_adaptation", "世界观适配模式")
+        add_error(
+            "worldview_adaptation",
+            f"「{label}」的选项不受支持，请重新选择",
+            "worldview_adaptation is unsupported",
+        )
+    for name in ("worldview_custom_note", "persona_inner_voice_prompt"):
+        val = normalized[name]
+        if type(val) is str and "\x00" in val:
+            label = FIELD_LABELS.get(name, name)
+            add_error(
+                name,
+                f"「{label}」包含不支持的控制字符，请清理后再保存",
+                f"{name} contains unsupported control characters",
+            )
     for name in ("expression_private_source_subject_ids", "expression_private_application_subject_ids"):
         val = normalized[name]
         if type(val) is not str:

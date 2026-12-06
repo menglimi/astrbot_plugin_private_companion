@@ -17,6 +17,7 @@ from PIL import Image
 from companion_v2.conversation.media.models import (
     MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TURN_BYTES, MAX_TURN_IMAGES,
 )
+from ...subprocess_kit import SafeTemporaryDirectory, spawn_managed_subprocess_async
 from .types import MAX_ARTIFACT_BYTES, NativeImageError, inspect_image
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,38 @@ def configuration(value=None) -> dict:
     return result
 
 
+def _encode_within_budget(image: Image.Image, *, has_alpha: bool, max_bytes: int) -> bytes:
+    """Encode resized image as PNG, gracefully falling back to WebP/JPEG if > max_bytes."""
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    data = output.getvalue()
+    if len(data) <= max_bytes:
+        return data
+    opt = io.BytesIO()
+    image.save(opt, format="PNG", optimize=True)
+    opt_data = opt.getvalue()
+    if len(opt_data) <= max_bytes:
+        return opt_data
+    try:
+        webp = io.BytesIO()
+        image.save(webp, format="WEBP", quality=92, method=4)
+        webp_data = webp.getvalue()
+        if len(webp_data) <= max_bytes:
+            return webp_data
+    except Exception:
+        pass
+    if not has_alpha:
+        try:
+            jpg = io.BytesIO()
+            image.convert("RGB").save(jpg, format="JPEG", quality=94, optimize=True)
+            jpg_data = jpg.getvalue()
+            if len(jpg_data) <= max_bytes:
+                return jpg_data
+        except Exception:
+            pass
+    return opt_data if len(opt_data) < len(data) else data
+
+
 def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
     with Image.open(io.BytesIO(raw)) as image:
         image.load()
@@ -57,9 +90,7 @@ def _resize(raw: bytes, size: tuple[int, int]) -> bytes:
         if image.mode != resize_mode:
             image = image.convert(resize_mode)
         image = image.resize(size, Image.Resampling.LANCZOS)
-        output = io.BytesIO()
-        image.save(output, format="PNG")
-        return output.getvalue()
+        return _encode_within_budget(image, has_alpha=has_alpha, max_bytes=MAX_IMAGE_BYTES)
 
 
 def _ncnn_resources(config):
@@ -81,42 +112,26 @@ def _read_ncnn_output(path):
 async def _run_ncnn(raw, size, config):
     if not await asyncio.to_thread(_ncnn_resources, config):
         return None, "resources_missing"
-    with tempfile.TemporaryDirectory(prefix="image-upscale-") as temporary:
+    with SafeTemporaryDirectory(prefix="image-upscale-") as temporary:
         source, target = Path(temporary) / "input.png", Path(temporary) / "output.png"
         await asyncio.to_thread(source.write_bytes, raw)
         # Fixed argv only; no shell, user arguments, GPU override or model download.
-        spawning = asyncio.ensure_future(asyncio.create_subprocess_exec(
+        managed = await spawn_managed_subprocess_async(
             config["executable"], "-i", str(source), "-o", str(target),
             "-m", config["models_dir"], "-n", config["model"], "-s", str(NCNN_SCALE),
             "-t", "128", "-j", "1:1:1", "-f", "png",
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-        try:
-            process = await asyncio.shield(spawning)
-        except asyncio.CancelledError:
-            # Shield process creation so its eventual handle cannot be orphaned.
-            try:
-                process = await spawning
-                if process.returncode is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                await process.wait()
-            except Exception:
-                pass
-            raise
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        process = managed.process
         try:
             await asyncio.wait_for(process.wait(), config["timeout_seconds"])
         except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
-            await process.wait()
+            await managed.terminate_tree(wait_timeout=3.0)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             return None, "timeout"
+        else:
+            await managed.finalize(wait_zero_timeout=1.5)
         if process.returncode != 0:
             return None, "process_failed"
         # The x4 PNG is an intermediate artifact. Apply the message byte budget

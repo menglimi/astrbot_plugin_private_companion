@@ -254,6 +254,33 @@ class BrowserPreferencesApiTests(unittest.IsolatedAsyncioTestCase):
         rejected = await self.call(self.api.browser_preferences)
         self.assertEqual(payload(rejected)["data"]["code"], "staging_host_terminated")
 
+    async def test_room_card_collapsed_optional_boolean_round_trip_and_validation(self):
+        saved_true = await self.call(self.api.save_browser_preferences, {"room_card_collapsed": True})
+        self.assertEqual(payload(saved_true)["status"], "ok")
+        self.assertEqual(payload(saved_true)["data"]["preferences"]["room_card_collapsed"], True)
+        cookies = cookies_from(saved_true)
+        restored = await self.call(self.api.browser_preferences, cookies=cookies)
+        self.assertEqual(payload(restored)["data"]["preferences"],
+                         {"selection": None, "room_card_position": None, "room_card_collapsed": True})
+
+        saved_false = await self.call(self.api.save_browser_preferences,
+                                      {"room_card_collapsed": False, "selection": SELECTION},
+                                      cookies=cookies)
+        restored_false = await self.call(self.api.browser_preferences, cookies=cookies_from(saved_false))
+        self.assertEqual(payload(restored_false)["data"]["preferences"],
+                         {"selection": SELECTION, "room_card_position": None, "room_card_collapsed": False})
+
+        cleared = await self.call(self.api.save_browser_preferences, {"room_card_collapsed": None},
+                                  cookies=cookies_from(saved_false))
+        restored_cleared = await self.call(self.api.browser_preferences, cookies=cookies_from(cleared))
+        self.assertEqual(payload(restored_cleared)["data"]["preferences"],
+                         {"selection": SELECTION, "room_card_position": None})
+
+        for invalid in (1, 0, "true", {}, []):
+            with self.subTest(invalid=invalid):
+                rejected = await self.call(self.api.save_browser_preferences, {"room_card_collapsed": invalid})
+                self.assertEqual(payload(rejected)["data"]["code"], "browser_preferences_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

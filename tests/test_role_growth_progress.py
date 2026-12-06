@@ -6,12 +6,13 @@ import unittest
 from unittest.mock import patch
 
 from companion_v2.configuration.registry import FieldRegistry
-from companion_v2.execution.models import TaskContext, TaskError
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
 from companion_v2.foundation.refs import AudienceRef
 from companion_v2.identity_policy.personas import ConversationRoute
 from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.role_work.growth.management import RoleGrowthManagement
-from companion_v2.role_work.growth.progress import growth_progress_profile, parse_progress
+from companion_v2.role_work.growth.models import GrowthKind, RoleGrowthRecord
+from companion_v2.role_work.growth.progress import growth_progress_profile, parse_progress, receipt_fingerprint
 from companion_v2.role_work.growth.progress_management import GrowthProgressManagement
 from companion_v2.role_work.journal.models import JournalContext, JournalDraft, JournalKey, JournalKind
 from companion_v2.role_work.models import RoleActivity, RoleActivityState
@@ -29,6 +30,7 @@ class GrowthProgressTests(HostFixture, unittest.IsolatedAsyncioTestCase):
 
     async def setup_growth(self):
         host = await self.start()
+        self._host = host
         app = host.application
         source = host.inbound.ingest(self.event("growth-source"), capability="text").unwrap().source
         context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
@@ -179,8 +181,10 @@ class GrowthProgressTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         app.role_journal.sources.revoke(source, expected_governance_revision=1,
                                         observed_at=app.now()).unwrap()
         hidden = review.list(operator=self.core, context=context).unwrap()["items"][0]
-        self.assertEqual((hidden["progress_note"], hidden["actions"], hidden["unavailable_reason"]),
-                         (None, ["reject"], "source_revoked"))
+        self.assertEqual((hidden["growth_title"], hidden["progress_note"], hidden["actions"], hidden["unavailable_reason"]),
+                         (None, None, ["reject"], "source_revoked"))
+        self.assertNotIn("current_revision", hidden)
+        self.assertNotIn("current_state", hidden)
         denied = review.command(operator=self.core, context=context, review_id=item["review_id"],
             action="accept", expected_revision=2, view_token=item["view_token"],
             operation_key="revoked-accept")
@@ -220,6 +224,150 @@ class GrowthProgressTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(app.growth_progress.closed)
         with self.assertRaises(TaskError):
             await app.growth_progress.run(context, "原角色人格提示", "activity", operation_id)
+
+    async def test_accepting_one_progress_keeps_readable_title_and_revision_on_stale_siblings(self):
+        app, context, _, active, _ = await self.setup_growth()
+        review = await self.propose(app, context, active, self.complete(app, context, "walk-1"))
+        await self.propose(app, context, active, self.complete(app, context, "walk-2"))
+        await self.propose(app, context, active, self.complete(app, context, "walk-3"))
+        before = review.list(operator=self.core, context=context).unwrap()["items"]
+        self.assertEqual(len(before), 3)
+        for item in before:
+            self.assertEqual((item["growth_title"], item["base_revision"], item["current_revision"],
+                              item["current_state"], item["unavailable_reason"], item["actions"]),
+                             ("练习水彩", 2, 2, "active", None, ["accept", "reject"]))
+
+        accepted = review.command(operator=self.core, context=context, review_id=before[0]["review_id"],
+            action="accept", expected_revision=2, view_token=before[0]["view_token"],
+            operation_key="accept-first-sibling").unwrap()
+        self.assertEqual((accepted["state"], accepted["applied_revision"]), ("accepted", 3))
+
+        remaining = review.list(operator=self.core, context=context).unwrap()["items"]
+        self.assertEqual(len(remaining), 2)
+        for stale in remaining:
+            self.assertEqual(stale["growth_title"], "练习水彩")
+            self.assertEqual(stale["base_revision"], 2)
+            self.assertEqual(stale["current_revision"], 3)
+            self.assertEqual(stale["current_state"], "active")
+            self.assertEqual(stale["unavailable_reason"], "growth_revision_conflict")
+            self.assertIsNone(stale["progress_note"])
+            self.assertEqual(stale["evidence"], [])
+            self.assertEqual(stale["actions"], ["reject"])
+            denied = review.command(operator=self.core, context=context, review_id=stale["review_id"],
+                action="accept", expected_revision=2, view_token=stale["view_token"],
+                operation_key="stale-accept-" + stale["review_id"])
+            self.assertEqual(denied.failure.code, "growth_revision_conflict")
+
+        rejected = review.command(operator=self.core, context=context, review_id=remaining[0]["review_id"],
+            action="reject", expected_revision=2, view_token=remaining[0]["view_token"],
+            operation_key="reject-stale-sibling").unwrap()
+        self.assertEqual(rejected["state"], "rejected")
+
+    async def test_stale_progress_enforces_scope_and_revoked_source_privacy(self):
+        app, context, _, active, source = await self.setup_growth()
+        op_valid = self.complete(app, context, "walk-valid")
+        review = await self.propose(app, context, active, op_valid)
+        op_second = self.complete(app, context, "walk-second")
+        await self.propose(app, context, active, op_second)
+        items = review.list(operator=self.core, context=context).unwrap()["items"]
+        owner = app.role_growth_context.reader.owner(context)
+        tampered_id = "growth-review:" + digest([owner, context.scope, op_valid])
+        second_id = "growth-review:" + digest([owner, context.scope, op_second])
+        self.assertEqual({item["review_id"] for item in items}, {tampered_id, second_id})
+
+        # Tamper receipt hash on first review: target record stays valid, so title remains readable
+        # while receipt-derived progress_note and evidence stay hidden.
+        with app.runtime.transaction() as connection:
+            connection.execute(
+                """UPDATE role_growth_progress_reviews
+                   SET source_json = ?
+                   WHERE review_id = ?""",
+                (encode({"stream": "activity", "operation_id": op_valid, "receipt_hash": "tampered"}),
+                 tampered_id),
+            )
+        after_tamper = {item["review_id"]: item for item in review.list(operator=self.core, context=context).unwrap()["items"]}
+        tampered = after_tamper[tampered_id]
+        self.assertEqual(tampered["unavailable_reason"], "growth_progress_receipt_changed")
+        self.assertEqual(tampered["growth_title"], "练习水彩")
+        self.assertEqual((tampered["current_revision"], tampered["current_state"]), (2, "active"))
+        self.assertIsNone(tampered["progress_note"])
+        self.assertEqual(tampered["evidence"], [])
+        self.assertEqual(tampered["actions"], ["reject"])
+
+        # Cross-scope and missing growth_id rows must NEVER leak growth_title or revision metadata.
+        other_scope = replace(SCOPE, native_scope_id="native-other",
+                              conversation_id="conversation-other", session_id="session-other")
+        self.personas.register_route(ConversationRoute(other_scope, user=self.standard.subject),
+                                     observed_at=NOW)
+        other_source = self._host.inbound.ingest(
+            self.event("other-scope-source", scope=other_scope, actor=self.standard),
+            capability="text",
+        ).unwrap().source
+        other_record = RoleGrowthRecord(
+            "other-scope-secret-goal", owner, other_scope, GrowthKind.GOAL,
+            "另一个会话的私密目标", "", "", (other_source,), app.now(), app.now(),
+            proposed_by=self.standard.subject,
+        )
+        app.role_growth.propose(other_record, operation_id="propose-other-scope-secret")
+        op_missing = self.complete(app, context, "walk-missing")
+        op_cross = self.complete(app, context, "walk-cross")
+        with app.runtime.transaction() as connection:
+            for review_id, op_id, target_growth_id in (
+                ("growth-review:missing-target", op_missing, None),
+                ("growth-review:cross-scope-target", op_cross, other_record.growth_id),
+            ):
+                exp = app.growth_progress.receipts.read(context, "activity", op_id, app.now())
+                src_json = encode({"stream": "activity", "operation_id": op_id,
+                                   "receipt_hash": receipt_fingerprint(exp)})
+                connection.execute(
+                    """INSERT INTO role_growth_progress_reviews VALUES
+                       (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)""",
+                    (review_id, digest(owner), digest(context.scope), op_id,
+                     target_growth_id, 1, src_json, "不应暴露的进展", "pending", stamp(app.now())),
+                )
+
+        self.assertIsNone(review._readable_record("nonexistent-growth-id", owner, context, app.now()))
+        listed = {item["review_id"]: item for item in review.list(operator=self.core, context=context).unwrap()["items"]}
+        for review_id, expected_reason in (
+            ("growth-review:missing-target", "growth_management_invalid"),
+            ("growth-review:cross-scope-target", "growth_record_unavailable"),
+        ):
+            hidden = listed[review_id]
+            self.assertIsNone(hidden["growth_title"])
+            self.assertNotIn("current_revision", hidden)
+            self.assertNotIn("current_state", hidden)
+            self.assertEqual(hidden["unavailable_reason"], expected_reason)
+            self.assertIsNone(hidden["progress_note"])
+            self.assertEqual(hidden["evidence"], [])
+            self.assertEqual(hidden["actions"], ["reject"])
+
+        # Accept the second review to upgrade target rev 2 -> rev 3, then revoke the target's own source:
+        # revoking the target's source must take precedence and hide growth_title + revision metadata.
+        second_item = listed[second_id]
+        review.command(operator=self.core, context=context, review_id=second_item["review_id"],
+            action="accept", expected_revision=2, view_token=second_item["view_token"],
+            operation_key="upgrade-before-revoke").unwrap()
+        op_third = self.complete(app, context, "walk-third")
+        experience_third = app.growth_progress.receipts.read(context, "activity", op_third, app.now())
+        third_source_json = encode({"stream": "activity", "operation_id": op_third,
+                                    "receipt_hash": receipt_fingerprint(experience_third)})
+        with app.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO role_growth_progress_reviews VALUES
+                   (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)""",
+                ("growth-review:stale-then-revoked", digest(owner), digest(context.scope), op_third,
+                 active["growth_id"], 2, third_source_json, "升版前建议", "pending", stamp(app.now())),
+            )
+        app.role_journal.sources.revoke(source, expected_governance_revision=1,
+                                        observed_at=app.now()).unwrap()
+        after_revoke = {item["review_id"]: item for item in review.list(operator=self.core, context=context).unwrap()["items"]}
+        revoked_stale = after_revoke["growth-review:stale-then-revoked"]
+        self.assertEqual(revoked_stale["unavailable_reason"], "source_revoked")
+        self.assertIsNone(revoked_stale["growth_title"])
+        self.assertNotIn("current_revision", revoked_stale)
+        self.assertNotIn("current_state", revoked_stale)
+        self.assertIsNone(revoked_stale["progress_note"])
+        self.assertEqual(revoked_stale["actions"], ["reject"])
 
 
 if __name__ == "__main__":

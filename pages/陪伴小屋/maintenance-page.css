@@ -3132,7 +3132,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-system-preview { margin-top:var(--sp-4); min-width:0; }
 .maint-system-preview-controls {
   display:grid;
-  grid-template-columns:repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns:repeat(auto-fit, minmax(min(220px, 100%), 1fr));
   gap:var(--sp-2) var(--sp-3);
   align-items:end;
 }

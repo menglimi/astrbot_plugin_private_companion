@@ -392,15 +392,101 @@ async def prepare_core_reaction_message(event, message, *, authorize, segment_in
     return message
 
 
+def reaction_delivery_mode(reaction):
+    """Safely read configured reaction delivery mode, defaulting to ``separate_after``."""
+    if not isinstance(reaction, dict):
+        return "separate_after"
+    semantic = reaction.get("semantic")
+    try:
+        mode = semantic.store.settings().get("reactions_delivery_mode") if semantic is not None else None
+    except Exception:
+        mode = None
+    return mode or "separate_after"
+
+
+def prefetch_core_reaction_image(event, message, *, authorize):
+    """Prepare a separate-after image while the original reply is being sent."""
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
+    if (not isinstance(reaction, dict) or not reaction.get("enabled")
+            or not reaction.get("intent") or reaction.get("attempted")
+            or reaction.get("prefetch_task") is not None or core.get("_reaction_media", {}).get("offers")):
+        return
+    getter = getattr(event, "get_result", None)
+    result = getter() if callable(getter) else None
+    if getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT":
+        return
+    if any(isinstance(part, Image) for chain in (result, message) for part in getattr(chain, "chain", ()) or ()):
+        return
+    try:
+        if reaction["semantic"].store.settings()["reactions_delivery_mode"] != "separate_after":
+            return
+    except Exception:
+        return  # A settings read for optional prefetch must not block the primary reply.
+
+    # Keep speculative state separate until the real delivery boundary.
+    prepared = reaction.copy()
+
+    async def retrieve():
+        image = await _retrieve_core_reaction_image(
+            event, prepared, authorize=authorize, delivery_mode="separate_after")
+        return image, prepared
+
+    task = asyncio.create_task(retrieve(), name="companion:reply-reaction-prefetch")
+    reaction["prefetch_task"] = task
+    task.add_done_callback(_observe_prefetch_completion)
+
+
+def _observe_prefetch_completion(task):
+    if not task.cancelled():
+        task.exception()  # The owner may discard the task before reaching media delivery.
+
+
+def cancel_core_reaction_prefetch(core):
+    reaction = core.get("_reaction_reply")
+    task = reaction.pop("prefetch_task", None) if isinstance(reaction, dict) else None
+    if task is not None and not task.done():
+        task.cancel()
+
+
+async def _consume_prefetch(task, signal):
+    interrupt = asyncio.create_task(signal.wait()) if signal is not None else None
+    try:
+        if interrupt is not None:
+            await asyncio.wait((task, interrupt), return_when=asyncio.FIRST_COMPLETED)
+            if signal.is_set():
+                return None, {}
+        return await task
+    finally:
+        if interrupt is not None:
+            interrupt.cancel()
+        if not task.done():
+            task.cancel()
+        pending = (task, interrupt) if interrupt is not None else (task,)
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 async def prepare_deferred_core_reaction_image(event, *, authorize):
-    """Retrieve an optional separate-after image after the reply text returned."""
+    """Take the prepared image once the primary output has returned."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
     if (not isinstance(reaction, dict) or not reaction.get("deferred_after_text")
             or reaction.get("attempted") or not reaction.get("intent")):
         return None
-    image = await _retrieve_core_reaction_image(event, reaction, authorize=authorize,
-                                                delivery_mode="separate_after")
+    task = reaction.pop("prefetch_task", None)
+    if task is None:
+        image = await _retrieve_core_reaction_image(event, reaction, authorize=authorize,
+                                                    delivery_mode="separate_after")
+    else:
+        image, prepared = await _consume_prefetch(task, core.get("_private_input_signal"))
+        if not prepared:
+            return None
+        for key in ("attempted", "reason", "payload", "content_hash", "delivery_mode",
+                    "image_format", "dispatch_state"):
+            if key in prepared:
+                reaction[key] = prepared[key]
+        if image is not None:
+            object.__setattr__(image, "_companion_v2_reaction_attachment", reaction)
     return MessageChain(chain=[image]) if image is not None else None
 
 

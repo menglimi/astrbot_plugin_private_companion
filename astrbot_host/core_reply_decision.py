@@ -657,23 +657,34 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     bundled_decision = prepared.get("_laya_bundle_decision")
     if not isinstance(prior, dict) and isinstance(bundled_decision, dict):
         prior = bundled_decision
+        service = prepared.get("_laya_bundle_service")
     reused_presealed = isinstance(presealed, Mapping) and isinstance(presealed.get("result"), dict)
     if reused_presealed:
         result = dict(presealed["result"])
         service = presealed.get("service")
     else:
         result = dict(prior) if isinstance(prior, dict) else {"status": "skipped", "reason": "laya_resolver_unavailable"}
+        bundle_already_failed = (
+            prepared.get("_laya_bundle_outcome") == "bundle_failed"
+            and bool(prepared.get("_laya_bundle_included_group_decision"))
+        )
         try:
-            if not isinstance(prior, dict) and callable(resolver):
-                service = resolver(prepared.get("context"))
-            if service is not None:
-                trace = getattr(service, "set_trace", None)
-                if callable(trace):
-                    trace(event_ref=prepared.get("turn_id"), source="conversation")
-                facts = core_decision_facts(event, prepared, application, at=at)
-                result = await service.decide(facts)
-                if not isinstance(result, dict):
-                    raise ValueError("Laya service returned an invalid decision")
+            if not isinstance(prior, dict) and bundle_already_failed:
+                result = {
+                    "status": "failed",
+                    "reason": str(prepared.get("_laya_bundle_reason") or "laya_bundle_failed"),
+                }
+            elif not isinstance(prior, dict):
+                if callable(resolver):
+                    service = resolver(prepared.get("context"))
+                if service is not None:
+                    trace = getattr(service, "set_trace", None)
+                    if callable(trace):
+                        trace(event_ref=prepared.get("turn_id"), source="conversation")
+                    facts = core_decision_facts(event, prepared, application, at=at)
+                    result = await service.decide(facts)
+                    if not isinstance(result, dict):
+                        raise ValueError("Laya service returned an invalid decision")
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -741,9 +752,13 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
         "admission_settled": admission_settled,
         **({"admission_settled_by": admission_settled_by} if admission_settled_by else {}),
     }
+    record_application_async = getattr(service, "record_application_async", None)
     record_application = getattr(service, "record_application", None)
-    if callable(record_application):
-        record_application({"applied_decision": active, "suppress_reply": result["suppress_reply"]})
+    app_payload = {"applied_decision": active, "suppress_reply": result["suppress_reply"]}
+    if callable(record_application_async):
+        await record_application_async(app_payload)
+    elif callable(record_application):
+        record_application(app_payload)
     result.setdefault("elapsed_ms", round((perf_counter() - started) * 1000))
     prepared["laya_decision"] = result
     if instruction:

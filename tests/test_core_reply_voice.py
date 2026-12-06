@@ -1,5 +1,6 @@
 """The AstrBot-owned reply path still executes V2's configured voice policy."""
 
+import asyncio
 from dataclasses import asdict
 from types import SimpleNamespace as NS
 import unittest
@@ -210,6 +211,80 @@ class CoreReplyVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rendered, ["第一段。\n第二段。"])
         self.assertEqual([type(part) for part in first.chain], [Plain])
         self.assertEqual([type(part) for part in second.chain], [Plain, Record])
+
+    async def test_native_qq_whole_reply_synthesizes_while_text_sends(self):
+        for outcome in ("success", "failure", "interrupted"):
+            with self.subTest(outcome=outcome):
+                event = FakeEvent()
+                event.get_platform_name = lambda: "aiocqhttp"
+                parts = [Plain("<pc_tts>こんばんは。</pc_tts>第一段中文。"),
+                         Plain("<pc_tts>おやすみ。</pc_tts>第二段中文。")]
+                result = NS(chain=parts, result_content_type=NS(name="LLM_RESULT"))
+                event.get_result = lambda: result
+                policy = VoiceReplyPolicy(
+                    generation_mode="model_tag", language="ja", segment_mode="whole",
+                    foreign_text_mode="translation", position="after_text", delivery_mode="voice_and_text",
+                )
+                prepared = {"context": object(), "event_id": "native-whole", "channel": "private",
+                            "private_interrupt_mode": "all",
+                            "voice_reply_policy": policy,
+                            "segmentation_settings": asdict(SegmentationPolicy())}
+                started, finish = asyncio.Event(), asyncio.Event()
+                final_started, cancelled = asyncio.Event(), asyncio.Event()
+                calls = []
+
+                async def renderer(_, text, **__):
+                    calls.append(str(text))
+                    started.set()
+                    try:
+                        await finish.wait()
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        raise
+                    if outcome == "failure":
+                        return None
+                    return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+                prepare = _production_prepare_send(event, renderer)
+                async def prepare_send(current, message, check, index, count):
+                    if index == count - 1:
+                        final_started.set()
+                    return await prepare(current, message, check, index, count)
+
+                prepare_core_reply_event(event, prepared, authorize=_allow,
+                                         prepare_send=prepare_send)
+                core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                interrupt = core["_private_input_signal"] = asyncio.Event()
+                prepare_core_reply_segmentation(event)
+                activate_core_reply_delivery_guard(event)
+                response = LLMResponse(role="assistant", completion_text="".join(p.text for p in parts),
+                                       result_chain=MessageChain(chain=parts))
+                observe_core_voice_response(event, response)
+                # RespondStage creates the native Plain boundaries after the
+                # final reply hook has already captured the reading script.
+                result.chain = [Plain("第一段中文。"), Plain("第二段中文。")]
+
+                await asyncio.wait_for(event.send(MessageChain(chain=[result.chain[0]])), 5)
+                await asyncio.wait_for(started.wait(), 5)
+                self.assertEqual([message.get_plain_text() for message in event.sent], ["第一段中文。"])
+                self.assertFalse(finish.is_set())
+                final_send = asyncio.create_task(event.send(MessageChain(chain=[result.chain[1]])))
+                await asyncio.wait_for(final_started.wait(), 5)
+                if outcome == "interrupted":
+                    interrupt.set()
+                else:
+                    finish.set()
+                await asyncio.wait_for(final_send, 5)
+                self.assertEqual(calls, ["こんばんは。\nおやすみ。"])
+                if outcome == "interrupted":
+                    self.assertTrue(cancelled.is_set())
+                    self.assertEqual([part.get_plain_text() for part in event.sent], ["第一段中文。"])
+                    self.assertNotIn("_voice_segment_prefetch", core)
+                    continue
+                self.assertEqual([message.get_plain_text() for message in event.sent[:2]],
+                                 ["第一段中文。", "第二段中文。"])
+                self.assertEqual([type(part) for message in event.sent for part in message.chain],
+                                 [Plain, Plain, Record] if outcome == "success" else [Plain, Plain])
 
     async def test_model_tags_speak_only_tagged_text_and_voice_only_keeps_translation(self):
         event = FakeEvent()

@@ -1,10 +1,13 @@
 """Authenticate native OneBot notices before forwarding withdrawal facts."""
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+import inspect
 import logging
 
 from companion_v2.adapters.astrbot.connections import NativeAccountConnections, NativeConnectionLease
+from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.native import (
     account_number, event_account_id, event_native_client, event_peer_id, native_client_connected,
     platform_client_matches,
@@ -267,9 +270,61 @@ def capture_recall(controller, event):
                          route.login, route.kind, route.peer, identifier, route.sender)
 
 
+_EXTERNAL_MEMORY_WITHDRAW_TIMEOUT_SECONDS = 3.0
+
+
+def _recall_session_id(event, record: MessageRecall) -> str:
+    umo = getattr(event, "unified_msg_origin", None)
+    if isinstance(umo, str) and umo.strip():
+        return umo.strip()
+    event_kind = "GroupMessage" if record.kind is ScopeKind.GROUP else "FriendMessage"
+    return f"{record.platform}:{event_kind}:{record.native_scope_id}"
+
+
+def _resolve_external_memory_withdraw(controller):
+    """Return optional duck-typed ``withdraw_message(session_id, message_id)`` hook if registered."""
+    try:
+        owner = read_memory_owner(getattr(controller, "context", None))
+    except Exception:
+        return None
+    if not owner.ownership.delegated or owner.handle is None:
+        return None
+    handle = owner.handle
+    direct = getattr(handle, "withdraw_message", None)
+    if callable(direct):
+        return direct
+    plugin = getattr(handle, "plugin", None)
+    plugin_hook = getattr(plugin, "withdraw_message", None) if plugin is not None else None
+    if callable(plugin_hook):
+        return plugin_hook
+    return None
+
+
+async def _notify_external_memory_recall(controller, event, record: MessageRecall) -> bool:
+    """Forward an authenticated OneBot recall to an optional delegated memory bridge."""
+    withdraw = _resolve_external_memory_withdraw(controller)
+    if withdraw is None:
+        return False
+    session_id = _recall_session_id(event, record)
+    try:
+        outcome = withdraw(session_id, record.message_id)
+        if inspect.isawaitable(outcome):
+            await asyncio.wait_for(outcome, timeout=_EXTERNAL_MEMORY_WITHDRAW_TIMEOUT_SECONDS)
+        return True
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug(
+            "[CompanionV2] 外部记忆桥消息撤回通知降级 message_id=%s error_type=%s",
+            record.message_id, type(error).__name__,
+        )
+        return False
+
+
 async def receive_notice(controller, event):
     if not is_notice_event(event):
         return None
+    recalled_record = None
     async with controller._control_lock:
         try:
             record = capture_recall(controller, event)
@@ -277,6 +332,7 @@ async def receive_notice(controller, event):
                 return None
             result = controller.session.application.platform_recall(record)
             if result.failure is None:
+                recalled_record = record
                 counts = result.unwrap()
                 from .core_reply import abort_active_core_reply
                 aborted = abort_active_core_reply(
@@ -291,8 +347,10 @@ async def receive_notice(controller, event):
                     record.kind.value, record.native_scope_id, record.message_id,
                     counts.get("withdrawn_inputs", 0), counts.get("revoked_quotes", 0),
                     counts.get("recalled_replies", 0), counts.get("cancelled", 0), aborted)
-            return result
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
         except (ValueError, TypeError, AttributeError, KeyError):
             return Outcome.failed("host_recall_invalid", "native recall notice could not be authenticated")
+    if recalled_record is not None:
+        await _notify_external_memory_recall(controller, event, recalled_record)
+    return result

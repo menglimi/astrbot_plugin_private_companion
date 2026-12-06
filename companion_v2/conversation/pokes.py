@@ -17,6 +17,33 @@ from companion_v2.model_gateway.models import ModelTaskProfile
 logger = getLogger(__name__)
 DEFAULT_REPLIES = ("在呢，怎么啦？", "收到你的戳戳啦。", "我在这里。")
 MAX_BACK_TIMES = 5
+SUPER_POKE_DEFAULT_PROBABILITY = 0.01
+SUPER_POKE_DEFAULT_TIMES = 5
+SUPER_POKE_DEFAULT_COOLDOWN_SECONDS = 300
+SUPER_POKE_MIN_SCOPE_GAP_SECONDS = 60
+SUPER_POKE_MAX_TRACKED_KEYS = 256
+POKE_FLAVOR_HINTS = (
+    "带一点俏皮打趣的嗔怪，像被熟人轻轻戳了胳膊那样自然接住。",
+    "带一点小小害羞或被吓一跳的可爱反应，短促鲜活，不端着。",
+    "带一点傲娇或不服气的反将一军，嘴硬里藏着亲近感。",
+    "带一点慵懒犯困或刚回过神来的松弛感，随口搭一句。",
+    "带一点好奇凑近、逗对方开口的俏皮劲儿，像眨着眼反问。",
+    "带一点坏笑和准备反戳回去的跃跃欲试，生动又轻快。",
+    "带一点温柔宠溺的笑意，自然接住这份小互动。",
+    "带一点一本正经装严肃的小幽默，反差感轻松好玩。",
+)
+SUPER_POKE_FLAVOR_HINT = (
+    "触发了超稀有的「五连反戳暴击」彩蛋！你准备连续反戳回去五下，"
+    "按角色性格来一句又傲娇又好玩的反击短句（俏皮、鲜活、不生硬）。"
+)
+SUPER_POKE_REPLIES = (
+    "居然偷袭我！吃我五连反戳暴击！",
+    "哼，戳一下可不够，看我连戳五下戳回来！",
+    "好哇敢戳我，五连反戳警告！",
+    "嘿嘿，触发隐藏反击啦——连戳五下不许躲！",
+    "这下可被我抓到了，五连反戳奉上！",
+    "才不白白被戳呢，连戳五下反击回来！",
+)
 POKE_RESPONSE_MODES = ("independent", "weighted_pool", "after_reply_legacy")
 DEFAULT_POKE_RESPONSE_MODE = "independent"
 POKE_DECISION_ENGINES = ("auto_jev", "llm", "rules_only")
@@ -25,21 +52,23 @@ POKE_ACTIONS = ("ignore", "poke_back_only", "reply_only", "reply_and_poke_back")
 MODEL_REPLY_KIND = "conversation.poke_reply"
 MODEL_REPLY_OWNER = "conversation.pokes"
 MODEL_REPLY_PROMPT = (
-    "把这次戳一戳当作轻量互动，按角色个性与当下状态自然回应，可以俏皮、亲近、犯困或简短接住。不推断对方为什么戳、当时的情绪或你们的关系，不编造刚发生的事；保持一条适合直接发送的简短正文，不解释选择或复述规则，最终输出遵循本轮宿主提供的回复格式。\n"
+    "有人刚刚轻轻戳了你一下！完全按角色真实的性格、口吻和当下心情接住这一下——"
+    "活泼调皮的可以笑着反逗或顺口说「干嘛戳我，那我也要戳回去」；害羞或温柔的可以轻声嗔怪、歪头问怎么啦；"
+    "傲娇别扭的可以嘴硬回怼一句再轻轻反戳；犯困或慵懒时就迷糊应一声。"
+    "写一条鲜活简短、像随手发出的聊天短句，不解释规则，也不编造没发生的事。\n"
     "输出必须是 JSON 对象，格式：{\"text\": \"回复正文\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"与正文相同的一句话\", \"evidence\": null}]}。"
-    "text 与 statement 都不要句号；不要输出 JSON 之外的任何文字。"
+    "不要输出 JSON 之外的任何文字。"
 )
 CONTEXT_STREAM_PROMPT = (
-    "拍一拍发生几秒后，你看到了群里刚刚的聊天时间线（附在通知文本里，含每条消息的时间与发言人，其中标有「戳你的人」的是本次戳一戳的发起者，标有「我」的是你自己刚发过的消息）。"
-    "请严格按以下规则判断是否需要接话：\n"
-    "1. 只关注拍一拍发生前后几十秒内、还没有被你或群友接住的最新内容，绝不把更早已经聊完或回复过的旧话题重新翻出来念叨；\n"
-    "2. 注意区分发言人，切勿把其他群友的发言错当成这次戳你的人说的话；\n"
-    "3. 如果最新消息里有明显没聊完的话题、有人在问问题、或有人提到你/点你名字需要接住，就回一句简短自然的话接住；\n"
-    "4. 如果话题已经被接住、只是普通闲聊互怼、或与你无关，只输出 [SKIP]，不要输出任何别的内容。\n"
-    "需要回应时保持一条适合直接发送的简短正文，按角色个性与当下状态自然说话，"
-    "单条内部不换行，不解释选择或复述规则，最终输出遵循本轮宿主提供的回复格式。\n"
+    "对方刚戳了你一下，附上了刚才几十秒里的几条群聊记录（标有「戳你的人」的是这次戳你的群友，标有「我」的是你自己刚说过的话）。"
+    "按下面几点决定要不要顺势接话：\n"
+    "1. 只看拍一拍前后几十秒内还没接住的新话，不翻更早已经聊完的旧账；\n"
+    "2. 分清说话人，别把别人的话当成戳你的人说的；\n"
+    "3. 如果正有人抛话头、问问题、点你名字，或者戳你就是想拉你凑热闹，就按角色真实性格回一句鲜活简短的话（也可以顺口打趣反戳）；\n"
+    "4. 如果话题已经接住或跟自己无关，直接输出 [SKIP]。\n"
+    "回复保持一条简短自然、单行不换行的聊天短句，不解释规则。\n"
     "输出必须是 JSON 对象，格式：{\"text\": \"回复正文\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"与正文相同的一句话\", \"evidence\": null}]}。"
-    "text 与 statement 都不要句号；判[SKIP]时输出 JSON：{\"text\": \"[SKIP]\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"[SKIP]\", \"evidence\": null}]}。"
+    "决定不接话时输出：{\"text\": \"[SKIP]\", \"claims\": [{\"id\": \"c1\", \"kind\": \"subjective\", \"statement\": \"[SKIP]\", \"evidence\": null}]}。"
     "不要输出 JSON 之外的任何文字。"
 )
 
@@ -95,6 +124,10 @@ class PokePolicy:
     context_delay_seconds: int = 5
     poke_response_mode: str = DEFAULT_POKE_RESPONSE_MODE
     poke_decision_engine: str = DEFAULT_POKE_DECISION_ENGINE
+    super_poke_enabled: bool = False
+    super_poke_probability: float = SUPER_POKE_DEFAULT_PROBABILITY
+    super_poke_times: int = SUPER_POKE_DEFAULT_TIMES
+    super_poke_cooldown_seconds: int = SUPER_POKE_DEFAULT_COOLDOWN_SECONDS
 
     @classmethod
     def parse(cls, value):
@@ -104,7 +137,9 @@ class PokePolicy:
                 "enabled", "trigger_probability", "replies", "back_probability", "back_times",
                 "model_reply_enabled", "model_reply_probability",
                 "context_reply_enabled", "context_delay_seconds",
-                "poke_response_mode", "poke_decision_engine"}:
+                "poke_response_mode", "poke_decision_engine",
+                "super_poke_enabled", "super_poke_probability",
+                "super_poke_times", "super_poke_cooldown_seconds"}:
             raise ValueError("poke settings contain unknown fields")
         enabled = value.get("enabled", False)
         replies = value.get("replies", list(DEFAULT_REPLIES))
@@ -113,9 +148,15 @@ class PokePolicy:
         context_delay_seconds = value.get("context_delay_seconds", 5)
         poke_response_mode = value.get("poke_response_mode", DEFAULT_POKE_RESPONSE_MODE)
         poke_decision_engine = value.get("poke_decision_engine", DEFAULT_POKE_DECISION_ENGINE)
+        super_poke_enabled = value.get("super_poke_enabled", False)
+        super_poke_times = value.get("super_poke_times", SUPER_POKE_DEFAULT_TIMES)
+        super_poke_cooldown_seconds = value.get("super_poke_cooldown_seconds", SUPER_POKE_DEFAULT_COOLDOWN_SECONDS)
         if (type(enabled) is not bool or type(model_reply_enabled) is not bool
                 or type(context_reply_enabled) is not bool
+                or type(super_poke_enabled) is not bool
                 or type(context_delay_seconds) is not int or not 0 <= context_delay_seconds <= 30
+                or type(super_poke_times) is not int or not 2 <= super_poke_times <= MAX_BACK_TIMES
+                or type(super_poke_cooldown_seconds) is not int or not 0 <= super_poke_cooldown_seconds <= 86400
                 or type(poke_response_mode) is not str or poke_response_mode not in POKE_RESPONSE_MODES
                 or type(poke_decision_engine) is not str or poke_decision_engine not in POKE_DECISION_ENGINES
                 or type(replies) is not list or not 1 <= len(replies) <= 20):
@@ -145,6 +186,10 @@ class PokePolicy:
             context_delay_seconds,
             poke_response_mode,
             poke_decision_engine,
+            super_poke_enabled,
+            probability("super_poke_probability", SUPER_POKE_DEFAULT_PROBABILITY),
+            super_poke_times,
+            super_poke_cooldown_seconds,
         )
 
     @staticmethod
@@ -154,6 +199,24 @@ class PokePolicy:
     def pick_reply(self, event_key) -> str:
         index = int(digest([event_key, "reply"])[:13], 16) % len(self.replies)
         return self.replies[index]
+
+    @staticmethod
+    def pick_flavor_hint(event_key, *, super_poke: bool = False) -> str:
+        if super_poke:
+            return SUPER_POKE_FLAVOR_HINT
+        index = int(digest([event_key, "flavor"])[:13], 16) % len(POKE_FLAVOR_HINTS)
+        return POKE_FLAVOR_HINTS[index]
+
+    @staticmethod
+    def pick_super_poke_reply(event_key) -> str:
+        index = int(digest([event_key, "super_poke_reply"])[:13], 16) % len(SUPER_POKE_REPLIES)
+        return SUPER_POKE_REPLIES[index]
+
+    def should_super_poke(self, event_key) -> bool:
+        return (self.enabled and self.trigger_probability > 0.0
+                and self.back_probability > 0.0
+                and self.super_poke_enabled and self.super_poke_probability > 0.0
+                and self._fraction(event_key, "super_poke") < self.super_poke_probability)
 
     def should_reply(self, event_key) -> bool:
         return self.enabled and self._fraction(event_key, "trigger") < self.trigger_probability
@@ -251,6 +314,44 @@ class PokePolicy:
         return PokeDecision.from_action(action, source="rules")
 
 
+class SuperPokeRateLimiter:
+    """Bounded anti-flood rate limiter for the rare 5-poke counterattack easter egg."""
+
+    def __init__(self, *, max_keys: int = SUPER_POKE_MAX_TRACKED_KEYS,
+                 scope_gap_seconds: int = SUPER_POKE_MIN_SCOPE_GAP_SECONDS):
+        self._max_keys = max(8, int(max_keys))
+        self._scope_gap_seconds = max(0, int(scope_gap_seconds))
+        self._by_sender: dict[tuple[str, str], float] = {}
+        self._by_scope: dict[str, float] = {}
+
+    def _evict(self, bucket: dict):
+        while len(bucket) > self._max_keys:
+            bucket.pop(next(iter(bucket)))
+
+    def allow(self, scope_key: str, sender_id: str, *, at,
+              cooldown_seconds: int = SUPER_POKE_DEFAULT_COOLDOWN_SECONDS,
+              record: bool = True) -> bool:
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        cooldown = max(0, int(cooldown_seconds))
+        sender_key = (str(scope_key), str(sender_id))
+        last_sender = self._by_sender.get(sender_key)
+        if last_sender is not None and (now_ts - last_sender) < cooldown:
+            return False
+        scope_gap = min(cooldown, self._scope_gap_seconds) if cooldown > 0 else 0
+        last_scope = self._by_scope.get(str(scope_key))
+        if scope_gap > 0 and last_scope is not None and (now_ts - last_scope) < scope_gap:
+            return False
+        if record:
+            self._by_sender.pop(sender_key, None)
+            self._by_sender[sender_key] = now_ts
+            self._evict(self._by_sender)
+            scope_id = str(scope_key)
+            self._by_scope.pop(scope_id, None)
+            self._by_scope[scope_id] = now_ts
+            self._evict(self._by_scope)
+        return True
+
+
 @dataclass(frozen=True)
 class PokeReplyJob:
     context: TaskContext
@@ -259,6 +360,7 @@ class PokeReplyJob:
     mode: str = "reply"
     recent_context: str = ""
     poker_label: str = ""
+    super_poke: bool = False
 
 
 class PokeReplyModel:
@@ -292,7 +394,7 @@ class PokeReplyModel:
         return True
 
     async def reply(self, context, role_instruction, event_key, *, mode: str = "reply",
-                    recent_context: str = "", poker_label: str = ""):
+                    recent_context: str = "", poker_label: str = "", super_poke: bool = False):
         """Run one supervised poke reply attempt and return its text.
 
         The empty string means the model deliberately chose not to join a
@@ -309,7 +411,8 @@ class PokeReplyModel:
             raise TaskError("poke_model_context_invalid", "the original role context is unavailable")
         task_id = ("poke-context-reply-" if mode == "context" else "poke-reply-") + digest(event_key)
         job = PokeReplyJob(context, role_instruction, event_key, mode,
-                           str(recent_context or "").strip(), str(poker_label or "").strip())
+                           str(recent_context or "").strip(), str(poker_label or "").strip(),
+                           bool(super_poke))
         self.pending[task_id] = job
         invocation = asyncio.current_task()
         self.invocations.add(invocation)
@@ -348,9 +451,9 @@ class PokeReplyModel:
                                           job.context.scope, at)
         poker_label = str(getattr(job, "poker_label", "") or "").strip()
         if poker_label:
-            notice_text = f"当前聊天中收到了一次来自「{poker_label}」的戳一戳提示。"
+            notice_text = f"「{poker_label}」刚刚轻轻戳了你一下。"
         else:
-            notice_text = "当前聊天中收到了一次戳一戳提示。"
+            notice_text = "对方刚刚轻轻戳了你一下。"
         role_state = getattr(self.app, "role_state", None)
         if role_state is not None:
             try:
@@ -375,8 +478,12 @@ class PokeReplyModel:
         recent_text = str(getattr(job, "recent_context", "") or "").strip()
         if recent_text:
             notice_text += "\n" + recent_text
-        material = PromptMaterial(MODEL_REPLY_OWNER, "native_poke_notice", notice_text)
         context_mode = job.mode == "context"
+        if not context_mode:
+            flavor_hint = PokePolicy.pick_flavor_hint(
+                job.event_key, super_poke=bool(getattr(job, "super_poke", False)))
+            notice_text += "\n本轮互动风味参考：" + flavor_hint
+        material = PromptMaterial(MODEL_REPLY_OWNER, "native_poke_notice", notice_text)
         prompt_text = CONTEXT_STREAM_PROMPT if context_mode else MODEL_REPLY_PROMPT
         request = PromptRequest(trigger, job.role_instruction,
             SealedForegroundContext((material,), (), ()), prompt_text, job.context.role_binding)

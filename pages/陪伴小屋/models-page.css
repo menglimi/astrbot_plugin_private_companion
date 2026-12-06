@@ -90,6 +90,7 @@
 .model-note.cfg{justify-content:space-between}
 .model-notice{min-height:38px;display:flex;align-items:center;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);background:var(--m-card2);border-radius:var(--r-sm);color:var(--m-ink2);font-size:var(--fs-body);line-height:1.55;overflow-wrap:anywhere}
 .model-notice.error{background:var(--m-red-bg);border-color:transparent;color:var(--m-red)}
+.model-notice.is-neutral{background:var(--m-card2);border-color:var(--m-line2);color:var(--m-ink2)}
 .model-alert{border:1px solid transparent;background:var(--m-amber-bg);color:var(--m-amber);border-radius:var(--r-sm);padding:var(--sp-2) var(--sp-3);font-size:var(--fs-tiny);line-height:1.6}
 .model-laya-cmd{display:block;margin-top:var(--sp-2);padding:var(--sp-2);border-radius:var(--r-xs);background:var(--m-card);white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--fs-micro)}
 .model-alert small{display:block;margin-top:var(--sp-1);color:var(--m-ink3)}
@@ -712,6 +713,11 @@
 .model-img-workflow>summary:focus-visible{outline:2px solid var(--m-accent);outline-offset:2px}
 .model-img-workflow>.model-img-field{padding:0 var(--sp-3) var(--sp-3)}
 .model-img-workflow textarea{min-height:180px}
+.model-img-slot-guide{grid-column:1/-1;display:grid;gap:var(--sp-1);padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-left:3px solid var(--t-accent);border-radius:var(--r-xs);background:var(--m-card2);color:var(--m-ink2);font-size:var(--fs-micro);line-height:1.55}
+.model-img-slot-guide strong{color:var(--m-ink);font-weight:600}
+.model-img-slot-warn{display:grid;gap:var(--sp-1);margin:0 var(--sp-3) var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-warn);border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);line-height:1.55}
+.model-img-field-error{color:var(--t-risk-ink);font-size:var(--fs-micro);line-height:1.45}
+.model-img-reconnect-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);margin:var(--sp-2) var(--sp-4) 0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-xs);background:var(--m-card2);color:var(--m-ink2);font-size:var(--fs-tiny);line-height:1.5}
 .model-img-legacy-list{display:flex;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-2) 0}
 .model-img-legacy-list>span{display:inline-flex;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--m-line);border-radius:var(--r-xs);color:var(--m-ink2);font-size:var(--fs-micro);overflow-wrap:anywhere}
 .model-img-legacy-list b{color:var(--m-ink);font-weight:600}
@@ -786,7 +792,7 @@
 .model-img-capabilities .model-pvl{gap:var(--sp-2)}
 .model-img-capabilities .model-editor-actions{padding-top:0}
 @media(max-width:760px){.model-img-overview{grid-template-columns:minmax(0,1fr)}.model-img-overview-side{align-items:flex-start}.model-img-statusline{justify-content:flex-start}.model-img-nav{display:grid;grid-template-columns:minmax(0,1fr)}.model-hrs span:nth-child(even){visibility:hidden}}
-#homeShell[data-away="true"] .model-dock,#homeShell[data-away="true"] .model-img-savebar{padding-right:calc(var(--shell-pip-w,0px) + var(--sp-4))}
+#homeShell[data-away="true"] .model-dock,#homeShell[data-away="true"] .model-img-savebar{padding-right:calc(var(--shell-pip-avoid-w,var(--shell-pip-w,0px)) + var(--sp-4))}
 
 /* 生图模型队列：相邻模型可区分、展开入口更明确 */
 .model-img-route{border-left:3px solid var(--route-tone,var(--m-accent));transition:border-color .16s ease,box-shadow .16s ease}
@@ -1022,7 +1028,7 @@
   .model-insp-desc{line-height:1.45}
   .model-insp-sec{padding:var(--sp-3)}
   .model-drawer.model-inspector{width:100%;max-width:100%}
-  #homeShell[data-away="true"] .model-dock{padding-right:0;bottom:calc(var(--shell-pip-h,0px) + var(--sp-3))}
+  #homeShell[data-away="true"] .model-dock{padding-right:0;bottom:calc(var(--shell-pip-avoid-h,var(--shell-pip-h,0px)) + var(--sp-3))}
   .model-rgroup-head,.model-rrow{padding-left:var(--sp-3);padding-right:var(--sp-3)}
   .model-selbar select{max-width:none;width:100%}
   .model-policy-bar{align-items:stretch}

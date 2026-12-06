@@ -55,6 +55,9 @@ MIN_EVIDENCE = 2
 # Back off for hours instead of burning a full request every five minutes.
 OUTPUT_FAILURE_RETRY_SECONDS = 6 * 3600
 TRANSIENT_FAILURE_RETRY_SECONDS = 5 * 60
+SELF_REVIEW_BUDGET_SECONDS = 180
+SELF_REVIEW_MARGIN_SECONDS = 30
+SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS = SELF_REVIEW_BUDGET_SECONDS - SELF_REVIEW_MARGIN_SECONDS
 
 
 def retry_delay(code):
@@ -76,10 +79,13 @@ PROMPT = (
 )
 
 
-def self_review_profile(provider, *, max_output_tokens=1024):
+def self_review_profile(provider, *, max_output_tokens=1024,
+                        timeout_seconds=SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS,
+                        reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "依据角色自己的近期行为证据，提出待审阅的自我复盘指导候选。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def parse_output(raw, *, allowed_evidence, now, allowed_signal_ids=None):
@@ -109,7 +115,7 @@ class SelfReviewService:
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.self_review.read",
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "review-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=SELF_REVIEW_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -203,7 +209,7 @@ class SelfReviewService:
             self.pending[identifier] = {**job, "request_key": request_key}
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
-                    job["at"], job["at"] + timedelta(minutes=3))))
+                    job["at"], job["at"] + timedelta(seconds=SELF_REVIEW_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise
@@ -250,20 +256,26 @@ class SelfReviewService:
             self.runtime, owner_key=owner_key, scope_key=scope_key, at=self.tasks.now(),
         )
         material = {"review_window": job["window_document"], "evidence": job["catalogue"]}
-        prompt_text = PROMPT
+        # Keep the system instruction strictly fixed to PROMPT for 100% KV-cache stability;
+        # per-round conditional rule feedback and the 5th inner voice channel ride in user_instruction.
+        user_guidance_parts = []
         if active_rules:
             material["active_expression_rules"] = active_rules
-            prompt_text = (
-                PROMPT
-                + "\n若 active_expression_rules 中有规则在对话证据里获得用户针对角色说话方式的明确正/负反馈"
-                + "（注意排除用户吐槽同事、影视角色等第三方语境），可在可选字段 rule_feedback 中返回 "
-                + "[{\"signal_id\":\"...\",\"verdict\":\"positive|negative|neutral\",\"evidence_handle\":\"...\"}]；无明确证据则省略。"
+            user_guidance_parts.append(
+                "若 active_expression_rules 中有规则在对话证据里获得用户针对角色说话方式的明确正/负反馈"
+                "（注意排除用户吐槽同事、影视角色等第三方语境），可在可选字段 rule_feedback 中返回 "
+                "[{\"signal_id\":\"...\",\"verdict\":\"positive|negative|neutral\",\"evidence_handle\":\"...\"}]；无明确证据则省略。"
             )
+        from ..worldview import read_inner_voice_instruction
+        inner_voice = read_inner_voice_instruction(self.runtime, context, channel="self_review")
+        if inner_voice:
+            user_guidance_parts.append(inner_voice)
+        user_instruction = "\n".join(part.strip() for part in user_guidance_parts if part)
         request = PromptRequest(BackgroundPromptTrigger(job["request_key"], context.actor.principal,
             context.scope, job["at"]), job["instruction"], SealedForegroundContext(
                 (PromptMaterial(OWNER, "role_self_review_evidence", encode(material)),), (), ()),
-            prompt_text, context.role_binding, output_format=OUTPUT_FORMAT,
-            response_format="json_object")
+            PROMPT, context.role_binding, output_format=OUTPUT_FORMAT,
+            response_format="json_object", user_instruction=user_instruction)
         completion = await self.gateway.generate(run, request)
         try:
             if completion.draft is None:

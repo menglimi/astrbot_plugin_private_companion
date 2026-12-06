@@ -30,7 +30,8 @@ from ..xiangqi import BLACK as XIANGQI_BLACK, RED as XIANGQI_RED, XiangqiGame
 from ..pikafish import MOVE_PATTERN
 from .xiangqi import MAX_MOVES as XIANGQI_MAX_MOVES
 from .xiangqi import outcome as xiangqi_outcome, replay as replay_xiangqi, view as xiangqi_view
-from .context import SNAPSHOT_ACTIONS, conversation_records, public_game_fact, stamp_game_changes
+from .context import (SNAPSHOT_ACTIONS, conversation_records, public_game_fact,
+                      stamp_game_changes, structured_game_result)
 
 logger = logging.getLogger(__name__)
 
@@ -98,9 +99,48 @@ MOVE_ACTIONS = {MOVE, GOMOKU_MOVE, XIANGQI_MOVE}
 CLOSE_ACTIONS = {CLOSE, GOMOKU_CLOSE, PIG_CLOSE, BLACKJACK_CLOSE, XIANGQI_CLOSE,
                  TURTLE_CLOSE, DRAW_CLOSE}
 TURTLE_MAX_EVENTS = 160
+TURTLE_GENERATE_DEFAULT_TIMEOUT_SECONDS = 12.0
 XIANGQI_CACHE_SIZE = 64
 WEB_TICKET_TTL_SECONDS = 12 * 60 * 60
 WEB_TICKET_LIMIT = 256
+CREATE_ACTION_BY_KIND = {
+    "tictactoe": CREATE,
+    "gomoku": GOMOKU_CREATE,
+    "pig_dice": PIG_CREATE,
+    "blackjack": BLACKJACK_CREATE,
+    "xiangqi": XIANGQI_CREATE,
+    "turtle_soup": TURTLE_CREATE,
+    "draw_guess": DRAW_CREATE,
+}
+
+
+def _stamp_finished(room: dict[str, Any]) -> None:
+    if not room.get("ended_at"):
+        room["ended_at"] = time.time()
+
+
+def _sanitize_partner_name(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(ch for ch in "".join(
+        " " if ord(c) < 32 or ord(c) == 127 else c for c in value
+    ).split())[:24].strip()
+    if cleaned in {"", "陪伴者"}:
+        return ""
+    return cleaned
+
+
+def _sanitize_avatar_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in cleaned):
+        return ""
+    if cleaned.startswith("/") and not cleaned.startswith("//"):
+        return cleaned
+    if cleaned.startswith("data:image/"):
+        return cleaned
+    return ""
 
 
 def _kind(action: str) -> str:
@@ -389,7 +429,8 @@ def _view(record: dict[str, Any], *, viewer: str = "guesser", include_strokes: b
             entry.pop("at", None)
         result = {"game_id": record["game_id"], "game_type": kind, "status": record["status"],
                   "state": state, "events": copy.deepcopy(record["events"][-24:]),
-                  "outcome": record.get("outcome")}
+                  "outcome": record.get("outcome"),
+                  "result": structured_game_result(record, state=state)}
         return result
     if kind == "draw_guess":
         is_drawer = viewer == "drawer"
@@ -406,7 +447,8 @@ def _view(record: dict[str, Any], *, viewer: str = "guesser", include_strokes: b
             state["strokes"] = []
         return {"game_id": record["game_id"], "game_type": kind, "status": record["status"],
                 "state": state, "events": copy.deepcopy(record["guesses"][-24:]),
-                "outcome": record.get("outcome")}
+                "outcome": record.get("outcome"),
+                "result": structured_game_result(record, state=state)}
     state = game.snapshot()
     if kind in BOARD_GAME_KINDS:
         state["pieces"] = _board_pieces(record)
@@ -418,7 +460,8 @@ def _view(record: dict[str, Any], *, viewer: str = "guesser", include_strokes: b
                 copy.deepcopy(record["events"][-24:] if kind in {"pig_dice", "blackjack"} else record["moves"]),
             "interactions": copy.deepcopy(record.get("interactions", [])[-24:])
             if kind in BOARD_GAME_KINDS else [],
-            "outcome": record.get("outcome")}
+            "outcome": record.get("outcome"),
+            "result": structured_game_result(record, state=state)}
 
 
 def _turtle_private_context(record: dict[str, Any] | None) -> dict[str, Any]:
@@ -550,6 +593,7 @@ class NativeGameProvider:
         self._game_contexts: dict[str, Any] = {}
         self._scope_contexts: dict[str, Any] = {}
         self._web_terminal_callback: Any = None
+        self._web_rematch_callback: Any = None
         self.closed = False
 
     def bind_game_context(self, game_id: str, context: Any, *, scope: str | None = None) -> None:
@@ -565,6 +609,57 @@ class NativeGameProvider:
 
     def attach_web_terminal_callback(self, callback: Any) -> None:
         self._web_terminal_callback = callback if callable(callback) else None
+
+    def attach_web_rematch_callback(self, callback: Any) -> None:
+        self._web_rematch_callback = callback if callable(callback) else None
+
+    def web_ticket_context(self, ticket: str, *, strict: bool = False) -> Any | None:
+        """Resolve the bound V2 TaskContext for a live web ticket under store lock."""
+        with self.store.lock:
+            try:
+                session = dict(self._web_session(ticket))
+                self._web_game(session)
+            except NativeGameError:
+                if strict:
+                    raise
+                return None
+            return self._game_contexts.get(session["game_id"]) or self._scope_contexts.get(session["scope"])
+
+    def _partner_metadata(self, scope: str, game_id: str, ticket: str = "") -> dict[str, str]:
+        context = self._game_contexts.get(game_id) or self._scope_contexts.get(scope)
+        resolver = getattr(self.plugin, "native_partner_metadata", None)
+        if callable(resolver):
+            try:
+                raw = resolver(context, ticket=ticket)
+            except TypeError:
+                try:
+                    raw = resolver(context)
+                except Exception:
+                    raw = None
+            except Exception:
+                raw = None
+            if isinstance(raw, dict):
+                return {
+                    "name": _sanitize_partner_name(raw.get("name")),
+                    "avatar_url": _sanitize_avatar_url(raw.get("avatar_url")),
+                }
+        return {"name": "", "avatar_url": ""}
+
+    async def _notify_web_rematch(self, scope: str, old_game_id: str, new_game_view: dict[str, Any]) -> None:
+        context = self._game_contexts.get(new_game_view.get("game_id", "")) or self._game_contexts.get(old_game_id) or self._scope_contexts.get(scope)
+        callbacks = [self._web_rematch_callback, getattr(self.plugin, "on_native_game_rematch", None)]
+        for callback in callbacks:
+            if not callable(callback):
+                continue
+            try:
+                if inspect.iscoroutinefunction(callback):
+                    await callback(context, old_game_id, copy.deepcopy(new_game_view))
+                else:
+                    result = await asyncio.to_thread(callback, context, old_game_id, copy.deepcopy(new_game_view))
+                    if inspect.isawaitable(result):
+                        await result
+            except Exception as exc:
+                logger.warning("[CompanionV2][Game] 网页再来一局通知失败 game_id=%s error=%s", old_game_id, exc)
 
     async def _notify_web_terminal(self, scope: str, game_id: str, game_view: dict[str, Any]) -> None:
         callback = self._web_terminal_callback
@@ -881,6 +976,31 @@ class NativeGameProvider:
                 "result": operation["result"] if operation["state"] == "succeeded" else None,
                 "artifacts": []}
 
+    def operation_error_code(self, request: dict[str, Any], operation_id: str) -> str | None:
+        """Read the persisted domain error code for one failed game operation."""
+        if self.closed or not isinstance(request, dict) or not operation_id:
+            return None
+        invocation_id = request.get("invocation_id")
+        raw_context = request.get("context")
+        expected_scope = _hash(_context(raw_context)) if isinstance(raw_context, dict) else None
+        with self.store.lock:
+            operations = self.store.data.get("operations", {})
+            record = operations.get(invocation_id) if isinstance(invocation_id, str) else None
+            if not isinstance(record, dict) or record.get("id") != operation_id:
+                record = next(
+                    (
+                        item for item in operations.values()
+                        if isinstance(item, dict) and item.get("id") == operation_id
+                    ),
+                    None,
+                )
+        if not isinstance(record, dict):
+            return None
+        if expected_scope is not None and record.get("scope") != expected_scope:
+            return None
+        error = record.get("error")
+        return error[:100] if isinstance(error, str) and error else None
+
     def _apply_board_interaction(
         self, room: dict[str, Any], game: TicTacToeGame | GomokuGame,
         args: dict[str, Any],
@@ -953,6 +1073,7 @@ class NativeGameProvider:
             room["outcome"] = (
                 "player" if winner == human else "bot" if winner else "draw"
             )
+            _stamp_finished(room)
         return _view(room)
 
     @staticmethod
@@ -980,15 +1101,32 @@ class NativeGameProvider:
             recent = self._recent_turtle_signatures(rooms)
         generator = getattr(self.plugin, "generate_native_turtle_soup_puzzle", None)
         if callable(generator):
+            raw_timeout = getattr(
+                self.plugin,
+                "native_v2_turtle_soup_generate_timeout",
+                TURTLE_GENERATE_DEFAULT_TIMEOUT_SECONDS,
+            )
             try:
-                generated = await generator(
-                    difficulty=difficulty,
-                    content_level=level,
-                    recent_signatures=recent,
-                    session_id=session_id,
+                timeout_budget = max(0.01, min(45.0, float(raw_timeout)))
+            except (TypeError, ValueError):
+                timeout_budget = TURTLE_GENERATE_DEFAULT_TIMEOUT_SECONDS
+            try:
+                generated = await asyncio.wait_for(
+                    generator(
+                        difficulty=difficulty,
+                        content_level=level,
+                        recent_signatures=recent,
+                        session_id=session_id,
+                    ),
+                    timeout=timeout_budget,
                 )
                 if isinstance(generated, SoupPuzzle):
                     return generated
+            except asyncio.TimeoutError:
+                logger.info(
+                    "[CompanionV2][Game] 动态海龟汤出题超时（%.1fs），快速回落内置题库",
+                    timeout_budget,
+                )
             except Exception as exc:
                 logger.info("[CompanionV2][Game] 动态海龟汤出题失败，回落内置题库: %s", exc)
         return fallback_puzzle(content_level=level, excluded_signatures=set(recent))
@@ -1069,6 +1207,7 @@ class NativeGameProvider:
                     if game.finished:
                         current["status"] = "finished"
                         current["outcome"] = _blackjack_outcome(game)
+                        _stamp_finished(current)
                 rooms[current["game_id"]] = current
             return _view(current, viewer=viewer, include_strokes=include_strokes)
         room = rooms.get(args["game_id"])
@@ -1119,17 +1258,20 @@ class NativeGameProvider:
             if game.finished:
                 room["status"] = "finished"
                 room["outcome"] = "player" if game.solved else "bot"
+                _stamp_finished(room)
             return _view(room)
         if kind == "draw_guess":
             if time.time() >= game.deadline:
                 room["timed_out"] = True
                 room["status"] = "finished"
                 room["outcome"] = "bot"
+                _stamp_finished(room)
                 return _view(room, viewer=viewer, include_strokes=include_strokes)
             if action == DRAW_GIVE_UP:
                 room["gave_up"] = True
                 room["status"] = "finished"
                 room["outcome"] = "bot"
+                _stamp_finished(room)
                 return _view(room, viewer=viewer, include_strokes=include_strokes)
             if action == WEB_DRAW_STROKES:
                 try:
@@ -1166,6 +1308,7 @@ class NativeGameProvider:
             if game.finished:
                 room["status"] = "finished"
                 room["outcome"] = "player" if game.solved else "bot"
+                _stamp_finished(room)
             return _view(room, viewer=viewer, include_strokes=include_strokes)
         if kind == "blackjack":
             if len(room["events"]) >= 308:
@@ -1185,6 +1328,7 @@ class NativeGameProvider:
             if game.finished:
                 room["status"] = "finished"
                 room["outcome"] = _blackjack_outcome(game)
+                _stamp_finished(room)
             return _view(room)
         if kind == "pig_dice":
             if len(room["events"]) >= 992:
@@ -1221,6 +1365,7 @@ class NativeGameProvider:
             if game.finished:
                 room["status"] = "finished"
                 room["outcome"] = "player" if game.winner == "human" else "bot"
+                _stamp_finished(room)
             return _view(room)
         human, bot = (game.human_color, game.bot_color) if kind == "gomoku" else (X, NOUGHT)
         room.setdefault("piece_positions", {})
@@ -1245,6 +1390,7 @@ class NativeGameProvider:
         if game.finished:
             room["status"] = "finished"
             room["outcome"] = "player" if game.winner == human else "bot" if game.winner == bot else "draw"
+            _stamp_finished(room)
         return _view(room)
 
     def _execute_sync(self, request: dict[str, Any], *, before_dispatch) -> dict[str, Any]:
@@ -1335,6 +1481,8 @@ class NativeGameProvider:
                     "difficulty": args["difficulty"], "human_side": args["human_side"],
                     "moves": list(game.moves), "status": "finished" if game.finished else "active",
                     "outcome": xiangqi_outcome(game)}
+            if game.finished:
+                _stamp_finished(room)
             rooms[room["game_id"]] = room
             return room, game
         room = rooms.get(args["game_id"])
@@ -1358,6 +1506,8 @@ class NativeGameProvider:
             await game.place_bot(self._xiangqi_engine())
         room.update(moves=list(game.moves), status="finished" if game.finished else "active",
                     outcome=xiangqi_outcome(game))
+        if game.finished:
+            _stamp_finished(room)
         return room, game
 
     async def _execute_xiangqi(self, request: dict[str, Any], *, before_dispatch) -> dict[str, Any]:
@@ -1609,6 +1759,7 @@ class NativeGameProvider:
                         live_room["timed_out"] = True
                         live_room["status"] = "finished"
                         live_room["outcome"] = "bot"
+                        _stamp_finished(live_room)
                         self.store.commit(draft)
                         room = copy.deepcopy(live_room)
                         terminal_event = (
@@ -1626,7 +1777,12 @@ class NativeGameProvider:
                 result = _view(room, viewer=role, include_strokes=True)
         if terminal_event is not None:
             await self._notify_web_terminal(*terminal_event)
-        return {"game": result, "expires_at": session["expires_at"]}
+        return {
+            "game": result,
+            "result": result.get("result"),
+            "partner": self._partner_metadata(session["scope"], session["game_id"], ticket),
+            "expires_at": session["expires_at"],
+        }
 
     @staticmethod
     def _web_action_request(kind: str, game_id: str, payload: Any, *, role: str = "drawer") -> dict[str, Any]:
@@ -1752,6 +1908,8 @@ class NativeGameProvider:
                 "invocation_id": "web-" + uuid.uuid4().hex}
 
     async def web_action(self, ticket: str, payload: Any) -> dict[str, Any]:
+        if isinstance(payload, dict) and payload.get("action") == "rematch":
+            return await self.web_rematch(ticket, payload)
         terminal_event: tuple[str, str, dict[str, Any]] | None = None
         bot_guess_job: tuple[dict[str, Any], str, DrawGuessGame, Any, str, str, str, str] | None = None
         async with self._async_lock:
@@ -1769,11 +1927,13 @@ class NativeGameProvider:
                     raise NativeGameError("game_not_active")
                 draw_game = _draw_game(room_snapshot)
                 if time.time() >= draw_game.deadline:
-                    draft["scopes"][session["scope"]][session["game_id"]].update(
+                    live_room = draft["scopes"][session["scope"]][session["game_id"]]
+                    live_room.update(
                         timed_out=True, status="finished", outcome="bot"
                     )
+                    _stamp_finished(live_room)
                     result = _view(
-                        draft["scopes"][session["scope"]][session["game_id"]],
+                        live_room,
                         viewer=role,
                         include_strokes=True,
                     )
@@ -1853,7 +2013,187 @@ class NativeGameProvider:
                         )
         if terminal_event is not None:
             await self._notify_web_terminal(*terminal_event)
-        return {"game": result, "expires_at": session["expires_at"]}
+        return {
+            "game": result,
+            "result": result.get("result"),
+            "partner": self._partner_metadata(session["scope"], session["game_id"], ticket),
+            "expires_at": session["expires_at"],
+        }
+
+    async def _rematch_room(
+        self,
+        scope: str,
+        old_game_id: str,
+        *,
+        role: str = "drawer",
+        ticket: str | None = None,
+        payload: Any = None,
+        before_dispatch=None,
+    ) -> dict[str, Any]:
+        if payload is None:
+            options: dict[str, Any] = {}
+        elif isinstance(payload, dict):
+            options = payload
+        else:
+            raise NativeGameError("invalid_game_arguments")
+        force = bool(options.get("force"))
+        if before_dispatch is not None:
+            before_dispatch()
+        with self.store.lock:
+            rooms = self.store.data["scopes"].get(scope, {})
+            old_room = rooms.get(old_game_id)
+            if old_room is None:
+                raise NativeGameError("game_not_found")
+            kind = _record_kind(old_room)
+            if not getattr(self.plugin, f"native_v2_{kind}_enabled", False):
+                raise NativeGameError(f"game_{kind}_disabled")
+            if old_room.get("status") == "active" and not force:
+                raise NativeGameError("game_still_active")
+            difficulty = options.get("difficulty") or old_room.get("difficulty") or "normal"
+            if difficulty not in {"easy", "normal", "hard"}:
+                raise NativeGameError("invalid_game_arguments")
+            human_side = options.get("human_side") or old_room.get("human_side")
+            if kind == "gomoku":
+                human_side = human_side or "black"
+                if human_side not in {"black", "white"}:
+                    raise NativeGameError("invalid_game_arguments")
+            elif kind == "xiangqi":
+                human_side = human_side or XIANGQI_RED
+                if human_side not in {XIANGQI_RED, XIANGQI_BLACK}:
+                    raise NativeGameError("invalid_game_arguments")
+            ctx = self._game_contexts.get(old_game_id) or self._scope_contexts.get(scope)
+            session_id = str(getattr(getattr(ctx, "scope", None), "session_id", "") or "")
+            level = normalize_content_level(
+                getattr(self.plugin, "native_v2_turtle_soup_content_level", "normal")
+            )
+        prepared_puzzle: SoupPuzzle | None = None
+        if kind == "turtle_soup":
+            prepared_puzzle = await self._prepare_turtle_puzzle(
+                scope, level, difficulty=difficulty, session_id=session_id
+            )
+        create_args: dict[str, Any] = {} if kind == "turtle_soup" else {"difficulty": difficulty}
+        if kind in {"gomoku", "xiangqi"} and human_side:
+            create_args["human_side"] = human_side
+        create_request = {
+            "action": CREATE_ACTION_BY_KIND[kind],
+            "arguments": create_args,
+            "invocation_id": "rematch-" + uuid.uuid4().hex,
+        }
+        rematch_event: tuple[str, str, dict[str, Any]] | None = None
+        terminal_event: tuple[str, str, dict[str, Any]] | None = None
+        async with self._async_lock:
+            with self.store.lock:
+                live_rooms = self.store.data["scopes"].get(scope, {})
+                live_old = live_rooms.get(old_game_id)
+                if live_old is None:
+                    raise NativeGameError("game_not_found")
+                if not getattr(self.plugin, f"native_v2_{kind}_enabled", False):
+                    raise NativeGameError(f"game_{kind}_disabled")
+                if live_old.get("status") == "active" and not force:
+                    raise NativeGameError("game_still_active")
+                draft = copy.deepcopy(self.store.data)
+                draft_rooms = draft["scopes"].setdefault(scope, {})
+                for candidate in draft_rooms.values():
+                    if _record_kind(candidate) == kind and candidate.get("status") == "active":
+                        if candidate["game_id"] == old_game_id or force:
+                            candidate["status"] = "closed"
+                            _stamp_finished(candidate)
+                        else:
+                            raise NativeGameError("game_still_active")
+            if kind == "xiangqi":
+                try:
+                    new_room, xq_game = await self._apply_xiangqi(draft, scope, create_request)
+                except (RuntimeError, OSError, asyncio.TimeoutError) as exc:
+                    raise NativeGameError("game_xiangqi_engine_unavailable") from exc
+                result = xiangqi_view(new_room, xq_game)
+                public_view = result
+            else:
+                result = self._apply(
+                    draft,
+                    scope,
+                    create_request,
+                    viewer=role,
+                    include_strokes=True,
+                    prepared_puzzle=prepared_puzzle,
+                )
+                new_room = draft["scopes"][scope][result["game_id"]]
+                public_view = _view(new_room, viewer="guesser", include_strokes=False)
+            new_game_id = new_room["game_id"]
+            with self.store.lock:
+                if before_dispatch is not None:
+                    before_dispatch()
+                if ticket is not None:
+                    current = self._web_session(ticket)
+                    if current["scope"] != scope or current["game_id"] != old_game_id:
+                        raise NativeGameError("game_not_found")
+                self.store.commit(draft)
+                if kind == "xiangqi":
+                    self._cache_xiangqi(new_room, xq_game)
+                existing_ctx = self._game_contexts.get(old_game_id) or self._scope_contexts.get(scope)
+                if existing_ctx is not None:
+                    self.bind_game_context(new_game_id, existing_ctx, scope=scope)
+                new_ticket = self._issue_web_ticket(scope, new_game_id, role=role)
+                new_expires_at = self._web_sessions[self._web_ticket_key(new_ticket)]["expires_at"]
+                if ticket is not None:
+                    old_key = self._web_ticket_key(ticket)
+                    if old_key in self._web_sessions:
+                        self._web_sessions[old_key]["game_id"] = new_game_id
+                        self._web_sessions[old_key]["expires_at"] = new_expires_at
+                rematch_event = (scope, old_game_id, public_view)
+                if result.get("status") == "finished":
+                    terminal_event = (scope, new_game_id, public_view)
+        if rematch_event is not None:
+            await self._notify_web_rematch(*rematch_event)
+        if terminal_event is not None:
+            await self._notify_web_terminal(*terminal_event)
+        return {
+            "rematched": True,
+            "previous_game_id": old_game_id,
+            "ticket": new_ticket,
+            "room_url": f"/native/{new_ticket}",
+            "game": result,
+            "result": result.get("result"),
+            "partner": self._partner_metadata(scope, new_game_id, new_ticket),
+            "expires_at": new_expires_at,
+        }
+
+    async def web_rematch(self, ticket: str, payload: Any = None) -> dict[str, Any]:
+        """Start a fresh round of the same game from a live web room ticket."""
+        with self.store.lock:
+            session = dict(self._web_session(ticket))
+        return await self._rematch_room(
+            session["scope"],
+            session["game_id"],
+            role=str(session.get("role") or "drawer"),
+            ticket=ticket,
+            payload=payload,
+        )
+
+    async def rematch_by_game_id(
+        self,
+        game_id: str,
+        payload: Any = None,
+        *,
+        expected_scope: str | None = None,
+        before_dispatch=None,
+    ) -> dict[str, Any]:
+        """Start a fresh round of an existing native game addressed by room/game_id."""
+        if self.closed or type(game_id) is not str or not game_id.strip():
+            raise NativeGameError("game_not_found")
+        target_id = game_id.strip()
+        with self.store.lock:
+            found_scope = ""
+            if expected_scope:
+                if target_id in self.store.data["scopes"].get(expected_scope, {}):
+                    found_scope = expected_scope
+            else:
+                for scope, rooms in self.store.data["scopes"].items():
+                    if target_id in rooms:
+                        found_scope = scope
+                        break
+        if not found_scope:
+            raise NativeGameError("game_not_found_in_scope" if expected_scope else "game_not_found")
+        return await self._rematch_room(found_scope, target_id, payload=payload, before_dispatch=before_dispatch)
 
     async def create_mobile_game(self, owner_id: str, game_type: str,
                                  difficulty: str = "normal") -> dict[str, Any]:
@@ -1917,3 +2257,4 @@ class NativeGameProvider:
         self._game_contexts.clear()
         self._scope_contexts.clear()
         self._web_terminal_callback = None
+        self._web_rematch_callback = None

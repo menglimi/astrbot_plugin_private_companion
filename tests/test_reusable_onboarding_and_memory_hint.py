@@ -449,6 +449,78 @@ class ReusableOnboardingApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(busy_saved["data"]["restart_required"])
         self.assertIn("conversation.image_narration", busy_saved["data"]["vision_applied"])
 
+        # 10. Regression: PluginMultiDict (non-iterable query with __getitem__ + keys()) on /setup/config
+        # must NEVER trigger KeyError(0) -> configuration_request_invalid on Steps 5, 6, 7!
+        class NonIterableQuery:
+            def __init__(self, pairs):
+                self._pairs = list(pairs)
+            def get(self, key, default=None):
+                for k, v in reversed(self._pairs):
+                    if k == key:
+                        return v
+                return default
+            def getlist(self, key):
+                return [v for k, v in self._pairs if k == key]
+            def keys(self):
+                return dict.fromkeys(k for k, _ in self._pairs).keys()
+            def __contains__(self, key):
+                return any(k == key for k, _ in self._pairs)
+            def __getitem__(self, key):
+                v = self.get(key)
+                if v is None and key not in self:
+                    raise KeyError(key)
+                return v
+
+        from astrbot_host import configuration_api as cfg_api_mod
+        for sec_name in ("proactive.contact", "life", "group_participation"):
+            q = NonIterableQuery([("sections", sec_name)])
+            req_obj = NS(username="administrator", query=q, body=AsyncMock(return_value=b""))
+            with patch.object(cfg_api_mod, "request", req_obj):
+                sec_res = await self.api.settings.status()
+            self.assertEqual(sec_res["status"], "ok", f"/setup/config?sections={sec_name} failed: {sec_res}")
+            self.assertIn(sec_name, sec_res["data"]["sections"])
+
+            sec_payload = sec_res["data"]["sections"][sec_name]
+            if sec_name == "group_participation":
+                patch_changes = {"enable_group_social_context": True}
+            elif sec_name == "proactive.contact":
+                patch_changes = {"max_contacts_24h": 7}
+            else:
+                patch_changes = {"diary_enabled": True}
+            write_body = json.dumps({
+                "section": sec_name,
+                "operation_key": f"setup-multi-dict-{sec_name}",
+                "edit_token": sec_payload["edit_token"],
+                "changes": patch_changes,
+            }).encode("utf-8")
+            post_req = NS(username="administrator", query=NonIterableQuery([]), body=AsyncMock(return_value=write_body))
+            with patch.object(cfg_api_mod, "request", post_req):
+                write_res = await self.api.settings.configure()
+            self.assertEqual(write_res["status"], "ok", f"/setup/config/configure {sec_name} failed: {write_res}")
+
+        # 11. GET /setup/status returns live fallback_provider_ids, capabilities, profile_summary, preset_summary!
+        self.config["model"]["fallback_provider_id"] = "gpt-vision"
+        self.config["model"]["fallback_provider_ids"] = ["gpt-vision"]
+        rich_status = await self.call("status")
+        self.assertEqual(rich_status["status"], "ok", rich_status)
+        sdata = rich_status["data"]
+        self.assertEqual(sdata["model"]["fallback_provider_id"], "gpt-vision")
+        self.assertEqual(sdata["model"]["fallback_provider_ids"], ["gpt-vision"])
+        self.assertIn("capabilities", sdata)
+        self.assertTrue({"image", "voice", "laya"}.issubset(sdata["capabilities"].keys()))
+        self.assertIn("profile_summary", sdata)
+        self.assertEqual(sdata["profile_summary"]["role_name_limit"], 80)
+        self.assertEqual(sdata["profile_summary"]["nickname_limit"], 100)
+        self.assertIn("preset_summary", sdata)
+        self.assertTrue(sdata["preset_summary"]["loaded"])
+        self.assertEqual(sdata["preset_summary"]["proactive"].get("max_contacts_24h"), 7)
+        self.assertTrue(sdata["preset_summary"]["group_participation"].get("enable_group_social_context"))
+
+        # Saving primary without touching fallback preserves configured fallback!
+        keep_fb = await self.call("model", {"provider_id": "deepseek-text"})
+        self.assertEqual(keep_fb["status"], "ok", keep_fb)
+        self.assertEqual(self.config["model"]["fallback_provider_id"], "gpt-vision")
+
 
 if __name__ == "__main__":
     unittest.main()

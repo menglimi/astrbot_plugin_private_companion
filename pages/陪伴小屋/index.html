@@ -1,42 +1,22 @@
 <!doctype html>
-<html data-companion-booting lang="zh-CN">
+<html lang="zh-CN">
 <head>
-  <style>
-    /* 首屏防闪：性能模式开关检查完成前不显示完整小屋 DOM。 */
-    html[data-companion-booting] body { visibility: hidden !important; }
-    .companion-performance-page {
-      box-sizing: border-box; min-height: 100vh; margin: 0; padding: 28px 18px;
-      display: grid; place-items: center; color: #243047;
-      background: radial-gradient(circle at 50% 0%, #eef5ff 0%, #f6f8fc 46%, #edf1f8 100%);
-      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-    }
-    .companion-performance-card {
-      width: min(620px, 100%); box-sizing: border-box; padding: 26px 24px;
-      border: 1px solid rgba(87, 111, 153, .16); border-radius: 22px;
-      background: rgba(255, 255, 255, .92); box-shadow: 0 18px 50px rgba(43, 62, 94, .12);
-    }
-    .companion-performance-badge {
-      display: inline-flex; align-items: center; gap: 7px; margin-bottom: 14px;
-      padding: 5px 11px; border-radius: 999px; color: #176b55;
-      background: #e8f7f1; font-weight: 650; letter-spacing: .02em;
-    }
-    .companion-performance-card h1 { margin: 0 0 10px; font-size: 24px; line-height: 1.3; }
-    .companion-performance-card p { margin: 0 0 12px; color: #52627b; }
-    .companion-performance-card ul { margin: 16px 0 20px; padding-left: 21px; color: #40516d; }
-    .companion-performance-card li { margin: 7px 0; }
-    .companion-performance-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-    .companion-performance-button {
-      appearance: none; border: 0; border-radius: 10px; padding: 10px 15px;
-      color: #fff; background: #2e6bd6; font: inherit; font-weight: 650; cursor: pointer;
-    }
-    .companion-performance-button.secondary { color: #2e5ca8; background: #e9f0fd; }
-    .companion-performance-note { margin-top: 14px; font-size: 12px; color: #7a879b; }
-    .companion-performance-actions a { color: inherit; text-decoration: none; }
-  </style>
-  <noscript><style>html[data-companion-booting] body { visibility: visible !important; }</style></noscript>
-
-  <meta name="companion-api-host" content="astrbot_plugin_private_companion">
   <meta charset="UTF-8">
+  <style>
+    /* 夜间主题首帧防滚动条闪白：在 bundle.css 就绪前即锁定暗色 color-scheme 与底色。 */
+    html[data-theme="night"], html[data-theme="dark"], html[data-theme="walnut"] { color-scheme: dark; }
+    html[data-theme="night"] { background: #15171f; }
+    html[data-theme="walnut"] { background: #1d1a16; }
+    /* 品牌图标首帧防闪：在 bundle.css 与 brand-icon/meta 就绪前隐藏默认图标，绝不先闪默认屋标。 */
+    html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > svg,
+    html[data-brand-icon-state="loading"] #homeShell .rail-brand .brand-symbol > [data-lucide],
+    html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > svg,
+    html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [data-lucide] {
+      opacity: 0 !important;
+      pointer-events: none;
+    }
+  </style>
+  <meta name="companion-api-host" content="astrbot_plugin_private_companion">
   <!-- The page is loaded inside AstrBot's sandboxed asset iframe.  A normal
        refresh can otherwise reuse an older cached document while the bundle
        hash has already changed, leaving the old mount script in memory. -->
@@ -44,7 +24,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#eef1f8">
+  <meta name="theme-color" content="#eef3ec">
   <meta name="color-scheme" content="light">
   <title>我会永远陪着你 · 陪伴小屋</title>
   <script>
@@ -59,23 +39,62 @@
         var THEMES={courtyard:"day",dawn:"dawn",dusk:"dusk",night:"night",walnut:"dusk",contrast:"day"};
         var FALLBACK="courtyard";
         var LEGACY={mist:"dawn",grove:"courtyard",coral:"dusk",light:"dawn",dark:"night"};
+        var DARK={night:1,walnut:1};
+        var CANVAS={courtyard:"#eef3ec",dawn:"#f4f1ea",dusk:"#faf1e8",night:"#15171f",walnut:"#1d1a16",contrast:"#ffffff"};
         var root=document.documentElement;
+        var storageGet=function(key){
+          try{var store=typeof localStorage!=="undefined"?localStorage:window.localStorage;return store&&typeof store.getItem==="function"?store.getItem(key):null;}catch(_){return null;}
+        };
         var read=function(key,allowed,fallback){
-          var value=localStorage.getItem(key);
+          var value=storageGet(key);
           return allowed.indexOf(value)>=0?value:fallback;
         };
-        var theme=localStorage.getItem("companion-v2-theme")||"";
+        var theme=storageGet("companion-v2-theme")||"";
         theme=LEGACY[theme]||theme;
-        root.dataset.theme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        var resolvedTheme=Object.prototype.hasOwnProperty.call(THEMES,theme)?theme:FALLBACK;
+        root.dataset.theme=resolvedTheme;
+        var scheme=DARK[resolvedTheme]?"dark":"light";
+        if(root.style)root.style.colorScheme=scheme;
+        var csMeta=document.querySelector('meta[name="color-scheme"]');
+        if(csMeta)csMeta.setAttribute("content",scheme);
+        var tcMeta=document.querySelector('meta[name="theme-color"]');
+        if(tcMeta&&CANVAS[resolvedTheme])tcMeta.setAttribute("content",CANVAS[resolvedTheme]);
         root.dataset.density=read("companion-v2-density",["compact","standard","roomy"],"standard");
         root.dataset.radius=read("companion-v2-radius",["sharp","standard","round"],"standard");
         root.dataset.typeScale=read("companion-v2-type-scale",["s","m","l","xl"],"m");
         root.dataset.motion=read("companion-v2-motion",["full","low","off"],"full");
         root.dataset.viewMode=read("companion-v2-view-mode",["full","simple_private"],"full");
+        if(localStorage.getItem("companion-v2-lite-room-3d")==="1")root.dataset.performanceMode="lite";
         /* 主题已在样式生效前写好，可以放行首屏。
            在此之前 body 保持 visibility:hidden，不出现默认主题一闪。 */
         root.dataset.themeReady="";
       }catch(_){document.documentElement.dataset.themeReady="";}
+    })();
+  </script>
+  <script>
+    /* 品牌图标首帧防闪烁引导：在样式与侧栏绘制前从 localStorage 恢复状态。
+       命中自定义缓存时立即标为 custom 并预存数据，未命中时标为 loading 显示中性占位，
+       绝不在自定义图标就绪前先闪一帧默认小屋图标。 */
+    (function(){
+      var root=document.documentElement;
+      try{
+        var raw=localStorage.getItem("companion-v2-brand-icon-cache");
+        if(raw){
+          var cached=JSON.parse(raw);
+          if(cached&&cached.state==="custom"&&typeof cached.src==="string"
+            &&/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(cached.src)){
+            root.dataset.brandIconState="custom";
+            window.__companionBrandIconCache=cached;
+            return;
+          }
+          if(cached&&cached.state==="default"){
+            root.dataset.brandIconState="default";
+            window.__companionBrandIconCache=cached;
+            return;
+          }
+        }
+      }catch(_){}
+      root.dataset.brandIconState="loading";
     })();
   </script>
   <script>
@@ -94,11 +113,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <!-- 性能模式：完整小屋样式与脚本先放进惰性 template。宿主会照常重写
-       其中相对地址；只有确认官方配置未开启性能模式后才由 performance-gate.js
-       激活，低配置设备不会下载 3D 体素包和整套工作区脚本。 -->
-  <template id="companion-full-assets">
-    <link rel="stylesheet" href="bundle.css?v=2c40b8a696fe020f">
+  <link rel="stylesheet" href="bundle.css?v=7e6c89ba374b8791">
 
 
 
@@ -140,93 +155,98 @@
 
 
 
-    <link rel="preload" href="assets/voxel-room.js?v=__SYNC__" as="script">
+    <link rel="preload" href="assets/voxel-room.js?v=5eca6302bc5f" as="script">
     <script defer src="assets/lucide.min.js"></script>
-    <script defer src="assets/voxel-room.js?v=__SYNC__" onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
-    <script defer src="theme.js?v=__SYNC__"></script>
-    <script defer src="shell.js?v=__SYNC__"></script>
-    <script defer src="page-guards.js?v=__SYNC__"></script>
-    <script defer src="page-motion.js?v=__SYNC__"></script>
-    <script defer src="entrance.js?v=__SYNC__"></script>
-    <script defer src="config-snapshot.js?v=__SYNC__"></script>
-    <script defer src="home-sidebar.js?v=__SYNC__"></script>
-    <script defer src="persona-designer-memory.js?v=__SYNC__"></script>
-    <script defer src="product-page.js?v=__SYNC__"></script>
-    <script defer src="confirmation-dialog.js?v=__SYNC__"></script>
-    <script defer src="auto-scroll-loader.js?v=__SYNC__"></script>
-    <script defer src="native-extension-management.js?v=__SYNC__"></script>
-    <script defer src="native-extension-panel.js?v=__SYNC__"></script>
-    <script defer src="self-relationship.js?v=__SYNC__"></script>
-    <script defer src="home-environment.js?v=__SYNC__"></script>
-    <script defer src="memory-companion-hint.js?v=__SYNC__"></script>
-    <script defer src="brand-icon.js?v=__SYNC__"></script>
-    <script defer src="migration-config-review.js?v=__SYNC__"></script>
-    <script defer src="migration-config-table.js?v=__SYNC__"></script>
-    <script defer src="setup-guide.js?v=__SYNC__"></script>
-    <script defer src="semantic-page.js?v=__SYNC__"></script>
-    <script defer src="perception-page.js?v=__SYNC__"></script>
-    <script defer src="perception-native-page.js?v=__SYNC__"></script>
-<script defer src="huawei-health-page.js?v=__SYNC__"></script>
-    <script defer src="weather-source-page.js?v=__SYNC__"></script>
-    <script defer src="perception-overview.js?v=__SYNC__"></script>
-    <script defer src="reality-access.js?v=__SYNC__"></script>
-    <script defer src="game-access.js?v=__SYNC__"></script>
+    <script defer src="assets/voxel-room.js?v=5eca6302bc5f" data-voxel-engine onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
+    <script defer src="theme.js?v=c9edca4a8728"></script>
+    <script defer src="shell.js?v=8c7201aeb5cc"></script>
+    <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
+    <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
+    <script defer src="entrance.js?v=1c482db0e24f"></script>
+    <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
+    <script defer src="home-sidebar.js?v=099718eb237a"></script>
+    <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
+    <script defer src="product-page.js?v=510e54c7a715"></script>
+    <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
+    <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
+    <script defer src="native-extension-management.js?v=764074f5c068"></script>
+    <script defer src="native-extension-panel.js?v=4e18a4048e6c"></script>
+    <script defer src="self-relationship.js?v=d2b19ca8baa8"></script>
+    <script defer src="home-environment.js?v=cc65be224d3c"></script>
+    <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
+    <script defer src="brand-icon.js?v=91d58f825a39"></script>
+    <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
+    <script defer src="migration-config-table.js?v=415a19f08c44"></script>
+    <script defer src="legacy-migration-wizard.js?v=aca479841cc5"></script>
+    <script defer src="quickstart-wizard.js?v=cd8c864f6aa9"></script>
+    <script defer src="companion-tour.js?v=9cfc7c590426"></script>
+    <script defer src="setup-guide.js?v=e47eae4804c5"></script>
+    <script defer src="semantic-page.js?v=fdc33a3af2e1"></script>
+    <script defer src="perception-page.js?v=a5e6bb3d7961"></script>
+    <script defer src="perception-native-page.js?v=62192ae73208"></script>
+<script defer src="huawei-health-page.js?v=919a51313782"></script>
+    <script defer src="weather-source-page.js?v=052277f1c355"></script>
+    <script defer src="perception-overview.js?v=794cb7da41cc"></script>
+    <script defer src="reality-access.js?v=3b21efbe0880"></script>
+    <script defer src="game-access.js?v=fa2d601144f4"></script>
 
-    <script defer src="screen-observation.js?v=__SYNC__"></script>
-    <script defer src="screen-access.js?v=__SYNC__"></script>
-    <link rel="stylesheet" href="qzone-images.css?v=__SYNC__">
-    <link rel="stylesheet" href="ui-field-align.css?v=__SYNC__">
-    <script defer src="config-port-page.js?v=__SYNC__"></script>
+    <script defer src="screen-observation.js?v=a6f27a74020b"></script>
+    <script defer src="screen-access.js?v=6fc420b43b34"></script>
+    <link rel="stylesheet" href="qzone-images.css?v=7ae936b98eca">
+    <link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d">
+    <script defer src="config-port-page.js?v=e00cf525cfb9"></script>
     <!-- app.js 先于 room-editor.js：体素在首屏就挂载，此时 room-editor 的
          顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
-    <script defer src="phone-setup.js?v=__SYNC__"></script>
-    <script defer src="search-engine.js?v=__SYNC__"></script>
-    <script defer src="layers-page.js?v=__SYNC__"></script>
-    <script defer src="app.js?v=__SYNC__"></script>
-    <script defer src="role-card.js?v=__SYNC__"></script>
-    <script defer src="room-editor.js?v=__SYNC__"></script>
-    <script defer src="memory-page.js?v=__SYNC__"></script>
-    <script defer src="contact-page.js?v=__SYNC__"></script>
-    <script defer src="learning-page.js?v=__SYNC__"></script>
-    <script defer src="behavior-page.js?v=__SYNC__"></script>
-    <script defer src="learning-overview.js?v=__SYNC__"></script>
-    <script defer src="learning-review-page.js?v=__SYNC__"></script>
-    <script defer src="expression-signals-page.js?v=__SYNC__"></script>
-    <script defer src="expression-samples-page.js?v=__SYNC__"></script>
-    <script defer src="self-review-page.js?v=__SYNC__"></script>
-    <script defer src="state-maintenance.js?v=__SYNC__"></script>
-    <script defer src="state-contact.js?v=__SYNC__"></script>
-    <script defer src="calendar-editor.js?v=__SYNC__"></script>
-    <script defer src="state-editor.js?v=__SYNC__"></script>
-    <script defer src="state-page.js?v=__SYNC__"></script>
-    <script defer src="reply-page.js?v=__SYNC__"></script>
-    <script defer src="host-options-page.js?v=__SYNC__"></script>
-    <script defer src="workbench-page.js?v=__SYNC__"></script>
-    <script defer src="memory-settings-section.js?v=__SYNC__"></script>
-    <script defer src="config-editor.js?v=__SYNC__"></script>
-    <script defer src="output-page.js?v=__SYNC__"></script>
-    <script defer src="role-profile-draft.js?v=__SYNC__"></script>
-    <script defer src="role-profile-migration.js?v=__SYNC__"></script>
-    <script defer src="role-profile-transfer.js?v=__SYNC__"></script>
-    <script defer src="laya-control-center.js?v=__SYNC__"></script>
-    <script defer src="decision-page.js?v=__SYNC__"></script>
-    <script defer src="expression-page.js?v=__SYNC__"></script>
-    <script defer src="pricing-workbench.js?v=__SYNC__"></script>
-    <script defer src="quota-currency.js?v=__SYNC__"></script>
-    <script defer src="quota-workbench.js?v=__SYNC__"></script>
-    <script defer src="models-page.js?v=__SYNC__"></script>
-    <script defer src="image-materials-page.js?v=__SYNC__"></script>
-    <script defer src="maintenance-page.js?v=__SYNC__"></script>
-    <script defer src="reply-diagnostics.js?v=__SYNC__"></script>
-    <script defer src="appearance-page.js?v=__SYNC__"></script>
-    <script defer src="backup-page.js?v=__SYNC__"></script>
-    <script defer src="storage-page.js?v=__SYNC__"></script>
-    <script defer src="tuning-page.js?v=__SYNC__"></script>
-    <script defer src="understanding-page.js?v=__SYNC__"></script>
-    <script defer src="module-ready.js?v=__SYNC__"></script>
+    <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
+    <script defer src="search-engine.js?v=4dcd59e3bc2a"></script>
+    <script defer src="layers-page.js?v=11cf048c2438"></script>
+    <script defer src="app.js?v=e94a04c4bc6d"></script>
+    <script defer src="role-card.js?v=3c44c5e777c7"></script>
+    <script defer src="room-editor.js?v=45f085ac1b99"></script>
+    <script defer src="memory-page.js?v=457d3902fb86"></script>
+    <script defer src="contact-page.js?v=032ed732f4e1"></script>
+    <script defer src="learning-page.js?v=e3e866a52744"></script>
+    <script defer src="behavior-page.js?v=dd4470f94dab"></script>
+    <script defer src="learning-overview.js?v=5c6ab58d1a4b"></script>
+    <script defer src="learning-review-page.js?v=8f2619b89f5e"></script>
+    <script defer src="expression-signals-page.js?v=049a962c345e"></script>
+    <script defer src="expression-samples-page.js?v=e9cf728024a3"></script>
+    <script defer src="self-review-page.js?v=3ce1f629b8b6"></script>
+    <script defer src="state-maintenance.js?v=b51ec4f29884"></script>
+    <script defer src="state-contact.js?v=714cc6cdff9c"></script>
+    <script defer src="calendar-editor.js?v=dd4f5937abfd"></script>
+    <script defer src="state-editor.js?v=e0dbe3534252"></script>
+    <script defer src="state-page.js?v=97532dde0220"></script>
+    <script defer src="reply-page.js?v=23b5d12f9756"></script>
+    <script defer src="host-options-page.js?v=d66bb8e374d1"></script>
+    <script defer src="workbench-page.js?v=4441659a0b46"></script>
+    <script defer src="memory-settings-section.js?v=d9186484f84c"></script>
+    <script defer src="config-editor.js?v=63d664fffb74"></script>
+    <script defer src="output-page.js?v=e8a21d7503da"></script>
+    <script defer src="role-profile-draft.js?v=b491ff10e896"></script>
+    <script defer src="role-profile-migration.js?v=23c1752f74ee"></script>
+    <script defer src="role-profile-transfer.js?v=d627e84dfea1"></script>
+    <script defer src="laya-control-center.js?v=b0a827112727"></script>
+    <script defer src="decision-page.js?v=c9692363571b"></script>
+    <script defer src="expression-page.js?v=0f7280c7002c"></script>
+    <script defer src="pricing-workbench.js?v=5c76c1d09df5"></script>
+    <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
+    <script defer src="quota-workbench.js?v=62311698f04c"></script>
+    <script defer src="models-page.js?v=11c88cbd8cee"></script>
+    <script defer src="image-materials-page.js?v=d34c31b1b368"></script>
+    <script defer src="maintenance-page.js?v=89d7692b0435"></script>
+    <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
+    <script defer src="delivery-audit-panel.js?v=e249eeaf56a4"></script>
+    <script defer src="appearance-page.js?v=9a3a8a200625"></script>
+    <script defer src="backup-page.js?v=5b6d9db97791"></script>
+    <script defer src="storage-page.js?v=16a629bc23ad"></script>
+    <script defer src="tuning-page.js?v=149d21b93e32"></script>
+    <script defer src="understanding-page.js?v=f526cc7f0002"></script>
+    <script defer src="module-ready.js?v=f8c28a5c4832"></script>
     <script>
         (function(){
+          function initBootGif(){
           var root=document.documentElement;
           var source=root.dataset.roomBootGif;
           var image=document.getElementById("roomBootGif");
@@ -271,10 +291,11 @@
             probe.src=candidate.src;
           }
           window.setTimeout(playNext,1900);
+          }
+          if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",initBootGif,{once:true});
+          else initBootGif();
         })();
     </script>
-  </template>
-  <script defer src="performance-gate.js?v=__SYNC__"></script>
 
   <!-- 配置控制台外壳。
        console.css 定义 .console / .console-section / .console-section-head /
@@ -333,19 +354,19 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=__SYNC__"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=__SYNC__"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=__SYNC__"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=__SYNC__"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=__SYNC__"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=__SYNC__"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=f898cfd8f12b"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=ee5cea1fc992"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=d370039d3fcc"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=5fe7ed810504"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=1aa969153680"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=eee4c7065771"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
   <!-- 忆忆策略位于忆忆页的独立视图。 -->
   <!-- 备份与还原：后端 backup_api.py 有六条真实路由，而这一页此前没有任何
        入口加载它——资料与维护页的挂载点永远停在「正在读取快照列表…」。 -->
-  <link rel="stylesheet" href="home-loading.css?v=__SYNC__">
+  <link rel="stylesheet" href="home-loading.css?v=b67f4dd7030c">
 </head>
 <body>
   <!-- 启动幕：首屏闸门（tokens.css 的 data-room-ready）在体素包解析完之前
@@ -378,6 +399,23 @@
         <span class="brand-symbol"><i data-lucide="house"></i></span>
         <span>陪伴小屋</span>
       </a>
+      <script>
+        (function(){
+          var cached=window.__companionBrandIconCache;
+          if(!cached||cached.state!=="custom"||!cached.src)return;
+          var sym=document.querySelector("#railBrand .brand-symbol");
+          if(!sym)return;
+          sym.classList.add("has-custom-icon");
+          sym.dataset.brandRenderedSrc=cached.src;
+          sym.textContent="";
+          var img=document.createElement("img");
+          img.className="brand-symbol-img";
+          img.dataset.brandImgState="ready";
+          img.src=cached.src;
+          img.alt="陪伴小屋图标";
+          sym.appendChild(img);
+        })();
+      </script>
       <div id="shellNav" class="shell-nav"></div>
       <div class="rail-foot">
         <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
@@ -397,8 +435,8 @@
               <button class="stage-role-card-switch" type="button" data-role-card-switch aria-expanded="false" aria-controls="roleCardMenu" title="切换小屋角色">
                 <i data-lucide="repeat-2" aria-hidden="true"></i><span class="sr-only">切换小屋角色</span>
               </button>
-              <button class="stage-role-card-collapse" type="button" data-role-card-collapse aria-label="收起小屋预览" title="收起为迷你胶囊">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg><span class="sr-only">收起小屋预览</span>
+              <button class="stage-role-card-collapse" type="button" data-role-card-collapse aria-label="贴边收起小屋预览" title="贴边收起">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/></svg><span class="sr-only">贴边收起</span>
               </button>
             </div>
           </div>
@@ -420,8 +458,11 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg><span class="sr-only">展开小屋卡片</span>
         </button>
         <button class="stage-role-card-pill" type="button" data-role-card-pill hidden aria-label="展开小屋预览" aria-expanded="false" aria-controls="stageScene" title="展开小屋预览">
-          <span class="stage-role-card-pill-avatar" aria-hidden="true">
-            <span class="stage-role-card-pill-initial" data-role-card-pill-initial>屋</span>
+          <span class="stage-role-card-pill-avatar" data-role-card-pill-avatar aria-hidden="true">
+            <span class="stage-role-card-pill-media">
+              <img class="stage-role-card-pill-img" data-role-card-pill-img alt="" decoding="async" hidden>
+              <span class="stage-role-card-pill-initial" data-role-card-pill-initial>屋</span>
+            </span>
             <span class="stage-role-card-pill-dot"></span>
           </span>
           <span class="stage-role-card-pill-label">小屋</span>
@@ -445,9 +486,9 @@
     <div class="confirmation-actions"><button id="confirmationCancel" class="button small" type="button">取消</button><button id="confirmationAccept" class="button primary small" type="button">确认</button><button id="confirmationSave" class="button primary small" type="button" hidden>保存并切换</button></div>
   </dialog>
   <dialog id="searchDialog" class="search-dialog" aria-label="搜索功能与设置">
-    <div class="search-field"><i data-lucide="search" aria-hidden="true"></i><input id="globalSearch" type="search" placeholder="搜索设置名称、别名、拼音或字段键…" aria-label="搜索功能与设置" aria-controls="searchResults" aria-autocomplete="list" autocomplete="off"><button class="button small search-clear" type="button" data-clear-search aria-label="清除搜索" hidden>清空</button><button class="icon-button" type="button" data-close-search aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
-    <div class="search-controls"><div id="searchScope" class="search-scope" role="group" aria-label="搜索范围"><button type="button" data-search-filter="all" aria-pressed="true">全部<span data-search-filter-count></span></button><button type="button" data-search-filter="settings" aria-pressed="false">配置项<span data-search-filter-count></span></button><button type="button" data-search-filter="pages" aria-pressed="false">页面<span data-search-filter-count></span></button></div><span id="searchCount" class="search-count" role="status" aria-live="polite"></span></div>
-    <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span>↑ ↓ 选择 · Enter 打开</span><span class="search-hint-esc"><kbd>Esc</kbd> 关闭</span></div>
+    <div class="search-field"><i data-lucide="search" aria-hidden="true"></i><input id="globalSearch" type="search" placeholder="搜索设置名称、别名、拼音或字段键…" aria-label="搜索功能与设置" aria-controls="searchResults" aria-autocomplete="list" autocomplete="off"><button class="button small search-clear" type="button" data-clear-search aria-label="清除搜索" hidden>清空</button><button class="icon-button search-close" type="button" data-close-search aria-label="关闭搜索"><i data-lucide="x"></i></button></div>
+    <div class="search-controls"><div id="searchScope" class="search-scope" role="group" aria-label="搜索范围"><button type="button" data-search-filter="all" aria-pressed="true">全部<span data-search-filter-count></span></button><button type="button" data-search-filter="settings" aria-pressed="false">配置项<span data-search-filter-count></span></button><button type="button" data-search-filter="pages" aria-pressed="false">页面<span data-search-filter-count></span></button><button type="button" data-search-filter="actions" aria-pressed="false">快捷操作<span data-search-filter-count></span></button></div><div class="search-status-tools"><span class="search-catalog-sync" data-search-catalog-sync hidden>正在同步完整配置索引…</span><button type="button" class="search-inline-undo" data-search-inline-undo hidden>撤销上次切换</button><span id="searchCount" class="search-count" role="status" aria-live="polite"></span></div></div>
+    <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span class="search-hint-keys"><span class="search-hint-item"><kbd>↑</kbd><kbd>↓</kbd> 选择</span><span class="search-hint-sep" aria-hidden="true">·</span><span class="search-hint-item"><kbd>Enter</kbd> 打开</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Alt+Enter</kbd> 直切</span><span class="search-hint-sep search-hint-extra" aria-hidden="true">·</span><span class="search-hint-item search-hint-extra"><kbd>Tab</kbd> 切范围</span></span><span class="search-hint-esc" title="Tab 切范围 · Alt+Enter 直改显示偏好 · Esc 清空或关闭"><kbd>Esc</kbd> 关闭</span></div>
   </dialog>
   <dialog id="navigationDialog" class="navigation-dialog" aria-labelledby="navigationTitle">
     <header class="navigation-dialog-head"><h1 id="navigationTitle">全部功能</h1><button class="icon-button" data-close-navigation aria-label="关闭导航"><i data-lucide="x"></i></button></header>

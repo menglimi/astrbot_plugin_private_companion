@@ -19,6 +19,18 @@ from companion_v2.proactive.rhythm_configuration import relationship_target_for
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 
+from .affect_dynamics import (
+    AffectDynamicsStore,
+    evaluate_emotional_spill,
+    pair_from_context,
+    project_relationship_milestone,
+)
+from .reply_temperature import (
+    boundary_clamp_from_harassment,
+    harassment_lookup_keys,
+    project_reply_temperature,
+)
+
 
 PRIVATE_REPLY_FIELDS = frozenset((
     "enabled", "streaming", "streaming_mode", "llm_controlled", "rule_mode", "threshold",
@@ -166,10 +178,184 @@ class PrivateReplyManagement:
         return result
 
 
+AFFECT_EDITABLE_FIELDS = frozenset((
+    "enabled",
+    "positive_half_life_minutes",
+    "negative_half_life_minutes",
+    "half_life_minutes",
+    "show_milestone",
+    "emotional_spill_enabled",
+    "emotional_spill_cooldown_minutes",
+    "reset_state",
+))
+
+
+def _read_role_mood_and_energy(app, context, at):
+    role_state = getattr(app, "role_state", None)
+    if role_state is None:
+        return None, None
+    try:
+        projected = role_state.read(context, at=at, injection=True)
+        values = projected.get("values") if isinstance(projected, dict) else None
+        if isinstance(values, dict):
+            return values.get("mood"), values.get("energy")
+    except Exception:
+        return None, None
+    return None, None
+
+
+class PrivateAffectManagement:
+    """Per-(role, user) interaction affect dynamics, temperature preview, and settings."""
+
+    group = "relationship.affect"
+    owner = "relationship.affect.settings"
+    operation_prefix = "relationship-affect:"
+
+    def __init__(self, app, context):
+        self.app, self.context = app, context
+        self._auth = RelationshipProfileManagement(app, context)
+
+    def _pair(self):
+        pair = pair_from_context(self.context)
+        if pair is None:
+            raise TaskError("affect_scope_invalid", "select one resolved private person")
+        return pair
+
+    def _snapshot(self, operator, action="configuration.read"):
+        self._auth._authorize(operator, action)
+        role_id, user_key, bot_id = self._pair()
+        now = self.app.now()
+        store = AffectDynamicsStore(self.app.runtime)
+        settings, revision = store.read_settings_with_revision(role_id, user_key, bot_id=bot_id)
+        state = store.read_state(role_id, user_key, bot_id=bot_id, at=now)
+        role_mood, role_energy = _read_role_mood_and_energy(self.app, self.context, now)
+        sender_id, harassment_scope = harassment_lookup_keys(self.context)
+        clamp = boundary_clamp_from_harassment(
+            self.app.runtime,
+            sender_id=sender_id,
+            scope=harassment_scope,
+            now_ts=now.timestamp(),
+        )
+        temperature = project_reply_temperature(
+            state,
+            role_mood=role_mood,
+            role_energy=role_energy,
+            boundary_clamp=clamp,
+            enabled=settings.enabled,
+            include_milestone=settings.show_milestone,
+        )
+        milestone = project_relationship_milestone(state)
+        spill = evaluate_emotional_spill(state, at=now, settings=settings)
+        # Hash ONLY persisted configuration and monotonic database revision —
+        # never real-time wall-clock decayed transient state or state.updated_at.
+        token = digest([
+            "relationship.affect.v2",
+            self.context.key,
+            revision,
+            settings.to_dict(),
+        ])
+        return {
+            "settings": settings.to_dict(),
+            "state": {
+                **state.to_dict(),
+                "positive_tier": state.positive_tier,
+                "negative_tier": state.negative_tier,
+                "affect_label": state.affect_label,
+                "affect_label_zh": state.affect_label_zh,
+            },
+            "temperature": temperature.to_dict(),
+            "milestone": milestone.to_dict(),
+            "spill": spill.to_dict(),
+            "revision": revision,
+            "edit_token": token,
+            "scope": ConfigLayer.RELATIONSHIP.value,
+            "editable_fields": sorted(AFFECT_EDITABLE_FIELDS),
+        }
+
+    @outcome
+    def status(self, operator):
+        with self.app.runtime.read_snapshot():
+            return self._snapshot(operator, action="configuration.read")
+
+    @outcome
+    def configure(self, operator, data):
+        required = {"operation_key", "edit_token", "changes"}
+        if (type(data) is not dict or not required <= set(data) or set(data) - required
+                or type(data["operation_key"]) is not str or not data["operation_key"].strip()
+                or len(data["operation_key"]) > 128 or type(data["edit_token"]) is not str
+                or len(data["edit_token"]) != 64 or type(data["changes"]) is not dict
+                or not data["changes"]
+                or any(type(name) is not str for name in data["changes"])
+                or set(data["changes"]) - AFFECT_EDITABLE_FIELDS):
+            raise TaskError("affect_configuration_invalid", "provide valid affect settings changes")
+        changes = dict(data["changes"])
+        reset_requested = changes.pop("reset_state", False)
+        if type(reset_requested) is not bool or (not changes and not reset_requested):
+            raise TaskError("affect_configuration_invalid", "provide valid affect settings changes or reset_state=true")
+        op_id = self.operation_prefix + digest([operator.subject, self.context.key, data["operation_key"]])
+        operation = OperationRef(op_id, self.owner, self.context.scope, VersionRef(op_id, 1), op_id)
+        operations = OperationRepository(self.app.runtime)
+        param_hash = digest([
+            operator.principal,
+            operator.subject,
+            self.context.role_binding,
+            data["changes"],
+        ])
+        with self.app.runtime.transaction():
+            current = self._snapshot(operator, action="configuration.write")
+            require(self.app.tasks.check_generation())
+            existing = operations.get(op_id)
+            if existing.is_success:
+                receipt = existing.unwrap()
+                if receipt.parameter_hash != param_hash:
+                    raise TaskError(
+                        "idempotency_key_conflict",
+                        "existing operation uses the same key with different parameters",
+                    )
+                if receipt.state is not OperationState.COMPLETED:
+                    raise TaskError(
+                        "configuration_operation_incomplete",
+                        "original affect configuration result is unavailable",
+                    )
+                return {"replayed": True, "operation_id": op_id, "status": current}
+            if data["edit_token"] != current["edit_token"]:
+                raise TaskError("configuration_revision_conflict", "affect settings changed before saving")
+            now = self.app.now()
+            receipt = require(operations.reserve(operation, parameter_hash=param_hash, observed_at=now))
+            if receipt.replayed:
+                if receipt.state is not OperationState.COMPLETED:
+                    raise TaskError(
+                        "configuration_operation_incomplete",
+                        "original affect configuration result is unavailable",
+                    )
+                return {"replayed": True, "operation_id": op_id, "status": current}
+            role_id, user_key, bot_id = self._pair()
+            store = AffectDynamicsStore(self.app.runtime)
+            if changes:
+                try:
+                    store.write_settings(role_id, user_key, changes, bot_id=bot_id)
+                except ValueError as error:
+                    raise TaskError("affect_configuration_invalid", str(error)) from error
+            if reset_requested:
+                store.reset_state(role_id, user_key, at=now, bot_id=bot_id, keep_affinity=True)
+                if not changes:
+                    store.bump_settings_revision(role_id, user_key, bot_id=bot_id)
+            require(operations.transition(
+                op_id,
+                expected_state=OperationState.ACCEPTED,
+                next_state=OperationState.COMPLETED,
+                observed_at=now,
+            ))
+            refreshed = self._snapshot(operator, action="configuration.read")
+        self.app.notify()
+        return {"replayed": False, "operation_id": op_id, "status": refreshed}
+
+
 EDITORS = {"profile": RelationshipProfileManagement, "person": PrivateAcquaintanceManagement,
            "person_learning": PrivateAcquaintanceLearningManagement,
            "contact": PrivateContactManagement, "growth": RoleGrowthManagement,
-           "expression": PrivateExpressionLearningManagement, "reply": PrivateReplyManagement}
+           "expression": PrivateExpressionLearningManagement, "reply": PrivateReplyManagement,
+           "affect": PrivateAffectManagement}
 
 
 class PrivateMemberSettings:
@@ -194,6 +380,12 @@ class PrivateMemberSettings:
                 "account_links": {"id": group["id"], "sharing": group.get("sharing", {})} if group else None}
 
     def _replayed_section_operation(self, name, editor, operator, section_key):
+        if name == "affect":
+            operation_id = editor.operation_prefix + digest([operator.subject, self.context.key, section_key])
+            existing = OperationRepository(self.app.runtime).get(operation_id)
+            if existing.is_success and existing.unwrap().state is OperationState.COMPLETED:
+                return operation_id
+            raise TaskError("configuration_operation_incomplete", "original member section result is unavailable")
         targets = [editor._target()]
         if name == "contact":
             legacy_target = relationship_target_for(self.context)

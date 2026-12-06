@@ -223,11 +223,11 @@ def canonicalize_request_tools(req: Any) -> bool:
     ordered = sorted(tools, key=lambda tool: str(getattr(tool, "name", "") or ""))
     if list(tools) == ordered:
         return False
-    if isinstance(tools, list):
-        tools[:] = ordered
-    else:
-        from astrbot.core.agent.tool import ToolSet
-        req.func_tool = ToolSet(tools=ordered)
+    from copy import copy
+
+    scoped = copy(tool_set)
+    scoped.tools = ordered
+    req.func_tool = scoped
     return True
 
 

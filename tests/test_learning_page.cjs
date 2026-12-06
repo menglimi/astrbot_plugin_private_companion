@@ -786,3 +786,52 @@ test('桥接 reject 机器错误码时映射为中文业务提示', async () => 
   await h.settle();
   assert.match(h.page.state.data.notice, /不在当前授权范围/);
 });
+
+test('审阅队列遇到目标升版过期时展示真实目标标题与版本提示，仅真不可读时兜底', async () => {
+  const h = harness();
+  await boot(h, [record('g-1', 'active')], [
+    review('r-stale', {
+      growth_title: '练习水彩',
+      base_revision: 2,
+      current_revision: 3,
+      current_state: 'active',
+      progress_note: null,
+      unavailable_reason: 'growth_revision_conflict',
+      actions: ['reject'],
+    }),
+    review('r-receipt', {
+      growth_title: '每天阅读',
+      base_revision: 2,
+      current_revision: 2,
+      current_state: 'active',
+      progress_note: null,
+      unavailable_reason: 'growth_progress_receipt_changed',
+      actions: ['reject'],
+    }),
+    review('r-missing', {
+      growth_title: null,
+      base_revision: 2,
+      progress_note: null,
+      unavailable_reason: 'growth_record_unavailable',
+      actions: ['reject'],
+    }),
+  ]);
+  click(h, {view: 'reviews'});
+  const html = h.element.innerHTML;
+  const staleCard = html.match(/<article[^>]*data-view-key="r-stale"[\s\S]*?<\/article>/)?.[0] || '';
+  assert.ok(staleCard, '应渲染升版过期卡片');
+  assert.match(staleCard, /练习水彩/);
+  assert.doesNotMatch(staleCard, /目标已不可读取/);
+  assert.doesNotMatch(staleCard, /is-blind/);
+  assert.match(staleCard, /该成长目标已更新至第 3 版，这条基于第 2 版的进展建议已过期，直接不采纳清理即可。/);
+  assert.match(staleCard, /目标已更新至新版本，这条旧进展建议无法采纳。/);
+  assert.doesNotMatch(staleCard, /依据不可读取，无法采纳/);
+
+  const receiptCard = html.match(/<article[^>]*data-view-key="r-receipt"[\s\S]*?<\/article>/)?.[0] || '';
+  assert.match(receiptCard, /每天阅读/);
+  assert.match(receiptCard, /原始经历记录已变更或撤回/);
+
+  const missingCard = html.match(/<article[^>]*data-view-key="r-missing"[\s\S]*?<\/article>/)?.[0] || '';
+  assert.match(missingCard, /目标已不可读取/);
+  assert.match(missingCard, /不在当前授权范围/);
+});

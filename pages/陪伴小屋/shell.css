@@ -1004,11 +1004,21 @@ body:not(.room-editing) #homeShell[data-away="true"] {
   --shell-pip-card-h: 104px;
   --shell-pip-w: var(--shell-pip-card-w);
   --shell-pip-h: var(--shell-pip-card-h);
+  --shell-pip-avoid-w: var(--shell-pip-card-w);
+  --shell-pip-avoid-h: var(--shell-pip-card-h);
 }
 body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
 body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) {
   --shell-pip-w: 0px;
   --shell-pip-h: 0px;
+  --shell-pip-avoid-w: 0px;
+  --shell-pip-avoid-h: 0px;
+}
+body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) {
+  --shell-pip-w: 0px;
+  --shell-pip-h: 0px;
+  --shell-pip-avoid-w: 52px;
+  --shell-pip-avoid-h: 56px;
 }
 body:not(.room-editing) #homeShell[data-away="true"] .stage-region {
   position: fixed;
@@ -1052,12 +1062,18 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within 
   padding-bottom: calc(var(--sp-6) + max(var(--shell-pip-h, 118px), 118px) + var(--shell-pad));
   scroll-padding-bottom: calc(var(--sp-6) + max(var(--shell-pip-h, 118px), 118px) + var(--shell-pad));
 }
-#homeShell[data-away="true"][data-pip-collapsed="true"] .shell-panel-body,
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .shell-panel-body {
+  padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px) + var(--shell-pad));
+  scroll-padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px) + var(--shell-pad));
+}
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .shell-panel-body {
   padding-bottom: calc(var(--sp-6) + var(--sp-4));
   scroll-padding-bottom: calc(var(--sp-6) + var(--sp-4));
 }
-#homeShell[data-away="true"][data-pip-collapsed="true"] .self-page:not(.is-questionnaire-focus),
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .self-page:not(.is-questionnaire-focus) {
+  padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px));
+  scroll-padding-bottom: calc(var(--sp-6) + var(--shell-pip-avoid-h, 56px));
+}
 #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .self-page:not(.is-questionnaire-focus) {
   padding-bottom: var(--sp-6);
   scroll-padding-bottom: var(--sp-6);
@@ -1091,6 +1107,29 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-region:focus-within 
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--dur-fast, .16s ease);
+}
+body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-collapse {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  padding: calc(var(--sp-1) * 1.25);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: color-mix(in srgb, var(--t-surface) 92%, transparent);
+  color: var(--t-text-soft);
+  cursor: pointer;
+  opacity: .88;
+  pointer-events: auto;
+  transition: opacity var(--dur-fast, .16s ease), border-color var(--dur-fast, .16s ease), color var(--dur-fast, .16s ease), background var(--dur-fast, .16s ease);
+}
+body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-collapse:hover {
+  opacity: 1;
+  color: var(--t-accent-ink);
+  border-color: var(--t-accent);
+  background: var(--t-surface);
 }
 .stage-role-card-switch :is(i, svg),
 .stage-role-card-collapse :is(i, svg) { width: 16px; height: 16px; pointer-events: none; }
@@ -1182,11 +1221,19 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
 .stage-role-card-pill:active { transform: scale(.96); }
 .stage-role-card-pill-avatar {
   position: relative;
-  display: grid;
-  place-items: center;
+  display: block;
   width: 32px;
   height: 32px;
   flex: none;
+  border-radius: var(--r-pill);
+}
+.stage-role-card-pill-media {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
   border-radius: var(--r-pill);
   border: 1px solid color-mix(in srgb, var(--t-accent) 28%, var(--t-line));
   background: var(--t-accent-quiet);
@@ -1194,13 +1241,30 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   font-size: var(--fs-tiny);
   font-weight: 700;
   line-height: 1;
+  transition: border-color var(--dur-fast) ease, transform var(--dur-fast) var(--t-tab-ease);
+}
+.stage-role-card-pill-avatar.has-avatar .stage-role-card-pill-media {
+  border-color: color-mix(in srgb, var(--t-line-firm) 82%, transparent);
+  background: var(--t-surface-soft);
+}
+.stage-role-card-pill-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+  object-position: center 20%;
+}
+.stage-role-card-pill-img[hidden],
+.stage-role-card-pill-initial[hidden] {
+  display: none;
 }
 .stage-role-card-pill-dot {
   position: absolute;
-  right: 0;
-  bottom: 0;
-  width: 8px;
-  height: 8px;
+  right: -1px;
+  bottom: -1px;
+  z-index: 2;
+  width: 9px;
+  height: 9px;
   border-radius: var(--r-pill);
   background: var(--t-ok);
   box-shadow: 0 0 0 2px var(--t-surface-raised);
@@ -1213,17 +1277,84 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   color: var(--t-text-strong);
 }
 
+/* 桌面端收起态升级为 44×44px 贴右缘圆形角色头像浮标（总侵入 52px < 61px 安全沟槽，零遮挡右侧按钮），
+   悬停或键盘聚焦时丝滑展开「小屋」标签。 */
+@media (min-width: 761px) {
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-region[data-role-card-collapsed="true"] {
+    right: 8px;
+    bottom: 12px;
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([hidden]) {
+    gap: 0;
+    min-width: 44px;
+    width: 44px;
+    height: 44px;
+    min-height: 44px;
+    padding: 3px;
+    justify-content: center;
+    border-color: color-mix(in srgb, var(--t-accent) 26%, var(--t-line-firm));
+    background: color-mix(in srgb, var(--t-surface-raised) 95%, transparent);
+    box-shadow: var(--t-shadow-lift);
+    transition:
+      transform var(--dur-fast) var(--t-tab-ease),
+      border-color var(--dur-fast) ease,
+      background var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease,
+      padding var(--dur-fast) var(--t-tab-ease);
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill-avatar {
+    width: 36px;
+    height: 36px;
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill-label {
+    display: inline-block;
+    max-width: 0;
+    opacity: 0;
+    overflow: hidden;
+    margin-left: 0;
+    transition:
+      max-width var(--dur-fast) var(--t-tab-ease),
+      opacity var(--dur-fast) ease,
+      margin-left var(--dur-fast) var(--t-tab-ease);
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:is(:hover, :focus-visible):not([hidden]) {
+    width: auto;
+    padding: 3px var(--sp-3) 3px 3px;
+    border-color: var(--t-accent);
+    background: var(--t-surface-raised);
+    transform: translateY(-1px);
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:is(:hover, :focus-visible) .stage-role-card-pill-label {
+    max-width: 6em;
+    opacity: 1;
+    margin-left: var(--sp-2);
+  }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:active:not([hidden]) {
+    transform: scale(.96);
+  }
+}
+
 @media (max-width: 760px) {
   body:not(.room-editing) #homeShell[data-away="true"] {
     --shell-pip-card-w: 160px;
     --shell-pip-card-h: 104px;
     --shell-pip-w: var(--shell-pip-card-w);
     --shell-pip-h: var(--shell-pip-card-h);
+    --shell-pip-avoid-w: var(--shell-pip-card-w);
+    --shell-pip-avoid-h: var(--shell-pip-card-h);
   }
   body:not(.room-editing) #homeShell[data-away="true"][data-pip-collapsed="true"],
   body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) {
     --shell-pip-w: 0px;
     --shell-pip-h: 0px;
+    --shell-pip-avoid-w: 0px;
+    --shell-pip-avoid-h: 0px;
+  }
+  body:not(.room-editing) #homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) {
+    --shell-pip-w: 0px;
+    --shell-pip-h: 0px;
+    --shell-pip-avoid-w: 96px;
+    --shell-pip-avoid-h: 62px;
   }
   body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-heading {
     inset: 0 0 auto;
@@ -1286,9 +1417,19 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   #homeShell[data-away="true"] .stage-region .room-stage::after { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .stage-role-card-pill { transition: none; }
+  .stage-role-card-pill,
+  .stage-role-card-pill-media,
+  .stage-role-card-pill-label { transition: none; }
+  body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:is(:hover, :focus-visible):not([hidden]) {
+    transform: none;
+  }
 }
-:root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill { transition: none; }
+:root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill,
+:root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-media,
+:root:is([data-motion="low"], [data-motion="off"]) .stage-role-card-pill-label { transition: none; }
+:root:is([data-motion="low"], [data-motion="off"]) #homeShell[data-away="true"] .stage-role-card-pill:is(:hover, :focus-visible):not([hidden]) {
+  transform: none;
+}
 
 /* 两侧贴靠只留下把手；裁剪移动中的场景，避免遮挡导航或制造横向滚动。 */
 .stage-role-card-handle { display:none; }

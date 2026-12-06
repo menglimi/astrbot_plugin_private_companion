@@ -15,6 +15,7 @@ from pathlib import Path
 
 import aiohttp
 from astrbot.api import logger
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 QUICK_TUNNEL_PATTERN = re.compile(
     r"https://[a-z0-9-]+\.trycloudflare\.com", re.IGNORECASE
@@ -332,49 +333,63 @@ class QuickTunnel:
             self.started_at = 0.0
             self.error = ""
             self._reachable = False
-            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             try:
-                self._process = await asyncio.create_subprocess_exec(
+                from ...subprocess_kit import spawn_managed_subprocess_async
+
+                managed = await spawn_managed_subprocess_async(
                     str(binary), "tunnel", "--no-autoupdate", "--url", self.local_url,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
-                    creationflags=creationflags,
+                    host_job_attacher=attach_process_to_host_job,
                 )
+                self._managed = managed
+                self._process = managed.process
             except OSError as exc:
+                self._managed = None
+                self._process = None
                 raise RuntimeError(f"无法启动 cloudflared：{exc}") from exc
             logger.info("[GameCompanion] 正在启动 cloudflared: path=%s local=%s", binary, self.local_url)
             self._reader_task = asyncio.create_task(self._read_output())
-            deadline = asyncio.get_running_loop().time() + max(2.0, timeout)
-            while not self.url and asyncio.get_running_loop().time() < deadline:
-                if self._process.returncode is not None:
-                    break
-                await asyncio.sleep(0.1)
-            if not self.url or self._process.returncode is not None:
-                message = self.error or "cloudflared 未返回临时公网地址"
-                await self.stop()
-                raise RuntimeError(message)
-            remaining = max(2.0, deadline - asyncio.get_running_loop().time())
-            if not await self._wait_until_reachable(self.url, self._process, timeout=remaining):
-                message = self.error or "临时公网地址尚未生效，请稍后重试"
-                await self.stop()
-                raise RuntimeError(message)
-            self._probe_task = asyncio.create_task(self._monitor_reachability(self.url, self._process))
-            return self.url
+            try:
+                deadline = asyncio.get_running_loop().time() + max(2.0, timeout)
+                while not self.url and asyncio.get_running_loop().time() < deadline:
+                    if self._process.returncode is not None:
+                        break
+                    await asyncio.sleep(0.1)
+                if not self.url or self._process.returncode is not None:
+                    message = self.error or "cloudflared 未返回临时公网地址"
+                    await self.stop()
+                    raise RuntimeError(message)
+                remaining = max(2.0, deadline - asyncio.get_running_loop().time())
+                if not await self._wait_until_reachable(self.url, self._process, timeout=remaining):
+                    message = self.error or "临时公网地址尚未生效，请稍后重试"
+                    await self.stop()
+                    raise RuntimeError(message)
+                self._probe_task = asyncio.create_task(self._monitor_reachability(self.url, self._process))
+                return self.url
+            except BaseException:
+                await asyncio.shield(self.stop())
+                raise
 
     async def stop(self) -> None:
         """Stop the subprocess and clear the temporary public URL."""
+        from ...subprocess_kit import terminate_process_tree_async
+
+        managed = getattr(self, "_managed", None)
         process, reader, probe = self._process, self._reader_task, self._probe_task
+        self._managed = None
         self._process = self._reader_task = self._probe_task = None
         self.url = ""
         self.started_at = 0.0
         self._reachable = False
-        if process is not None and process.returncode is None:
-            process.terminate()
-            try:
-                await asyncio.wait_for(process.wait(), timeout=4)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+        job = managed.job if managed is not None else None
+        if process is not None:
+            await terminate_process_tree_async(
+                process, job=job, grace_seconds=0.5, wait_timeout=4.0
+            )
+        elif job is not None:
+            job.close()
         if reader is not None and not reader.done():
             reader.cancel()
             await asyncio.gather(reader, return_exceptions=True)

@@ -221,8 +221,30 @@ window.CompanionMaintenancePage = (() => {
     native_response_parse_failed: "响应解析失败", provider_recheck_failed: "Provider 状态复核失败",
     role_recheck_failed: "角色状态复核失败", response_contract_rejected: "响应未通过合同校验",
     adapter_failed: "适配器异常", provider_wait_interrupted: "Provider 等待被中断",
+    provider_wait_timed_out: "等待超时", provider_refused: "模型拒答",
     request_recheck_failed: "请求状态复核失败", runtime_interrupted: "运行时中断",
   })[value] || "调用异常";
+  function failureBadgeText(row) {
+    const code = row?.failure;
+    if (!code) return "";
+    const diag = row.response_diagnostics;
+    if (code === "provider_wait_timed_out") {
+      const match = typeof diag?.error_code === "string" ? /^timeout_(\d+)s$/.exec(diag.error_code) : null;
+      return match ? "等待超时 " + match[1] + "s" : "等待超时";
+    }
+    if (code === "provider_request_failed" && Number.isInteger(diag?.status_code)) {
+      return "中转 HTTP " + number(diag.status_code);
+    }
+    if (code === "response_contract_rejected") {
+      return "JSON 格式异常";
+    }
+    if (code === "native_response_parse_failed") {
+      const emptyOutput = diag?.error_type === "EmptyModelOutputError"
+        || (Boolean(diag?.completion_present) && (!diag.raw || diag.raw.chars === 0) && (!diag.parsed || diag.parsed.chars === 0));
+      if (emptyOutput) return "响应为空";
+    }
+    return failureName(code);
+  }
   const tokenSources = [
     ["companion", "角色总用量", "已连接"],
     ["conversation", "对话合计", "已连接"],
@@ -2040,12 +2062,16 @@ window.CompanionMaintenancePage = (() => {
       '</tbody></table></div>';
   }
 
-  function recentRows(data) {
+  function recentRows(data, options = {}) {
     const rows = Array.isArray(data.recent) ? data.recent : [];
-    if (state.period === "total") return rows;
-    if (state.period === "date") return rows.filter(row => String(row.at || "").slice(0, 10) === selectedDay(data));
+    const period = options.period || state.period;
+    if (period === "all" || period === "total") return rows;
+    if (period === "date") {
+      const targetDay = options.day || selectedDay(data);
+      return rows.filter(row => String(row.at || "").slice(0, 10) === targetDay);
+    }
     const today = localDay(data.generated_at);
-    const days = state.period === "7d" ? 7 : state.period === "30d" ? 30 : 1;
+    const days = period === "7d" ? 7 : period === "30d" ? 30 : 1;
     const start = new Date(today + "T00:00:00");
     start.setDate(start.getDate() - days + 1);
     const startDay = localDay(start);
@@ -2056,7 +2082,10 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function matchingRecent(data) {
-    let rows = recentRows(data);
+    let rows = recentRows(data, {
+      period: state.recentPeriod || "all",
+      day: state.recentDate || localDay(data.generated_at),
+    });
     if (state.traceFilter?.kind === "providers") rows = rows.filter(row => row.provider === state.traceFilter.key);
     if (state.traceFilter?.kind === "tasks") rows = rows.filter(row => row.kind === state.traceFilter.key);
     if (state.callFilter === "failed") rows = rows.filter(row => row.failure);
@@ -2064,7 +2093,7 @@ window.CompanionMaintenancePage = (() => {
     if (state.callFilter === "cache-low") rows = rows.filter(row => row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20);
     if (state.callQuery) {
       const query = state.callQuery.trim().toLocaleLowerCase();
-      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + String(row.failure || "") + " " + String(row.at || ""))
+      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + failureBadgeText(row) + " " + String(row.failure || "") + " " + String(row.at || ""))
         .toLocaleLowerCase().includes(query));
     }
     if (state.selectedHour) rows = rows.filter(row => String(row.at || "").slice(0, 13) === state.selectedHour);
@@ -2083,7 +2112,7 @@ window.CompanionMaintenancePage = (() => {
       const cache = row.cached_input_tokens != null && row.input_tokens != null
         ? "缓存命中 " + number(row.cached_input_tokens) + " · " + (row.cache_hit_rate == null ? "无可计算比例" : row.cache_hit_rate + "%")
         : row.cache_creation_tokens != null ? "缓存写入 " + number(row.cache_creation_tokens) + " · 命中字段不完整" : "Provider 未报告缓存用量";
-      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureName(row.failure)) + "</span>" : "";
+      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureBadgeText(row)) + "</span>" : "";
       const diagnostic = row.response_diagnostics;
       const states = {not_received: "未收到完整响应", raw_observed: "原始响应已取得", native_parsed: "宿主已解析",
         native_rejected: "宿主解析失败", stream_rejected: "流式校验失败", contract_rejected: "回复格式校验失败",
@@ -2114,6 +2143,16 @@ window.CompanionMaintenancePage = (() => {
     }).join("") + "</div>";
   }
 
+  function providerSupportsTask(task, provider) {
+    if (!provider) return false;
+    const caps = Array.isArray(provider.capabilities) ? provider.capabilities : [];
+    const required = Array.isArray(task?.capabilities) ? task.capabilities : [];
+    if (required.every(capability => caps.includes(capability))) return true;
+    return task?.kind === "conversation.video_narration"
+      && provider.supports_video_relay === true
+      && caps.includes("text");
+  }
+
   function diagnosticItems(data, stats) {
     const items = [];
     const add = (severity, category, title, detail, action) => items.push({severity, category, title, detail, action: action || ""});
@@ -2134,12 +2173,20 @@ window.CompanionMaintenancePage = (() => {
       for (const task of modelStatus.tasks) {
         const primary = task.fields?.provider?.value || "";
         const fallback = task.fields?.fallback?.value || "";
-        const required = Array.isArray(task.capabilities) ? task.capabilities : [];
         const primaryModel = byId.get(primary);
         const title = taskName(task.kind) + "路由";
-        if (!primary) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider", "请检查下方模型任务配置中的主路由。", "route");
+        const optionalVideo = task.kind === "conversation.video_narration";
+        const hasCapableProvider = providers.some(item => providerSupportsTask(task, item));
+        const compatible = providerSupportsTask(task, primaryModel);
+        if (optionalVideo && (!primary || !primaryModel || !compatible) && !hasCapableProvider) {
+          add("info", "tasks", taskName(task.kind) + "已自动跳过",
+            "当前未配置支持视频理解的模型；无视频模型时自动跳过该可选任务，不影响日常聊天与测试。", "route");
+          continue;
+        }
+        if (!primary) add(optionalVideo ? "info" : "warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider",
+          optionalVideo ? "可选任务：未配置视频模型时自动跳过，不影响日常聊天与测试。" : "请检查下方模型任务配置中的主路由。", "route");
         else if (!primaryModel) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "的 Provider 不可用", primary + " 未出现在当前 V2 模型路由中。", "route");
-        else if (!required.every(capability => (primaryModel.capabilities || []).includes(capability))) {
+        else if (!compatible) {
           add("error", task.kind === "conversation.reply" ? "model" : "tasks", title + "能力不匹配", primary + " 缺少此任务要求的能力。", "route");
         }
         const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
@@ -2402,7 +2449,7 @@ window.CompanionMaintenancePage = (() => {
     const events = [];
     for (const row of recentRows(data)) {
       const rowCategory = row.kind === "conversation.reply" ? "model" : "tasks";
-      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureName(row.failure), row});
+      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureBadgeText(row), row});
       else if (row.state === "unknown" || row.tokens == null) events.push({severity: "warn", category: rowCategory, title: "用量或结果未确认", row});
       else if (["reserved", "dispatched"].includes(row.state)) events.push({severity: "warn", category: rowCategory, title: "调用尚未收束", row});
       if (row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20) {
@@ -2554,15 +2601,18 @@ window.CompanionMaintenancePage = (() => {
       const fallback = String(task.fields?.fallback?.value || "");
       const route = providers.get(primary);
       const required = Array.isArray(task.capabilities) ? task.capabilities : [];
-      const compatible = route && required.every(capability => (route.capabilities || []).includes(capability));
+      const optionalVideo = task.kind === "conversation.video_narration";
+      const compatible = providerSupportsTask(task, route);
+      const hasCapableProvider = Array.from(providers.values()).some(item => providerSupportsTask(task, item));
       const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
       /* A registry default never fails the route: routing clamps it to the
          Provider at send time. Only an explicitly saved value can be too big. */
       const limitDefault = task.fields?.max_output_tokens?.source === "default";
       const outputFits = !route || !outputLimit || limitDefault
         || outputLimit <= Number(route.max_output_tokens || 0);
-      const result = !primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok";
-      const label = result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用";
+      const optionalVideoSkipped = optionalVideo && (!primary || !route || !compatible) && !hasCapableProvider;
+      const result = optionalVideoSkipped ? "info" : (!primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok");
+      const label = optionalVideoSkipped ? "可选 · 自动跳过" : (result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用");
       const routeText = primary ? primary + (fallback ? " · 备用 " + fallback : " · 无备用") : "未设置主 Provider";
       const meta = [required.join(" + ") || "无额外能力", task.application_state || "应用状态未知"].join(" · ");
       return fmt('<article data-state="{{0}}"><div><strong>{{1}}</strong><small>{{2}} · {{3}}</small></div><span>{{4}}</span></article>',
@@ -4090,7 +4140,8 @@ window.CompanionMaintenancePage = (() => {
         queued: "排队中", running: "执行中", succeeded: "完成", failed: "失败", skipped: "跳过", unknown: "结果未知", started: "执行中", returned: "已返回",
       };
       const callFailureLabels = {
-        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "Provider 等待超时",
+        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "等待超时",
+        provider_refused: "模型拒答",
         native_response_parse_failed: "宿主响应解析失败", response_contract_rejected: "响应校验未通过",
         request_preparation_failed: "请求准备失败", provider_recheck_failed: "Provider 状态复核失败",
         role_recheck_failed: "角色状态复核失败", provider_wait_interrupted: "Provider 等待中断",
@@ -4427,7 +4478,9 @@ window.CompanionMaintenancePage = (() => {
       ["logs", "日志"],
     ];
     const navMarkup = '<nav class="maint-subnav" aria-label="治理与维护二级导航">' + navItems.map(item =>
-      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") + '</nav>';
+      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="delivery-audit">投递账本</button>' +
+      '</nav>';
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};
     const boardDescriptions = {efficiency: "近 7 日 · 核心发送耗时与历史投递耗时",
@@ -4458,7 +4511,9 @@ window.CompanionMaintenancePage = (() => {
       '<section class="maint-view" data-maint-view="efficiency"' + (state.activeMaintenanceNav === "efficiency" ? "" : " hidden") + '>' +
       replyEfficiencyMarkup(roleData.reply_efficiency) + '</section>' +
       '<section class="maint-view" data-maint-view="recent"' + (state.activeMaintenanceNav === "recent" ? "" : " hidden") + '><section class="maint-recent-panel" id="maint-recent" aria-labelledby="maint-recent-heading"><div class="maint-panel-heading"><div><span class="maint-eyebrow">追踪 / 03</span><h3 id="maint-recent-heading">最近调用</h3></div><div class="maint-trace-controls"><span class="maint-recent-count">' +
-      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
+      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><select data-recent-period aria-label="最近调用时间范围"><option value="all" ' + ((state.recentPeriod || "all") === "all" ? "selected" : "") + '>全部最近 80 条</option><option value="today" ' + (state.recentPeriod === "today" ? "selected" : "") + '>今日</option><option value="7d" ' + (state.recentPeriod === "7d" ? "selected" : "") + '>近 7 日</option><option value="date" ' + (state.recentPeriod === "date" ? "selected" : "") + '>按日期</option></select>' +
+      (state.recentPeriod === "date" ? '<input type="date" data-recent-date aria-label="选择最近调用日期" value="' + escapeHtml(state.recentDate || today) + '">' : "") +
+      '<input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
       '>失败</option><option value="uncertain" ' + (state.callFilter === "uncertain" ? "selected" : "") + '>未确认</option><option value="cache-low" ' + (state.callFilter === "cache-low" ? "selected" : "") + '>低缓存命中</option></select>' +
       (state.traceFilter ? '<button type="button" class="maint-text-action" data-clear-trace>清除排行筛选</button>' : "") + '<button type="button" class="maint-text-action" data-toggle-calls>' + (state.showAllCalls ? "收起" : "查看更多") +
       '</button></div></div>' + (state.traceFilter ? '<div class="maint-trace-filter-note">已按排行筛选：' + escapeHtml(state.traceFilter.kind === "tasks" ? taskName(state.traceFilter.key) : state.traceFilter.key) + '</div>' : "") +
@@ -5343,6 +5398,8 @@ window.CompanionMaintenancePage = (() => {
     if (hour && state) {
       state.period = "date";
       state.selectedDate = hour.dataset.selectDay;
+      state.recentPeriod = "date";
+      state.recentDate = hour.dataset.selectDay;
       state.selectedHour = hour.dataset.selectHour;
       state.callFilter = "all";
       state.showAllCalls = true;
@@ -5507,6 +5564,14 @@ window.CompanionMaintenancePage = (() => {
     else if (target.matches("[data-image-action]")) { state.imageAction = target.value; state.imageTest = null; scheduleDiagnosticAutoClear(); }
     else if (target.matches("[data-proactive-purpose]")) { state.proactivePurpose = target.value; state.proactiveTest = null; state.proactiveNotice = ""; render(); }
     else if (target.matches("[data-call-filter]")) { state.callFilter = target.value; state.showAllCalls = target.value !== "all"; render(); }
+    else if (target.matches("[data-recent-period]")) {
+      state.recentPeriod = ["all", "today", "7d", "date"].includes(target.value) ? target.value : "all";
+      if (state.recentPeriod !== "date") state.selectedHour = "";
+      if (state.recentPeriod === "date" && !state.recentDate) state.recentDate = localDay(state.data?.generated_at);
+      render();
+    } else if (target.matches("[data-recent-date]")) {
+      if (target.value) { state.recentDate = target.value; state.recentPeriod = "date"; state.selectedHour = ""; render(); }
+    }
   }
 
   function input(event) {
@@ -5670,7 +5735,7 @@ window.CompanionMaintenancePage = (() => {
       tokenSource: "companion", tokenTrendMode: "daily", tokenBreakdown: "providers", tokenDetailView: "daily",
       activeMaintenanceNav: requestedNav || "overview",
       onViewChange: typeof options.onViewChange === "function" ? options.onViewChange : null,
-      period: "today", selectedDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
+      period: "today", selectedDate: localDay(), recentPeriod: "all", recentDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
       callQuery: "", traceFilter: null, showAllCalls: false, modelStatus: null, openReplySamples: new Set(),
       promptQuery: "", promptMode: "all", promptGroup: "all", promptSelectedKind: "",
       promptSelectedSection: "task_prompt", promptView: "edit", promptRuleKey: "",
@@ -5715,7 +5780,21 @@ window.CompanionMaintenancePage = (() => {
     }
   }
 
-  return {mount, unmount, formatCurrencyAmount};
+  window.CompanionSearchRegistry?.register?.("module.maintenance", () => [
+    {
+      group: "maintenance.surface",
+      groupTitle: "治理与维护 · 观测与排障",
+      section: "observability",
+      sectionTitle: "阶段观测与延迟分布",
+      field: "maintenance_stage_p50_latency",
+      label: "阶段观测覆盖与 P50 响应延迟分布（含 P50 Laya 决策耗时）",
+      help: "查看每轮消息上下文构建、工具注入、Laya 决策与模型生成的 P50 延迟与观测覆盖率。",
+      aliases: ["阶段观测", "阶段观测覆盖", "阶段耗时", "回复效率", "P50", "P50 延迟", "响应延迟", "耗时分布", "P50 Laya 决策"],
+      location: { next: "manage", tab: "maintenance", subtab: "efficiency", root: "#maintenanceWorkspace", selector: ".maint-efficiency-panel, .maint-efficiency-page, #maintenanceWorkspace" },
+    },
+  ]);
+
+  return {mount, unmount, formatCurrencyAmount, setMaintenanceView};
 })();
 
 

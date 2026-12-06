@@ -33,6 +33,7 @@ MAX_MENTIONS = 8
 MAX_FACES = 8
 MAX_POKE_COUNT = 3
 MAX_SPEECH_CHARS = 2000
+MAX_VOICE_INSTRUCTIONS_CHARS = 500
 
 
 def _number(value, *, field_name):
@@ -139,6 +140,7 @@ class VoicePlan:
     timeout_seconds: int = 120
     position: str = "after_text"
     delivery_mode: str = "voice_and_text"
+    instructions: str = ""
 
     def __post_init__(self):
         if (type(self.speech) is not str or not self.speech.strip()
@@ -152,11 +154,16 @@ class VoicePlan:
             raise ValueError("voice position is unsupported")
         if self.delivery_mode not in VOICE_DELIVERY_MODES:
             raise ValueError("voice delivery mode is unsupported")
+        if type(self.instructions) is not str or len(self.instructions) > MAX_VOICE_INSTRUCTIONS_CHARS:
+            raise ValueError("voice instructions must be bounded text")
 
     def document(self):
-        return {"speech": self.speech, "provider_id": self.provider_id,
-                "timeout_seconds": self.timeout_seconds, "position": self.position,
-                "delivery_mode": self.delivery_mode}
+        doc = {"speech": self.speech, "provider_id": self.provider_id,
+               "timeout_seconds": self.timeout_seconds, "position": self.position,
+               "delivery_mode": self.delivery_mode}
+        if self.instructions:
+            doc["instructions"] = self.instructions
+        return doc
 
     @classmethod
     def parse(cls, value):
@@ -164,8 +171,9 @@ class VoicePlan:
             return None
         if isinstance(value, cls):
             return value
-        if type(value) is not dict or set(value) != {"speech", "provider_id", "timeout_seconds",
-                                                     "position", "delivery_mode"}:
+        required = {"speech", "provider_id", "timeout_seconds", "position", "delivery_mode"}
+        optional = {"instructions"}
+        if type(value) is not dict or not required <= set(value) or set(value) - (required | optional):
             raise ValueError("voice plan contains unknown fields")
         return cls(**value)
 

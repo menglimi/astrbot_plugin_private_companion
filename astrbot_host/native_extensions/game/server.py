@@ -96,6 +96,8 @@ class GameRoomServer:
         app.router.add_get("/health", self._health)
         app.router.add_get("/api/native/{access_token}/state", self._native_state)
         app.router.add_post("/api/native/{access_token}/action", self._native_action)
+        app.router.add_post("/api/native/{access_token}/rematch", self._native_rematch)
+        app.router.add_get("/api/native/{access_token}/avatar", self._native_avatar)
         app.router.add_post("/api/room/{access_token}/join", self._join)
         app.router.add_get("/api/room/{access_token}/state", self._state)
         app.router.add_post(
@@ -142,10 +144,11 @@ class GameRoomServer:
         if runner is not None:
             await runner.cleanup()
 
-    async def _serve_index(self, _request: web.Request) -> web.FileResponse:
+    async def _serve_index(self, request: web.Request) -> web.FileResponse:
+        embed = str(request.query.get("embed") or "").strip().lower() in {"1", "true"}
         return web.FileResponse(
             self.web_root / "index.html",
-            headers=self._headers("text/html; charset=utf-8"),
+            headers=self._headers("text/html; charset=utf-8", allow_same_origin_frame=embed),
         )
 
     async def _serve_native(self, request: web.Request) -> web.FileResponse:
@@ -159,9 +162,10 @@ class GameRoomServer:
             if code == "game_web_link_expired":
                 raise web.HTTPGone(text="对局链接已失效") from exc
             raise web.HTTPNotFound(text="对局链接无效") from exc
+        embed = str(request.query.get("embed") or "").strip().lower() in {"1", "true"}
         return web.FileResponse(
             self.web_root / "native.html",
-            headers=self._headers("text/html; charset=utf-8"),
+            headers=self._headers("text/html; charset=utf-8", allow_same_origin_frame=embed),
         )
 
     async def _serve_native_asset(self, request: web.Request) -> web.FileResponse:
@@ -195,6 +199,46 @@ class GameRoomServer:
             raise web.HTTPNotFound(text="对局链接无效")
         payload = await self._payload(request)
         return self._response(await self._native_provider().web_action(ticket, payload))
+
+    async def _native_rematch(self, request: web.Request) -> web.Response:
+        self._require_origin(request)
+        ticket = str(request.match_info.get("access_token") or "")
+        if not self.TOKEN_PATTERN.fullmatch(ticket):
+            raise web.HTTPNotFound(text="对局链接无效")
+        payload: dict[str, Any] = {}
+        if request.can_read_body:
+            raw = await request.read()
+            if raw.strip():
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                    raise web.HTTPBadRequest(text="请求内容不是有效 JSON") from None
+                if not isinstance(parsed, dict):
+                    raise web.HTTPBadRequest(text="请求内容格式无效")
+                payload = parsed
+        return self._response(await self._native_provider().web_rematch(ticket, payload))
+
+    async def _native_avatar(self, request: web.Request) -> web.StreamResponse:
+        ticket = str(request.match_info.get("access_token") or "")
+        if not self.TOKEN_PATTERN.fullmatch(ticket):
+            raise web.HTTPNotFound(text="对局链接无效")
+        provider = self._native_provider()
+        getter = getattr(provider, "web_ticket_context", None)
+        if not callable(getter):
+            raise web.HTTPNotFound(text="对局链接无效")
+        try:
+            context = getter(ticket, strict=True)
+        except ValueError as exc:
+            code = str(getattr(exc, "code", "") or str(exc))
+            if code == "game_web_link_expired":
+                raise web.HTTPGone(text="对局链接已失效") from None
+            raise web.HTTPNotFound(text="对局链接无效") from None
+        resolver = getattr(self.plugin, "resolve_native_avatar_path", None)
+        path = await resolver(context) if callable(resolver) else None
+        if path is None or not Path(path).is_file():
+            raise web.HTTPNotFound()
+        content_type = mimetypes.guess_type(Path(path).name)[0] or "image/jpeg"
+        return web.FileResponse(path, headers=self._headers(content_type))
 
     async def _serve_asset(self, request: web.Request) -> web.FileResponse:
         name = str(request.match_info.get("name") or "")
@@ -544,6 +588,12 @@ class GameRoomServer:
         if enrollment_pending:
             visitor.trusted_browser_enrollment_pending = False
         snapshot = room.public_snapshot(visitor.token)
+        partner_resolver = getattr(self.plugin, "room_partner_metadata", None)
+        if callable(partner_resolver):
+            try:
+                snapshot["partner"] = partner_resolver(room)
+            except Exception:
+                pass
         snapshot.update(
             self._trusted_browser_snapshot(
                 active=active,
@@ -701,17 +751,20 @@ class GameRoomServer:
         return web.json_response({"status": "ok", "data": data})
 
     @staticmethod
-    def _headers(content_type: str) -> dict[str, str]:
+    def _headers(content_type: str, *, allow_same_origin_frame: bool = False) -> dict[str, str]:
         headers = {
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
-            "X-Frame-Options": "DENY",
+            "X-Frame-Options": "SAMEORIGIN" if allow_same_origin_frame else "DENY",
             "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
         }
         if content_type.startswith("text/html"):
+            ancestors = "'self'" if allow_same_origin_frame else "'none'"
             headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                f"connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}"
             )
+        elif content_type == "image/svg+xml":
+            headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
         return headers

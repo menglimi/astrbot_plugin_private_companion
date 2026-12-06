@@ -479,3 +479,152 @@ test("审阅中心按 unavailable_reason 准确展示文案，不将窗口轮换
 
   h.page.unmount();
 });
+
+test("进展核实因目标升版过期时展示真实标题与清晰版本提示，仅目标真不可读时兜底目标已不可读取", async () => {
+  const h = createHarness({
+    growth: [
+      {
+        review_id: "g-stale-v3",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T12:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-v3",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-legacy",
+        growth_id: "goal-sleep",
+        growth_title: "规律作息",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T11:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-leg",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-achieved",
+        growth_id: "goal-done",
+        growth_title: "完成水彩初阶练习",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "achieved",
+        progress_note: null,
+        created_at: "2026-12-01T11:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-ach",
+        evidence: [],
+      },
+      {
+        review_id: "g-receipt-changed",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 2,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T10:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_receipt_changed",
+        view_token: "t-rcpt",
+        evidence: [],
+      },
+      {
+        review_id: "g-review-gone",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_review_unavailable",
+        view_token: "t-gone",
+        evidence: [],
+      },
+      {
+        review_id: "g-scope-mismatch",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "source_scope_mismatch",
+        view_token: "t-scope",
+        evidence: [],
+      },
+      {
+        review_id: "g-deleted",
+        growth_id: "goal-missing",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_record_unavailable",
+        view_token: "t-del",
+        evidence: [],
+      },
+      {
+        review_id: "g-unknown",
+        growth_id: "goal-unknown",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T08:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_unknown_growth_reason",
+        view_token: "t-unk-g",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-v3"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至第 3 版，这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+  assert.doesNotMatch(detailHtml(), /data-review-stage="accept"/);
+  assert.match(detailHtml(), /data-review-stage="reject"/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-legacy"});
+  assert.match(detailHtml(), /<h2>规律作息<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至新版本，这条基于旧版本的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-achieved"});
+  assert.match(detailHtml(), /<h2>完成水彩初阶练习<\/h2>/);
+  assert.match(detailHtml(), /该成长目标已达成（当前第 3 版），这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-receipt-changed"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.match(detailHtml(), /这条进展对应的原始经历记录已变更或撤回，无法再采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-review-gone"});
+  assert.match(detailHtml(), /这条进展审阅记录已失效，请刷新列表或驳回清理。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-scope-mismatch"});
+  assert.match(detailHtml(), /原始依据所属会话范围与当前视图不一致，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-deleted"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /对应的成长目标已不存在或不在当前授权范围内，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-unknown"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
+});

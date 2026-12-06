@@ -6,9 +6,11 @@ import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .comfyui_service import ComfyUIIdleUnloader
 from .comfyui_workflows import WorkflowError, ancestors
 from .image_native_client import NativeClient, NativeRejected
 from .image_preparation_task import PreparationError
+from .output_configuration import normalize_comfyui_idle_unload_seconds
 from .types import (BackendResult, ImageInvocation, NativeImageError, ReferenceImage,
                     aspect_ratio_dimensions, document, fingerprint, validate_masked_inputs)
 
@@ -17,10 +19,10 @@ _ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,95}")
 
 
 class GuardedClient(NativeClient):
-    def __init__(self, backend, config, directory, fence):
+    def __init__(self, backend, config, directory, fence, *, idle_unloader: ComfyUIIdleUnloader | None = None):
         # Native plans carry embedded graphs. The transport must not resolve the
         # old workflow-file catalog while connecting or recovering a task.
-        super().__init__(backend, {**config, "workflows": []}, directory)
+        super().__init__(backend, {**config, "workflows": []}, directory, idle_unloader=idle_unloader)
         self.fence = fence
         if self.comfy is not None:
             original_request = self.comfy._request
@@ -55,7 +57,7 @@ class NativeTransportBackend:
     settings, or old data directory is consulted.
     """
 
-    def __init__(self, backend: str, config: dict, directory: Path):
+    def __init__(self, backend: str, config: dict, directory: Path, *, idle_unloader: ComfyUIIdleUnloader | None = None):
         if backend not in {"sd_webui", "comfyui"}:
             raise NativeImageError("native_backend_unconfigured")
         if not isinstance(config, dict):
@@ -84,6 +86,13 @@ class NativeTransportBackend:
                 or type(self.config.get("timeout_seconds", 300)) is not int
                 or self.config.get("timeout_seconds", 300) < 1):
             raise NativeImageError("native_configuration_invalid")
+        if backend == "comfyui" and "idle_unload_seconds" in self.config:
+            try:
+                self.config["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                    self.config.get("idle_unload_seconds"), strict=True,
+                )
+            except NativeImageError as exc:
+                raise NativeImageError("native_configuration_invalid") from exc
         if backend == "sd_webui":
             self.operations = ("generate", "edit", "mask_edit")
         else:
@@ -107,8 +116,30 @@ class NativeTransportBackend:
             raise NativeImageError("native_endpoint_invalid")
         self.config["base_url"] = raw
         self.directory = Path(directory)
-        self.revision = fingerprint({"backend": backend, "config": self.config})
+        recovery_config = self.config.copy()
+        if backend == "comfyui":
+            # Idle unload scheduling does not change which server owns a saved task.
+            recovery_config.pop("idle_unload_seconds", None)
+        self.revision = fingerprint({"backend": backend, "config": recovery_config})
         self._closed = False
+        if backend == "comfyui":
+            if idle_unloader is not None:
+                self._idle_unloader = idle_unloader
+                self._owns_idle_unloader = False
+            else:
+                self._idle_unloader = ComfyUIIdleUnloader(
+                    self.config["base_url"],
+                    self.config.get("idle_unload_seconds", 0),
+                    api_key=str(self.config.get("api_key") or ""),
+                )
+                self._owns_idle_unloader = True
+        else:
+            self._idle_unloader = None
+            self._owns_idle_unloader = False
+
+    def cancel_idle_unload(self) -> None:
+        if self._owns_idle_unloader and self._idle_unloader is not None:
+            self._idle_unloader.close_sync()
 
     def _live(self):
         if self._closed:
@@ -274,7 +305,8 @@ class NativeTransportBackend:
     async def execute(self, invocation, references, before_dispatch):
         self._live()
         plan = self._plan(invocation, tuple(references))
-        client = GuardedClient(self.backend, self.config, self.directory, before_dispatch)
+        client = GuardedClient(self.backend, self.config, self.directory, before_dispatch,
+                               idle_unloader=self._idle_unloader)
         prompt = {"positive": invocation.prompt, "negative": invocation.negative_prompt}
         reference_bytes = {item.reference_id: item.data for item in references}
         submitted = False
@@ -294,14 +326,22 @@ class NativeTransportBackend:
                 "backend": self.backend, "task_id": task_id, "submission_confirmed": True,
                 **invocation.outfit_prompt_receipt(prompt["positive"], negative)})
         except NativeRejected:
+            if self.backend == "comfyui" and submitted and self._idle_unloader is not None:
+                self._idle_unloader.schedule()
             code = "comfyui_rejected" if self.backend == "comfyui" else "sd_webui_rejected"
             raise NativeImageError(code, unconfirmed=False) from None
         except WorkflowError as error:
             raise NativeImageError("native_workflow_mapping_invalid", unconfirmed=False) from error
         except PreparationError as exc:
+            if self.backend == "comfyui" and submitted and self._idle_unloader is not None:
+                self._idle_unloader.schedule()
             raw_code = getattr(exc, "code", "")
             code = raw_code if isinstance(raw_code, str) and _ERROR_CODE_RE.fullmatch(raw_code) else "backend_result_unconfirmed"
             raise NativeImageError(code, unconfirmed=submitted) from None
+        except BaseException:
+            if self.backend == "comfyui" and submitted and self._idle_unloader is not None:
+                self._idle_unloader.schedule()
+            raise
         finally:
             await client.close()
 
@@ -309,7 +349,8 @@ class NativeTransportBackend:
         self._live()
         if self.backend != "comfyui" or locator.get("backend") != self.backend or locator.get("revision") != self.revision:
             raise NativeImageError("native_backend_changed")
-        client = GuardedClient(self.backend, self.config, self.directory, authorize)
+        client = GuardedClient(self.backend, self.config, self.directory, authorize,
+                               idle_unloader=self._idle_unloader)
         try:
             result = await client.poll_comfy(locator["task_id"], locator["output_node"])
             if result["status"] != "completed":
@@ -323,3 +364,5 @@ class NativeTransportBackend:
 
     async def close(self):
         self._closed = True
+        if self._owns_idle_unloader and self._idle_unloader is not None:
+            await self._idle_unloader.close()

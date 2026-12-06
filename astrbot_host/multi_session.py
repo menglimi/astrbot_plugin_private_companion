@@ -57,6 +57,7 @@ from .display_names import event_person_names
 from .group_standing import group_sender_standing
 from .huawei_health.service import get_huawei_health_service_for_root
 from companion_v2.conversation.voice_reply import VoiceReplyDelivery
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.execution.models import Lane, ProviderBinding, TaskContext, TaskError, digest, require, stamp
 from companion_v2.foundation.outcome import Failure, Outcome
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef
@@ -86,13 +87,20 @@ from .live_provider_catalog import (
     get_live_provider,
     live_provider_ids_if_available,
 )
-from .model_settings import PROVIDER_OUTPUT_FLOOR, conversation_provider_resolver, live_global_auto_provider
+from .model_settings import (
+    PROVIDER_OUTPUT_FLOOR,
+    background_reasoning_policy_resolver,
+    conversation_provider_resolver,
+    host_fallback_provider_resolver,
+    live_global_auto_provider,
+)
 from .group_settings import GroupTarget
 from .group_admission import group_trigger_facts, mentioned_account_ids
 from .voice import NativeVoiceReply, singsing_config_origin, singsing_route_available
 from .relay_tools import RelayToolPort
 
 
+_WILDCARD_TARGET_TABLES = frozenset({"runtime_metadata", "conversation_routes", "persona_binding_events"})
 logger = logging.getLogger(__name__)
 
 
@@ -474,6 +482,9 @@ class CoreReplyPlan:
     debounce: PrivateDebouncePolicy | None = None
     connection_lease: object = None
     private_reply_decision: PrivateReplyDecisionSettings | None = None
+    reply_settings_snapshot: object = None
+    recent_dialogue: tuple[dict[str, str], ...] = ()
+    prewarm: object = None
 
 
 class PrivateDialogueDenied(TaskError):
@@ -665,6 +676,12 @@ class MultiHostSession:
             budget_soft=common.budget_soft,
             default_provider_resolver=conversation_provider_resolver(
                 native_context, global_auto_provider=auto_provider),
+            default_fallback_resolver=host_fallback_provider_resolver(native_context),
+            reasoning_policy_resolver=(
+                background_reasoning_policy_resolver(config_reader)
+                if config_reader is not None
+                else None
+            ),
             provider_lookup=self._load_model_provider,
             live_provider_ids=self._live_provider_ids,
             catalog_signature=self._catalog_signature,
@@ -823,6 +840,14 @@ class MultiHostSession:
         if lease is not None:
             self.bridge.connections.assert_current(lease)
 
+    def rebind_connection_lease(self, prepared):
+        lease = prepared.get("connection_lease")
+        if lease is None:
+            return prepared
+        self.application.require_running()
+        rebound = self.bridge.connections.rebind_lease(lease)
+        return {**prepared, "connection_lease": rebound}
+
     async def wait_connection_changed(self, prepared):
         lease = prepared.get("connection_lease")
         if lease is not None:
@@ -855,33 +880,42 @@ class MultiHostSession:
         }
         if not wildcard_accounts or self.runtime is None:
             return ()
-        found = {}
-        for row in self.runtime.read_all(
-                "SELECT key, value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
-                (len(prefix), prefix)):
-            try:
-                scope = ScopeRef.restore(json.loads(row["value"]))
-            except (TypeError, ValueError, KeyError):
-                continue
-            account = (scope.platform, scope.account_id, scope.bot_id)
-            if (scope.kind is not ScopeKind.PRIVATE or scope.native_scope_id == "*"
-                    or account not in wildcard_accounts):
-                continue
-            target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
-            if target is None or target.participant_id == "*":
-                continue
-            template = self.settings.template_for(target)
-            if template is None or template.participant_id != "*":
-                continue
-            resolution = self.authority.personas.resolve(scope, observed_at=self.now())
-            if resolution.failure is not None:
-                continue
-            role_id = resolution.unwrap().binding.role.subject_id
-            if not any(persona.bot_id == target.bot_id and persona.role_id == role_id
-                       for persona in self.settings.personas):
-                continue
-            found[target.target_id] = target
-        return tuple(found.values())
+
+        def load():
+            found = {}
+            for row in self.runtime.read_all(
+                    "SELECT key, value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
+                    (len(prefix), prefix)):
+                try:
+                    scope = ScopeRef.restore(json.loads(row["value"]))
+                except (TypeError, ValueError, KeyError):
+                    continue
+                account = (scope.platform, scope.account_id, scope.bot_id)
+                if (scope.kind is not ScopeKind.PRIVATE or scope.native_scope_id == "*"
+                        or account not in wildcard_accounts):
+                    continue
+                target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
+                if target is None or target.participant_id == "*":
+                    continue
+                template = self.settings.template_for(target)
+                if template is None or template.participant_id != "*":
+                    continue
+                resolution = self.authority.personas.resolve(scope, observed_at=self.now())
+                if resolution.failure is not None:
+                    continue
+                role_id = resolution.unwrap().binding.role.subject_id
+                if not any(persona.bot_id == target.bot_id and persona.role_id == role_id
+                           for persona in self.settings.personas):
+                    continue
+                found[target.target_id] = target
+            return tuple(found.values())
+
+        # Wildcard windows are re-read by every background tick and by page
+        # status calls. Keying the projection on the metadata/route/binding
+        # table epochs keeps it correct after any materialization or persona
+        # change while removing the per-tick full-table scan.
+        return cached_read(self.runtime, ("multi_session.wildcard_private_targets",),
+                           _WILDCARD_TARGET_TABLES, load)
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         if self.core_reply_observations is not None and not self._native_turns_recovered:
@@ -915,34 +949,42 @@ class MultiHostSession:
                     raise TaskError("host_target_mismatch", "input changed its configured native route")
                 self.application.require_running()
                 # Admission, active-role fencing and input publication are one
-                # transaction. Rejected inputs cannot change another task's role.
-                with self.runtime.transaction() as connection:
-                    context = (self.authority.groups.select(target, captured) if captured.route.scope.kind is ScopeKind.GROUP
-                               else self.authority.select(target, captured.route.scope, captured.role))
-                    if context.scope.kind is ScopeKind.PRIVATE:
-                        # 私聊：对话权限按人判定。没有权限时不进对话；回话由控制器
-                        # 在事务之外发（那里才有平台客户端），这里把对象随本次失败带出。
-                        if self.application.private_access_gate.denied(context, at=self.now()):
-                            raise PrivateDialogueDenied(context)
-                    else:
-                        require(self.application.tasks.check_context_access(context, action="conversation.reply", observed_at=self.now()))
-                        # Standing must be on record before this turn's prompt is
-                        # composed, otherwise the very message that says "群主"
-                        # is answered with the role still unknown.
-                        self._record_group_standing(event, context, connection=connection)
-                    def admitted(original, batch_id, *, replayed):
-                        if original.scope.kind is ScopeKind.GROUP:
-                            self.authority.group_delivery.admit(target, original, batch_id,
-                                self.sender_binding, replayed=replayed)
-                            if group_admission is not None:
-                                if (group_admission["context_key"] != original.key
-                                        or group_admission["event_id"] != captured.event_id):
-                                    raise TaskError("group_admission_changed", "group reply candidate changed during capture")
-                                self.application.tools.group_participation.admission.record(
-                                    original, batch_id, reason=group_admission["reason"],
-                                    mentioned=group_admission["mentioned"])
-                    result = require(self.host.receive(captured, on_admitted=admitted))
-                self._record_platform_names(event, context)
+                # transaction. It is entirely synchronous, so run it on a worker
+                # thread: a busy writer lock must never freeze the event loop
+                # that is receiving every other chat message.
+                def admit():
+                    with self.runtime.transaction() as connection:
+                        current = (self.authority.groups.select(target, captured)
+                                   if captured.route.scope.kind is ScopeKind.GROUP
+                                   else self.authority.select(target, captured.route.scope, captured.role))
+                        if current.scope.kind is ScopeKind.PRIVATE:
+                            # 私聊：对话权限按人判定。没有权限时不进对话；回话由控制器
+                            # 在事务之外发（那里才有平台客户端），这里把对象随本次失败带出。
+                            if self.application.private_access_gate.denied(current, at=self.now()):
+                                raise PrivateDialogueDenied(current)
+                        else:
+                            require(self.application.tasks.check_context_access(
+                                current, action="conversation.reply", observed_at=self.now()))
+                            # Standing must be on record before this turn's prompt is
+                            # composed, otherwise the very message that says "群主"
+                            # is answered with the role still unknown.
+                            self._record_group_standing(event, current, connection=connection)
+
+                        def admitted(original, batch_id, *, replayed):
+                            if original.scope.kind is ScopeKind.GROUP:
+                                self.authority.group_delivery.admit(target, original, batch_id,
+                                    self.sender_binding, replayed=replayed)
+                                if group_admission is not None:
+                                    if (group_admission["context_key"] != original.key
+                                            or group_admission["event_id"] != captured.event_id):
+                                        raise TaskError("group_admission_changed", "group reply candidate changed during capture")
+                                    self.application.tools.group_participation.admission.record(
+                                        original, batch_id, reason=group_admission["reason"],
+                                        mentioned=group_admission["mentioned"])
+                        return require(self.host.receive(captured, on_admitted=admitted)), current
+
+                result, context = await asyncio.to_thread(admit)
+                await asyncio.to_thread(self._record_platform_names, event, context)
                 if context.scope.kind is ScopeKind.PRIVATE:
                     self.application.life_runtime.bind(context, captured.instruction, guard=self.bridge.verify_role)
                     self.application.state_maintenance.bind(context, captured.instruction, guard=self.bridge.verify_role)
@@ -1084,6 +1126,24 @@ class MultiHostSession:
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
 
+    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at):
+        """Record per-member group teasing sensitivity under each speaker's own identity."""
+        try:
+            from companion_v2.conversation.group_joke_boundary import (
+                GroupJokeBoundaryStore,
+                joke_boundary_owner_key,
+            )
+
+            group_owner = joke_boundary_owner_key(context)
+            if not group_owner:
+                return
+            if speaker_id and isinstance(text, str) and text.strip():
+                GroupJokeBoundaryStore(self.runtime).observe_message(group_owner, speaker_id, text, at=observed_at)
+        except (NameError, UnboundLocalError):
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 群玩笑边界记录暂不可用 error_type=%s", type(error).__name__)
+
     async def prepare_group(self, event, target, *, reply_candidate=False, merged_event_ids=(),
                             latest_native_text=None):
         """Authenticate a group route before the normal inbound pipeline.
@@ -1160,8 +1220,18 @@ class MultiHostSession:
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
                                   received_at=captured.at, event_id=captured.event_id)
-                self._record_platform_names(event, context)
-                self._record_group_standing(event, context)
+                speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
+                def record_group_observation():
+                    self._record_platform_names(event, context)
+                    self._record_group_standing(event, context)
+                    self._observe_group_joke_boundary(
+                        context,
+                        captured.principal.native_account_id,
+                        speaker_text,
+                        captured.at,
+                    )
+
+                await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
                     from companion_v2.conversation.reply_settings import GROUP
                     snapshot = (reply_snapshot if reply_snapshot is not None
@@ -1219,7 +1289,7 @@ class MultiHostSession:
                             active, _ = decision_advice(semantic_review)
                             if active.get("action") in ("wait", "silent"):
                                 reason = ""
-                            elif active.get("action") in ("reply", "clarify"):
+                            elif active.get("action") in ("reply", "clarify", "interject"):
                                 reason = candidate_reason
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
@@ -1334,21 +1404,36 @@ class MultiHostSession:
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
             private_reply_decision = None
+            reply_snapshot = None
+            recent_dialogue: tuple[dict[str, str], ...] = ()
             try:
-                snapshot = self.application.reply_settings.snapshot(
+                reply_snapshot = self.application.reply_settings.snapshot(
                     context.actor, context, self.now())
-                values = {name: snapshot.values[GROUP + "." + name]
-                          for name in PRIVATE_DEBOUNCE_DEFAULTS}
+                values = {name: reply_snapshot.values[GROUP + "." + name]
+                          for name in PRIVATE_DEBOUNCE_DEFAULTS
+                          if (GROUP + "." + name) in reply_snapshot.values}
                 debounce = private_debounce_settings(values)
                 if context.scope.kind is ScopeKind.PRIVATE:
-                    decision_values = {name: snapshot.values.get(GROUP + "." + name, default)
+                    decision_values = {name: reply_snapshot.values.get(GROUP + "." + name, default)
                                        for name, default in PRIVATE_REPLY_DECISION_DEFAULTS.items()}
                     private_reply_decision = PrivateReplyDecisionSettings.from_values(decision_values)
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
+            if context.scope.kind is ScopeKind.PRIVATE and debounce is not None and debounce.semantic_mode == "laya":
+                try:
+                    from .private_debounce_prewarm import read_recent_private_dialogue
+                    recent_dialogue = await asyncio.to_thread(
+                        read_recent_private_dialogue, self.application, context, at=self.now(), limit=2,
+                    )
+                except Exception:
+                    recent_dialogue = ()
             return CoreReplyOutcome.success(CoreReplyPlan(
-                captured, context, debounce, connection_lease, private_reply_decision))
+                captured, context, debounce, connection_lease,
+                private_reply_decision=private_reply_decision,
+                reply_settings_snapshot=reply_snapshot,
+                recent_dialogue=recent_dialogue,
+            ))
         except TaskError as error:
             return CoreReplyOutcome.from_failure(error)
         except Exception as error:
@@ -1410,6 +1495,21 @@ class MultiHostSession:
                 silence = True
         return bool(silence)
 
+    async def prewarm_core_reply_static(self, plan):
+        """Speculatively pre-warm read-only, user-text-independent state during debounce."""
+        if plan is None:
+            return None
+        context = getattr(plan, "context", None)
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        from .private_debounce_prewarm import prewarm_private_turn_static
+        return await prewarm_private_turn_static(
+            self.application,
+            context,
+            at=self.now(),
+            reply_snapshot=getattr(plan, "reply_settings_snapshot", None),
+        )
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1445,7 +1545,7 @@ class MultiHostSession:
                     self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 from companion_v2.conversation.native_turns import begin_inflight_turn
-                begin_inflight_turn(self.runtime, context.key, turn_id)
+                begin_inflight_turn(self.runtime, context.key, turn_id, role_owner=context)
                 inflight_context_key, inflight_turn_id = context.key, turn_id
                 presence = self.application.presence
                 if presence is not None:
@@ -1468,6 +1568,13 @@ class MultiHostSession:
                         and isinstance(getattr(part, "text", None), str))
                     captured = replace(captured, text=raw_text,
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
+                prewarm = getattr(plan, "prewarm", None) if plan is not None else None
+                if not (
+                    prewarm is not None
+                    and callable(getattr(prewarm, "is_valid_for", None))
+                    and prewarm.is_valid_for(context.key)
+                ):
+                    prewarm = None
                 segmentation_settings, presentation_settings = None, None
                 group_tool_profile = "full"
                 private_tool_profile = "full"
@@ -1486,7 +1593,11 @@ class MultiHostSession:
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
                         from dataclasses import fields
-                        snapshot = self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        snapshot = (
+                            prewarm.reply_settings_snapshot
+                            if prewarm is not None and prewarm.reply_settings_snapshot is not None
+                            else self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        )
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
                                                  for name in OUTPUT_TEXT_FIELDS}
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
@@ -1526,7 +1637,11 @@ class MultiHostSession:
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
-                                simulation = self.application.role_state.read(context, at=self.now(), injection=True)
+                                simulation = (
+                                    prewarm.role_state_simulation
+                                    if prewarm is not None and isinstance(prewarm.role_state_simulation, dict)
+                                    else self.application.role_state.read(context, at=self.now(), injection=True)
+                                )
                                 values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
                                 if isinstance(values.get("energy"), int):
                                     segmentation_settings.setdefault("role_energy", values["energy"])
@@ -1575,43 +1690,10 @@ class MultiHostSession:
                 channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
                 laya_turn_bundle = None
                 laya_bundle_decision = None
-                if not group_admission or group_admission.get("reason") != "repeat":
-                    try:
-                        from .turn_intent_router import prepare_turn_intent_bundle
-                        voice_hint = (
-                            captured_voice_policy
-                            if voice_settings_available
-                            else (self.settings.common.voice_reply_policy
-                                  if self.settings.common.voice_reply_enabled else None)
-                        )
-                        bundle_carrier = {
-                            "channel": channel,
-                            "turn_id": turn_id,
-                            "event_id": captured.event_id,
-                            "context": context,
-                            "native_input": captured,
-                            "text": captured.text,
-                            **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
-                            **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
-                        }
-                        laya_turn_bundle = await prepare_turn_intent_bundle(
-                            event=event,
-                            application=self.application,
-                            context=context,
-                            captured=captured,
-                            prepared=bundle_carrier,
-                            scope_kind=channel,
-                            at=self.now(),
-                            voice_policy=voice_hint,
-                            group_admission=group_admission,
-                            group_trigger=group_trigger,
-                            include_group_decision=(channel == "group"),
-                        )
-                        laya_bundle_decision = bundle_carrier.get("_laya_bundle_decision")
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as error:
-                        logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
+                laya_bundle_service = None
+                laya_bundle_outcome = ""
+                laya_bundle_reason = ""
+                laya_bundle_included_group = False
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_sections, expression_signal_ids = (), ()
@@ -1644,6 +1726,117 @@ class MultiHostSession:
                                                type(error).__name__)
                                 return ()
 
+                        async def _prepare_turn_bundle():
+                            try:
+                                from .turn_intent_router import prepare_turn_intent_bundle
+                                voice_hint = (
+                                    captured_voice_policy
+                                    if voice_settings_available
+                                    else (self.settings.common.voice_reply_policy
+                                          if self.settings.common.voice_reply_enabled else None)
+                                )
+                                bundle_carrier = {
+                                    "channel": channel,
+                                    "turn_id": turn_id,
+                                    "event_id": captured.event_id,
+                                    "context": context,
+                                    "native_input": captured,
+                                    "text": captured.text,
+                                    **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                                    **({"group_trigger": dict(group_trigger)} if group_trigger is not None else {}),
+                                }
+                                bundle = await prepare_turn_intent_bundle(
+                                    event=event,
+                                    application=self.application,
+                                    context=context,
+                                    captured=captured,
+                                    prepared=bundle_carrier,
+                                    scope_kind=channel,
+                                    at=self.now(),
+                                    voice_policy=voice_hint,
+                                    group_admission=group_admission,
+                                    group_trigger=group_trigger,
+                                    include_group_decision=(channel == "group"),
+                                )
+                                return (
+                                    bundle,
+                                    bundle_carrier.get("_laya_bundle_decision"),
+                                    bundle_carrier.get("_laya_bundle_service"),
+                                    str(bundle_carrier.get("_laya_bundle_outcome") or ""),
+                                    str(bundle_carrier.get("_laya_bundle_reason") or ""),
+                                    bool(bundle_carrier.get("_laya_bundle_included_group_decision")),
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                logger.warning("[CompanionV2] Laya 单次意图路由准备降级 error_type=%s",
+                                               type(error).__name__)
+                                return None, None, None, "bundle_failed", type(error).__name__, False
+
+                        async def _run_preseal_expression_style():
+                            nonlocal presealed_laya_decision, presealed_laya_cache, presealed_style_decision
+                            try:
+                                from .core_reply_decision import preseal_laya_for_expression_style
+                                draft_prepared = {
+                                    "channel": channel,
+                                    "context": context,
+                                    "native_input": captured,
+                                    "text": captured.text,
+                                    "instruction": captured.instruction,
+                                    "event_id": captured.event_id,
+                                    "turn_id": turn_id,
+                                    "group_trigger": group_trigger,
+                                    **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
+                                }
+                                presealed_laya_decision = await preseal_laya_for_expression_style(
+                                    event, draft_prepared, application=self.application, at=self.now(),
+                                )
+                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
+                                presealed_style_decision = draft_prepared.get("laya_style_decision")
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                logger.debug("[CompanionV2] 表达风格前置 Laya 分类降级 error_type=%s",
+                                             type(error).__name__)
+
+                        async def _prepare_memory_and_laya():
+                            nonlocal laya_turn_bundle, laya_bundle_decision, laya_bundle_service
+                            nonlocal laya_bundle_outcome, laya_bundle_reason, laya_bundle_included_group
+                            nonlocal presealed_laya_decision, presealed_style_decision
+                            (
+                                laya_turn_bundle,
+                                laya_bundle_decision,
+                                laya_bundle_service,
+                                laya_bundle_outcome,
+                                laya_bundle_reason,
+                                laya_bundle_included_group,
+                            ) = await _prepare_turn_bundle()
+                            if laya_turn_bundle is not None:
+                                presealed_style_decision = {
+                                    name: choice for name in ("reply_intent", "reply_style")
+                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
+                                } or None
+                                presealed_laya_decision = presealed_style_decision
+                                return await prepare_external_memory(
+                                    self.bridge.context, self.application, context, captured,
+                                    turn_intent_bundle=laya_turn_bundle,
+                                )
+                            # Only fall back to standalone preseal expression style when the
+                            # bundle feature itself was explicitly opted out. If the bundle
+                            # was attempted and failed/timed out/circuit-opened on this turn,
+                            # NEVER double-hit the failing Laya endpoint.
+                            if laya_bundle_outcome in {"bundle_opt_in_disabled", "explicitly_disabled"}:
+                                ext_mem, _ = await asyncio.gather(
+                                    prepare_external_memory(
+                                        self.bridge.context, self.application, context, captured,
+                                    ),
+                                    _run_preseal_expression_style(),
+                                )
+                                return ext_mem
+                            return await prepare_external_memory(
+                                self.bridge.context, self.application, context, captured,
+                            )
+
                         (
                             keyword_entries,
                             health_material,
@@ -1653,45 +1846,12 @@ class MultiHostSession:
                         ) = await asyncio.gather(
                             _load_keywords(),
                             self._huawei_health_material(context, self.now()),
-                            prepare_external_memory(
-                                self.bridge.context, self.application, context, captured,
-                                **({"turn_intent_bundle": laya_turn_bundle} if laya_turn_bundle is not None else {}),
-                            ),
+                            _prepare_memory_and_laya(),
                             prepare_official_knowledge_hits(
                                 self.application, context, getattr(captured, "text", "") or ""),
                             self._private_group_context(context, captured),
                         )
                         prompt_at = self.now()
-                        try:
-                            from .core_reply_decision import preseal_laya_for_expression_style
-                            draft_prepared = {
-                                "channel": channel,
-                                "context": context,
-                                "native_input": captured,
-                                "text": captured.text,
-                                "instruction": captured.instruction,
-                                "event_id": captured.event_id,
-                                "turn_id": turn_id,
-                                "group_trigger": group_trigger,
-                                **({"group_admission": dict(group_admission)} if group_admission is not None else {}),
-                            }
-                            if laya_turn_bundle is None:
-                                presealed_laya_decision = await preseal_laya_for_expression_style(
-                                    event, draft_prepared, application=self.application, at=prompt_at,
-                                )
-                                presealed_laya_cache = draft_prepared.get("_presealed_laya")
-                                presealed_style_decision = draft_prepared.get("laya_style_decision")
-                            else:
-                                presealed_style_decision = {
-                                    name: choice for name in ("reply_intent", "reply_style")
-                                    if (choice := getattr(laya_turn_bundle, name, None)) is not None
-                                } or None
-                                presealed_laya_decision = presealed_style_decision
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as error:
-                            logger.debug("[CompanionV2] 表达风格前置 Laya 分类降级 error_type=%s",
-                                         type(error).__name__)
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
                         # 让整条消息（以及同进程的群聊）一起卡住十几秒。
                         # 这一步是纯读：放到工作线程，锁仍是同一把，顺序不变。
@@ -1703,7 +1863,8 @@ class MultiHostSession:
                             group_trigger=group_trigger,
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
-                            laya_decision=presealed_laya_decision)
+                            laya_decision=presealed_laya_decision,
+                            prewarm=prewarm)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -1917,6 +2078,22 @@ class MultiHostSession:
                     "reaction_reply_enabled": reaction_reply_enabled,
                     "laya_turn_bundle": laya_turn_bundle,
                     **({"_laya_bundle_decision": laya_bundle_decision} if laya_bundle_decision is not None else {}),
+                    **({"_laya_bundle_service": laya_bundle_service} if laya_bundle_service is not None else {}),
+                    **({"_laya_bundle_outcome": laya_bundle_outcome} if laya_bundle_outcome else {}),
+                    **({"_laya_bundle_reason": laya_bundle_reason} if laya_bundle_reason else {}),
+                    **({"_laya_bundle_included_group_decision": True} if laya_bundle_included_group else {}),
+                    **({
+                        "_prewarm_relationship_profile": {
+                            "context_key": prewarm.context_key,
+                            "live": prewarm.relationship_profile_live,
+                            "fields": prewarm.relationship_profile_fields,
+                        },
+                        "_prewarm_image_access_warmed": prewarm.image_access_warmed,
+                        "debounce_prewarm": {
+                            "reused": True,
+                            "elapsed_ms": prewarm.elapsed_ms,
+                        },
+                    } if prewarm is not None else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

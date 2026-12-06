@@ -487,6 +487,17 @@
 #homeShell[data-away="true"] .mem-detail :is(.mem-edit-card,.mem-source-card,.mem-revisions-card,.mem-identifiers,input,textarea,button){
   scroll-margin-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-6));
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-main{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-5));
+  scroll-padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-6));
+}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-detail{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-7));
+  scroll-padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-7));
+}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-detail :is(.mem-edit-card,.mem-source-card,.mem-revisions-card,.mem-identifiers,input,textarea,button){
+  scroll-margin-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-6));
+}
 .mem-detail.is-updating{opacity:.72}
 .mem-detail-empty{padding:var(--sp-7) var(--sp-5);text-align:center;color:var(--t-text-faint);font-size:var(--fs-body);line-height:1.8}
 
@@ -629,7 +640,7 @@
 }
 .mem-form textarea{resize:vertical;min-height:76px}
 .mem-form-actions{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
-#homeShell[data-away="true"] .mem-form-actions{padding-right:calc(var(--shell-pip-w,0px) + var(--sp-4))}
+#homeShell[data-away="true"] .mem-form-actions{padding-right:calc(var(--shell-pip-avoid-w,var(--shell-pip-w,0px)) + var(--sp-4))}
 
 /* ===== 修订时间轴（紧贴动作条下方的结构化抽屉卡） ===== */
 .mem-revisions-card{

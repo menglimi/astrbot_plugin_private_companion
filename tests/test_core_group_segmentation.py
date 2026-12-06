@@ -167,13 +167,13 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(streamed.sent, [((FIRST + SECOND,), {})])
 
         configured_stream = self.prepare(channel="private", streaming=True)
-        self.assertIsNone(configured_stream.get_extra("enable_streaming"))
+        self.assertIs(configured_stream.get_extra("enable_streaming"), True)
         activate_core_reply_delivery_guard(configured_stream)
         await configured_stream.send(FIRST + SECOND)
         self.assertEqual([args[0] for args, _ in configured_stream.sent], [FIRST, SECOND])
 
         disabled = self.prepare(channel="private", policy=SegmentationPolicy(enabled=False), streaming=True)
-        self.assertIsNone(disabled.get_extra("enable_streaming"))
+        self.assertIs(disabled.get_extra("enable_streaming"), True)
 
     async def test_disabled_segmentation_and_markdown_code_keep_complete_body(self):
         for policy, body in ((SegmentationPolicy(enabled=False), FIRST + SECOND),
@@ -353,7 +353,7 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         request = NS(system_prompt="原人格", extra_user_content_parts=[])
         inject_core_reply_prompt(external_stream, request)
         await inject_core_reply_perception_context(external_stream, request)
-        self.assertNotIn(MARKER, request.extra_user_content_parts[0].text)
+        self.assertIn(MARKER, request.extra_user_content_parts[0].text)
 
     async def test_streaming_external_tool_song_card_and_record_bypass_segmentation_and_preserve_llm_split(self):
         from unittest.mock import AsyncMock, patch

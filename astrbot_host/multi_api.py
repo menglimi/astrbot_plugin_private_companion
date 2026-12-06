@@ -47,10 +47,10 @@ from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .works_api import WorksWebAPI
+from .delivery_audit_api import DeliveryAuditWebAPI
 from .display_names import display_names
-from .identity_derivation import role_display_name
+from .identity_derivation import resolve_role_profile_name, role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
-from .performance_mode import performance_enabled, performance_status
 from .huawei_health.api import HuaweiHealthWebAPI
 
 
@@ -64,16 +64,21 @@ TARGET_CONFIGURATION_SECTIONS = tuple(name for name in SECTIONS
 # need a route when the role only exists in a group. Do not expose window or
 # relationship editors through that group path.
 GROUP_CONFIGURATION_SECTIONS = ("system.prompts",)
+GROUP_OPTIONAL_UNAVAILABLE_SECTIONS = ("qzone", "group_participation", "image_review")
 
 
-def configuration_routes(reply_route, view, *, allowed_sections=None):
+def configuration_routes(reply_route, view, *, allowed_sections=None, optional_unavailable_sections=()):
     """Rebuild the shared configuration routes on one role's own path.
 
     ``reply_route`` ends with ``/reply``; the configuration routes keep their own
     ``/config`` suffix, so the prefix is swapped rather than stripped.
     """
     base = reply_route[: -len("/reply")] if reply_route.endswith("/reply") else reply_route
-    api = ConfigurationWebAPI(view, allowed_sections=allowed_sections)
+    api = ConfigurationWebAPI(
+        view,
+        allowed_sections=allowed_sections,
+        optional_unavailable_sections=optional_unavailable_sections,
+    )
     return tuple((path.replace(CONFIGURATION_PREFIX, base + "/config", 1), handler, methods, description)
                  for path, handler, methods, description in api.routes())
 
@@ -182,8 +187,11 @@ class MultiHostWebAPI:
         inventory = [{**vars(target), "scope_kind": "group" if isinstance(target, GroupTarget) else "private",
             "delivery_mode": settings.delivery_mode_for(target), "roles": [
             {"role_id": role, "persona_ids": [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
-             "role_name": role_display_name(role, [p.persona_id for p in settings.personas
-                                                    if p.bot_id == target.bot_id and p.role_id == role]),
+             "role_name": role_display_name(
+                 role,
+                 [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
+                 profile_name=resolve_role_profile_name(self.controller.runtime, target.bot_id, role),
+             ),
              "memory_api": (None if isinstance(target, GroupTarget) else
                             PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/memory"),
              "group_memory_api": (PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/group-memory"
@@ -290,16 +298,6 @@ class MultiHostWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
-    async def api_performance(self):
-        from .http_etag import conditional_response
-        try:
-            self._admin()
-            return conditional_response({"status": "ok", "data": performance_status(
-                getattr(self.controller, "config", {}),
-                enabled=getattr(self.controller, "_performance_mode_enabled", None))}, req=request)
-        except TaskError as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
-
     def control(self, method, *, target=False):
         async def handle():
             try:
@@ -341,14 +339,8 @@ class MultiHostWebAPI:
             raise TaskError("host_web_api_unavailable", "this host does not support plugin Web APIs")
         routes = [
             (PREFIX + "/status", self.api_status, ["GET"], "Companion V2 multi-target status"),
-            (PREFIX + "/performance", self.api_performance, ["GET"], "Companion V2 page performance mode"),
         ]
         routes += LogWebAPI(self.controller).routes()
-        lite_mode = performance_enabled(getattr(self.controller, "config", {}))
-        self.controller._performance_mode_enabled = lite_mode
-        if lite_mode:
-            self._register_routes(register, routes)
-            return
         routes += PageWebAPI(self.controller).routes() + BrandIconWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
         routes += SemanticWebAPI(self.controller).routes()
         if self.setup is None:
@@ -372,6 +364,7 @@ class MultiHostWebAPI:
         routes += TuningWebAPI(self.controller).routes()
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
+        routes += DeliveryAuditWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
         routes += ConfigurationWebAPI(InstallationControllerView(self.controller),
             allowed_sections=INSTALLATION_CONFIGURATION_SECTIONS).routes()
@@ -403,8 +396,12 @@ class MultiHostWebAPI:
                         role["legacy_group_data_api"]))
                 if role["memory_api"] is None:
                     view = TargetControllerView(self.controller, target["target_id"], role["role_id"])
-                    routes.extend(configuration_routes(role["reply_api"], view,
-                        allowed_sections=GROUP_CONFIGURATION_SECTIONS))
+                    routes.extend(configuration_routes(
+                        role["reply_api"],
+                        view,
+                        allowed_sections=GROUP_CONFIGURATION_SECTIONS,
+                        optional_unavailable_sections=GROUP_OPTIONAL_UNAVAILABLE_SECTIONS,
+                    ))
                     continue
                 source_target_id = getattr(self.controller, "role_source_target_id",
                     lambda _role_id, fallback: fallback)(role["role_id"], target["target_id"])

@@ -205,14 +205,14 @@
 @media(min-width:1121px){
   #homeShell[data-away="true"] .learning-policy-dock{
     --lp-dock-left:calc(var(--shell-rail, 220px) + var(--sp-4));
-    --lp-dock-right:calc(var(--shell-pip-w, 176px) + var(--shell-pad, 18px) + var(--sp-4));
+    --lp-dock-right:calc(var(--shell-pip-avoid-w, var(--shell-pip-w, 176px)) + var(--shell-pad, 18px) + var(--sp-4));
   }
 }
 /* 平板/中屏（761–1120px）：同步适配收起态 68px / 展开态 220px 左栏与右侧画中画 */
 @media(min-width:761px) and (max-width:1120px){
   #homeShell[data-away="true"] .learning-policy-dock{
     --lp-dock-left:calc(var(--shell-rail-collapsed, 68px) + var(--sp-4));
-    --lp-dock-right:calc(var(--shell-pip-w, 176px) + var(--shell-pad, 18px) + var(--sp-4));
+    --lp-dock-right:calc(var(--shell-pip-avoid-w, var(--shell-pip-w, 176px)) + var(--shell-pad, 18px) + var(--sp-4));
   }
   #homeShell[data-away="true"][data-rail="expanded"] .learning-policy-dock{
     --lp-dock-left:calc(var(--shell-rail, 220px) + var(--sp-4));

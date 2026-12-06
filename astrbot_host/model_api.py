@@ -83,6 +83,7 @@ def _probe_error_summary(error):
     return (type(error).__name__ + ": " + text.replace("\n", " ").replace("\r", " "))[:320]
 
 PREFIX = "/astrbot_plugin_private_companion/model"
+MODEL_PROBE_TIMEOUT_SECONDS = 45.0
 VOICE_FIELDS = {"zh": "voice_zh_provider_id", "ja": "voice_ja_provider_id", "en": "voice_en_provider_id"}
 VOICE_CHANNELS = {"private": "私聊", "group": "群聊"}
 CHANNEL_VOICE_FIELDS = {
@@ -371,6 +372,15 @@ IMAGE_PROVIDER_GROUP = {
                          "help": "导出 API 格式的工作流；留空则使用内置模板"},
             "steps": {"kind": "integer", "group": "sampling", "label": "采样步数",
                       "default": 24, "min": 1, "max": 150},
+            "idle_unload_seconds": {
+                "kind": "integer",
+                "group": "connection",
+                "label": "ComfyUI 空闲自动释放显存等待秒数",
+                "help": "默认 0（关闭）；开启时可填 60–3600 秒。出图后空闲满该时长且队列为空时调用官方 POST /free 安全释放显存。",
+                "default": 0,
+                "min": 0,
+                "max": 3600,
+            },
         },
     },
     "sd_webui": {
@@ -602,6 +612,7 @@ class ModelWebAPI:
             (PREFIX + "/laya/logs", self.laya_logs, ["GET"], "Read recent Laya decision events"),
             (PREFIX + "/laya/test", self.laya_test, ["POST"], "Test the Laya decision model connection"),
             (PREFIX + "/laya/decide", self.laya_decide, ["POST"], "Call Laya for one semantic decision"),
+            (PREFIX + "/laya/dry-run", self.laya_dry_run, ["POST"], "Run zero-side-effect Laya decision sandbox"),
             (PREFIX + "/voice", self.voice, ["GET"], "Read live TTS bindings"),
             (PREFIX + "/voice/save", self.voice_save, ["POST"], "Save live TTS bindings"),
             (PREFIX + "/voice/test", self.voice_test, ["POST"], "Probe one loaded TTS provider"),
@@ -1197,7 +1208,7 @@ class ModelWebAPI:
                     raise TaskError("model_provider_unavailable", "provider has no live V2 adapter")
             started = monotonic()
             try:
-                await asyncio.wait_for(model.probe(), timeout=30)
+                await asyncio.wait_for(model.probe(), timeout=MODEL_PROBE_TIMEOUT_SECONDS)
                 result, code = "ok", ""
             except asyncio.TimeoutError:
                 result, code = "unknown", "model_probe_timeout"
@@ -1219,18 +1230,20 @@ class ModelWebAPI:
 
     def _laya_service(self):
         """Use the same global configuration as every live conversation."""
-        from .laya_client import LayaDecisionClient
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
         root = Path(getattr(self.controller, "data_root", Path.cwd())).resolve()
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
         application = getattr(session, "application", None)
         target = getattr(getattr(session, "profile", None), "target", None)
         runtime = getattr(application, "runtime", None) or getattr(self.controller, "runtime", None)
-        origin_key = getattr(target, "key", None)
-        scope = getattr(getattr(target, "audience", None), "scope", None) or getattr(target, "scope", None)
-        return LayaDecisionService(LayaSettingsStore(root),
-                                   runtime=runtime, origin_key=origin_key, scope=scope,
-                                   client_factory=LayaDecisionClient,
-                                   astrbot_context=getattr(self.controller, "context", None))
+        return build_laya_decision_service(
+            root,
+            runtime=runtime,
+            context=target,
+            client_factory=LayaDecisionClient,
+            astrbot_context=getattr(self.controller, "context", None),
+            config=lambda: getattr(self.controller, "config", None),
+        )
 
     def _search_settings_store(self):
         return SearchSettingsStore(Path(getattr(self.controller, "data_root", Path.cwd())))
@@ -1915,6 +1928,49 @@ class ModelWebAPI:
             return self._response(Outcome.success(result))
         except LayaClientError as error:
             return self._response(Outcome.success(self._laya_client_failure(error, service)))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (LayaSettingsError, OSError, ValueError, TypeError,
+                KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            code, reason = self._laya_error(error)
+            return self._response(Outcome.failed(code, reason))
+
+    async def laya_dry_run(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"text"},
+                optional=("scope_kind", "compare_bundle"),
+                limit=16000,
+            )
+            text = data["text"]
+            if type(text) is not str or not text.strip() or len(text) > 4000:
+                raise ValueError("试测文本不能为空且不能超过 4000 字")
+            raw_scope = data.get("scope_kind")
+            if raw_scope is not None and (type(raw_scope) is not str or raw_scope not in {"private", "group"}):
+                raise ValueError("scope_kind 必须是 private 或 group")
+            compare_bundle = data.get("compare_bundle", False)
+            if type(compare_bundle) is not bool:
+                raise ValueError("compare_bundle 必须是布尔值")
+
+            def _authorize_and_store(*_args):
+                service = self._laya_service()
+                default_scope = "group" if getattr(getattr(service.scope, "kind", None), "value", "") == "group" else "private"
+                return service.store, raw_scope or default_scope
+
+            store, resolved_scope = await self._run_authorized_read(_authorize_and_store)
+            from .laya_client import LayaDecisionClient
+            from .laya_dry_run import run_laya_dry_run
+            async with self._laya_lock:
+                result = await run_laya_dry_run(
+                    store,
+                    text=text,
+                    scope_kind=resolved_scope,
+                    compare_bundle=compare_bundle,
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=getattr(self.controller, "context", None),
+                )
+            return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (LayaSettingsError, OSError, ValueError, TypeError,
@@ -2761,6 +2817,70 @@ class ModelWebAPI:
             registered_actions += 1
         return registered_actions > 0
 
+    def _image_has_unregistered_ready_actions(self) -> bool:
+        registry = self.controller.native_extensions
+        session = self.controller.session or self.controller.last_session
+        if registry is None or session is None:
+            return False
+        declarations = [
+            item for item in registry.declarations()
+            if item.descriptor.package.extension_id == "image"
+            and item.descriptor.tool.action in IMAGE_ACTIONS
+        ]
+        if not declarations:
+            issues = getattr(registry, "issues", ()) or ()
+            return any(
+                isinstance(entry, (tuple, list))
+                and len(entry) >= 1
+                and entry[0] == "astrbot_plugin_private_companion.image"
+                for entry in issues
+            )
+        # If the image extension itself reports zero enabled/configured backend
+        # operations, no action can be registered yet -> reconnected_no_ops.
+        api_getter = getattr(registry, "image_extension_api", None)
+        api = api_getter() if callable(api_getter) else None
+        if api is not None:
+            provider_getter = getattr(api, "companion_v2_native", None)
+            native_provider = provider_getter() if callable(provider_getter) else None
+            backend = getattr(getattr(native_provider, "owner", None), "backend", None)
+            operations = getattr(backend, "operations", None)
+            if operations is not None and not operations:
+                return False
+        readiness = getattr(registry, "declaration_readiness", None)
+        current_declaration = getattr(registry, "current_declaration", None)
+        external = getattr(getattr(session, "application", None), "external", None)
+        providers = getattr(external, "providers", None)
+        for item in declarations:
+            action = item.descriptor.tool.action
+            state = readiness(item.host_tool_id) if callable(readiness) else "ready"
+            if state in {"disabled", "unsupported"}:
+                continue
+            if state != "ready":
+                return True
+            if callable(current_declaration) and current_declaration(item.host_tool_id) != item:
+                return True
+            if not isinstance(providers, dict):
+                return True
+            provider = providers.get(action)
+            if provider is None or provider.descriptor != item.descriptor:
+                return True
+        return False
+
+    def _image_reconnect_outcome(self, *, reconnected: bool, host_registered: bool) -> tuple[str, str]:
+        if not reconnected:
+            return ("reconnect_failed", "V2 会话未能接入图片能力，请刷新状态后重试。")
+        if host_registered:
+            return ("reconnected", "V2 执行器已重连，图片能力已接入当前会话。")
+        if self._image_has_unregistered_ready_actions():
+            return (
+                "reconnect_registration_incomplete",
+                "V2 会话已重连，但已启用的生图能力尚未完成宿主注册，请稍后刷新或查看 CompanionV2 日志。",
+            )
+        return (
+            "reconnected_no_ops",
+            "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先在「模型与连接 → 生图模型」添加模型或启用本地后端。",
+        )
+
     async def image_output(self):
         try:
             def load_output(*_args):
@@ -2869,7 +2989,14 @@ class ModelWebAPI:
             data = result.unwrap()
             async with self.controller._control_lock:
                 self._authorized()
-                data["host_registered"] = self._image_host_registered()
+                host_registered = bool(self._image_host_registered())
+                data["host_registered"] = host_registered
+                status, message = self._image_reconnect_outcome(
+                    reconnected=bool(data.get("reconnected")),
+                    host_registered=host_registered,
+                )
+                data["status"] = status
+                data["message"] = message
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2937,6 +3064,11 @@ class ModelWebAPI:
                     result["host_registered"] = self._image_host_registered()
                 except Exception as error:
                     code = getattr(error, "code", "")
+                    if code == "comfyui_idle_unload_invalid":
+                        raise TaskError(
+                            "model_image_output_idle_unload_invalid",
+                            "ComfyUI 空闲自动释放显存等待秒数仅支持 0（关闭）或 60–3600 之间的整数秒",
+                        ) from error
                     if code == "native_endpoint_unconfigured":
                         raise TaskError(
                             "model_image_output_unconfigured",

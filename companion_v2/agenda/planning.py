@@ -14,12 +14,21 @@ from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
+from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
 from companion_v2.model_gateway.service import (
     BackgroundValidationError,
     MAX_BACKGROUND_VALIDATION_RETRIES,
+)
+from companion_v2.role_work.background_prefix import (
+    BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
+    BACKGROUND_ROLE_WORK_TASK_PROMPT,
+    split_background_role_instruction,
+)
+from companion_v2.role_work.state.continuity import (
+    read_active_life_lease,
 )
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
@@ -30,6 +39,7 @@ from .planning_config import (
     SCHEDULE_MODE_ORCHESTRATED,
     configured_weather_location,
     planning_values,
+    resolve_planning_timezone,
 )
 from .planning_inputs import capture, validate
 from . import planning_observation
@@ -47,12 +57,21 @@ logger = logging.getLogger(__name__)
 
 KIND = "calendar.plan"
 OWNER = "calendar.planning"
+PLANNING_BUDGET_SECONDS = 180
+PLANNING_MARGIN_SECONDS = 30
+PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SECONDS
 
 
-def planning_profile(provider, *, max_output_tokens=4096):
+AUTO_REFINE_DETAILED_MIN_CHARS = 24
+
+
+def planning_profile(provider, *, max_output_tokens=4096,
+                     timeout_seconds=PLANNING_PROVIDER_TIMEOUT_SECONDS,
+                     reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
-        "沿原人格安排自己的生活；保留长期目标、当天小步和未完成事项，计划不是完成记录。",
-        max_output_tokens=max_output_tokens)
+        BACKGROUND_ROLE_WORK_TASK_PROMPT,
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 class CalendarPlanning:
@@ -67,7 +86,7 @@ class CalendarPlanning:
         self.legacy_contexts = {}
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "calendar.write", Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "planning-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=PLANNING_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -348,7 +367,7 @@ class CalendarPlanning:
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
-                    job["at"], min(job["end"], job["at"] + timedelta(minutes=3)))))
+                    job["at"], min(job["end"], job["at"] + timedelta(seconds=PLANNING_BUDGET_SECONDS)))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise
@@ -383,6 +402,10 @@ class CalendarPlanning:
         mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
+        from companion_v2.role_work.worldview import read_worldview_instruction
+        worldview_note = read_worldview_instruction(self.runtime, context, scene="schedule")
+        if worldview_note:
+            prompt_instruction += "\n" + worldview_note
         outfit = None
         if (job["mode"] == "daily" and context.scope.kind is ScopeKind.PRIVATE
                 and job["settings"].get("planning_outfit_prompt_enabled")):
@@ -411,9 +434,14 @@ class CalendarPlanning:
                 "assistant_reply_returned": any(
                     item["speaker"] == "assistant" for item in job.get("intervention_dialogue", ())),
             })))
-        request = PromptRequest(trigger, job["instruction"], SealedForegroundContext(
+        stable_role_instruction, role_expression_suffix = split_background_role_instruction(job["instruction"])
+        user_guidance = "\n".join(filter(None, (role_expression_suffix, prompt_instruction)))
+        request = PromptRequest(trigger, stable_role_instruction, SealedForegroundContext(
             tuple(materials), (), ()),
-            prompt_instruction, context.role_binding, output_format="calendar_planning", response_format="json_object")
+            BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION, context.role_binding,
+            output_format="calendar_planning", response_format="json_object",
+            user_instruction=user_guidance,
+            role_guard_instruction=job["instruction"])
         schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
 
         def _validate_planning_attempt(attempt_completion):
@@ -467,7 +495,7 @@ class CalendarPlanning:
                     from companion_v2.proactive.exploration import store_planned_queries
                     store_planned_queries(connection, context, planned_queries, at=job["at"])
                 if outfit:
-                    day = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).date().isoformat()
+                    day = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))).date().isoformat()
                     connection.execute(
                         "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
@@ -525,6 +553,13 @@ class CalendarPlanning:
                 run.record_operation(run.task.task_id)
             self._set_result(context, {"state": "succeeded", "mode": job["mode"], "task_id": run.task.task_id,
                                        "saved": len(items), "replaced": replaced, "rejected": list(rejected)})
+            if job["mode"] in ("refine", "intervention") or (job["mode"] == "daily" and items):
+                mark_cal = getattr(getattr(self.app, "state_maintenance", None), "mark_calendar_changed", None)
+                if callable(mark_cal):
+                    try:
+                        mark_cal(context, at=self.tasks.now())
+                    except Exception:
+                        pass
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run.task.task_id,
                               operation_id=run.task.task_id, receipt_ref=run.task.task_id)
@@ -533,14 +568,48 @@ class CalendarPlanning:
                 self.gateway.ledger.discard(completion.call_id)
             raise
 
+    def _should_auto_refine(self, context, item, series, at):
+        """Coalesce automatic per-slot refine calls to sparse, recurring, or event-changed items.
+
+        Eliminates redundant 10x/day LLM calls on one-off daily blocks that already
+        have a rich detail and saw no new role-state or continuity event since creation,
+        while preserving full quality on recurring templates, sparse placeholders, and
+        event-driven shifts.
+        """
+        sequence_key = str(item.get("sequence", ""))
+        details = series.get("details")
+        if isinstance(details, dict) and str(details.get(sequence_key) or "").strip():
+            return False
+        frequency = (series.get("schedule") or {}).get("frequency")
+        if frequency and frequency != "once":
+            return True
+        base_detail = str(series.get("detail") or "").strip()
+        if len(base_detail) < AUTO_REFINE_DETAILED_MIN_CHARS:
+            return True
+        plan_updated = str(series.get("updated_at") or "")
+        if not plan_updated:
+            return True
+        # Revisit detailed entries when the role state or activity timing changes.
+        try:
+            state_record = self.app.role_state.records.get(context, "current")
+            if isinstance(state_record, dict) and str(state_record.get("updated_at") or "") > plan_updated:
+                return True
+        except Exception:
+            pass
+        lease = read_active_life_lease(self.runtime, context, now=at)
+        if isinstance(lease, dict) and str(lease.get("updated_at") or "") > plan_updated:
+            return True
+        return False
+
     def opportunity(self, context, settings, at):
         if settings.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED) != SCHEDULE_MODE_ORCHESTRATED:
             return None
-        local = at.astimezone(ZoneInfo(settings["planning_timezone"]))
+        effective_tz = resolve_planning_timezone(settings)
+        local = at.astimezone(ZoneInfo(effective_tz))
         settings_token = self.app.role_state.planning_settings_token(context)
         for mode, period in (("daily", local.date().isoformat()),
                              ("horizon", "%04d-W%02d" % local.isocalendar()[:2])):
-            slot = mode + ":" + settings["planning_timezone"] + ":" + period + ":settings:" + settings_token
+            slot = mode + ":" + effective_tz + ":" + period + ":settings:" + settings_token
             if not self.attempted(context, slot, automatic=True):
                 return mode, slot, None
             if mode == "daily":
@@ -553,6 +622,8 @@ class CalendarPlanning:
             if item["kind"] == "role_plan" and item["state"] == "accepted":
                 series = self.app.calendar.read(context, item["id"])
                 if series["sources"]:
+                    continue
+                if not self._should_auto_refine(context, item, series, at):
                     continue
                 slot = "refine:" + digest([item["id"], item["sequence"], series["schedule"]["anchor"]])
                 if not self.attempted(context, slot, automatic=True):
@@ -571,11 +642,14 @@ class CalendarPlanning:
     def advance(self):
         if self.closed:
             return
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.result()
-                del self.workers[key]
+        reap_done_workers(
+            self.workers,
+            on_error=lambda key, _worker, exc: self.results.__setitem__(
+                key,
+                {"state": "failed", "code": getattr(exc, "code", None) or "planning_worker_failed"},
+            ),
+            label="calendar_planning",
+        )
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         groups = self._role_bindings()
@@ -625,7 +699,7 @@ class CalendarPlanning:
         values, _ = self.app.role_state.settings(context)
         if not values["planning_outfit_prompt_enabled"]:
             return None
-        day = at.astimezone(ZoneInfo(values["planning_timezone"])).date().isoformat()
+        day = at.astimezone(ZoneInfo(resolve_planning_timezone(values))).date().isoformat()
         keys = (self._outfit_key(context), self._outfit_key(context, role_global=True))
         rows = self.runtime.read_all(
             """SELECT json_extract(value, '$.prompt') AS prompt FROM runtime_metadata
@@ -642,8 +716,9 @@ class CalendarPlanning:
         settings = self.app.role_state.settings(context)[0]
         role_key = self.app.calendar.records.role_key(context)
         next_check = self.next_checks.get(role_key, self.next_checks.get(context.key))
-        local = self.tasks.now().astimezone(ZoneInfo(settings["planning_timezone"]))
-        slot = "daily:" + settings["planning_timezone"] + ":" + local.date().isoformat() + ":settings:" + self.app.role_state.planning_settings_token(context)
+        effective_tz = resolve_planning_timezone(settings)
+        local = self.tasks.now().astimezone(ZoneInfo(effective_tz))
+        slot = "daily:" + effective_tz + ":" + local.date().isoformat() + ":settings:" + self.app.role_state.planning_settings_token(context)
         daily_result, _, next_review = planning_observation.daily_observation(self, context, slot, local)
         last_result = self.results.get(role_key, self.results.get(context.key)) or planning_observation.stored_result(self, context)
         # A successful manual daily run is the final state of the day too.  The
@@ -684,6 +759,6 @@ class CalendarPlanning:
             await asyncio.wait(tuple(self.workers.values()), timeout=0.25)
         for key, worker in tuple(self.workers.items()):
             if worker.done():
+                self.workers.pop(key, None)
                 if not worker.cancelled():
                     worker.exception()
-                del self.workers[key]

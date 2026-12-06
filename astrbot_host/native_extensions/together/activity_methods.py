@@ -860,6 +860,27 @@ class TogetherActivityMethods:
                 expected_revision=expected_rev,
             )
             room.shared_experience_revision = saved_rev
+            try:
+                from companion_v2.references.service import owner_key as role_owner_key
+                from companion_v2.role_work.shared_activity_seed import (
+                    build_together_diary_seed, local_date_for, record_shared_activity_diary_seed,
+                )
+                application, context = resolved
+                seed = build_together_diary_seed(
+                    owner_key=role_owner_key(context),
+                    scope_key=context.key,
+                    room_id=room.room_id,
+                    mode=room.mode,
+                    title=title,
+                    summary=summary,
+                    chapter_or_progress=short_topic,
+                    local_date=local_date_for(now, application=application, context=context),
+                    observed_at=now,
+                    epoch=epoch,
+                )
+                await asyncio.to_thread(record_shared_activity_diary_seed, application.runtime, seed)
+            except Exception:
+                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过', exc_info=True)
         await self._push_external_shared_experience(resolved, room, summary=summary, now=now, epoch=epoch)
         room.shared_experience_last_fingerprint = fingerprint
         room.shared_experience_epoch = epoch
@@ -1036,8 +1057,11 @@ class TogetherActivityMethods:
         text_source = 'llm_direct' if direct_model_speech else 'translated' if translated_speech else 'plain_reply'
         logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s target=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, target_lang or 'auto', text_source, len(spoken), len(visible_text), timeout_seconds)
         await send({'type': 'status', 'state': 'speaking', 'text': '正在说话'})
+        tts_temp_path: Path | None = None
         try:
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)
+            if audio_path:
+                tts_temp_path = Path(str(audio_path))
             if room.mode == 'watch' and (not room.watch_tts_enabled):
                 if visible_text:
                     await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
@@ -1080,15 +1104,46 @@ class TogetherActivityMethods:
             else:
                 await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
                 return bool(action)
+        finally:
+            if tts_temp_path is not None:
+                await self._cleanup_managed_tts_audio(tts_temp_path)
+
+    async def _cleanup_managed_tts_audio(self, path: Path | None) -> None:
+        """Delete a disposable TTS audio file only when it lives inside managed temp dirs."""
+        if path is None:
+            return
+        from ...subprocess_kit import unlink_win_safe
+
+        def _remove_if_managed() -> None:
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                return
+            if not resolved.is_file():
+                return
+            managed_roots: list[Path] = []
+            temp_dir = getattr(self, 'temp_dir', None)
+            if temp_dir is not None:
+                try:
+                    managed_roots.append(Path(temp_dir).resolve())
+                except OSError:
+                    pass
+            try:
+                from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+                managed_roots.append(Path(get_astrbot_temp_path()).resolve())
+            except Exception:
+                pass
+            if any(resolved.is_relative_to(root) for root in managed_roots):
+                unlink_win_safe(resolved)
+
+        await asyncio.to_thread(_remove_if_managed)
 
     def _ffmpeg_path(self) -> Path | None:
-        executable = shutil.which('ffmpeg')
-        if executable:
-            return Path(executable)
-        filename = 'ffmpeg.exe' if __import__('os').name == 'nt' else 'ffmpeg'
-        candidates = [Path(get_astrbot_data_path()) / 'tools' / 'bin' / filename,
-                      self.data_dir.parent / 'screen' / 'bin' / filename]
-        return next((path for path in candidates if path.is_file()), None)
+        from ...subprocess_kit import resolve_media_binary
+
+        extra = [self.data_dir.parent / 'screen' / 'bin'] if getattr(self, 'data_dir', None) is not None else []
+        resolved = resolve_media_binary('ffmpeg', extra_dirs=extra)
+        return Path(resolved) if resolved else None
 
     @staticmethod
     def _normalize_frame_data_url(value: Any) -> str:

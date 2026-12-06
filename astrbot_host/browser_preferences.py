@@ -7,9 +7,10 @@ import json
 import math
 
 
-CORE_BROWSER_PREFERENCE_KEYS = ("selection", "room_card_position")
-OPTIONAL_BROWSER_PREFERENCE_KEYS = ("view_mode",)
-BROWSER_PREFERENCE_KEYS = (*CORE_BROWSER_PREFERENCE_KEYS, *OPTIONAL_BROWSER_PREFERENCE_KEYS)
+REQUIRED_BROWSER_PREFERENCE_KEYS = ("selection", "room_card_position")
+CORE_BROWSER_PREFERENCE_KEYS = REQUIRED_BROWSER_PREFERENCE_KEYS
+OPTIONAL_BROWSER_PREFERENCE_KEYS = ("room_card_collapsed", "view_mode")
+BROWSER_PREFERENCE_KEYS = REQUIRED_BROWSER_PREFERENCE_KEYS + OPTIONAL_BROWSER_PREFERENCE_KEYS
 BROWSER_PREFERENCE_MAX_AGE = 365 * 24 * 60 * 60
 MAX_BROWSER_PREFERENCES_BYTES = 8192
 MAX_BROWSER_PREFERENCE_COOKIE_BYTES = 3500
@@ -24,6 +25,8 @@ def browser_preference_cookie_name(installation_id, username):
 def valid_browser_preference(key, value):
     if value is None:
         return True
+    if key == "room_card_collapsed":
+        return type(value) is bool
     if type(value) is not dict:
         return False
     if key == "selection":
@@ -52,7 +55,12 @@ def normalize_browser_preferences(preferences):
 
 
 def encode_browser_preferences(preferences):
-    raw = json.dumps({"version": 1, "preferences": preferences}, ensure_ascii=False,
+    compact = {
+        key: value
+        for key, value in preferences.items()
+        if key in REQUIRED_BROWSER_PREFERENCE_KEYS or value is not None
+    }
+    raw = json.dumps({"version": 1, "preferences": compact}, ensure_ascii=False,
                      allow_nan=False, separators=(",", ":")).encode("utf-8")
     encoded = base64.urlsafe_b64encode(raw).decode("ascii")
     if len(encoded) > MAX_BROWSER_PREFERENCE_COOKIE_BYTES:
@@ -61,7 +69,7 @@ def encode_browser_preferences(preferences):
 
 
 def read_browser_preferences(cookies, name):
-    empty = dict.fromkeys(CORE_BROWSER_PREFERENCE_KEYS)
+    empty = dict.fromkeys(REQUIRED_BROWSER_PREFERENCE_KEYS)
     encoded = cookies.get(name)
     if type(encoded) is not str or len(encoded) > MAX_BROWSER_PREFERENCE_COOKIE_BYTES:
         return empty
@@ -72,7 +80,7 @@ def read_browser_preferences(cookies, name):
             return empty
         preferences = document.get("preferences")
         if (type(preferences) is dict
-                and set(CORE_BROWSER_PREFERENCE_KEYS) <= set(preferences) <= set(BROWSER_PREFERENCE_KEYS)
+                and set(REQUIRED_BROWSER_PREFERENCE_KEYS) <= set(preferences) <= set(BROWSER_PREFERENCE_KEYS)
                 and all(valid_browser_preference(key, value) for key, value in preferences.items())):
             return normalize_browser_preferences(preferences)
     except (ValueError, UnicodeError, TypeError, OverflowError, RecursionError, binascii.Error):

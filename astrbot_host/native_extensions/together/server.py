@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from importlib import resources as importlib_resources
+import ipaddress
 import json
 import mimetypes
 import re
+import socket
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from astrbot.api import logger
 
@@ -22,6 +24,88 @@ except ImportError:  # pragma: no cover - reported clearly during plugin startup
     ClientTimeout = None
     WSMsgType = None
     web = None
+
+
+_MEDIA_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MEDIA_MAX_REDIRECTS = 5
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_MEDIA_HOSTS = frozenset({
+    "localhost",
+    "localhost.localdomain",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+})
+
+
+def _is_blocked_media_ip(value: str) -> bool:
+    cleaned = str(value or "").strip().strip("[]").split("%", 1)[0]
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        return True
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def validate_together_media_url(url: str) -> str:
+    """Validate scheme, syntax, and literal host of one media proxy hop."""
+    text = str(url or "").strip()
+    if not text or any(c.isspace() or ord(c) < 32 for c in text):
+        raise ValueError("media_url_invalid")
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("media_url_invalid")
+    if parsed.username or parsed.password:
+        raise ValueError("media_url_credentials_forbidden")
+    host = parsed.hostname.lower().rstrip(".")
+    if host in _BLOCKED_MEDIA_HOSTS or host.endswith(".localhost") or _is_blocked_media_ip(host):
+        raise ValueError("media_ssrf_blocked")
+    return text
+
+
+def validate_together_media_dns(url: str, *, allow_unresolvable: bool = False) -> list[str]:
+    """Resolve ``url`` hostname and reject private/loopback/link-local/metadata IPs."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("media_url_invalid")
+    if _is_blocked_media_ip(host):
+        raise ValueError("media_ssrf_blocked")
+    try:
+        ipaddress.ip_address(host.split("%", 1)[0])
+        return [host]
+    except ValueError:
+        pass
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if allow_unresolvable:
+            return []
+        raise ValueError("media_ssrf_blocked") from exc
+    resolved: list[str] = []
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0])
+        if _is_blocked_media_ip(ip_text):
+            raise ValueError("media_ssrf_blocked")
+        resolved.append(ip_text)
+    if not resolved and not allow_unresolvable:
+        raise ValueError("media_ssrf_blocked")
+    return resolved
 
 
 class TogetherRoomServer:
@@ -127,10 +211,21 @@ class TogetherRoomServer:
         raise RuntimeError(f"无法监听房间端口 {self.requested_port}-{self.requested_port + 10}: {last_error}")
 
     async def _media_session(self):
-        """媒体转发共享会话：复用连接，避免每个 Range 请求新建 ClientSession。"""
+        """媒体转发共享会话：复用连接并用公网解析器防止 DNS 重绑定 SSRF。"""
         if self._proxy_session is None or self._proxy_session.closed:
+            import aiohttp
+
+            class _PublicMediaResolver(aiohttp.ThreadedResolver):
+                async def resolve(self, host, port=0, family=0):
+                    records = await super().resolve(host, port, family)
+                    for item in records:
+                        if _is_blocked_media_ip(str(item["host"])):
+                            raise ValueError("media_ssrf_blocked")
+                    return records
+
             timeout = ClientTimeout(total=None, connect=15, sock_connect=15, sock_read=90)
-            self._proxy_session = ClientSession(timeout=timeout)
+            connector = aiohttp.TCPConnector(resolver=_PublicMediaResolver())
+            self._proxy_session = ClientSession(connector=connector, timeout=timeout)
         return self._proxy_session
 
     async def stop(self) -> None:
@@ -312,42 +407,78 @@ class TogetherRoomServer:
             if value:
                 upstream_headers[name] = value
         session = await self._media_session()
-        async with session.request(
-            request.method,
-            source_url,
-            headers=upstream_headers,
-            allow_redirects=True,
-            max_redirects=5,
-        ) as upstream:
-            if upstream.status not in {200, 206}:
-                raise web.HTTPBadGateway(text=f"视频源暂时不可用（HTTP {upstream.status}）")
-            response_headers = self._security_headers(content_type)
-            for name in (
-                "Content-Length",
-                "Content-Range",
-                "Accept-Ranges",
-                "ETag",
-                "Last-Modified",
-            ):
-                value = upstream.headers.get(name)
-                if value:
-                    response_headers[name] = value
-            response_headers.setdefault("Content-Type", content_type)
-            response_headers["Content-Disposition"] = "inline"
-            response = web.StreamResponse(status=upstream.status, headers=response_headers)
-            try:
-                await response.prepare(request)
-            except (ConnectionError, ClientConnectionError):
+        is_real_session = ClientSession is not None and isinstance(session, ClientSession)
+        try:
+            current_url = validate_together_media_url(source_url)
+            await asyncio.to_thread(
+                validate_together_media_dns,
+                current_url,
+                allow_unresolvable=not is_real_session,
+            )
+        except ValueError:
+            raise web.HTTPForbidden(text="视频源地址被安全策略拦截")
+
+        initial_origin = (urlsplit(current_url).scheme.lower(), (urlsplit(current_url).hostname or "").lower(), urlsplit(current_url).port)
+        hop_headers = dict(upstream_headers)
+        for hop in range(_MEDIA_MAX_REDIRECTS + 1):
+            async with session.request(
+                request.method,
+                current_url,
+                headers=hop_headers,
+                allow_redirects=False,
+            ) as upstream:
+                if upstream.status in _MEDIA_REDIRECT_STATUSES:
+                    location = str(upstream.headers.get("Location") or "").strip()
+                    if not location or hop >= _MEDIA_MAX_REDIRECTS:
+                        raise web.HTTPBadGateway(text="视频源重定向次数过多或地址无效")
+                    next_url = urljoin(current_url, location)
+                    try:
+                        next_url = validate_together_media_url(next_url)
+                        await asyncio.to_thread(
+                            validate_together_media_dns,
+                            next_url,
+                            allow_unresolvable=not is_real_session,
+                        )
+                    except ValueError:
+                        raise web.HTTPForbidden(text="视频源重定向地址被安全策略拦截")
+                    next_parsed = urlsplit(next_url)
+                    next_origin = (next_parsed.scheme.lower(), (next_parsed.hostname or "").lower(), next_parsed.port)
+                    if next_origin != initial_origin:
+                        for sensitive in list(hop_headers):
+                            if sensitive.lower() in {"cookie", "authorization"}:
+                                hop_headers.pop(sensitive, None)
+                    current_url = next_url
+                    continue
+                if upstream.status not in {200, 206}:
+                    raise web.HTTPBadGateway(text=f"视频源暂时不可用（HTTP {upstream.status}）")
+                response_headers = self._security_headers(content_type)
+                for name in (
+                    "Content-Length",
+                    "Content-Range",
+                    "Accept-Ranges",
+                    "ETag",
+                    "Last-Modified",
+                ):
+                    value = upstream.headers.get(name)
+                    if value:
+                        response_headers[name] = value
+                response_headers.setdefault("Content-Type", content_type)
+                response_headers["Content-Disposition"] = "inline"
+                response = web.StreamResponse(status=upstream.status, headers=response_headers)
+                try:
+                    await response.prepare(request)
+                except (ConnectionError, ClientConnectionError):
+                    return response
+                if request.method == "HEAD":
+                    return response
+                try:
+                    async for chunk in upstream.content.iter_chunked(256 * 1024):
+                        await response.write(chunk)
+                    await response.write_eof()
+                except (ConnectionError, ClientConnectionError):
+                    pass
                 return response
-            if request.method == "HEAD":
-                return response
-            try:
-                async for chunk in upstream.content.iter_chunked(256 * 1024):
-                    await response.write(chunk)
-                await response.write_eof()
-            except (ConnectionError, ClientConnectionError):
-                pass
-            return response
+        raise web.HTTPBadGateway(text="视频源重定向次数过多")
 
     async def _serve_health(self, request):
         return web.json_response(
@@ -376,12 +507,15 @@ class TogetherRoomServer:
         room = self._authorized_room(request)
         if room is None:
             raise web.HTTPUnauthorized(text="房间身份无效")
-        library = self.plugin._novel_library_for(room)
+        library_async = getattr(self.plugin, "_novel_library_for_async", None)
+        library = await library_async(room) if callable(library_async) else self.plugin._novel_library_for(room)
         if not bool(getattr(self.plugin, "novel_library_enabled", True)):
             raise web.HTTPForbidden(text="小说书库已关闭")
         checker = getattr(self.plugin, "novel_import_allowed", None)
         if callable(checker) and not bool(checker(room)):
             raise web.HTTPForbidden(text="当前用户没有导入小说的权限")
+        from ...subprocess_kit import SafeTemporaryDirectory
+
         try:
             reader = await request.multipart()
             field = await reader.next()
@@ -390,21 +524,33 @@ class TogetherRoomServer:
             if field is None or not field.filename:
                 raise ValueError("没有收到小说文件")
             max_bytes = int(getattr(library, "max_upload_bytes", 40 * 1024 * 1024))
-            chunks: list[bytes] = []
-            received = 0
-            while True:
-                chunk = await field.read_chunk(size=64 * 1024)
-                if not chunk:
-                    break
-                received += len(chunk)
-                if received > max_bytes:
-                    raise ValueError(f"小说文件不能超过 {max_bytes // 1024 // 1024} MB")
-                chunks.append(chunk)
-            result = await asyncio.to_thread(
-                library.import_bytes,
-                field.filename,
-                b"".join(chunks),
-            )
+            with SafeTemporaryDirectory(prefix="together-novel-upload-") as stage_dir:
+                stage_path = Path(stage_dir) / "upload.bin"
+                received = 0
+                handle = await asyncio.to_thread(stage_path.open, "wb")
+                try:
+                    while True:
+                        chunk = await field.read_chunk(size=64 * 1024)
+                        if not chunk:
+                            break
+                        received += len(chunk)
+                        if received > max_bytes:
+                            raise ValueError(f"小说文件不能超过 {max_bytes // 1024 // 1024} MB")
+                        await asyncio.to_thread(handle.write, chunk)
+                finally:
+                    await asyncio.to_thread(handle.close)
+                if hasattr(library, "import_file"):
+                    result = await asyncio.to_thread(
+                        library.import_file,
+                        field.filename,
+                        stage_path,
+                    )
+                else:
+                    result = await asyncio.to_thread(
+                        library.import_bytes,
+                        field.filename,
+                        await asyncio.to_thread(stage_path.read_bytes),
+                    )
         except ValueError as exc:
             return web.json_response(
                 {"ok": False, "message": str(exc)},

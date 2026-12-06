@@ -18,6 +18,7 @@ import json
 import re
 from typing import Any
 
+from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
 from companion_v2.sources.privacy import redact_text
 from .text_processing import (
     REACTION_EXPRESSION_TAG_NAME,
@@ -50,7 +51,8 @@ TRAILING_META_STATIC_INSTRUCTION = (
     "boundary（\"push\"或\"harassment\"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、"
     "state_delta（{\"needs_maintain\":true/false,\"mood_shift\":\"简短变化\",\"activity\":\"简短活动\"}，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、"
     "user_feedback（{\"target\":\"sticker|style|address\",\"polarity\":\"pos|neg\"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、"
-    "room_hint（{\"room\":\"房间或地点\",\"mood\":\"氛围\",\"surprise\":\"小意外\"}，可选轻提示）。"
+    "room_hint（{\"room\":\"房间或地点\",\"mood\":\"氛围\",\"surprise\":\"小意外\"}，可选轻提示）、"
+    "life_lease（{\"activity\":\"简短活动\",\"minutes\":5到240整数}或结束时{\"done\":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写，普通闲聊省略）。"
 )
 
 _META_BLOCK = re.compile(
@@ -63,7 +65,6 @@ _LEGACY_REACTION_BLOCK = re.compile(
     rf"(?P<body>.*?)"
     rf"{VOICE_PROTOCOL_LT}\s*/\s*{REACTION_EXPRESSION_TAG_NAME}\s*{VOICE_PROTOCOL_GT}"
 )
-_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 
 
 def _clean_text(value: Any, *, limit: int = 160, redact: bool = False) -> str:
@@ -81,13 +82,20 @@ def _decode_json_dict(raw_body: str) -> dict[str, Any] | None:
         return None
     if text.startswith("```") and text.endswith("```") and "\n" in text:
         text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    for candidate in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
-        try:
-            value = json.loads(candidate)
-        except (TypeError, ValueError, RecursionError):
-            continue
-        if isinstance(value, dict):
-            return value
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        value = None
+    if isinstance(value, dict):
+        return value
+    sap = parse_json_dict_tolerant(
+        text,
+        allow_truncation_repair=True,
+        reject_duplicate_keys=True,
+        reject_nonfinite=True,
+    )
+    if sap.ok and type(sap.value) is dict:
+        return sap.value
     return None
 
 
@@ -159,6 +167,11 @@ def _normalize_room_hint(raw: Any) -> dict[str, str] | None:
     return {"room": room, "mood": mood, "surprise": surprise}
 
 
+def _normalize_life_lease(raw: Any) -> dict[str, Any] | None:
+    from companion_v2.role_work.state.continuity import normalize_life_lease
+    return normalize_life_lease(raw)
+
+
 @dataclass(frozen=True)
 class TrailingMeta:
     """Validated structured signals extracted from trailing ``<pc_meta>`` or legacy tags."""
@@ -170,6 +183,7 @@ class TrailingMeta:
     state_delta: dict[str, Any] | None = None
     user_feedback: dict[str, str] | None = None
     room_hint: dict[str, str] | None = None
+    life_lease: dict[str, Any] | None = None
     present: bool = False
     source: str = "none"
     has_pc_meta_block: bool = False
@@ -193,6 +207,8 @@ class TrailingMeta:
             payload["user_feedback"] = None
         if self.room_hint is not None:
             payload["room_hint"] = dict(self.room_hint)
+        if self.life_lease is not None:
+            payload["life_lease"] = dict(self.life_lease)
         if self.present:
             payload["source"] = self.source
         return payload
@@ -231,6 +247,7 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
     user_feedback: dict[str, str] | None = None
     user_feedback_explicitly_null = False
     room_hint: dict[str, str] | None = None
+    life_lease: dict[str, Any] | None = None
     from_pc_meta = False
     from_legacy = False
 
@@ -268,6 +285,10 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
             norm_room = _normalize_room_hint(parsed["room_hint"])
             if norm_room is not None:
                 room_hint = norm_room
+        if "life_lease" in parsed and parsed["life_lease"] is not None:
+            norm_lease = _normalize_life_lease(parsed["life_lease"])
+            if norm_lease is not None:
+                life_lease = norm_lease
 
     # Backward compatibility with legacy fragmented trailing tags.
     if reaction is None:
@@ -301,6 +322,7 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
         state_delta=state_delta,
         user_feedback=user_feedback,
         room_hint=room_hint,
+        life_lease=life_lease,
         present=present,
         source=source,
         has_pc_meta_block=from_pc_meta,

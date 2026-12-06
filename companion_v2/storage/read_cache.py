@@ -26,6 +26,36 @@ T = TypeVar("T")
 _MISSING = object()
 
 
+class _TransientReadError(RuntimeError):
+    """A read failed transiently; its result must never enter the revision cache.
+
+    ``RevisionReadCache.get_or_load`` only stores values returned normally, so a
+    loader that raises this sentinel leaves the cache untouched and the next read
+    observes fresh state. Callers catch it to preserve their fail-open contract.
+    """
+
+
+def is_missing_schema_error(error: BaseException) -> bool:
+    """Whether *error* only reports absent optional schema (safe to skip silently)."""
+    message = str(error).lower()
+    return "no such table" in message or "no such column" in message
+
+
+def transient_read_error(error: BaseException) -> _TransientReadError | None:
+    """Translate a transient storage failure into the cache-poisoning sentinel.
+
+    Missing schema is not transient: callers keep skipping it. Busy or locked
+    readers and unopenable storage are transient and must not be cached.
+    """
+    from companion_v2.storage.runtime import StorageOpenError
+
+    if isinstance(error, StorageOpenError):
+        return _TransientReadError(str(error))
+    if isinstance(error, sqlite3.OperationalError) and not is_missing_schema_error(error):
+        return _TransientReadError(str(error))
+    return None
+
+
 class RevisionReadCache:
     """Bounded LRU cache keyed by ``(namespace_key, table_epoch_token)``."""
 
@@ -67,7 +97,7 @@ class RevisionReadCache:
             return None
         if runtime._write_owner_thread_id == get_ident():
             return None
-        snapshot = getattr(runtime._read_snapshot_diagnostics, "current", None)
+        snapshot = runtime.current_read_snapshot()
         if not runtime._lock.acquire(blocking=False):
             return None
         try:
@@ -143,8 +173,12 @@ class RevisionReadCache:
 
 
 def cached_read(runtime, key: object, tables: frozenset[str], loader: Callable[[], T]) -> T:
-    """Read through *runtime*'s revision cache when present, else invoke *loader* directly."""
+    """Read through *runtime*'s revision cache when it owns one, else invoke *loader*.
+
+    Only values returned normally are cached; a loader raising ``_TransientReadError``
+    (or anything else) leaves the cache untouched.
+    """
     cache = getattr(runtime, "_read_cache", None)
-    if cache is None:
+    if not isinstance(cache, RevisionReadCache):
         return loader()
     return cache.get_or_load(key, tables, loader)

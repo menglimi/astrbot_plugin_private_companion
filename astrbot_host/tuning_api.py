@@ -25,7 +25,6 @@ from companion_v2.storage.tuning_config import (
 
 from .backup_api import MAX_REQUEST_BYTES
 from .management_identity import current_request_username, require_controller_management_operator
-from .performance_mode import performance_enabled
 
 logger = logging.getLogger(__name__)
 PREFIX = "/astrbot_plugin_private_companion/performance/tuning"
@@ -190,40 +189,22 @@ class TuningWebAPI:
         }
 
     def _payload(self, plan: PerformancePlan, *, applied: dict[str, Any] | None = None) -> dict[str, Any]:
-        controller = self.controller
-        config = controller.config if isinstance(getattr(controller, "config", None), dict) else {}
-        saved_lite = performance_enabled(config)
-        effective_lite = getattr(controller, "_performance_mode_enabled", saved_lite)
-        data = plan.to_payload(
-            lite_page_enabled=saved_lite,
-            lite_page_effective=bool(effective_lite),
-        )
+        data = plan.to_payload()
         data["runtime"] = self._runtime_snapshot(plan)
         if applied is not None:
             data["applied"] = applied
         return data
 
-    def _parse_update(self, document: dict[str, Any], current_config: dict[str, Any]) -> tuple[str, dict[str, Any], bool | None]:
-        allowed = {"action", "profile", "overrides", "lite_page_enabled"}
+    def _parse_update(self, document: dict[str, Any], current_config: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        allowed = {"action", "profile", "overrides"}
         if not set(document) <= allowed:
             raise ValueError("unexpected fields")
 
         action = document.get("action", "save")
-        if action not in ("save", "reset", "lite_page"):
+        if action not in ("save", "reset"):
             raise ValueError("invalid action")
 
         current_profile, current_overrides = normalize_tuning_config(current_config)
-
-        lite_page_enabled: bool | None = None
-        if "lite_page_enabled" in document:
-            if type(document["lite_page_enabled"]) is not bool:
-                raise ValueError("invalid lite_page_enabled")
-            lite_page_enabled = document["lite_page_enabled"]
-
-        if action == "lite_page":
-            if lite_page_enabled is None:
-                raise ValueError("lite_page_enabled required")
-            return current_profile, current_overrides, lite_page_enabled
 
         if "profile" in document:
             raw_profile = document["profile"]
@@ -234,7 +215,7 @@ class TuningWebAPI:
             next_profile = current_profile or DEFAULT_PROFILE
 
         if action == "reset":
-            return next_profile, {}, lite_page_enabled
+            return next_profile, {}
 
         if "overrides" in document:
             raw_overrides = document["overrides"]
@@ -251,7 +232,7 @@ class TuningWebAPI:
         else:
             next_overrides = dict(current_overrides)
 
-        return next_profile, next_overrides, lite_page_enabled
+        return next_profile, next_overrides
 
     async def status(self):
         from .web_api import outcome_response
@@ -295,7 +276,7 @@ class TuningWebAPI:
                             "plugin configuration cannot be saved",
                         )
                     current_config = deepcopy(dict(controller.config)) if isinstance(controller.config, dict) else {}
-                    next_profile, parsed_overrides, lite_toggle = self._parse_update(document, current_config)
+                    next_profile, parsed_overrides = self._parse_update(document, current_config)
 
                     preview_plan = resolve_performance_plan(
                         {"profile": next_profile, "overrides": parsed_overrides},
@@ -315,10 +296,7 @@ class TuningWebAPI:
                         perf_section = dict(perf_section)
                     perf_section["profile"] = next_profile
                     perf_section["overrides"] = sparse_overrides
-                    if lite_toggle is not None:
-                        perf_section["enabled"] = lite_toggle
-                    elif "enabled" not in perf_section:
-                        perf_section["enabled"] = False
+                    perf_section.pop("enabled", None)
                     candidate["performance"] = perf_section
 
                     try:

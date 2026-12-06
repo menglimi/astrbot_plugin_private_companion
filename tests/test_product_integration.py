@@ -114,41 +114,47 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issues, ())
             registry = NativeExtensionRegistry(context, bundled_extensions=leases,
                 managed_extensions=MANAGED_EXTENSIONS)
-            self.addAsyncCleanup(registry.aclose)
-            self.assertEqual(len(leases), 7)
-            self.assertTrue(all(lease.star is None for lease in leases))
-            declarations = registry.declarations()
-            self.assertEqual({item.descriptor.package.extension_id for item in declarations},
-                {"content", "image", "companion.screen.native", "reality", "together", "game", "live"})
-            for item in declarations:
-                package = item.descriptor.package
-                base, separator, build = package.package_version.partition("+")
-                self.assertEqual(base, PRODUCT_VERSION, package.extension_id)
-                if separator:
-                    # Image transports are rebuilt within one release; their package
-                    # version carries a content hash, while the release base must match.
-                    self.assertEqual(package.extension_id, "image", package.package_version)
-                    self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
-            value = IntegrationRegistry(context).snapshot(native_extensions=registry)
-            bundled = value["extensions"]
-            self.assertEqual({item["capability_id"] for item in bundled},
-                {"content", "image", "screen", "reality", "together", "game", "live"})
-            for item in bundled:
-                self.assertEqual(item["kind"], "native_extension")
-                self.assertEqual(item["owner"], "companion_v2")
-                base, separator, build = item["version"].partition("+")
-                self.assertEqual(base, PRODUCT_VERSION, item["capability_id"])
-                if separator:
-                    self.assertEqual(item["capability_id"], "image", item["version"])
-                    self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
-                self.assertTrue(item["status_connected"])
-                self.assertFalse(item["assembled"])
-                self.assertFalse(item["runtime_ready"])
-                self.assertEqual(item["runtime"]["state"], "inactive")
-                self.assertEqual(item["pages"], [])
-            self.assertTrue(all(lease.state == "inactive" and lease._start_task is None
-                                for lease in leases))
-            await registry.aclose()
+            try:
+                self.assertEqual(len(leases), 7)
+                self.assertTrue(all(lease.star is None for lease in leases))
+                declarations = registry.declarations()
+                self.assertEqual({item.descriptor.package.extension_id for item in declarations},
+                    {"content", "image", "companion.screen.native", "reality", "together", "game", "live"})
+                for item in declarations:
+                    package = item.descriptor.package
+                    base, separator, build = package.package_version.partition("+")
+                    self.assertEqual(base, PRODUCT_VERSION, package.extension_id)
+                    if separator:
+                        # Bundled modules carry deterministic SemVer build metadata so in-release
+                        # updates register a fresh immutable descriptor without descriptor conflicts.
+                        if package.extension_id == "image":
+                            self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
+                        else:
+                            expected_tag = "screen" if package.extension_id == "companion.screen.native" else package.extension_id
+                            self.assertRegex(build, rf"^{expected_tag}\.[0-9a-f]{{12}}$")
+                value = IntegrationRegistry(context).snapshot(native_extensions=registry)
+                bundled = value["extensions"]
+                self.assertEqual({item["capability_id"] for item in bundled},
+                    {"content", "image", "screen", "reality", "together", "game", "live"})
+                for item in bundled:
+                    self.assertEqual(item["kind"], "native_extension")
+                    self.assertEqual(item["owner"], "companion_v2")
+                    base, separator, build = item["version"].partition("+")
+                    self.assertEqual(base, PRODUCT_VERSION, item["capability_id"])
+                    if separator:
+                        if item["capability_id"] == "image":
+                            self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
+                        else:
+                            self.assertRegex(build, rf"^{item['capability_id']}\.[0-9a-f]{{12}}$")
+                    self.assertTrue(item["status_connected"])
+                    self.assertFalse(item["assembled"])
+                    self.assertFalse(item["runtime_ready"])
+                    self.assertEqual(item["runtime"]["state"], "inactive")
+                    self.assertEqual(item["pages"], [])
+                self.assertTrue(all(lease.state == "inactive" and lease._start_task is None
+                                    for lease in leases))
+            finally:
+                await registry.aclose()
 
 
 class ExternalProviderCatalogTests(unittest.TestCase):

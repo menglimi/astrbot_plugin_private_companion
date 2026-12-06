@@ -9,79 +9,123 @@ injection share one implementation instead of two entries.
 
 from contextlib import nullcontext
 import json
+import sqlite3
 
 from companion_v2.execution.models import TaskContext
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.storage.read_cache import _TransientReadError, cached_read, transient_read_error
 
 
 def _distinct_role_private_contexts(runtime, context):
-    """Collect distinct private TaskContexts for this role, deduplicating before JSON decode."""
+    """Collect distinct private TaskContexts for this role, deduplicating before JSON decode.
+
+    One role scope is collected once per write epoch: the collected tuple is
+    cached through ``cached_read`` and a transient read failure raises
+    ``_TransientReadError`` so a partial scan never enters the cache.
+    """
     if context.scope.kind is not ScopeKind.PRIVATE:
         return ()
     from companion_v2.storage.native_dedup import (
         has_unhashed_context_rows,
         matching_context_hashes,
         resolve_context_json,
+        warm_context_cache,
     )
 
-    scope_filter = """json_extract(context_json, '$.role_binding.role.subject_id') = ?
+    inline_scope_filter = """json_extract(context_json, '$.role_binding.role.subject_id') = ?
         AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
-        AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?"""
+        AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+        AND json_extract(context_json, '$.audience.scope.kind') = 'private'"""
+    hash_scope_filter = """json_extract(context_json, '$.role_binding.role.subject_id') = ?
+        AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+        AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+        AND scope_kind IN ('private', '')"""
     parameters = (context.role_binding.role.subject_id, context.scope.bot_id,
                   context.scope.installation_id)
-    queries = [
-        (
-            "SELECT origin_key AS ctx_key, context_json FROM conversation_batches WHERE "
-            + scope_filter + " ORDER BY rowid DESC LIMIT 2000",
-            parameters,
-        ),
-    ]
-    hashes = matching_context_hashes(runtime, scope_filter, parameters)
-    if hashes:
-        for start in range(0, len(hashes), 400):
-            chunk = hashes[start:start + 400]
-            marks = ",".join("?" for _ in chunk)
-            queries.append((
-                f"SELECT context_key AS ctx_key, context_json FROM conversation_native_observations "
-                f"WHERE kind = 'input' AND context_hash IN ({marks}) ORDER BY observed_at DESC, rowid DESC LIMIT 2000",
-                chunk,
-            ))
-    if has_unhashed_context_rows(runtime, "conversation_native_observations", kind="input"):
-        queries.append((
-            "SELECT context_key AS ctx_key, context_json FROM conversation_native_observations WHERE kind = 'input' AND "
-            + scope_filter + " ORDER BY observed_at DESC, rowid DESC LIMIT 2000",
-            parameters,
-        ))
-    seen_keys = set()
-    seen_raw = set()
-    distinct = []
-    for query, query_params in queries:
+    tables = frozenset((
+        "conversation_batches",
+        "conversation_native_observations",
+        "conversation_contexts",
+    ))
+    cache_key = ("expression.distinct_role_private_contexts",) + parameters
+
+    def load():
+        queries = [
+            (
+                "SELECT origin_key AS ctx_key, context_json FROM conversation_batches WHERE "
+                + inline_scope_filter + " ORDER BY rowid DESC LIMIT 2000",
+                parameters,
+            ),
+        ]
+        hashes = matching_context_hashes(
+            runtime, hash_scope_filter, parameters, raise_on_transient=True)
+        if hashes:
+            warm_context_cache(runtime, hashes, raise_on_transient=True)
+            for start in range(0, len(hashes), 400):
+                chunk = hashes[start:start + 400]
+                marks = ",".join("?" for _ in chunk)
+                queries.append((
+                    f"SELECT context_key AS ctx_key, context_json FROM conversation_native_observations "
+                    f"WHERE kind = 'input' AND context_hash IN ({marks}) ORDER BY observed_at DESC, rowid DESC LIMIT 2000",
+                    chunk,
+                ))
         try:
-            rows = runtime.read_all(query, query_params)
-        except Exception:
-            continue
-        for row in rows:
-            ctx_key = row["ctx_key"]
-            if ctx_key:
-                if ctx_key in seen_keys:
-                    continue
-                seen_keys.add(ctx_key)
-            raw_json = row["context_json"]
-            if not ctx_key:
-                if raw_json in seen_raw:
-                    continue
-                seen_raw.add(raw_json)
+            unhashed = has_unhashed_context_rows(
+                runtime, "conversation_native_observations", kind="input",
+                raise_on_transient=True)
+        except _TransientReadError:
+            raise
+        except Exception as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                raise transient from error
+            unhashed = False
+        if unhashed:
+            queries.append((
+                "SELECT context_key AS ctx_key, context_json FROM conversation_native_observations WHERE kind = 'input' AND "
+                + inline_scope_filter + " ORDER BY observed_at DESC, rowid DESC LIMIT 2000",
+                parameters,
+            ))
+        seen_keys = set()
+        seen_raw = set()
+        distinct = []
+        for query, query_params in queries:
             try:
-                candidate = TaskContext.restore(json.loads(resolve_context_json(runtime, raw_json)))
-            except (TypeError, ValueError, KeyError):
+                rows = runtime.read_all(query, query_params)
+            except _TransientReadError:
+                raise
+            except Exception as error:
+                transient = transient_read_error(error)
+                if transient is not None:
+                    raise transient from error
                 continue
-            if (candidate.scope.kind is not ScopeKind.PRIVATE
-                    or candidate.scope.installation_id != context.scope.installation_id
-                    or candidate.scope.bot_id != context.scope.bot_id
-                    or candidate.role_binding.role != context.role_binding.role):
-                continue
-            distinct.append(candidate)
-    return tuple(distinct)
+            for row in rows:
+                ctx_key = row["ctx_key"]
+                if ctx_key:
+                    if ctx_key in seen_keys:
+                        continue
+                    seen_keys.add(ctx_key)
+                raw_json = row["context_json"]
+                if not ctx_key:
+                    if raw_json in seen_raw:
+                        continue
+                    seen_raw.add(raw_json)
+                try:
+                    candidate = TaskContext.restore(json.loads(resolve_context_json(runtime, raw_json)))
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if (candidate.scope.kind is not ScopeKind.PRIVATE
+                        or candidate.scope.installation_id != context.scope.installation_id
+                        or candidate.scope.bot_id != context.scope.bot_id
+                        or candidate.role_binding.role != context.role_binding.role):
+                    continue
+                distinct.append(candidate)
+        return tuple(distinct)
+
+    try:
+        return cached_read(runtime, cache_key, tables, load)
+    except _TransientReadError:
+        return ()
 
 
 def _bound_private_people(identity, context, at, distinct_contexts):

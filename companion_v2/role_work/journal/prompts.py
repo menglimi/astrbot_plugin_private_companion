@@ -90,13 +90,14 @@ def dream_instruction(settings):
     return "".join(parts)
 
 
-def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_overrides=None,
-                inline_derivatives=False):
+def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), style=None, prompt_overrides=None,
+                inline_derivatives=False, inner_voice=None, worldview=None):
     overrides = prompt_overrides or {}
     def material(purpose, value):
         return PromptMaterial("role.journal", purpose, json.dumps(value, ensure_ascii=False))
     context = [material("writing_date", {"date": job.target.key.local_date,
                                         "timezone": job.target.timezone, "kind": job.target.key.kind.value})]
+    dream_guidance = ""
     if parent is not None:
         context.append(material("parent_journal", entry_document(parent)))
         rules = (overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE), JOURNAL_EVIDENCE,
@@ -109,14 +110,23 @@ def request_for(job, entries, *, parent=None, dream=None, style=None, prompt_ove
         format_rule = JOURNAL_DIARY_FORMAT if diary else JOURNAL_DREAM_FORMAT
         if inline_derivatives:
             format_rule = format_rule.replace("本轮不附摘要、连续性总结或梦境素材。", "").strip()
+        # Put the inner voice and sampled fragments after the static system prefix.
         rules = (overrides.get("journal_common", JOURNAL_GUIDANCE), JOURNAL_EVIDENCE,
                  overrides.get("journal_diary", JOURNAL_DIARY_GUIDANCE) if diary
                  else overrides.get("journal_dream", JOURNAL_DREAM_GUIDANCE),
                  format_rule,
                  overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE) if inline_derivatives else "",
                  inline_derivatives_instruction(overrides) if inline_derivatives else "",
-                 "" if diary else dream, style)
+                 worldview,
+                 style,
+                 "" if diary else dream)
+        if not diary and dream_fragments:
+            from companion_v2.role_work.life.dream_fragments import build_dream_material_prompt
+
+            dream_guidance = build_dream_material_prompt(dream_fragments)
         output_format = "journal"
     instruction = "\n".join(rule.strip() for rule in rules if rule)
+    user_instruction = "\n".join(part.strip() for part in (inner_voice, dream_guidance) if part) if parent is None else ""
     return PromptRequest(job.event, job.role_instruction, SealedForegroundContext(tuple(context), (), ()),
-                         instruction, job.context.role_binding, output_format=output_format)
+                         instruction, job.context.role_binding, output_format=output_format,
+                         user_instruction=user_instruction)

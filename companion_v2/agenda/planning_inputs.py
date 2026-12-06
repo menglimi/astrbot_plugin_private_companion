@@ -14,7 +14,8 @@ from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_s
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
 from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
                               configured_annual_calendars, configured_weather_location,
-                              configured_weather_max_age, planning_values)
+                              configured_weather_max_age, planning_values,
+                              resolve_planning_timezone)
 from .weather_material import planning_weather_material
 
 
@@ -259,7 +260,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         raise TaskError("planning_disabled", "enable automatic planning in schedule and planning settings")
     if mode != "intervention" and settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
         raise TaskError("planning_mode_inactive", "automatic planning is inactive in continuous schedule mode")
-    zone = ZoneInfo(settings["planning_timezone"])
+    effective_tz = resolve_planning_timezone(settings)
+    zone = ZoneInfo(effective_tz)
     daily_at = at.astimezone(zone) if mode == "daily" else None
     window_days = min(31, settings["planning_horizon_days"]) if mode == "intervention" else settings["planning_horizon_days"]
     end = (datetime.combine(daily_at.date() + timedelta(days=1), time.min, zone)
@@ -291,8 +293,15 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     if settings["planning_weather_enabled"]:
         location = configured_weather_location(settings["planning_weather_location"])
         if location == weather_location and weather is not None:
-            current_weather = planning_weather_material(weather, location, at,
-                                                        max_age=configured_weather_max_age(settings))
+            from companion_v2.role_work.worldview import read_worldview_instruction
+            weather_worldview = read_worldview_instruction(app.runtime, context, scene="weather")
+            current_weather = planning_weather_material(
+                weather,
+                location,
+                at,
+                max_age=configured_weather_max_age(settings),
+                worldview_note=weather_worldview or None,
+            )
         if current_weather is None:
             coverage["weather_unavailable"] = True
         elif used_chars + len(json.dumps(current_weather, ensure_ascii=False)) <= MATERIAL_CHARS:
@@ -432,7 +441,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     existing = [(item["title"], item["schedule"]["anchor"], item["duration_minutes"])
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
     material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
-        "timezone": settings["planning_timezone"], "max_items": settings["planning_max_items"],
+        "timezone": effective_tz, "max_items": settings["planning_max_items"],
         "planning_density": settings.get("planning_density", PLANNING_DENSITY_SPARSE),
         "planning_preferences": settings["planning_prompt"], "calendar_context": calendar_context,
         "planning_scope": "role" if role_global else "conversation",
@@ -510,7 +519,7 @@ def validate(planner, job, at, *, committed=False):
         dialogue = _intervention_dialogue(app, context, at)
         if _dialogue_fingerprint(dialogue) != job.get("intervention_dialogue_fingerprint"):
             raise TaskError("planning_inputs_changed", "the intervention dialogue changed")
-    daily_at = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])) if job["mode"] == "daily" else None
+    daily_at = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))) if job["mode"] == "daily" else None
     _, current_calendar_snapshot = calendar_inventory(
         app, context, role_global=job.get("role_global", False), daily_at=daily_at,
     )

@@ -3,6 +3,7 @@
 import asyncio
 from contextvars import ContextVar
 from datetime import datetime, timezone
+import inspect
 import logging
 import re
 from time import perf_counter
@@ -34,6 +35,16 @@ def _eventchecker_rejection(value):
     if re.search(r"retcode\s*[=:：]\s*1200", text) and "eventchecker" in text:
         return _EVENTCHECKER_REJECTION
     return None
+
+
+def _voice_supports_instructions(voice_callable) -> bool:
+    try:
+        params = inspect.signature(voice_callable).parameters
+    except (TypeError, ValueError):
+        return False
+    return "instructions" in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 class OneBotTextSender:
@@ -161,8 +172,11 @@ class OneBotTextSender:
                                       "position": envelope.voice.position,
                                       "delivery_mode": envelope.voice.delivery_mode}
                         render_state = "empty"
-                        voice_segment = await self.voice(context, voice_plan["speech"],
-                            provider_id=voice_plan["provider_id"], timeout_seconds=voice_plan["timeout_seconds"])
+                        voice_kwargs = {"provider_id": voice_plan["provider_id"],
+                                        "timeout_seconds": voice_plan["timeout_seconds"]}
+                        if envelope.voice.instructions and _voice_supports_instructions(self.voice):
+                            voice_kwargs["instructions"] = envelope.voice.instructions
+                        voice_segment = await self.voice(context, voice_plan["speech"], **voice_kwargs)
                     elif self.voice_delivery is None:
                         voice_plan = {"speech": envelope.text, "provider_id": "", "timeout_seconds": 30,
                                       "position": "after_media",

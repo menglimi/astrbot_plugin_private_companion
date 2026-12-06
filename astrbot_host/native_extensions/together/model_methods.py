@@ -385,15 +385,21 @@ class TogetherModelMethods:
                 return SynthesizedSentence(seq=seq, sentence=sentence, language=browser_language, error=RuntimeError('TTS Provider 不可用'))
             started_at = time.perf_counter()
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)
+            path = Path(str(audio_path or '')) if audio_path else None
             if (pipeline_ref and pipeline_ref[0].cancelled) or (room.mode == 'call' and not room.call_tts_enabled):
+                if path is not None:
+                    await self._cleanup_managed_tts_audio(path)
                 return SynthesizedSentence(seq=seq, sentence=sentence, language=browser_language, skipped=True)
-            path = Path(str(audio_path or ''))
-            if not path.is_file():
+            if path is None or not path.is_file():
                 raise RuntimeError('TTS Provider 未返回有效音频文件')
-            audio_bytes = await asyncio.to_thread(path.read_bytes)
-            if not audio_bytes or len(audio_bytes) > 24 * 1024 * 1024:
-                raise RuntimeError('TTS 音频为空或过大')
-            mime_type = mimetypes.guess_type(path.name)[0] or 'audio/wav'
+            try:
+                audio_bytes = await asyncio.to_thread(path.read_bytes)
+                if not audio_bytes or len(audio_bytes) > 24 * 1024 * 1024:
+                    raise RuntimeError('TTS 音频为空或过大')
+                mime_type = mimetypes.guess_type(path.name)[0] or 'audio/wav'
+            except BaseException:
+                await self._cleanup_managed_tts_audio(path)
+                raise
             logger.debug(
                 '[TogetherCompanion] 流式 TTS 分句完成: room=%s turn=%s seq=%s provider=%s elapsed=%dms bytes=%s',
                 room.room_id[:10],
@@ -414,36 +420,40 @@ class TogetherModelMethods:
             )
 
         async def emit_sentence(seq: int, chunk: SynthesizedSentence, is_final: bool, action: str) -> bool:
-            if (pipeline_ref and pipeline_ref[0].cancelled) or (room.mode == 'call' and not room.call_tts_enabled):
-                return False
-            if chunk.skipped:
-                return False
-            if chunk.error is not None or not chunk.audio_bytes:
-                logger.warning(
-                    '[TogetherCompanion] 流式 TTS 分句合成失败: room=%s turn=%s seq=%s error=%s',
-                    room.room_id[:10],
-                    turn_id,
-                    seq,
-                    _single_line(chunk.error or 'empty_audio', 200),
-                )
-                return False
-            if chunk.audio_path is not None:
-                await self._start_live_mouth_sync(room, chunk.audio_path)
-            payload: dict[str, Any] = {
-                'type': 'audio',
-                'mime': chunk.mime_type,
-                'data': base64.b64encode(chunk.audio_bytes).decode('ascii'),
-                'text': chunk.spoken_text,
-                'language': chunk.language,
-                'display_text': chunk.sentence,
-                'source': display_source,
-                'seq': seq,
-                'stream_turn_id': turn_id,
-                'stream_final': bool(is_final),
-            }
-            if action == 'hangup' and room.call_active:
-                payload['after_playback_action'] = 'hangup'
-            return bool(await self.send_room_payload(room, payload))
+            try:
+                if (pipeline_ref and pipeline_ref[0].cancelled) or (room.mode == 'call' and not room.call_tts_enabled):
+                    return False
+                if chunk.skipped:
+                    return False
+                if chunk.error is not None or not chunk.audio_bytes:
+                    logger.warning(
+                        '[TogetherCompanion] 流式 TTS 分句合成失败: room=%s turn=%s seq=%s error=%s',
+                        room.room_id[:10],
+                        turn_id,
+                        seq,
+                        _single_line(chunk.error or 'empty_audio', 200),
+                    )
+                    return False
+                if chunk.audio_path is not None:
+                    await self._start_live_mouth_sync(room, chunk.audio_path)
+                payload: dict[str, Any] = {
+                    'type': 'audio',
+                    'mime': chunk.mime_type,
+                    'data': base64.b64encode(chunk.audio_bytes).decode('ascii'),
+                    'text': chunk.spoken_text,
+                    'language': chunk.language,
+                    'display_text': chunk.sentence,
+                    'source': display_source,
+                    'seq': seq,
+                    'stream_turn_id': turn_id,
+                    'stream_final': bool(is_final),
+                }
+                if action == 'hangup' and room.call_active:
+                    payload['after_playback_action'] = 'hangup'
+                return bool(await self.send_room_payload(room, payload))
+            finally:
+                if chunk.audio_path is not None:
+                    await self._cleanup_managed_tts_audio(chunk.audio_path)
 
         async def on_deferred_action(action: str) -> bool:
             if action != 'hangup' or not room.call_active:
@@ -453,11 +463,16 @@ class TogetherModelMethods:
                 {'type': 'after_playback_action', 'action': 'hangup', 'stream_turn_id': turn_id},
             ))
 
+        async def on_drop_sentence(chunk: SynthesizedSentence) -> None:
+            if chunk.audio_path is not None:
+                await self._cleanup_managed_tts_audio(chunk.audio_path)
+
         pipeline = StreamingTtsPipeline(
             synthesize_fn=synthesize_sentence,
             emit_fn=emit_sentence,
             on_first_sentence=on_first_sentence,
             on_deferred_action=on_deferred_action,
+            on_drop=on_drop_sentence,
             max_workers=max_workers,
         )
         pipeline_ref.append(pipeline)

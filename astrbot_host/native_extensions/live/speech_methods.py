@@ -1,6 +1,7 @@
 """V2 live speech services."""
 from __future__ import annotations
 from .common import *
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 class LiveSpeechMethods:
 
@@ -190,10 +191,8 @@ class LiveSpeechMethods:
             logger.warning('[B站直播] TTS 本机播放失败：未找到可用播放器 path=%s', playback_path)
         finally:
             if temporary_path:
-                try:
-                    os.remove(temporary_path)
-                except OSError:
-                    pass
+                from ...subprocess_kit import unlink_win_safe
+                unlink_win_safe(temporary_path)
 
     def _wait_for_bili_live_audio_file(self, audio_path: str) -> str:
         path = str(audio_path or '').strip()
@@ -221,8 +220,20 @@ class LiveSpeechMethods:
             time.sleep(0.08)
         return path if os.path.exists(path) and os.path.getsize(path) > 0 else ''
 
+    def _schedule_bili_live_temp_cleanup(self, temporary_path: str, *, delay_seconds: float = 180.0) -> None:
+        if not temporary_path:
+            return
+        from ...subprocess_kit import unlink_win_safe
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_later(max(1.0, float(delay_seconds)), unlink_win_safe, temporary_path)
+        except RuntimeError:
+            pass
+
     def _prepare_bili_live_audio_for_record(self, audio_path: str) -> str:
-        prepared_path, _ = self._prepare_bili_live_wav_audio(audio_path, purpose='发送/播放')
+        prepared_path, temporary_path = self._prepare_bili_live_wav_audio(audio_path, purpose='发送/播放')
+        if temporary_path:
+            self._schedule_bili_live_temp_cleanup(temporary_path)
         return prepared_path
 
     def _prepare_bili_live_audio_for_playback(self, audio_path: str) -> tuple[str, str]:
@@ -271,21 +282,35 @@ class LiveSpeechMethods:
             return (path, '')
 
     def _play_bili_live_tts_audio_with_ffplay(self, audio_path: str) -> bool:
-        ffplay = shutil.which('ffplay')
+        from ...subprocess_kit import resolve_media_binary, run_managed_subprocess_sync
+
+        ffplay = resolve_media_binary('ffplay')
         if not ffplay:
             return False
         try:
-            result = subprocess.run([ffplay, '-nodisp', '-autoexit', '-loglevel', 'error', audio_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0)
+            result = run_managed_subprocess_sync(
+                [ffplay, '-nodisp', '-autoexit', '-loglevel', 'error', audio_path],
+                timeout=120.0,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                host_job_attacher=attach_process_to_host_job,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning('[B站直播] ffplay 播放 TTS 超时，已强制终止子进程树: %s', audio_path)
+            return False
         except Exception as e:
             logger.debug('[B站直播] ffplay 播放 TTS 失败: %s', e)
             return False
         if result.returncode == 0:
             logger.debug('[B站直播] 已使用 ffplay 本机播放 TTS: %s', audio_path)
             return True
-        logger.debug('[B站直播] ffplay 播放 TTS 返回失败: %s', (result.stderr or '').strip()[:180])
+        stderr_text = result.stderr.decode('utf-8', errors='ignore').strip()[:180]
+        logger.debug('[B站直播] ffplay 播放 TTS 返回失败: %s', stderr_text)
         return False
 
     def _play_bili_live_tts_audio_with_powershell(self, audio_path: str) -> bool:
+        from ...subprocess_kit import run_managed_subprocess_sync
+
         powershell = shutil.which('powershell') or shutil.which('powershell.exe') or shutil.which('pwsh')
         if not powershell:
             return False
@@ -294,14 +319,25 @@ class LiveSpeechMethods:
         env = dict(os.environ)
         env['BILI_LIVE_TTS_AUDIO_PATH'] = audio_path
         try:
-            result = subprocess.run([powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='ignore', check=False, env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            result = run_managed_subprocess_sync(
+                [powershell, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+                timeout=135.0,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                host_job_attacher=attach_process_to_host_job,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning('[B站直播] PowerShell MediaPlayer 播放 TTS 超时，已强制终止子进程树: %s', audio_path)
+            return False
         except Exception as e:
             logger.debug('[B站直播] PowerShell MediaPlayer 播放 TTS 失败: %s', e)
             return False
         if result.returncode == 0:
             logger.debug('[B站直播] 已使用 PowerShell MediaPlayer 本机播放 TTS: %s', audio_path)
             return True
-        logger.debug('[B站直播] PowerShell MediaPlayer 播放 TTS 返回失败: %s', (result.stderr or '').strip()[:180])
+        stderr_text = result.stderr.decode('utf-8', errors='ignore').strip()[:180]
+        logger.debug('[B站直播] PowerShell MediaPlayer 播放 TTS 返回失败: %s', stderr_text)
         return False
 
     def _play_bili_live_tts_audio_with_winsound(self, audio_path: str) -> bool:

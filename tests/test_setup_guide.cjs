@@ -101,6 +101,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     isDirty: () => false, isBusy: () => modelBusy};
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-review.js'), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-table.js'), 'utf8'), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'legacy-migration-wizard.js'), 'utf8'), sandbox);
   vm.runInNewContext(source, sandbox);
   return {
     calls,

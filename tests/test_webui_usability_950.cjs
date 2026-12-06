@@ -431,6 +431,7 @@ test("setup-guide 不把控制字段误算为已保存，并对空档案弹出�
                 expression_private_source_subject_ids: "[]",
                 expression_private_application_mode: "all",
                 expression_private_application_subject_ids: "[]",
+                worldview_adaptation: "grounded",
               },
             },
             relationship_profile: {edit_token: "f".repeat(64), settings: {default_nickname: ""}},
@@ -470,6 +471,59 @@ test("setup-guide 不把控制字段误算为已保存，并对空档案弹出�
   assert.equal(posts.length, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(posts[0])), {step: "knowledge", skipped: true});
   window.CompanionSetup.unmount();
+});
+
+test("拆分后的 legacy-migration-wizard.js 与 quickstart-wizard.js 与容错校验/错误文案保持一致", async () => {
+  const legacySrc = fs.readFileSync(path.join(PAGE_DIR, "legacy-migration-wizard.js"), "utf8");
+  const quickstartSrc = fs.readFileSync(path.join(PAGE_DIR, "quickstart-wizard.js"), "utf8");
+  assert.match(legacySrc, /setup_profile_empty:/);
+  assert.match(legacySrc, /role_profile_configuration_invalid:/);
+  assert.match(legacySrc, /relationship_profile_configuration_invalid:/);
+
+  // quickstart-wizard Step 2 surfaces structured field_errors from setup/profile/save cleanly.
+  const listeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "",
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type) => listeners.delete(type),
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    CompanionProduct: {
+      hosted: () => true,
+      role: () => null,
+      relative: p => String(p || "").replace(/^\/astrbot_plugin_private_companion\//, ""),
+      request: async (method, route) => {
+        if (method === "GET" && route === "setup/status") {
+          return {ready: false, prepared: true, binding_confirmed: true, providers: [{id: "p1", name: "P1"}], model: {provider_id: "p1"}};
+        }
+        if (method === "GET" && route === "setup/profile") {
+          return {
+            role_profile: {edit_token: "e".repeat(64), settings: {name: ""}},
+            relationship_profile: {edit_token: "f".repeat(64), settings: {default_nickname: ""}},
+          };
+        }
+        if (method === "POST" && route === "setup/profile/save") {
+          const err = new Error("role_profile_configuration_invalid");
+          err.code = "role_profile_configuration_invalid";
+          err.details = {field_errors: {name: "「姓名」超过 80 字上限，请精简后再保存"}};
+          throw err;
+        }
+        return {};
+      },
+    },
+  };
+  const doc = {addEventListener() {}, removeEventListener() {}, querySelector: () => null};
+  vm.runInNewContext(quickstartSrc, {window: win, document: doc, Promise, setTimeout, clearTimeout, crypto: {randomUUID: () => "qs-u-1"}});
+  win.CompanionQuickstartWizard.mount(root);
+  await flush(); await flush();
+  // Step 2: input name and submit save-persona
+  listeners.get("click")({target: {closest: sel => (sel === "[data-qs-step]" ? {dataset: {qsStep: "2"}} : null)}});
+  listeners.get("input")({target: {matches: sel => sel === "[data-qs-role-name]", value: "超".repeat(90)}});
+  listeners.get("click")({target: {closest: sel => (sel === "[data-qs-action]" ? {dataset: {qsAction: "save-persona"}} : null)}});
+  await flush(); await flush();
+  assert.match(root.innerHTML, /「姓名」超过 80 字上限/);
+  win.CompanionQuickstartWizard.unmount();
 });
 
 test("左侧栏彻底移除 #viewModeButton，保留首帧 viewMode 引导、全部功能浮层与决策页切换入口", () => {
@@ -773,11 +827,11 @@ test("全局搜索「精简私聊 / 视图模式 / 私聊视图 / jjsl」直达�
     assert.equal(pageHit.data[5].selector, "[data-ap-simple-private]");
   }
 
-  // Critical regression guard: "极简" must keep ranking performance.enabled in top 3 and never confuse it with simple_private!
+  // Critical regression guard: "极简" must keep ranking performance tuning in top 3 and never confuse it with simple_private!
   const liteHits = vm.runInContext(`rankedSearchResults("极简")`, ctx);
   assert.ok(
-    liteHits.slice(0, 3).some(h => h.kind === "setting" && h.entry?.field === "performance.enabled"),
-    "「极简」必须继续在前 3 名命中 performance.enabled"
+    liteHits.slice(0, 3).some(h => h.kind === "setting" && (h.entry?.field === "performance_tuning_profile" || h.entry?.field === "performance.enabled")),
+    "「极简」必须继续在前 3 名命中性能调优/性能模式"
   );
   assert.ok(
     !liteHits.slice(0, 5).some(h => h.entry?.field === "appearance_view_mode" || h.data?.[0] === "精简私聊视图"),

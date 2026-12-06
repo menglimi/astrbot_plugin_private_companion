@@ -52,8 +52,29 @@ LOCAL_ROUTES = {"comfyui", "sd_webui", "nai"}
 # budget and 1800s is the documented maximum an endpoint may configure.
 DEFAULT_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_TIMEOUT_SECONDS = 1800
+COMFYUI_IDLE_UNLOAD_DEFAULT = 0
+COMFYUI_IDLE_UNLOAD_MIN = 60
+COMFYUI_IDLE_UNLOAD_MAX = 3600
 MINIMAX_H3_MODELS = ("MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed")
 MINIMAX_H3_TIMEOUT_SECONDS = 600
+
+
+def normalize_comfyui_idle_unload_seconds(value, *, strict: bool = True) -> int:
+    """Validate ``native_v2.output.comfyui.idle_unload_seconds``.
+
+    ``0`` disables idle VRAM release (100% backward compatible).  When enabled,
+    only integer waits within ``[60, 3600]`` seconds are accepted.
+    """
+    if value is None:
+        return COMFYUI_IDLE_UNLOAD_DEFAULT
+    if type(value) is int and (
+        value == COMFYUI_IDLE_UNLOAD_DEFAULT
+        or COMFYUI_IDLE_UNLOAD_MIN <= value <= COMFYUI_IDLE_UNLOAD_MAX
+    ):
+        return value
+    if strict:
+        raise NativeImageError("comfyui_idle_unload_invalid")
+    return COMFYUI_IDLE_UNLOAD_DEFAULT
 
 
 def uses_minimax_h3(endpoint) -> bool:
@@ -278,6 +299,11 @@ def settings(plugin):
         result.setdefault("legacy_options", {})
         result.setdefault("network", {})
         result["postprocess"] = postprocess_configuration(result.get("postprocess"))
+        comfyui = result.get("comfyui")
+        if isinstance(comfyui, dict):
+            comfyui["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                comfyui.get("idle_unload_seconds"), strict=False,
+            )
         for endpoint in result.get("endpoints", []):
             if isinstance(endpoint, dict):
                 # 7.1.x saved xAI as an ordinary OpenAI-compatible endpoint.
@@ -303,7 +329,10 @@ def settings(plugin):
               "legacy_backend": "",
               "legacy_options": {}, "network": {}, "postprocess": postprocess_configuration(),
               "sd_webui": connection if native.get("backend") != "comfyui" else {},
-              "comfyui": connection if native.get("backend") == "comfyui" else {}}
+              "comfyui": ({**connection, "idle_unload_seconds": normalize_comfyui_idle_unload_seconds(
+                  connection.get("idle_unload_seconds"), strict=False)}
+                  if native.get("backend") == "comfyui"
+                  else {"idle_unload_seconds": COMFYUI_IDLE_UNLOAD_DEFAULT})}
     result["operation_routes"] = _default_operation_routes(result)
     return result
 
@@ -335,7 +364,9 @@ def public_configuration(plugin):
     nai = NAIImageBackend(getattr(plugin, "context", None), Path(plugin.data_dir) / "nai").status()
     return {"revision": fingerprint(_revision_source(source)), "settings": result, "nai": nai,
             "live": bool(provider and not provider._closed),
-            "limits": {"max_endpoints": 24, "timeout_min": 1, "timeout_max": MAX_TASK_TIMEOUT_SECONDS},
+            "limits": {"max_endpoints": 24, "timeout_min": 1, "timeout_max": MAX_TASK_TIMEOUT_SECONDS,
+                       "comfyui_idle_unload_min": COMFYUI_IDLE_UNLOAD_MIN,
+                       "comfyui_idle_unload_max": COMFYUI_IDLE_UNLOAD_MAX},
             "supported_backends": sorted(BACKENDS), "supported_platforms": sorted(PLATFORMS)}
 
 
@@ -378,9 +409,12 @@ def _legacy_options(value, previous):
     return encoded
 
 
-def _connection(value, previous):
-    if not isinstance(value, dict) or value.keys() - {"base_url", "api_key", "api_key_set", "clear_api_key",
-            "timeout_seconds", "parameters", "workflows", "custom_headers_set", "custom_header_names"}:
+def _connection(value, previous, *, allow_idle_unload: bool = False):
+    allowed = {"base_url", "api_key", "api_key_set", "clear_api_key",
+               "timeout_seconds", "parameters", "workflows", "custom_headers_set", "custom_header_names"}
+    if allow_idle_unload:
+        allowed.add("idle_unload_seconds")
+    if not isinstance(value, dict) or value.keys() - allowed:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
     result.pop("api_key_set", None)
@@ -407,6 +441,15 @@ def _connection(value, previous):
     if type(timeout) is not int or not 1 <= timeout <= MAX_TASK_TIMEOUT_SECONDS:
         raise NativeImageError("invalid_configuration")
     result["timeout_seconds"] = timeout
+    if allow_idle_unload:
+        if "idle_unload_seconds" in result:
+            result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                result["idle_unload_seconds"], strict=True,
+            )
+        else:
+            result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                previous.get("idle_unload_seconds"), strict=False,
+            )
     for key in ("parameters", "workflows"):
         if key in result:
             raw_value = result[key]
@@ -438,7 +481,11 @@ def save_configuration(plugin, revision, changes):
     candidate["postprocess"] = postprocess_configuration(candidate.get("postprocess"))
     candidate["network"] = _network(candidate.get("network", {}), before.get("network", {}))
     for name in ("sd_webui", "comfyui"):
-        candidate[name] = _connection(candidate.get(name, {}), before.get(name, {}))
+        candidate[name] = _connection(
+            candidate.get(name, {}),
+            before.get(name, {}),
+            allow_idle_unload=(name == "comfyui"),
+        )
     endpoints = candidate.get("endpoints")
     if not isinstance(endpoints, list) or len(endpoints) > 24:
         raise NativeImageError("invalid_configuration")
@@ -562,7 +609,11 @@ def save_configuration(plugin, revision, changes):
         plugin.config["native_v2"] = original
         raise NativeImageError("configuration_save_failed") from exc
     if provider:
+        previous_backend = provider.owner.backend
         provider.owner.backend = backend
+        canceller = getattr(previous_backend, "cancel_idle_unload", None)
+        if callable(canceller):
+            canceller()
         # The tool declaration keeps the documented ceiling (an immutable
         # catalog identity); the effective per-task budget is derived live from
         # this saved configuration, so the next task uses it without a

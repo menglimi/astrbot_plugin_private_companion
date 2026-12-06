@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light" data-companion-theme="light" data-native-theme-ready="1" data-companion-theme-native="1">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#f2f4f1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#F6F8F5" />
   <title>游戏伴侣</title>
   <link rel="stylesheet" href="../../assets/app.css" />
 </head>
@@ -18,6 +19,9 @@
         </div>
       </div>
       <div class="room-state">
+        <button type="button" id="roomThemeToggle" class="room-theme-toggle" data-action="toggle-theme" aria-label="切换深翠暗夜主题">
+          <i data-lucide="moon" aria-hidden="true"></i><span>深翠暗夜</span>
+        </button>
         <span id="connectionDot" class="connection-dot"></span>
         <span id="roomStatus">正在进入房间</span>
         <code id="roomId"></code>
@@ -36,6 +40,7 @@
 
     <section class="room-layout">
       <section id="gameWorkspace" class="game-workspace">
+        <section id="roomResultBanner" class="room-result-banner" hidden role="region" aria-live="polite"></section>
         <section class="game-layout">
       <div class="board-stage">
         <canvas id="board" width="760" height="760" aria-label="棋盘"></canvas>
@@ -57,8 +62,8 @@
           <button id="gomokuHumanPiece" class="tray-piece black" type="button" draggable="true" data-piece-color="human" aria-label="拖动玩家棋子">
             <span class="tray-stone" aria-hidden="true"></span><span>玩家棋子</span>
           </button>
-          <button id="gomokuBotPiece" class="tray-piece white" type="button" draggable="true" data-piece-color="bot" aria-label="拖动 Bot 棋子">
-            <span class="tray-stone" aria-hidden="true"></span><span>Bot 棋子</span>
+          <button id="gomokuBotPiece" class="tray-piece white" type="button" draggable="true" data-piece-color="bot" aria-label="拖动伙伴棋子">
+            <span class="tray-stone" aria-hidden="true"></span><span>伙伴棋子</span>
           </button>
         </div>
       </section>
@@ -71,7 +76,7 @@
           </div>
           <span id="soupContentLevel" class="difficulty">普通</span>
         </header>
-        <p id="soupSurface" class="soup-surface">Bot 正在构思一道新的海龟汤。</p>
+        <p id="soupSurface" class="soup-surface">伙伴正在构思一道新的海龟汤。</p>
         <dl class="soup-progress">
           <div><dt>提问</dt><dd id="soupQuestionCount">0</dd></div>
           <div><dt>提示</dt><dd id="soupHintCount">0 / 3</dd></div>
@@ -97,7 +102,7 @@
         <div class="dice-scores" aria-label="当前分数">
           <div class="human"><span>玩家</span><strong id="diceHumanScore">0</strong></div>
           <div class="turn-bank"><span>本回合</span><strong id="diceTurnTotal">0</strong></div>
-          <div class="bot"><span>Bot</span><strong id="diceBotScore">0</strong></div>
+          <div class="bot"><span id="diceBotName">伙伴</span><strong id="diceBotScore">0</strong></div>
         </div>
         <div class="dice-table">
           <div id="diceCube" class="dice-cube waiting" aria-label="尚未掷骰">
@@ -106,7 +111,7 @@
           <div class="dice-readout">
             <span class="label">当前状态</span>
             <strong id="diceStatus">等待开局</strong>
-            <span id="diceRisk">Bot 风格：均衡</span>
+            <span id="diceRisk">伙伴风格：均衡</span>
           </div>
         </div>
         <div id="diceHistory" class="dice-history" aria-live="polite"></div>
@@ -124,13 +129,13 @@
         <header class="blackjack-header">
           <div>
             <span class="label">二十一点</span>
-            <h2>和 Bot 庄家比点数</h2>
+            <h2 id="blackjackSubtitle">和伙伴庄家比点数</h2>
           </div>
-          <span class="difficulty">Bot 是庄家 · <strong id="blackjackDifficulty">普通</strong></span>
+          <span class="difficulty"><span id="blackjackDealerRole">伙伴是庄家</span> · <strong id="blackjackDifficulty">普通</strong></span>
         </header>
         <div class="blackjack-dealer">
           <div class="dealer-readout">
-            <span class="label">庄家（Bot）</span>
+            <span class="label" id="blackjackDealerLabel">庄家（伙伴）</span>
             <strong id="blackjackDealerTotal">?</strong>
           </div>
           <div id="blackjackDealerCards" class="playing-cards" aria-label="庄家手牌"></div>
@@ -152,14 +157,14 @@
         <header class="draw-header">
           <div>
             <span class="label">你画我猜</span>
-            <h2>你来画，Bot 来猜</h2>
+            <h2 id="drawSubtitle">你来画，伙伴来猜</h2>
           </div>
           <div class="draw-status-readout">
             <strong id="drawTimer">120 秒</strong>
             <span id="drawGuessCount">猜测 0 / 5</span>
           </div>
         </header>
-        <p id="drawPrompt" class="draw-prompt">进入玩家席后，画出你看到的题目。答案不会显示给观众或 Bot。</p>
+        <p id="drawPrompt" class="draw-prompt">进入玩家席后，画出你看到的题目。答案不会显示给观众或伙伴。</p>
         <div class="draw-toolbar" aria-label="画笔工具">
           <label class="draw-color" title="画笔颜色">
             <span class="sr-only">画笔颜色</span>
@@ -181,7 +186,7 @@
         </div>
         <div id="drawHistory" class="draw-history" aria-live="polite"></div>
         <footer class="draw-actions">
-          <button id="drawGuessAction" class="primary-action" type="button"><i data-lucide="sparkles"></i><span>让 Bot 猜</span></button>
+          <button id="drawGuessAction" class="primary-action" type="button"><i data-lucide="sparkles"></i><span id="drawGuessActionLabel">让伙伴猜</span></button>
         </footer>
       </section>
 
@@ -249,17 +254,17 @@
         </section>
       </section>
 
-      <aside id="chatPanel" class="chat-panel" aria-label="Bot 对话">
+      <aside id="chatPanel" class="chat-panel" aria-label="房间对话">
         <header class="chat-header">
           <div>
             <span class="label">房间对话</span>
-            <h2>Bot 对话</h2>
+            <h2 id="chatPanelTitle">伙伴对话</h2>
           </div>
           <span id="chatIdentity" class="chat-identity">匿名观众</span>
         </header>
         <div id="messages" class="messages" aria-live="polite"></div>
         <form id="chatComposer" class="chat-composer">
-          <textarea id="chatInput" rows="2" maxlength="500" placeholder="和 Bot 说点什么"></textarea>
+          <textarea id="chatInput" rows="2" maxlength="500" placeholder="和伙伴说点什么"></textarea>
           <button id="chatSend" class="chat-send" type="submit" title="发送消息">
             <i data-lucide="send"></i><span class="sr-only">发送消息</span>
           </button>

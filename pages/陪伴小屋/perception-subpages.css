@@ -30,7 +30,7 @@
 .perception-config-col{display:flex;flex-direction:column;gap:var(--sp-3);min-width:0}
 .perception-config-zone{display:contents}
 .perception-config-zone[hidden]{display:none}
-.perception-subpanel{min-width:0;margin:0;overflow:clip;border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);box-shadow:var(--t-shadow);scroll-margin-top:calc(var(--sp-8) + var(--sp-4))}
+.perception-subpanel{min-width:0;margin:0;overflow:clip;border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);box-shadow:var(--t-shadow);scroll-margin-top:calc(var(--sp-8) + var(--sp-4))}
 .perception-subpanel[hidden]{display:none}
 .perception-subpanel>summary{grid-template-columns:minmax(0,1fr) 18px;min-height:48px;padding:var(--sp-3) var(--sp-4);color:var(--t-text-strong)}
 .perception-subpanel>summary>svg:last-child{color:var(--t-text-faint)}
@@ -193,3 +193,7 @@
   border-color:color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
   background:var(--t-accent-quiet);color:var(--t-accent-ink);
 }
+#homeShell[data-away="true"] .perception-config-page{padding-bottom:max(calc(var(--sp-8) * 2 + var(--sp-7)),calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--shell-pad,var(--sp-5)) + var(--sp-7)));scroll-padding-bottom:max(calc(var(--sp-8) * 2 + var(--sp-7)),calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--shell-pad,var(--sp-5)) + var(--sp-7)))}
+#homeShell[data-away="true"][data-pip-collapsed="true"]:not(:has(.stage-region[data-role-card-docked="true"])) .perception-config-page,
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .perception-config-page{padding-bottom:calc(var(--shell-pip-avoid-h,calc(var(--sp-8) + var(--sp-1))) + var(--sp-7));scroll-padding-bottom:calc(var(--shell-pip-avoid-h,calc(var(--sp-8) + var(--sp-1))) + var(--sp-7))}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-docked="true"]) .perception-config-page{padding-bottom:var(--sp-6);scroll-padding-bottom:var(--sp-6)}

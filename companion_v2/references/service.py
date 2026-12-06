@@ -23,7 +23,7 @@ from companion_v2.storage.runtime import StorageRuntime
 
 from .daily_outfit import DAILY_OUTFIT_IMAGE_PREFIX, load_daily_outfit_record
 from .models import (ContentDigest, ReferenceAsset, ReferenceKind, ReferenceRole,
-                     ReferenceSource, ReferenceState, WardrobeItem)
+                     ReferenceSource, ReferenceState, WardrobeItem, WardrobeSlot)
 from .repositories import ReferenceAssetRepository
 
 
@@ -232,9 +232,9 @@ class ReferenceAssetService:
 
     # --- wardrobe ----------------------------------------------------------------
 
-    def list_items(self, context, *, state=ReferenceState.ACTIVE, allow_disabled=False):
+    def list_items(self, context, *, state=ReferenceState.ACTIVE, allow_disabled=False, slot=None):
         self._admit(context, USE_ACTION, require_enabled=not allow_disabled)
-        return self.assets.list_items(self.owner(context), state=state)
+        return self.assets.list_items(self.owner(context), state=state, slot=slot)
 
     def get_item(self, context, item_id):
         self._admit(context, USE_ACTION)
@@ -242,14 +242,21 @@ class ReferenceAssetService:
         if item is None:
             raise TaskError("wardrobe_item_missing", "the wardrobe item is unavailable")
         return item
+
     @outcome
     def register_item(self, context, *, item_id, name, description="", tags=(), asset_id=None,
-                      source=ReferenceSource.OPERATOR):
+                      source=ReferenceSource.OPERATOR, slot=WardrobeSlot.WHOLE,
+                      style_tags=(), season_tags=(), last_worn_at=None, rotation_cooldown_days=0):
         now, _options = self._admit(context, WARDROBE_ACTION, require_enabled=False)
         item = WardrobeItem(item_id=item_id, name=name, description=description,
                             tags=tuple(sorted(tags)), asset_id=asset_id,
                             source=ReferenceSource(source), revision=1,
-                            created_at=now, updated_at=now)
+                            created_at=now, updated_at=now,
+                            slot=slot,
+                            style_tags=tuple(sorted(style_tags)),
+                            season_tags=tuple(sorted(season_tags)),
+                            last_worn_at=last_worn_at,
+                            rotation_cooldown_days=rotation_cooldown_days)
         return self.assets.put_item(self.owner(context), item, created_at=now)
 
     @outcome
@@ -349,11 +356,26 @@ class ReferenceAssetService:
         if not wardrobe_options["enabled"] or not wardrobe_options["prompt_enabled"]:
             return material
         items = self.assets.list_items(self.owner(context), limit=wardrobe_options["prompt_max_items"])
+        wardrobe_items = []
+        for item in items:
+            entry = {"id": item.item_id, "name": item.name, "slot": item.slot.value,
+                     "description": item.description, "tags": item.tags,
+                     "asset_id": item.asset_id if references_enabled else None}
+            if item.style_tags:
+                entry["style_tags"] = item.style_tags
+            if item.season_tags:
+                entry["season_tags"] = item.season_tags
+            wardrobe_items.append(entry)
         wardrobe = {"tendency": wardrobe_options["tendency"],
                     "image_prompt": wardrobe_options["image_prompt"],
-                    "items": tuple({"id": item.item_id, "name": item.name,
-                                    "description": item.description, "tags": item.tags,
-                                    "asset_id": item.asset_id if references_enabled else None} for item in items)}
+                    "items": tuple(wardrobe_items)}
+        outfits = self.assets.list_outfits(self.owner(context), limit=8)
+        if outfits:
+            wardrobe["outfits"] = tuple(
+                {"id": outfit.outfit_id, "name": outfit.name, "description": outfit.description[:200],
+                 "slots": outfit.slots_dict(), "weather_tags": outfit.weather_tags}
+                for outfit in outfits
+            )
         daily = None
         if reference_options["daily_outfit_enabled"]:
             selected = self.assets.daily_outfit_item(self.owner(context), local_date)
@@ -366,6 +388,7 @@ class ReferenceAssetService:
                         outfit_asset_id = linked.asset_id
                 daily = {"local_date": local_date, "rotation_days": reference_options["daily_outfit_rotation_days"],
                          "item_id": selected.item_id, "name": selected.name,
+                         "slot": selected.slot.value,
                          "description": selected.description, "tags": selected.tags,
                          "asset_id": outfit_asset_id}
         return {**material, "wardrobe": wardrobe, "daily_outfit": daily}

@@ -304,7 +304,7 @@ class PromptRequest:
     # Transport preference, fixed with the sealed reply; never model content.
     streaming: bool | None = None
     perception_options: tuple[bool, bool, bool] = (True, True, True)
-    streaming_mode: str = "buffered"
+    streaming_mode: str = "incremental"
     # The captured host persona survives a task-role reference substitution so
     # the native role guard still compares the host window, not the self page.
     role_guard_instruction: str | None = None

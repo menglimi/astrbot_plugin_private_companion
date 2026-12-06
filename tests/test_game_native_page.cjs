@@ -126,7 +126,7 @@ test("五子棋按实际黑白颜色绘制，用户执白也不反色，落子�
     assert.equal(scores[0].children[1].textContent, human === 1 ? "黑棋" : "白棋");
     assert.equal(scores[1].children[1].textContent, human === 1 ? "白棋" : "黑棋");
     const history = $("gameHistory").children[0].children.filter(child => child.tag === "span");
-    assert.equal(history[0].textContent, human === 2 ? "你" : "陪伴者");
+    assert.equal(history[0].textContent, human === 2 ? "你" : "伙伴");
     assert.equal(history[1].textContent, "第 2 行，第 3 列");
   }
 });
@@ -187,7 +187,7 @@ test("自由摆子单独取子，拖出棋盘取消，返回对弈提供对方�
   assert.equal(events.pointermove, undefined);
   game.state.turn = 2;
   click(byText($("boardToolbar"), "返回对弈"));
-  const reply = byText($("actionControls"), "让陪伴者接着下");
+  const reply = byText($("actionControls"), "让伙伴接着下");
   assert.equal(reply.disabled, false);
   click(reply); await flush();
   assert.deepEqual(JSON.parse(requests.find(request => request.options.method === "POST").options.body), {action: "reply"});
@@ -369,13 +369,15 @@ test("结束棋局标明最后一手和真实五子连线，可选择显示每�
 });
 
 test("已结束的棋局展示真实输赢，不再显示轮到谁或思考中", async () => {
-  for (const [outcome, label] of [["player", "你赢了"], ["bot", "陪伴者赢了"], ["draw", "本局平局"]]) {
+  for (const [outcome, label] of [["player", "你赢了"], ["bot", "伙伴赢了"], ["draw", "本局平局"]]) {
     const {$} = await render(boardGame("gomoku", 2, "finished", outcome));
     assert.equal($("roundState").textContent, "本局结束");
     assert.match($("gameSummary").textContent, new RegExp(label));
     assert.doesNotMatch($("gameSummary").textContent, /轮到|思考中/);
     assert.equal($("actionControls").children.length, 0);
     assert.equal($("pieceTray").hidden, true);
+    assert.equal($("resultBanner").hidden, false);
+    assert.match($("resultBanner").textContent, /再来一局/);
   }
 });
 
@@ -384,7 +386,7 @@ test("井字棋仍显示圈叉，并按棋子标记区分双方", async () => {
   const pieces = descendants($("gameBoard")).filter(node => node.dataset.pieceId);
   assert.equal(pieces[0].textContent, "×");
   assert.equal(pieces[1].textContent, "○");
-  assert.equal($("gameHistory").children[0].children[0].textContent, "陪伴者");
+  assert.equal($("gameHistory").children[0].children[0].textContent, "伙伴");
   assert.equal($("gameHistory").children[1].children[0].textContent, "你");
 });
 
@@ -480,7 +482,7 @@ test("海龟汤展示非空题目标题、完整渲染历史问答与提示正�
   assert.equal(exhausted.disabled, true);
 });
 
-test("你画我猜作画方可见题词与可绘画布，支持落笔同步、撤销、清空和让陪伴者猜", async () => {
+test("你画我猜作画方可见题词与可绘画布，支持落笔同步、撤销、清空和让伙伴猜", async () => {
   const drawerGame = {
     game_type: "draw_guess", status: "active", outcome: null, moves: [],
     state: {
@@ -502,7 +504,7 @@ test("你画我猜作画方可见题词与可绘画布，支持落笔同步、�
     },
   });
   const headings = descendants($("gameBoard")).filter(el => el.tag === "h2");
-  assert.equal(headings[0].textContent, "陪伴者的猜测");
+  assert.equal(headings[0].textContent, "伙伴的猜测");
   assert.equal(headings[0].className, "");
   assert.match($("gameBoard").textContent, /向日葵/);
   click(byText($("gameBoard"), "隐藏题词"));
@@ -521,7 +523,7 @@ test("你画我猜作画方可见题词与可绘画布，支持落笔同步、�
   assert.equal(posts[0].action, "strokes");
   assert.equal(posts[0].strokes.length, 1);
 
-  click(byText($("actionControls"), "让陪伴者猜"));
+  click(byText($("actionControls"), "让伙伴猜"));
   await flush();
   const afterGuess = requests.filter(r => r.options.method === "POST").map(r => JSON.parse(r.options.body));
   assert.equal(afterGuess[1].action, "bot_guess");

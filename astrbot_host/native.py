@@ -179,14 +179,10 @@ def _start_event_loop_lag_probe(interval=1.0):
 
 
 async def _read_session_settings(umo, version):
+    from .astrbot_compat import SessionOverridesCompat
     task = asyncio.current_task()
     try:
-        services = await sp.get_async(scope="umo", scope_id=umo, key="session_service_config", default={})
-        if services is None:
-            services = {}
-        if not isinstance(services, dict):
-            raise ValueError("native session settings are not an object")
-        services = dict(services)
+        services = await SessionOverridesCompat.read(umo, sp_client=sp)
         if version != _session_settings_versions.get(umo, 0):
             cached = _session_settings_cache.get(umo)
             return dict(cached[1]) if cached is not None else services
@@ -234,9 +230,10 @@ def _report_session_settings_refresh(umo, task):
 
 async def warm_session_settings():
     """Load saved native-window settings while the host is starting."""
+    from .astrbot_compat import SessionOverridesCompat
     versions = dict(_session_settings_versions)
     try:
-        rows = await sp.range_get_async(scope="umo", scope_id=None, key="session_service_config")
+        entries = await SessionOverridesCompat.warm_all(sp_client=sp)
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -245,12 +242,7 @@ async def warm_session_settings():
 
     expires_at = time.monotonic() + SESSION_SETTINGS_CACHE_SECONDS
     loaded = 0
-    for row in rows or ():
-        umo = getattr(row, "scope_id", None)
-        raw = getattr(row, "value", None)
-        services = raw.get("val") if isinstance(raw, dict) else None
-        if type(umo) is not str or not umo or not isinstance(services, dict):
-            continue
+    for umo, services in entries:
         if _session_settings_versions.get(umo, 0) != versions.get(umo, 0):
             continue
         _session_settings_cache[umo] = (expires_at, dict(services))
