@@ -20,6 +20,7 @@ from .response_diagnostics import ResponseDiagnostics
 
 MAX_TOOL_CATALOG = 64
 MAX_MODEL_OUTPUT_TOKENS = 65_536
+REASONING_POLICIES = ("inherit", "minimal", "off")
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES = b"0123456789abcdef"
 _STR_TYPE_SET = {str}
@@ -153,6 +154,7 @@ class ModelTaskProfile:
     replacement_scope: str = "all"
     prompt_sections: tuple[PromptSection, ...] = ()
     refusal_terms: str = DEFAULT_REFUSAL_TERMS_TEXT
+    reasoning_policy: str = "inherit"
 
     def __post_init__(self):
         for name in ("kind", "default_provider", "version"):
@@ -178,6 +180,8 @@ class ModelTaskProfile:
             raise ValueError("model timeout must be between 1 and 600 seconds")
         if self.replacement_scope not in ("all", "plugin", "conversation"):
             raise ValueError("replacement scope must name a supported task class")
+        if self.reasoning_policy not in REASONING_POLICIES:
+            raise ValueError("reasoning policy must be inherit, minimal, or off")
         if (any(not isinstance(section, PromptSection) for section in self.prompt_sections)
                 or len({section.key for section in self.prompt_sections}) != len(self.prompt_sections)
                 or any(section.key == "task_prompt" for section in self.prompt_sections)):
@@ -422,6 +426,11 @@ class ModelEnvelope:
     reply_prefix_ready: Callable[[ModelDraft], bool] | None = field(default=None, compare=False, repr=False)
     refusal_terms: tuple[str, ...] = ()
     image_history_budget: object | None = field(default=None, compare=False, repr=False)
+    # Ephemeral transport controls set by the gateway/router per dispatch;
+    # excluded from request digests and prompt content so cache prefixes stay intact.
+    provider_timeout_seconds: float | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    keepalive_streaming: bool | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    reasoning_policy: str = field(default="inherit", compare=False, repr=False, metadata={"encode": False})
 
 
 @dataclass(frozen=True)

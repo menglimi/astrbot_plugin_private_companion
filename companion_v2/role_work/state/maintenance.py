@@ -214,9 +214,11 @@ def _mood_instruction(*, enabled, axes, gate, reference, allowed, baseline, inte
         else "本轮不做情绪数值更新：保持上一轮各轴数值不变，只按当前材料更新 description。")
 
 
-def state_profile(provider, *, max_output_tokens=1024, timeout_seconds=STATE_PROVIDER_TIMEOUT_SECONDS):
+def state_profile(provider, *, max_output_tokens=1024, timeout_seconds=STATE_PROVIDER_TIMEOUT_SECONDS,
+                  reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider, "保持原人格，维护自己的生活状态。",
-                            max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds)
+                            max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+                            reasoning_policy=reasoning_policy)
 
 
 def state_output_budget(configured, providers):

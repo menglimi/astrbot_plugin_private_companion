@@ -19,11 +19,16 @@ from .models import RoleActivityState as State
 
 READ_KIND = "role.reading.consume"
 READ_ACTION = "role.reading.record"
+READING_BUDGET_SECONDS = 180
+READING_MARGIN_SECONDS = 30
+READING_PROVIDER_TIMEOUT_SECONDS = READING_BUDGET_SECONDS - READING_MARGIN_SECONDS
 
 
-def reading_profile(provider, *, max_output_tokens=1024):
+def reading_profile(provider, *, max_output_tokens=1024,
+                    timeout_seconds=READING_PROVIDER_TIMEOUT_SECONDS):
     return ModelTaskProfile(READ_KIND, Lane.BACKGROUND, provider,
-        "保持原人格，阅读本次实际提供的原文片段。", max_output_tokens=max_output_tokens)
+        "保持原人格，阅读本次实际提供的原文片段。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds)
 
 
 @dataclass(frozen=True)
@@ -44,7 +49,7 @@ class RoleReader:
         self.registrations = (TaskRegistration(TaskDefinition(READ_KIND, "role.reading", READ_ACTION,
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL,
             binding=ProviderBinding("role.reading", "local", "1", "reader-1"),
-            max_attempts=1, timeout_seconds=180, concurrency=1), self.validate),)
+            max_attempts=1, timeout_seconds=READING_BUDGET_SECONDS, concurrency=1), self.validate),)
 
     def attach(self, gateway, completion, *, require_running, waiting=None, calendar=None):
         self.gateway, self.tasks, self.completion = gateway, gateway.tasks, completion
@@ -104,7 +109,7 @@ class RoleReader:
             invocation = asyncio.current_task()
             self._invocations.add(invocation)
             try:
-                deadline = now + timedelta(seconds=180)
+                deadline = now + timedelta(seconds=READING_BUDGET_SECONDS)
                 if window is not None:
                     deadline = min(deadline, datetime.fromisoformat(window["end"]))
                 require(self.tasks.submit(TaskSpec(task_id, context, READ_KIND, digest(job),

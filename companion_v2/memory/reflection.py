@@ -39,6 +39,9 @@ KIND = "memory.reflect"
 # same material and truncates again. Extraction must not inherit the reply cap.
 REFLECTION_MIN_OUTPUT_TOKENS = 8192
 MAX_AUTO_REPAIRS = 2
+REFLECTION_BUDGET_SECONDS = 180
+REFLECTION_MARGIN_SECONDS = 30
+REFLECTION_PROVIDER_TIMEOUT_SECONDS = REFLECTION_BUDGET_SECONDS - REFLECTION_MARGIN_SECONDS
 
 
 def reflection_output_tokens(configured):
@@ -50,9 +53,13 @@ def reflection_output_tokens(configured):
     return max(REFLECTION_MIN_OUTPUT_TOKENS, configured)
 
 
-def reflection_profile(provider, *, max_output_tokens=4096):
+def reflection_profile(provider, *, max_output_tokens=4096,
+                       timeout_seconds=REFLECTION_PROVIDER_TIMEOUT_SECONDS,
+                       reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
-        "按原人格整理已授权资料，有来源地更新认识，允许不修改。", max_output_tokens=max_output_tokens)
+        "按原人格整理已授权资料，有来源地更新认识，允许不修改。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 class MemoryReflection:

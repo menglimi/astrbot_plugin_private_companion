@@ -55,6 +55,9 @@ MIN_EVIDENCE = 2
 # Back off for hours instead of burning a full request every five minutes.
 OUTPUT_FAILURE_RETRY_SECONDS = 6 * 3600
 TRANSIENT_FAILURE_RETRY_SECONDS = 5 * 60
+SELF_REVIEW_BUDGET_SECONDS = 180
+SELF_REVIEW_MARGIN_SECONDS = 30
+SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS = SELF_REVIEW_BUDGET_SECONDS - SELF_REVIEW_MARGIN_SECONDS
 
 
 def retry_delay(code):
@@ -76,10 +79,13 @@ PROMPT = (
 )
 
 
-def self_review_profile(provider, *, max_output_tokens=1024):
+def self_review_profile(provider, *, max_output_tokens=1024,
+                        timeout_seconds=SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS,
+                        reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "依据角色自己的近期行为证据，提出待审阅的自我复盘指导候选。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def parse_output(raw, *, allowed_evidence, now, allowed_signal_ids=None):
@@ -109,7 +115,7 @@ class SelfReviewService:
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.self_review.read",
             Lane.BACKGROUND, side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "review-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=SELF_REVIEW_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -203,7 +209,7 @@ class SelfReviewService:
             self.pending[identifier] = {**job, "request_key": request_key}
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
-                    job["at"], job["at"] + timedelta(minutes=3))))
+                    job["at"], job["at"] + timedelta(seconds=SELF_REVIEW_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise

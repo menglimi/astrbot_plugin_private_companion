@@ -81,7 +81,15 @@ from .reminder_events import reminder_voice_marker
 
 CONTACT_KIND = "proactive.compose"
 PLAN_KIND = "proactive.plan"
+CONTACT_BUDGET_SECONDS = 180
+CONTACT_MARGIN_SECONDS = 30
+CONTACT_PROVIDER_TIMEOUT_SECONDS = CONTACT_BUDGET_SECONDS - CONTACT_MARGIN_SECONDS
+PLAN_BUDGET_SECONDS = 90
+PLAN_MARGIN_SECONDS = 15
+PLAN_PROVIDER_TIMEOUT_SECONDS = PLAN_BUDGET_SECONDS - PLAN_MARGIN_SECONDS
 JUDGE_TIMEOUT_SECONDS = 90
+JUDGE_MARGIN_SECONDS = 15
+JUDGE_PROVIDER_TIMEOUT_SECONDS = JUDGE_TIMEOUT_SECONDS - JUDGE_MARGIN_SECONDS
 # A manual diagnostic composes on the same single background lane as automatic
 # contact work. Wait for a free slot instead of reporting the collision as an
 # admission denial; the bound keeps the operator's test from hanging on a long
@@ -195,16 +203,21 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
     return result or None
 
 
-def contact_profile(provider, *, max_output_tokens=1024):
+def contact_profile(provider, *, max_output_tokens=1024,
+                    timeout_seconds=CONTACT_PROVIDER_TIMEOUT_SECONDS):
     return ModelTaskProfile(CONTACT_KIND, Lane.BACKGROUND, provider,
         "保持原人格；按本轮生成方式和真实来源组织主动联系。",
-        max_output_tokens=max_output_tokens, prompt_sections=prompt_sections())
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        prompt_sections=prompt_sections())
 
 
-def plan_profile(provider, *, max_output_tokens=1024):
+def plan_profile(provider, *, max_output_tokens=1024,
+                 timeout_seconds=PLAN_PROVIDER_TIMEOUT_SECONDS,
+                 reasoning_policy="off"):
     return ModelTaskProfile(PLAN_KIND, Lane.BACKGROUND, provider,
         "只规划主动联系的时机与新回合切口，不写用户可见正文。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def _push_scope(kind):
@@ -218,7 +231,9 @@ def _push_scope(kind):
     return value if value in ("private", "group") else "unknown"
 
 
-def persona_judge_profile(provider, *, max_output_tokens=260):
+def persona_judge_profile(provider, *, max_output_tokens=260,
+                          timeout_seconds=JUDGE_PROVIDER_TIMEOUT_SECONDS,
+                          reasoning_policy="off"):
     """The post-draft persona judgement, as its own registered background task.
 
     The host registers this profile next to the contact profile; without it the
@@ -226,7 +241,9 @@ def persona_judge_profile(provider, *, max_output_tokens=260):
     of sending it unjudged.
     """
     return ModelTaskProfile(JUDGE_KIND, Lane.BACKGROUND, provider,
-        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。", max_output_tokens=max_output_tokens)
+        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def _segmentation_policy(settings):
@@ -387,9 +404,9 @@ class ProactiveContacts:
         self.gateway = self.runner = self.plan_runner = self.generation = self.judge_runner = None
         self.registrations = (TaskRegistration(TaskDefinition(CONTACT_KIND, GROUP, GROUP, Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(GROUP, "local", "1", "contact-worker-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=2), self.validate),
+            timeout_seconds=CONTACT_BUDGET_SECONDS, max_attempts=1, concurrency=2), self.validate),
             TaskRegistration(TaskDefinition(PLAN_KIND, GROUP, GROUP, Lane.BACKGROUND,
-                side_effect=SideEffect.NONE, timeout_seconds=90, max_attempts=1, concurrency=2),
+                side_effect=SideEffect.NONE, timeout_seconds=PLAN_BUDGET_SECONDS, max_attempts=1, concurrency=2),
                 self.validate_plan),
             TaskRegistration(TaskDefinition(JUDGE_KIND, GROUP, GROUP, Lane.BACKGROUND,
                 side_effect=SideEffect.LOCAL, binding=ProviderBinding(GROUP, "local", "1", "contact-judge-1"),

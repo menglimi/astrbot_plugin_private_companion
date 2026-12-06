@@ -7,6 +7,7 @@ incremental content is offered only to the reply owner's structured decoder.
 
 from contextlib import aclosing
 from inspect import isawaitable, Parameter, signature
+from time import perf_counter
 from types import SimpleNamespace
 
 from .native import native_id
@@ -23,6 +24,8 @@ class StreamTranscript:
         self.calls = {}
         self.chars = 0
         self.chunks = 0
+        self.first_chunk_ms = None
+        self._started_at = None
         self.usage_receipt = None
         self.refusal = False
         self.on_content = on_content
@@ -39,6 +42,8 @@ class StreamTranscript:
 
     def observe(self, chunk):
         self.chunks += 1
+        if self.first_chunk_ms is None and self._started_at is not None:
+            self.first_chunk_ms = round((perf_counter() - self._started_at) * 1000, 1)
         if self.chunks > 262144:
             raise ValueError("stream has too many chunks")
         identifier = native_id(chunk.id)
@@ -144,6 +149,7 @@ class StreamTranscript:
 
     async def query(self, native, payload, tools):
         native.client = self.client_view()
+        self._started_at = perf_counter()
         final = None
         try:
             async with aclosing(native._query_stream(payload, tools, request_max_retries=1)) as responses:
@@ -175,6 +181,8 @@ class NativeStreamAccumulator:
         self.on_content = on_content
         self.chunks = 0
         self.chars = 0
+        self.first_chunk_ms = None
+        self._started_at = None
         self.emitted = False
         self.usage_receipt = None
 
@@ -265,6 +273,7 @@ class NativeStreamAccumulator:
         raise NotImplementedError("provider has no streaming transport")
 
     async def query(self, native, payload, tools, *, fallback_contexts=None, compat=False):
+        self._started_at = perf_counter()
         stream = await self._open_stream(
             native, payload, tools, fallback_contexts=fallback_contexts, compat=compat,
         )
@@ -279,6 +288,8 @@ class NativeStreamAccumulator:
             async for item in responses:
                 self.emitted = True
                 self.chunks += 1
+                if self.first_chunk_ms is None and self._started_at is not None:
+                    self.first_chunk_ms = round((perf_counter() - self._started_at) * 1000, 1)
                 if self.chunks > 262144:
                     raise ValueError("stream has too many chunks")
                 item_id = getattr(item, "id", None)

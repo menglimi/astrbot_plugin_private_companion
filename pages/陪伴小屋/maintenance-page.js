@@ -221,8 +221,30 @@ window.CompanionMaintenancePage = (() => {
     native_response_parse_failed: "响应解析失败", provider_recheck_failed: "Provider 状态复核失败",
     role_recheck_failed: "角色状态复核失败", response_contract_rejected: "响应未通过合同校验",
     adapter_failed: "适配器异常", provider_wait_interrupted: "Provider 等待被中断",
+    provider_wait_timed_out: "等待超时", provider_refused: "模型拒答",
     request_recheck_failed: "请求状态复核失败", runtime_interrupted: "运行时中断",
   })[value] || "调用异常";
+  function failureBadgeText(row) {
+    const code = row?.failure;
+    if (!code) return "";
+    const diag = row.response_diagnostics;
+    if (code === "provider_wait_timed_out") {
+      const match = typeof diag?.error_code === "string" ? /^timeout_(\d+)s$/.exec(diag.error_code) : null;
+      return match ? "等待超时 " + match[1] + "s" : "等待超时";
+    }
+    if (code === "provider_request_failed" && Number.isInteger(diag?.status_code)) {
+      return "中转 HTTP " + number(diag.status_code);
+    }
+    if (code === "response_contract_rejected") {
+      return "JSON 格式异常";
+    }
+    if (code === "native_response_parse_failed") {
+      const emptyOutput = diag?.error_type === "EmptyModelOutputError"
+        || (Boolean(diag?.completion_present) && (!diag.raw || diag.raw.chars === 0) && (!diag.parsed || diag.parsed.chars === 0));
+      if (emptyOutput) return "响应为空";
+    }
+    return failureName(code);
+  }
   const tokenSources = [
     ["companion", "角色总用量", "已连接"],
     ["conversation", "对话合计", "已连接"],
@@ -2064,7 +2086,7 @@ window.CompanionMaintenancePage = (() => {
     if (state.callFilter === "cache-low") rows = rows.filter(row => row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20);
     if (state.callQuery) {
       const query = state.callQuery.trim().toLocaleLowerCase();
-      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + String(row.failure || "") + " " + String(row.at || ""))
+      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + failureBadgeText(row) + " " + String(row.failure || "") + " " + String(row.at || ""))
         .toLocaleLowerCase().includes(query));
     }
     if (state.selectedHour) rows = rows.filter(row => String(row.at || "").slice(0, 13) === state.selectedHour);
@@ -2083,7 +2105,7 @@ window.CompanionMaintenancePage = (() => {
       const cache = row.cached_input_tokens != null && row.input_tokens != null
         ? "缓存命中 " + number(row.cached_input_tokens) + " · " + (row.cache_hit_rate == null ? "无可计算比例" : row.cache_hit_rate + "%")
         : row.cache_creation_tokens != null ? "缓存写入 " + number(row.cache_creation_tokens) + " · 命中字段不完整" : "Provider 未报告缓存用量";
-      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureName(row.failure)) + "</span>" : "";
+      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureBadgeText(row)) + "</span>" : "";
       const diagnostic = row.response_diagnostics;
       const states = {not_received: "未收到完整响应", raw_observed: "原始响应已取得", native_parsed: "宿主已解析",
         native_rejected: "宿主解析失败", stream_rejected: "流式校验失败", contract_rejected: "回复格式校验失败",
@@ -2402,7 +2424,7 @@ window.CompanionMaintenancePage = (() => {
     const events = [];
     for (const row of recentRows(data)) {
       const rowCategory = row.kind === "conversation.reply" ? "model" : "tasks";
-      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureName(row.failure), row});
+      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureBadgeText(row), row});
       else if (row.state === "unknown" || row.tokens == null) events.push({severity: "warn", category: rowCategory, title: "用量或结果未确认", row});
       else if (["reserved", "dispatched"].includes(row.state)) events.push({severity: "warn", category: rowCategory, title: "调用尚未收束", row});
       if (row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20) {
@@ -4090,7 +4112,8 @@ window.CompanionMaintenancePage = (() => {
         queued: "排队中", running: "执行中", succeeded: "完成", failed: "失败", skipped: "跳过", unknown: "结果未知", started: "执行中", returned: "已返回",
       };
       const callFailureLabels = {
-        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "Provider 等待超时",
+        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "等待超时",
+        provider_refused: "模型拒答",
         native_response_parse_failed: "宿主响应解析失败", response_contract_rejected: "响应校验未通过",
         request_preparation_failed: "请求准备失败", provider_recheck_failed: "Provider 状态复核失败",
         role_recheck_failed: "角色状态复核失败", provider_wait_interrupted: "Provider 等待中断",

@@ -2,7 +2,13 @@
 
 from http import HTTPStatus
 
-from httpx import ConnectError, ConnectTimeout, PoolTimeout, UnsupportedProtocol
+from httpx import ConnectError, ConnectTimeout, PoolTimeout, Timeout, UnsupportedProtocol
+
+
+def build_provider_timeout(seconds: float) -> Timeout:
+    """Build a bounded per-call httpx.Timeout without importing httpx in provider.py."""
+    bounded = max(1.0, min(600.0, float(seconds)))
+    return Timeout(bounded, connect=min(10.0, bounded))
 
 
 def definitely_not_sent(error):
@@ -22,6 +28,15 @@ def definitely_not_sent(error):
 
 _HTTP_REJECTION_STATUSES = frozenset({400, 401, 403, 404, 405, 415, 422})
 TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504})
+TRANSIENT_TRANSPORT_ERROR_TYPES = frozenset({
+    "ReadTimeout", "WriteTimeout", "APITimeoutError",
+    "APIConnectionError", "RemoteProtocolError",
+})
+
+
+def transient_transport_error_type(error_type) -> bool:
+    """Return True for read/write timeouts or dropped sockets without completion."""
+    return type(error_type) is str and error_type in TRANSIENT_TRANSPORT_ERROR_TYPES
 
 
 def transient_upstream_fallback_status(status_code) -> bool:

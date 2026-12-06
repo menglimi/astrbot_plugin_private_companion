@@ -47,12 +47,18 @@ logger = logging.getLogger(__name__)
 
 KIND = "calendar.plan"
 OWNER = "calendar.planning"
+PLANNING_BUDGET_SECONDS = 180
+PLANNING_MARGIN_SECONDS = 30
+PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SECONDS
 
 
-def planning_profile(provider, *, max_output_tokens=4096):
+def planning_profile(provider, *, max_output_tokens=4096,
+                     timeout_seconds=PLANNING_PROVIDER_TIMEOUT_SECONDS,
+                     reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "沿原人格安排自己的生活；保留长期目标、当天小步和未完成事项，计划不是完成记录。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 class CalendarPlanning:
@@ -67,7 +73,7 @@ class CalendarPlanning:
         self.legacy_contexts = {}
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "calendar.write", Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "planning-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=PLANNING_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -348,7 +354,7 @@ class CalendarPlanning:
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
-                    job["at"], min(job["end"], job["at"] + timedelta(minutes=3)))))
+                    job["at"], min(job["end"], job["at"] + timedelta(seconds=PLANNING_BUDGET_SECONDS)))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise

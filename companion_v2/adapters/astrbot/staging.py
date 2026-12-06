@@ -249,6 +249,7 @@ class AstrBotStagingSession:
                  weather_alert_port=None, balance_port=None, news_port=None, solar_term_port=None, qzone_transport=None, additional_providers=(), fallback_provider_id="", replacement_rules="[]",
                  fallback_on_refusal=False, review_only=False, profile_field_shapes=None,
                  bootstrap_receipt_validated=False, default_provider_resolver=None,
+                 default_fallback_resolver=None, reasoning_policy_resolver=None,
                  relay_tool_port_factory=None, search_port_factory=None,
                  external_memory_reader=None):
         if runtime.installation_id != profile.target.scope.installation_id:
@@ -380,6 +381,8 @@ class AstrBotStagingSession:
             profiles=profiles, providers=tuple(model.local_provider() for model in self.models), budget=profile.budget,
             budget_soft=profile.budget_soft,
             default_provider_resolver=default_provider_resolver,
+            default_fallback_resolver=default_fallback_resolver,
+            reasoning_policy_resolver=reasoning_policy_resolver,
             sender=sender, policy=profile.policy, limits=profile.limits, now=now,
             tool_port=tool_port, segmentation=profile.segmentation, voice_policy=voice_policy,
             configuration_store=configuration_store,
@@ -437,8 +440,9 @@ class AstrBotStagingSession:
         policy = {key: policy[key] for key in shapes.get("policy", policy)}
         segmentation = {key: segmentation[key] for key in shapes.get("segmentation", segmentation)}
         legacy_model = asdict(replace(self.model_profile, default_fallback="", replacement_rules="[]"))
-        for name in ("replacement_rules", "fallback_on_refusal", "timeout_seconds", "replacement_scope", "prompt_sections"):
-            legacy_model.pop(name)
+        for name in ("replacement_rules", "fallback_on_refusal", "timeout_seconds", "replacement_scope",
+                     "prompt_sections", "reasoning_policy"):
+            legacy_model.pop(name, None)
         self._legacy_profile_hash = digest({"target": target.key, "host": profile.runtime_identity.host_id,
             "ecosystem": profile.runtime_identity.ecosystem_id, "persona": profile.persona,
             "model": binding, "model_profile": legacy_model, "tariff": profile.tariff,
