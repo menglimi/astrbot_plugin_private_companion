@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 import json
+import logging
 
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial, PromptRequest,
     SealedForegroundContext)
@@ -24,7 +25,14 @@ from companion_v2.execution.service import outcome
 from companion_v2.expression import feedback as expression_feedback
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.memory.activity_receipts import RoleReceiptReader
+from companion_v2.model_gateway.failures import (
+    ConfigErrorBackoff,
+    is_permanent_model_config_error,
+    routing_change_signature,
+)
 from companion_v2.model_gateway.models import ModelTaskProfile
+
+logger = logging.getLogger(__name__)
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 
@@ -54,6 +62,7 @@ MIN_EVIDENCE = 2
 # few minutes later: the same model with the same prompt returns the same shape.
 # Back off for hours instead of burning a full request every five minutes.
 OUTPUT_FAILURE_RETRY_SECONDS = 6 * 3600
+CONFIG_FAILURE_RETRY_SECONDS = 3600
 TRANSIENT_FAILURE_RETRY_SECONDS = 5 * 60
 SELF_REVIEW_BUDGET_SECONDS = 180
 SELF_REVIEW_MARGIN_SECONDS = 30
@@ -62,9 +71,11 @@ SELF_REVIEW_PROVIDER_TIMEOUT_SECONDS = SELF_REVIEW_BUDGET_SECONDS - SELF_REVIEW_
 
 def retry_delay(code):
     """Seconds to wait before retrying one failed self-review run."""
-    return (OUTPUT_FAILURE_RETRY_SECONDS
-            if code in {"self_review_output_invalid", "self_review_material_changed"}
-            else TRANSIENT_FAILURE_RETRY_SECONDS)
+    if code in {"self_review_output_invalid", "self_review_material_changed"}:
+        return OUTPUT_FAILURE_RETRY_SECONDS
+    if is_permanent_model_config_error(code):
+        return CONFIG_FAILURE_RETRY_SECONDS
+    return TRANSIENT_FAILURE_RETRY_SECONDS
 
 
 def failure_code(value):
@@ -111,6 +122,7 @@ class SelfReviewService:
         self.window_hours = window_hours
         self.pending, self.committed, self.workers, self.results = {}, set(), {}, {}
         self.next_checks = {}
+        self._config_backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
         self.cursor = 0
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.self_review.read",
@@ -437,9 +449,29 @@ class SelfReviewService:
                 if context.key in self.next_checks else None,
         }
 
+    def _routing_signature(self):
+        return routing_change_signature(getattr(self, "app", None))
+
+    def _record_config_backoff(self, key, at, code):
+        retry_at, should_log = self._config_backoff.record_failure(
+            key,
+            at,
+            code=code,
+            task_kind=KIND,
+            signature=self._routing_signature(),
+        )
+        self.next_checks[key] = retry_at
+        if should_log:
+            logger.warning(
+                "[CompanionV2] 每日自省因模型配置失效已退避 key=%s code=%s next_retry_at=%s"
+                "（请在陪伴小屋模型页更换为有效模型，保存后立即恢复）",
+                str(key)[:16], code, stamp(retry_at),
+            )
+
     def advance(self):
         if self.closed:
             return
+        now = self.tasks.now()
         for key, worker in tuple(self.workers.items()):
             if worker.done():
                 del self.workers[key]
@@ -448,17 +480,29 @@ class SelfReviewService:
                     if error:
                         code = failure_code(error)
                         self.results[key] = {"state": "failed", "code": code}
-                        self.next_checks[key] = self.tasks.now() + timedelta(seconds=retry_delay(code))
+                        if is_permanent_model_config_error(error):
+                            self._record_config_backoff(key, now, code)
+                        else:
+                            self.next_checks[key] = now + timedelta(seconds=retry_delay(code))
+                    else:
+                        result_payload = self.results.get(key)
+                        if isinstance(result_payload, dict) and is_permanent_model_config_error(result_payload):
+                            self._record_config_backoff(key, now, str(result_payload.get("code") or ""))
+                        else:
+                            self._config_backoff.record_success(key)
         if self.workers or KIND not in self.gateway.router.profiles:
             return
         bindings = tuple(self.app.state_maintenance.bindings.values())
         if not bindings:
             self.next_checks.clear()
             return
+        current_sig = self._routing_signature()
         for _ in range(min(16, len(bindings))):
             context, instruction, _ = bindings[self.cursor % len(bindings)]
             self.cursor += 1
             at = self.tasks.now()
+            if self._config_backoff.detect_recovery(context.key, signature=current_sig):
+                self.next_checks.pop(context.key, None)
             if context.scope.kind is not ScopeKind.PRIVATE or self.next_checks.get(context.key, at) > at:
                 continue
             self.next_checks[context.key] = at + timedelta(seconds=30)
@@ -477,6 +521,8 @@ class SelfReviewService:
             except TaskError as error:
                 self.results[context.key] = {"state": "blocked", "code": error.code}
                 self._record_failure(context, "blocked", error.code, at)
+                if is_permanent_model_config_error(error):
+                    self._record_config_backoff(context.key, at, error.code)
 
     def cancel_running(self):
         for worker in self.workers.values():

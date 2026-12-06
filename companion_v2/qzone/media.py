@@ -406,6 +406,37 @@ def _is_compatible_chat_entry(entry: dict, source: dict | None = None) -> tuple[
     return True, explicitly_vision
 
 
+_HOST_VISION_LOCK = threading.RLock()
+_HOST_VISION_RESOLVER = None
+
+
+def register_host_vision_resolver(resolver) -> None:
+    """Register a host-supplied callback factory returning a live vision callable."""
+    global _HOST_VISION_RESOLVER
+    with _HOST_VISION_LOCK:
+        _HOST_VISION_RESOLVER = resolver
+
+
+def clear_host_vision_resolver() -> None:
+    """Clear any registered host vision resolver (used in teardown/tests)."""
+    global _HOST_VISION_RESOLVER
+    with _HOST_VISION_LOCK:
+        _HOST_VISION_RESOLVER = None
+
+
+def _resolve_host_vision_callback():
+    with _HOST_VISION_LOCK:
+        resolver = _HOST_VISION_RESOLVER
+    if not callable(resolver):
+        return None
+    try:
+        cb = resolver()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[Qzone] host vision resolver unavailable: %s", type(exc).__name__)
+        return None
+    return cb if callable(cb) else None
+
+
 def _vision_credentials():
     """Read env overrides, else resolve a vision-capable provider from AstrBot cmd_config.json."""
     env_base = _normalize_api_base(os.environ.get("COMPANION_QZONE_VISION_BASE", ""))
@@ -590,6 +621,11 @@ def describe_image(
         if isinstance(cached, str) and cached:
             return cached
 
+    if vision_callback is None and credentials is None:
+        host_cb = _resolve_host_vision_callback()
+        if host_cb is not None:
+            vision_callback = host_cb
+
     if vision_callback is None:
         resolved_credentials = credentials if credentials is not None else _vision_credentials()
         if not resolved_credentials:
@@ -645,6 +681,11 @@ async def describe_image_async(
         cached = _MEDIA_CACHE.get(content_key)
         if isinstance(cached, str) and cached:
             return cached
+
+    if vision_callback is None and credentials is None:
+        host_callback = _resolve_host_vision_callback()
+        if host_callback is not None:
+            vision_callback = host_callback
 
     if vision_callback is None:
         return await asyncio.to_thread(

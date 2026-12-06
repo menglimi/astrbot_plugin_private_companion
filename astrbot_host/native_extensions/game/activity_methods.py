@@ -250,12 +250,9 @@ class GameActivityMethods:
 
     @staticmethod
     def _game_image_capable(provider: Any) -> bool:
-        config = getattr(provider, 'provider_config', None) or getattr(provider, 'config', None) or {}
-        modalities = config.get('modalities') if isinstance(config, dict) else getattr(config, 'modalities', None)
-        if isinstance(modalities, (list, tuple, set)):
-            normalized = {str(item or '').strip().lower() for item in modalities}
-            return 'image' in normalized or 'vision' in normalized
-        return True
+        from astrbot_host.live_provider_catalog import provider_supports_modality
+
+        return provider_supports_modality(provider, 'image')
 
     def _task_vision_provider_for_user(self, user_id: str) -> Any | None:
         """Follow the panel's screen-interpretation route for the given user."""
@@ -268,15 +265,26 @@ class GameActivityMethods:
             route = resolver(cleaned_user, 'screen.interpretation') or {}
         except Exception:
             return None
-        getter = getattr(self.context, 'get_provider_by_id', None)
-        if not callable(getter):
-            return None
-        for key in ('provider', 'fallback'):
-            provider_id = str(route.get(key) or '').strip()
-            if not provider_id:
-                continue
+        from astrbot_host.live_provider_catalog import get_live_provider
+        raw_ids: list[str] = []
+        primary_id = str(route.get('provider') or '').strip()
+        if primary_id:
+            raw_ids.append(primary_id)
+        fallbacks_seq = route.get('fallbacks')
+        if isinstance(fallbacks_seq, (list, tuple)):
+            for item in fallbacks_seq:
+                cleaned = str(item or '').strip()
+                if cleaned:
+                    raw_ids.append(cleaned)
+        fallback_raw = str(route.get('fallback') or '').strip()
+        if fallback_raw:
+            for part in fallback_raw.replace('，', ',').replace(';', ',').replace('；', ',').replace('\n', ',').split(','):
+                cleaned = part.strip()
+                if cleaned:
+                    raw_ids.append(cleaned)
+        for provider_id in dict.fromkeys(raw_ids):
             try:
-                provider = getter(provider_id)
+                provider = get_live_provider(self.context, provider_id, kind='text')
             except Exception:
                 continue
             if (provider is not None and callable(getattr(provider, 'text_chat', None))
@@ -290,13 +298,27 @@ class GameActivityMethods:
         return self._task_vision_provider_for_user(user_id)
 
     def _resolve_vision_provider(self, *, user_id: str = '', session_id: str = '') -> Any | None:
+        from astrbot_host.live_provider_catalog import (
+            get_live_provider,
+            list_live_text_providers,
+            provider_supports_modality,
+        )
         provider = self._task_vision_provider_for_user(user_id)
+        stale_configured = False
         if provider is None and self.draw_guess_vision_provider_id:
-            getter = getattr(self.context, 'get_provider_by_id', None)
-            if callable(getter):
-                provider = getter(self.draw_guess_vision_provider_id)
+            provider = get_live_provider(self.context, self.draw_guess_vision_provider_id, kind='text')
             if provider is None:
-                raise RuntimeError('你画我猜配置的视觉模型 Provider 不存在')
+                stale_configured = True
+                warned = getattr(self, '_game_stale_vision_warned', None)
+                if not isinstance(warned, set):
+                    warned = set()
+                    self._game_stale_vision_warned = warned
+                if self.draw_guess_vision_provider_id not in warned:
+                    warned.add(self.draw_guess_vision_provider_id)
+                    logger.warning(
+                        '[GameCompanion] 你画我猜配置的视觉模型 Provider 已不存在或停用，尝试平滑回退 live 视觉模型: id=%s',
+                        self.draw_guess_vision_provider_id,
+                    )
         if provider is None and hasattr(self, 'context') and self.context is not None:
             using_getter = getattr(self.context, 'get_using_provider', None)
             if callable(using_getter):
@@ -309,6 +331,15 @@ class GameActivityMethods:
                 if (candidate is not None and callable(getattr(candidate, 'text_chat', None))
                         and self._game_image_capable(candidate)):
                     provider = candidate
+        if provider is None and hasattr(self, 'context') and self.context is not None:
+            for candidate in list_live_text_providers(self.context):
+                if (callable(getattr(candidate, 'text_chat', None))
+                        and provider_supports_modality(candidate, 'image')
+                        and self._game_image_capable(candidate)):
+                    provider = candidate
+                    break
+        if provider is None and stale_configured:
+            raise RuntimeError('你画我猜配置的视觉模型 Provider 不存在，且未找到可用的在线视觉模型')
         return provider
 
     def _resolve_native_text_provider(self, session_id: str = '') -> Any | None:

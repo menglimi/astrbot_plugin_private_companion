@@ -13,6 +13,7 @@ import asyncio
 import base64
 from datetime import timedelta
 import json
+import logging
 
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial,
                                                   PromptRequest, SealedForegroundContext)
@@ -27,7 +28,10 @@ from companion_v2.storage.image_payloads import load_image
 
 from .models import CapturedImage, ImageDescriptor, PromptImage
 from .review import (DEFAULTS, MODES, SENSITIVITIES, GroupImageReview, check_verdict, decide, merge_answers,
-                     parse_answer, review_prompt, verdict_document)
+                     parse_answer, review_prompt, sanitize_review_provider, verdict_document)
+
+logger = logging.getLogger(__name__)
+_WARNED_INVALID_REVIEW_PROVIDERS: set[tuple[str, str]] = set()
 
 
 KIND = "conversation.image_review"
@@ -286,7 +290,26 @@ class GroupImageReviewService:
         run.validate()
         answers, providers, reason = [], [], None
         try:
-            primary, secondary = self.review.providers(context)
+            raw_primary, raw_secondary = self.review.providers(context)
+            router = getattr(self.gateway, "router", None)
+            primary, primary_reason = sanitize_review_provider(raw_primary, router)
+            if primary_reason is not None:
+                warn_key = ("review_provider", raw_primary)
+                if warn_key not in _WARNED_INVALID_REVIEW_PROVIDERS:
+                    _WARNED_INVALID_REVIEW_PROVIDERS.add(warn_key)
+                    logger.warning(
+                        "[CompanionV2] 群图审核 review_provider=%r 无效或已失效 (%s)，自动回退至功能模型槽位 conversation.image_review",
+                        raw_primary, primary_reason,
+                    )
+            secondary, secondary_reason = sanitize_review_provider(raw_secondary, router)
+            if secondary_reason is not None:
+                warn_key = ("review_dual_provider", raw_secondary)
+                if warn_key not in _WARNED_INVALID_REVIEW_PROVIDERS:
+                    _WARNED_INVALID_REVIEW_PROVIDERS.add(warn_key)
+                    logger.warning(
+                        "[CompanionV2] 群图审核 review_dual_provider=%r 无效或已失效 (%s)，已忽略该失效覆写",
+                        raw_secondary, secondary_reason,
+                    )
             wanted = (primary,) if mode == "single" or not secondary else (primary, secondary)
             if mode == "dual" and not secondary:
                 reason = "没有配置第二审核模型，不能取得双模型结论"

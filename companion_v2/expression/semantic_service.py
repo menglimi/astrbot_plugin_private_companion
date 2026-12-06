@@ -97,6 +97,8 @@ class SemanticService:
         self._reaction_collection_cooldown_until = 0.0
         self._reaction_collection_last_error_code = ""
         self._reaction_collection_last_error_detail = ""
+        self._provider_circuit_log_ts = {}
+        self._local_provider_circuit = None
         self._reaction_catalog_ready = set()
         self._reaction_promoted_windows = set()
         self.prepared = set()
@@ -624,9 +626,145 @@ class SemanticService:
             self._reaction_collection_last_error_detail or "<none>",
         )
 
+    def _background_circuit(self):
+        """Return the single shared BackgroundProviderCircuitBreaker (gateway-owned when attached)."""
+        from companion_v2.model_gateway.background_circuit import BackgroundProviderCircuitBreaker
+
+        app = getattr(self, "app", None)
+        gateway = getattr(app, "gateway", None)
+        shared = getattr(gateway, "background_circuit", None)
+        if isinstance(shared, BackgroundProviderCircuitBreaker):
+            return shared
+        local = getattr(self, "_local_provider_circuit", None)
+        if not isinstance(local, BackgroundProviderCircuitBreaker):
+            local = BackgroundProviderCircuitBreaker(
+                failure_threshold=REACTION_COLLECTION_CIRCUIT_THRESHOLD,
+                cooldown_seconds=float(REACTION_COLLECTION_BASE_COOLDOWN_SECONDS),
+                permanent_base_cooldown_seconds=float(REACTION_COLLECTION_BASE_COOLDOWN_SECONDS),
+                permanent_max_cooldown_seconds=float(REACTION_COLLECTION_MAX_COOLDOWN_SECONDS),
+            )
+            self._local_provider_circuit = local
+        return local
+
+    @staticmethod
+    def _semantic_circuit_key(scope_name, provider_id):
+        return f"semantic:{str(scope_name or '')}:{str(provider_id or '').strip() or '<default>'}"
+
+    def _now_datetime(self, now_ts=None):
+        from datetime import datetime, timezone
+
+        if now_ts is not None:
+            return datetime.fromtimestamp(float(now_ts), tz=timezone.utc)
+        now = self.app.now()
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+    def _provider_circuit_signature(self):
+        from companion_v2.model_gateway.failures import routing_change_signature
+
+        return routing_change_signature(self.app)
+
+    def _provider_circuit_consumer_signature(self):
+        parts = []
+        store = getattr(self, "store", None)
+        settings_fn = getattr(store, "settings", None)
+        if callable(settings_fn):
+            try:
+                cfg = settings_fn() or {}
+                if isinstance(cfg, dict):
+                    parts.append(
+                        f"sem:{cfg.get('revision', '')}:"
+                        f"{cfg.get('analysis_provider', '')}:"
+                        f"{cfg.get('vision_review_provider', '')}:"
+                        f"{cfg.get('vision_review_fallback_provider', '')}"
+                    )
+            except Exception:
+                pass
+        return "|".join(parts)
+
+    def provider_circuit_open(self, scope_name, provider_id, *, now_ts=None):
+        """Return True when the shared provider circuit breaker is open for this scope/provider."""
+        pid = str(provider_id or "").strip() or "<default>"
+        circuit = self._background_circuit()
+        at = self._now_datetime(now_ts)
+        signatures = {
+            "signature": self._provider_circuit_signature(),
+            "consumer_signature": self._provider_circuit_consumer_signature(),
+        }
+        scoped_key = self._semantic_circuit_key(scope_name, pid)
+        return (circuit.is_open(scoped_key, at=at, **signatures)
+                or pid != "<default>" and circuit.is_open(pid, at=at, **signatures))
+
+    def record_provider_success(self, scope_name, provider_id):
+        pid = str(provider_id or "").strip() or "<default>"
+        circuit = self._background_circuit()
+        at = self._now_datetime()
+        circuit.record_success(self._semantic_circuit_key(scope_name, pid), at=at)
+        if pid != "<default>":
+            circuit.record_success(pid, at=at)
+
+    def record_provider_failure(self, scope_name, provider_id, error, *, now_ts=None):
+        """Record a semantic provider failure into the single shared BackgroundProviderCircuitBreaker."""
+        from companion_v2.model_gateway.failures import is_permanent_model_config_error
+
+        pid = str(provider_id or "").strip() or "<default>"
+        at = self._now_datetime(now_ts)
+        now = at.timestamp()
+        code, detail = _classify_reaction_error(error)
+        lowered = str(error or "").casefold()
+        permanent = is_permanent_model_config_error(error) or is_permanent_model_config_error(code) or (
+            isinstance(error, ValueError) and any(
+                marker in lowered for marker in ("not found", "unavailable", "no text provider", "no image", "not loaded")
+            )
+        )
+        circuit = self._background_circuit()
+        sig = self._provider_circuit_signature()
+        # Permanent config errors (401/403/404, missing provider) trip the canonical provider key
+        # on the shared breaker immediately so both gateway and semantic callers see the same state.
+        # Transient errors track per-scope failures on the same breaker with the semantic threshold.
+        target_key = pid if (permanent and pid != "<default>") else self._semantic_circuit_key(scope_name, pid)
+        tripped = circuit.record_failure(
+            target_key,
+            at=at,
+            immediate=permanent,
+            reason=code,
+            signature=sig,
+            consumer_signature=self._provider_circuit_consumer_signature(),
+            failure_threshold=None if permanent else REACTION_COLLECTION_CIRCUIT_THRESHOLD,
+        )
+        if tripped:
+            snap = circuit.snapshot(target_key, at=at)
+            log_ts = getattr(self, "_provider_circuit_log_ts", None)
+            if not isinstance(log_ts, dict):
+                log_ts = {}
+                self._provider_circuit_log_ts = log_ts
+            log_key = (str(scope_name or ""), pid)
+            if now - log_ts.get(log_key, 0.0) >= 3600.0:
+                log_ts[log_key] = now
+                logger.warning(
+                    "[CompanionV2] 语义任务触发熔断退避 scope=%s provider=%s code=%s "
+                    "failures=%d permanent=%s detail=%s",
+                    scope_name, pid, code, int(snap.get("consecutive_failures") or 1), permanent, detail or "<none>",
+                )
+        return tripped
+
+    def _clear_provider_circuits(self):
+        circuit = self._background_circuit()
+        if circuit is getattr(self, "_local_provider_circuit", None):
+            circuit.reset()
+        else:
+            with circuit._lock:
+                for key in tuple(circuit._states):
+                    state = circuit._states.get(key)
+                    if key.startswith("semantic:") or (state is not None and state.permanent):
+                        circuit._states.pop(key, None)
+        log_ts = getattr(self, "_provider_circuit_log_ts", None)
+        if isinstance(log_ts, dict):
+            log_ts.clear()
+
     def reset_collection_failures(self, owner=None):
         """Clear in-memory circuit breaker and optionally reset persisted failed statistics."""
         self._record_reaction_collection_success()
+        self._clear_provider_circuits()
         cleared = {"cleared_totals": 0, "cleared_runs": 0}
         if owner is not None:
             cleared = self.store.reset_reaction_collection_failures(owner)
@@ -809,6 +947,7 @@ class SemanticService:
         self.reactions.clear_lookups()
         self.backfill_runs.clear()
         self._record_reaction_collection_success()
+        self._clear_provider_circuits()
         return result
 
     def status(self):

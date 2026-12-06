@@ -49,6 +49,30 @@ BLOCK = "block"
 
 PROVIDER_FIELD = GROUP + ".review_provider"
 DUAL_PROVIDER_FIELD = GROUP + ".review_dual_provider"
+LEGACY_INVALID_REVIEW_PROVIDERS = frozenset({"astrbot_first", "auto", "default"})
+
+
+def sanitize_review_provider(provider_id: str, router=None) -> tuple[str, str | None]:
+    """Validate an explicit review_provider override against legacy sentinels and live router.
+
+    Returns ``(clean_provider_id, fallback_reason)``. When the configured value is
+    a legacy sentinel (such as V1 ``'astrbot_first'``) or no longer exists in the
+    live router, returns ``("", reason)`` so execution falls back cleanly to the
+    V2 ``conversation.image_review`` model slot.
+    """
+    cleaned = str(provider_id or "").strip()
+    if not cleaned:
+        return "", None
+    if cleaned.lower() in LEGACY_INVALID_REVIEW_PROVIDERS:
+        return "", "legacy_sentinel"
+    if router is not None and callable(getattr(router, "provider_for", None)):
+        try:
+            live = router.provider_for(cleaned)
+        except TaskError:
+            live = None
+        if live is None:
+            return "", "stale_provider"
+    return cleaned, None
 
 DEFAULTS = {"enable_group_nsfw_private_fallback": False,
             "group_nsfw_image_review_mode": "single",
