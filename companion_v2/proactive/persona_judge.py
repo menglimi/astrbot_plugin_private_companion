@@ -184,7 +184,7 @@ def _slim_judge_dialogue(dialogue):
     return tuple(reversed(kept))
 
 
-def judge_request(job, *, prompt_overrides=None):
+def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
     local_fields = job.get("local") or {}
@@ -269,11 +269,15 @@ def judge_request(job, *, prompt_overrides=None):
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))
-    return PromptRequest(trigger, stable_role_instruction,
-                         SealedForegroundContext(tuple(materials), (), ()),
-                         PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
-                         job["context"].role_binding, output_format=OUTPUT_FORMAT,
-                         user_instruction=round_guidance)
+    request = PromptRequest(trigger, stable_role_instruction,
+                            SealedForegroundContext(tuple(materials), (), ()),
+                            PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
+                            job["context"].role_binding, output_format=OUTPUT_FORMAT,
+                            user_instruction=round_guidance)
+    if shared_system_prefix:
+        from .cache_sharing import apply_cache_sharing
+        request = apply_cache_sharing(request, shared_system_prefix=shared_system_prefix)
+    return request
 
 
 def judge_output(text):

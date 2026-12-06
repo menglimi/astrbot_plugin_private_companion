@@ -3381,6 +3381,15 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
+            if application is not None and isinstance(prepared, dict) and not is_soft_barge_in_aborted(event):
+                try:
+                    await application.proactive.record_foreground_prefix(
+                        prepared.get("context"),
+                        role_instruction=prepared.get("instruction"),
+                        submit=getattr(observer, "submit", None),
+                    )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 前台缓存前缀记录跳过 error_type=%s", type(error).__name__)
             if is_soft_barge_in_aborted(event):
                 self._finish_private_followup_event(event, reason="soft_barge_in")
                 self._finish_private_turn_lifecycle(event)

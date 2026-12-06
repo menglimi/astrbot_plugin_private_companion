@@ -1,0 +1,1062 @@
+"""Opt-in cache-sharing multi-turn proactive prefix cache & history normalization.
+
+Pure ``companion_v2`` module (zero ``astrbot`` / ``astrbot_host`` imports).
+
+Design invariants:
+1. **Pure stable role prefix only**: strips foreground-only tool protocols,
+   chat-only JSON prohibitions, voice/reaction markup rules, volatile daily
+   blocks, and real-time / microsecond timestamps so cached prefixes never
+   conflict with proactive JSON contracts or bust KV cache between turns.
+2. **Strict multi-dimensional isolation**: every cache entry is unconditionally
+   keyed by ``(scope_key, role_id, role_revision, persona_sha256)`` — including
+   contexts without ``.key`` — and immediately invalidated on role change,
+   persona edit, or ``/reset`` window boundary.
+3. **Zero material loss**: ``apply_cache_sharing`` attaches the shared prefix
+   and normalized multi-turn history onto the complete proactive ``PromptRequest``
+   without dropping any ``request.context.materials`` or ``user_instruction``.
+4. **Strict role alternation & deduplication**: ``extract_multi_turn_history``
+   and ``normalize_multi_turn_messages`` deduplicate overlapping ``dialogue`` +
+   ``history`` entries (including eager-appended proactive markers) and merge
+   consecutive same-role turns so upstream strict-alternation APIs never return
+   HTTP 400.
+5. **Managed persistence lifecycle**: off-loop SQLite writes are tracked in a
+   bounded task set drained/cancelled cleanly on ``close()`` with exception
+   logging (zero bare ``asyncio.create_task`` leaks).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+import hashlib
+import json
+import logging
+import re
+import threading
+from typing import Any
+
+from companion_v2.conversation.foreground import PromptRequest
+from companion_v2.execution.models import digest, encode, stamp
+
+
+logger = logging.getLogger(__name__)
+
+PREFIX_METADATA_NS = "foreground_prefix:v2:"
+LEGACY_PREFIX_METADATA_NS = "foreground_prefix:v1:"
+DEFAULT_CACHE_SHARING_HISTORY_TURNS = 8
+MAX_CACHE_SHARING_HISTORY_TURNS = 24
+MAX_MULTI_TURN_CHARS = 4200
+DEDUP_TIME_WINDOW_SECONDS = 180.0
+PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
+
+_PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息\s*·\s*[^】]+】\s*")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+# Foreground-only XML blocks (context injections, tool catalogs, voice tags).
+_XML_STRIP_BLOCKS_RE = re.compile(
+    r"<(?:companion_v2_context|tools|tool_definitions|available_tools|function_declarations)\b[^>]*>"
+    r"[\s\S]*?"
+    r"</(?:companion_v2_context|tools|tool_definitions|available_tools|function_declarations)>",
+    re.IGNORECASE,
+)
+
+# Bracketed foreground-only or volatile sections. Pure stable persona headers
+# such as 【角色稳定档案】, 【世界观】, 【人物设定】 are preserved intact.
+_DIRTY_SECTION_RE = re.compile(
+    r"(?:\n+|^)(?:【(?:"
+    r"陪伴感知与自然表达|"
+    r"陪伴上下文静态规则|"
+    r"QQ\s*消息贴表情|"
+    r"群聊精简工具|"
+    r"回复表达|"
+    r"表达偏好|"
+    r"对话附加提示|"
+    r"语音回复|语音表达|语音合成|语音标签|"
+    r"回复表情图片|表情图片|表情包发送|"
+    r"工具说明|可用工具|工具调用(?:规则)?|工具协议|手机任务工具|屏幕观察工具|知识库检索(?:工具)?|"
+    r"当前时间|当前日期|实时时间|本地时间|"
+    r"角色成长|角色自我提醒|当前未完成事项|角色当前状态|角色生活|"
+    r"本窗口已发送的主动消息与提醒|本窗口主动灵感清单|当前私聊记忆|相处背景|"
+    r"当前相识资料|当前相识静态档案|迁入的历史资料|"
+    r"你此前已向此主人送达的DSH汇报[^】]*"
+    r")】[\s\S]*?)(?=\n+【|\Z)"
+)
+
+# Un-headered multi-line foreground tool / channel paragraphs (split by blank lines).
+_DIRTY_PARAGRAPH_PATTERNS = (
+    re.compile(r"陪伴工具作用于当前会话与角色"),
+    re.compile(
+        r"\b(?:phone\.task\.start|phone\.screen\.read|turn\.evidence|interaction\.poke|"
+        r"group\.participation\.choose|qzone\.post\.publish)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"access_scope=same_device"),
+)
+
+# Un-headered foreground tool, channel markup, or chat-only JSON-prohibition lines.
+_DIRTY_LINE_PATTERNS = (
+    # Foreground tool instructions / tool names.
+    re.compile(r"陪伴工具作用于当前会话与角色"),
+    re.compile(
+        r"\b(?:qq_emoji_react|set_msg_emoji_like|companion_dsh_tasks|companion_dsh_control|"
+        r"astr_kb_search|pc_tts|pc_instr|phone\.task\.start|phone\.screen\.read|"
+        r"turn\.evidence|interaction\.poke)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"</?pc_(?:tts|instr)\b", re.IGNORECASE),
+    re.compile(r"</?companion_v2_context>", re.IGNORECASE),
+    re.compile(r"<<[A-Z0-9_:-]+>>"),
+    re.compile(
+        r"(?:工具由\s*V2\s*执行|需要时调用已声明的工具|可用工具列表|"
+        r"Available\s+tools\s*:|You\s+have\s+access\s+to\s+the\s+following\s+tools|"
+        r"Tool\s+usage\s*:|Function\s+calling\s+rules)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:手机任务|屏幕观察|知识库检索)(?:工具|能力)[^\n]{0,24}(?:调用|执行|查询)"),
+    # Chat-only JSON / protocol prohibitions that conflict with proactive JSON output.
+    re.compile(
+        r"(?:不要|不得|禁止|严禁|勿|切勿|不能|无需|请勿)[^\n。！？]{0,20}"
+        r"(?:输出|返回|使用|回复|写成|包含|发送)[^\n。！？]{0,14}\bjson\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:仅|只)(?:输出|回复|返回)[^\n。！？]{0,14}(?:纯文本|自然语言|普通聊天|口语)"
+        r"[^\n。！？]{0,16}(?:不|勿|禁)[^\n。！？]{0,14}\bjson\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:do\s+not|don't|never)\s+(?:output|return|respond\s+(?:with|in)|use)\s+json\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"不要输出[^\n。！？]{0,18}(?:内部协议标签|控制块|情绪元数据|调试标记|格式要求)"),
+    # Pure real-time / volatile timestamp header lines.
+    re.compile(
+        r"^\s*(?:当前时间|当前日期|实时时间|本地时间|时间基准|"
+        r"Current\s+time|Current\s+date|Timestamp|context_at|captured_at|observed_at)\s*[:：=]",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*[\[（(]?\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+        r"(?:Z|[+-]\d{2}:?\d{2})?\s*[\]）)]?\s*$"
+    ),
+)
+
+# Inline volatile ISO-8601 second/microsecond timestamps & context_at metadata tokens.
+_INLINE_VOLATILE_KV_RE = re.compile(
+    r"(?:[\s,;；，(（\[])?(?:context_at|captured_at|observed_at)\s*[:=]\s*"
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?[\])）]?",
+    re.IGNORECASE,
+)
+_INLINE_ISO_TS_RE = re.compile(
+    r"[\[（(]?\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*[\]）)]?"
+)
+_MULTI_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+def foreground_system_hash(system_prompt: str) -> str:
+    """Compute the exact ``system_hash`` produced by ``cache_diagnostics.signature_for_payload``."""
+    return digest([digest(system_prompt)])
+
+
+def persona_sha256(role_instruction: str | None) -> str:
+    """Compute the canonical SHA-256 fingerprint of a role's persona text."""
+    if not isinstance(role_instruction, str):
+        return ""
+    normalized = role_instruction.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def sanitize_foreground_prefix(raw_system_prompt: str | None) -> str:
+    """Extract only the pure, stable role prefix from a foreground ``system_prompt``.
+
+    Strips foreground-only tool instructions, chat-only JSON prohibitions,
+    voice/reaction channel markup rules, volatile daily/turn sections, and
+    real-time / microsecond timestamps so the cached prefix stays stable across
+    turns and never contradicts proactive JSON contracts.
+    """
+    if not isinstance(raw_system_prompt, str) or not raw_system_prompt.strip():
+        return ""
+    text = raw_system_prompt.replace("\r\n", "\n").replace("\r", "\n")
+    text = _XML_STRIP_BLOCKS_RE.sub("", text)
+    text = _DIRTY_SECTION_RE.sub("", text)
+
+    kept_paragraphs: list[str] = []
+    for raw_para in re.split(r"\n{2,}", text):
+        if any(pattern.search(raw_para) for pattern in _DIRTY_PARAGRAPH_PATTERNS):
+            continue
+        cleaned_lines: list[str] = []
+        for raw_line in raw_para.split("\n"):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if any(pattern.search(stripped) for pattern in _DIRTY_LINE_PATTERNS):
+                continue
+            line = _INLINE_VOLATILE_KV_RE.sub("", raw_line)
+            line = _INLINE_ISO_TS_RE.sub("", line)
+            line = line.rstrip()
+            if line.strip():
+                cleaned_lines.append(line)
+        if cleaned_lines:
+            kept_paragraphs.append("\n".join(cleaned_lines))
+
+    result = "\n\n".join(kept_paragraphs)
+    result = _MULTI_BLANK_LINES_RE.sub("\n\n", result).strip()
+    return result
+
+
+def _enum_text(value: Any) -> str:
+    if value is None:
+        return ""
+    raw = getattr(value, "value", value)
+    return str(raw).strip() if raw is not None else ""
+
+
+def role_id_for(context: Any) -> str:
+    """Extract the bound role ID from ``TaskContext`` or a minimal test stub."""
+    if context is None:
+        return ""
+    role_binding = getattr(context, "role_binding", None)
+    if role_binding is not None:
+        role = getattr(role_binding, "role", None)
+        subject_id = getattr(role, "subject_id", None) if role is not None else None
+        if isinstance(subject_id, str) and subject_id.strip():
+            return subject_id.strip()
+        binding_role_id = getattr(role_binding, "role_id", None)
+        if isinstance(binding_role_id, str) and binding_role_id.strip():
+            return binding_role_id.strip()
+    direct = getattr(context, "role_id", None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    return ""
+
+
+def role_revision_for(context: Any) -> str:
+    """Extract the bound role revision string when available."""
+    role_binding = getattr(context, "role_binding", None)
+    rev = getattr(role_binding, "revision", None) if role_binding is not None else None
+    if isinstance(rev, int) and not isinstance(rev, bool):
+        return str(rev)
+    if isinstance(rev, str) and rev.strip():
+        return rev.strip()
+    return ""
+
+
+def window_key_for(context_or_window: Any) -> str:
+    """Canonical physical window key shared by ``TaskContext``, ``ScopeRef``, and ``ConversationWindow``."""
+    if context_or_window is None:
+        return ""
+    scope = getattr(context_or_window, "scope", None)
+    target = scope if scope is not None else context_or_window
+    kind_val = _enum_text(getattr(target, "kind", None)) or _enum_text(getattr(target, "scope_kind", None))
+    fields = (
+        str(getattr(target, "installation_id", "") or "").strip(),
+        str(getattr(target, "platform", "") or "").strip(),
+        kind_val,
+        str(getattr(target, "native_scope_id", "") or "").strip(),
+        str(getattr(target, "bot_id", "") or "").strip(),
+        str(getattr(target, "account_id", "") or "").strip(),
+        str(getattr(target, "session_id", "") or "").strip(),
+    )
+    if not any((fields[3], fields[6])):
+        return ""
+    return "|".join(fields)
+
+
+def scope_key_for(context: Any) -> str:
+    """Strict isolation key unconditionally binding window scope + ``role_id`` (+ revision).
+
+    Fail-closed: returns ``""`` whenever ``role_id`` is absent so cross-role
+    prefix reuse is impossible even on fallback paths without ``context.key``.
+    """
+    role_id = role_id_for(context)
+    if not role_id:
+        return ""
+    role_rev = role_revision_for(context)
+    key = getattr(context, "key", None)
+    if isinstance(key, str) and key.strip():
+        return f"{key.strip()}|role={role_id}|rev={role_rev}"
+    w_key = window_key_for(context)
+    if not w_key:
+        return ""
+    actor = getattr(context, "actor", None)
+    principal = getattr(actor, "principal", None) if actor is not None else None
+    subject = getattr(actor, "subject", None) if actor is not None else None
+    actor_id = (
+        str(getattr(principal, "native_account_id", "") or "").strip()
+        or str(getattr(subject, "subject_id", "") or "").strip()
+    )
+    return f"{w_key}|actor={actor_id}|role={role_id}|rev={role_rev}"
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def _window_reset_at(runtime: Any, context: Any) -> str:
+    if runtime is None or context is None:
+        return ""
+    scope = getattr(context, "scope", None)
+    if scope is None:
+        return ""
+    try:
+        from companion_v2.conversation.reset import boundary
+
+        saved = boundary(runtime, scope)
+    except Exception:
+        return ""
+    if isinstance(saved, Mapping) and isinstance(saved.get("reset_at"), str):
+        return saved["reset_at"]
+    return ""
+
+
+def _is_reset_invalidated(snapshot: ForegroundPrefixSnapshot, saved_reset_at: str) -> bool:
+    if not saved_reset_at:
+        return False
+    if snapshot.reset_watermark == saved_reset_at:
+        return False
+    snap_dt = _parse_iso_utc(snapshot.captured_at)
+    reset_dt = _parse_iso_utc(saved_reset_at)
+    if snap_dt is not None and reset_dt is not None:
+        return snap_dt <= reset_dt
+    return snapshot.captured_at <= saved_reset_at
+
+
+@dataclass(frozen=True)
+class ForegroundPrefixSnapshot:
+    """Pure, sanitized role prefix captured for one exact ``(window, role_id, persona_sha256)``."""
+
+    system_prompt: str
+    system_hash: str
+    captured_at: str
+    scope_key: str
+    role_id: str
+    persona_sha256: str
+    window_key: str = ""
+    role_revision: str = ""
+    reset_watermark: str = ""
+
+
+class ForegroundPrefixCache:
+    """Per-window + per-role + per-persona-hash cache of pure foreground role prefixes.
+
+    - Strictly keyed by ``(scope_key, role_id, persona_sha256)`` (never shared
+      across users, roles, or edited personas).
+    - Automatically sanitizes every recorded/loaded prefix so dirty foreground
+      tool instructions, chat-only JSON bans, or microsecond timestamps never
+      pollute cached prefixes.
+    - Invalidates immediately on ``/reset`` (both in-memory and in SQLite) and
+      tracks off-loop persistence tasks for clean shutdown draining.
+    """
+
+    def __init__(self, runtime: Any = None) -> None:
+        self.runtime = runtime
+        self._lock = threading.RLock()
+        self._by_scope: dict[str, ForegroundPrefixSnapshot] = {}
+        self._scopes_by_window: dict[str, set[str]] = {}
+        self._invalidated_windows: dict[str, str] = {}
+        self._persist_tasks: set[asyncio.Task[Any]] = set()
+        self._closed = False
+
+    @staticmethod
+    def scope_key_for(context: Any) -> str:
+        return scope_key_for(context)
+
+    @staticmethod
+    def window_key_for(context_or_window: Any) -> str:
+        return window_key_for(context_or_window)
+
+    @staticmethod
+    def _meta_key(scope_key: str) -> str:
+        return PREFIX_METADATA_NS + digest(scope_key)
+
+    @staticmethod
+    def _resolve_persona_hash(
+        *,
+        role_instruction: str | None = None,
+        persona_hash: str | None = None,
+    ) -> str:
+        if isinstance(persona_hash, str) and persona_hash.strip():
+            return persona_hash.strip()
+        return persona_sha256(role_instruction)
+
+    def _matches(
+        self,
+        snapshot: ForegroundPrefixSnapshot,
+        *,
+        scope_key: str,
+        role_id: str,
+        expected_persona_hash: str,
+    ) -> bool:
+        if snapshot.scope_key != scope_key or snapshot.role_id != role_id:
+            return False
+        if not snapshot.role_id or not snapshot.persona_sha256:
+            return False
+        if expected_persona_hash and snapshot.persona_sha256 != expected_persona_hash:
+            return False
+        return True
+
+    def _evict_scope_locked(self, scope_key: str) -> ForegroundPrefixSnapshot | None:
+        removed = self._by_scope.pop(scope_key, None)
+        if removed is not None and removed.window_key:
+            bucket = self._scopes_by_window.get(removed.window_key)
+            if bucket is not None:
+                bucket.discard(scope_key)
+                if not bucket:
+                    self._scopes_by_window.pop(removed.window_key, None)
+        return removed
+
+    def get_cached(
+        self,
+        context: Any,
+        *,
+        role_instruction: str | None = None,
+        persona_hash: str | None = None,
+    ) -> ForegroundPrefixSnapshot | None:
+        """Pure in-memory lookup bound to ``(scope_key, role_id, persona_sha256)`` (0 SQLite I/O)."""
+        scope_key = scope_key_for(context)
+        role_id = role_id_for(context)
+        if not scope_key or not role_id:
+            return None
+        expected_p_hash = self._resolve_persona_hash(
+            role_instruction=role_instruction,
+            persona_hash=persona_hash,
+        )
+        with self._lock:
+            hit = self._by_scope.get(scope_key)
+            if hit is None:
+                return None
+            if not self._matches(
+                hit,
+                scope_key=scope_key,
+                role_id=role_id,
+                expected_persona_hash=expected_p_hash,
+            ):
+                if expected_p_hash and hit.persona_sha256 != expected_p_hash:
+                    self._evict_scope_locked(scope_key)
+                return None
+            w_reset = self._invalidated_windows.get(hit.window_key, "") if hit.window_key else ""
+            if _is_reset_invalidated(hit, w_reset):
+                self._evict_scope_locked(scope_key)
+                return None
+            return hit
+
+    def record(
+        self,
+        context: Any,
+        system_prompt: str,
+        *,
+        role_instruction: str | None = None,
+        persona_hash: str | None = None,
+        at: datetime | None = None,
+        persist: bool = True,
+    ) -> ForegroundPrefixSnapshot | None:
+        """Sanitize and record a pure role prefix strictly for ``(scope_key, role_id, persona_sha256)``.
+
+        Skips persistence when the cached ``(system_hash, persona_sha256)`` for
+        this window/role is unchanged so warm foreground turns perform zero
+        SQLite writes.
+        """
+        clean_prefix = sanitize_foreground_prefix(system_prompt)
+        if not clean_prefix:
+            return None
+        scope_key = scope_key_for(context)
+        role_id = role_id_for(context)
+        if not scope_key or not role_id:
+            return None
+        role_rev = role_revision_for(context)
+        w_key = window_key_for(context)
+        p_hash = self._resolve_persona_hash(
+            role_instruction=role_instruction,
+            persona_hash=persona_hash,
+        ) or persona_sha256(clean_prefix)
+        if not p_hash:
+            return None
+
+        new_hash = foreground_system_hash(clean_prefix)
+        captured_at = stamp(at or datetime.now(timezone.utc))
+        db_reset_at = _window_reset_at(self.runtime, context) if persist else ""
+
+        with self._lock:
+            reset_watermark = db_reset_at or (self._invalidated_windows.get(w_key, "") if w_key else "")
+            if db_reset_at and w_key:
+                self._invalidated_windows[w_key] = db_reset_at
+            existing = self._by_scope.get(scope_key)
+            if (
+                existing is not None
+                and existing.system_hash == new_hash
+                and existing.role_id == role_id
+                and existing.persona_sha256 == p_hash
+                and not _is_reset_invalidated(existing, reset_watermark)
+            ):
+                return existing
+            snapshot = ForegroundPrefixSnapshot(
+                system_prompt=clean_prefix,
+                system_hash=new_hash,
+                captured_at=captured_at,
+                scope_key=scope_key,
+                role_id=role_id,
+                persona_sha256=p_hash,
+                window_key=w_key,
+                role_revision=role_rev,
+                reset_watermark=reset_watermark,
+            )
+            self._by_scope[scope_key] = snapshot
+            if w_key:
+                self._scopes_by_window.setdefault(w_key, set()).add(scope_key)
+
+        if persist:
+            self.persist_snapshot(snapshot)
+        return snapshot
+
+    def persist_snapshot(self, snapshot: ForegroundPrefixSnapshot) -> bool:
+        """Persist a sanitized snapshot into ``runtime_metadata`` (safe to run off-loop)."""
+        if self._closed or self.runtime is None or not snapshot.scope_key or not snapshot.role_id:
+            return False
+        meta_key = self._meta_key(snapshot.scope_key)
+        payload = encode({
+            "version": 2,
+            "system_prompt": snapshot.system_prompt,
+            "system_hash": snapshot.system_hash,
+            "captured_at": snapshot.captured_at,
+            "scope_key": snapshot.scope_key,
+            "role_id": snapshot.role_id,
+            "role_revision": snapshot.role_revision,
+            "persona_sha256": snapshot.persona_sha256,
+            "window_key": snapshot.window_key,
+            "reset_watermark": snapshot.reset_watermark,
+        })
+        try:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (meta_key, payload),
+                )
+            return True
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 前台缓存前缀落盘失败 error_type=%s",
+                type(error).__name__,
+            )
+            return False
+
+    def schedule_persist(
+        self,
+        snapshot: ForegroundPrefixSnapshot,
+        *,
+        submit: Any = None,
+    ) -> asyncio.Task[Any] | None:
+        """Persist *snapshot* via an observer queue or a managed, shutdown-drainable task.
+
+        Never spawns unmanaged fire-and-forget tasks; exceptions are logged cleanly.
+        """
+        if self._closed or self.runtime is None or not snapshot.scope_key:
+            return None
+        if callable(submit):
+            try:
+                return submit(lambda s=snapshot, c=self: c.persist_snapshot(s))
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀投递观察队列失败 error_type=%s",
+                    type(error).__name__,
+                )
+                return None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.persist_snapshot(snapshot)
+            return None
+        if loop.is_closed():
+            return None
+
+        async def _persist() -> None:
+            if self._closed:
+                return
+            try:
+                await asyncio.to_thread(self.persist_snapshot, snapshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀异步落盘异常 error_type=%s",
+                    type(error).__name__,
+                )
+
+        task = loop.create_task(_persist(), name="companion:foreground-prefix-persist")
+        with self._lock:
+            self._persist_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                self._persist_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀持久化任务失败 error_type=%s",
+                    type(exc).__name__,
+                )
+
+        task.add_done_callback(_on_done)
+        return task
+
+    @property
+    def pending_persist_count(self) -> int:
+        with self._lock:
+            return sum(1 for task in self._persist_tasks if not task.done())
+
+    async def close(self, *, timeout: float = 1.0) -> None:
+        """Mark closed and drain/cancel all tracked persistence tasks before DB shutdown."""
+        with self._lock:
+            self._closed = True
+            pending = tuple(task for task in self._persist_tasks if not task.done())
+        if not pending:
+            with self._lock:
+                self._persist_tasks.clear()
+            return
+        try:
+            _, still_pending = await asyncio.wait(pending, timeout=max(0.0, float(timeout)))
+            if still_pending:
+                for task in still_pending:
+                    task.cancel()
+                await asyncio.gather(*still_pending, return_exceptions=True)
+        finally:
+            with self._lock:
+                self._persist_tasks.clear()
+
+    def _load_persisted(self, scope_key: str) -> ForegroundPrefixSnapshot | None:
+        if self.runtime is None or not scope_key:
+            return None
+        try:
+            row = self.runtime.read_one(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (self._meta_key(scope_key),),
+            )
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 前台缓存前缀读取失败 error_type=%s",
+                type(error).__name__,
+            )
+            return None
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["value"])
+            if not isinstance(data, dict):
+                return None
+            clean_prompt = sanitize_foreground_prefix(data.get("system_prompt"))
+            role_id = str(data.get("role_id") or "").strip()
+            p_hash = str(data.get("persona_sha256") or "").strip()
+            stored_scope = str(data.get("scope_key") or "").strip()
+            if not clean_prompt or not role_id or not p_hash or stored_scope != scope_key:
+                return None
+            return ForegroundPrefixSnapshot(
+                system_prompt=clean_prompt,
+                system_hash=foreground_system_hash(clean_prompt),
+                captured_at=str(data.get("captured_at") or ""),
+                scope_key=stored_scope,
+                role_id=role_id,
+                persona_sha256=p_hash,
+                window_key=str(data.get("window_key") or ""),
+                role_revision=str(data.get("role_revision") or ""),
+                reset_watermark=str(data.get("reset_watermark") or ""),
+            )
+        except (TypeError, ValueError):
+            return None
+
+    def get(
+        self,
+        context: Any,
+        *,
+        role_instruction: str | None = None,
+        persona_hash: str | None = None,
+    ) -> ForegroundPrefixSnapshot | None:
+        """Return a verified prefix strictly bound to ``(scope_key, role_id, persona_sha256)`` and ``/reset``."""
+        scope_key = scope_key_for(context)
+        role_id = role_id_for(context)
+        if not scope_key or not role_id:
+            return None
+        expected_p_hash = self._resolve_persona_hash(
+            role_instruction=role_instruction,
+            persona_hash=persona_hash,
+        )
+        db_reset_at = _window_reset_at(self.runtime, context)
+        w_key = window_key_for(context)
+
+        with self._lock:
+            if db_reset_at and w_key:
+                self._invalidated_windows[w_key] = db_reset_at
+            effective_reset = db_reset_at or (self._invalidated_windows.get(w_key, "") if w_key else "")
+            hit = self._by_scope.get(scope_key)
+            if hit is not None:
+                if (
+                    self._matches(
+                        hit,
+                        scope_key=scope_key,
+                        role_id=role_id,
+                        expected_persona_hash=expected_p_hash,
+                    )
+                    and not _is_reset_invalidated(hit, effective_reset)
+                ):
+                    return hit
+                self._evict_scope_locked(scope_key)
+
+        persisted = self._load_persisted(scope_key)
+        if persisted is None:
+            return None
+        if not self._matches(
+            persisted,
+            scope_key=scope_key,
+            role_id=role_id,
+            expected_persona_hash=expected_p_hash,
+        ):
+            return None
+        with self._lock:
+            effective_reset = db_reset_at or (
+                self._invalidated_windows.get(persisted.window_key or w_key, "")
+                if (persisted.window_key or w_key)
+                else ""
+            )
+            if _is_reset_invalidated(persisted, effective_reset):
+                return None
+            self._by_scope[scope_key] = persisted
+            if persisted.window_key:
+                self._scopes_by_window.setdefault(persisted.window_key, set()).add(scope_key)
+            return persisted
+
+    def invalidate_scope(self, context: Any) -> int:
+        """Immediately evict cached prefix for one exact ``(scope_key, role_id)``."""
+        scope_key = scope_key_for(context)
+        if not scope_key:
+            return 0
+        removed = 0
+        with self._lock:
+            if self._evict_scope_locked(scope_key) is not None:
+                removed += 1
+        if self.runtime is not None and not self._closed:
+            try:
+                with self.runtime.transaction() as connection:
+                    cur = connection.execute(
+                        "DELETE FROM runtime_metadata WHERE key = ?",
+                        (self._meta_key(scope_key),),
+                    )
+                    removed += max(0, int(cur.rowcount or 0))
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀按会话失效失败 error_type=%s",
+                    type(error).__name__,
+                )
+        return removed
+
+    def invalidate_window(self, window_or_context: Any, *, reset_at: str = "") -> int:
+        """Immediately invalidate every cached prefix belonging to a reset conversation window."""
+        w_key = window_key_for(window_or_context)
+        if not w_key:
+            return 0
+        removed = 0
+        with self._lock:
+            if reset_at:
+                self._invalidated_windows[w_key] = reset_at
+            scopes = tuple(self._scopes_by_window.pop(w_key, ()))
+            for scope_key in scopes:
+                if self._by_scope.pop(scope_key, None) is not None:
+                    removed += 1
+            for scope_key, snap in tuple(self._by_scope.items()):
+                if snap.window_key == w_key:
+                    self._by_scope.pop(scope_key, None)
+                    removed += 1
+        if self.runtime is not None and not self._closed:
+            try:
+                with self.runtime.transaction() as connection:
+                    rows = connection.execute(
+                        "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                        ("foreground_prefix:", "foreground_prefix;"),
+                    ).fetchall()
+                    to_delete: list[str] = []
+                    for row in rows:
+                        key_text = str(row["key"])
+                        if key_text.startswith(LEGACY_PREFIX_METADATA_NS):
+                            to_delete.append(key_text)
+                            continue
+                        try:
+                            data = json.loads(row["value"])
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(data, dict) and data.get("window_key") == w_key:
+                            to_delete.append(key_text)
+                    if to_delete:
+                        placeholders = ",".join("?" for _ in to_delete)
+                        connection.execute(
+                            f"DELETE FROM runtime_metadata WHERE key IN ({placeholders})",
+                            tuple(to_delete),
+                        )
+                        removed += len(to_delete)
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀按窗口重置失效失败 error_type=%s",
+                    type(error).__name__,
+                )
+        return removed
+
+    def invalidate_role(self, role_id: str) -> int:
+        """Immediately evict every cached prefix associated with *role_id*."""
+        cleaned = str(role_id or "").strip()
+        if not cleaned:
+            return 0
+        removed = 0
+        with self._lock:
+            for scope_key, snap in tuple(self._by_scope.items()):
+                if snap.role_id == cleaned:
+                    self._evict_scope_locked(scope_key)
+                    removed += 1
+        if self.runtime is not None and not self._closed:
+            try:
+                with self.runtime.transaction() as connection:
+                    rows = connection.execute(
+                        "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                        (PREFIX_METADATA_NS, PREFIX_METADATA_NS[:-1] + ";"),
+                    ).fetchall()
+                    to_delete = []
+                    for row in rows:
+                        try:
+                            data = json.loads(row["value"])
+                        except (TypeError, ValueError):
+                            continue
+                        if isinstance(data, dict) and data.get("role_id") == cleaned:
+                            to_delete.append(str(row["key"]))
+                    if to_delete:
+                        placeholders = ",".join("?" for _ in to_delete)
+                        connection.execute(
+                            f"DELETE FROM runtime_metadata WHERE key IN ({placeholders})",
+                            tuple(to_delete),
+                        )
+                        removed += len(to_delete)
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 前台缓存前缀按角色失效失败 error_type=%s",
+                    type(error).__name__,
+                )
+        return removed
+
+
+def _strip_proactive_marker(text: str) -> str:
+    return _PROACTIVE_MARKER_RE.sub("", text.strip(), count=1).strip()
+
+
+def _normalize_dedup_text(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", _strip_proactive_marker(text)).strip()
+
+
+def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
+    """Normalize a sequence of ``(role, text)`` pairs into strictly alternating user/assistant turns.
+
+    Adjacent turns with the same role are merged with a newline (skipping
+    duplicate lines) so strict-alternation LLM providers never return HTTP 400.
+    """
+    normalized: list[list[str]] = []
+    for item in turns or ():
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        role, raw_text = item[0], item[1]
+        if role not in ("user", "assistant") or not isinstance(raw_text, str):
+            continue
+        text = raw_text.strip()
+        if not text:
+            continue
+        if normalized and normalized[-1][0] == role:
+            existing_norm = _normalize_dedup_text(normalized[-1][1])
+            incoming_norm = _normalize_dedup_text(text)
+            if not incoming_norm or incoming_norm == existing_norm:
+                continue
+            existing_lines = {_normalize_dedup_text(line) for line in normalized[-1][1].splitlines()}
+            if incoming_norm in existing_lines:
+                continue
+            normalized[-1][1] = normalized[-1][1] + "\n" + text
+        else:
+            normalized.append([role, text])
+    return tuple((role, text) for role, text in normalized)
+
+
+def extract_multi_turn_history(
+    dialogue: Any = (),
+    history: Any = (),
+    *,
+    max_turns: int = DEFAULT_CACHE_SHARING_HISTORY_TURNS,
+    max_chars: int = MAX_MULTI_TURN_CHARS,
+) -> tuple[tuple[str, str], ...]:
+    """Flatten, deduplicate, and strictly alternate chronological ``user``/``assistant`` turns.
+
+    - Merges ``dialogue`` (higher priority) and ``history`` chronologically.
+    - Deduplicates identical or eager-appended proactive messages across both
+      sources (stripping ``【已送达主动消息 · ...】`` prefixes and matching
+      within a bounded timestamp window or untimestamped overlap).
+    - Guarantees strict ``user`` / ``assistant`` alternation with zero adjacent
+      same-role messages.
+    """
+    limit = max(0, min(MAX_CACHE_SHARING_HISTORY_TURNS, int(max_turns)))
+    if limit <= 0:
+        return ()
+
+    # Tuple layout: (parsed_dt, raw_ts, source_priority, seq, role, clean_text, norm_text)
+    raw_events: list[tuple[datetime | None, str, int, int, str, str, str]] = []
+    seq = 0
+
+    for item in dialogue or ():
+        if not isinstance(item, Mapping):
+            continue
+        sub_items = item.get("messages") if isinstance(item.get("messages"), list) else (item,)
+        for msg in sub_items:
+            if not isinstance(msg, Mapping):
+                continue
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            raw_text = str(msg.get("text") or msg.get("content") or "").strip()
+            if not raw_text or raw_text == PROACTIVE_SESSION_START_ANCHOR:
+                continue
+            clean_text = _strip_proactive_marker(raw_text) if role == "assistant" else raw_text
+            norm_text = _normalize_dedup_text(clean_text)
+            if not clean_text or not norm_text:
+                continue
+            raw_ts = str(msg.get("received_at") or msg.get("delivered_at") or item.get("delivered_at") or "")
+            raw_events.append((_parse_iso_utc(raw_ts), raw_ts, 0, seq, role, clean_text, norm_text))
+            seq += 1
+
+    for item in history or ():
+        if not isinstance(item, Mapping):
+            continue
+        sub_items = item.get("messages") if isinstance(item.get("messages"), list) else (item,)
+        for msg in sub_items:
+            if not isinstance(msg, Mapping):
+                continue
+            raw_text = str(msg.get("text") or msg.get("content") or "").strip()
+            if not raw_text:
+                continue
+            clean_text = _strip_proactive_marker(raw_text)
+            norm_text = _normalize_dedup_text(clean_text)
+            if not clean_text or not norm_text:
+                continue
+            raw_ts = str(msg.get("delivered_at") or item.get("delivered_at") or "")
+            raw_events.append((_parse_iso_utc(raw_ts), raw_ts, 1, seq, "assistant", clean_text, norm_text))
+            seq += 1
+
+    if not raw_events:
+        return ()
+
+    if any(ev[0] is not None or ev[1] for ev in raw_events):
+        epoch_max = datetime.max.replace(tzinfo=timezone.utc)
+        raw_events.sort(
+            key=lambda ev: (
+                0 if ev[0] is not None else (1 if ev[1] else 2),
+                ev[0] if ev[0] is not None else epoch_max,
+                ev[1],
+                ev[2],
+                ev[3],
+            )
+        )
+
+    # Deduplicate overlapping records (especially proactive messages eager-appended into dialogue).
+    deduped: list[tuple[datetime | None, str, str, str]] = []
+    for dt, _raw_ts, _priority, _idx, role, clean_text, norm_text in raw_events:
+        is_dup = False
+        # Check recent kept entries for overlap.
+        for prev_dt, prev_role, _prev_text, prev_norm in reversed(deduped[-16:]):
+            if prev_role != role or prev_norm != norm_text:
+                continue
+            if dt is not None and prev_dt is not None:
+                if abs((dt - prev_dt).total_seconds()) <= DEDUP_TIME_WINDOW_SECONDS:
+                    is_dup = True
+                    break
+            else:
+                # Missing timestamp on either side: treat identical recent same-role text as duplicate.
+                is_dup = True
+                break
+        if not is_dup and deduped and deduped[-1][1] == role and deduped[-1][3] == norm_text:
+            is_dup = True
+        if not is_dup:
+            deduped.append((dt, role, clean_text, norm_text))
+
+    # Enforce strict user / assistant alternation before slicing tail budget.
+    alternating = normalize_multi_turn_messages([(role, text) for _dt, role, text, _norm in deduped])
+    if not alternating:
+        return ()
+
+    # Keep the most recent contiguous turns within turn and character budgets.
+    # Taking a contiguous suffix preserves strict role alternation by construction.
+    selected: list[tuple[str, str]] = []
+    remaining = max(200, int(max_chars))
+    for role, text in reversed(alternating):
+        if len(selected) >= limit:
+            break
+        snippet = text if len(text) <= remaining else text[:remaining].rstrip() + "…"
+        if not snippet:
+            break
+        selected.append((role, snippet))
+        remaining -= len(snippet)
+        if remaining <= 40:
+            break
+    selected.reverse()
+    return tuple(selected)
+
+
+def apply_cache_sharing(
+    request: PromptRequest,
+    *,
+    shared_system_prefix: str | None,
+    multi_turn_history: tuple[tuple[str, str], ...] = (),
+) -> PromptRequest:
+    """Attach a sanitized shared prefix and normalized history onto a full proactive ``PromptRequest``.
+
+    Preserves 100% of ``request.context.materials`` and ``request.user_instruction``
+    so proactive capabilities (weather, memory, calendar, cadence, images,
+    reactions, voice, poke) remain completely intact.
+    """
+    clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
+    if not clean_prefix:
+        return request
+    normalized_turns = normalize_multi_turn_messages(multi_turn_history)
+    return replace(
+        request,
+        shared_system_prefix=clean_prefix,
+        multi_turn_history=normalized_turns,
+    )
+
+
+__all__ = [
+    "DEDUP_TIME_WINDOW_SECONDS",
+    "DEFAULT_CACHE_SHARING_HISTORY_TURNS",
+    "ForegroundPrefixCache",
+    "ForegroundPrefixSnapshot",
+    "LEGACY_PREFIX_METADATA_NS",
+    "MAX_CACHE_SHARING_HISTORY_TURNS",
+    "MAX_MULTI_TURN_CHARS",
+    "PREFIX_METADATA_NS",
+    "PROACTIVE_SESSION_START_ANCHOR",
+    "apply_cache_sharing",
+    "extract_multi_turn_history",
+    "foreground_system_hash",
+    "normalize_multi_turn_messages",
+    "persona_sha256",
+    "role_id_for",
+    "role_revision_for",
+    "sanitize_foreground_prefix",
+    "scope_key_for",
+    "window_key_for",
+]

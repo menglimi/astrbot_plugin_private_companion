@@ -312,6 +312,10 @@ class PromptRequest:
     # Per-round guidance carried in the user message so the system prompt prefix
     # stays byte-identical across turns and maximizes provider prompt caching.
     user_instruction: str = ""
+    # Optional sanitized pure foreground role prefix + strictly alternating
+    # multi-turn dialogue for opt-in cache-sharing proactive tasks.
+    shared_system_prefix: str | None = None
+    multi_turn_history: tuple[tuple[str, str], ...] = ()
 
     @property
     def host_role_instruction(self) -> str:
@@ -323,6 +327,22 @@ class PromptRequest:
         if self.role_guard_instruction is not None and (
                 type(self.role_guard_instruction) is not str or len(self.role_guard_instruction) > 65536):
             raise ReferenceValidationError("host role guard instruction must be bounded text")
+        if self.shared_system_prefix is not None:
+            if (type(self.shared_system_prefix) is not str
+                    or not self.shared_system_prefix.strip()
+                    or len(self.shared_system_prefix) > 131072):
+                raise ReferenceValidationError("shared system prefix must be bounded nonempty text")
+            if self.output_format not in ("proactive_contact", "proactive_plan"):
+                raise ReferenceValidationError("shared system prefix is only supported for proactive tasks")
+        if (type(self.multi_turn_history) is not tuple
+                or len(self.multi_turn_history) > 32
+                or any(
+                    type(turn) is not tuple or len(turn) != 2
+                    or turn[0] not in ("user", "assistant")
+                    or type(turn[1]) is not str or not turn[1].strip() or len(turn[1]) > 16384
+                    for turn in self.multi_turn_history
+                )):
+            raise ReferenceValidationError("multi_turn_history must contain bounded user/assistant text turns")
         if (type(self.user_input_image_sources) is not tuple
                 or any(not isinstance(source, SourceRef) for source in self.user_input_image_sources)
                 or len(set(self.user_input_image_sources)) != len(self.user_input_image_sources)
