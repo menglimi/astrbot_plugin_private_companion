@@ -287,16 +287,56 @@ window.CompanionWorkbench = (() => {
      the background refresh still reconciles the edit token. */
   const READ_CACHE = new Map();
   const READ_CACHE_MS = 15000;
+  const IN_FLIGHT_GETS = new Map();
+  let getCacheEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const clonePayload = payload => {
+    if (payload == null || typeof payload !== "object") return payload;
+    try { return JSON.parse(JSON.stringify(payload)); } catch (_) { return payload; }
+  };
   const readCache = key => {
     const item = READ_CACHE.get(key);
     if (!item || Date.now() - item.at > READ_CACHE_MS) { READ_CACHE.delete(key); return null; }
-    return JSON.parse(JSON.stringify(item.payload));
+    return clonePayload(item.payload);
   };
   const writeCache = (key, payload) => {
     if (READ_CACHE.size > 256) READ_CACHE.clear();
-    try { READ_CACHE.set(key, {at: Date.now(), payload: JSON.parse(JSON.stringify(payload))}); } catch {}
+    try { READ_CACHE.set(key, {at: Date.now(), payload: clonePayload(payload)}); } catch {}
   };
-  const clearReadCache = () => READ_CACHE.clear();
+  const clearReadCache = () => {
+    getCacheEpoch += 1;
+    READ_CACHE.clear();
+    IN_FLIGHT_GETS.clear();
+  };
+  const localDedupGet = (cacheKey, fetcher, {bypassCache = false, dedupOnly = false} = {}) => {
+    if (bypassCache) {
+      try { return Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    }
+    if (!dedupOnly) {
+      const cached = readCache(cacheKey);
+      if (cached) return Promise.resolve(cached);
+    }
+    if (IN_FLIGHT_GETS.has(cacheKey)) return IN_FLIGHT_GETS.get(cacheKey).then(clonePayload);
+    const epochAtStart = getCacheEpoch;
+    let raw;
+    try { raw = Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    const shared = raw.then(value => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      if (epochAtStart === getCacheEpoch) writeCache(cacheKey, value);
+      return value;
+    }, err => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      throw err;
+    });
+    IN_FLIGHT_GETS.set(cacheKey, shared);
+    return shared.then(clonePayload);
+  };
 
   /* === 字段契约：把后端 FieldDefinition 收敛成渲染所需的最小形状 === */
   function contract(name, definition, choices = null) {
@@ -1708,54 +1748,75 @@ window.CompanionWorkbench = (() => {
       paint();
     }
 
-    async function api(method, path, body, query) {
-      let timer;
-      try {
-        /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
-           写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
-           用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
-           undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
-           「去等」根本没发生。 */
-        const product = window.CompanionProduct;
-        const bridge = product?.bridgeNow?.() || (product?.bridgeFor
-          ? await product.bridgeFor() : window.AstrBotPluginPage);
-        if (!bridge?.apiGet) throw error("bridge_unavailable");
-        const route = relative(path);
-        /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
-           目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
-           `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
-           「未找到该路由」+「Plugin bridge endpoint is invalid.」。
-           同一约定见 product-page.js 的 relative() 注释。 */
-        const response = await Promise.race([
-          method === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
-          new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
-        ]);
-        const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
-        let value = wrapped ? wrapped.data : response;
-        /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
-        if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
-            && !hasOwn(response, "status") && hasOwn(response, "data")
-            && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
-          value = response.data;
-        }
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
-        if (method !== "GET") clearReadCache();
-        return value;
-      } catch (problem) {
-        /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
-           常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
-           别把宿主原文同时摊到四张卡上。 */
-        if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
-          throw error("plugin_route_missing");
-        }
-        /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
-           code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
-           confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
-        const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
-        throw problem;
-      } finally { clearTimeout(timer); }
+    function api(method, path, body, query, options = {}) {
+      const verb = String(method || "GET").toUpperCase();
+      const execute = async () => {
+        let timer;
+        try {
+          /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
+             写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
+             用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
+             undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
+             「去等」根本没发生。 */
+          const product = window.CompanionProduct;
+          const bridge = product?.bridgeNow?.() || (product?.bridgeFor
+            ? await product.bridgeFor() : window.AstrBotPluginPage);
+          if (!bridge?.apiGet) throw error("bridge_unavailable");
+          const route = relative(path);
+          /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
+             目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
+             `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
+             「未找到该路由」+「Plugin bridge endpoint is invalid.」。
+             同一约定见 product-page.js 的 relative() 注释。 */
+          const response = await Promise.race([
+            verb === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
+            new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
+          ]);
+          const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
+          if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
+          let value = wrapped ? wrapped.data : response;
+          /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
+          if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
+              && !hasOwn(response, "status") && hasOwn(response, "data")
+              && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
+            value = response.data;
+          }
+          if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
+          if (verb !== "GET") {
+            clearReadCache();
+            product?.invalidateGetCache?.();
+          }
+          return value;
+        } catch (problem) {
+          /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
+             常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
+             别把宿主原文同时摊到四张卡上。 */
+          if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
+            throw error("plugin_route_missing");
+          }
+          /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
+             code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
+             confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
+          const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
+          if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
+          throw problem;
+        } finally { clearTimeout(timer); }
+      };
+      if (verb !== "GET") {
+        clearReadCache();
+        window.CompanionProduct?.invalidateGetCache?.();
+        return execute();
+      }
+      const product = window.CompanionProduct;
+      const scopePart = scopeKeyOverride || product?.scopeKey?.() || "";
+      const route = relative(path);
+      const dedupKey = `wb|${scopePart}|GET|${route}|${stableQueryKey(query || body)}`;
+      const bypassCache = options?.bypassCache === true;
+      const dedupOnly = options?.dedupOnly === true;
+      if (typeof product?.dedupGet === "function") {
+        return product.dedupGet(dedupKey, execute, {ttlMs: READ_CACHE_MS, bypassCache, dedupOnly});
+      }
+      return localDedupGet(dedupKey, execute, {bypassCache, dedupOnly});
     }
 
     /* 说明与错误接到控件上。屏幕阅读器停在某个输入框时，
@@ -2948,8 +3009,11 @@ window.CompanionWorkbench = (() => {
               ? (window.CompanionProduct?.selection?.() || {}) : {};
             const targetQuery = selection.target_id
               ? {target_id: selection.target_id, ...(selection.role_id ? {role_id: selection.role_id} : {})} : null;
+            const bypassGetCache = Boolean(options?.force || options?.discardDraft || state.stale || options?.allowCache === false);
+            const dedupOnlyGet = !options?.allowCache || keepDraft || Boolean(state.pending);
             payload = await api("GET", endpoint, null,
-              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined));
+              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined),
+              {bypassCache: bypassGetCache, dedupOnly: dedupOnlyGet});
             writeCache(cacheKey, payload);
             break;
           } catch (problem) {

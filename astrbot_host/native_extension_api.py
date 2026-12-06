@@ -8,6 +8,7 @@ import json
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError
 from .perception_api import PerceptionWebAPI
+from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
 
 PREFIX = "/astrbot_plugin_private_companion/extensions"
 
@@ -32,19 +33,146 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
             data["management"] = snapshot(service)
         return data
 
+    def _authorize_sync(self, runtime, username, at) -> None:
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+        from companion_v2.identity_policy.object_access import ObjectAccessPolicy
+        from companion_v2.execution.models import require
+        from .management_identity import dashboard_operator
+
+        operator = dashboard_operator(runtime, username, at=at)
+        require(ObjectAccessPolicy(runtime).feature_access(
+            operator,
+            scope=ScopeRef(runtime.installation_id, "companion", ScopeKind.SYSTEM, "page.management"),
+            action="memory.manage", observed_at=at,
+        ))
+
+    @staticmethod
+    def _compact_mihome_snapshot(raw):
+        if not isinstance(raw, dict):
+            return {"available": False, "devices": [], "tool_settings": {"enable_readonly_tool": False}}
+        if raw.get("available") is False:
+            return {
+                "available": False,
+                "reason": str(raw.get("reason") or ""),
+                "devices": [],
+                "tool_settings": {"enable_readonly_tool": False},
+            }
+        tool_cfg = raw.get("tool_settings") if isinstance(raw.get("tool_settings"), dict) else {}
+        devices = []
+        for item in raw.get("devices") if isinstance(raw.get("devices"), list) else ():
+            if not isinstance(item, dict):
+                continue
+            aliases = [
+                str(alias)[:120]
+                for alias in (item.get("aliases") if isinstance(item.get("aliases"), list) else ())[:20]
+                if isinstance(alias, str)
+            ]
+            if item.get("configured") is True or aliases:
+                devices.append({
+                    "configured": True,
+                    "name": str(item.get("name") or "")[:160],
+                    "aliases": aliases,
+                    "online": item.get("online") if isinstance(item.get("online"), bool) else None,
+                })
+        return {
+            "available": True,
+            "snapshot_at": str(raw.get("snapshot_at") or ""),
+            "tool_settings": {"enable_readonly_tool": tool_cfg.get("enable_readonly_tool") is True},
+            "devices": devices,
+        }
+
+    @classmethod
+    def _reality_overview_snapshot(cls, service):
+        """Build a lightweight Reality/MiHome overview without schema or OpenCV/audio probes."""
+        public_cfg = service.config.public() if hasattr(service, "config") and callable(getattr(service.config, "public", None)) else {}
+        if not isinstance(public_cfg, dict):
+            public_cfg = {}
+        mihome_cfg = public_cfg.get("mihome") if isinstance(public_cfg.get("mihome"), dict) else {}
+        compact_settings = {
+            "enabled": public_cfg.get("enabled", True) is not False,
+            "mihome": {"enabled": mihome_cfg.get("enabled", False) is True},
+        }
+        mihome_raw = None
+        mihome_api_getter = getattr(service, "_mihome_api", None)
+        if callable(mihome_api_getter):
+            try:
+                mihome_api = mihome_api_getter()
+                snapshotter = getattr(mihome_api, "page_snapshot", None) if mihome_api is not None else None
+                if callable(snapshotter):
+                    snap = snapshotter()
+                    mihome_raw = {"available": True, **snap} if isinstance(snap, dict) else {"available": True}
+            except Exception:
+                mihome_raw = {"available": False, "reason": "米家运行状态暂不可读取"}
+        elif getattr(service, "mihome_web_api", None) is not None and callable(getattr(service.mihome_web_api, "extension_snapshot", None)):
+            try:
+                snap = service.mihome_web_api.extension_snapshot()
+                mihome_raw = {"available": True, **snap} if isinstance(snap, dict) else {"available": True}
+            except Exception:
+                mihome_raw = {"available": False, "reason": "米家运行状态暂不可读取"}
+        if mihome_raw is None:
+            unavailable_reason = getattr(service, "mihome_unavailable_reason", None)
+            if callable(unavailable_reason):
+                mihome_raw = {"available": False, "reason": str(unavailable_reason() or "")}
+            elif hasattr(service, "extension_api") and callable(getattr(service.extension_api, "page_snapshot", None)):
+                try:
+                    full_mgmt = service.extension_api.page_snapshot()
+                    mihome_raw = full_mgmt.get("mihome") if isinstance(full_mgmt, dict) else None
+                except Exception:
+                    mihome_raw = None
+        return {
+            "settings": compact_settings,
+            "management": {"mihome": cls._compact_mihome_snapshot(mihome_raw)},
+        }
+
+    @classmethod
+    def read_reality_summary(cls, controller, *, bypass_cache: bool = False):
+        """Return compact cached Reality/MiHome overview for Perception without camera/audio/schema probes."""
+        if not bypass_cache:
+            hit, cached = cache_get(controller, "extensions", "reality_overview")
+            if hit:
+                return cached
+        registry = getattr(controller, "native_extensions", None)
+        service = registry.service("reality") if registry is not None else None
+        payload = {"extensions": {"reality": cls._reality_overview_snapshot(service)} if service is not None else {}}
+        cache_set(controller, "extensions", "reality_overview", payload)
+        return payload
+
     async def status(self):
         try:
             if request.query:
                 raise ValueError("unexpected query fields")
+            username = request.username
+            if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
             async with self.controller._control_lock:
-                self._authorize()
+                if self.controller._terminated:
+                    raise TaskError("staging_host_terminated", "plugin is stopped")
+                runtime = self.controller.runtime
+                if runtime is None:
+                    raise TaskError("staging_not_initialized", "load the V2 profile first")
+                at = self.controller.now()
                 registry = getattr(self.controller, "native_extensions", None)
+                services = [
+                    (name, registry.service(name))
+                    for name in ("reality", "together", "game", "live")
+                ] if registry is not None else []
+
+            def _read_extensions():
+                self._authorize_sync(runtime, username, at)
+                hit, cached = cache_get(self.controller, "extensions", "all")
+                if hit:
+                    return cached
                 extensions = {}
-                for name in ("reality", "together", "game", "live"):
-                    service = registry.service(name) if registry is not None else None
+                for name, service in services:
                     if service is not None:
                         extensions[name] = self._snapshot(registry, name, service)
-                return self._ok({"extensions": extensions})
+                cache_set(self.controller, "extensions", "all", extensions)
+                if "reality" in extensions:
+                    cache_set(self.controller, "extensions", "reality", {"extensions": {"reality": extensions["reality"]}})
+                return extensions
+
+            extensions = await asyncio.to_thread(_read_extensions)
+            return self._ok({"extensions": extensions})
         except (TaskError, ValueError) as error:
             return self._error(error)
 
@@ -71,6 +199,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                 if registry is None:
                     raise TaskError("native_settings_unavailable", "V2 native services are not loaded")
                 result = await registry.configure_service(data["extension_id"], data["updates"], data["revision"])
+                invalidate_perception_cache(self.controller, "extensions")
                 return self._ok(result)
         except (TaskError, ValueError, TypeError) as error:
             return self._error(error)
@@ -147,6 +276,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                 if data['action'] == 'cancel_reminder' and result.get('cancelled') is not True:
                     raise TaskError('native_reality_reminder_not_cancelled', '提醒未取消，请刷新提醒状态')
             current()
+            invalidate_perception_cache(self.controller, "extensions")
             response = {**self._snapshot(registry, name, service), 'result': result}
             if name == 'reality' and data['action'] == 'test_camera' and camera_preview is not None:
                 response['camera_preview'] = camera_preview

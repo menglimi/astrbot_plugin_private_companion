@@ -723,6 +723,8 @@ class PageWebAPI:
                     action="memory.manage", observed_at=recheck_at))
 
             await asyncio.to_thread(recheck_access)
+            from .native_perception_api import NativePerceptionWebAPI
+            NativePerceptionWebAPI.schedule_prewarm(controller, username=username, delay_seconds=0.0)
             return outcome_response(Outcome.success({"installation_id": runtime.installation_id,
                 # Backups cover the whole installation, not one relationship, so the
                 # endpoint sits beside the target list rather than inside a role.

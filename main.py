@@ -3470,6 +3470,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 设置测试任务停机清理失败 error_type=%s", type(error).__name__)
         try:
+            from .astrbot_host.native_perception_api import NativePerceptionWebAPI
+            await NativePerceptionWebAPI.acancel_prewarm(self.staging)
+        except Exception as error:
+            logger.warning("[CompanionV2] 感知预热任务停机清理失败 error_type=%s", type(error).__name__)
+        try:
             try:
                 await self.staging.terminate()
                 logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None

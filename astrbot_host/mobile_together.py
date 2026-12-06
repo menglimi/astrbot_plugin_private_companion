@@ -72,8 +72,10 @@ class MobileTogetherBridge:
                     candidates.add(user_id)
             runtime = getattr(controller, "runtime", None)
             if runtime is not None:
-                for row in runtime.read_all("SELECT value FROM runtime_metadata WHERE key LIKE ?",
-                                            ("host.multi.active:%",)):
+                for row in runtime.read_all(
+                    "SELECT value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                    ("host.multi.active:", "host.multi.active;"),
+                ):
                     try:
                         scope = ScopeRef.restore(json.loads(row["value"]))
                     except (ValueError, TypeError, KeyError):

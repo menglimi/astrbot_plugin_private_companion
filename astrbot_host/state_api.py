@@ -95,7 +95,10 @@ class StateWebAPI:
                     manager = StateManagement(session.application, session.profile.target)
                     return manager.command(operator, data)
 
-                return outcome_response(await asyncio.to_thread(execute_mutation))
+                result = outcome_response(await asyncio.to_thread(execute_mutation))
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
+                return result
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:

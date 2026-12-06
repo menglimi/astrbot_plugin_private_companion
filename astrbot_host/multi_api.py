@@ -453,6 +453,17 @@ class MultiHostWebAPI:
                 routes.extend((role["image_material_api"] + path.removeprefix(IMAGE_MATERIAL_PREFIX),
                                handler, methods, description)
                               for path, handler, methods, description in ImageMaterialsWebAPI(view).routes())
+        # Keep hot literal read routes at the head of registered_web_apis so
+        # AstrBot's linear route matcher hits them in <0.1ms without thrashing
+        # Python's 512-entry regex cache across hundreds of per-role routes.
+        hot_exact = frozenset((PREFIX + "/page/targets", PREFIX + "/status", PREFIX + "/performance"))
+        routes.sort(
+            key=lambda entry: (
+                0 if entry[0].endswith("/perception-native/dashboard-summary")
+                else 1 if entry[0] in hot_exact
+                else 2
+            )
+        )
         self._register_routes(register, routes)
         try:
             from .optional_persona_designer import register_optional_designer

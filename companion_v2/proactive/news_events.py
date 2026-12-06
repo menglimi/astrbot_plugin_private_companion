@@ -430,7 +430,7 @@ class NewsContactEvents:
         return digest([getattr(port, "fingerprint", None), getattr(port, "kind", ""),
                        getattr(port, "source_label", "")])
 
-    def diagnostic(self, context, preferences):
+    def diagnostic(self, context, preferences, *, include_full_text=True):
         """Return only bounded, non-secret fetch state for the management page."""
         try:
             port = self._source(preferences, context)
@@ -461,12 +461,22 @@ class NewsContactEvents:
         item_count = status.get("item_count", 0)
         if type(item_count) is not int or item_count < 0:
             item_count = 0
-        items = status.get("items", [])
-        if type(items) is not list:
-            items = []
-        items = [item for item in items[:MAX_FEED_ITEMS]
-                 if type(item) is dict and type(item.get("title")) is str
-                 and type(item.get("url")) is str and type(item.get("published_at")) is str]
+        raw_items = status.get("items", [])
+        if type(raw_items) is not list:
+            raw_items = []
+        items = []
+        for item in raw_items[:MAX_FEED_ITEMS]:
+            if (type(item) is not dict or type(item.get("title")) is not str
+                    or type(item.get("url")) is not str or type(item.get("published_at")) is not str):
+                continue
+            if include_full_text:
+                items.append(item)
+            else:
+                compact_item = {k: v for k, v in item.items() if k != "full_text"}
+                raw_full = item.get("full_text")
+                if type(raw_full) is str and raw_full.strip():
+                    compact_item["has_full_text"] = True
+                items.append(compact_item)
         last_attempt_at = status.get("last_attempt_at")
         last_checked_at = status.get("last_success_at") or status.get("last_checked_at")
         if port is None:
@@ -486,7 +496,7 @@ class NewsContactEvents:
                 "failure": failure, "item_count": item_count, "items": items,
                 "candidate": bool(status.get("candidate", False))}
 
-    def role_materials(self, settings, at):
+    def role_materials(self, settings, at, *, include_full_text=True):
         """Project only role-wide public discoveries, independent of a private window."""
         preferences = type("SharedFeedPreferences", (), {"values": settings})()
         try:
@@ -495,9 +505,9 @@ class NewsContactEvents:
             port = None
         if not self._source_enabled(preferences) or port is None:
             return {"state": "not_configured", "checked_at": None, "failure": None, "items": []}
-        return self._project_shared_materials(port, at)
+        return self._project_shared_materials(port, at, include_full_text=include_full_text)
 
-    def shared_materials(self, context, settings, at):
+    def shared_materials(self, context, settings, at, *, include_full_text=True):
         """Project the current public feed for one authorized private conversation."""
         if context.scope.kind is not ScopeKind.PRIVATE:
             return {"state": "unavailable", "checked_at": None, "failure": None, "items": []}
@@ -508,9 +518,9 @@ class NewsContactEvents:
             port = None
         if not self._maintenance_allowed(context, preferences) or port is None:
             return {"state": "not_configured", "checked_at": None, "failure": None, "items": []}
-        return self._project_shared_materials(port, at)
+        return self._project_shared_materials(port, at, include_full_text=include_full_text)
 
-    def _project_shared_materials(self, port, at):
+    def _project_shared_materials(self, port, at, *, include_full_text=True):
         cached = self._shared_feed(port)
         worker = self._maintenance_workers.get(self._feed_cache_key(port))
         if cached is None:
@@ -540,7 +550,10 @@ class NewsContactEvents:
                 "url": url}
             raw_full = article.get("full_text")
             if type(raw_full) is str and raw_full.strip():
-                entry["full_text"] = raw_full.strip()[:MAX_FULL_TEXT]
+                if include_full_text:
+                    entry["full_text"] = raw_full.strip()[:MAX_FULL_TEXT]
+                else:
+                    entry["has_full_text"] = True
             items.append(entry)
         state = "failed" if cached.get("failure") else "ready" if checked_at else "not_checked"
         if state == "failed" and items:

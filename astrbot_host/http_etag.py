@@ -124,18 +124,42 @@ def _is_live_asgi_request(req: Any) -> bool:
     return isinstance(scope, Mapping) and "app" in scope
 
 
+def encode_json_bytes(value: Any) -> bytes:
+    """Serialize ``value`` as compact UTF-8 JSON bytes without \\uXXXX CJK inflation."""
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except TypeError:
+        normalized = jsonable_encoder(value) if jsonable_encoder is not None else value
+        return json.dumps(
+            normalized, ensure_ascii=False, separators=(",", ":"), default=str
+        ).encode("utf-8")
+
+
+if JSONResponse is not None:
+    class _UTF8JSONResponse(JSONResponse):
+        """JSONResponse subclass emitting compact UTF-8 or pre-encoded bytes directly."""
+
+        def render(self, content: Any) -> bytes:
+            if isinstance(content, (bytes, bytearray)):
+                return bytes(content)
+            return encode_json_bytes(content)
+else:
+    _UTF8JSONResponse = None
+
+
 def conditional_response(
     payload: Any,
     *,
     req: Any = None,
     etag: str | None = None,
     ignore_keys: tuple[str, ...] | frozenset[str] = (),
+    encoded_body: bytes | None = None,
 ) -> Any:
     """Apply HTTP ETag / 304 conditional response handling to a successful API payload.
 
     Preserves plain ``dict`` returns for direct unit-test invocations without
-    ``If-None-Match`` while emitting Starlette ``JSONResponse`` (with HTTP
-    ``ETag`` header) on live ASGI requests and ``Response(status_code=304)``
+    ``If-None-Match`` while emitting compact UTF-8 Starlette ``JSONResponse`` (with
+    HTTP ``ETag`` header) on live ASGI requests and ``Response(status_code=304)``
     whenever ``If-None-Match`` matches.
     """
     if not isinstance(payload, Mapping) or payload.get("status") != "ok":
@@ -144,19 +168,19 @@ def conditional_response(
     header_value = request_if_none_match(req)
     if header_value and etag_matches(header_value, tag):
         return not_modified_response(tag)
-    envelope = {**payload, "etag": tag}
-    if JSONResponse is not None and _is_live_asgi_request(req):
-        content = jsonable_encoder(envelope) if jsonable_encoder is not None else envelope
-        return JSONResponse(
-            content=content,
+    if _UTF8JSONResponse is not None and _is_live_asgi_request(req):
+        body = encoded_body if encoded_body is not None else encode_json_bytes({**payload, "etag": tag})
+        return _UTF8JSONResponse(
+            content=body,
             headers={"ETag": tag, "Cache-Control": "no-cache"},
         )
-    return envelope
+    return {**payload, "etag": tag}
 
 
 __all__ = [
     "compute_etag",
     "conditional_response",
+    "encode_json_bytes",
     "etag_matches",
     "not_modified_response",
     "request_if_none_match",
