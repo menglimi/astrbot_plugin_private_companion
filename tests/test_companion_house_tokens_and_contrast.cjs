@@ -186,7 +186,36 @@ test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读�
     "theme-skins.css 必须位于 styles.css 与 maintenance-page.css 之后才能稳定覆盖");
 });
 
-test("三大嵌入式工作区（persona / designer / relationships）补齐六套主题且暗色对比度达标", () => {
+function resolveTokenValue(value, maps, depth = 0) {
+  if (!value || depth > 8) return value;
+  const trimmed = String(value).trim();
+  const varMatch = /^var\(\s*(--[a-z0-9-]+)\s*(?:,\s*([^)]+))?\)$/i.exec(trimmed);
+  if (!varMatch) return trimmed;
+  const [, name, fallback] = varMatch;
+  for (const map of maps) {
+    if (map && map[name] && map[name] !== trimmed) {
+      return resolveTokenValue(map[name], maps, depth + 1);
+    }
+  }
+  return fallback ? resolveTokenValue(fallback.trim(), maps, depth + 1) : trimmed;
+}
+
+function extractRootVarMap(css) {
+  const clean = stripComments(css);
+  const map = {};
+  for (const match of clean.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const [, selector, body] = match;
+    if (!/(^|,)\s*:root(?:\[data-theme\])?\s*(,|$)/.test(selector.trim())) continue;
+    for (const decl of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) {
+      map[decl[1]] = decl[2].trim();
+    }
+  }
+  return map;
+}
+
+test("三大嵌入式工作区（persona / designer / relationships）同源继承六套主题且暗色对比度达标", () => {
+  const tokensMaps = extractThemeMaps(readPage("tokens.css"));
+  const bridgeMap = extractRootVarMap(readPage("workspace-theme.css"));
   const workspaces = [
     ["persona", path.join(ROOT, "pages", "人物设定工坊", "style.css")],
     ["designer", path.join(ROOT, "pages", "新的她", "style.css")],
@@ -199,26 +228,40 @@ test("三大嵌入式工作区（persona / designer / relationships）补齐六�
     assert.equal(projected.replace(/\r\n/g, "\n").trim(), css.replace(/\r\n/g, "\n").trim(),
       `workspaces/${name}/style.css 与源码页不同步`);
 
-    const themes = extractThemeMaps(css);
+    // 确认工作区样式表自身零静态硬编码 hex/rgba 副本色板，统一经 --t-* 继承主壳 6 套主题
+    const cleanCss = stripComments(css);
+    assert.doesNotMatch(cleanCss, /#[0-9a-fA-F]{3,8}\b|\brgba?\(/,
+      `${name}/style.css 不得保留硬编码色值，应统一继承 tokens.css --t-*`);
+
+    const wsRoot = extractRootVarMap(css);
     for (const id of ["dawn", "courtyard", "dusk", "night", "walnut", "contrast"]) {
-      assert.ok(themes.has(id), `${name} 缺少 data-theme="${id}"`);
+      assert.match(cleanCss, new RegExp(`:root\\[data-theme="${id}"\\]`), `${name} 缺少 data-theme="${id}" color-scheme 声明`);
+      const palette = tokensMaps.get(id);
+      assert.ok(palette, `tokens.css 缺少主题 ${id}`);
+      const resolve = key => resolveTokenValue(bridgeMap[key] || wsRoot[key], [palette, bridgeMap, wsRoot]);
+      assert.ok(contrastRatio(resolve("--ink"), resolve("--surface")) >= 4.5,
+        `${name} 的 ${id} 正文/表面对比度不足`);
+      assert.ok(contrastRatio(resolve("--on-solid"), resolve("--accent-solid")) >= 4.5,
+        `${name} 的 ${id} 主按钮对比度不足`);
     }
 
     for (const darkId of ["night", "walnut"]) {
-      const dark = themes.get(darkId);
-      assert.equal(dark["color-scheme"], undefined, "color-scheme 不是自定义属性");
-      const blockMatch = stripComments(css).match(
-        new RegExp(`:root\\[data-theme="${darkId}"\\][^{]*\\{([^{}]+)\\}`));
-      assert.ok(blockMatch, `${name} 找不到 ${darkId} 规则块`);
-      assert.match(blockMatch[1], /color-scheme\s*:\s*dark/,
+      const palette = tokensMaps.get(darkId);
+      const resolve = key => resolveTokenValue(bridgeMap[key] || wsRoot[key], [palette, bridgeMap, wsRoot]);
+      assert.match(cleanCss, new RegExp(`:root\\[data-theme="${darkId}"\\][^{]*\\{[^}]*color-scheme\\s*:\\s*dark`),
         `${name} 的 ${darkId} 必须声明 color-scheme: dark`);
-      assert.ok(dark["--page"] && dark["--surface"] && dark["--ink"],
-        `${name} 的 ${darkId} 必须声明暗色表面与文字变量`);
-      assert.ok(relativeLuminance(hexToRgb(dark["--page"])) < 0.05,
-        `${name} 的 ${darkId} 背景必须是深色，实测 ${dark["--page"]}`);
-      assert.ok(contrastRatio(dark["--ink"], dark["--surface"]) >= 7.0,
+      const pageColor = resolve("--page");
+      const surfaceColor = resolve("--surface");
+      const inkColor = resolve("--ink");
+      const onSolid = resolve("--on-solid");
+      const accentSolid = resolve("--accent-solid");
+      assert.ok(pageColor && surfaceColor && inkColor,
+        `${name} 的 ${darkId} 必须可解析暗色表面与文字变量`);
+      assert.ok(relativeLuminance(hexToRgb(pageColor)) < 0.05,
+        `${name} 的 ${darkId} 背景必须是深色，实测 ${pageColor}`);
+      assert.ok(contrastRatio(inkColor, surfaceColor) >= 7.0,
         `${name} 的 ${darkId} 正文/表面对比度不足`);
-      assert.ok(contrastRatio(dark["--on-solid"], dark["--accent-solid"]) >= 4.5,
+      assert.ok(contrastRatio(onSolid, accentSolid) >= 4.5,
         `${name} 的 ${darkId} 主按钮对比度不足`);
     }
   }

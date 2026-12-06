@@ -1,42 +1,92 @@
-/* Bundled workspaces project the cottage palette into their existing variables.
+/* Bundled and standalone workspaces project the cottage palette into their
+   existing variables from the single tokens.css source of truth.
    tools/sync_framework_page.py supplies --t-* from tokens.css without copying
    layout, dimensions or component rules into the workspace. */
+:root,
 :root[data-theme] {
   color-scheme: light;
   --radius:var(--skin-r-md,12px);
+  /* Universal shell-aligned semantic aliases */
+  --bg-canvas: var(--t-canvas);
+  --bg-surface: var(--t-surface);
+  --bg-surface-soft: var(--t-surface-soft);
+  --bg-surface-raised: var(--t-surface-raised);
+  --bg-surface-sunken: var(--t-surface-sunken);
+  --text-primary: var(--t-text);
+  --text-strong: var(--t-text-strong);
+  --text-muted: var(--t-text-soft);
+  --text-faint: var(--t-text-faint);
+  --border-subtle: var(--t-line);
+  --border-strong: var(--t-line-firm);
+  --accent-primary: var(--t-accent);
+  /* Workspace palette projection across all 6 embedded workspaces */
   --page: var(--t-canvas);
   --surface: var(--t-surface);
   --surface-soft: var(--t-surface-soft);
   --surface-muted: var(--t-surface-soft);
+  --surface-raised: var(--t-surface-raised);
+  --surface-sunken: var(--t-surface-sunken);
+  --veil: var(--t-veil);
   --ink: var(--t-text);
+  --ink-strong: var(--t-text-strong);
   --muted: var(--t-text-soft);
   --ink-soft: var(--t-text-faint);
+  --quiet: var(--t-text-faint);
   --line: var(--t-line);
   --line-strong: var(--t-line-firm);
   --accent: var(--t-accent);
-  --accent-strong: var(--t-accent-hover);
+  --accent-strong: var(--t-accent-ink);
+  --accent-ink: var(--t-accent-ink);
   --accent-soft: var(--t-accent-quiet);
   --accent-solid: var(--t-accent-solid);
   --accent-solid-hover: var(--t-accent-solid-hover);
   --on-solid: var(--t-on-solid);
+  --focus: var(--t-focus);
+  --ok: var(--t-ok);
+  --ok-ink: var(--t-ok-ink);
+  --ok-soft: var(--t-ok-quiet);
   --green: var(--t-ok-ink);
   --green-soft: var(--t-ok-quiet);
   --success: var(--t-ok-ink);
   --success-soft: var(--t-ok-quiet);
+  --warn: var(--t-warn);
+  --warn-ink: var(--t-warn-ink);
+  --warn-soft: var(--t-warn-quiet);
   --amber: var(--t-warn-ink);
   --amber-soft: var(--t-warn-quiet);
   --warning: var(--t-warn-ink);
   --warning-soft: var(--t-warn-quiet);
   --danger: var(--t-risk-ink);
   --danger-soft: var(--t-risk-quiet);
+  --risk: var(--t-risk);
+  --risk-soft: var(--t-risk-quiet);
   --info: var(--t-accent-ink);
   --info-soft: var(--t-accent-quiet);
+  /* Identity workspace semantic accents */
+  --teal: var(--t-ok-ink);
+  --teal-soft: var(--t-ok-quiet);
+  --blue: var(--t-accent);
+  --blue-soft: var(--t-accent-quiet);
+  --coral: var(--t-warn-ink);
+  --coral-soft: var(--t-warn-quiet);
+  --gold: var(--t-accent-solid);
+  --gold-soft: var(--t-accent-quiet);
+  --tier-core: var(--t-warn-ink);
+  --tier-important: var(--t-ok-ink);
+  --tier-standard: var(--t-text-soft);
+  /* Adaptive avatar contrast parameters */
+  --avatar-s: 45%;
+  --avatar-l: 48%;
+  --avatar-text-l: 42%;
   --shadow: var(--t-shadow);
   --shadow-lift: var(--t-shadow-lift);
   --backdrop: var(--scrim, color-mix(in srgb, var(--t-text-strong) 45%, transparent));
 }
 :root[data-theme="night"], :root[data-theme="dark"], :root[data-theme="walnut"] {
   color-scheme: dark;
+  --avatar-s: 42%;
+  --avatar-l: 56%;
+  --avatar-text-l: 76%;
   --backdrop: var(--scrim, color-mix(in srgb, var(--t-canvas) 76%, transparent));
 }
 :root[data-theme] body {

@@ -2703,9 +2703,24 @@ window.CompanionSetup = (() => {
     const host = root?.querySelector("#setupLegacySettingsHost");
     const role = legacySelection().role;
     if (!editor || !host || !role) return;
-    if (editor.mount === "models" && role.model_api && window.CompanionModelsPage?.mount) {
-      window.CompanionModelsPage.mount(host, {endpoint: role.model_api});
-      return;
+    if (editor.mount === "models" && role.model_api) {
+      if (window.CompanionModelsPage?.mount) {
+        window.CompanionModelsPage.mount(host, {endpoint: role.model_api});
+        return;
+      }
+      if (window.CompanionPanelKit?.assets?.ensureLazyGroup) {
+        host.innerHTML = `<p class="setup-migration-detail-note" role="status">正在按需加载模型与连接模块…</p>`;
+        void window.CompanionPanelKit.assets.ensureLazyGroup("models").then(() => {
+          if (host.isConnected && window.CompanionModelsPage?.mount) {
+            window.CompanionModelsPage.mount(host, {endpoint: role.model_api});
+          }
+        }).catch(() => {
+          if (host.isConnected) {
+            host.innerHTML = `<p class="setup-inline-error" role="alert">模型与连接模块加载失败，请刷新页面后重试。</p>`;
+          }
+        });
+        return;
+      }
     }
     // Role settings use the destination selected in the guide, not the shell's
     // current conversation. Installation settings keep their existing owner.

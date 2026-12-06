@@ -293,7 +293,11 @@ test("日记与生活工作区：嵌入态紧凑 ~44px 顶栏、4 列 KPI、info
   const css = read("pages", "日记与生活", "style.css");
   const js = read("pages", "日记与生活", "app.js");
 
-  assert.equal(html.replace('<script src="/api/plugin/page/bridge-sdk.js" defer></script>', '<script src="../../embedded-bridge.js" defer></script>'),
+  const expectedIndex = html
+    .replace('<script src="/api/plugin/page/bridge-sdk.js" defer></script>', '<script src="../../embedded-bridge.js" defer></script>')
+    .replaceAll('../陪伴小屋/tokens.css', '../../tokens.css')
+    .replaceAll('../陪伴小屋/workspace-theme.css', '../../workspace-theme.css');
+  assert.equal(expectedIndex,
     read("pages", "陪伴小屋", "workspaces", "life", "index.html"), "workspaces/life/index.html 应与源码同步");
   assert.equal(css, read("pages", "陪伴小屋", "workspaces", "life", "style.css"), "workspaces/life/style.css 应与源码同步");
   assert.equal(js, read("pages", "陪伴小屋", "workspaces", "life", "app.js"), "workspaces/life/app.js 应与源码同步");
@@ -323,10 +327,30 @@ test("日记与生活工作区：嵌入态紧凑 ~44px 顶栏、4 列 KPI、info
   assert.doesNotMatch(js, /\b(?:localStorage|sessionStorage)\b/, "日记与生活工作区不得硬依赖浏览器本地存储");
 });
 
-test("日记与生活工作区：六套主题色板齐全且核心前景/背景对比度全部满足 WCAG AA (>= 4.5:1)", () => {
+test("日记与生活工作区：同源继承六套主题色板且核心前景/背景对比度全部满足 WCAG AA (>= 4.5:1)", () => {
   const css = read("pages", "日记与生活", "style.css");
-  const themes = extractThemeMaps(css);
-  assert.equal(themes.size, 6);
+  const cleanCss = stripComments(css);
+  assert.doesNotMatch(cleanCss, /#[0-9a-fA-F]{3,8}\b|\brgba?\(/, "日记与生活/style.css 不得残留硬编码色值");
+  const tokensMaps = extractThemeMaps(read("pages", "陪伴小屋", "tokens.css"));
+  const bridgeCss = stripComments(read("pages", "陪伴小屋", "workspace-theme.css"));
+  const bridgeMap = {};
+  for (const match of bridgeCss.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    if (!/(^|,)\s*:root(?:\[data-theme\])?\s*(,|$)/.test(match[1].trim())) continue;
+    for (const decl of match[2].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) bridgeMap[decl[1]] = decl[2].trim();
+  }
+  const wsRoot = {};
+  for (const match of cleanCss.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    if (!/(^|,)\s*:root\s*(,|$)/.test(match[1].trim())) continue;
+    for (const decl of match[2].matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+)/gi)) wsRoot[decl[1]] = decl[2].trim();
+  }
+  const resolveVal = (value, maps, depth = 0) => {
+    if (!value || depth > 8) return value;
+    const m = /^var\(\s*(--[a-z0-9-]+)\s*(?:,\s*([^)]+))?\)$/i.exec(String(value).trim());
+    if (!m) return String(value).trim();
+    for (const map of maps) if (map[m[1]] && map[m[1]] !== value) return resolveVal(map[m[1]], maps, depth + 1);
+    return m[2] ? resolveVal(m[2].trim(), maps, depth + 1) : String(value).trim();
+  };
+  assert.equal(tokensMaps.size, 6);
 
   const pairs = [
     ["--ink", "--page"],
@@ -342,18 +366,22 @@ test("日记与生活工作区：六套主题色板齐全且核心前景/背景�
     ["--on-solid", "--accent-solid-hover"],
   ];
 
-  for (const [name, map] of themes) {
+  for (const [name, palette] of tokensMaps) {
+    assert.match(cleanCss, new RegExp(`:root\\[data-theme="${name}"\\]`), `life/style.css 缺少 ${name} color-scheme 声明`);
+    const resolve = key => resolveVal(bridgeMap[key] || wsRoot[key], [palette, bridgeMap, wsRoot]);
     for (const [fg, bg] of pairs) {
-      assert.ok(map[fg] && map[bg], `${name} 缺少 ${fg} 或 ${bg}`);
-      const ratio = contrastRatio(map[fg], map[bg]);
-      assert.ok(ratio >= 4.5, `${name}: ${fg} (${map[fg]}) on ${bg} (${map[bg]}) 仅 ${ratio.toFixed(2)}:1 (< 4.5:1)`);
+      const fgVal = resolve(fg), bgVal = resolve(bg);
+      assert.ok(fgVal && bgVal, `${name} 缺少 ${fg} 或 ${bg}`);
+      const ratio = contrastRatio(fgVal, bgVal);
+      assert.ok(ratio >= 4.5, `${name}: ${fg} (${fgVal}) on ${bg} (${bgVal}) 仅 ${ratio.toFixed(2)}:1 (< 4.5:1)`);
     }
   }
 
   for (const darkName of ["night", "walnut"]) {
-    const dark = themes.get(darkName);
-    assert.ok(relativeLuminance(hexToRgb(dark["--page"])) < 0.05, `${darkName} 页面底色必须是深色`);
-    assert.ok(contrastRatio(dark["--ink"], dark["--surface"]) >= 7.0, `${darkName} 正文对比度应 >= 7:1`);
+    const palette = tokensMaps.get(darkName);
+    const resolve = key => resolveVal(bridgeMap[key] || wsRoot[key], [palette, bridgeMap, wsRoot]);
+    assert.ok(relativeLuminance(hexToRgb(resolve("--page"))) < 0.05, `${darkName} 页面底色必须是深色`);
+    assert.ok(contrastRatio(resolve("--ink"), resolve("--surface")) >= 7.0, `${darkName} 正文对比度应 >= 7:1`);
   }
 });
 

@@ -166,6 +166,20 @@
         }, { once: true });
       }
       if (node.tagName === "SCRIPT") {
+        const lazyGroup = node.getAttribute("data-lazy-group");
+        const src = node.src || node.getAttribute("src") || "";
+        if (lazyGroup && src) {
+          /* 非首屏重型静态模块：保留宿主重写后的 asset_token 与 ?v= 强缓存地址，
+             延后至用户进入对应页签或全局搜索跳转时由 CompanionPanelKit.assets 按需拉取。 */
+          const queue = (window.__companionLazyScripts = window.__companionLazyScripts || {});
+          if (!Array.isArray(queue[lazyGroup])) queue[lazyGroup] = [];
+          const key = node.getAttribute("data-lazy-key") || src;
+          queue[lazyGroup].push({ src, key });
+          if (typeof window.CompanionPanelKit?.assets?.registerLazyGroup === "function") {
+            window.CompanionPanelKit.assets.registerLazyGroup(lazyGroup, queue[lazyGroup]);
+          }
+          continue;
+        }
         /* Dynamic classic scripts default to async.  Explicitly preserve the
            author order: app.js runs after the shell dependencies and before the
            larger page modules, which re-render once all of them have landed. */
