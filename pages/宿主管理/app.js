@@ -2086,7 +2086,8 @@
         renderBindingEditor(result.configuration);
       }
       acquaintanceDirectory = null;
-      window.parent?.postMessage?.({channel: "companion-workspace", kind: "host-mappings-updated"}, "*");
+      const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+      window.parent?.postMessage?.({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "host-mappings-updated"}, "*");
       try { await readStatus(); }
       catch { notice("群目标已保存；运行状态暂未读到，可重新读取。", "info"); return; }
       const saved = (bindingConfig?.groups || []).map(groupRouteKey).sort();
@@ -2163,7 +2164,8 @@
       bindingsDirty = false;
       if (result.configuration) renderBindingEditor(result.configuration);
       acquaintanceDirectory = null;
-      window.parent?.postMessage?.({channel: "companion-workspace", kind: "host-mappings-updated"}, "*");
+      const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+      window.parent?.postMessage?.({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "host-mappings-updated"}, "*");
       try { await readStatus(); }
       catch { notice("角色映射已保存；运行状态暂未读到，可重新读取。", "info"); return; }
       const repaired = result.repaired_settings && Object.keys(result.repaired_settings).length
@@ -2463,14 +2465,47 @@
     }
   }
   boot();
-  setInterval(refreshRuntimeStatus, 10000);
-  document.addEventListener("visibilitychange", refreshRuntimeStatus);
-  window.addEventListener("focus", refreshRuntimeStatus);
-  /* Native session discovery walks AstrBot's platform/persona directories and
-     is much heavier than a status read. Refresh runtime state separately so
-     connection recovery remains visible while a mapping draft is being edited. */
-  setInterval(() => {
-    if (host && !busy && !bindingsDirty && !groupTargetsDirty
-        && document.visibilityState !== "hidden" && !topologySelection) void readBindingConfig();
-  }, 30000);
+  let runtimeStatusTimer = null;
+  let bindingConfigTimer = null;
+  function stopBackgroundPolling() {
+    if (runtimeStatusTimer !== null) {
+      clearInterval(runtimeStatusTimer);
+      runtimeStatusTimer = null;
+    }
+    if (bindingConfigTimer !== null) {
+      clearInterval(bindingConfigTimer);
+      bindingConfigTimer = null;
+    }
+  }
+  function startBackgroundPolling() {
+    if (document.visibilityState === "hidden") return;
+    if (runtimeStatusTimer === null) {
+      runtimeStatusTimer = setInterval(() => {
+        if (document.visibilityState === "visible") void refreshRuntimeStatus();
+      }, 10000);
+    }
+    /* Native session discovery walks AstrBot's platform/persona directories and
+       is much heavier than a status read. Refresh runtime state separately so
+       connection recovery remains visible while a mapping draft is being edited. */
+    if (bindingConfigTimer === null) {
+      bindingConfigTimer = setInterval(() => {
+        if (host && !busy && !bindingsDirty && !groupTargetsDirty
+            && document.visibilityState === "visible" && !topologySelection) void readBindingConfig();
+      }, 30000);
+    }
+  }
+  function handleVisibilityChange() {
+    if (document.visibilityState === "hidden") {
+      stopBackgroundPolling();
+    } else {
+      startBackgroundPolling();
+      void refreshRuntimeStatus();
+    }
+  }
+  startBackgroundPolling();
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("focus", () => {
+    if (document.visibilityState !== "hidden") void refreshRuntimeStatus();
+  });
+  window.addEventListener("pagehide", stopBackgroundPolling);
 })();

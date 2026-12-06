@@ -358,7 +358,7 @@ dialog:not([open])::backdrop { pointer-events: none; }
   }
 }
 .is-search-target {
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-sm);
   outline: 2px solid color-mix(in srgb, var(--t-accent) 68%, transparent);
   outline-offset: 2px;
   animation: search-target-pulse 2.4s var(--ease-control) 1;

@@ -5,7 +5,7 @@
     /* 首屏防闪：性能模式开关检查完成前不显示完整小屋 DOM。 */
     html[data-companion-booting] body { visibility: hidden !important; }
     .companion-performance-page {
-      box-sizing: border-box; min-height: 100vh; margin: 0; padding: 28px 18px;
+      box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0; padding: 28px 18px;
       display: grid; place-items: center; color: #243047;
       background: radial-gradient(circle at 50% 0%, #eef5ff 0%, #f6f8fc 46%, #edf1f8 100%);
       font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
@@ -44,7 +44,7 @@
   <meta http-equiv="Pragma" content="no-cache">
   <meta http-equiv="Expires" content="0">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#eef1f8">
+  <meta name="theme-color" content="#eef3ec">
   <meta name="color-scheme" content="light">
   <title>我会永远陪着你 · 陪伴小屋</title>
   <script>
@@ -97,7 +97,7 @@
        其中相对地址；只有确认官方配置未开启性能模式后才由 performance-gate.js
        激活，低配置设备不会下载 3D 体素包和整套工作区脚本。 -->
   <template id="companion-full-assets">
-    <link rel="stylesheet" href="bundle.css?v=669e900ee4702748">
+    <link rel="stylesheet" href="bundle.css?v=ad8748554f0d8176">
 
 
 
@@ -139,91 +139,90 @@
 
 
 
-    <link rel="preload" href="assets/voxel-room.js?v=home-ui-20261120" as="script">
-    <script defer src="assets/lucide.min.js"></script>
-    <script defer src="assets/voxel-room.js?v=home-ui-20261120" onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
-    <script defer src="theme.js?v=theme-material-20261001"></script>
-    <script defer src="shell.js?v=phone-pages-20261121"></script>
-    <script defer src="page-guards.js?v=consolidated-20261024-r1"></script>
-    <script defer src="page-motion.js?v=page-interactions-20261011"></script>
-    <script defer src="entrance.js?v=entrance-state-build-20261001"></script>
-    <script defer src="config-snapshot.js?v=brand-no-version-20261018"></script>
-    <script defer src="home-sidebar.js?v=3a2bd45ca259"></script>
+    <link rel="preload" href="assets/voxel-room.js?v=5eca6302bc5f" as="script">
+    <script defer src="assets/lucide.min.js?v=ab85225ecc1d"></script>
+    <script defer src="assets/voxel-room.js?v=5eca6302bc5f" onload="document.documentElement.dataset.roomAsset=''" onerror="document.documentElement.dataset.roomAsset=''"></script>
+    <script defer src="theme.js?v=c9edca4a8728"></script>
+    <script defer src="shell.js?v=3e4e0a2a99d7"></script>
+    <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
+    <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
+    <script defer src="entrance.js?v=1c482db0e24f"></script>
+    <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
+    <script defer src="home-sidebar.js?v=e016fe6731df"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=e00572b48a33"></script>
-    <script defer src="confirmation-dialog.js?v=consolidated-20261024-r1"></script>
+    <script defer src="product-page.js?v=2ef0ff864656"></script>
+    <script defer src="confirmation-dialog.js?v=b8d691d799d0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
-    <script defer src="native-extension-management.js?v=mobile-mihome-controls-20261026"></script>
-    <script defer src="native-extension-panel.js?v=phone-pages-20261121"></script>
-    <script defer src="self-relationship.js?v=core-user-profile-20261007"></script>
-    <script defer src="home-environment.js?v=home-loading-20261122"></script>
-    <script defer src="memory-companion-hint.js?v=memory-companion-hint-20261125"></script>
-    <script defer src="brand-icon.js?v=brand-icon-20261130"></script>
-    <script defer src="migration-config-review.js?v=consolidated-20261024-r1"></script>
-    <script defer src="migration-config-table.js?v=migration-guided-20261025"></script>
+    <script defer src="native-extension-management.js?v=b6b7fb8ea1f6"></script>
+    <script defer src="native-extension-panel.js?v=61137878a8ee"></script>
+    <script defer src="self-relationship.js?v=a3f5db717bd3"></script>
+    <script defer src="home-environment.js?v=cc65be224d3c"></script>
+    <script defer src="memory-companion-hint.js?v=ae7c3f32f945"></script>
+    <script defer src="brand-icon.js?v=1b1a3361bed0"></script>
+    <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
+    <script defer src="migration-config-table.js?v=415a19f08c44"></script>
     <script defer src="setup-guide.js?v=824022cf6e59"></script>
-    <script defer src="semantic-page.js?v=fdc33a3af2e1"></script>
-    <script defer src="perception-page.js?v=consolidated-20261024-r1"></script>
+    <script defer src="semantic-page.js?v=a1527dd8d2b9"></script>
+    <script defer src="perception-page.js?v=a5e6bb3d7961"></script>
     <script defer src="perception-native-page.js?v=43819beaa915"></script>
-<script defer src="huawei-health-page.js?v=health-role-route-20261125"></script>
-    <script defer src="weather-source-page.js?v=weather-source-auth-mode-20261025"></script>
+<script defer src="huawei-health-page.js?v=919a51313782"></script>
+    <script defer src="weather-source-page.js?v=052277f1c355"></script>
     <script defer src="perception-overview.js?v=25c33e51f901"></script>
-    <script defer src="reality-access.js?v=reality-readonly-consent-20261002"></script>
-    <script defer src="game-access.js?v=game-room-consent-20261014"></script>
+    <script defer src="reality-access.js?v=3b21efbe0880"></script>
+    <script defer src="game-access.js?v=84b005895989"></script>
 
-    <script defer src="screen-observation.js?v=screen-retained-20261014"></script>
-    <script defer src="screen-access.js?v=screen-retained-20261014"></script>
-    <link rel="stylesheet" href="qzone-images.css?v=7ae936b98eca">
-    <link rel="stylesheet" href="ui-field-align.css?v=layout6-20261121">
-    <script defer src="config-port-page.js?v=storage-layout-20261120"></script>
+    <script defer src="screen-observation.js?v=a6f27a74020b"></script>
+    <script defer src="screen-access.js?v=6fc420b43b34"></script>
+    <link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d">
+    <script defer src="config-port-page.js?v=5dec890798c5"></script>
     <!-- app.js 先于 room-editor.js：体素在首屏就挂载，此时 room-editor 的
          顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
-    <script defer src="search-engine.js?v=7.3.4-20261125"></script>
+    <script defer src="search-engine.js?v=029f65de3bb2"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=aa2f40b6145a"></script>
+    <script defer src="app.js?v=2d13bf981b67"></script>
     <script defer src="role-card.js?v=fdc22e8709cf"></script>
     <script defer src="room-editor.js?v=21ba980a7a53"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
-    <script defer src="contact-page.js?v=proactive-generated-images-20261125"></script>
+    <script defer src="contact-page.js?v=032ed732f4e1"></script>
     <script defer src="learning-page.js?v=4ea500cb3ad7"></script>
-    <script defer src="behavior-page.js?v=group-behavior-20261015"></script>
+    <script defer src="behavior-page.js?v=dd4470f94dab"></script>
     <script defer src="learning-overview.js?v=5c6ab58d1a4b"></script>
     <script defer src="learning-review-page.js?v=d40019b9d124"></script>
     <script defer src="expression-signals-page.js?v=049a962c345e"></script>
     <script defer src="expression-samples-page.js?v=e9cf728024a3"></script>
     <script defer src="self-review-page.js?v=3ce1f629b8b6"></script>
     <script defer src="state-maintenance.js?v=b51ec4f29884"></script>
-    <script defer src="state-contact.js?v=contact-rhythm-20261123"></script>
+    <script defer src="state-contact.js?v=714cc6cdff9c"></script>
     <script defer src="calendar-editor.js?v=dd4f5937abfd"></script>
     <script defer src="state-editor.js?v=e0dbe3534252"></script>
     <script defer src="state-page.js?v=355241b3be0a"></script>
     <script defer src="reply-page.js?v=78ef69ef18d5"></script>
-    <script defer src="host-options-page.js?v=voice-generation-20261125"></script>
+    <script defer src="host-options-page.js?v=76fd99fbfa9c"></script>
     <script defer src="workbench-page.js?v=86f98d52726c"></script>
-    <script defer src="memory-settings-section.js?v=memory-companion-hint-20261125"></script>
-    <script defer src="config-editor.js?v=b2738585ff5c"></script>
+    <script defer src="memory-settings-section.js?v=d9186484f84c"></script>
+    <script defer src="config-editor.js?v=bbb457e6490e"></script>
     <script defer src="output-page.js?v=5f1565dea8ad"></script>
-    <script defer src="role-profile-draft.js?v=7.1.0"></script>
-    <script defer src="role-profile-migration.js?v=migration-ui-20261015"></script>
-    <script defer src="role-profile-transfer.js?v=role-profile-transfer-20261123"></script>
-    <script defer src="laya-control-center.js?v=7a4ced285d21"></script>
-    <script defer src="decision-page.js?v=decision-tempo-sections-20261111"></script>
-    <script defer src="expression-page.js?v=expression-completion-20261008"></script>
-    <script defer src="pricing-workbench.js?v=pricing-new-api-20261125"></script>
+    <script defer src="role-profile-draft.js?v=b491ff10e896"></script>
+    <script defer src="role-profile-migration.js?v=23c1752f74ee"></script>
+    <script defer src="role-profile-transfer.js?v=58157f378532"></script>
+    <script defer src="laya-control-center.js?v=a7a2f32f4e5c"></script>
+    <script defer src="decision-page.js?v=68c6f5db2afb"></script>
+    <script defer src="expression-page.js?v=0f7280c7002c"></script>
+    <script defer src="pricing-workbench.js?v=5c76c1d09df5"></script>
     <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
     <script defer src="quota-workbench.js?v=62311698f04c"></script>
     <script defer src="models-page.js?v=de8038b0885c"></script>
     <script defer src="image-materials-page.js?v=04dfa58f3cc2"></script>
-    <script defer src="maintenance-page.js?v=b62f502108f9"></script>
-    <script defer src="reply-diagnostics.js?v=reply-diagnostics-20261123"></script>
-    <script defer src="appearance-page.js?v=wardrobe-withdrawn-20261125"></script>
-    <script defer src="backup-page.js?v=data-subpages-20261008-r2"></script>
-    <script defer src="storage-page.js?v=perf-tuning-20261124"></script>
-    <script defer src="tuning-page.js?v=perf-tuning-20261124"></script>
+    <script defer src="maintenance-page.js?v=a985016850ba"></script>
+    <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
+    <script defer src="appearance-page.js?v=c00c477ffe93"></script>
+    <script defer src="backup-page.js?v=89704d333542"></script>
+    <script defer src="storage-page.js?v=16a629bc23ad"></script>
+    <script defer src="tuning-page.js?v=29de92077ae8"></script>
     <script defer src="understanding-page.js?v=f526cc7f0002"></script>
-    <script defer src="module-ready.js?v=module-ready-20261028"></script>
+    <script defer src="module-ready.js?v=f8c28a5c4832"></script>
     <script>
         (function(){
           var root=document.documentElement;
@@ -273,7 +272,7 @@
         })();
     </script>
   </template>
-  <script defer src="performance-gate.js?v=stylesheet-order-20261121"></script>
+  <script defer src="performance-gate.js?v=9d7a172c2e5d"></script>
 
   <!-- 配置控制台外壳。
        console.css 定义 .console / .console-section / .console-section-head /
@@ -332,19 +331,19 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=dd32ebc27613"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=df0d897a1751"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=ff5cc29f02d8"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=554d3e3d8359"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=2531268a0c45"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=ab3e4f3601fd"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=9e807d00b5e3"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=ad3c6d499c13"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=065e68e7471f"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=c824de39bf05"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=c349d4845f65"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=2d24a0e3c075"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->
   <!-- 忆忆策略位于忆忆页的独立视图。 -->
   <!-- 备份与还原：后端 backup_api.py 有六条真实路由，而这一页此前没有任何
        入口加载它——资料与维护页的挂载点永远停在「正在读取快照列表…」。 -->
-  <link rel="stylesheet" href="home-loading.css?v=home-loading-20261122">
+  <link rel="stylesheet" href="home-loading.css?v=b67f4dd7030c">
 </head>
 <body>
   <!-- 启动幕：首屏闸门（tokens.css 的 data-room-ready）在体素包解析完之前
@@ -379,11 +378,11 @@
       </a>
       <div id="shellNav" class="shell-nav"></div>
       <div class="rail-foot">
-        <button class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
+        <button type="button" class="shell-nav-link" id="searchButton" aria-label="搜索功能与内容" title="搜索 · Ctrl / ⌘ K"><i data-lucide="search"></i><span>搜索</span></button>
         <!-- 「全部功能」浮层：小屏上左栏是一条可横滑的图标条，一次看不全；
              这个按钮把同一份导航以网格铺开。分组与标签都取自左栏（见 shell.js），
              不再维护第二套名字。 -->
-        <button class="shell-nav-link" data-open-navigation aria-haspopup="dialog" title="全部功能"><i data-lucide="layout-grid"></i><span>全部功能</span></button>
+        <button type="button" class="shell-nav-link" data-open-navigation aria-haspopup="dialog" title="全部功能"><i data-lucide="layout-grid"></i><span>全部功能</span></button>
       </div>
     </nav>
     <div class="shell-body">
@@ -406,8 +405,8 @@
           <!-- 镜头复位与家具布置常驻场景右上角：它们只作用于小屋本身，
                放进容器才不会在速览条移到下方后显得无处安放。 -->
           <div class="stage-overlay home-only">
-            <button class="stage-overlay-button" data-voxel-reset title="镜头复位，回到小屋全景"><i data-lucide="rotate-ccw"></i>重置</button>
-            <button class="stage-overlay-button" data-detail="arrange" title="布置房间"><i data-lucide="armchair"></i>布置</button>
+            <button type="button" class="stage-overlay-button" data-voxel-reset title="镜头复位，回到小屋全景"><i data-lucide="rotate-ccw"></i>重置</button>
+            <button type="button" class="stage-overlay-button" data-detail="arrange" title="布置房间"><i data-lucide="armchair"></i>布置</button>
           </div>
           <!-- 缩略态不再另放一颗「回到小屋」：小屋本身可点、可聚焦（app.js 给它
                role=button 与 aria-label），面板标题栏里也有一颗带文字的。
@@ -449,10 +448,10 @@
     <div id="searchResults" class="search-results" role="listbox" aria-label="搜索结果"></div><div class="search-hint"><span>↑ ↓ 选择 · Enter 打开</span><span class="search-hint-esc"><kbd>Esc</kbd> 关闭</span></div>
   </dialog>
   <dialog id="navigationDialog" class="navigation-dialog" aria-labelledby="navigationTitle">
-    <header class="navigation-dialog-head"><h1 id="navigationTitle">全部功能</h1><button class="icon-button" data-close-navigation aria-label="关闭导航"><i data-lucide="x"></i></button></header>
+    <header class="navigation-dialog-head"><h1 id="navigationTitle">全部功能</h1><button type="button" class="icon-button" data-close-navigation aria-label="关闭导航"><i data-lucide="x"></i></button></header>
     <div id="navigationList" class="navigation-list"></div>
   </dialog>
-  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="toast" popover="manual" role="status" aria-live="polite"></div>
 
 </body>
 </html>

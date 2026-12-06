@@ -129,7 +129,25 @@ function loadRoomLayout(){
   roomLayoutLoads.set(key,pending);
   return pending;
 }
-function toast(message){clearTimeout(toastTimer);$('#toast').textContent=message;$('#toast').classList.add('show');toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),2900);}
+function toast(message){
+  clearTimeout(toastTimer);
+  const el=$('#toast');
+  if(!el)return;
+  el.textContent=message;
+  if(typeof el.showPopover==='function'){
+    try{
+      if(el.matches?.(':popover-open'))el.hidePopover();
+      el.showPopover();
+    }catch{}
+  }
+  el.classList.add('show');
+  toastTimer=setTimeout(()=>{
+    el.classList.remove('show');
+    if(typeof el.hidePopover==='function'){
+      try{if(el.matches?.(':popover-open'))el.hidePopover();}catch{}
+    }
+  },2900);
+}
 window.CompanionToast=toast;
 function updateProfileAvatarPreview(dataUrl){
   const hasAvatar=Boolean(dataUrl);
@@ -217,7 +235,7 @@ document.addEventListener('change',event=>{
   }).catch(error=>toast(error?.message||'头像处理失败'));
 });
 function chip(text,type=''){return `<span class="pill ${type}">${text}</span>`;}
-function button(text,attrs='',kind=''){return `<button class="button ${kind}" ${attrs}>${text}</button>`;}
+function button(text,attrs='',kind=''){const typed=/\btype\s*=/.test(attrs)?'':'type="button" ';return `<button ${typed}class="button ${kind}" ${attrs}>${text}</button>`;}
 function updateAppearance(){
   document.body.classList.toggle('large-text',state.largeText);
   /* 动效维度取「用户设置」与「系统偏好」中更严格的一方：关闭 / 减弱不override回完整。 */
@@ -246,7 +264,7 @@ function navLink([next,tab,icon,label],extra=''){
 }
 function navigationButton([next,tab,icon,label]){
   const active=route===next&&(next==='life'?lifeTab===tab:next==='manage'?manageTab===tab:true);
-  return `<button data-nav-route="${next}" data-nav-tab="${tab}" class="navigation-link ${active?'active':''}" ${active?'aria-current="page"':''}>${I(icon)}<span>${label}</span></button>`;
+  return `<button type="button" data-nav-route="${next}" data-nav-tab="${tab}" class="navigation-link ${active?'active':''}" ${active?'aria-current="page"':''}>${I(icon)}<span>${label}</span></button>`;
 }
 /* 「全部功能」浮层的内容：直接复用左栏分组（window.CompanionShell.railGroups），
    再加一组左栏放不下的二级页（用户、群聊）。以前这里读的是 navGroups，
@@ -577,7 +595,7 @@ function onProductChanged(reason){
   render();
 }
 function updateVoxelTour(running){const button=$('[data-voxel-tour]');if(button){button.setAttribute('aria-pressed',String(running));button.querySelector('span').textContent=running?'停止巡游':'巡游';}}
-function renderEnvironment(){return `<section class="environment-controls" aria-label="小屋环境"><div class="environment-label">小屋环境</div><div class="weather-options" role="group" aria-label="切换天气">${weatherModes.map(item=>`<button class="weather-option" data-weather="${item.id}" aria-pressed="${state.weather===item.id}" title="${item.name} · ${item.note}">${I(item.icon)}<span>${item.name}</span></button>`).join('')}</div><label class="scene-time-control">${I('clock-3')}<span class="sr-only">场景时段</span><select data-scene-time aria-label="场景时段"><option value="auto" ${state.sceneMode==='auto'?'selected':''}>跟随当地时间</option>${sceneTimes.map(([id,name])=>`<option value="${id}" ${state.sceneMode==='manual'&&state.scene===id?'selected':''}>${name}</option>`).join('')}</select>${I('chevron-down')}</label></section>`;}
+function renderEnvironment(){return `<section class="environment-controls" aria-label="小屋环境"><div class="environment-label">小屋环境</div><div class="weather-options" role="group" aria-label="切换天气">${weatherModes.map(item=>`<button type="button" class="weather-option" data-weather="${item.id}" aria-pressed="${state.weather===item.id}" title="${item.name} · ${item.note}">${I(item.icon)}<span>${item.name}</span></button>`).join('')}</div><label class="scene-time-control">${I('clock-3')}<span class="sr-only">场景时段</span><select data-scene-time aria-label="场景时段"><option value="auto" ${state.sceneMode==='auto'?'selected':''}>跟随当地时间</option>${sceneTimes.map(([id,name])=>`<option value="${id}" ${state.sceneMode==='manual'&&state.scene===id?'selected':''}>${name}</option>`).join('')}</select>${I('chevron-down')}</label></section>`;}
 function environmentSummary(value=state){const weather=weatherModes.find(item=>item.id===value.weather);return `${I(weather.icon)}${sceneTimes.find(item=>item[0]===value.scene)[1]} · ${weather.note}`;}
 function syncEnvironment(value=state,{fromTheme=false}={}){
   const stage=$('.room-stage');if(stage){stage.className=`room-stage scene-${value.scene}`;stage.dataset.weather=value.weather;}
@@ -618,7 +636,7 @@ function syncLightFromTheme(theme){
   if(state.scene===scene)return;
   state.scene=scene;state.sceneMode='manual';syncEnvironment(state,{fromTheme:true});persist();
 }
-function showVoxelFallback(mount){mount.classList.add('voxel-scene-failed');mount.innerHTML=`<div class="voxel-fallback"><span>体素小屋暂时无法显示</span><small>可以重试加载，或从下方家具目录打开全部内容。</small><div class="voxel-fallback-actions"><button class="button" data-voxel-retry>重新加载</button><button class="button primary" data-home-section="furniture">打开家具目录</button></div></div>`;$$('.voxel-action,[data-locate-furniture]').forEach(button=>button.disabled=true);}
+function showVoxelFallback(mount){mount.classList.add('voxel-scene-failed');mount.innerHTML=`<div class="voxel-fallback"><span>体素小屋暂时无法显示</span><small>可以重试加载，或从下方家具目录打开全部内容。</small><div class="voxel-fallback-actions"><button type="button" class="button" data-voxel-retry>重新加载</button><button type="button" class="button primary" data-home-section="furniture">打开家具目录</button></div></div>`;$$('.voxel-action,[data-locate-furniture]').forEach(button=>button.disabled=true);}
 function openVoxelStation(id){
   const mount=$('[data-voxel-room]');if(mount){mount.tabIndex=-1;mount.focus({preventScroll:true});}
   const entry=directory.find(item=>item.station===id||item.id===id);
@@ -782,7 +800,7 @@ function renderStageBar(){
   if(!host)return;
   const selected=window.CompanionShell?.furniture||null;
   host.innerHTML=STAGE_BAR_ITEMS.map(([id,icon,label])=>
-    `<button data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
+    `<button type="button" data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
   ).join('');
 }
 
@@ -2011,14 +2029,14 @@ function renderDirectory(){
     extensions:directory.filter(item=>item.cap).length,
     attention:directory.filter(furnitureNeedsAttention).length,
   };
-  const toolbar=`<div class="home-tools"><div class="home-filters" role="group" aria-label="筛选家具">${furnitureFilters.map(([id,label])=>`<button data-furniture-filter="${id}" aria-pressed="${furnitureFilter===id}" class="${furnitureFilter===id?'active':''}">${label}<span>${counts[id]}</span></button>`).join('')}</div><label class="home-search">${I('search')}<input type="search" value="${escapeHTML(furnitureQuery)}" data-directory-search placeholder="搜索家具或能力" aria-label="查找家具或能力"></label></div>`;
+  const toolbar=`<div class="home-tools"><div class="home-filters" role="group" aria-label="筛选家具">${furnitureFilters.map(([id,label])=>`<button type="button" data-furniture-filter="${id}" aria-pressed="${furnitureFilter===id}" class="${furnitureFilter===id?'active':''}">${label}<span>${counts[id]}</span></button>`).join('')}</div><label class="home-search">${I('search')}<input type="search" value="${escapeHTML(furnitureQuery)}" data-directory-search placeholder="搜索家具或能力" aria-label="查找家具或能力"></label></div>`;
   const shown=filteredFurniture().length;
   const foot=`<div class="home-foot"><span id="furnitureResultCount" role="status">显示 ${shown} / ${directory.length} 件</span></div>`;
   return toolbar+`<div id="directoryGrid">${directoryCards()}</div>`+foot;
 }
 function directoryCards(){
   const items=filteredFurniture();
-  if(!items.length) return `<div class="home-empty">${I('search')}<strong>没有符合条件的家具</strong><button class="button small" data-clear-furniture>清除筛选</button></div>`;
+  if(!items.length) return `<div class="home-empty">${I('search')}<strong>没有符合条件的家具</strong><button type="button" class="button small" data-clear-furniture>清除筛选</button></div>`;
   /* 分组只在「全部」视图下有意义：用户已经点名要看某一类时，
      再按可用性切一刀会让他看到空组标题。 */
   const attention=items.filter(furnitureNeedsAttention);
@@ -2038,8 +2056,8 @@ function furnitureRow(item){
   const locate=!litePerformanceMode&&item.station&&!unavailable&&!bundled;
   const stored=locate&&(voxelController?voxelController.getState().storedFurniture.includes(item.station):state.roomLayouts[layoutKey()]?.items?.[item.station]?.stored);
   const action=locate
-    ? `<button data-locate-furniture="${item.id}" aria-label="${stored?'布置已收纳的':'在小屋中查看'}${item.name}">${I(stored?'archive':'focus')}<span>${stored?'布置':'定位'}</span></button>`
-    : `<button data-furniture="${item.id}" aria-label="打开${item.name}"><span>打开</span></button>`;
+    ? `<button type="button" data-locate-furniture="${item.id}" aria-label="${stored?'布置已收纳的':'在小屋中查看'}${item.name}">${I(stored?'archive':'focus')}<span>${stored?'布置':'定位'}</span></button>`
+    : `<button type="button" data-furniture="${item.id}" aria-label="打开${item.name}"><span>打开</span></button>`;
   return `<div class="home-item ${unavailable?'unavailable':''}">
     <span class="home-item-icon">${I(item.icon)}</span>
     <span class="home-item-main">
@@ -2100,9 +2118,9 @@ const observationFilters=[['records','日记与梦境'],['timeline','生活轨�
  * 「目标与成长」与「记忆与关系」不再是并排的卡，改成切换条里的两个
  * 选项——它们本来就是「同一批观察数据的另外两种看法」，不是并列的三件事。 */
 function homeObservationCard(){return `
-  <div class="home-tabs" role="group" aria-label="生活观察内容">${observationFilters.map(([id,label])=>`<button data-observation="${id}" class="${observationFilter===id?'active':''}" aria-pressed="${observationFilter===id}" aria-controls="observationBody">${label}</button>`).join('')}</div>
+  <div class="home-tabs" role="group" aria-label="生活观察内容">${observationFilters.map(([id,label])=>`<button type="button" data-observation="${id}" class="${observationFilter===id?'active':''}" aria-pressed="${observationFilter===id}" aria-controls="observationBody">${label}</button>`).join('')}</div>
   <div id="observationBody" class="home-band-body" aria-live="polite">${observationContent()}</div>
-  <div class="home-foot"><span><button class="text-button" data-life="state">${I('activity')}状态与日程</button> <button class="text-button" data-go="manage" data-manage="maintenance">${I('settings-2')}运行记录</button></span></div>`;}
+  <div class="home-foot"><span><button type="button" class="text-button" data-life="state">${I('activity')}状态与日程</button> <button type="button" class="text-button" data-go="manage" data-manage="maintenance">${I('settings-2')}运行记录</button></span></div>`;}
 /* 观察内容。
  *
  * 四个页签都接真实端点：
@@ -2137,7 +2155,7 @@ function observationContent(){
     return meter+facts+(meter||facts?'':'')
       + ``;
   }
-  if(observationFilter==='impact')return `<div class="home-empty">${I('messages-square')}<strong>交互影响需要先有带来源的互动记录</strong><button class="button small" data-go="memories">查看事实与经历</button></div>`;
+  if(observationFilter==='impact')return `<div class="home-empty">${I('messages-square')}<strong>交互影响需要先有带来源的互动记录</strong><button type="button" class="button small" data-go="memories">查看事实与经历</button></div>`;
   if(observationFilter==='growth')return homeAgendaCard();
   if(observationFilter==='memory')return homeMemoryCard();
   const journals=product.lifeJournals();
@@ -2183,12 +2201,12 @@ function appearancePanel(){
   const current=product.appearance();
   /* 色卡不再传色值，只给 id。卡内的颜色由 CSS 从 tokens.css 的真实令牌取，
      所以色卡里画出来的就是那套主题的实际底色与强调色。 */
-  const swatch=item=>`<button class="theme-swatch ${current.theme===item.id?'active':''}" data-appearance="theme" data-appearance-value="${item.id}" aria-pressed="${current.theme===item.id}"><span class="theme-swatch-preview" data-theme="${item.id}" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-line"></span><span class="swatch-line short"></span><span class="swatch-chip"></span></span><span class="theme-swatch-copy"><strong>${escapeHTML(item.label)}</strong><small>${escapeHTML(item.note)}</small></span>${current.theme===item.id?I('check'):''}</button>`;
+  const swatch=item=>`<button type="button" class="theme-swatch ${current.theme===item.id?'active':''}" data-appearance="theme" data-appearance-value="${item.id}" aria-pressed="${current.theme===item.id}"><span class="theme-swatch-preview" data-theme="${item.id}" aria-hidden="true"><span class="swatch-bar"></span><span class="swatch-line"></span><span class="swatch-line short"></span><span class="swatch-chip"></span></span><span class="theme-swatch-copy"><strong>${escapeHTML(item.label)}</strong><small>${escapeHTML(item.note)}</small></span>${current.theme===item.id?I('check'):''}</button>`;
   const themeSection=`<section class="appearance-block" aria-label="主题"><div class="appearance-block-head"><h3>主题</h3></div>${themeGroups.filter(([,list])=>list.length).map(([groupName,list])=>`<div class="theme-group"><span class="theme-group-label">${groupName}</span><div class="theme-swatch-grid">${list.map(swatch).join('')}</div></div>`).join('')}
-  <div class="option-row"><div>跟随小屋光照<small>小屋进入夜晚时自动切到深色主题。默认关闭；开启后仍会保留你手动选择的主题，只在时段真正改变时切换。</small></div><button class="switch" role="switch" aria-checked="${product.followLight()}" data-follow-light aria-label="跟随小屋光照切换主题"></button></div></section>`;
+  <div class="option-row"><div>跟随小屋光照<small>小屋进入夜晚时自动切到深色主题。默认关闭；开启后仍会保留你手动选择的主题，只在时段真正改变时切换。</small></div><button type="button" class="switch" role="switch" aria-checked="${product.followLight()}" data-follow-light aria-label="跟随小屋光照切换主题"></button></div></section>`;
   return `${themeSection}
-  <section class="appearance-block" aria-label="显示维度">${appearanceGroups.map(([name,label,options,hint])=>`<div class="option-row appearance-row"><div>${label}<small>${hint}</small></div><div class="segmented" role="group" aria-label="${label}">${options.map(([value,text])=>`<button data-appearance="${name}" data-appearance-value="${value}" aria-pressed="${current[name]===value}" class="${current[name]===value?'active':''}">${text}</button>`).join('')}</div></div>`).join('')}</section>
-  <section class="appearance-block" aria-label="文字辅助"><div class="option-row"><div>放大辅助文字<small>在所选字号基础上再提高说明与详情文字的可读性</small></div><button class="switch" role="switch" aria-checked="${state.largeText}" data-display="largeText" aria-label="放大辅助文字"></button></div><div class="option-row"><div>尊重系统减少动态效果<small>系统开启时会自动减弱动画，与上方动效设置取更严格的一方</small></div><span class="pill gray">${matchMedia('(prefers-reduced-motion: reduce)').matches?'系统已开启':'系统未开启'}</span></div></section>`;
+  <section class="appearance-block" aria-label="显示维度">${appearanceGroups.map(([name,label,options,hint])=>`<div class="option-row appearance-row"><div>${label}<small>${hint}</small></div><div class="segmented" role="group" aria-label="${label}">${options.map(([value,text])=>`<button type="button" data-appearance="${name}" data-appearance-value="${value}" aria-pressed="${current[name]===value}" class="${current[name]===value?'active':''}">${text}</button>`).join('')}</div></div>`).join('')}</section>
+  <section class="appearance-block" aria-label="文字辅助"><div class="option-row"><div>放大辅助文字<small>在所选字号基础上再提高说明与详情文字的可读性</small></div><button type="button" class="switch" role="switch" aria-checked="${state.largeText}" data-display="largeText" aria-label="放大辅助文字"></button></div><div class="option-row"><div>尊重系统减少动态效果<small>系统开启时会自动减弱动画，与上方动效设置取更严格的一方</small></div><span class="pill gray">${matchMedia('(prefers-reduced-motion: reduce)').matches?'系统已开启':'系统未开启'}</span></div></section>`;
 }
 function applyAppearanceControl(target){
   const name=target.dataset.appearance,value=target.dataset.appearanceValue;
@@ -2518,7 +2536,7 @@ function renderPerceptionOriginal(){
         <button id="perception-tab-external" type="button" role="tab" aria-selected="false" aria-controls="perception-page-external" data-perception-tab="config-news">${I('layers-3')}外部与记录</button>
       </nav>
       <div id="perceptionSingleItemHead" class="perception-single-item-head" hidden>
-        <button type="button" class="perception-single-back" onclick="window.CompanionPerceptionTabs?.closeSingle?.()">${I('arrow-left')}<span>返回感知总览</span></button>
+        <button type="button" class="perception-single-back" data-perception-close-single>${I('arrow-left')}<span>返回感知总览</span></button>
         <div class="perception-single-crumb" aria-label="当前位置">
           <span id="perceptionSingleItemGroup" class="perception-single-group">单项配置</span>
           <span class="perception-single-sep" aria-hidden="true">/</span>
@@ -4346,7 +4364,7 @@ function renderOutputOriginal(){
               <header class="output-panel-heading"><h2 id="output-works-title">作品预览</h2><button type="button" class="button small" data-output-native-action="works-refresh">刷新作品</button></header>
               <div data-output-works-list>正在读取作品…</div>
               <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog>
-                <header class="output-panel-heading"><h2 data-output-work-title></h2><form method="dialog"><button class="button small">关闭</button></form></header>
+                <header class="output-panel-heading"><h2 data-output-work-title></h2><form method="dialog"><button type="submit" class="button small">关闭</button></form></header>
                 <div class="output-work-actions" data-output-work-actions></div>
                 <div class="output-work-text" data-output-work-text></div>
               </dialog>
@@ -6667,7 +6685,7 @@ function openDetailDialog(title,body){
   dialog.classList.remove('detail-dialog-settings','detail-dialog-native-extension');
   if(!dialog.open){dialogReturnFocus=document.activeElement;dialogReturnFurniture=dialogReturnFocus?.dataset?.furniture||'';}
   lastDetail=title;
-  $('#dialogContent').innerHTML=`<header class="dialog-head"><h2 id="dialogTitle">${escapeHTML(title)}</h2><button class="icon-button" data-close-detail aria-label="关闭详情">${I('x')}</button></header><div class="dialog-body">${body}</div>`;
+  $('#dialogContent').innerHTML=`<header class="dialog-head"><h2 id="dialogTitle">${escapeHTML(title)}</h2><button type="button" class="icon-button" data-close-detail aria-label="关闭详情">${I('x')}</button></header><div class="dialog-body">${body}</div>`;
   const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');
   const gameAccessHost=$('#dialogContent').querySelector('[data-game-access-host]');
   if(gameAccessHost)window.CompanionGameAccess?.mount(gameAccessHost);
@@ -7919,6 +7937,7 @@ document.addEventListener('click',event=>{
     }
     return;
   }
+  if(el.hasAttribute('data-perception-close-single')){closePerceptionSingle();return;}
   if(el.dataset.realityTab){selectRealitySection(el.dataset.realityTab);return;}
   if(el.dataset.perceptionFocus || el.dataset.perceptionTab){
     const id=el.dataset.perceptionFocus||el.dataset.perceptionTab;

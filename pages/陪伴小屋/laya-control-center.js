@@ -929,55 +929,58 @@ window.CompanionLayaControlCenter = (() => {
     const hostKeys = ["qq_reaction", "poke"].filter(key => grouped.has(key));
     const parallelKeys = [...grouped.keys()].filter(key => !hostKeys.includes(key));
 
-    await Promise.all([
-      ...parallelKeys.map(source => runBucket(source, grouped.get(source))),
-      (async () => {
-        for (const source of hostKeys) {
-          await runBucket(source, grouped.get(source));
-          if (hostKeys.length > 1 && source === hostKeys[0]) {
-            try {
-              const refreshed = await apiRequest("GET", "host-options");
-              if (currentGeneration === mountGeneration && root) {
-                state.snapshots.hostOptions = {
-                  phase: "ready",
-                  poke: refreshed.poke || null,
-                  qq_pre_reply_reaction: refreshed.qq_pre_reply_reaction || null,
-                  editTokens: refreshed.edit_tokens || {},
-                };
-              }
-            } catch {}
+    try {
+      await Promise.all([
+        ...parallelKeys.map(source => runBucket(source, grouped.get(source))),
+        (async () => {
+          for (const source of hostKeys) {
+            await runBucket(source, grouped.get(source));
+            if (hostKeys.length > 1 && source === hostKeys[0]) {
+              try {
+                const refreshed = await apiRequest("GET", "host-options");
+                if (currentGeneration === mountGeneration && root) {
+                  state.snapshots.hostOptions = {
+                    phase: "ready",
+                    poke: refreshed.poke || null,
+                    qq_pre_reply_reaction: refreshed.qq_pre_reply_reaction || null,
+                    editTokens: refreshed.edit_tokens || {},
+                  };
+                }
+              } catch {}
+            }
           }
-        }
-      })(),
-    ]);
+        })(),
+      ]);
 
-    if (currentGeneration !== mountGeneration || !root) return false;
-    state.busy = false;
-    state.busyLabel = "";
+      if (currentGeneration !== mountGeneration || !root) return false;
+      await loadAll({ preserveDraft: failures.length > 0 });
+      if (currentGeneration !== mountGeneration || !root) return false;
 
-    await loadAll({ preserveDraft: failures.length > 0 });
-    if (currentGeneration !== mountGeneration || !root) return false;
+      if (!failures.length) {
+        state.draft = {};
+        state.bad = false;
+        const doneText = summaryLabel
+          ? `${summaryLabel}（已同步更新 ${updatedCount} 项）`
+          : `已保存 ${updatedCount} 项决策开关。`;
+        state.notice = doneText;
+        notifyToast(doneText);
+        state.onSaved?.();
+        return true;
+      }
 
-    if (!failures.length) {
-      state.draft = {};
-      state.bad = false;
-      const doneText = summaryLabel
-        ? `${summaryLabel}（已同步更新 ${updatedCount} 项）`
-        : `已保存 ${updatedCount} 项决策开关。`;
-      state.notice = doneText;
-      notifyToast(doneText);
-      state.onSaved?.();
-      paint();
-      return true;
+      state.bad = true;
+      state.notice = updatedCount > 0
+        ? `已同步 ${updatedCount} 项，但部分模块保存失败：${failures.map(item => item.message).join("；")}`
+        : `保存失败：${failures.map(item => item.message).join("；")}`;
+      notifyToast(state.notice);
+      return false;
+    } finally {
+      if (currentGeneration === mountGeneration && root) {
+        state.busy = false;
+        state.busyLabel = "";
+        paint();
+      }
     }
-
-    state.bad = true;
-    state.notice = updatedCount > 0
-      ? `已同步 ${updatedCount} 项，但部分模块保存失败：${failures.map(item => item.message).join("；")}`
-      : `保存失败：${failures.map(item => item.message).join("；")}`;
-    notifyToast(state.notice);
-    paint();
-    return false;
   }
 
   async function applyPreset(presetId) {
@@ -1249,6 +1252,36 @@ window.CompanionLayaControlCenter = (() => {
     }
   }
 
+  function computeScopeSignature(nextScope, nextHarassment) {
+    const product = window.CompanionProduct;
+    const target = product?.target?.() || null;
+    const role = product?.role?.() || null;
+    const selection = product?.selection?.() || null;
+    const prevScope = state.scopeKind;
+    const prevHarassment = state.harassmentApi;
+    state.scopeKind = nextScope;
+    state.harassmentApi = nextHarassment;
+    let endpoints;
+    try {
+      endpoints = resolveEndpoints();
+    } finally {
+      state.scopeKind = prevScope;
+      state.harassmentApi = prevHarassment;
+    }
+    return JSON.stringify([
+      nextScope || endpoints.scopeKind || "",
+      selection?.target_id || target?.target_id || "",
+      target?.group_id || "",
+      selection?.role_id || role?.role_id || "",
+      endpoints.modelRoute || "",
+      endpoints.replyRoute || "",
+      endpoints.configRoute || "",
+      endpoints.stateRoute || "",
+      endpoints.harassmentRoute || "",
+      nextHarassment || "",
+    ]);
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
@@ -1258,6 +1291,7 @@ window.CompanionLayaControlCenter = (() => {
       unmount();
       root = node;
       state = createInitialState(options);
+      state.scopeSignature = computeScopeSignature(nextScope, nextHarassment);
       root.addEventListener?.("click", onClick);
       root.addEventListener?.("change", onChange);
       guardUnregister = window.CompanionPageGuards?.register?.(
@@ -1274,11 +1308,19 @@ window.CompanionLayaControlCenter = (() => {
       void loadAll();
       return;
     }
-    const scopeChanged = state.scopeKind !== nextScope || state.harassmentApi !== nextHarassment;
+    const nextSignature = computeScopeSignature(nextScope, nextHarassment);
+    const scopeChanged = state.scopeSignature !== nextSignature
+      || state.scopeKind !== nextScope
+      || state.harassmentApi !== nextHarassment;
     state.scopeKind = nextScope;
     state.harassmentApi = nextHarassment;
+    state.scopeSignature = nextSignature;
     if (typeof options.onSaved === "function") state.onSaved = options.onSaved;
     if (scopeChanged) {
+      state.snapshots = createInitialState(options).snapshots;
+      state.draft = {};
+      state.notice = "";
+      state.bad = false;
       void loadAll();
     } else {
       paint();

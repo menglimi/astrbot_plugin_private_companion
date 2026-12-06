@@ -42,7 +42,7 @@
 
 /* 多组配置切换成模块工作区；同一张草稿与保存回执贯穿全部模块。 */
 .wb-section-layout{display:grid;grid-template-columns:minmax(178px,220px) minmax(0,1fr);align-items:start;gap:var(--sp-4);min-width:0}
-.wb-section-sidebar{position:sticky;top:var(--sp-3);max-height:calc(100vh - 24px);overflow:auto;min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-sunken)}
+.wb-section-sidebar{position:sticky;top:var(--sp-3);max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);overflow:auto;min-width:0;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-sunken)}
 .wb-section-nav-head{padding:var(--sp-2) var(--sp-2) var(--sp-3)}
 .wb-section-nav-title{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}
 .wb-section-nav-note{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
@@ -212,8 +212,8 @@
 .wb-context-toggle{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;
   padding:0;border:0;background:transparent;color:var(--t-text-faint);font:inherit;cursor:pointer;border-radius:50%}
 .wb-context-toggle:focus-visible{outline:2px solid var(--t-accent);outline-offset:2px;color:var(--t-text)}
-.wb-context-tip{position:fixed;inset:auto;margin:0;z-index:80;box-sizing:border-box;
-  width:max-content;max-width:min(320px,calc(100vw - 16px));max-height:calc(100vh - 16px);overflow:auto;padding:var(--sp-2) var(--sp-3);
+.wb-context-tip{position:fixed;inset:auto;margin:0;z-index:var(--z-popover,60);box-sizing:border-box;
+  width:max-content;max-width:min(320px,calc(100vw - 16px));max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px);overflow:auto;padding:var(--sp-2) var(--sp-3);
   background:var(--t-surface);color:var(--t-text);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);
   box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);line-height:1.65;white-space:pre-line;overflow-wrap:anywhere;text-align:start}
 .wb-context-tip:not(:popover-open){display:none}
@@ -432,7 +432,7 @@
   transition:box-shadow var(--dur-fast) ease,border-color var(--dur-fast) ease;
 }
 .wb-actions.is-dirty{
-  position:sticky;bottom:var(--sp-3);z-index:6;
+  position:sticky;bottom:var(--sp-3);z-index:var(--z-sticky-savebar,30);
   border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line-firm));
   box-shadow:var(--t-shadow-lift);
 }

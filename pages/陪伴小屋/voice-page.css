@@ -174,7 +174,7 @@
   border:1px solid var(--t-line);border-radius:var(--r-md);
   background:var(--t-surface);box-shadow:none}
 #replyWorkspace.expression-voice-focus .wb-actions.is-dirty{
-  position:sticky;bottom:var(--sp-3);z-index:6;
+  position:sticky;bottom:var(--sp-3);z-index:var(--z-sticky-savebar,30);
   border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line-firm));
   background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);
 }

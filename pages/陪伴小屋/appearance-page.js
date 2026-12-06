@@ -165,11 +165,11 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>主题</h2><p>色卡里的颜色就是主题令牌原色。</p></div>
         <span class="ap-count-badge">日间 ${lightCount} · 夜间 ${darkCount}</span></header>
       ${group("日间", "按一天的光线顺序", LIGHT_ORDER)}${group("夜间", "按陈设风格", DARK_ORDER)}
-      <label class="ap-switch-row">
+      <button type="button" class="ap-switch-row${state.followLight ? " on" : ""}" role="switch"
+        aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照">
         <span><b>跟随小屋光照</b><small>小屋昼夜变化时自动切换主题。</small></span>
-        <span class="ap-switch${state.followLight ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照"></span>
-      </label>
+        <span class="ap-switch${state.followLight ? " on" : ""}" aria-hidden="true"></span>
+      </button>
     </section>`;
   }
 
@@ -196,11 +196,11 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>可读性</h2>
         <p>辅助说明文字；系统状态只读取，不在这里修改。</p></div></header>
       <div class="ap-assist-grid">
-      <label class="ap-switch-row">
+      <button type="button" class="ap-switch-row${state.largeText ? " on" : ""}" role="switch"
+        aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
-        <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></span>
-      </label>
+        <span class="ap-switch${state.largeText ? " on" : ""}" aria-hidden="true"></span>
+      </button>
       <div class="ap-switch-row static">
         <span><b>尊重系统减少动态效果</b><small>与动效设置取更严格的一项。</small></span>
         <span class="ap-pill${state.systemReduced ? " on" : ""}">${state.systemReduced ? "系统已开启" : "系统未开启"}</span>
@@ -215,12 +215,12 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>提示与引导</h2>
         <p>关闭「不再提示」后可随时在这里找回；同样按当前 Dashboard 账号保存到插件数据。</p></div></header>
       <div class="ap-assist-grid">
-      <label class="ap-switch-row">
+      <button type="button" class="ap-switch-row${showHint ? " on" : ""}" role="switch"
+        aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒">
         <span><b>显示「我会牢牢记住你」记忆搭档安装提醒</b>
           <small>未安装或未启用配合记忆插件时，在陪伴小屋首页顶部提醒你补齐长期记忆。</small></span>
-        <span class="ap-switch${showHint ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒"></span>
-      </label>
+        <span class="ap-switch${showHint ? " on" : ""}" aria-hidden="true"></span>
+      </button>
       </div>
     </section>`;
   }
@@ -367,8 +367,11 @@ window.CompanionAppearancePage = (() => {
   }
 
   function setSwitch(node, on) {
+    if (!node) return;
     node.classList.toggle("on", on);
     node.setAttribute("aria-checked", String(on));
+    const track = node.querySelector?.(".ap-switch");
+    if (track) track.classList.toggle("on", on);
   }
 
   /* 大字模式。它在外壳里实现为 body 上的一個类（见 app.js 的 state.largeText

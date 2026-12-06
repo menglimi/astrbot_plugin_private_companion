@@ -1464,20 +1464,26 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function configPath() {
-    return configEndpoint().slice("/astrbot_plugin_private_companion".length);
+    const endpoint = configEndpoint();
+    const product = window.CompanionProduct;
+    const rel = typeof product?.relative === "function"
+      ? product.relative(endpoint)
+      : endpoint.slice("/astrbot_plugin_private_companion".length);
+    return String(rel || "").replace(/^\/+/, "");
   }
 
   async function configRequest(method, suffix = "", body = null, query = null) {
     const product = window.CompanionProduct;
     /* CompanionProduct.request uses the same plugin-relative endpoint contract
        as the bridge.  configEndpoint() is the absolute catalog value, so it
-       must be shortened before it reaches product.request; otherwise the host
-       receives the plugin name twice and rejects it. */
+       must be shortened via product.relative() (stripping both the plugin
+       prefix and any leading slash) before reaching product.request or api(). */
     const path = configPath();
+    const cleanSuffix = suffix ? "/" + String(suffix).replace(/^\/+/, "") : "";
     if (typeof product?.request === "function") {
       return method === "GET"
         ? product.request("GET", path, query || undefined)
-        : product.request("POST", path + suffix, body || {});
+        : product.request("POST", path + cleanSuffix, body || {});
     }
     if (method === "GET") {
       const queryText = Object.entries(query || {})
@@ -1485,7 +1491,7 @@ window.CompanionMaintenancePage = (() => {
         .join("&");
       return api("GET", path + (queryText ? "?" + queryText : ""));
     }
-    return api("POST", path + suffix, body || {});
+    return api("POST", path + cleanSuffix, body || {});
   }
 
   function systemPromptSection() {

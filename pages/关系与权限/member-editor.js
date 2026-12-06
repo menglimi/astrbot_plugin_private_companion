@@ -716,7 +716,8 @@
       const button = element("button", guidance.target.label, "authority-config-link");
       button.type = "button";
       button.addEventListener("click", () => {
-        window.parent?.postMessage({channel: "companion-workspace", kind: "navigate",
+        const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+        window.parent?.postMessage({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "navigate",
           target: {tab: guidance.target.tab, subtab: guidance.target.subtab || ""}}, "*");
       });
       actions.append(button);
@@ -1699,8 +1700,11 @@
     else if (!matchesSelection(current.route)) {
       const switcher = element("div", undefined, "member-scope-switch");
       const button = element("button", "切换到该角色并编辑", "member-primary"); button.type = "button";
-      button.addEventListener("click", () => window.parent?.postMessage?.({channel: "companion-workspace",
-        kind: "navigate", target: {tab: "member-edit", ...parameters(person)}}, "*"));
+      button.addEventListener("click", () => {
+        const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+        window.parent?.postMessage?.({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}),
+          kind: "navigate", target: {tab: "member-edit", ...parameters(person)}}, "*");
+      });
       switcher.append(element("p", `正在查看 ${personaLabel(person)} 与 ${nameOf(person)} 的关系。`), button);
       body.append(switcher);
     }

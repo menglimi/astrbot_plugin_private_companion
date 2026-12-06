@@ -31,6 +31,7 @@
   style.textContent = `
     .role-profile-transfer-body{min-height:0;overflow:auto;padding:var(--sp-4) var(--sp-5)}
     .role-profile-transfer-note{margin:0 0 var(--sp-3);color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.6}
+    .role-profile-transfer-status{margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-risk-ink) 32%,var(--t-line));border-radius:var(--r-sm);background:var(--t-risk-quiet);color:var(--t-risk-ink);font-size:var(--fs-tiny);line-height:1.55}
     .role-profile-transfer-list{display:grid;gap:1px;border:1px solid var(--t-line);border-radius:var(--r-sm);overflow:hidden}
     .role-profile-transfer-row{display:grid;grid-template-columns:28px minmax(110px,180px) minmax(0,1fr) minmax(0,1fr);gap:var(--sp-2);align-items:start;padding:var(--sp-2) var(--sp-3);background:var(--t-surface);border-bottom:1px solid var(--t-line)}
     .role-profile-transfer-row:last-child{border-bottom:0}
@@ -110,12 +111,42 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
+  function notifyError(message, {inDialog = false, title = "角色档案导入导出"} = {}) {
+    const text = String(message || "操作未完成，请刷新页面后重试。");
+    if (inDialog && dialog?.open) {
+      const status = dialog.querySelector("[data-transfer-status]");
+      if (status) {
+        status.textContent = text;
+        status.hidden = false;
+      }
+      window.CompanionToast?.(text);
+      return;
+    }
+    window.CompanionToast?.(text);
+    if (typeof window.CompanionAlert === "function") {
+      void window.CompanionAlert({title, message: text});
+      return;
+    }
+    if (typeof window.CompanionConfirm === "function") {
+      void window.CompanionConfirm({title, message: text, confirmText: "知道了", alertOnly: true});
+    }
+  }
+
+  function clearDialogStatus() {
+    const status = dialog?.querySelector?.("[data-transfer-status]");
+    if (status) {
+      status.textContent = "";
+      status.hidden = true;
+    }
+  }
+
   async function onExport() {
     try {
       const documentValue = await product.request("GET", endpoint("/profile-export"));
       download(documentValue);
+      window.CompanionToast?.("已导出角色档案 JSON。");
     } catch (error) {
-      alert(error?.message || "导出失败，请刷新页面后重试。");
+      notifyError(error?.message || "导出失败，请刷新页面后重试。", {title: "导出角色档案失败"});
     }
   }
 
@@ -131,6 +162,7 @@
         </div>
         <div class="role-profile-transfer-body">
           <p class="role-profile-transfer-note">只应用勾选的字段；未勾选的字段保留当前档案。导入文件不会直接覆盖任何内容。</p>
+          <p class="role-profile-transfer-status" data-transfer-status role="alert" hidden></p>
           <div class="role-profile-transfer-list" data-transfer-list></div>
         </div>
         <div class="role-profile-draft-actions role-profile-transfer-actions">
@@ -148,6 +180,7 @@
   }
 
   function closeDialog() {
+    clearDialogStatus();
     if (dialog?.open) dialog.close();
     importDocument = null;
   }
@@ -174,6 +207,7 @@
 
   function renderPreview(preview, documentValue) {
     importDocument = documentValue;
+    clearDialogStatus();
     const list = dialog.querySelector("[data-transfer-list]");
     list.textContent = "";
     if (!preview.fields?.length) {
@@ -210,7 +244,7 @@
       ensureDialog();
       renderPreview(preview, parsed);
     } catch (error) {
-      alert(error?.message || "这个文件不是可识别的角色档案导出。");
+      notifyError(error?.message || "这个文件不是可识别的角色档案导出。", {title: "无法读取档案文件"});
     }
   }
 
@@ -219,18 +253,23 @@
     const fields = [...dialog.querySelectorAll("[data-transfer-field]")]
       .filter(item => item.checked).map(item => item.dataset.transferField);
     if (!fields.length) {
-      alert("至少勾选一个字段。");
+      notifyError("至少勾选一个字段。", {inDialog: true});
       return;
     }
+    clearDialogStatus();
     const apply = dialog.querySelector("[data-transfer-apply]");
     apply.disabled = true;
     try {
       await product.request("POST", endpoint("/profile-import/apply"), { document: importDocument, fields });
       closeDialog();
-      window.location.reload();
+      window.CompanionToast?.(`已导入 ${fields.length} 项角色档案字段。`);
+      document.dispatchEvent(new CustomEvent("companion:role-profile-updated", { detail: { fields } }));
+      if (typeof product?.refreshSummary === "function") {
+        void Promise.resolve(product.refreshSummary()).catch(() => {});
+      }
     } catch (error) {
       apply.disabled = false;
-      alert(error?.message || "导入没有完成，请刷新后重试。");
+      notifyError(error?.message || "导入没有完成，请刷新后重试。", {inDialog: true});
     }
   }
 
