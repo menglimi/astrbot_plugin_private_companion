@@ -332,6 +332,7 @@ class MultiPrivateBridge(NativePrivateBridge):
         """Keep authenticated group text when optional native media is unavailable."""
         if getattr(getattr(event.message_obj, "type", None), "value", None) != "GroupMessage":
             return Outcome.failed("host_scene_unsupported", "text-only fallback requires a native group event")
+        nickname, card = event_person_names(event)
         # 文本化捕获把每个视频折成一行「[视频不可用]」，位置到那一刻就不在任何
         # 返回值里了。趁组件还在，先按 capture() 的取值规则留给请求钩子；它按窗口
         # 的视频理解开关决定要不要真的补挂。取不到位置不影响这一轮正常回复。
@@ -340,9 +341,12 @@ class MultiPrivateBridge(NativePrivateBridge):
                                     component_reader=self.groups.component_reader)
         captured = await self.groups.capture_text_only(
             event, include_parsed_forwards=include_parsed_forwards)
-        if positions and captured.is_success:
-            remember_capture(captured.unwrap(), positions)
-        return captured
+        if not captured.is_success:
+            return captured
+        native = replace(captured.unwrap(), group_speaker_display_name=card or nickname or None)
+        if positions:
+            remember_capture(native, positions)
+        return Outcome.success(native)
 
     @staticmethod
     def _role_conversation_id(conversation_id, role):
@@ -1118,6 +1122,13 @@ class MultiHostSession:
                 if (captured.route.scope.kind is not ScopeKind.GROUP
                         or self.bridge.target_for_scope(captured.route.scope) != target):
                     raise TaskError("host_target_mismatch", "input changed its configured native group route")
+                if merged_event_ids:
+                    # The raw envelope still contains just the latest fragment.
+                    from .group_debounce import group_plain_text
+                    merged_text = group_plain_text(event)
+                    if merged_text is not None:
+                        captured = replace(captured, text=merged_text, group_message_text=merged_text,
+                                           merged_event_ids=tuple(merged_event_ids))
                 # Keep this transaction independent from the later source and
                 # batch transaction.  The role binding must already be visible
                 # when AstrBotInboundAdapter resolves the persona a second time.
@@ -1180,6 +1191,7 @@ class MultiHostSession:
                     reason = participation.admission.candidate(context, text=captured.text,
                         instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
+                        address_text=captured.group_message_text,
                         continuation=continuation, merged_event_ids=merged_event_ids, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings
@@ -1466,8 +1478,9 @@ class MultiHostSession:
                     raw_text = "".join(part.text for part in getattr(event.message_obj, "message", ())
                         if getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Plain"
                         and isinstance(getattr(part, "text", None), str))
-                    captured = replace(captured, text=raw_text,
-                        merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
+                    merged_event_ids = tuple((group_admission or {}).get("debounced_event_ids", ()))
+                    captured = replace(captured, text=raw_text, merged_event_ids=merged_event_ids,
+                        group_message_text=raw_text if merged_event_ids else captured.group_message_text)
                 segmentation_settings, presentation_settings = None, None
                 group_tool_profile = "full"
                 private_tool_profile = "full"

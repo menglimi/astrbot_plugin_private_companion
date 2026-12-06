@@ -152,6 +152,9 @@ def core_decision_facts(event, prepared, application, *, at):
         "companion_role_id": str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "")),
     }
     if prepared.get("channel") == "group":
+        display_name = getattr(native, "group_speaker_display_name", None)
+        if display_name:
+            facts["current_speaker_display_name"] = display_name
         group_admission = prepared.get("group_admission") or {}
         facts["candidate_reason"] = group_admission.get("reason", "")
         if isinstance(group_admission.get("continuation"), dict):
@@ -165,8 +168,10 @@ def core_decision_facts(event, prepared, application, *, at):
                 context, prepared.get("instruction", ""), at=at)
             remaining, recent = 6000, []
             current_event_id = prepared.get("event_id") or getattr(native, "event_id", None)
+            merged_event_ids = getattr(native, "merged_event_ids", ())
             for item in reversed(items[-12:]):
-                if current_event_id and item.get("event_id") == current_event_id:
+                if item.get("event_id") in merged_event_ids or (
+                        current_event_id and item.get("event_id") == current_event_id):
                     continue
                 body = str(item.get("text", ""))[:min(800, remaining)]
                 if not body:
@@ -180,10 +185,14 @@ def core_decision_facts(event, prepared, application, *, at):
             facts["recent_group_bot_messages"] = _recent_group_bot_messages(
                 application, context, current_event_id, at)
             from companion_v2.conversation.group_observation import parse_moment
-            facts["recent_bot_send_returns"] = [{"addressed_speaker_id": turn.get("speaker_id"),
-                "returned_at": turn.get("returned_at"),
-                "seconds_ago": max(0, round((at - parse_moment(turn["returned_at"])).total_seconds()))}
-                for turn in turns[-3:] if parse_moment(turn.get("returned_at")) is not None]
+            sends = []
+            for turn in sorted(turns, key=lambda item: item.get("returned_at") or "")[-3:]:
+                returned_at = parse_moment(turn.get("returned_at"))
+                if returned_at is not None:
+                    sends.append({"addressed_speaker_id": turn.get("speaker_id"),
+                                  "returned_at": turn["returned_at"],
+                                  "seconds_ago": max(0, round((at - returned_at).total_seconds()))})
+            facts["recent_bot_send_returns"] = sends
     elif context is not None:
         facts["recent_private_messages"] = _recent_private_messages(
             application, context, prepared.get("event_id") or getattr(native, "event_id", None), at)
@@ -384,13 +393,20 @@ def build_lightweight_pre_gate_prompt(facts: Mapping) -> str:
     payload = {
         "user_text": str(facts.get("user_text", ""))[:1000],
         "candidate_reason": str(facts.get("candidate_reason", "")),
+        "mentions_others": facts.get("mentions_others") is True,
         "question_enabled": policy.get("question_enabled", True),
         "interjection_enabled": policy.get("interjection_enabled", True),
         "recent_group_messages": recent,
     }
+    if display_name := facts.get("current_speaker_display_name"):
+        payload["current_speaker_display_name"] = display_name
+    sends = facts.get("recent_bot_send_returns") or ()
+    if sends and (addressed := sends[-1].get("addressed_speaker_id")) and facts.get("speaker_id"):
+        payload["last_bot_reply_to_current_speaker"] = addressed == facts["speaker_id"]
     return (
         "你是群聊前置准入分类器。只输出一行合法 JSON："
         '{"action":"reply|interject|clarify|wait|silent"}。'
+        "命中唤醒词时按原句区分直呼、转述和谈论同名对象。无 @ 时换一位群友也可以接话，结合本句和上一条回复的对象判断。"
         "未叫机器人或他人闲聊选 silent，话未说完选 wait，适合回应选 reply，自然插话选 interject，对象不清选 clarify。\n"
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     )

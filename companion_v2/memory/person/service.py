@@ -119,17 +119,21 @@ class PersonAcquaintance:
         name, basis = display_name(document, context.scope)
         summary = aggregate(document)
         legacy = legacy_nickname(document)
+        include_aliases = with_contexts or context.scope.kind is not ScopeKind.GROUP
         events = [entry for entry in (document.get("display_name_events") or ())
-                  if isinstance(entry, dict) and entry.get("new")]
+                  if isinstance(entry, dict) and entry.get("new")
+                  and (include_aliases or entry.get("kind") != "group_card"
+                       or entry.get("group_id") == context.scope.native_scope_id)]
         payload = {"native_account_id": document.get("native_account_id"),
                    "display_name": name, "name_basis": basis,
                    "address_name": legacy, "address_basis": "legacy_private_contact" if legacy else None,
-                   "known_names": list(known_names(document, context.scope)),
                    "recent_renames": [{key: entry.get(key) for key in ("at", "kind", "old", "new")}
                                       for entry in events[:3]],
                    "msg_count": summary["msg_count"],
                    "active_days": summary["active_days"], "first_seen": summary["first_seen"],
                    "last_seen": summary["last_seen"]}
+        if include_aliases:
+            payload["known_names"] = list(known_names(document, context.scope))
         if with_contexts:
             payload["contexts"] = {key: {"msg_count": entry["msg_count"], "active_days": entry["active_days"],
                                          "last_seen": entry["last_seen"]}
@@ -168,12 +172,20 @@ class PersonAcquaintance:
             return None
         if snapshot is not None:
             self.validate_snapshot(snapshot, context)
-            if snapshot["payload"] is None:
+            payload = snapshot["payload"]
+            if payload is None:
                 return None
             # Intake may advance counters while a tool is running. This card
             # describes what the sealed turn saw; access is still checked above.
+            if context.scope.kind is ScopeKind.GROUP:
+                fields = json.loads(payload)
+                if "known_names" in fields:
+                    # Older group snapshots did not keep the scope of each rename.
+                    fields.pop("known_names")
+                    fields.pop("recent_renames", None)
+                    payload = encode(fields)
             return ContextContribution("person-speaker-card", OWNER, "current_person_card",
-                                       ContributionState.READY, snapshot["payload"])
+                                       ContributionState.READY, payload)
         row = self.row(owner_key(context))
         if row is None or row["state"] != "active":
             return None

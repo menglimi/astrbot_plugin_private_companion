@@ -15,7 +15,7 @@ from .participation_prompts import (
     compact_group_hints_facts, compact_interjection_facts, compact_observation_facts,
     group_hints, interjection_instruction, observation_instruction,
 )
-from .reply_settings import group_safety_settings, group_wakeup_settings
+from .reply_settings import group_continuation_settings, group_safety_settings, group_wakeup_settings
 
 
 AUTONOMOUS_REASONS = frozenset({"interjection", "repeat", "interest", "context_word", "image_interest", "cold_group", "behavior"})
@@ -153,6 +153,13 @@ def native_participation_turn(participation, context, native_input, settings, *,
     if speakers:
         compact["recent_speakers"] = speakers
     compact["current_speaker"] = context.actor.principal.native_account_id
+    previous = max(turns, key=lambda turn: turn["returned_at"], default=None)
+    if previous and previous.get("speaker_id"):
+        followup = group_continuation_settings(settings)
+        elapsed = (at - parse_moment(previous["returned_at"])).total_seconds()
+        if followup["group_conversation_followup_enabled"] and elapsed <= followup["group_conversation_followup_seconds"]:
+            compact["recent_bot_reply"] = {"addressed_speaker_id": previous["speaker_id"],
+                                           "seconds_ago": round(elapsed)}
     return {"instruction": INSTRUCTION + hints
                 + speaker_history_instruction(recent_visible, context.actor.principal.native_account_id)
                 + "\n这里的发送记录只证明 AstrBot 发送调用正常返回，不等于平台确认送达；缺失记录不能证明此前无人发言。",

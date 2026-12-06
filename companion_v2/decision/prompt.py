@@ -574,7 +574,8 @@ def decision_questions(facts, enabled_fields):
         return questions
     # Laya has a small question budget and caps each option at 48 tokens.
     # Keep the actual distinction at the start of each short option.
-    action["instructions"] = "根据群聊背景和当前发言选择机器人下一步；候选不是必答，未向机器人说话的成员闲聊不用回复。"
+    action["instructions"] = ("根据群聊背景和当前发言选择机器人下一步；候选不是必答，未向机器人说话的成员闲聊不用回复。"
+                              "区分本轮发言者、上一轮接话对象、引用作者和被提及的人。")
     action["criteria"] = {
         "reply": "回复：已向机器人提问，或确在补充双方任务；开启答疑时也可回答实质公共求助。",
         "wait": "等待：用户还没说完，等下一条补充后再答。",
@@ -595,7 +596,8 @@ def decision_questions(facts, enabled_fields):
         action["criteria"].pop("interject", None)
         action["instructions"] += "自主插话关闭。"
     if facts.get("candidate_reason") in {"active_follow_up", "reply_follow_up"}:
-        action["instructions"] += "续接窗口只提供背景，不是持续回复邀请；历史仅用于辨认上下文，判断本轮是否仍向机器人说话。"
+        action["instructions"] += ("续接窗口只提供背景，不是持续回复邀请；历史仅用于辨认上下文。"
+                                   "本轮发言者可以换人，根据本句判断是否在接机器人的话。")
         action["criteria"]["reply"] = "接续：本轮明确回答你的追问、补充双方未完任务，或继续与你交流且确需回应。"
         action["criteria"]["silent"] = "旁听：对话已收尾、只是自言自语、转向群友或无关内容；不要为延续聊天而逐句追答。"
         action["criteria"].pop("interject", None)
@@ -666,15 +668,25 @@ def render_model_state(state: str) -> str:
         model["assistant_reply_returned"] = facts.get("assistant_reply_returned") is True
     if facts.get("scope_kind") == "group":
         policy = facts.get("group_participation_policy") or {}
-        called_directly = facts.get("candidate_reason") in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
-        address = ("此消息@了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
-                   if facts.get("mentioned") else "此消息明确呼唤了机器人。用户向机器人说话，仍须尊重不用回复或等待补充的意图。"
-                   if called_directly else "此消息没有@机器人，机器人未被点名，群成员之间的交流默认旁听。")
+        reason = facts.get("candidate_reason")
+        called_directly = reason in {"direct_word", "native_wakeup", "mention_all", "quoted_reply", "native_quote"}
+        if facts.get("mentioned"):
+            address = "此消息@了机器人。根据原句判断是请你回答、让你听，还是提到你。"
+        elif reason in {"direct_word", "wake_word_with_other_mention"}:
+            address = "正文命中唤醒词。按完整句意区分直接叫你、谈论同名对象和对其他群友说话。"
+        elif reason in {"quoted_reply", "native_quote"}:
+            address = "本轮发言者引用了机器人的旧消息。按本轮发言回应，旧消息保留原本的发言者和接话对象。"
+        elif reason == "native_wakeup":
+            address = "宿主识别到本轮唤醒。根据原句确认交流对象，并尊重不用回复或等待补充的意图。"
+        elif reason == "mention_all":
+            address = "本轮使用了群体提及。根据原句判断是否需要你回应。"
+        else:
+            address = "此消息没有@机器人，群成员之间的交流默认旁听。"
         if facts.get("mentions_others"):
             address += "此消息@了其他群成员。"
-        reason = facts.get("candidate_reason")
         if reason in {"active_follow_up", "reply_follow_up"}:
-            address += "机器人近期在本群说过话，当前发言者可能不同；须判断本句是否在回应机器人或补充原任务，换话题或只发图片不代表继续求助。"
+            address += ("机器人近期在本群说过话。recent_bot_send_returns 的 addressed_speaker 标明之前回复对应的发言者。"
+                        "换一位群友也可以接话，结合本句判断是否在回应机器人或补充原任务。")
         if not facts.get("mentioned") and not called_directly and policy:
             if policy.get("question_enabled") is False and policy.get("interjection_enabled") is False:
                 address += "本群不开启未点名答疑和自主插话。"
@@ -682,8 +694,10 @@ def render_model_state(state: str) -> str:
                 address += "本群未点名答疑关闭。"
         if policy.get("mention_force_reply_enabled") is True and (
                 facts.get("mentioned") or facts.get("native_wakeup") or facts.get("candidate_reason") == "direct_word"):
-            address = "本群已开启被@强制应答。被明确 @ 或命中唤醒词时，直接回应点名的消息。"
+            address += "本群已开启被@强制应答，请按本轮实际发言回应。"
         model["address_context"] = address
+        if facts.get("current_speaker_display_name"):
+            model["current_speaker_display_name"] = facts["current_speaker_display_name"]
         if reason:
             model["candidate_reason"] = str(reason)
         continuation = facts.get("group_continuation")
@@ -699,8 +713,16 @@ def render_model_state(state: str) -> str:
             model["question_reference"] = f"求助评分 {reference.get('score', 0)}，阈值 {policy.get('question_threshold', 65)}；达到阈值仍非必答。"
         sends = facts.get("recent_bot_send_returns") or []
         if sends:
-            model["recent_bot_send_returns"] = [{"seconds_ago": item["seconds_ago"]}
-                for item in sends[-3:] if item.get("seconds_ago") is not None]
+            recent_sends = []
+            for item in sends[-3:]:
+                if item.get("seconds_ago") is None:
+                    continue
+                send = {"seconds_ago": item["seconds_ago"]}
+                addressed = item.get("addressed_speaker_id")
+                if addressed and facts.get("speaker_id"):
+                    send["addressed_speaker"] = "当前发言者" if addressed == facts["speaker_id"] else "其他群成员"
+                recent_sends.append(send)
+            model["recent_bot_send_returns"] = recent_sends
         history = []
         for item in facts.get("recent_group_messages") or []:
             if not isinstance(item, dict):

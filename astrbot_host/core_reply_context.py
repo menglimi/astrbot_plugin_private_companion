@@ -89,17 +89,16 @@ GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
     "互动边不证明现实关系、私聊关系或权限；私人关系资料不用于替代当前发言者的明确表达。"
-    "current_person_card 只属于 current_group_speaker 的 native_account_id，不是群里其他人的资料；"
-    "current_group_speaker 只代表本轮发言者，不是群历史里所有消息的说话人；不同 speaker_id 就是不同的人，"
-    "不能把上一位的称呼、昵称、话头或情绪安到当前发言者身上。"
-    "称呼只在资料明确给出 address_name 且适合当前群公开场合时使用；没有 address_name 的成员一律省略称呼或使用中性表达，"
-    "资料标注为私聊专属或与当前群公开称呼不符时改用 display_name，"
-    "不得对没有称呼记录的人使用宝贝、亲爱的、老公、老婆、宝宝等亲昵词，私聊称呼不得外溢到群聊。"
+    "【当前群聊发言者】的 speaker_id 和 display_name 来自本轮消息。按账号区分本轮发言者、上一轮的接话对象、"
+    "引用原作者与被 @ 的人；无 @ 续接时也可以换人。current_person_card 是对本轮账号的相识资料。"
+    "recent_bot_reply.addressed_speaker_id 是机器人上一条回复所对应的发言账号。"
+    "成员说‘我是 X’可按本轮自称自然回应。对方纠正称呼时，以本轮纠正为准。只有有具体记录时才说明名称来源；"
+    "旧群名片、检索命中与机器人自己的旧回复只保留原语境。称呼不确定时省略，私聊称呼留在私聊。"
+    "适合本群的明确 address_name 可作为稳定称呼。没有明确记录时使用自然的中性表达，避免套用亲昵词。"
     "同名、旧名复用或 name_collision=true 只说明名称撞车，必须以账号区分，不能据此认亲、合并身份或套用称呼。"
     "群内 @ 归因以群聊本轮提及事实为准；只有未提供该事实时才使用本轮文本里的 <提及自己>、[提及机器人] 和 [提及账号 X] 标记。"
     "<提及自己> 固定指接收本消息的本 Bot，不是发言者；其他 @ 保留原文。提及位置属于原句语义，被提及不等于被要求回答；按完整句意区分回答者、听众与被谈论对象，需要旁听时可选择 skip。人格名、角色名、群名片别名、"
-    "known_names 和旧记忆里的昵称都不是“在叫我”的证据：即使与别人提到或 @ 的名字相同，也不要接成"
-    "“在叫我/你刚才叫我/是在叫我吗”；第三人称谈论同名角色不等于直接呼唤。"
+    "known_names 和旧记忆里的昵称只作历史线索；正文命中唤醒词时，也要按原句区别直呼、转述和第三人称谈论。"
 )
 CURRENT_TIME_MEANING = (
     "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
@@ -756,6 +755,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     optional("task_prompt", task_prompt, stable=True)
 
     if context.scope.kind is ScopeKind.GROUP:
+        def group_speaker():
+            nonlocal group_instruction_emitted
+            messages.group_context.authorize(context, at)
+            group_instruction_emitted = True
+            speaker = {"speaker_id": context.actor.principal.native_account_id,
+                       "group_id": context.scope.native_scope_id}
+            display_name = getattr(native_input, "group_speaker_display_name", None)
+            if display_name:
+                speaker["display_name"] = display_name
+            return _MaterialSection("当前群聊发言者", GROUP_INSTRUCTION,
+                                    ({"kind": "current_group_speaker", "content": speaker},))
+
+        optional("group_speaker", group_speaker)
         optional("person_card", lambda: _group_material_section(
             "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
     else:
@@ -1136,20 +1148,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             return "\n\n【群聊参与参考】\n" + turn["instruction"]
 
         optional("group_participation", group_participation)
-
-        def group_speaker():
-            nonlocal group_instruction_emitted
-            messages.group_context.authorize(context, at)
-            header = "\n\n【当前群聊发言者】\n"
-            if not group_instruction_emitted:
-                group_instruction_emitted = True
-                header += GROUP_INSTRUCTION + "\n"
-            return header + encode({
-                "speaker_id": context.actor.principal.native_account_id,
-                "group_id": context.scope.native_scope_id,
-            })
-
-        optional("group_speaker", group_speaker)
         optional("group_network", lambda: _group_material_section("群成员与近期互动",
             (messages.group_network.contribution(context, (native_input,), at=at),)))
 

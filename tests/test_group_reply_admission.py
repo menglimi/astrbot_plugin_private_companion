@@ -18,7 +18,9 @@ from companion_v2.conversation.reply_settings import (GROUP as REPLY_GROUP, Repl
 from astrbot.core.config import DEFAULT_CONFIG
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from companion_v2.conversation.reset import ConversationWindow, reset_window
+from companion_v2.decision.prompt import build_state, render_model_state
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard
+from astrbot_host.core_reply_decision import build_lightweight_pre_gate_prompt, core_decision_facts
 from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain
@@ -333,6 +335,75 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision["reason"], "wake_word_with_other_mention")
         self.assertTrue(decision["admitted"])
         self.assertFalse(decision["mentioned"])
+
+    async def test_wakeup_and_unmentioned_followup_keep_distinct_speakers(self):
+        await self.configure(group_wakeup_bot_name="小星", group_wakeup_question_enabled=False,
+                             group_conversation_followup_enabled=True)
+        elsewhere = self.event("other-group-card", "大家好", target="group-b")
+        elsewhere.message_obj.raw_message["sender"]["card"] = "外群名片"
+        (await self.controller.observe_group_early(elsewhere)).unwrap()
+
+        self.clock.advance(timedelta(seconds=1))
+        called = self.event("named-call", "小星小星，我是木舟")
+        called.message_obj.raw_message["sender"]["card"] = "本群现名"
+        prepared = await self.core_turn(called)
+        self.assertEqual(prepared["group_admission"]["reason"], "direct_word")
+        payload = self._context_payload(called)
+        materials = {
+            material["kind"]: material["content"]
+            for section in payload["companion_background"]["sections"]
+            for material in section.get("materials", ())
+        }
+        self.assertEqual(materials["current_group_speaker"], {
+            "display_name": "本群现名", "group_id": "300", "speaker_id": "200",
+        })
+        self.assertNotIn("外群名片", json.dumps(payload, ensure_ascii=False))
+        recall = self.app.messages.acquaintance.recall(prepared["context"])
+        self.assertIn("外群名片", recall["known_names"])
+
+        await self.core_send(called, "你想接着聊这件事吗？")
+        self.clock.advance(timedelta(seconds=1))
+        followup = self.event("other-speaker", "我也想聊这件事", sender="201")
+        followup.message_obj.raw_message["sender"]["nickname"] = "另一位群友"
+        prepared = await self.core_turn(followup)
+        self.assertEqual(prepared["group_admission"]["reason"], "reply_follow_up")
+        _, participation = self._participation_facts(followup)
+        self.assertEqual(participation["current_speaker"], "201")
+        self.assertEqual(participation["recent_bot_reply"]["addressed_speaker_id"], "200")
+
+        facts = core_decision_facts(followup, prepared, self.app, at=self.clock.now())
+        model = json.loads(render_model_state(build_state(facts)))["facts"]
+        self.assertEqual(model["current_speaker_display_name"], "另一位群友")
+        self.assertEqual(model["recent_bot_send_returns"][-1]["addressed_speaker"], "其他群成员")
+        gate = json.loads(build_lightweight_pre_gate_prompt(facts).split("\n", 1)[1])
+        self.assertIs(gate["last_bot_reply_to_current_speaker"], False)
+
+    async def test_direct_wakeup_word_is_not_taken_from_a_forward_summary(self):
+        await self.configure(group_wakeup_bot_name="小星", group_wakeup_question_enabled=False)
+        event = self.event("forward-with-bot-name", "我转发一段记录")
+        with (patch("astrbot_host.core_reply_forwards.get_parsed_forwards", return_value={"cards": [{}]}),
+              patch("astrbot_host.core_reply_forwards.format_forwards_for_observation",
+                    return_value="转发记录中的发言：小星请看一下")):
+            self.assertFalse((await self.candidate(event))["admitted"])
+
+    async def test_merged_wakeup_includes_the_earlier_fragment(self):
+        await self.configure(group_wakeup_bot_name="小星", group_wakeup_question_enabled=False)
+        first = self.event("first-fragment", "小星")
+        (await self.controller.observe_group_early(first)).unwrap()
+        self.clock.advance(timedelta(seconds=1))
+
+        merged = self.event("last-fragment", "小星\n我是木舟")
+        merged.message_obj.raw_message["message"] = [{"type": "text", "data": {"text": "我是木舟"}}]
+        result = await self.controller.group_reply_candidate(
+            merged, merged_event_ids=("first-fragment",), latest_native_text="我是木舟")
+        admission = dict(result.unwrap(), debounced_event_ids=("first-fragment",))
+        self.assertEqual(admission["reason"], "direct_word")
+        prepared = (await self.controller.prepare_core_reply(merged, group_admission=admission)).unwrap()
+        self.assertEqual(prepared["native_input"].group_message_text, "小星\n我是木舟")
+
+        facts = core_decision_facts(merged, prepared, self.app, at=self.clock.now())
+        self.assertEqual(facts["user_text"], "小星\n我是木舟")
+        self.assertNotIn("小星", [item["text"] for item in facts["recent_group_messages"]])
 
     async def test_direct_words_question_and_disabled_strategies_use_effective_settings(self):
         await self.configure(group_wakeup_bot_name="小星", group_wakeup_question_enabled=False)

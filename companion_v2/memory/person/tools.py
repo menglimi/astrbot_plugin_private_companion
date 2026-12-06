@@ -8,6 +8,8 @@ from companion_v2.conversation.addressing import ADDRESSING_INSTRUCTION
 INSTRUCTION = (
     "current_person_card 和 acquaintance.recall 是本角色对成员的相识记录：display_name 只是称呼参考，"
     "来自管理员设定、本人陈述或平台资料，不证明对方自称的身份；计数只是观察统计，不代表亲疏、权限或私聊关系。"
+    "群内明确问到曾用名或称呼来源时，可按同一账号核对相识记录。known_names 和 recent_renames 只作历史参考；"
+    "有当事人的本轮自称或纠正时按这轮原话理解。有具体记录才说明名称来源。"
     "称呼与熟悉程度不得超出记录；没有记录就按普通成员自然交流，不要假装认识。"
     + ADDRESSING_INSTRUCTION
 )

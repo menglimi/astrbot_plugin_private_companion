@@ -127,6 +127,17 @@ class PersonAcquaintanceTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         payload = json.loads(material.payload)
         self.assertEqual(payload["recent_renames"][0]["new"], "小明明")
 
+    async def test_group_snapshot_from_before_scope_filter_keeps_the_current_name(self):
+        await self.start_host()
+        context, _ = await self.receive(sender="200", nickname="本群现名")
+        snapshot = {"version": 1, "context_key": context.key, "payload": encode({
+            "native_account_id": "200", "display_name": "本群现名",
+            "known_names": ["本群现名", "他群旧名"],
+            "recent_renames": [{"old": "旧名", "new": "他群旧名", "kind": "group_card"}],
+        })}
+        card = self.app.messages.acquaintance.card_contribution(context, self.clock.now(), snapshot=snapshot)
+        self.assertEqual(json.loads(card.payload), {"native_account_id": "200", "display_name": "本群现名"})
+
     async def test_known_names_include_cards_from_other_groups_without_group_ids(self):
         from types import SimpleNamespace as NS
         from companion_v2.foundation.refs import ScopeKind

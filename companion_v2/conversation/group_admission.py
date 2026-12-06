@@ -6,7 +6,7 @@ import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from .group_observation import parse_moment
-from .group_timing import clean_group_text, repeat_burst, repeat_signature
+from .group_timing import clean_group_text, repeat_burst, repeat_signature, strip_address_markers
 from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
 from .reply_settings import group_continuation_settings, group_wakeup_settings
@@ -151,7 +151,7 @@ class GroupReplyAdmission:
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
                   mentions_all=False, quoted_bot=False, has_image=False, persona_name="", event_id=None,
-                  continuation=None, merged_event_ids=()):
+                  continuation=None, merged_event_ids=(), address_text=None):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
         if mentioned:
@@ -168,8 +168,11 @@ class GroupReplyAdmission:
             direct.append(wakeup["group_wakeup_bot_name"] or persona_name)
         if context.actor.principal.native_account_id in wakeup["group_wakeup_primary_member_ids"]:
             direct.extend(wakeup["group_wakeup_owner_direct_words"])
+        # Forward summaries may inform the topic, but only the member's own words can call the bot.
+        address = address_text if address_text is not None else compact
+        address = clean_group_text(strip_address_markers(address)).casefold()
         matches_direct = (wakeup["group_wakeup_enabled"]
-                          and any(word and word.casefold() in compact.casefold() for word in direct))
+                          and any(word and word.casefold() in address for word in direct))
         if matches_direct and not mentions_others:
             return "direct_word"
         continuation = continuation if continuation is not None else self.continuation_status(
