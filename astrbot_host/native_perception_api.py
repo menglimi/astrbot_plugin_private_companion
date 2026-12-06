@@ -18,6 +18,7 @@ from companion_v2.proactive.weather_alerts import active_official_alerts
 from companion_v2.capabilities.reality_access import ACTION as REALITY_SNAPSHOT_ACTION, RealitySnapshotAccess
 from companion_v2.capabilities.reality_camera import ACTION as REALITY_CAMERA_ACTION, RealityCameraAccess
 from companion_v2.configuration.models import ConfigLayer, ConfigurationError
+from companion_v2.conversation.context_budgets import ContextBudgetConfig
 from companion_v2.conversation.perception_management import PerceptionManagement
 from companion_v2.conversation.date_context import project_local_date
 from companion_v2.conversation.native_tool_results import operation_rows, snapshot as native_snapshot
@@ -156,16 +157,30 @@ class NativePerceptionWebAPI:
                               else PerceptionManagement(app, context, layer=layer))
         model = require(perception_manager.status(operator))
         at = at or self.controller.now()
-        # Only the five environment settings are projected below. Reading the
+        # Only the state configuration values are projected below. Reading the
         # complete state status here would build calendar occurrences, planning
         # state and presence under one long read snapshot on every perception
         # request, which is what made this dashboard time out on a large host.
         StateManagement(app, context).life.authorize(operator)
         state_configuration = require(app.configuration.read(
             operator, target=state_target_for(context), group_id=STATE_GROUP, observed_at=at))
-        state_settings = {name: state_configuration.values[STATE_GROUP + "." + name]
+        state_prefix = STATE_GROUP + "."
+        state_all_settings = {
+            key[len(state_prefix):]: value
+            for key, value in state_configuration.values.items()
+            if key.startswith(state_prefix)
+        }
+        state_settings = {name: state_configuration.values[state_prefix + name]
                           for name in ENVIRONMENT_STATUS_FIELDS}
         contact = require(ContactManagement(app, context).status(operator))
+        model = {
+            **model,
+            "context_budgets": ContextBudgetConfig.from_settings(
+                perception=model.get("settings"),
+                proactive=contact.get("settings"),
+                state=state_all_settings,
+            ).to_payload(),
+        }
         configured_lookahead = int(contact["settings"].get("important_date_lookahead_days") or 0)
         display_lookahead = min(30, max(configured_lookahead, 7))
         try:

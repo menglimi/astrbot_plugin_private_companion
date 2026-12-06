@@ -7,6 +7,11 @@ from companion_v2.system_prompts.background_rules import (
     CONTACT_PLAN_GUIDANCE, CONTACT_PLAN_FORMAT, CONTACT_WRITE_GUIDANCE, CONTACT_WRITE_FORMAT,
     CONTACT_EVIDENCE,
 )
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_PROACTIVE_PLAN_ITEMS,
+    HARD_CAP_PROACTIVE_WRITE_ITEMS,
+    clamp_budget,
+)
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 
@@ -66,13 +71,14 @@ def _source_guidance(job, records):
     return "\n".join(ORIGIN_INSTRUCTIONS[key] for key in ORIGIN_INSTRUCTIONS if key in keys)
 
 
-def _compact_materials(base, *, history_count):
+def _compact_materials(base, *, history_count, hard_cap=HARD_CAP_PROACTIVE_WRITE_ITEMS):
     materials = base.context.materials
     history = [item for item in materials if item.purpose in HISTORY_PURPOSES]
     other = [item for item in materials if item.purpose not in HISTORY_PURPOSES]
-    if not history_count:
+    effective_count = clamp_budget(history_count, hard_cap=hard_cap, default=0)
+    if not effective_count:
         return tuple(other)
-    selected = history[-history_count:]
+    selected = history[-effective_count:]
     # Keep the latest user exchange if newer assistant sends fill the budget.
     for item in reversed(history):
         if item.purpose != "recent_private_dialogue":
@@ -104,7 +110,8 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         _diagnostic_guidance(job, writing=False),
     ) if part)
-    return replace(base, context=SealedForegroundContext(_compact_materials(base, history_count=history_count), (), ()),
+    return replace(base, context=SealedForegroundContext(
+        _compact_materials(base, history_count=history_count, hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS), (), ()),
                    instruction=stable_instruction, user_instruction=variable_instruction,
                    output_format="proactive_plan")
 
@@ -148,7 +155,11 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
                       generated_images_available=False, prompt_overrides=None):
     overrides = prompt_overrides or {}
     brief = PromptMaterial(GROUP, "contact_brief", json.dumps(job.plan, ensure_ascii=False))
-    materials = (*_compact_materials(base, history_count=preferences.values.get("writing_history_material_limit", 5)), brief)
+    materials = (*_compact_materials(
+        base,
+        history_count=preferences.values.get("writing_history_material_limit", 5),
+        hard_cap=HARD_CAP_PROACTIVE_WRITE_ITEMS,
+    ), brief)
     has_cadence = _material_has_cadence(materials)
     news = job.intent.purpose == "news" or "news_event" in (job.automatic_origin or {})
     greeting_event = (job.automatic_origin or {}).get("greeting_event")

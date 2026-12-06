@@ -8,6 +8,13 @@ import re
 from companion_v2.execution.models import require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
+from .context_budgets import (
+    HARD_CAP_PRIVATE_REPLY_AFTER_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_TURNS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS,
+    clamp_budget,
+)
 from .native_history import dialogue
 from .turn_dedup import INTRA_TURN_DUPLICATE_MIN_CHARS, collapse_turn_assistant_items
 
@@ -22,10 +29,10 @@ INSTRUCTION = (
     "对方连续的应声或补充通常仍在接着同一件事说，顺着原话题和进度往下接即可；若对方明确换题、纠正、否定或另指某句，就按最新意思走。"
     "标有 repeat_suppressed 的条目表示与你先前回复高度重复已自动略去，请直接推进当前话题，不要再重复刚才说过的大段话。"
 )
-BEFORE_TURNS = 24
-AFTER_TURNS = 12
-BEFORE_CHARS = 3600
-AFTER_CHARS = 1800
+BEFORE_TURNS = HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS
+AFTER_TURNS = HARD_CAP_PRIVATE_REPLY_AFTER_TURNS
+BEFORE_CHARS = HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS
+AFTER_CHARS = HARD_CAP_PRIVATE_REPLY_AFTER_CHARS
 # SegmentationPolicy accepts at most 64 bubbles in one reply turn.
 MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
@@ -132,10 +139,10 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
     """Merge authorized delivery material with input observations and native send callbacks."""
     if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
         return None
-    before_chars = max(0, min(BEFORE_CHARS, int(before_chars)))
-    after_chars = max(0, min(AFTER_CHARS, int(after_chars)))
-    before_limit = max(0, min(BEFORE_TURNS, int(before_turns))) if before_chars else 0
-    after_limit = max(0, min(AFTER_TURNS, int(after_turns))) if after_chars else 0
+    before_chars = clamp_budget(before_chars, hard_cap=BEFORE_CHARS, default=BEFORE_CHARS)
+    after_chars = clamp_budget(after_chars, hard_cap=AFTER_CHARS, default=AFTER_CHARS)
+    before_limit = clamp_budget(before_turns, hard_cap=BEFORE_TURNS, default=BEFORE_TURNS) if before_chars else 0
+    after_limit = clamp_budget(after_turns, hard_cap=AFTER_TURNS, default=AFTER_TURNS) if after_chars else 0
     if before_limit == 0 and after_limit == 0:
         return None
     received = _moment(getattr(native_input, "at", None))

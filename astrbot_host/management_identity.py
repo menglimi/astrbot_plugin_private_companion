@@ -43,7 +43,7 @@ def _validate_dashboard_username(username, *, allow_api_key=False):
     return username
 
 
-def dashboard_operator(runtime, username, *, at):
+def dashboard_operator(runtime, username, *, at, allow_binding=True):
     # username must come from astrbot.api.web.request, never a query/body/header claim.
     _validate_dashboard_username(username, allow_api_key=True)
     identifier = "dashboard:" + digest([runtime.installation_id, username])
@@ -57,8 +57,8 @@ def dashboard_operator(runtime, username, *, at):
     # 在会话繁忙时这个空事务也要排进 V2 的全局 SQLite 锁，把一次纯读取
     # 变成「等后台写事务」。只有真的缺少绑定时才进入写事务。
     resolved = identities.resolve_authenticated(principal, observed_at=at)
-    if resolved.is_success:
-        return resolved.unwrap()
+    if resolved.is_success or not allow_binding:
+        return require(resolved)
     if resolved.failure is not None and resolved.failure.code != "unbound_identity":
         # A known revoked binding or downgraded tier is never silently restored.
         return require(resolved)

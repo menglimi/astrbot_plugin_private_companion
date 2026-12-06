@@ -1355,9 +1355,223 @@ window.CompanionMaintenancePage = (() => {
     }).filter(Boolean);
   }
 
+  function previewJumpAttrs(jumpTarget) {
+    if (!jumpTarget || typeof jumpTarget !== "object") return {isSystem: false, isSetting: false, attrs: ""};
+    if (jumpTarget.kind === "system_prompt" && jumpTarget.key) {
+      return {
+        isSystem: true,
+        isSetting: false,
+        key: String(jumpTarget.key),
+        attrs: ' data-system-prompt="' + escapeHtml(jumpTarget.key) +
+          '" data-system-preview-jump="' + escapeHtml(jumpTarget.key) + '"',
+      };
+    }
+    if (jumpTarget.kind === "setting" && jumpTarget.group && jumpTarget.field) {
+      return {
+        isSystem: false,
+        isSetting: true,
+        attrs: ' data-preview-setting-jump data-jump-group="' + escapeHtml(jumpTarget.group) +
+          '" data-jump-section="' + escapeHtml(jumpTarget.section || "") +
+          '" data-jump-field="' + escapeHtml(jumpTarget.field) + '"',
+      };
+    }
+    return {isSystem: false, isSetting: false, attrs: ""};
+  }
+
+  function formatLiveClock(isoText) {
+    const raw = String(isoText || "").trim();
+    if (!raw) return "刚刚";
+    const parsed = new Date(raw);
+    if (Number.isNaN(parsed.getTime())) return raw.slice(0, 19).replace("T", " ");
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
+  }
+
+  function renderLiveInjectionView() {
+    if (!state.liveInjection && !state.liveInjectionLoading && !state.liveInjectionError) {
+      window.setTimeout(loadLiveInjection, 0);
+    }
+    const header = '<div class="maint-live-head">' +
+      '<div class="maint-live-assurance" role="note">' +
+      '<strong>内存级实况透视（最近 3 轮）</strong>' +
+      '<span>仅驻留内存 · 0 数据库写盘 · 0 修改系统前缀（不损 KV-Cache）</span></div>' +
+      '<button type="button" class="maint-text-action" data-live-injection-reload' +
+      (state.liveInjectionLoading ? ' disabled' : '') + '>' +
+      (state.liveInjectionLoading ? '读取中……' : '刷新实况') + '</button></div>';
+    if (state.liveInjectionLoading && !state.liveInjection) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-prompt-list-state">正在读取当前窗口最近 3 轮真实注入快照……</div></div>';
+    }
+    if (state.liveInjectionError && !state.liveInjection) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-prompt-list-state">' + escapeHtml(state.liveInjectionError) +
+        ' <button type="button" class="maint-text-action" data-live-injection-reload>重试</button></div></div>';
+    }
+    const turns = Array.isArray(state.liveInjection?.turns) ? state.liveInjection.turns : [];
+    if (!turns.length) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-live-empty">当前窗口尚未捕获到运行期对话注入。发送一条消息后点击「刷新实况」，即可查看最近 3 轮的真实注入分块、占比、截断状态与 KV-Cache 稳定性。</div></div>';
+    }
+    const selectedIdx = Math.max(0, Math.min(Number(state.liveInjectionTurnIndex) || 0, turns.length - 1));
+    const turn = turns[selectedIdx];
+    const prevTurn = turns[selectedIdx + 1] || null;
+    const kvSame = prevTurn ? prevTurn.system_prompt_sha256 === turn.system_prompt_sha256 : null;
+    const channelLabel = turn.channel === "group" || turn.scope_kind === "group" ? "群聊" : "私聊";
+    const turnTabs = '<div class="maint-live-turns" role="tablist" aria-label="选择最近轮次">' +
+      turns.map((item, idx) => {
+        const ch = item.channel === "group" || item.scope_kind === "group" ? "群聊" : "私聊";
+        const tag = idx === 0 ? "最新一轮" : `前第 ${idx + 1} 轮`;
+        return '<button type="button" class="maint-live-turn-btn' + (idx === selectedIdx ? ' is-active' : '') +
+          '" role="tab" aria-selected="' + (idx === selectedIdx) + '" data-live-injection-turn="' + idx + '">' +
+          '<strong>' + tag + '</strong>' +
+          '<small>' + escapeHtml(ch) + ' · ' + escapeHtml(formatLiveClock(item.recorded_at)) +
+          ' · ' + number(item.total_chars || 0) + ' 字</small></button>';
+      }).join('') + '</div>';
+    const kvBadge = kvSame === true
+      ? '<span class="maint-live-kv is-ok" data-live-kv-status="stable">前缀缓存一致 · SHA-256 <code>' +
+        escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>'
+      : kvSame === false
+        ? '<span class="maint-live-kv is-warn" data-live-kv-status="changed">前缀较上一轮有变化 · SHA-256 <code>' +
+          escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>'
+        : '<span class="maint-live-kv" data-live-kv-status="single">系统前缀指纹 · SHA-256 <code>' +
+          escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>';
+    const staticZone = turn.zone_summary?.system_static || {chars: 0, estimated_tokens: 0, block_count: 0, share_pct: 0};
+    const dynamicZone = turn.zone_summary?.user_dynamic || {chars: 0, estimated_tokens: 0, block_count: 0, share_pct: 0};
+    const staticPct = Math.max(0, Math.min(100, Number(staticZone.share_pct) || 0));
+    const dynamicPct = Math.max(0, Math.min(100, Number(dynamicZone.share_pct) || 0));
+    const zoneBar = '<div class="maint-live-zone-card">' +
+      '<div class="maint-live-summary-row">' +
+      '<div class="maint-live-summary-stats">' +
+      '<span>场景 <strong>' + escapeHtml(channelLabel) + '</strong></span>' +
+      '<span>总注入 <strong>' + number(turn.total_chars || 0) + '</strong> 字</span>' +
+      '<span>约 <strong>' + number(turn.total_estimated_tokens || 0) + '</strong> Token</span>' +
+      '<span>分块 <strong>' + number(turn.block_count || (turn.blocks || []).length) + '</strong> 个</span>' +
+      (turn.truncated_count ? '<span class="is-warn">触发截断 <strong>' + number(turn.truncated_count) + '</strong> 块</span>' : '') +
+      '</div>' + kvBadge + '</div>' +
+      '<div class="maint-live-zone-bar" role="img" aria-label="静态前缀占 ' + staticPct + '%，动态注入占 ' + dynamicPct + '%">' +
+      (staticPct > 0 ? '<span class="is-static" style="flex:' + staticPct + ' 0 0%"></span>' : '') +
+      (dynamicPct > 0 ? '<span class="is-dynamic" style="flex:' + dynamicPct + ' 0 0%"></span>' : '') +
+      '</div>' +
+      '<div class="maint-live-zone-legend">' +
+      '<span><i class="is-static" aria-hidden="true"></i>静态前缀（可缓存） <b>' + number(staticZone.chars) +
+      ' 字</b> · 约 ' + number(staticZone.estimated_tokens) + ' Token · ' + staticPct + '%（' + number(staticZone.block_count) + ' 块）</span>' +
+      '<span><i class="is-dynamic" aria-hidden="true"></i>本轮动态注入 <b>' + number(dynamicZone.chars) +
+      ' 字</b> · 约 ' + number(dynamicZone.estimated_tokens) + ' Token · ' + dynamicPct + '%（' + number(dynamicZone.block_count) + ' 块）</span>' +
+      '</div></div>';
+    const blocks = Array.isArray(turn.blocks) ? turn.blocks : [];
+    const blockRows = blocks.length ? '<div class="maint-live-blocks">' + blocks.map(block => {
+      const jump = previewJumpAttrs(block.jump_target);
+      const zoneClass = block.zone === "system_static" ? "is-static" : "is-dynamic";
+      const zoneLabel = block.zone_label || (block.zone === "system_static" ? "静态前缀" : "动态注入");
+      const share = Math.max(0, Math.min(100, Number(block.share_pct) || 0));
+      const titleEl = (jump.isSystem || jump.isSetting)
+        ? '<button type="button" class="maint-text-action maint-live-block-title"' + jump.attrs +
+          ' title="点击前往对应配置项">' + escapeHtml(block.label || block.block_id) + '</button>'
+        : '<strong class="maint-live-block-title">' + escapeHtml(block.label || block.block_id) + '</strong>';
+      const jumpBtn = jump.isSystem
+        ? '<button type="button" class="maint-system-preview-edit"' + jump.attrs + '>去编辑提示词</button>'
+        : jump.isSetting
+          ? '<button type="button" class="maint-system-preview-edit"' + jump.attrs + '>去调配置</button>'
+          : '';
+      const truncBadge = block.truncated
+        ? '<span class="maint-live-trunc-pill" title="' + escapeHtml(block.truncation_reason || "触发预算截断") + '">' +
+          escapeHtml(block.truncation_reason || "已截断") + '</span>'
+        : '';
+      return '<article class="maint-live-block ' + zoneClass + '" data-live-block="' + escapeHtml(block.block_id || "") + '">' +
+        '<div class="maint-live-block-head">' +
+        '<span class="maint-live-zone-tag ' + zoneClass + '">' + escapeHtml(zoneLabel) + '</span>' +
+        titleEl + truncBadge +
+        '<span class="maint-live-block-metrics"><b>' + number(block.chars || 0) + ' 字</b> · 约 ' +
+        number(block.estimated_tokens || 0) + ' Token · ' + share + '%' +
+        (block.item_count != null ? ' · ' + number(block.item_count) + ' 项' : '') + '</span>' +
+        jumpBtn + '</div>' +
+        '<div class="maint-live-block-bar" aria-hidden="true"><span class="' + zoneClass + '" style="width:' +
+        Math.max(share > 0 ? 1.5 : 0, share) + '%"></span></div></article>';
+    }).join('') + '</div>' : '<div class="maint-live-empty">本轮未记录到注入分块。</div>';
+    return '<div class="maint-live-panel" data-live-injection-panel>' + header + turnTabs + zoneBar + blockRows + '</div>';
+  }
+
+  function renderContextBudgetsView(section) {
+    const budgetData = section?.context_budgets;
+    const modules = Array.isArray(budgetData?.modules) ? budgetData.modules : [];
+    if (!modules.length) {
+      return '<div class="maint-budget-overview" data-context-budgets-panel>' +
+        '<div class="maint-live-empty">当前接口暂未返回上下文预算总览，请点击「重新读取」刷新。</div></div>';
+    }
+    const clampedTotal = Number(budgetData.clamped_count) || 0;
+    const header = '<div class="maint-budget-overview-head">' +
+      '<div><strong>12 项背景模块预算总览（策略值 vs 安全硬上限）</strong>' +
+      '<p>你的设置与程序硬上限严格分离；超出安全上限或父级总预算时自动安全收敛为 <code>effective = min(你的设置, 安全上限)</code>。</p></div>' +
+      '<div class="maint-budget-overview-kpis">' +
+      '<span>模块 <strong>' + number(budgetData.module_count || modules.length) + '</strong> 个</span>' +
+      '<span>参数 <strong>' + number(budgetData.entry_count || 0) + '</strong> 项</span>' +
+      '<span' + (clampedTotal > 0 ? ' class="is-warn"' : '') + '>触发收敛 <strong>' + number(clampedTotal) + '</strong> 项</span>' +
+      '</div></div>';
+    const cards = '<div class="maint-budget-module-grid">' + modules.map(mod => {
+      const entries = Array.isArray(mod.entries) ? mod.entries : (Array.isArray(mod.items) ? mod.items : []);
+      const rows = entries.map(entry => {
+        const jump = previewJumpAttrs(entry.jump_target);
+        const unit = entry.unit || "";
+        const labelEl = (jump.isSystem || jump.isSetting)
+          ? '<button type="button" class="maint-text-action"' + jump.attrs + '>' + escapeHtml(entry.label) + '</button>'
+          : '<span>' + escapeHtml(entry.label) + '</span>';
+        const statusPill = entry.clamped
+          ? '<span class="maint-live-trunc-pill">' + escapeHtml(entry.clamp_reason_label || "已安全收敛") + '</span>'
+          : entry.effective === 0
+            ? '<span class="maint-budget-zero-pill">' + escapeHtml(
+                (entry.zero_semantics === "auto_band" || entry.zero_semantics === "band_default") ? "0=跟随强度默认"
+                  : entry.zero_semantics === "unlimited" ? "0=不限"
+                  : "0=停用") + '</span>'
+            : '';
+        return '<li class="maint-budget-entry' + (entry.clamped ? ' is-clamped' : '') + '" data-budget-field="' + escapeHtml(entry.field_id || entry.key) + '">' +
+          '<div class="maint-budget-entry-top">' + labelEl + statusPill + '</div>' +
+          '<div class="maint-budget-entry-nums">' +
+          '<span>你的设置 <b>' + number(entry.configured) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '<span>安全上限 <b>' + number(entry.hard_cap) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '<span class="is-effective">实际生效 <b>' + number(entry.effective) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '</div></li>';
+      }).join('');
+      return '<article class="maint-budget-module-card' + (mod.clamped_count ? ' has-clamped' : '') + '" data-budget-module="' + escapeHtml(mod.module_id) + '">' +
+        '<header><div><h5>' + escapeHtml(mod.label) + '</h5><small>' + escapeHtml(mod.description || "") + '</small></div>' +
+        '<span class="maint-budget-scope-tag">' + escapeHtml(mod.scope_label || "") + '</span></header>' +
+        '<ul>' + rows + '</ul></article>';
+    }).join('') + '</div>';
+    return '<div class="maint-budget-overview" data-context-budgets-panel>' + header + cards + '</div>';
+  }
+
   function systemPromptPreview(section) {
     const scenes = section.prompt_preview;
-    if (!Array.isArray(scenes) || !scenes.length) return "";
+    const hasScenes = Array.isArray(scenes) && scenes.length > 0;
+    const hasBudgets = Boolean(Array.isArray(section?.context_budgets?.modules) && section.context_budgets.modules.length);
+    if (!hasScenes && !hasBudgets) return "";
+    const activeTab = ["scene", "live", "budgets"].includes(state.systemPromptPreviewTab)
+      ? state.systemPromptPreviewTab : "scene";
+    const liveCount = Array.isArray(state.liveInjection?.turns) ? state.liveInjection.turns.length : null;
+    const budgetModuleCount = section?.context_budgets?.module_count || section?.context_budgets?.modules?.length || 12;
+    const clampedCount = Number(section?.context_budgets?.clamped_count) || 0;
+    const modeTabs = '<div class="maint-preview-mode-tabs" role="tablist" aria-label="提示词透视模式">' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "scene" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "scene") + '" data-system-preview-tab="scene">' +
+      '<span>按场景配置预览</span></button>' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "live" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "live") + '" data-system-preview-tab="live">' +
+      '<span>最近 3 轮真实注入透视</span>' + (liveCount !== null ? '<b>' + number(liveCount) + '</b>' : '') + '</button>' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "budgets" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "budgets") + '" data-system-preview-tab="budgets">' +
+      '<span>' + number(budgetModuleCount) + ' 项上下文预算总览</span>' +
+      (clampedCount > 0 ? '<b class="is-warn">' + number(clampedCount) + ' 收敛</b>' : '') + '</button></div>';
+    if (activeTab === "live") {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="提示词透视">' +
+        modeTabs + renderLiveInjectionView() + '</section>';
+    }
+    if (activeTab === "budgets") {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="上下文预算总览">' +
+        modeTabs + renderContextBudgetsView(section) + '</section>';
+    }
+    if (!hasScenes) {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
+        modeTabs + '<div class="maint-prompt-list-state">当前角色暂无场景预览数据。</div></section>';
+    }
     const current = scenes.find(scene => scene.key === state.systemPromptScene) || scenes[0];
     const resolved = resolvePreviewBlocks(section, current);
     const totalChars = resolved.reduce((sum, item) => sum + (item.active && !item.isPlaceholder ? item.chars : 0), 0);
@@ -1446,6 +1660,7 @@ window.CompanionMaintenancePage = (() => {
         escapeHtml(text || inactiveReason || "此段已停用") + '</pre></details>';
     }).join('') : '<div class="maint-prompt-list-state">当前筛选下没有匹配的预览段落。</div>';
     return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
+      modeTabs +
       '<div class="maint-system-preview-controls">' +
       '<label class="maint-prompt-field"><span><strong>按场景预览（角色实况）</strong><small>标注注入位置、触发条件与来源设置，点击段落直接跳往对应配置</small></span>' +
       '<select data-system-prompt-scene>' + scenes.map(scene => '<option value="' + escapeHtml(scene.key) + '"' +
@@ -1464,12 +1679,12 @@ window.CompanionMaintenancePage = (() => {
       rows + '</section>';
   }
 
-  function configEndpoint() {
+  function configEndpoint({windowScoped = false} = {}) {
     const role = window.CompanionProduct?.role?.();
     /* Older inventories exposed only config_api, and a group-only role used to
        have none. role_config_api is the role-owned fallback for exactly that
        case; prefer the target-scoped route when both exist. */
-    const endpoint = role?.config_api || role?.role_config_api;
+    const endpoint = (windowScoped ? role?.role_config_api : null) || role?.config_api || role?.role_config_api;
     /* Single-host exposes the installation route `/config`; a multi-host role
        exposes `/targets/<id>/roles/<hash>/config`. Both end in `/config`, so do
        not require the single-host prefix literally. */
@@ -1485,8 +1700,8 @@ window.CompanionMaintenancePage = (() => {
     return endpoint;
   }
 
-  function configPath() {
-    return configEndpoint().slice("/astrbot_plugin_private_companion".length);
+  function configPath(options) {
+    return configEndpoint(options).slice("/astrbot_plugin_private_companion".length);
   }
 
   async function configRequest(method, suffix = "", body = null, query = null) {
@@ -1495,19 +1710,45 @@ window.CompanionMaintenancePage = (() => {
        as the bridge.  configEndpoint() is the absolute catalog value, so it
        must be shortened before it reaches product.request; otherwise the host
        receives the plugin name twice and rejects it. */
-    const path = configPath();
+    const path = configPath({windowScoped: suffix === "/live-injection"});
     if (typeof product?.request === "function") {
       return method === "GET"
-        ? product.request("GET", path, query || undefined)
+        ? product.request("GET", path + suffix, query || undefined)
         : product.request("POST", path + suffix, body || {});
     }
     if (method === "GET") {
       const queryText = Object.entries(query || {})
         .map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value)))
         .join("&");
-      return api("GET", path + (queryText ? "?" + queryText : ""));
+      return api("GET", path + suffix + (queryText ? "?" + queryText : ""));
     }
     return api("POST", path + suffix, body || {});
+  }
+
+  async function loadLiveInjection() {
+    if (!state || state.liveInjectionLoading) return;
+    const current = state;
+    const ticket = generation;
+    current.liveInjectionLoading = true;
+    current.liveInjectionError = "";
+    render();
+    try {
+      const data = await configRequest("GET", "/live-injection");
+      if (ticket !== generation || state !== current) return;
+      if (!data || !Array.isArray(data.turns)) {
+        throw new Error("实况注入快照格式异常。");
+      }
+      current.liveInjection = data;
+      current.liveInjectionTurnIndex = 0;
+    } catch (error) {
+      if (ticket !== generation || state !== current) return;
+      current.liveInjectionError = error?.code ? routeError(error.code) : (error?.message || "读取最近 3 轮真实注入失败。");
+    } finally {
+      if (ticket === generation && state === current) {
+        current.liveInjectionLoading = false;
+        render();
+      }
+    }
   }
 
   function systemPromptSection() {
@@ -5274,6 +5515,33 @@ window.CompanionMaintenancePage = (() => {
       }
       return;
     }
+    const previewTab = target.closest("[data-system-preview-tab]");
+    if (previewTab && state) {
+      const nextTab = previewTab.dataset.systemPreviewTab || "scene";
+      if (["scene", "live", "budgets"].includes(nextTab)) {
+        state.systemPromptPreviewTab = nextTab;
+        if (nextTab === "live" && !state.liveInjection && !state.liveInjectionLoading) {
+          void loadLiveInjection();
+          return;
+        }
+        render();
+      }
+      return;
+    }
+    if (target.closest("[data-live-injection-reload]") && state) {
+      state.liveInjectionError = "";
+      void loadLiveInjection();
+      return;
+    }
+    const liveTurnBtn = target.closest("[data-live-injection-turn]");
+    if (liveTurnBtn && state) {
+      const idx = Number(liveTurnBtn.dataset.liveInjectionTurn);
+      if (Number.isInteger(idx) && idx >= 0) {
+        state.liveInjectionTurnIndex = idx;
+        render();
+      }
+      return;
+    }
     const slotFilter = target.closest("[data-system-preview-slot-filter]");
     if (slotFilter && state) {
       state.systemPromptSlotFilter = slotFilter.dataset.systemPreviewSlotFilter || "all";
@@ -5312,6 +5580,9 @@ window.CompanionMaintenancePage = (() => {
     if (target.closest("[data-system-prompt-reload]") && state) {
       state.systemPrompts = null;
       state.systemPromptsError = "";
+      state.liveInjection = null;
+      state.liveInjectionError = "";
+      state.liveInjectionTurnIndex = 0;
       void loadSystemPrompts();
       return;
     }
@@ -5671,6 +5942,9 @@ window.CompanionMaintenancePage = (() => {
       const nextScope = currentMaintenanceScope();
       if (nextScope !== maintenanceScope) {
         maintenanceScope = nextScope;
+        state.liveInjection = null;
+        state.liveInjectionError = "";
+        state.liveInjectionTurnIndex = 0;
         const cached = maintenanceCache.get(maintenanceScope);
         if (cached?.data && !state.data) Object.assign(state, cached);
       }
@@ -5744,6 +6018,8 @@ window.CompanionMaintenancePage = (() => {
       promptOperationKey: "", promptOperationKind: "",
       systemPrompts: null, systemPromptsLoading: false, systemPromptsError: "",
       systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptActiveOnly: false,
+      systemPromptPreviewTab: "scene",
+      liveInjection: null, liveInjectionLoading: false, liveInjectionError: "", liveInjectionTurnIndex: 0,
       systemPromptSlotFilter: "all", systemPromptProactivePurpose: "chat",
       systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
       systemPromptMessage: "", systemPromptMessageKind: "", systemPromptSaving: false,

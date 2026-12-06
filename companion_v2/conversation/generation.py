@@ -20,7 +20,7 @@ from .segmentation import SegmentationPolicy
 from .reply_settings import (group_safety_settings, validate as validate_settings,
                               voice_policy as captured_voice_policy)
 from .reply_preparation import observed_statements, prepare_reply
-from .text_processing import text_policy
+from .text_processing import MAX_FALLBACK_NOTICE_CHARS, text_policy
 from .voice_reply import (VoiceReplyPolicy, capability_instruction as voice_capability_instruction,
                           detected_speech_language, eligible, voice_policy_for_turn)
 from companion_v2.delivery.media import payload_hash
@@ -53,8 +53,16 @@ MODEL_FAILURE_REASONS = {
 }
 
 
-def model_failure_notice(code):
-    """One public sentence: the friendly fallback plus the actionable reason."""
+def model_failure_notice(code, *, custom_notice=""):
+    """One public sentence: optional role-customized fallback or default plus actionable reason."""
+    cleaned = custom_notice.strip() if isinstance(custom_notice, str) else ""
+    if cleaned:
+        cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 or ch in "\n\t")[:MAX_FALLBACK_NOTICE_CHARS].strip()
+        if cleaned:
+            reason = MODEL_FAILURE_REASONS.get(code, "")
+            if "{reason}" in cleaned:
+                return cleaned.replace("{reason}", reason).strip()
+            return cleaned
     return MODEL_FAILURE_NOTICE + MODEL_FAILURE_REASONS.get(code, "")
 
 
@@ -336,7 +344,7 @@ class LocalReplyGenerator:
         logger.info("[CompanionV2] Laya 决策跳过主模型 batch=%s action=%s", batch_id, action)
         return TaskResult("succeeded", result_ref=batch_id)
 
-    def _private_failure_notice(self, run, error, stream_reply):
+    def _private_failure_notice(self, run, error, stream_reply, presentation=None):
         if not (isinstance(error, sqlite3.IntegrityError)
                 or isinstance(error, TaskError) and error.code.startswith("model_")):
             return None
@@ -356,9 +364,20 @@ class LocalReplyGenerator:
         if remaining < delivery.timeout_seconds:
             return None
         code = error.code if isinstance(error, TaskError) else "model_settlement_failed"
-        logger.warning("[CompanionV2] 私聊模型回复未完成，改发本地收尾提示 batch=%s failure=%s",
-                       batch_id, code)
-        return ModelCompletion(None, ModelDraft(model_failure_notice(code), ()), False)
+        custom_notice = ""
+        if presentation is not None and isinstance(getattr(presentation, "model_failure_notice", None), str):
+            custom_notice = presentation.model_failure_notice
+        else:
+            try:
+                saved = json.loads(batch["contributions_json"])
+                reply_cfg = (saved.get("reply_settings") or {}).get("settings") if isinstance(saved, dict) else None
+                if isinstance(reply_cfg, dict) and isinstance(reply_cfg.get("model_failure_notice"), str):
+                    custom_notice = reply_cfg["model_failure_notice"]
+            except (TypeError, ValueError, KeyError):
+                custom_notice = ""
+        logger.warning("[CompanionV2] 私聊模型回复未完成，改发本地收尾提示 batch=%s failure=%s custom=%s",
+                       batch_id, code, bool(custom_notice.strip()))
+        return ModelCompletion(None, ModelDraft(model_failure_notice(code, custom_notice=custom_notice), ()), False)
 
     def _request(self, run, segmentation=None, streaming=None, voice=None, presentation=None, base_request=None,
                  image_output=None):
@@ -691,7 +710,7 @@ class LocalReplyGenerator:
             try:
                 session = await asyncio.to_thread(self._open_session_sync, run, request, tools)
             except (TaskError, sqlite3.IntegrityError) as error:
-                completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
+                completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply, presentation)
                 if completion is None:
                     raise
                 local_failure_notice = True
@@ -783,7 +802,7 @@ class LocalReplyGenerator:
                 try:
                     completion = await stream_reply.generate(generating) if stream_reply is not None else await generating
                 except (TaskError, sqlite3.IntegrityError) as error:
-                    completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
+                    completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply, presentation)
                     if completion is None:
                         raise
                     local_failure_notice = True

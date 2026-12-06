@@ -8,28 +8,50 @@ from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 
+from .context_budgets import (
+    HARD_CAP_AWARENESS_CHARS,
+    HARD_CAP_AWARENESS_ITEMS,
+    HARD_CAP_GROWTH_CHARS,
+    HARD_CAP_GROWTH_ITEMS,
+    HARD_CAP_INSPIRATIONS_CHARS,
+    HARD_CAP_INSPIRATIONS_ITEMS,
+    HARD_CAP_LIFE_LOOKBACK_DAYS,
+    HARD_CAP_OPEN_ITEMS,
+    HARD_CAP_OPEN_ITEMS_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_TURNS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS,
+    HARD_CAP_RELATIONSHIP_CHARS,
+    HARD_CAP_RELATIONSHIP_ITEMS,
+    HARD_CAP_SELF_REVIEW_CHARS,
+    HARD_CAP_SELF_REVIEW_ITEMS,
+    HARD_CAP_SENT_HISTORY_CHARS,
+    HARD_CAP_SENT_HISTORY_LOOKBACK_HOURS,
+    HARD_CAP_SENT_HISTORY_ROUNDS,
+)
 from .life_context import (DEFAULT_JOURNAL_LIMIT, JOURNAL_MODES, MAX_ACTIVITIES,
                            MAX_JOURNALS, MAX_JOURNALS_PER_KIND, MAX_PAYLOAD_CHARS)
 
 
-# Mirror module hard ceilings without importing runtime consumers (avoids cycles
-# through native_history -> messages -> perception_settings).
-MAX_PRIVATE_REPLY_BEFORE_TURNS = 24
-MAX_PRIVATE_REPLY_AFTER_TURNS = 12
-MAX_PRIVATE_REPLY_BEFORE_CHARS = 3600
-MAX_PRIVATE_REPLY_AFTER_CHARS = 1800
-MAX_RELATIONSHIP_MEMORIES = 8
-MAX_RELATIONSHIP_CHARS = 8192
-MAX_GROWTH_RECORDS = 8
-MAX_GROWTH_CHARS = 10000
-MAX_SELF_REVIEW_ITEMS = 6
-MAX_SELF_REVIEW_CHARS = 4000
-MAX_OPEN_ITEMS = 3
-MAX_OPEN_ITEMS_CHARS = 8192
-MAX_AWARENESS_ITEMS = 8
-MAX_AWARENESS_CHARS = 4096
-MAX_INSPIRATIONS_ITEMS = 8
-MAX_INSPIRATIONS_CHARS = 8192
+# Mirror module hard ceilings from the single context_budgets SSOT without
+# importing runtime consumers (avoids cycles through native_history -> messages).
+MAX_PRIVATE_REPLY_BEFORE_TURNS = HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS
+MAX_PRIVATE_REPLY_AFTER_TURNS = HARD_CAP_PRIVATE_REPLY_AFTER_TURNS
+MAX_PRIVATE_REPLY_BEFORE_CHARS = HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS
+MAX_PRIVATE_REPLY_AFTER_CHARS = HARD_CAP_PRIVATE_REPLY_AFTER_CHARS
+MAX_RELATIONSHIP_MEMORIES = HARD_CAP_RELATIONSHIP_ITEMS
+MAX_RELATIONSHIP_CHARS = HARD_CAP_RELATIONSHIP_CHARS
+MAX_GROWTH_RECORDS = HARD_CAP_GROWTH_ITEMS
+MAX_GROWTH_CHARS = HARD_CAP_GROWTH_CHARS
+MAX_SELF_REVIEW_ITEMS = HARD_CAP_SELF_REVIEW_ITEMS
+MAX_SELF_REVIEW_CHARS = HARD_CAP_SELF_REVIEW_CHARS
+MAX_OPEN_ITEMS = HARD_CAP_OPEN_ITEMS
+MAX_OPEN_ITEMS_CHARS = HARD_CAP_OPEN_ITEMS_CHARS
+MAX_AWARENESS_ITEMS = HARD_CAP_AWARENESS_ITEMS
+MAX_AWARENESS_CHARS = HARD_CAP_AWARENESS_CHARS
+MAX_INSPIRATIONS_ITEMS = HARD_CAP_INSPIRATIONS_ITEMS
+MAX_INSPIRATIONS_CHARS = HARD_CAP_INSPIRATIONS_CHARS
 
 GROUP = "conversation.perception"
 OWNER = GROUP
@@ -79,13 +101,13 @@ DEFAULTS = {
     "inspirations_context_max_chars": MAX_INSPIRATIONS_CHARS,
 }
 CONTEXT_LIMITS = {
-    "sent_history_round_limit": 64, "sent_history_max_chars": 8192,
-    "sent_history_lookback_hours": 720,
+    "sent_history_round_limit": HARD_CAP_SENT_HISTORY_ROUNDS, "sent_history_max_chars": HARD_CAP_SENT_HISTORY_CHARS,
+    "sent_history_lookback_hours": HARD_CAP_SENT_HISTORY_LOOKBACK_HOURS,
     "life_activity_limit": MAX_ACTIVITIES, "life_diary_limit": MAX_JOURNALS_PER_KIND,
     "life_dream_limit": MAX_JOURNALS_PER_KIND, "life_journal_limit": MAX_JOURNALS,
     "life_max_chars": MAX_PAYLOAD_CHARS,
     **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
-    **{f"life_{kind}_lookback_days": 365 for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": HARD_CAP_LIFE_LOOKBACK_DAYS for kind in ("activity", "diary", "dream")},
     "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
     "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
     "private_reply_before_chars": MAX_PRIVATE_REPLY_BEFORE_CHARS,

@@ -79,6 +79,115 @@ window.CompanionNativePerceptionPage = (() => {
     ]),
   ];
   const contextBudgetNames = new Set(contextBudgetFields.map(([name]) => name));
+  const budgetSpecsMeta = {
+    sent_history_round_limit: {hardCap: 64, min: 0, unit: "轮", zeroLabel: "停用"},
+    sent_history_max_chars: {hardCap: 8192, min: 0, unit: "字", zeroLabel: "停用"},
+    sent_history_lookback_hours: {hardCap: 720, min: 0, unit: "小时", zeroLabel: "不限时长"},
+    life_activity_limit: {hardCap: 6, min: 0, unit: "条", zeroLabel: "停用"},
+    life_diary_limit: {hardCap: 4, min: 0, unit: "条", zeroLabel: "停用", parentLimit: "life_journal_limit"},
+    life_dream_limit: {hardCap: 4, min: 0, unit: "条", zeroLabel: "停用", parentLimit: "life_journal_limit"},
+    life_journal_limit: {hardCap: 8, min: 0, unit: "条", zeroLabel: "停用"},
+    life_max_chars: {hardCap: 12000, min: 0, unit: "字", zeroLabel: "停用"},
+    life_activity_max_chars: {hardCap: 12000, min: 0, unit: "字", zeroLabel: "停用", parentChars: "life_max_chars"},
+    life_activity_lookback_days: {hardCap: 365, min: 0, unit: "天", zeroLabel: "不限天数"},
+    life_diary_max_chars: {hardCap: 12000, min: 0, unit: "字", zeroLabel: "停用", parentChars: "life_max_chars"},
+    life_diary_lookback_days: {hardCap: 365, min: 0, unit: "天", zeroLabel: "不限天数"},
+    life_dream_max_chars: {hardCap: 12000, min: 0, unit: "字", zeroLabel: "停用", parentChars: "life_max_chars"},
+    life_dream_lookback_days: {hardCap: 365, min: 0, unit: "天", zeroLabel: "不限天数"},
+    private_reply_before_turns: {hardCap: 24, min: 0, unit: "轮", zeroLabel: "省略"},
+    private_reply_after_turns: {hardCap: 12, min: 0, unit: "轮", zeroLabel: "省略"},
+    private_reply_before_chars: {hardCap: 3600, min: 0, unit: "字", zeroLabel: "仅保留主动消息"},
+    private_reply_after_chars: {hardCap: 1800, min: 0, unit: "字", zeroLabel: "省略"},
+    relationship_context_limit: {hardCap: 8, min: 0, unit: "条", zeroLabel: "省略"},
+    relationship_context_max_chars: {hardCap: 8192, min: 0, unit: "字", zeroLabel: "省略"},
+    growth_context_limit: {hardCap: 8, min: 0, unit: "条", zeroLabel: "省略"},
+    growth_context_max_chars: {hardCap: 10000, min: 0, unit: "字", zeroLabel: "省略"},
+    self_review_context_limit: {hardCap: 6, min: 0, unit: "条", zeroLabel: "省略"},
+    self_review_context_max_chars: {hardCap: 4000, min: 0, unit: "字", zeroLabel: "省略"},
+    open_items_context_limit: {hardCap: 3, min: 0, unit: "条", zeroLabel: "省略"},
+    open_items_context_max_chars: {hardCap: 8192, min: 0, unit: "字", zeroLabel: "省略"},
+    awareness_context_limit: {hardCap: 8, min: 0, unit: "条", zeroLabel: "省略"},
+    awareness_context_max_chars: {hardCap: 4096, min: 0, unit: "字", zeroLabel: "省略"},
+    inspirations_context_limit: {hardCap: 8, min: 0, unit: "条", zeroLabel: "省略"},
+    inspirations_context_max_chars: {hardCap: 8192, min: 0, unit: "字", zeroLabel: "省略"},
+  };
+  function resolveBudgetMeta(name, values) {
+    const spec = budgetSpecsMeta[name];
+    if (!spec) return null;
+    const raw = values?.[name];
+    const parsed = raw === "" || raw === null || raw === undefined ? NaN : Number(raw);
+    const configured = Number.isFinite(parsed) ? Math.trunc(parsed) : 0;
+    const hardCap = spec.hardCap;
+    const min = spec.min ?? 0;
+    let effective = configured;
+    let clamped = false;
+    let reason = "";
+    if (effective < min) {
+      effective = min;
+      clamped = true;
+      reason = `低于下限，按 ${min} 生效`;
+    } else if (effective > hardCap) {
+      effective = hardCap;
+      clamped = true;
+      reason = "超出安全上限，已收敛";
+    }
+    const parentField = spec.parentChars || spec.parentLimit;
+    if (parentField && values && Object.hasOwn(values, parentField)) {
+      const parentRaw = Number(values[parentField]);
+      const parentSpec = budgetSpecsMeta[parentField];
+      const parentEff = Number.isFinite(parentRaw)
+        ? Math.max(parentSpec?.min ?? 0, Math.min(Math.trunc(parentRaw), parentSpec?.hardCap ?? parentRaw))
+        : null;
+      if (parentEff !== null && effective > parentEff) {
+        effective = parentEff;
+        clamped = true;
+        reason = parentField === "life_max_chars" ? "受生活总字符预算约束" : "受日记与梦境合计条数约束";
+      }
+    }
+    return {
+      configured,
+      hardCap,
+      effective,
+      unit: spec.unit,
+      clamped,
+      reason,
+      zeroNote: effective === 0 && spec.zeroLabel ? spec.zeroLabel : "",
+    };
+  }
+  function budgetStripMarkup(name, values) {
+    const info = resolveBudgetMeta(name, values);
+    if (!info) return "";
+    const statusText = info.clamped
+      ? `<span class="native-budget-pill is-clamped">${esc(info.reason)}</span>`
+      : info.zeroNote
+        ? `<span class="native-budget-pill is-zero">0 = ${esc(info.zeroNote)}</span>`
+        : "";
+    return `<span class="native-budget-strip${info.clamped ? " is-clamped" : ""}" data-budget-resolution="${esc(name)}">`
+      + `<span>你的设置 <b>${esc(info.configured)}</b> ${esc(info.unit)}</span>`
+      + `<span>安全上限 <b>${esc(info.hardCap)}</b> ${esc(info.unit)}</span>`
+      + `<span class="is-effective">实际生效 <b>${esc(info.effective)}</b> ${esc(info.unit)}</span>`
+      + `${statusText}</span>`;
+  }
+  function syncBudgetStrips(node, draft) {
+    if (!node || !draft?.values) return;
+    for (const el of node.querySelectorAll?.("[data-budget-resolution]") || []) {
+      const key = el.dataset?.budgetResolution;
+      if (!key) continue;
+      const html = budgetStripMarkup(key, draft.values);
+      if (!html) continue;
+      const info = resolveBudgetMeta(key, draft.values);
+      el.classList.toggle("is-clamped", Boolean(info?.clamped));
+      const statusHtml = info?.clamped
+        ? `<span class="native-budget-pill is-clamped">${esc(info.reason)}</span>`
+        : info?.zeroNote
+          ? `<span class="native-budget-pill is-zero">0 = ${esc(info.zeroNote)}</span>`
+          : "";
+      el.innerHTML = `<span>你的设置 <b>${esc(info.configured)}</b> ${esc(info.unit)}</span>`
+        + `<span>安全上限 <b>${esc(info.hardCap)}</b> ${esc(info.unit)}</span>`
+        + `<span class="is-effective">实际生效 <b>${esc(info.effective)}</b> ${esc(info.unit)}</span>`
+        + statusHtml;
+    }
+  }
   const fields = {
     environment:[],
     model:[
@@ -348,7 +457,8 @@ window.CompanionNativePerceptionPage = (() => {
       /* 只有纬度经度容忍小数；其余整数字段必须 step=1，
          否则浏览器会放过 12.5 这类值，到后端才被拒。 */
       : `<input ${common} type="${type === "number" ? "number" : "text"}" value="${esc(value)}" ${type === "number" ? `step="${name.startsWith("location_") ? "any" : "1"}"` : 'autocomplete="off"'}>`;
-    return `<label class="perception-setting${overClass}" for="${id}">${titleRow}${control}${hint ? `<small>${hint}</small>` : ""}</label>`;
+    const budgetStrip = section === "model" && type === "number" ? budgetStripMarkup(name, draft.values) : "";
+    return `<label class="perception-setting${overClass}" for="${id}">${titleRow}${control}${budgetStrip}${hint ? `<small>${hint}</small>` : ""}</label>`;
   }
   function context(section) {
     if (section === "environment") {
@@ -458,7 +568,8 @@ window.CompanionNativePerceptionPage = (() => {
         <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
       ${sourceSection === "model" ? modelLayerBanner(section) : ""}
       <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${specs.filter(([name]) => !contextBudgetNames.has(name)).map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
-      ${budgetSpecs.length ? `<details data-native-context-budgets ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量</summary>
+      ${budgetSpecs.length ? `<details data-native-context-budgets ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量（12 模块统一受安全上限约束）</summary>
+        <p class="native-budget-caption">策略值与安全上限分离：你的设置会在超过安全上限或父级总预算时自动收敛，下方实时显示「你的设置 / 安全上限 / 实际生效」。</p>
         <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${budgetSpecs.map(spec => field(sourceSection, spec, draft)).join("")}</fieldset></details>` : ""}
       <p class="perception-save-status ${draft.stale ? "native-perception-warning" : ""}" role="status" aria-live="polite">${esc(message)}</p>
     </form>`;
@@ -652,6 +763,9 @@ window.CompanionNativePerceptionPage = (() => {
         drafts[section].values[name] = input.type === "checkbox" ? input.checked : input.value;
         drafts[section].touched.add(name);
         notices[section] = "";
+        if (section === "model" && Object.hasOwn(budgetSpecsMeta, name)) {
+          syncBudgetStrips(node, drafts[section]);
+        }
       }, {signal:abort.signal});
       node.addEventListener("change", event => {
         const input = event.target.closest("[data-native-field]");

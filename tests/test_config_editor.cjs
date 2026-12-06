@@ -497,8 +497,14 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 209);
-  assert.equal(new Set(contact.map(item => item.field)).size, 209);
+  assert.equal(contact.length, 212);
+  assert.equal(new Set(contact.map(item => item.field)).size, 212);
+  assert.ok(contact.some(item => item.field === 'generation_mode'
+    && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'planning_history_material_limit'
+    && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'writing_history_material_limit'
+    && item.sectionTitle === '生成上下文'));
   assert.ok(contact.some(item => item.field === 'morning_chain_enabled'
     && item.sectionTitle === '起床与晨间确认'));
   assert.ok(contact.some(item => item.field === 'balance_awareness_enabled'

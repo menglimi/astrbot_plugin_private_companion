@@ -163,7 +163,7 @@ test("健康和饥饿分别暴露自己的配置字段",()=>{
   const m=load();
   assert.deepEqual([...m.fields("health")],["health_enabled","health_expression_prompt"]);
   assert.deepEqual([...m.fields("hunger")],["hunger_enabled","hunger_expression_prompt"]);
-  assert.deepEqual([...m.fields("intensity")],["humanized_state_intensity","energy_expression_prompt"]);
+  assert.deepEqual([...m.fields("intensity")],["humanized_state_intensity","humanized_state_max_facets","humanized_state_max_chars","energy_expression_prompt"]);
   assert.equal(m.validField("health_expression_prompt","温和表达主观感受"),true);
   assert.equal(m.validField("hunger_expression_prompt","日常自然起伏"),true);
   assert.equal(m.validField("energy_expression_prompt","结合活动表达精力"),true);
@@ -351,4 +351,32 @@ test("后台状态与日记智能预筛引擎支持三模式、状态与治理�
   assert.equal(matches[0].section,"home");
   assert.ok(matches[0].aliases.includes("Laya JEV"));
   assert.ok(matches[0].aliases.includes("后台预筛"));
+});
+
+test("后台状态对话预算与状态表达预算支持边界校验、缺省兼容与安全上限展示",()=>{
+  const m=load();
+  for(const [name,okVal,badVal] of [
+    ["maintenance_dialogue_lookback_days",14,15],
+    ["maintenance_dialogue_limit",0,65],
+    ["maintenance_dialogue_max_chars",20000,20001],
+    ["humanized_state_max_facets",0,9],
+    ["humanized_state_max_chars",1200,1201],
+  ]){
+    assert.equal(m.validField(name,okVal),true,`${name}=${okVal}`);
+    assert.equal(m.validField(name,badVal),false,`${name}=${badVal}`);
+  }
+  const legacyIntensity=m.normalized("intensity",{humanized_state_intensity:50,energy_expression_prompt:""});
+  assert.equal(legacyIntensity.humanized_state_max_facets,0);
+  assert.equal(legacyIntensity.humanized_state_max_chars,0);
+
+  const intensityForm=m.form({kind:"intensity",values:{humanized_state_intensity:50,humanized_state_max_facets:3,humanized_state_max_chars:480,energy_expression_prompt:""}},String);
+  assert.match(intensityForm,/状态表达预算/);
+  assert.match(intensityForm,/你的设置 3 项 · 安全上限 8 项 · 实际生效 3 项/);
+  assert.match(intensityForm,/你的设置 480 字 · 安全上限 1200 字 · 实际生效 480 字/);
+
+  const homeForm=m.form({kind:"home",values:{enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,maintenance_dialogue_lookback_days:5,maintenance_dialogue_limit:20,maintenance_dialogue_max_chars:6000}},String);
+  assert.match(homeForm,/后台维护对话预算/);
+  assert.match(homeForm,/你的设置 5 天 · 安全上限 14 天 · 实际生效 5 天/);
+  assert.match(homeForm,/你的设置 20 条 · 安全上限 64 条 · 实际生效 20 条/);
+  assert.match(homeForm,/你的设置 6000 字 · 安全上限 20000 字 · 实际生效 6000 字/);
 });

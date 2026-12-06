@@ -1705,7 +1705,8 @@ class MultiHostSession:
                             else self.application.reply_settings.snapshot(context.actor, context, self.now())
                         )
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
-                                                 for name in OUTPUT_TEXT_FIELDS}
+                                                 for name in OUTPUT_TEXT_FIELDS
+                                                 if GROUP + "." + name in snapshot.values}
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
                         group_tool_profile = profile if profile in ("lean", "standard", "full") else "full"
                         raw_private_profile = snapshot.values.get(
@@ -1802,6 +1803,7 @@ class MultiHostSession:
                 laya_bundle_included_group = False
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
+                context_section_snapshots = ()
                 context_sections, expression_signal_ids = (), ()
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
@@ -1974,6 +1976,7 @@ class MultiHostSession:
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
+                        context_section_snapshots = getattr(prompt, "section_snapshots", ())
                         stable_prompt_instruction = getattr(prompt, "stable_instruction", "")
                         context_sections = prompt.sections
                         expression_signal_ids = getattr(prompt, "expression_signal_ids", ())
@@ -2138,6 +2141,7 @@ class MultiHostSession:
                     "prompt_instruction": prompt_instruction,
                     "prompt_context_instruction": prompt_context_instruction,
                     "prompt_context_blocks": prompt_context_blocks,
+                    "context_section_snapshots": context_section_snapshots,
                     "native_contact_parts": native_contact_parts,
                     "stable_prompt_instruction": stable_prompt_instruction,
                     "target_id": target.target_id,
