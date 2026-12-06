@@ -772,7 +772,7 @@ def singsing_config_origin(event):
 
 
 async def _singsing_session_enabled(context, umo, config_umo):
-    from astrbot.core.star.session_llm_manager import SessionServiceManager
+    from .astrbot_compat import SessionOverridesCompat
 
     if not umo or not config_umo:
         return False
@@ -783,7 +783,7 @@ async def _singsing_session_enabled(context, umo, config_umo):
     except (TypeError, ValueError, OverflowError):
         auto_tts_disabled = False
     return (settings.get("enable") is True and auto_tts_disabled
-            and await SessionServiceManager.is_tts_enabled_for_session(umo) is True)
+            and await SessionOverridesCompat.is_tts_enabled(umo, context=context) is True)
 
 
 async def singsing_route_available(context, umo, provider_id, *, config_umo=None):

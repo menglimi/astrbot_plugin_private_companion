@@ -44,5 +44,11 @@ class RoleGrowthAccessManagement:
                 expected_edit_token=edit_token, changes={GROUP + "." + k: v for k, v in changes.items()},
                 observed_at=self.app.now()))
             access = require(self.read(operator=operator, context=context))
+        pin_cache = getattr(self.app, "_daily_pin_cache", None)
+        if pin_cache is not None and callable(getattr(pin_cache, "invalidate", None)):
+            try:
+                pin_cache.invalidate(role_key=context.key, section="growth")
+            except TypeError:
+                pin_cache.invalidate(role_key=context.key)
         self.app.notify()
         return {"operation_id": op_id, "replayed": receipt.replayed, "access": access}

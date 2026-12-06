@@ -88,6 +88,16 @@ class GrowthWebAPI:
                 # the same reason.
                 result = await asyncio.to_thread(getattr(manager, method), operator=operator,
                     context=session.profile.target, **arguments)
+                if result.is_success and method not in ("list", "evidence", "settings"):
+                    from .core_reply_context import invalidate_daily_pin_cache
+                    if self_review_request and method == "settings_command":
+                        invalidate_daily_pin_cache(session.application, section="self_review")
+                    else:
+                        invalidate_daily_pin_cache(
+                            session.application,
+                            context_key=getattr(session.profile.target, "key", None),
+                            section="self_review" if self_review_request else "growth",
+                        )
                 if result.is_success and method == "list" and not self_review_request:
                     settings = await asyncio.to_thread(access.read, operator=operator,
                         context=session.profile.target)

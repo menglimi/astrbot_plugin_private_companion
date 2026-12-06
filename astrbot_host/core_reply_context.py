@@ -85,6 +85,25 @@ def _ensure_daily_pin_cache(application):
         except (AttributeError, TypeError):
             return None
         return cache
+
+
+def invalidate_daily_pin_cache(
+    application,
+    *,
+    context_key: str | None = None,
+    section: str | None = None,
+) -> int:
+    """Explicitly evict daily-pinned Layer-2 blocks after permission or manual edits."""
+    if application is None:
+        return 0
+    cache = getattr(application, "_daily_pin_cache", None)
+    invalidate = getattr(cache, "invalidate", None)
+    if not callable(invalidate):
+        return 0
+    try:
+        return int(invalidate(role_key=context_key, section=section) or 0)
+    except TypeError:
+        return int(invalidate(role_key=context_key) or 0)
 GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
@@ -440,7 +459,16 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials, *, slim_shells=True, preserve_keys=frozenset(), transform=None):
+def _material_section(
+    title,
+    instruction,
+    materials,
+    *,
+    slim_shells=True,
+    preserve_keys=frozenset(),
+    extra_strip_keys=frozenset(),
+    transform=None,
+):
     from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
@@ -452,7 +480,11 @@ def _material_section(title, instruction, materials, *, slim_shells=True, preser
         except (TypeError, ValueError):
             payload = item.payload
         if slim_shells and isinstance(payload, (dict, list)):
-            payload = strip_metadata_shells(payload, preserve_keys=preserve_keys)
+            payload = strip_metadata_shells(
+                payload,
+                extra_strip_keys=extra_strip_keys,
+                preserve_keys=preserve_keys,
+            )
         if callable(transform):
             payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
@@ -1089,17 +1121,44 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
             def _load_section():
-                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
+                pin_context_key = str(getattr(context, "key", "") or "")
+                try:
+                    material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                except TaskError:
+                    if pin_cache is not None and pin_context_key:
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    raise
+                ready_material = _ready(material)
+                if not ready_material:
+                    if pin_cache is not None and pin_context_key:
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    return ""
                 if pin_cache is None:
-                    return _material_section(title, instruction, material)
-                # Resolve the current permissions and evidence before reusing rendered material.
-                # The context key keeps private windows separate even when they share a role.
-                key = digest([context.key, [item.payload for item in _ready(material)]])
+                    return _material_section(
+                        title, instruction, ready_material,
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    )
+                # Pin strictly by (context.key, pin_scope, pin_day, section_name) and
+                # strip volatile microsecond `context_at`/`captured_at` envelopes so
+                # Layer-2 system_prompt stays byte-identical across turns all day.
+                # Permission changes and manual adoptions explicitly invalidate the entry.
                 def render():
-                    section = _material_section(title, instruction, material)
+                    section = _material_section(
+                        title, instruction, ready_material,
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    )
                     return section.render() if isinstance(section, _MaterialSection) else section
                 return pin_cache.get_or_pin(
-                    role_key=key, scope_kind=pin_scope, local_day=pin_day, section=section_name, loader=render,
+                    role_key=pin_context_key,
+                    scope_kind=pin_scope,
+                    local_day=pin_day,
+                    section=section_name,
+                    loader=render,
                 )
 
             optional(section_name, _load_section, stable=pin_cache is not None)

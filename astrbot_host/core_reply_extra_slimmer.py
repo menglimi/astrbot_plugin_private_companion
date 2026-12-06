@@ -35,6 +35,11 @@ STRIPPED_METADATA_SHELL_KEYS = frozenset({
     "purpose",
 })
 
+# Volatile per-turn capture timestamps carried on slow-block metadata envelopes
+# (e.g. role_growth_context / self_review_context). Stripping them on pinned
+# Layer-2 blocks keeps system_prompt SHA-256 byte-identical across turns.
+VOLATILE_PINNED_CONTEXT_KEYS = frozenset({"context_at", "captured_at"})
+
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
 _SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
 _MAX_INSPIRATIONS_IN_CHAT = 1
@@ -325,18 +330,32 @@ class DailyPinnedHoistCache:
                 self._entries[cache_key] = rendered
             return self._entries[cache_key]
 
-    def invalidate(self, *, role_key: str | None = None) -> None:
+    def invalidate(
+        self,
+        *,
+        role_key: str | None = None,
+        section: str | None = None,
+    ) -> int:
         with self._lock:
-            if role_key is None:
+            if role_key is None and section is None:
+                removed = len(self._entries)
                 self._entries.clear()
-                return
-            for key in [k for k in self._entries if k[0] == role_key]:
+                return removed
+            targets = [
+                key
+                for key in self._entries
+                if (role_key is None or key[0] == role_key)
+                and (section is None or key[3] == section)
+            ]
+            for key in targets:
                 self._entries.pop(key, None)
+            return len(targets)
 
 
 __all__ = [
     "DailyPinnedHoistCache",
     "STRIPPED_METADATA_SHELL_KEYS",
+    "VOLATILE_PINNED_CONTEXT_KEYS",
     "slim_group_participation_payload",
     "slim_proactive_inspirations_material",
     "slim_sent_messages_after_last_user",

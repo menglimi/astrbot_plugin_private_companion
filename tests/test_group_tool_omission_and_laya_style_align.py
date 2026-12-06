@@ -470,8 +470,9 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         self.assertIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_na.func_tool.tools])
         self.clock.advance(timedelta(minutes=5))
 
-        # 4. Laya enabled with action=True, transient failure -> tool preserved as fallback,
-        #    while compact hint carries choose_skip_fallback=True.
+        # 4. Laya enabled with action=True, transient failure -> tool stays statically omitted
+        #    so tools_hash never flips on transient outages, while compact hint carries
+        #    choose_skip_fallback=True.
         self.enabled = True
         self.fields = dict.fromkeys(CONFIGURABLE_DECISION_FIELDS, True)
         self.prediction = RuntimeError("transient backend failure")
@@ -479,7 +480,7 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         prepared_fail, req_fail = await self._run_full_request(event_fail)
         self.assertFalse(group_admission_settled(prepared_fail))
         self.assertEqual(prepared_fail["laya_decision"]["status"], "failed")
-        self.assertIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_fail.func_tool.tools])
+        self.assertNotIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_fail.func_tool.tools])
         fail_payload = _extract_context_payload(req_fail)
         self.assertTrue(fail_payload["group_participation_hint"].get("choose_skip_fallback"))
 
@@ -536,13 +537,13 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         self.assertNotIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_quote.func_tool.tools])
         self.clock.advance(timedelta(seconds=2))
 
-        # 5. Pre-gate failure/garbage fails open and preserves group.participation.choose.
+        # 5. Pre-gate failure/garbage fails open while keeping static tool manifest invariant.
         self.app.group_pre_gate_resolver = lambda _ctx: _StubPreGate("garbage output")
         event_bad = self._incoming_group("pregate-garbage", "谁知道如何修复这个错误？")
         prepared_bad, req_bad = await self._run_full_request(event_bad)
         self.assertFalse(prepared_bad["laya_decision"]["suppress_reply"])
         self.assertFalse(group_admission_settled(prepared_bad))
-        self.assertIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_bad.func_tool.tools])
+        self.assertNotIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_bad.func_tool.tools])
 
     async def test_kv_cache_prefix_invariant_across_settled_mention_quote_and_fallback_turns(self):
         self._write_reply_settings(self.group_context, group_tool_profile="lean")
@@ -578,20 +579,12 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         _, req_fallback = await self._run_full_request(self._incoming_group("kv-5", "谁知道如何修复这个错误？"))
 
         sigs = [_request_signature(req) for req in (req_reply, req_mention, req_quote, req_interject, req_fallback)]
-        # Static system_prompt hash MUST stay 100% byte-identical across EVERY turn including fallback!
+        # Static system_prompt AND tools_hash MUST stay 100% byte-identical across EVERY turn including fallback!
         self.assertEqual(len({sig["system_hash"] for sig in sigs}), 1)
-        # Settled turns (non-@ reply, @mention, reply-to-bot, interject) share an identical tools_hash
-        # without group.participation.choose.
-        settled_tool_hashes = {sig["tools_hash"] for sig in sigs[:4]}
-        self.assertEqual(len(settled_tool_hashes), 1)
-        for req in (req_reply, req_mention, req_quote, req_interject):
+        self.assertEqual(len({sig["tools_hash"] for sig in sigs}), 1)
+        for req in (req_reply, req_mention, req_quote, req_interject, req_fallback):
             self.assertNotIn(CHOOSE_TOOL_NAME, [tool.name for tool in req.func_tool.tools])
-        # Rare failure fallback re-mounts group.participation.choose safely without mutating system_prompt.
-        self.assertIn(CHOOSE_TOOL_NAME, [tool.name for tool in req_fallback.func_tool.tools])
         self.assertEqual(req_reply.system_prompt, req_fallback.system_prompt)
-        # Omitting group.participation.choose measurably shrinks serialized tool schema size & token estimate.
-        self.assertLess(sigs[0]["tool_bytes"], sigs[4]["tool_bytes"])
-        self.assertLess(sigs[0]["tool_est_tokens"], sigs[4]["tool_est_tokens"])
 
         # When Laya is disabled (no pre-gate), tools_hash and system_hash stay invariant across
         # non-@, @mention, and reply-to-bot turns with group.participation.choose preserved.
@@ -607,6 +600,9 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         self.assertEqual(len({sig["tools_hash"] for sig in off_sigs}), 1)
         for req in (req_off_q, req_off_at, req_off_qt):
             self.assertIn(CHOOSE_TOOL_NAME, [tool.name for tool in req.func_tool.tools])
+        # Omitting group.participation.choose measurably shrinks serialized tool schema size & token estimate.
+        self.assertLess(sigs[0]["tool_bytes"], off_sigs[0]["tool_bytes"])
+        self.assertLess(sigs[0]["tool_est_tokens"], off_sigs[0]["tool_est_tokens"])
 
     async def test_preseal_laya_narrows_group_and_private_expression_style_without_double_call(self):
         # 1. Group non-@ turn with narrow-intent style rules:
@@ -744,7 +740,7 @@ class HintAndStaticContractUnitTests(unittest.TestCase):
 
         fallback_compact = _compact_group_participation_hint(unsettled_prepared, pre_settled_contract=True)
         self.assertTrue(fallback_compact["choose_skip_fallback"])
-        self.assertIn("group.participation.choose(mode=skip)", fallback_compact["instruction"])
+        self.assertNotIn("group.participation.choose", fallback_compact["instruction"])
 
         pre_settled_contract, _, _ = build_static_contract(
             ScopeKind.GROUP, {"group_core": True, "group_admission_pre_settled": True},

@@ -223,13 +223,13 @@ class NativeVoiceProviderTests(unittest.IsolatedAsyncioTestCase):
         task = NS(scope=NS(kind=NS(value="group"), platform="test", session_id="group"))
         self.assertEqual(singsing_config_origin(event), original)
         with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=str(self.root)), \
-                patch("astrbot.core.star.session_llm_manager.SessionServiceManager.is_tts_enabled_for_session",
+                patch("astrbot_host.astrbot_compat.SessionOverridesCompat.is_tts_enabled",
                       new_callable=AsyncMock, return_value=True) as session_enabled:
             self.assertTrue(await singsing_route_available(context, isolated, "", config_umo=original))
             self.assertIsNotNone(await NativeVoiceReply(context).render(
                 task, "歌词", singing=True, singing_umo=isolated, singing_config_umo=original))
             provider_lookup.assert_awaited_with(isolated)
-            session_enabled.assert_awaited_with(isolated)
+            session_enabled.assert_awaited_with(isolated, context=context)
             provider.get_audio.assert_awaited_once_with("[singsing]歌词")
             self.assertEqual(config, {original: {"enable": True, "trigger_probability": 0},
                                       isolated: {"enable": True, "trigger_probability": 1}})
@@ -257,7 +257,7 @@ class NativeVoiceProviderTests(unittest.IsolatedAsyncioTestCase):
         voice = NativeVoiceReply(context)
         with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=str(self.root)), \
                 patch("astrbot_host.voice._find_mimo_voice_clone") as fallback, \
-                patch("astrbot.core.star.session_llm_manager.SessionServiceManager.is_tts_enabled_for_session",
+                patch("astrbot_host.astrbot_compat.SessionOverridesCompat.is_tts_enabled",
                       new_callable=AsyncMock, return_value=True) as session_enabled:
             self.assertFalse(await singsing_route_available(context, umo, ""))
             tts_config["trigger_probability"] = 0.5
@@ -266,7 +266,7 @@ class NativeVoiceProviderTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await singsing_route_available(context, "test:FriendMessage:other", ""))
             self.assertTrue(await singsing_route_available(context, umo, ""))
             self.assertIsNotNone(await voice.render(task, " [singsing]月儿弯弯 ", singing=True, singing_umo=umo))
-            session_enabled.assert_awaited_with(umo)
+            session_enabled.assert_awaited_with(umo, context=context)
             tts_config["trigger_probability"] = 1
             self.assertIsNone(await voice.render(task, "月儿弯弯", singing=True, singing_umo=umo))
             tts_config["trigger_probability"] = 0

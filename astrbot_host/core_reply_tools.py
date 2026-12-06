@@ -438,11 +438,13 @@ class CoreReplyToolSession:
         ).is_success
 
     def _omit_group_participation_choose(self) -> bool:
-        """Omit group.participation.choose when pre-admission already settled this turn."""
-        if self.context.scope.kind is not ScopeKind.GROUP:
-            return False
-        from .core_reply_decision import group_admission_settled
-        return group_admission_settled(self.prepared)
+        """Omit group.participation.choose strictly from static window pre-gate config.
+
+        Never depends on per-turn outcomes (@mention, image-request protection,
+        or transient Laya failures) so ``tools_hash`` remains invariant across
+        turns in a group and preserves KV-Cache prefixes.
+        """
+        return self._group_pre_gate_configured()
 
     def _group_pre_gate_configured(self) -> bool:
         """Window-level static check for whether a group pre-gate handles admission."""
@@ -518,13 +520,9 @@ class CoreReplyToolSession:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
         else:
             participation = getattr(tools, "group_participation", None)
-            # When Laya or an optional lightweight pre-gate has already settled
-            # group admission cleanly for this turn, omit the redundant
-            # group.participation.choose schema to save tool tokens and avoid an
-            # extra round-trip (history_guard already strips undeclared calls
-            # from prior turns). Whenever pre-admission was undecided (Laya off,
-            # action disabled, or transient failure), keep the tool mounted so
-            # the main model can still safely choose skip.
+            # Mount or omit group.participation.choose strictly by window-level
+            # static pre-gate configuration (never by per-turn inference outcomes)
+            # so req.func_tool and tools_hash stay 100% invariant across turns.
             if participation is not None:
                 omit_choose = self._omit_group_participation_choose()
                 offered.extend(
@@ -1343,10 +1341,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
         if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
-            use_settled = (
-                session._group_pre_gate_configured()
-                or session._omit_group_participation_choose()
-            )
+            use_settled = session._group_pre_gate_configured()
             lean_instruction = LEAN_GROUP_SETTLED_INSTRUCTION if use_settled else LEAN_GROUP_INSTRUCTION
             other_instruction = LEAN_GROUP_INSTRUCTION if use_settled else LEAN_GROUP_SETTLED_INSTRUCTION
             if other_instruction in req.system_prompt:

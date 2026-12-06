@@ -391,11 +391,8 @@ def _invoke_event_runner_abort(event: Any) -> bool:
         pass
 
     try:
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        umo = getattr(event, "unified_msg_origin", None)
-        runner = _ACTIVE_AGENT_RUNNERS.get(umo) if umo else None
-        runner_event = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
-        if runner is not None and runner_event is event:
+        from .astrbot_compat import find_active_runners_for_event
+        for runner in find_active_runners_for_event(event):
             if _cancel_runner_object(runner, event):
                 invoked = True
     except Exception:
