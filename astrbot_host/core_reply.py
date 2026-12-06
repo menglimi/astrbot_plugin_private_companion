@@ -720,6 +720,10 @@ def _watch_delivery_turn_end(event: Any, state: dict) -> None:
         old_task.remove_done_callback(old_callback)
 
     def delivery_net_done(_task):
+        from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+        from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
+        cancel_pending_core_voice_segment_prefetch(state)
+        cancel_core_reaction_prefetch(state)
         if event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is state:
             from .core_reply_idempotency import finish_core_reply_delivery_turn
             finish_core_reply_delivery_turn(event)
@@ -847,7 +851,7 @@ def prepare_core_reply_event(
             "_original_send_streaming": getattr(event, "send_streaming", None),
         }
 
-        async def authorize_delivery() -> None:
+        async def authorize_delivery(*, notify_denial: bool = True) -> None:
             try:
                 assert_core_reply_connection(event)
                 result = await state["authorize"](state["prepared"])
@@ -856,6 +860,8 @@ def prepare_core_reply_event(
                 # that owner's authorization callback through this state.
                 state["_require_authorization_result"](result)
             except BaseException as error:
+                if not notify_denial:
+                    raise
                 callback = state.get("on_denied")
                 if not state.get("denial_notified"):
                     state["denial_notified"] = True
@@ -868,6 +874,8 @@ def prepare_core_reply_event(
                             pass
                 notify_delivery("denied")
                 raise
+
+        state["_authorize_media_prefetch"] = lambda: authorize_delivery(notify_denial=False)
 
         async def authorized_send(message: Any, *args: Any, **kwargs: Any) -> Any:
             active_req = state.get("_active_provider_request")
@@ -919,14 +927,18 @@ def prepare_core_reply_event(
 
         async def deliver_deferred_reaction(*args: Any, **kwargs: Any) -> tuple[bool, Any]:
             """Retrieve and deliver an optional separate-after reaction sticker."""
+            from .core_reply_reaction_delivery import (
+                cancel_core_reaction_prefetch,
+                prepare_deferred_core_reaction_image,
+            )
             signal = state.get("_private_input_signal")
             if signal is not None and signal.is_set():
+                cancel_core_reaction_prefetch(state)
                 return False, None
             from astrbot.core.message.components import Record
             from .core_reply_media_delivery import native_wire_message
             from .core_reply_voice import release_pending_voice_claim
             from .core_reply_idempotency import record_core_reply_delivery
-            from .core_reply_reaction_delivery import prepare_deferred_core_reaction_image
             attachment = await prepare_deferred_core_reaction_image(
                 event, authorize=authorize_delivery)
             if attachment is None:
@@ -943,7 +955,8 @@ def prepare_core_reply_event(
             except BaseException:
                 release_pending_voice_claim(event)
                 raise
-            if private_reply_interrupted(state, has_media=True):
+            if ((signal is not None and signal.is_set())
+                    or private_reply_interrupted(state, has_media=True)):
                 release_pending_voice_claim(event)
                 return False, None
             arm_private_reply_interrupt()
@@ -1045,6 +1058,9 @@ def prepare_core_reply_event(
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
             if not native_tool_checked and should_drop_native_tool_response(event, message):
                 return None
+            if sent_core_text(message).strip():
+                from .core_reply_reaction_delivery import prefetch_core_reaction_image
+                prefetch_core_reaction_image(event, message, authorize=state["_authorize_media_prefetch"])
             callback = state.get("prepare_send")
             if callback is not None:
                 message = callback(state["prepared"], message, authorize_delivery,
@@ -1129,10 +1145,7 @@ def prepare_core_reply_event(
                     observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                 except Exception:
                     pass
-            # In the default separate-after mode, the text has already been
-            # accepted by the platform.  Retrieve the optional image only now,
-            # then deliver it as its own native message so retrieval latency
-            # cannot delay the final text segment.
+            # Consume the optional image only after the primary output is sent.
             if any(sent_core_text(part).strip() for part in outbound_parts):
                 delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
                 if delivered_attachment:
@@ -1545,6 +1558,10 @@ def finish_core_reply_presence(event: Any, *, force=False) -> None:
     if not force and (state.get("_presence_agent_running") or state.get("_presence_stream_active")):
         return
     state["_presence_finished"] = True
+    from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+    from .core_reply_voice import cancel_pending_core_voice_segment_prefetch
+    cancel_pending_core_voice_segment_prefetch(state)
+    cancel_core_reaction_prefetch(state)
     task, done = state.pop("_presence_owner_task", None), state.pop("_presence_task_done", None)
     if task is not None and done is not None:
         task.remove_done_callback(done)
