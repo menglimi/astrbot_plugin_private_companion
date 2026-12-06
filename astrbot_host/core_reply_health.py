@@ -83,7 +83,7 @@ def reality_mobile_window_capable(application, context) -> bool:
         return False
 
 
-def authorized_mobile_snapshot(application, context):
+def authorized_mobile_snapshot(application, context, *, precise_location=False):
     """Return the mobile snapshot this private window is allowed to read.
 
     The gateway cache is already scoped to the current private user.  Role
@@ -108,6 +108,8 @@ def authorized_mobile_snapshot(application, context):
         user_id = getattr(principal, "native_account_id", "") if principal is not None else ""
         if not isinstance(user_id, str) or not user_id.strip():
             return None
+        if precise_location:
+            return service.mobile_context(user_id.strip(), precise_location=True)
         return service.mobile_context(user_id.strip())
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机感知降级 error_type=%s", type(error).__name__)

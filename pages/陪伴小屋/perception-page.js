@@ -33,6 +33,7 @@ window.CompanionPerceptionPage = (() => {
       ["enabled","启用移动端接收","bool"],["host","监听地址","string"],["port","监听端口","int",1,65535],
       ["public_base_url","外部访问地址","string"],["allowed_user_id","允许的用户 ID","string"],
       ["session_ttl_hours","配对会话有效期 / 小时","int",1,720],["location_ttl_seconds","位置有效期 / 秒","int",60,86400],
+      ["allow_prompt_coordinates","私聊允许传入精确坐标","bool"],
       ["amap_reverse_geocode_enabled","启用高德逆地理编码","bool"],["amap_api_key","高德 API Key","secret"],
       ["amap_cache_ttl_seconds","地理编码缓存 / 秒","int",60,604800],["amap_request_timeout_seconds","地理编码超时 / 秒","int",1,20],
       ["telemetry_enabled","接收设备状态","bool"],["telemetry_ttl_seconds","设备状态有效期 / 秒","int",60,604800],

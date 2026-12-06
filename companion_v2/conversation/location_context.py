@@ -92,11 +92,58 @@ def sanitize_activity_note(raw_value, *, require_prefix=True):
     return note
 
 
-def project_location_context(snapshot, *, observed_at, max_age_seconds=MAX_AGE_SECONDS):
-    """Project one bounded, coordinate-free location summary; ``None`` when unusable.
+def _valid_coordinates(lat_raw, lng_raw):
+    lat = _number(lat_raw)
+    lng = _number(lng_raw)
+    if lat is None or lng is None:
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return None
+    return round(float(lat), 6), round(float(lng), 6)
 
-    The caller owns the private-window consent decision; this function enforces
-    TTL freshness, strips all coordinates/street details and validates shapes.
+
+def _project_trajectory(raw_points, *, max_points=8):
+    if not isinstance(raw_points, (list, tuple)):
+        return []
+    projected = []
+    for item in raw_points[-max_points:]:
+        if not isinstance(item, dict):
+            continue
+        coords = _valid_coordinates(
+            item.get("latitude") if "latitude" in item else item.get("lat"),
+            item.get("longitude") if "longitude" in item else item.get("lng"),
+        )
+        if coords is None:
+            continue
+        point = {"latitude": coords[0], "longitude": coords[1]}
+        ts = _iso_epoch(item.get("captured_at") or item.get("at") or item.get("timestamp"))
+        if ts:
+            point["at"] = ts
+        speed = _number(item.get("speed_mps"))
+        if speed is not None and speed >= 0:
+            point["speed_mps"] = round(float(speed), 1)
+        place_label = _text(item.get("place_name") or item.get("name"), MAX_PLACE_NAME)
+        if place_label:
+            point["place_name"] = place_label
+        projected.append(point)
+    return projected
+
+
+def project_location_context(
+    snapshot,
+    *,
+    observed_at,
+    max_age_seconds=MAX_AGE_SECONDS,
+    allow_prompt_coordinates=False,
+    scope_kind=None,
+):
+    """Project one bounded location summary; ``None`` when unusable.
+
+    The caller owns the private-window consent decision. By default
+    (``allow_prompt_coordinates=False``), all coordinates and trajectory points
+    are strictly stripped. Precise coordinates and bounded trajectory are
+    included ONLY when ``allow_prompt_coordinates is True`` AND ``scope_kind``
+    is private (never in group chats; fails closed on any non-private scope).
     """
     if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
         raise ValueError("location context requires a timezone-aware observation time")
@@ -105,6 +152,12 @@ def project_location_context(snapshot, *, observed_at, max_age_seconds=MAX_AGE_S
     location = snapshot.get("location")
     if type(location) is not dict or location.get("available") is not True:
         return None
+
+    scope_value = getattr(scope_kind, "value", scope_kind) if scope_kind is not None else None
+    coords_allowed = (
+        allow_prompt_coordinates is True
+        and str(scope_value or "").strip().lower() == "private"
+    )
 
     now_ts = observed_at.timestamp()
     received_at = _number(location.get("received_at"))
@@ -138,7 +191,16 @@ def project_location_context(snapshot, *, observed_at, max_age_seconds=MAX_AGE_S
     if not activity_note:
         activity_note = sanitize_activity_note(location.get("label"), require_prefix=True)
 
-    if not place_name and not area_label and not activity_note:
+    coords = (
+        _valid_coordinates(
+            location.get("latitude") if "latitude" in location else location.get("lat"),
+            location.get("longitude") if "longitude" in location else location.get("lng"),
+        )
+        if coords_allowed else None
+    )
+    trajectory = _project_trajectory(location.get("trajectory")) if coords_allowed else []
+
+    if not place_name and not area_label and not activity_note and coords is None and not trajectory:
         return None
 
     arrived_at = _number(location.get("arrived_at"))
@@ -177,12 +239,38 @@ def project_location_context(snapshot, *, observed_at, max_age_seconds=MAX_AGE_S
         result["stay_minutes"] = stay_minutes
     if activity_note:
         result["activity_note"] = activity_note
+    if coords is not None:
+        coord_payload = {
+            "latitude": coords[0],
+            "longitude": coords[1],
+        }
+        accuracy = _number(location.get("accuracy_m"))
+        if accuracy is not None and accuracy >= 0:
+            coord_payload["accuracy_m"] = round(float(accuracy), 1)
+        altitude = _number(location.get("altitude_m"))
+        if altitude is not None:
+            coord_payload["altitude_m"] = round(float(altitude), 1)
+        speed = _number(location.get("speed_mps"))
+        if speed is not None and speed >= 0:
+            coord_payload["speed_mps"] = round(float(speed), 1)
+        bearing = _number(location.get("bearing"))
+        if bearing is not None and 0.0 <= bearing <= 360.0:
+            coord_payload["bearing"] = round(float(bearing), 1)
+        result["coordinates"] = coord_payload
+        result["precise_coordinates_enabled"] = True
+    if trajectory:
+        result["trajectory"] = trajectory
+        result["precise_coordinates_enabled"] = True
 
     parts = []
     if place_name:
         parts.append("地点：" + place_name)
     if area_label and area_label != place_name:
         parts.append("区域：" + area_label)
+    if coords is not None:
+        parts.append(f"坐标：{coords[0]:.5f}, {coords[1]:.5f}")
+    if trajectory:
+        parts.append(f"近期轨迹点：{len(trajectory)} 个")
     if stay_minutes is not None and stay_minutes > 0:
         parts.append(f"已停留约 {stay_minutes} 分钟")
     if updated_minutes_ago == 0:

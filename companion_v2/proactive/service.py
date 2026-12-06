@@ -2428,14 +2428,19 @@ class ProactiveContacts:
             # and the chosen reaction_intent is resolved once the judge approves it.
             generated = pending_image_prompt = pending_image_subject_mode = None
             generation = image_preflight
-            visual_scene_worthy = decision_data.get("visual_scene_worthy")
+            visual_worthy = (
+                decision_data.get("visual_worthy")
+                if type(decision_data.get("visual_worthy")) is bool
+                else decision_data.get("visual_scene_worthy")
+            )
+            visual_scene_worthy = visual_worthy
             image_subject_mode = decision_data.get("image_subject_mode")
             voice_worthy = decision_data.get("voice_worthy")
             image_prompt = DIAGNOSTIC_PROMPT if job.diagnostic_generated_image else decision_data.get("image_prompt")
             if body is not None and outfit_event is not None and judge_task is None:
                 generated = await self._outfit_attachment(job.context, outfit_event)
             elif (body is not None and generated_images_available and not job.diagnostic_generated_image
-                    and visual_scene_worthy is False):
+                    and visual_worthy is False):
                 generation = {"state": "skipped", "code": "proactive_image_not_visual_worthy"}
             elif (body is not None and generated_images_available and isinstance(image_prompt, str)
                     and 1 <= len(image_prompt.strip()) <= 1500):
@@ -2453,6 +2458,7 @@ class ProactiveContacts:
                         thought_text=job.intent.thought.summary,
                         body_text=body,
                         purpose=job.intent.purpose,
+                        visual_worthy=visual_worthy,
                     )
                     if job.diagnostic_generated_image and generated is None:
                         body, segments, skip_reason = None, (), generation["code"]
@@ -2603,6 +2609,7 @@ class ProactiveContacts:
                                     document["pending_image_subject_mode"] = pending_image_subject_mode
                             media_hints = {
                                 key: value for key, value in (
+                                    ("visual_worthy", visual_worthy),
                                     ("visual_scene_worthy", visual_scene_worthy),
                                     ("image_subject_mode", image_subject_mode),
                                     ("voice_worthy", voice_worthy),
@@ -3218,6 +3225,16 @@ class ProactiveContacts:
         if allowed and outfit_event is not None:
             generated = await self._outfit_attachment(context, outfit_event)
         elif allowed and data.get("pending_image_prompt"):
+            media_hints = data.get("media_hints") if isinstance(data.get("media_hints"), dict) else {}
+            pending_visual_worthy = (
+                media_hints.get("visual_worthy")
+                if type(media_hints.get("visual_worthy")) is bool
+                else (
+                    media_hints.get("visual_scene_worthy")
+                    if type(media_hints.get("visual_scene_worthy")) is bool
+                    else None
+                )
+            )
             generation, generated = await self.images.generate(
                 run, contact_id, data["pending_image_prompt"], data["image_selection_seed"],
                 diagnostic=diagnostic_generated,
@@ -3225,6 +3242,7 @@ class ProactiveContacts:
                 thought_text=data.get("thought_summary") or "",
                 body_text=row["body"] or "",
                 purpose=data.get("purpose") or "",
+                visual_worthy=pending_visual_worthy,
             )
         send = allowed and (not diagnostic_generated or generated is not None)
         operation = OperationRef("save-" + run.task.task_id, JUDGE_KIND, context.scope,

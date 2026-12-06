@@ -479,11 +479,22 @@ class CoreReplyObservations:
                 if combined_text or isinstance(state_delta, dict):
                     mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                     if callable(mark_stale):
+                        turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
                         try:
                             try:
-                                mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                mark_stale(
+                                    context,
+                                    text=combined_text,
+                                    source="dialogue",
+                                    at=at,
+                                    state_delta=state_delta,
+                                    turn_intent_bundle=turn_bundle,
+                                )
                             except TypeError:
-                                mark_stale(context, text=combined_text, source="dialogue", at=at)
+                                try:
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                except TypeError:
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at)
                         except Exception as error:
                             logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
             return reference
@@ -535,12 +546,23 @@ class CoreReplyObservations:
                         if (isinstance(user_text, str) and user_text.strip()) or isinstance(state_delta, dict):
                             mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                             if callable(mark_stale):
+                                turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
                                 try:
                                     try:
-                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
-                                                   state_delta=state_delta)
+                                        mark_stale(
+                                            context,
+                                            text=user_text,
+                                            source="dialogue",
+                                            at=entry["at"],
+                                            state_delta=state_delta,
+                                            turn_intent_bundle=turn_bundle,
+                                        )
                                     except TypeError:
-                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
+                                        try:
+                                            mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
+                                                       state_delta=state_delta)
+                                        except TypeError:
+                                            mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
                                 except Exception as error:
                                     logger.debug("[CompanionV2] 静默轮次状态刷新标记跳过 error_type=%s", type(error).__name__)
                 from companion_v2.conversation.native_turns import NativeConversationTurns

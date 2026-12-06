@@ -46,6 +46,8 @@ ALLOWED_APP_CATEGORIES = frozenset((
     "office", "chat", "system", "private", "other", "unknown",
 ))
 ALLOWED_MEDIA_STATUSES = frozenset(("playing", "paused", "stopped", "unknown"))
+ALLOWED_PRESENCE_PRIVACY_MODES = frozenset(("strict", "credentials_only", "off"))
+DEFAULT_PRESENCE_PRIVACY_MODE = "strict"
 MEDIA_RESPONSE_KEYS = frozenset(("status", "title", "artist", "source_app"))
 POWER_RESPONSE_KEYS = frozenset((
     "has_battery", "on_ac", "battery_percent", "charging", "battery_saver",
@@ -92,29 +94,44 @@ _REDUNDANT_TITLE_SUFFIX_RE = re.compile(
 
 log = logging.getLogger("companion.screen.collector")
 
-# Privacy markers checked BEFORE any normal category mapping.
-_PRIVATE_PROCESS_EXACT = frozenset((
+# Credential/secret markers enforced in both "strict" and "credentials_only" modes.
+_CREDENTIAL_PROCESS_EXACT = frozenset((
     "1password", "bitwarden", "keepass", "keepassxc", "enpass", "dashlane",
     "lastpass", "roboform", "nordpass", "protonpass", "vaultwarden",
     "passbolt", "keychain", "keychain access", "seahorse", "kwalletmanager",
     "kwalletmanager5", "authy", "ente_auth", "enteauth", "2fas",
     "authenticator", "yubico authenticator", "yubioath-desktop",
-    "tor", "torbrowser", "mullvadbrowser",
-    "alipay", "wechatpay", "unionpay", "upclient",
-    "ledger live", "trezor-suite", "exodus", "electrum",
 ))
-_PRIVATE_PROCESS_SUBSTRINGS = (
+_CREDENTIAL_PROCESS_SUBSTRINGS = (
     "1password", "bitwarden", "keepass", "enpass", "lastpass", "dashlane",
     "nordpass", "protonpass", "vaultwarden", "keychain", "kwallet",
-    "authenticator", "alipay", "wechatpay", "unionpay", "torbrowser",
+    "authenticator",
 )
-_PRIVATE_TITLE_SUBSTRINGS = (
+_CREDENTIAL_TITLE_SUBSTRINGS = (
     # Password managers & authenticators
     "1password", "bitwarden", "keepass", "enpass", "lastpass", "dashlane",
     "proton pass", "nordpass", "vaultwarden", "password manager",
     "password vault", "key vault", "hashicorp vault",
     "密码管理", "密码库", "钥匙串", "authenticator", "验证器", "身份验证器",
     "一次性密码", "动态口令",
+    # Secrets, keys, credentials
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys",
+    "credentials", "secrets", "secret_key", "api_key", "apikey",
+    "private_key", "private key", "access_token", "client_secret",
+    ".pem", ".p12", ".pfx", ".kdbx", "keystore",
+    "密钥", "凭据", "私钥", "助记词", "recovery phrase", "seed phrase",
+)
+
+# Privacy markers checked BEFORE any normal category mapping in "strict" mode.
+_PRIVATE_PROCESS_EXACT = _CREDENTIAL_PROCESS_EXACT | frozenset((
+    "tor", "torbrowser", "mullvadbrowser",
+    "alipay", "wechatpay", "unionpay", "upclient",
+    "ledger live", "trezor-suite", "exodus", "electrum",
+))
+_PRIVATE_PROCESS_SUBSTRINGS = _CREDENTIAL_PROCESS_SUBSTRINGS + (
+    "alipay", "wechatpay", "unionpay", "torbrowser",
+)
+_PRIVATE_TITLE_SUBSTRINGS = _CREDENTIAL_TITLE_SUBSTRINGS + (
     # Incognito / private browsing
     "incognito", "inprivate", "private browsing", "private window",
     "tor browser", "无痕", "隐私浏览", "隐私模式", "隐私窗口",
@@ -128,12 +145,7 @@ _PRIVATE_TITLE_SUBSTRINGS = (
     "交通银行", "平安银行", "民生银行", "浦发银行", "中信银行",
     "兴业银行", "光大银行", "邮储银行", "bank of ", "chase.com",
     "wellsfargo", "citibank", "hsbc",
-    # Secrets, keys, credentials, crypto wallets
-    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys",
-    "credentials", "secrets", "secret_key", "api_key", "apikey",
-    "private_key", "private key", "access_token", "client_secret",
-    ".pem", ".p12", ".pfx", ".kdbx", "keystore",
-    "密钥", "凭据", "私钥", "助记词", "recovery phrase", "seed phrase",
+    # Crypto wallets
     "metamask", "phantom wallet", "ledger live", "trezor", "加密钱包",
 )
 
@@ -392,18 +404,68 @@ def _normalize_process_stem(process_name: str) -> str:
     return base
 
 
-def _has_privacy_marker(proc_stem: str, title_lower: str) -> bool:
-    if proc_stem:
-        if proc_stem in _PRIVATE_PROCESS_EXACT:
+def normalize_presence_privacy_mode(value: object) -> str:
+    """Validate ``presence_privacy_mode`` with safe default ``"strict"``."""
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in ALLOWED_PRESENCE_PRIVACY_MODES:
+            return cleaned
+    return DEFAULT_PRESENCE_PRIVACY_MODE
+
+
+def normalize_presence_privacy_allowlist(value: object) -> tuple[str, ...]:
+    """Normalize custom allowlist tokens (process stems or title keywords)."""
+    if isinstance(value, str):
+        raw_items = [part for part in re.split(r"[,;\n]+", value) if part.strip()]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = list(value)
+    else:
+        return ()
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            continue
+        cleaned = _strip_zero_width(item).strip().lower()
+        for suffix in (".exe", ".app", ".bin"):
+            if cleaned.endswith(suffix) and len(cleaned) > len(suffix):
+                cleaned = cleaned[:-len(suffix)]
+                break
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            normalized.append(cleaned)
+    return tuple(normalized)
+
+
+def _matches_privacy_allowlist(proc_stem: str, title_lower: str, allowlist: tuple[str, ...]) -> bool:
+    if not allowlist:
+        return False
+    for entry in allowlist:
+        if proc_stem and (proc_stem == entry or (len(entry) >= 2 and entry in proc_stem)):
             return True
-        if any(token in proc_stem for token in _PRIVATE_PROCESS_SUBSTRINGS):
-            return True
-    if title_lower:
-        if any(token in title_lower for token in _PRIVATE_TITLE_SUBSTRINGS):
-            return True
-        if _OTP_WORD_RE.search(title_lower) or _DOTENV_RE.search(title_lower):
+        if title_lower and entry in title_lower:
             return True
     return False
+
+
+def _has_privacy_marker(
+    proc_stem: str,
+    title_lower: str,
+    *,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
+) -> bool:
+    mode = normalize_presence_privacy_mode(privacy_mode)
+    if (proc_stem in _CREDENTIAL_PROCESS_EXACT
+            or any(token in proc_stem for token in _CREDENTIAL_PROCESS_SUBSTRINGS)
+            or any(token in title_lower for token in _CREDENTIAL_TITLE_SUBSTRINGS)
+            or _OTP_WORD_RE.search(title_lower) or _DOTENV_RE.search(title_lower)):
+        return True
+    if mode != "strict" or _matches_privacy_allowlist(proc_stem, title_lower, allowlist):
+        return False
+    return (proc_stem in _PRIVATE_PROCESS_EXACT
+            or any(token in proc_stem for token in _PRIVATE_PROCESS_SUBSTRINGS)
+            or any(token in title_lower for token in _PRIVATE_TITLE_SUBSTRINGS))
 
 
 def _is_chat_or_mail(process_name: str, window_title: str, app_category: str = "") -> bool:
@@ -446,27 +508,32 @@ def scrub_telemetry_text(
     *,
     is_window_title: bool = False,
     limit: int = MAX_TELEMETRY_TEXT_CHARS,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
 ) -> str | None:
-    """Scrub URLs, paths, emails, IPs, tokens, and card/phone numbers; re-check privacy markers."""
+    """Scrub sensitive patterns according to ``privacy_mode`` and clamp text length."""
     if not isinstance(value, str):
         return None
     text = _strip_zero_width(value).strip()
     if not text:
         return None
-    if _has_privacy_marker("", text.lower()):
+    mode = normalize_presence_privacy_mode(privacy_mode)
+    if _has_privacy_marker("", text.lower(), privacy_mode=mode, allowlist=allowlist):
         return None
-    text = _URL_RE.sub(" ", text)
-    text = _JWT_RE.sub(" ", text)
-    text = _KEY_KV_RE.sub(" ", text)
-    text = _KEY_PREFIX_RE.sub(" ", text)
-    text = _EMAIL_RE.sub(" ", text)
-    text = _WIN_PATH_RE.sub(" ", text)
-    text = _POSIX_PATH_RE.sub(" ", text)
-    text = _IPV4_RE.sub(" ", text)
-    text = _IPV6_RE.sub(" ", text)
-    text = _QUERY_RE.sub(" ", text)
-    text = _CARD_OR_PHONE_RE.sub(" ", text)
-    text = _LONG_TOKEN_RE.sub(lambda m: " " if _is_high_entropy_token(m.group(0)) else m.group(0), text)
+    if mode != "off":
+        text = _JWT_RE.sub(" ", text)
+        text = _KEY_KV_RE.sub(" ", text)
+        text = _KEY_PREFIX_RE.sub(" ", text)
+        text = _LONG_TOKEN_RE.sub(lambda m: " " if _is_high_entropy_token(m.group(0)) else m.group(0), text)
+    if mode == "strict":
+        text = _URL_RE.sub(" ", text)
+        text = _EMAIL_RE.sub(" ", text)
+        text = _WIN_PATH_RE.sub(" ", text)
+        text = _POSIX_PATH_RE.sub(" ", text)
+        text = _IPV4_RE.sub(" ", text)
+        text = _IPV6_RE.sub(" ", text)
+        text = _QUERY_RE.sub(" ", text)
+        text = _CARD_OR_PHONE_RE.sub(" ", text)
     text = " ".join(text.split())
     if is_window_title and text:
         for _ in range(3):
@@ -479,7 +546,7 @@ def scrub_telemetry_text(
     text = " ".join(text.split()).strip(" -–—|:")
     if not text:
         return None
-    if _has_privacy_marker("", text.lower()):
+    if mode != "off" and _has_privacy_marker("", text.lower(), privacy_mode=mode, allowlist=allowlist):
         return None
     return _clamp_text(text, limit)
 
@@ -573,24 +640,42 @@ def _friendly_source_app(source_id: str) -> str | None:
     return _resolve_friendly_app_name(head)
 
 
-def _sanitize_media_info(raw_media: object, *, foreground_private: bool = False) -> dict | None:
+def _sanitize_media_info(
+    raw_media: object,
+    *,
+    foreground_private: bool = False,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
+) -> dict | None:
     if foreground_private or not isinstance(raw_media, dict):
         return None
+    mode = normalize_presence_privacy_mode(privacy_mode)
     raw_source = raw_media.get("source_app") if isinstance(raw_media.get("source_app"), str) else ""
     raw_title = raw_media.get("title") if isinstance(raw_media.get("title"), str) else ""
     raw_artist = raw_media.get("artist") if isinstance(raw_media.get("artist"), str) else ""
 
     source_stem = _normalize_process_stem(raw_source)
     for text_val in (raw_source, raw_title, raw_artist):
-        if text_val and _has_privacy_marker(source_stem, _strip_zero_width(text_val).lower()):
+        if text_val and _has_privacy_marker(
+            source_stem,
+            _strip_zero_width(text_val).lower(),
+            privacy_mode=mode,
+            allowlist=allowlist,
+        ):
             return None
 
     status = raw_media.get("status", "unknown")
     if type(status) is not str or status not in ALLOWED_MEDIA_STATUSES:
         status = "unknown"
 
-    title = scrub_telemetry_text(raw_title, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS)
-    artist = scrub_telemetry_text(raw_artist, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS)
+    title = scrub_telemetry_text(
+        raw_title, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS,
+        privacy_mode=mode, allowlist=allowlist,
+    )
+    artist = scrub_telemetry_text(
+        raw_artist, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS,
+        privacy_mode=mode, allowlist=allowlist,
+    )
     source_app = _friendly_source_app(raw_source) if raw_source else None
 
     if status == "unknown" and title is None and artist is None and source_app is None:
@@ -626,13 +711,19 @@ def _sanitize_power_info(raw_power: object) -> dict | None:
     }
 
 
-def classify_foreground(process_name: str, window_title: str) -> tuple[str, bool]:
+def classify_foreground(
+    process_name: str,
+    window_title: str,
+    *,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
+) -> tuple[str, bool]:
     """Map process name and window title to a coarse category without retaining raw strings."""
     proc_stem = _normalize_process_stem(process_name if isinstance(process_name, str) else "")
     title_lower = (_strip_zero_width(window_title).strip().lower() if isinstance(window_title, str) else "")
 
-    # Privacy check ALWAYS runs first regardless of application type.
-    if _has_privacy_marker(proc_stem, title_lower):
+    # Privacy check runs first according to configured privacy_mode & allowlist.
+    if _has_privacy_marker(proc_stem, title_lower, privacy_mode=privacy_mode, allowlist=allowlist):
         return ("private", True)
 
     if not proc_stem and not title_lower:
@@ -1181,14 +1272,25 @@ def _apply_foreground_privacy(
     display_power: str = "on",
     share_app_name: bool = False,
     share_window_title: bool = False,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
 ) -> tuple[str, bool, str | None, str | None]:
     """Ordered privacy pipeline: privacy markers -> lock/screen-off -> chat/mail -> scrubbed title."""
-    app_category, privacy_redacted = classify_foreground(process_name, window_title)
+    mode = normalize_presence_privacy_mode(privacy_mode)
+    app_category, privacy_redacted = classify_foreground(
+        process_name, window_title, privacy_mode=mode, allowlist=allowlist,
+    )
     if privacy_redacted or app_category == "private":
         return ("private", True, None, None)
 
     proc_stem = _normalize_process_stem(process_name if isinstance(process_name, str) else "")
-    if friendly_app_name and _has_privacy_marker(proc_stem, _strip_zero_width(friendly_app_name).lower()):
+    title_lower = _strip_zero_width(window_title).lower() if isinstance(window_title, str) else ""
+    if friendly_app_name and _has_privacy_marker(
+        proc_stem,
+        _strip_zero_width(friendly_app_name).lower(),
+        privacy_mode=mode,
+        allowlist=allowlist,
+    ):
         return ("private", True, None, None)
 
     if locked or display_power == "off":
@@ -1197,17 +1299,25 @@ def _apply_foreground_privacy(
     resolved_name = None
     if share_app_name:
         if isinstance(friendly_app_name, str) and friendly_app_name.strip():
-            resolved_name = scrub_telemetry_text(friendly_app_name, limit=MAX_TELEMETRY_TEXT_CHARS)
+            resolved_name = scrub_telemetry_text(
+                friendly_app_name, limit=MAX_TELEMETRY_TEXT_CHARS,
+                privacy_mode=mode, allowlist=allowlist,
+            )
         else:
             resolved_name = _resolve_friendly_app_name(process_name)
 
-    if _is_chat_or_mail(process_name, window_title, app_category):
+    if (
+        mode == "strict"
+        and not _matches_privacy_allowlist(proc_stem, title_lower, allowlist)
+        and _is_chat_or_mail(process_name, window_title, app_category)
+    ):
         return (app_category, False, resolved_name, None)
 
     cleaned_title = None
     if share_window_title:
         cleaned_title = scrub_telemetry_text(
             window_title, is_window_title=True, limit=MAX_TELEMETRY_TEXT_CHARS,
+            privacy_mode=mode, allowlist=allowlist,
         )
     return (app_category, False, resolved_name, cleaned_title)
 
@@ -1425,6 +1535,8 @@ def _probe_windows_foreground(
     display_power: str = "on",
     share_app_name: bool = False,
     share_window_title: bool = False,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
 ) -> tuple[str, bool, str | None, str | None]:
     """Probe the Windows foreground window and immediately apply the ordered privacy pipeline."""
     from ctypes import wintypes
@@ -1487,6 +1599,8 @@ def _probe_windows_foreground(
         display_power=display_power,
         share_app_name=share_app_name,
         share_window_title=share_window_title,
+        privacy_mode=privacy_mode,
+        allowlist=allowlist,
     )
 
 
@@ -1932,6 +2046,8 @@ def _probe_windows(
     share_window_title: bool = False,
     share_media: bool = False,
     share_power: bool = True,
+    privacy_mode: str = DEFAULT_PRESENCE_PRIVACY_MODE,
+    allowlist: tuple[str, ...] = (),
 ) -> dict:
     gaps = []
     try:
@@ -1955,12 +2071,16 @@ def _probe_windows(
     media_active, raw_media = _probe_windows_media()
 
     try:
-        app_category, privacy_redacted, app_name, window_title = _probe_windows_foreground(
-            locked=locked,
-            display_power=display_power,
-            share_app_name=share_app_name,
-            share_window_title=share_window_title,
-        )
+        fg_kwargs = {
+            "locked": locked,
+            "display_power": display_power,
+            "share_app_name": share_app_name,
+            "share_window_title": share_window_title,
+        }
+        if privacy_mode != DEFAULT_PRESENCE_PRIVACY_MODE or allowlist:
+            fg_kwargs["privacy_mode"] = privacy_mode
+            fg_kwargs["allowlist"] = allowlist
+        app_category, privacy_redacted, app_name, window_title = _probe_windows_foreground(**fg_kwargs)
     except Exception:
         app_category, privacy_redacted, app_name, window_title = ("unknown", False, None, None)
         gaps.append("windows foreground category unavailable")
@@ -2481,15 +2601,26 @@ def probe_presence(config=None, *, now=None) -> dict:
     share_window_title = bool(cfg.get("presence_share_window_title", False))
     share_media = bool(cfg.get("presence_share_media", False))
     share_power = bool(cfg.get("presence_share_power", True))
+    privacy_mode = normalize_presence_privacy_mode(cfg.get("presence_privacy_mode"))
+    raw_allowlist = (
+        cfg.get("presence_privacy_allowlist")
+        if "presence_privacy_allowlist" in cfg
+        else cfg.get("privacy_allowlist")
+    )
+    allowlist = normalize_presence_privacy_allowlist(raw_allowlist)
 
     platform = sys.platform
     if platform == "win32":
-        raw = _probe_windows(
-            share_app_name=share_app_name,
-            share_window_title=share_window_title,
-            share_media=share_media,
-            share_power=share_power,
-        )
+        win_kwargs = {
+            "share_app_name": share_app_name,
+            "share_window_title": share_window_title,
+            "share_media": share_media,
+            "share_power": share_power,
+        }
+        if privacy_mode != DEFAULT_PRESENCE_PRIVACY_MODE or allowlist:
+            win_kwargs["privacy_mode"] = privacy_mode
+            win_kwargs["allowlist"] = allowlist
+        raw = _probe_windows(**win_kwargs)
     elif platform == "darwin":
         raw = _probe_macos(
             share_app_name=share_app_name,
@@ -2537,13 +2668,33 @@ def probe_presence(config=None, *, now=None) -> dict:
 
     raw_app_name = raw.get("app_name") if isinstance(raw.get("app_name"), str) else ""
     raw_window_title = raw.get("window_title") if isinstance(raw.get("window_title"), str) else ""
+    raw_proc_stem = _normalize_process_stem(raw_app_name)
+    raw_title_lower = _strip_zero_width(raw_window_title).lower()
 
-    # Ordered privacy gate: privacy markers always take precedence first.
-    if (
+    # Ordered privacy gate honoring presence_privacy_mode and custom allowlist.
+    if privacy_mode == "off":
+        privacy_redacted = False
+        if app_category == "private":
+            app_category, _ = classify_foreground(
+                raw_app_name, raw_window_title, privacy_mode="off", allowlist=allowlist,
+            )
+    elif _matches_privacy_allowlist(raw_proc_stem, raw_title_lower, allowlist):
+        privacy_redacted = False
+        if app_category == "private":
+            app_category, _ = classify_foreground(
+                raw_app_name, raw_window_title, privacy_mode=privacy_mode, allowlist=allowlist,
+            )
+    elif (
         privacy_redacted
         or app_category == "private"
-        or (raw_app_name and _has_privacy_marker(_normalize_process_stem(raw_app_name), _strip_zero_width(raw_app_name).lower()))
-        or (raw_window_title and _has_privacy_marker("", _strip_zero_width(raw_window_title).lower()))
+        or (raw_app_name and _has_privacy_marker(
+            raw_proc_stem, _strip_zero_width(raw_app_name).lower(),
+            privacy_mode=privacy_mode, allowlist=allowlist,
+        ))
+        or (raw_window_title and _has_privacy_marker(
+            "", raw_title_lower,
+            privacy_mode=privacy_mode, allowlist=allowlist,
+        ))
     ):
         privacy_redacted = True
         app_category = "private"
@@ -2566,26 +2717,63 @@ def probe_presence(config=None, *, now=None) -> dict:
         app_category = "private"
         app_name = None
         window_title = None
-        media = None
+        # Keep media independent from foreground window-title scrubbing: now-playing
+        # music from an unrelated player stays intact unless the media payload itself
+        # carries sensitive markers.
+        media = (
+            _sanitize_media_info(
+                raw.get("media"),
+                foreground_private=False,
+                privacy_mode=privacy_mode,
+                allowlist=allowlist,
+            )
+            if share_media else None
+        )
     elif locked or state in ("locked", "screen_off") or display_power == "off":
         app_name = None
         window_title = None
-        media = _sanitize_media_info(raw.get("media"), foreground_private=False) if share_media else None
+        media = (
+            _sanitize_media_info(
+                raw.get("media"),
+                foreground_private=False,
+                privacy_mode=privacy_mode,
+                allowlist=allowlist,
+            )
+            if share_media else None
+        )
         if media is not None and media["status"] != "playing":
             media = None
     else:
         app_name = (
-            scrub_telemetry_text(raw_app_name, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS)
+            scrub_telemetry_text(
+                raw_app_name, is_window_title=False, limit=MAX_TELEMETRY_TEXT_CHARS,
+                privacy_mode=privacy_mode, allowlist=allowlist,
+            )
             if share_app_name and raw_app_name else None
         )
-        if _is_chat_or_mail(raw_app_name, raw_window_title, app_category):
+        if (
+            privacy_mode == "strict"
+            and not _matches_privacy_allowlist(raw_proc_stem, raw_title_lower, allowlist)
+            and _is_chat_or_mail(raw_app_name, raw_window_title, app_category)
+        ):
             window_title = None
         else:
             window_title = (
-                scrub_telemetry_text(raw_window_title, is_window_title=True, limit=MAX_TELEMETRY_TEXT_CHARS)
+                scrub_telemetry_text(
+                    raw_window_title, is_window_title=True, limit=MAX_TELEMETRY_TEXT_CHARS,
+                    privacy_mode=privacy_mode, allowlist=allowlist,
+                )
                 if share_window_title and raw_window_title else None
             )
-        media = _sanitize_media_info(raw.get("media"), foreground_private=False) if share_media else None
+        media = (
+            _sanitize_media_info(
+                raw.get("media"),
+                foreground_private=False,
+                privacy_mode=privacy_mode,
+                allowlist=allowlist,
+            )
+            if share_media else None
+        )
 
     power = _sanitize_power_info(raw.get("power")) if share_power else None
 
@@ -2748,7 +2936,9 @@ def main():
             json.dump({"listen": "127.0.0.1", "port": 6191, "device_id": args.device_id,
                        "token": secrets.token_urlsafe(48), "backend": "auto", "all_screens": False,
                        "presence_share_app_name": False, "presence_share_window_title": False,
-                       "presence_share_media": False, "presence_share_power": True},
+                       "presence_share_media": False, "presence_share_power": True,
+                       "presence_privacy_mode": DEFAULT_PRESENCE_PRIVACY_MODE,
+                       "presence_privacy_allowlist": []},
                       stream, ensure_ascii=False, indent=2)
         print("Collector configuration created; keep its credential private.")
         return

@@ -127,8 +127,10 @@ def apply_multimodal_voice_gate(prepared):
     if not isinstance(prepared, dict):
         return None
     laya_decision = prepared.get("laya_decision")
+    turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
     marker = (
         id(laya_decision) if isinstance(laya_decision, Mapping) else None,
+        id(turn_bundle) if turn_bundle is not None else None,
         prepared.get("multimodal_gate_engine"),
     )
     if prepared.get("_voice_multimodal_gate_marker") == marker:
@@ -154,6 +156,7 @@ def apply_multimodal_voice_gate(prepared):
         policy=policy_for_check,
         primary_mention=primary_mention or explicit_flag,
         laya_decision=laya_decision if isinstance(laya_decision, Mapping) else None,
+        turn_intent_bundle=turn_bundle,
         engine=engine,
         random_flip=random_flip,
         channel=channel,
@@ -1151,6 +1154,45 @@ async def _wait_for_whole_reply_prefetch(task, signal):
         await asyncio.gather(interrupted, return_exceptions=True)
 
 
+def _evaluate_core_voice_gate(
+    prepared,
+    *,
+    reply_text: str,
+    policy,
+    singing: bool,
+    core=None,
+    authored_spans: bool | None = None,
+    user_text: str | None = None,
+    engine: str | None = None,
+):
+    """Single entry point for voice delivery gating so every path forwards turn_intent_bundle."""
+    mapping = prepared if isinstance(prepared, Mapping) else {}
+    resolved_user_text = _prepared_user_text(prepared) if user_text is None else user_text
+    resolved_engine = (
+        normalize_gate_engine(mapping.get("multimodal_gate_engine"))
+        if engine is None
+        else engine
+    )
+    resolved_authored = (
+        bool(isinstance(core, dict) and core.get("_voice_authored"))
+        if authored_spans is None
+        else bool(authored_spans)
+    )
+    return evaluate_voice_delivery_gate(
+        user_text=resolved_user_text,
+        reply_text=reply_text,
+        policy=policy,
+        primary_mention=bool(
+            mapping.get("voice_primary_mention") or mapping.get("voice_explicit_request")
+        ),
+        singing=singing,
+        laya_decision=mapping.get("laya_decision"),
+        turn_intent_bundle=_prepared_turn_intent_bundle(prepared),
+        engine=resolved_engine,
+        authored_spans=resolved_authored,
+    )
+
+
 def _schedule_remaining_segment_prefetch(
     prefetch,
     event,
@@ -1183,12 +1225,12 @@ def _schedule_remaining_segment_prefetch(
             continue
         if singsing:
             speech = _strip_singing_preserving_lang(speech)
-        prefetch_gate = _evaluate_prepared_voice_delivery_gate(
+        prefetch_gate = _evaluate_core_voice_gate(
             prepared,
             reply_text=extracted["visible"],
             policy=policy,
             singing=extracted["singing"],
-            authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+            core=core,
         )
         if not prefetch_gate.allow:
             prefetch["plans"][idx] = {
@@ -1390,12 +1432,12 @@ async def prepare_core_reply_voice_message(
             return cleaned_message
         if singsing:
             speech = _strip_singing_preserving_lang(speech)
-    delivery_gate = _evaluate_prepared_voice_delivery_gate(
+    delivery_gate = _evaluate_core_voice_gate(
         prepared,
         reply_text=visible,
         policy=policy,
         singing=singing,
-        authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+        core=core,
     )
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
@@ -1552,62 +1594,13 @@ def _evaluate_prepared_voice_delivery_gate(
     authored_spans: bool,
 ):
     """Evaluate delivery-time voice gate with full ``turn_intent_bundle`` forwarding."""
-    is_mapping = isinstance(prepared, Mapping)
-    user_text = _prepared_user_text(prepared)
-    engine = normalize_gate_engine(
-        prepared.get("multimodal_gate_engine") if is_mapping else None
+    return _evaluate_core_voice_gate(
+        prepared,
+        reply_text=reply_text,
+        policy=policy,
+        singing=singing,
+        authored_spans=authored_spans,
     )
-    primary_mention = bool(is_mapping and (
-        prepared.get("voice_primary_mention") or prepared.get("voice_explicit_request")
-    ))
-    laya_decision = prepared.get("laya_decision") if is_mapping else None
-    bundle = _prepared_turn_intent_bundle(prepared)
-
-    kwargs = {
-        "user_text": user_text,
-        "reply_text": reply_text,
-        "policy": policy,
-        "primary_mention": primary_mention,
-        "singing": singing,
-        "laya_decision": laya_decision,
-        "engine": engine,
-        "authored_spans": authored_spans,
-    }
-    if _callable_accepts_kwarg(evaluate_voice_delivery_gate, "turn_intent_bundle"):
-        kwargs["turn_intent_bundle"] = bundle
-        return evaluate_voice_delivery_gate(**kwargs)
-
-    # Compatibility for baselines where evaluate_voice_delivery_gate does not yet
-    # accept turn_intent_bundle: still honor authoritative Laya bundle semantics.
-    if bundle is not None and engine != "rules_only":
-        from companion_v2.conversation.multimodal_gate import GateDecision
-        from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
-
-        coerced = coerce_turn_intent_bundle(bundle)
-        if coerced is not None and coerced.is_laya_bundle:
-            if not singing and coerced.has_head("media_request"):
-                if coerced.media_request == "text_only":
-                    return GateDecision(
-                        False, "laya_bundle_text_only", "laya_turn_bundle", engine,
-                    )
-                if coerced.media_request in {"voice", "voice_sing"}:
-                    return GateDecision(
-                        True, f"laya_bundle_{coerced.media_request}", "laya_turn_bundle", engine,
-                    )
-            gate = evaluate_voice_delivery_gate(**kwargs)
-            if (gate.allow
-                    and gate.tier != "explicit_override"
-                    and coerced.has_head("turn_posture")
-                    and coerced.turn_posture in {"distressed", "hostile", "serious"}):
-                return GateDecision(
-                    False,
-                    f"laya_bundle_posture_{coerced.turn_posture}",
-                    "laya_turn_bundle",
-                    engine,
-                    reply_form=gate.reply_form,
-                )
-            return gate
-    return evaluate_voice_delivery_gate(**kwargs)
 
 
 def _join_deferred_whole_speech(visible_text, spans, policy, *, singsing=False):

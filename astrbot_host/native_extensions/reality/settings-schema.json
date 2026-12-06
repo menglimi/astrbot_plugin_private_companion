@@ -390,6 +390,15 @@
           "enabled": true
         }
       },
+      "allow_prompt_coordinates": {
+        "description": "私聊允许传入精确坐标与轨迹",
+        "type": "bool",
+        "default": false,
+        "hint": "仅在私聊主人本人窗口生效，群聊始终强制忽略。默认关闭，开启后可向私聊上下文附带精确经纬度与轨迹线索。",
+        "condition": {
+          "enabled": true
+        }
+      },
       "amap_reverse_geocode_enabled": {
         "description": "启用高德逆地理编码",
         "type": "bool",

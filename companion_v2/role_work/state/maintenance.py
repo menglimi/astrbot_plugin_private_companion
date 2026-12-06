@@ -1299,7 +1299,8 @@ class StateMaintenance:
         if not isinstance(marked_at, str) or marked_at <= stamp(through):
             connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
 
-    def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False, state_delta=None):
+    def mark_dialogue_stale(self, context, *, text="", source="dialogue", at=None, force=False,
+                            state_delta=None, turn_intent_bundle=None):
         """Mark role state stale after meaningful private dialogue or proactive updates.
 
         When the foreground Main LLM supplies ``state_delta["needs_maintain"]`` in
@@ -1323,11 +1324,17 @@ class StateMaintenance:
         if self._sleep_wake_at(context, now) is not None:
             return False
         gate = evaluate_state_maintain_gate(
-            text=text, state_delta=state_delta, force=force, include_clues=False,
+            text=text,
+            state_delta=state_delta,
+            turn_intent_bundle=turn_intent_bundle,
+            force=force,
+            include_clues=False,
         )
-        if gate.source == "trailing_meta" and not gate.should_run:
+        if gate.source in ("trailing_meta", "laya_bundle", "laya_state_delta") and not gate.should_run:
             return False
-        transition_hit = gate.should_run and gate.source in ("trailing_meta", "heuristic")
+        transition_hit = gate.should_run and gate.source in (
+            "trailing_meta", "laya_bundle", "laya_state_delta", "heuristic",
+        )
         if not force and not transition_hit:
             if source != "dialogue":
                 return False
@@ -1580,6 +1587,7 @@ class StateMaintenance:
             at=job["at"],
             dialogue_slice=dialogue_slice,
             previous=job["previous"],
+            state_delta=dialogue_stale.get("state_delta") if isinstance(dialogue_stale, dict) else None,
         )
         if decision.should_run:
             return None
