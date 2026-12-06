@@ -127,6 +127,7 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     turn_gate = evaluate_sticker_turn_gate(
         user_text=user_text,
         laya_decision=prepared.get("laya_decision"),
+        turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
         engine=engine,
     )
     previous = core.get("_reaction_reply")
@@ -281,6 +282,7 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
             reply_text=reaction.get("reply_text", ""),
             intent_text=reaction["intent"],
             laya_decision=prepared.get("laya_decision"),
+            turn_intent_bundle=prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle"),
             engine=engine,
             application=app,
             context=context,

@@ -369,21 +369,33 @@ class LegacyCompatibilityAndReactionClosingTests(unittest.TestCase):
 
 class StateDeltaBackgroundGateTests(StateFixture, unittest.IsolatedAsyncioTestCase):
     def test_state_delta_needs_maintain_false_overrides_state_clue_false_positives(self):
-        false_positive_texts = (
+        # Single-character noisy words ("热搜", "冷笑话", "烧烤", "客气", "晴天") no longer fire offline.
+        benign_casual_texts = (
             "今天这个话题上热搜了",
             "给你讲个冷笑话吧",
+            "今晚一起去吃烧烤",
             "太客气啦不用谢",
             "气象台说明天晴天",
         )
-        for text in false_positive_texts:
+        for text in benign_casual_texts:
+            with self.subTest(benign=text):
+                self.assertIsNone(STATE_CLUE_RE.search(text))
+                fallback = evaluate_state_maintain_gate(text=text, state_delta=None)
+                self.assertFalse(fallback.should_run)
+
+        # Multi-character clue mentions in third-party prose still fire offline, but
+        # authoritative state_delta.needs_maintain=False suppresses them cleanly.
+        third_party_clue_texts = (
+            "小说里主角在窗边慢慢喝咖啡",
+            "电影里那个小镇一直在下雨",
+        )
+        for text in third_party_clue_texts:
             with self.subTest(text=text):
-                # Without state_delta, legacy single-char STATE_CLUE_RE misfires.
                 self.assertIsNotNone(STATE_CLUE_RE.search(text))
                 fallback = evaluate_state_maintain_gate(text=text, state_delta=None)
                 self.assertTrue(fallback.should_run)
                 self.assertEqual(fallback.reason, "state_clue_re")
 
-                # With authoritative state_delta.needs_maintain=False, NEVER misfires!
                 decision = evaluate_state_maintain_gate(
                     text=text,
                     state_delta={"needs_maintain": False, "mood_shift": "", "activity": ""},
@@ -634,6 +646,7 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(reaction)
         hints = extract_proactive_media_hints(json.loads(payload))
         self.assertEqual(hints, {
+            "visual_worthy": True,
             "visual_scene_worthy": True,
             "image_subject_mode": "scene_only",
             "voice_worthy": False,

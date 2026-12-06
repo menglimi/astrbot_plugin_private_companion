@@ -4,8 +4,8 @@
 CONTACT_IMAGE_GUIDANCE = (
     "本轮可以随消息生成一张新图。先从想说的事里找一个值得给对方看一眼的具体画面，"
     "比如刚摆好的早餐、路边的光影或当天的搭配。有主体、动作或场景能补充正文时，优先给出 image_prompt，"
-    "并可同时附带 visual_scene_worthy（true/false，明确本条是否真有值得出图的具象画面）与 "
-    "image_subject_mode（\"character\" 角色入镜或 \"scene_only\" 纯景物无角色）；不适合出图时可标 visual_scene_worthy:false 并省略 image_prompt。"
+    "并可同时附带 visual_worthy（true/false，明确本条是否真有值得出图的具象画面）与 "
+    "image_subject_mode（\"character\" 角色入镜或 \"scene_only\" 纯景物无角色）；不适合出图时可标 visual_worthy:false 并省略 image_prompt。"
     "无需等对方请求，也无需把分享写成邀请对方一起画。用简短画面描述写出主体、场景和风格。"
     "生成图按角色创作来表达。纯问候或情绪用表情更贴切时可以留给表情图库，文字已足够时可以省略配图。"
     "避免把聊天原文、账号、地址等个人信息写入绘图描述。"

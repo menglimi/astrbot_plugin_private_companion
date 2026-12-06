@@ -1219,10 +1219,17 @@ class MultiHostSession:
                     except Exception as error:
                         raise TaskError("group_continuation_unavailable",
                                         "automatic group follow-up policy could not be verified") from error
+                    from .turn_intent_router import get_event_turn_intent_bundle
+                    existing_event_bundle = get_event_turn_intent_bundle(event)
+                    group_bundle_kw = (
+                        {"turn_intent_bundle": existing_event_bundle}
+                        if existing_event_bundle is not None else {}
+                    )
                     reason = participation.admission.candidate(context, text=captured.text,
                         instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
-                        continuation=continuation, merged_event_ids=merged_event_ids, **facts)
+                        continuation=continuation, merged_event_ids=merged_event_ids,
+                        **group_bundle_kw, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings
                     wakeup = group_wakeup_settings(settings)
@@ -1235,7 +1242,8 @@ class MultiHostSession:
                         if wakeup["group_wakeup_question_enabled"]:
                             question = participation.admission.question_reference(
                                 context, text=captured.text, instruction=captured.instruction, at=captured.at,
-                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids)
+                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids,
+                                **group_bundle_kw)
                         score = question["score"] if question else 0
                         near_threshold = max(1, threshold - 20) <= score <= threshold
                         interest = not reason and any(word.casefold() in captured.text.casefold()
@@ -1317,7 +1325,7 @@ class MultiHostSession:
                         "question_reference": (question or participation.admission.question_reference(context,
                             text=captured.text, instruction=captured.instruction, at=captured.at,
                             settings=settings, event_id=captured.event_id,
-                            merged_event_ids=merged_event_ids)) if reason == "question" else None})
+                            merged_event_ids=merged_event_ids, **group_bundle_kw)) if reason == "question" else None})
                 return Outcome.success(context)
             except TaskError as error:
                 return Outcome.failed(error.code, str(error))
@@ -1892,6 +1900,7 @@ class MultiHostSession:
                                 user_text=captured.text,
                                 policy=candidate,
                                 primary_mention=primary_mention,
+                                turn_intent_bundle=laya_turn_bundle,
                                 engine=multimodal_gate_engine,
                                 random_flip=voice_random_flip,
                             )

@@ -151,7 +151,7 @@ class GroupReplyAdmission:
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
                   mentions_all=False, quoted_bot=False, has_image=False, persona_name="", event_id=None,
-                  continuation=None, merged_event_ids=()):
+                  continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
         if mentioned:
@@ -212,7 +212,9 @@ class GroupReplyAdmission:
         # Other candidates remain references for the ordinary role reply.
         question = (self.question_reference(context, text=compact, instruction=instruction, at=at,
                                             settings=settings, event_id=event_id,
-                                            merged_event_ids=merged_event_ids)
+                                            merged_event_ids=merged_event_ids,
+                                            turn_intent_bundle=turn_intent_bundle,
+                                            group_mood=group_mood)
                     if wakeup["group_wakeup_question_enabled"] else {"score": 0})
         if (wakeup["group_wakeup_question_enabled"] and question["score"] > 0
                 and question["score"] >= wakeup["group_wakeup_question_threshold"]):
@@ -244,7 +246,7 @@ class GroupReplyAdmission:
         return GroupBehavior(self.messages).candidate(context, text=text)
 
     def question_reference(self, context, *, text, instruction, at, settings, event_id=None,
-                           merged_event_ids=()):
+                           merged_event_ids=(), turn_intent_bundle=None, group_mood=None):
         wakeup = group_wakeup_settings(settings)
         excluded = set(merged_event_ids)
         if event_id is not None:
@@ -254,7 +256,9 @@ class GroupReplyAdmission:
         return question_signal(text, recent=recent, at=at,
             speaker_id=context.actor.principal.native_account_id,
             bot_turns=self._current_core_turns(context, instruction, at),
-            cooldown_seconds=wakeup["group_wakeup_cooldown_seconds"])
+            cooldown_seconds=wakeup["group_wakeup_cooldown_seconds"],
+            turn_intent_bundle=turn_intent_bundle,
+            group_mood=group_mood)
 
     def record(self, context, batch_id, *, reason, mentioned):
         key = PREFIX + batch_id

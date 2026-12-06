@@ -382,7 +382,13 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
 
     def test_image_rule_prefilter_suppresses_bare_confirmations_when_bundle_says_none(self):
         bundle_none = _bundle(media_request="none")
-        for text in ("继续", "好啊", "可以", "当然", "看看", "给我发一下"):
+        for text in ("继续", "好啊", "可以", "当然", "看看", "给我发一下", "帮我做一下", "别给我画大饼了"):
+            self.assertFalse(is_rule_image_request(text), f"tightened offline rule must not match bare {text!r}")
+            self.assertFalse(
+                is_rule_image_request(text, turn_intent_bundle=bundle_none),
+                f"bundle media_request=none must suppress {text!r}",
+            )
+        for text in ("再试试", "换个背景", "帮我画张图"):
             self.assertTrue(is_rule_image_request(text), f"offline baseline should match {text!r}")
             self.assertFalse(
                 is_rule_image_request(text, turn_intent_bundle=bundle_none),
