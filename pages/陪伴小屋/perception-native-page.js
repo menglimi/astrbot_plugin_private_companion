@@ -151,7 +151,13 @@ window.CompanionNativePerceptionPage = (() => {
   }
   const selectedLayer = () => (selectedWindowRole() ? "window" : "role");
   function rememberState() {
-    if (status) stateByScope.set(cacheKey(), {status, drafts});
+    if (status) {
+      stateByScope.set(cacheKey(), {
+        status, drafts,
+        hydratedAt: Date.now(),
+        mutationEpoch: product.getMutationEpoch?.() || 0,
+      });
+    }
   }
   const active = ticket => ticket === generation && nodes?.environment?.isConnected && scope === product.scopeKey();
   const error = (code, confirmed = false) => Object.assign(new Error(errors[code] || "操作未完成，请刷新核对。"), {code, confirmed});
@@ -184,6 +190,9 @@ window.CompanionNativePerceptionPage = (() => {
       if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
       const value = wrapped ? wrapped.data : response;
       if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
+      if (method !== "GET") {
+        window.CompanionProduct?.invalidateGetCache?.();
+      }
       return value;
     } finally { clearTimeout(timer); }
   }
@@ -389,7 +398,8 @@ window.CompanionNativePerceptionPage = (() => {
       const summary = String(item.summary || "").trim();
       const fullText = String(item.full_text || item.body || "").trim();
       const hasRicherFull = Boolean(fullText && (fullText.length > summary.length || fullText.includes("\n")));
-      const canExpand = hasRicherFull || summary.length > 90;
+      const hasRemoteFull = item.has_full_text === true && !fullText;
+      const canExpand = hasRicherFull || hasRemoteFull || summary.length > 90;
       const key = String(item.url || `${item.title || "item"}:${idx}`);
       const expanded = canExpand && expandedFeedItems.has(key);
       const titleInner = `<strong>${esc(item.title || "未命名资讯")}</strong>`;
@@ -631,12 +641,19 @@ window.CompanionNativePerceptionPage = (() => {
     renderSection(section);
   }
   function mount(places) {
-    unmount(); nodes = places; scope = product.scopeKey();
+    unmount({silent:true}); nodes = places; scope = product.scopeKey();
     abort = new AbortController();
     try {const role=selectedWindowRole()||product.role();path = product.hosted() && role?.perception_native_api
       ? relative(role.perception_native_api) : ""; }
     catch (failure) { path = ""; notices.load = failure.message; }
     const cached = path ? stateByScope.get(cacheKey()) : null;
+    const currentEpoch = product.getMutationEpoch?.() || 0;
+    const freshHydrated = Boolean(
+      cached?.status
+      && cached?.hydratedAt
+      && (Date.now() - cached.hydratedAt < 15000)
+      && (cached.mutationEpoch ?? 0) === currentEpoch
+    );
     if (cached?.status && cached?.drafts) {
       status = cached.status;
       drafts = cached.drafts;
@@ -665,7 +682,13 @@ window.CompanionNativePerceptionPage = (() => {
         const feedToggleKey = event.target?.closest?.("[data-native-feed-toggle]")?.dataset?.nativeFeedToggle || "";
         if (feedToggleKey && section === "news") {
           if (expandedFeedItems.has(feedToggleKey)) expandedFeedItems.delete(feedToggleKey);
-          else expandedFeedItems.add(feedToggleKey);
+          else {
+            expandedFeedItems.add(feedToggleKey);
+            const items = Array.isArray(status?.news?.diagnostic?.items) ? status.news.diagnostic.items : [];
+            const needsFull = items.some((it, idx) => String(it?.url || `${it?.title || "item"}:${idx}`) === feedToggleKey
+              && it?.has_full_text === true && !String(it?.full_text || it?.body || "").trim());
+            if (needsFull && !loading && !refreshing) void load({manual: true});
+          }
           renderSection("news");
           const safeKey = feedToggleKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
           node.querySelector?.(`[data-native-feed-toggle="${safeKey}"]`)?.focus?.({preventScroll:true});
@@ -678,7 +701,8 @@ window.CompanionNativePerceptionPage = (() => {
         if (action === "diagnose" && section === "news") diagnose();
       }, {signal:abort.signal});
     }
-    render(); load();
+    render();
+    if (!freshHydrated) load();
     /* 后台同步独立于页面操作：来源抓取完成后，当前打开的页面也应自动看到
        最新日报/资讯，不能要求用户手动刷新整个拓展页。页面隐藏时暂停轮询，
        重新回到前台后立即读取一次。 */
@@ -697,7 +721,7 @@ window.CompanionNativePerceptionPage = (() => {
     if (typeof document !== "undefined" && typeof document.addEventListener === "function")
       document.addEventListener("visibilitychange", onVisibility, {signal:abort.signal});
   }
-  function unmount() {
+  function unmount(options = {}) {
     generation++; abort?.abort(); abort = null;
     if (refreshTimer !== null) {
       const cancel = typeof window.clearInterval === "function" ? window.clearInterval.bind(window)
@@ -707,7 +731,7 @@ window.CompanionNativePerceptionPage = (() => {
     }
     nodes = null; path = ""; scope = ""; status = null; drafts = {}; notices = {}; busy = false; loading = false; refreshing = false; refreshedAt = "";
     expandedFeedItems.clear();
-    publishStatus();
+    if (!options?.silent) publishStatus();
   }
   /* 页面级未保存守卫（page-guards.js）用：只要有一段还有改过但没提交的字段就算脏。
      感知页的草稿按分段存在内存里，切分段能留住，切页就会随工作区卸载——
@@ -758,7 +782,35 @@ window.CompanionNativePerceptionPage = (() => {
       };
     });
   }
-  return {mount, unmount, refresh:load, searchEntries, isDirty, changedFields, saveBeforeLeave, discardChanges, subscribe(listener) {
+  function hydrate(nextStatus, expectedPath = "") {
+    if (!nextStatus || !checked(nextStatus)) return null;
+    const prevScope = scope, prevPath = path;
+    const resolvedScope = scope || product.scopeKey?.() || "";
+    const role = selectedWindowRole() || product.role?.();
+    let resolvedPath = expectedPath || path;
+    if (!resolvedPath && role?.perception_native_api) {
+      try { resolvedPath = relative(role.perception_native_api); } catch (_) {}
+    }
+    scope = resolvedScope;
+    path = resolvedPath;
+    merge(nextStatus);
+    if (anyConnected()) render({background: true});
+    const snap = publicSnapshot();
+    if (!anyConnected()) {
+      scope = prevScope;
+      path = prevPath;
+    }
+    return snap;
+  }
+  function cachedStatus(expectedPath = "") {
+    const currentScope = product.scopeKey?.() || "";
+    if (status && (!scope || scope === currentScope) && (!expectedPath || expectedPath === path)) return status;
+    const candidatePath = expectedPath || path;
+    if (!candidatePath) return null;
+    const keyScope = scope || currentScope;
+    return stateByScope.get(`${keyScope}:${candidatePath}`)?.status || null;
+  }
+  return {mount, unmount, refresh:load, hydrate, cachedStatus, searchEntries, isDirty, changedFields, saveBeforeLeave, discardChanges, subscribe(listener) {
     if (typeof listener !== "function") return () => {};
     subscribers.add(listener); listener(publicSnapshot());
     return () => subscribers.delete(listener);

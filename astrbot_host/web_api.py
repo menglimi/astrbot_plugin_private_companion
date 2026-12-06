@@ -190,6 +190,9 @@ class StagingWebAPI:
             all_routes += HostOptionsWebAPI(self.controller).routes()
             all_routes += StorageWebAPI(self.controller).routes()
             all_routes += TuningWebAPI(self.controller).routes()
+            all_routes.sort(
+                key=lambda entry: 0 if entry[0].endswith("/perception-native/dashboard-summary") else 1
+            )
             for route, handler, methods, description in all_routes:
                 wrapped = http_handler(handler)
                 register(route, wrapped, methods, description)

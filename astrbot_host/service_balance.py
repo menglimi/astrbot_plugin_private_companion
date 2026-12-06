@@ -299,18 +299,13 @@ class MultiStationBalancePort:
         d = Decimal(str(value))
         return max(Decimal(0), d) if d.is_finite() else None
 
-    async def fetch(self):
+    def _evaluate_snapshots(self, service, participating, awareness, snapshots):
         from companion_v2.model_gateway.quota import (
             convert_currency_amount,
             evaluate_station_health,
             resolve_station_quota_model,
         )
 
-        service, participating, awareness = self._participating()
-        if not participating:
-            raise ValueError("尚未指定参与余额感知的站点")
-
-        snapshots = await service.refresh_for_awareness(participating)
         display_currency, usd_cny_rate = service._pricing_fx()
         target_currency = awareness.target_currency or display_currency or "CNY"
         now_dt = self._now()
@@ -422,6 +417,32 @@ class MultiStationBalancePort:
             plan_name=chosen_spec.name[:120],
             extra=f"站点 {chosen_spec.name}（共监测 {len(candidates)} 站）",
         )
+
+    def read_cached(self, *, schedule_refresh: bool = False, session=None):
+        """Evaluate cached multi-station quota snapshots immediately with zero network I/O."""
+        service, participating, awareness = self._participating()
+        if not participating:
+            raise ValueError("尚未指定参与余额感知的站点")
+        snapshots, refreshing = service.read_cached_for_awareness(
+            participating, schedule_refresh=schedule_refresh, session=session
+        )
+        return self._evaluate_snapshots(service, participating, awareness, snapshots), refreshing
+
+    def schedule_background_refresh(self, *, session=None) -> bool:
+        service, participating, _awareness = self._participating()
+        if not participating:
+            return False
+        _, refreshing = service.read_cached_for_awareness(
+            participating, schedule_refresh=True, session=session
+        )
+        return refreshing
+
+    async def fetch(self):
+        service, participating, awareness = self._participating()
+        if not participating:
+            raise ValueError("尚未指定参与余额感知的站点")
+        snapshots = await service.refresh_for_awareness(participating)
+        return self._evaluate_snapshots(service, participating, awareness, snapshots)
 
     def balance_metadata(self, observation=None):
         """Return explicit station, awareness-mode, and multi-currency metadata for both success and error states."""

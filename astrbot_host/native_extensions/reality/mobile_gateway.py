@@ -796,10 +796,11 @@ class MobileGatewayMixin:
         if persisted_dirty:
             self._mobile_save_persisted_state()
 
-    def _mobile_authorize(self, *, allow_pairing: bool=False) -> dict[str, Any] | None:
+    def _mobile_authorize(self, *, allow_pairing: bool=False, token: str | None=None) -> dict[str, Any] | None:
         if self._mobile_runtime_stopped or not self._mobile_enabled():
             return None
-        token = self._mobile_token_from_request()
+        if token is None:
+            token = self._mobile_token_from_request()
         if not token:
             return None
         if allow_pairing:
@@ -1346,15 +1347,16 @@ class MobileGatewayMixin:
     async def mobile_pair(self) -> tuple[dict[str, Any], int]:
         if self._mobile_pair_rate_limited():
             return self._mobile_json_error('配对尝试过于频繁，请稍后再试', 429)
-        auth = self._mobile_authorize(allow_pairing=True)
+        token = self._mobile_token_from_request()
+        auth = await asyncio.to_thread(self._mobile_authorize, allow_pairing=True, token=token)
         if not auth or not auth.get('pairing'):
             return self._mobile_json_error('配对令牌无效', 401)
         payload = await self._mobile_request_payload()
-        auth = self._mobile_authorize(allow_pairing=True)
+        auth = await asyncio.to_thread(self._mobile_authorize, allow_pairing=True, token=token)
         if not auth or not auth.get('pairing'):
             return self._mobile_json_error('配对令牌无效', 401)
         requested_user = _clean(payload.get('user_id'), 120)
-        configured_user = self._mobile_allowed_user_id()
+        configured_user = await asyncio.to_thread(self._mobile_allowed_user_id)
         if not configured_user:
             return self._mobile_json_error('未配置可配对的主要用户 ID', 400)
         if requested_user and requested_user != configured_user:

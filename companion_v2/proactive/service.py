@@ -2446,41 +2446,57 @@ class ProactiveContacts:
                 document["request_hash"] = job.request_hash
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
+                # Perform read-only task validation, live preference checks, and
+                # history dedup scans outside the write transaction so heavy reads
+                # never hold StorageRuntime._lock across the database.
+                pre_at = self.tasks.now()
+                with validation_batch(self.runtime, pre_at):
+                    task_record = run.validate()
+                    if body is not None and not job.administrator_test and not explicit_reminder:
+                        live_prefs = require(self.preferences.read(job.context, observed_at=pre_at))
+                        if live_prefs.master_disabled() or (
+                            job.automatic_origin is not None and live_prefs.automatic_reason()
+                        ):
+                            body, offered = None, None
+                            segments = ()
+                            judge_task = None
+                            if judge is not None and judge.pending:
+                                document["judge"] = None
+                            document["decision"] = "skip"
+                            document["skip_reason"] = "proactive_disabled"
+                            generated = None
+                    if body is not None:
+                        matched_dedup = self._duplicate_reason(
+                            job.context, body, preferences, self.tasks.now(),
+                            purpose=job.intent.purpose, origin=source_origin,
+                            administrator_test=job.administrator_test,
+                        )
+                        if matched_dedup is not None:
+                            body, offered = None, None
+                            segments = ()
+                            judge_task = None
+                            if judge is not None and judge.pending:
+                                document["judge"] = None
+                            document["decision"] = "skip"
+                            document["dedup_reason"] = matched_dedup
+                            document["skip_reason"] = "duplicate"
+                            generated = None
+                    reaction_allowed = (
+                        offered is not None
+                        and self._reaction_available(
+                            job.context, contact_id,
+                            diagnostic=job.diagnostic_image_intent is not None,
+                        )
+                    )
+                    voice, poke = self._expression_plans(
+                        job.context, preferences, body, decision_data, self.tasks.now(),
+                        policy=job.voice_policy,
+                    )
                 with self.runtime.transaction() as connection:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
-                        run.validate()
-                        if body is not None and not job.administrator_test and not explicit_reminder:
-                            live_prefs = require(self.preferences.read(job.context, observed_at=now_at))
-                            if live_prefs.master_disabled() or (
-                                job.automatic_origin is not None and live_prefs.automatic_reason()
-                            ):
-                                body, offered = None, None
-                                segments = ()
-                                judge_task = None
-                                if judge is not None and judge.pending:
-                                    document["judge"] = None
-                                document["decision"] = "skip"
-                                document["skip_reason"] = "proactive_disabled"
-                                generated = None
-                        if body is not None:
-                            matched_dedup = self._duplicate_reason(
-                                job.context, body, preferences, self.tasks.now(),
-                                purpose=job.intent.purpose, origin=source_origin,
-                                administrator_test=job.administrator_test,
-                            )
-                            if matched_dedup is not None:
-                                body, offered = None, None
-                                segments = ()
-                                judge_task = None
-                                if judge is not None and judge.pending:
-                                    document["judge"] = None
-                                document["decision"] = "skip"
-                                document["dedup_reason"] = matched_dedup
-                                document["skip_reason"] = "duplicate"
-                                generated = None
                         reaction = None
-                        if offered is not None:
+                        if offered is not None and reaction_allowed:
                             try:
                                 if self._reaction_available(job.context, contact_id,
                                         diagnostic=job.diagnostic_image_intent is not None):
@@ -2495,8 +2511,6 @@ class ProactiveContacts:
                         if job.diagnostic_image_intent is not None and reaction is None:
                             raise TaskError("proactive_diagnostic_image_unavailable",
                                             "the authorized image changed or could not be sealed for delivery")
-                        voice, poke = self._expression_plans(job.context, preferences, body, decision_data, self.tasks.now(),
-                                                             policy=job.voice_policy)
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
                         if body is not None:
                             if deferred_reaction_intent is not None:
@@ -2525,7 +2539,7 @@ class ProactiveContacts:
                             document["voice"] = voice.document()
                         if poke is not None:
                             document["poke"] = poke.document()
-                        if run.validate().effect != "unknown":
+                        if task_record.effect != "unknown":
                             run.begin_effect()
                         parameters = [job.request_hash, payload_hash]
                         if provenance is not None:
@@ -3136,12 +3150,67 @@ class ProactiveContacts:
 
         def _commit_judged_contact_sync():
             nonlocal allowed, send, generated, final_body, post_review_skip_reason, post_review_dedup_reason
+            # Run read-only dependency validation, preference checks, and history
+            # dedup scans outside StorageRuntime._lock before opening the write txn.
+            pre_at = self.tasks.now()
+            with validation_batch(self.runtime, pre_at):
+                task_record = run.validate()
+                pre_row = self.runtime.read_one(
+                    """SELECT body, payload_hash, record_json, operation_id FROM proactive_contacts
+                    WHERE contact_id = ?""",
+                    (contact_id,),
+                )
+                if pre_row is None:
+                    raise TaskError("contact_judge_unavailable", "draft is no longer available")
+                pre_document = json.loads(pre_row["record_json"])
+                if (pre_document.get("decision") != "judge_pending"
+                        or (pre_document.get("judge") or {}).get("task_id") != run.task.task_id):
+                    raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
+                if allowed and pre_document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:
+                    live_prefs = require(self.preferences.read(context, observed_at=pre_at))
+                    if live_prefs.master_disabled() or (
+                        origin is not None and live_prefs.automatic_reason()
+                    ):
+                        allowed = False
+                        send = False
+                        post_review_skip_reason = "proactive_disabled"
+                        generated = None
+                pre_body = pre_row["body"] or ""
+                if allowed and reviewed_final is not None:
+                    reviewed_body_text, _reviewed_segments = reviewed_final
+                    matched_dedup = self._duplicate_reason(
+                        context, reviewed_body_text, preferences, self.tasks.now(),
+                        purpose=pre_document.get("purpose"), contact_id=contact_id,
+                        origin=origin or diagnostic_origin,
+                        administrator_test=pre_document.get("administrator_test") is True,
+                    )
+                    if matched_dedup is not None:
+                        allowed = False
+                        post_review_skip_reason = "duplicate"
+                        post_review_dedup_reason = matched_dedup
+                elif allowed and pre_body:
+                    matched_dedup = self._duplicate_reason(
+                        context, pre_body, preferences, self.tasks.now(),
+                        purpose=pre_document.get("purpose"), contact_id=contact_id,
+                        origin=origin or diagnostic_origin,
+                        administrator_test=pre_document.get("administrator_test") is True,
+                    )
+                    if matched_dedup is not None:
+                        allowed = False
+                        post_review_skip_reason = "duplicate"
+                        post_review_dedup_reason = matched_dedup
+                reaction_allowed = (
+                    allowed and offered is not None and bool(pending_reaction_intent)
+                    and self._reaction_available(context, contact_id, diagnostic=diagnostic_image)
+                )
+
             with self.runtime.transaction() as connection:
                 now_at = self.tasks.now()
                 with validation_batch(self.runtime, now_at):
-                    run.validate()
                     current = connection.execute("""SELECT body, payload_hash, record_json, operation_id FROM proactive_contacts
                         WHERE contact_id = ?""", (contact_id,)).fetchone()
+                    if current is None:
+                        raise TaskError("contact_judge_unavailable", "draft is no longer available")
                     document = json.loads(current["record_json"])
                     if (document.get("decision") != "judge_pending"
                             or (document.get("judge") or {}).get("task_id") != run.task.task_id):
@@ -3152,17 +3221,8 @@ class ProactiveContacts:
                     document.pop("pending_image_subject_mode", None)
                     document.pop("image_selection_seed", None)
                     document.pop("judge_rewrite_guard", None)
-                    if allowed and document.get("administrator_test") is not True and reminder_voice_marker(origin) is None:
-                        live_prefs = require(self.preferences.read(context, observed_at=now_at))
-                        if live_prefs.master_disabled() or (
-                            origin is not None and live_prefs.automatic_reason()
-                        ):
-                            allowed = False
-                            send = False
-                            post_review_skip_reason = "proactive_disabled"
-                            generated = None
                     reaction = None
-                    if allowed and offered is not None and pending_reaction_intent:
+                    if allowed and offered is not None and pending_reaction_intent and reaction_allowed:
                         try:
                             if self._reaction_available(context, contact_id, diagnostic=diagnostic_image):
                                 with self.runtime.transaction():
@@ -3181,40 +3241,16 @@ class ProactiveContacts:
                     payload_hash = current["payload_hash"]
                     if allowed and reviewed_final is not None:
                         body_text, reviewed_segments = reviewed_final
-                        matched_dedup = self._duplicate_reason(
-                            context, body_text, preferences, self.tasks.now(),
-                            purpose=document.get("purpose"), contact_id=contact_id,
-                            origin=origin or diagnostic_origin,
-                            administrator_test=document.get("administrator_test") is True,
-                        )
-                        if matched_dedup is not None:
-                            allowed = False
-                            post_review_skip_reason = "duplicate"
-                            post_review_dedup_reason = matched_dedup
-                            reaction = None
-                        else:
-                            document["parts"] = [{"text": text, "payload_hash": manifest_hash(text, ())}
-                                                 for text in reviewed_segments]
-                            payload_hash = manifest_hash(body_text, ())
-                            if isinstance(document.get("voice"), dict) and document.get("voice_language", "zh") == "zh":
-                                speech = re.sub(r"\s+", " ",
-                                    strip_voice_markup(strip_internal_expression_protocol(body_text))).strip()
-                                if speech and len(speech) <= 2000:
-                                    document["voice"] = {**document["voice"], "speech": speech}
-                                else:
-                                    document.pop("voice", None)
-                    elif allowed and body_text:
-                        matched_dedup = self._duplicate_reason(
-                            context, body_text, preferences, self.tasks.now(),
-                            purpose=document.get("purpose"), contact_id=contact_id,
-                            origin=origin or diagnostic_origin,
-                            administrator_test=document.get("administrator_test") is True,
-                        )
-                        if matched_dedup is not None:
-                            allowed = False
-                            post_review_skip_reason = "duplicate"
-                            post_review_dedup_reason = matched_dedup
-                            reaction = None
+                        document["parts"] = [{"text": text, "payload_hash": manifest_hash(text, ())}
+                                             for text in reviewed_segments]
+                        payload_hash = manifest_hash(body_text, ())
+                        if isinstance(document.get("voice"), dict) and document.get("voice_language", "zh") == "zh":
+                            speech = re.sub(r"\s+", " ",
+                                strip_voice_markup(strip_internal_expression_protocol(body_text))).strip()
+                            if speech and len(speech) <= 2000:
+                                document["voice"] = {**document["voice"], "speech": speech}
+                            else:
+                                document.pop("voice", None)
                     if not allowed and post_review_skip_reason is not None:
                         send = False
                         body_text = ""
@@ -3241,7 +3277,7 @@ class ProactiveContacts:
                                          **({"prescreen_engine": prescreen_engine} if prescreen_engine else {})}
                     document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
                                                generation["code"] if not send and generation is not None else None)
-                    if run.validate().effect != "unknown":
+                    if task_record.effect != "unknown":
                         run.begin_effect()
                     provenance = document.get("news_provenance")
                     parameters = ([document["request_hash"], payload_hash, provenance, document["sources"],

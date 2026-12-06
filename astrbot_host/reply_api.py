@@ -225,10 +225,16 @@ class ReplyWebAPI:
         return await self._run("preview")
 
     async def configure(self):
-        return await self._run("configure")
+        result = await self._run("configure")
+        from .perception_summary_cache import invalidate_perception_cache
+        invalidate_perception_cache(self.controller, "model", "native_perception")
+        return result
 
     async def reset_window(self):
-        return await self._run("reset_window")
+        result = await self._run("reset_window")
+        from .perception_summary_cache import invalidate_perception_cache
+        invalidate_perception_cache(self.controller, "model", "native_perception")
+        return result
 
     async def expression(self):
         return await self._run("expression")

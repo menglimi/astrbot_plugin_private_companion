@@ -302,8 +302,18 @@ def _thought_origin(data):
     return "主动分享"
 
 
+def _parse_json_cell(raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _contact_history(schedule, context, *, observed_at=None,
-                    created_at_start=None, created_at_end=None):
+                    created_at_start=None, created_at_end=None,
+                    max_items=128, compact=False):
     runtime = getattr(schedule, "runtime", None)
     snapshot = getattr(runtime, "read_only_snapshot", None)
     origin_key = getattr(context, "key", None)
@@ -322,11 +332,60 @@ def _contact_history(schedule, context, *, observed_at=None,
         conditions.append("created_at < ?")
         parameters.append(created_at_end.isoformat(timespec="seconds"))
     where = " AND ".join(conditions)
-    limit = "" if created_at_start is not None and created_at_end is not None else " LIMIT 128"
+    bounded_limit = max(1, int(max_items)) if max_items else 128
+    limit = "" if created_at_start is not None and created_at_end is not None else f" LIMIT {bounded_limit}"
     with snapshot() as connection:
         total = connection.execute(f"SELECT COUNT(*) FROM proactive_contacts WHERE {where}",
                                    parameters).fetchone()[0]
-        contacts = connection.execute(f"""SELECT contact_id, record_json, body, payload_hash, created_at
+        if compact:
+            contacts = connection.execute(f"""SELECT contact_id, body, created_at,
+                CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN 1 ELSE 0 END AS valid_obj,
+                CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.decision') END AS decision,
+                CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.thought_summary') END AS thought_summary,
+                CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.purpose') END AS purpose
+                FROM proactive_contacts WHERE {where}
+                ORDER BY created_at DESC, contact_id DESC{limit}""", parameters).fetchall()
+            if not contacts:
+                return [], total
+            items = []
+            for row in contacts:
+                if not row["valid_obj"]:
+                    continue
+                decision = row["decision"]
+                if not row["body"] and decision != "skip":
+                    continue
+                not_sent = not row["body"] and decision == "skip"
+                purpose = row["purpose"]
+                purpose_label = PURPOSES.get(purpose, purpose) if isinstance(purpose, str) else ""
+                full_detail = _text(row["body"], 2000)
+                short_detail = full_detail[:240]
+                entry = {
+                    "id": digest([CONTACT_OWNER, row["contact_id"]])[:20],
+                    "category": "未发送的念头" if not_sent else "主动消息",
+                    "purpose": _text(purpose_label, 80),
+                    "title": _text(row["thought_summary"], 120) or "主动联系记录",
+                    "detail": short_detail,
+                    "note": "",
+                    "source": "主动念头记录" if not_sent else "主动消息记录",
+                    "captured_at": row["created_at"],
+                    "expires_at": None,
+                }
+                if len(full_detail) > 240:
+                    entry["has_more_detail"] = True
+                items.append(entry)
+            return items, total
+        contacts = connection.execute(f"""SELECT contact_id, body, payload_hash, created_at,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN 1 ELSE 0 END AS valid_obj,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.decision') END AS decision,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.parts') END AS parts_json,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.thought_summary') END AS thought_summary,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.purpose') END AS purpose,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.skip_reason') END AS skip_reason,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.model_skip_reason') END AS model_skip_reason,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.automatic_origin') END AS automatic_origin_json,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.diagnostic_origin') END AS diagnostic_origin_json,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.news_provenance') END AS news_provenance_json,
+            CASE WHEN json_valid(record_json) AND json_type(record_json) = 'object' THEN json_extract(record_json, '$.sources') END AS sources_json
             FROM proactive_contacts WHERE {where}
             ORDER BY created_at DESC, contact_id DESC{limit}""", parameters).fetchall()
         if not contacts:
@@ -366,21 +425,29 @@ def _contact_history(schedule, context, *, observed_at=None,
             return _response_observation(None, delivered_at, observed_at)
 
     for row in contacts:
-        try:
-            data = json.loads(row["record_json"])
-        except (TypeError, ValueError):
+        if not row["valid_obj"]:
             continue
-        if not isinstance(data, dict):
+        decision = row["decision"]
+        if not row["body"] and decision != "skip":
             continue
-        if not row["body"] and data.get("decision") != "skip":
-            continue
-        parts = data.get("parts")
-        if data.get("decision") == "skip" and not row["body"]:
+        parts = _parse_json_cell(row["parts_json"])
+        if decision == "skip" and not row["body"]:
             parts = []
         elif not isinstance(parts, list) or not parts:
             parts = [{"text": row["body"], "payload_hash": row["payload_hash"]}]
         if len(parts) > 64:
             continue
+        data = {
+            "decision": decision,
+            "thought_summary": row["thought_summary"],
+            "purpose": row["purpose"],
+            "skip_reason": row["skip_reason"],
+            "model_skip_reason": row["model_skip_reason"],
+            "automatic_origin": _parse_json_cell(row["automatic_origin_json"]),
+            "diagnostic_origin": _parse_json_cell(row["diagnostic_origin_json"]),
+            "news_provenance": _parse_json_cell(row["news_provenance_json"]),
+            "sources": _parse_json_cell(row["sources_json"]),
+        }
 
         records, delivery_states, deliveries_by_sequence = [], [], {}
         seen_sequences = set()
@@ -456,14 +523,17 @@ def _contact_history(schedule, context, *, observed_at=None,
 
 
 def read_proactive_contact_traces(schedule, contexts, *, observed_at,
-                                  created_at_start=None, created_at_end=None):
+                                  created_at_start=None, created_at_end=None,
+                                  max_items=128, compact=False):
     """Project pre-dispatch contact drafts and their original delivery receipts."""
     items, total, contexts_read = [], 0, 0
+    bounded_limit = max(1, int(max_items)) if max_items else 128
     for context, target_label, role_label in tuple(contexts)[:128]:
         if context.scope.kind is not ScopeKind.PRIVATE:
             continue
         rows, count = _contact_history(schedule, context, observed_at=observed_at,
-            created_at_start=created_at_start, created_at_end=created_at_end)
+            created_at_start=created_at_start, created_at_end=created_at_end,
+            max_items=bounded_limit, compact=compact)
         contexts_read += 1
         total += count
         for item in rows:
@@ -474,7 +544,7 @@ def read_proactive_contact_traces(schedule, contexts, *, observed_at,
             items.append(item)
     items.sort(key=lambda item: (item["captured_at"], item["id"]), reverse=True)
     bounded = created_at_start is not None and created_at_end is not None
-    projected = items if bounded else items[:128]
+    projected = items if bounded else items[:bounded_limit]
     return {"observed_at": observed_at.isoformat(), "items": projected,
             "count": len(projected), "total_count": total, "contexts_read": contexts_read}
 
@@ -520,13 +590,18 @@ def read_shared_material_pool(schedule, context, *, observed_at, settings):
             "items": items, "count": len(items)}
 
 
-def read_role_material_pool(schedule, *, observed_at, settings):
+def read_role_material_pool(schedule, *, observed_at, settings, include_full_text=True):
     """Read public role discoveries without requiring a selected private window."""
     events = getattr(schedule, "news_events", None)
     if events is None:
         snapshot = {"state": "unavailable", "checked_at": None, "failure": None, "items": []}
-    else:
+    elif include_full_text:
         snapshot = events.role_materials(settings, observed_at)
+    else:
+        try:
+            snapshot = events.role_materials(settings, observed_at, include_full_text=False)
+        except TypeError:
+            snapshot = events.role_materials(settings, observed_at)
     items = snapshot.get("items", []) if type(snapshot) is dict else []
     items = [{**item, "scope": "role"} for item in items if type(item) is dict][:128]
     return {"observed_at": observed_at.isoformat(),
