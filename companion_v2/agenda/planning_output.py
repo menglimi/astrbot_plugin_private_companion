@@ -14,6 +14,7 @@ from .planning_config import (
     PLANNING_DENSITY_BALANCED,
     PLANNING_DENSITY_FULL_DAY,
     PLANNING_DENSITY_SPARSE,
+    resolve_planning_timezone,
 )
 
 
@@ -336,7 +337,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             if goal is not None and goal not in job["goal_refs"] or parent is not None and parent not in job["calendar_refs"]:
                 raise ValueError("unknown planning parent")
             event = event_data({"kind": "role_plan", "title": item["title"], "detail": item.get("detail", ""),
-                "schedule": json.loads(encode(Schedule(start, job["settings"]["planning_timezone"]))),
+                "schedule": json.loads(encode(Schedule(start, resolve_planning_timezone(job["settings"])))),
                 "duration_minutes": item["minutes"], "presence": _normalize_presence(item.get("presence"))})
             signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
             if signature in seen or signature in job["existing"]:
@@ -385,7 +386,7 @@ def parse_intervention(data, job):
                     raise ValueError("invalid plan fields")
                 event = event_data({"kind": "role_plan", "title": change["title"],
                     "detail": change["detail"],
-                    "schedule": json.loads(encode(Schedule(start, job["settings"]["planning_timezone"]))),
+                    "schedule": json.loads(encode(Schedule(start, resolve_planning_timezone(job["settings"])))),
                     "duration_minutes": change["minutes"], "presence": _normalize_presence(change.get("presence"))})
                 signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
                 if signature in seen:

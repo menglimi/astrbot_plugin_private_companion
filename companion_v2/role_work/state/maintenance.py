@@ -39,6 +39,11 @@ from companion_v2.role_work.background_gate import (
     STATE_TRANSITION_RE,
     evaluate_state_maintain_gate,
 )
+from companion_v2.role_work.background_prefix import (
+    BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
+    BACKGROUND_ROLE_WORK_TASK_PROMPT,
+    split_background_role_instruction,
+)
 from companion_v2.role_work.growth.configuration import skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
 from .service import FIELDS
@@ -50,6 +55,10 @@ from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
+from .continuity import (
+    read_active_life_lease,
+    read_recent_self_utterances,
+)
 from .cycle_prompts import (
     MAINTENANCE as CYCLE_MAINTENANCE,
     PHASE_HINTS as CYCLE_PHASE_HINTS,
@@ -80,7 +89,7 @@ PREFLIGHT_RETRY_SECONDS = 30
 PATROL_CHECK_SECONDS = 60
 INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
 IDLE_FINGERPRINT_PREFIX = "role.state.idle-fingerprint.v1:"
-IDLE_REFRESH_MAX_MINUTES = 240
+IDLE_REFRESH_MAX_MINUTES = 360
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
@@ -169,6 +178,35 @@ def _schedule_at(calendar, at, timezone_name):
             "current": current, "next": [period for start, period in upcoming if start == next_start]}
 
 
+CALENDAR_BOUNDARY_CUSHION_SECONDS = 90
+
+
+def _next_calendar_boundary(calendar, *, now, window_end):
+    """Earliest calendar start/end strictly inside ``(now, window_end]``, plus a short cushion."""
+    if not isinstance(calendar, dict) or window_end <= now:
+        return None
+    earliest = None
+    for item in calendar.get("items", ()):
+        if not isinstance(item, dict):
+            continue
+        for field in ("start", "end", "start_at", "end_at"):
+            raw = item.get(field)
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                moment = datetime.fromisoformat(raw)
+            except ValueError:
+                continue
+            if moment.tzinfo is None and now.tzinfo is not None:
+                moment = moment.replace(tzinfo=now.tzinfo)
+            if now < moment <= window_end:
+                if earliest is None or moment < earliest:
+                    earliest = moment
+    if earliest is None:
+        return None
+    return min(window_end, earliest + timedelta(seconds=CALENDAR_BOUNDARY_CUSHION_SECONDS))
+
+
 def _interest_level(received, characters, at):
     """Structural interest only: how much traffic arrived, never what it says."""
     if not received:
@@ -223,7 +261,7 @@ def _mood_instruction(*, enabled, axes, gate, reference, allowed, baseline, inte
 
 def state_profile(provider, *, max_output_tokens=1024, timeout_seconds=STATE_PROVIDER_TIMEOUT_SECONDS,
                   reasoning_policy="off"):
-    return ModelTaskProfile(KIND, Lane.BACKGROUND, provider, "保持原人格，维护自己的生活状态。",
+    return ModelTaskProfile(KIND, Lane.BACKGROUND, provider, BACKGROUND_ROLE_WORK_TASK_PROMPT,
                             max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
                             reasoning_policy=reasoning_policy)
 
@@ -668,9 +706,191 @@ class StateMaintenance:
                 self.app.notify()
         return True
 
+    def _life_lease_defer_until(self, context, now):
+        """Respect an active model-declared generic ``life_lease`` to avoid mid-activity churn."""
+        lease = read_active_life_lease(self.runtime, context, now=now)
+        if lease is None:
+            return None
+        # Allow an explicit newer dialogue stale transition (e.g. state_delta.needs_maintain=True)
+        # to wake maintenance if it was recorded strictly after the lease was issued.
+        stale = self._read_dialogue_stale(context)
+        if isinstance(stale, dict) and (stale.get("transition") or stale.get("forced")):
+            marked_at = str(stale.get("marked_at") or "")
+            lease_updated = str(lease.get("updated_at") or "")
+            if marked_at and lease_updated and marked_at > lease_updated:
+                return None
+        try:
+            locked_until = datetime.fromisoformat(str(lease["locked_until"]))
+        except (TypeError, ValueError, KeyError):
+            return None
+        if locked_until.tzinfo is None and now.tzinfo is not None:
+            locked_until = locked_until.replace(tzinfo=now.tzinfo)
+        return locked_until + timedelta(minutes=1) if locked_until > now else None
+
+    def _next_periodic_due(self, context, interval_minutes, now, *, calendar=None):
+        """Schedule the next periodic check at the nearest calendar boundary inside the interval."""
+        default_due = now + timedelta(minutes=interval_minutes)
+        cal = calendar if calendar is not None else self._calendar(context, now)
+        boundary_due = _next_calendar_boundary(cal, now=now, window_end=default_due)
+        return boundary_due if boundary_due is not None else default_due
+
+    @staticmethod
+    def _has_imminent_calendar_block(calendar, *, now, imminent_minutes):
+        """True when any calendar item is active now or starts/ends within ``imminent_minutes``."""
+        if not isinstance(calendar, dict):
+            return False
+        items = calendar.get("items")
+        if not isinstance(items, (list, tuple)) or not items:
+            return False
+        horizon_start = now - timedelta(minutes=5)
+        horizon_end = now + timedelta(minutes=max(0, int(imminent_minutes)))
+
+        def _parse_dt(raw):
+            if not isinstance(raw, str) or not raw:
+                return None
+            try:
+                parsed = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None and now.tzinfo is not None:
+                parsed = parsed.replace(tzinfo=now.tzinfo)
+            return parsed
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            start = _parse_dt(item.get("start") or item.get("start_at"))
+            end = _parse_dt(item.get("end") or item.get("end_at"))
+            if start is not None and end is not None and start <= now <= end:
+                return True
+            for boundary in (start, end):
+                if boundary is not None and horizon_start <= boundary <= horizon_end:
+                    return True
+        return False
+
+    def mark_calendar_changed(self, context, *, at=None, imminent_minutes=45):
+        """Wake state maintenance promptly when ``calendar.plan`` refines or updates an imminent block."""
+        if self.closed or self.app is None or self.tasks is None or context is None:
+            return False
+        now = normalize_utc(at, field="calendar change time") if at is not None else self.tasks.now()
+        schedule_key = role_schedule_key(context)
+        row = self.runtime.read_one(
+            "SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",
+            (schedule_key,),
+        )
+        if row is None or not row["enabled"] or self._is_manual_queued(row):
+            return False
+        if self._sleep_wake_at(context, now) is not None:
+            return False
+        if self._life_lease_defer_until(context, now) is not None:
+            return False
+        if imminent_minutes is not None:
+            try:
+                cal = self._calendar(context, now)
+            except Exception:
+                cal = None
+            if not self._has_imminent_calendar_block(cal, now=now, imminent_minutes=imminent_minutes):
+                return False
+        due_at = stamp(now + timedelta(seconds=60))
+        pulled_earlier = row["next_at"] > due_at
+        if pulled_earlier:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    """UPDATE role_state_schedules
+                       SET next_at = CASE WHEN next_at > ? THEN ? ELSE next_at END
+                       WHERE context_key = ? AND enabled = 1""",
+                    (due_at, due_at, schedule_key),
+                )
+            self._scan_after = None
+            self.app.notify()
+        return pulled_earlier
+
+    def mark_continuity_changed(self, context, *, at=None, reason="continuity_update",
+                                debounce_seconds=DIALOGUE_REFRESH_DEBOUNCE_SECONDS):
+        """Pull state maintenance forward after a cross-channel continuity event (e.g. lease release or Laya wakeup)."""
+        if self.closed or self.app is None or self.tasks is None or context is None:
+            return False
+        now = normalize_utc(at, field="continuity change time") if at is not None else self.tasks.now()
+        schedule_key = role_schedule_key(context)
+        row = self.runtime.read_one(
+            "SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",
+            (schedule_key,),
+        )
+        if row is None or not row["enabled"] or self._is_manual_queued(row):
+            return False
+        if self._sleep_wake_at(context, now) is not None:
+            return False
+        if reason != "life_lease_released" and self._life_lease_defer_until(context, now) is not None:
+            return False
+        due_at = stamp(now + timedelta(seconds=max(15, int(debounce_seconds))))
+        pulled_earlier = row["next_at"] > due_at
+        if pulled_earlier:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    """UPDATE role_state_schedules
+                       SET next_at = CASE WHEN next_at > ? THEN ? ELSE next_at END
+                       WHERE context_key = ? AND enabled = 1""",
+                    (due_at, due_at, schedule_key),
+                )
+            self._scan_after = None
+            self.app.notify()
+        return pulled_earlier
+
+    async def maybe_laya_semantic_wakeup(self, context, *, text="", at=None,
+                                         trailing_meta_enabled=True, engine=None):
+        """Optional non-blocking Laya JEV semantic wakeup when ``<pc_meta>`` is disabled.
+
+        Returns False immediately with ZERO calls whenever ``<pc_meta>`` is enabled.
+        All SQLite reads and writes are offloaded to a worker thread so the main
+        asyncio event loop is never blocked.
+        """
+        if trailing_meta_enabled or self.closed or self.app is None or self.tasks is None or context is None:
+            return False
+        cleaned = " ".join(str(text or "").split())[:240]
+        if not cleaned or is_trivial_phatic_dialogue(cleaned):
+            return False
+        now = normalize_utc(at, field="laya wakeup time") if at is not None else self.tasks.now()
+        from companion_v2.role_work.background_gate import (
+            BACKGROUND_GATE_ENGINE_AUTO_JEV,
+            normalize_gate_engine,
+            _run_jev_state_delta_gate,
+        )
+
+        def _prepare_wakeup_sync():
+            if self._sleep_wake_at(context, now) is not None or self._life_lease_defer_until(context, now) is not None:
+                return False, None
+            try:
+                settings, _ = self.service.settings(context)
+            except Exception:
+                settings = {}
+            resolved_engine = engine or settings.get("background_gate_engine")
+            if normalize_gate_engine(resolved_engine) != BACKGROUND_GATE_ENGINE_AUTO_JEV:
+                return False, None
+            try:
+                previous = self.service.read(context, at=now)
+            except Exception:
+                previous = None
+            return True, previous
+
+        should_invoke, previous = await asyncio.to_thread(_prepare_wakeup_sync)
+        if not should_invoke or self.closed:
+            return False
+        decision = await _run_jev_state_delta_gate(
+            self.app,
+            context,
+            request_id="laya-wakeup-" + digest([role_schedule_key(context), stamp(now), cleaned]),
+            dialogue_slice=({"speaker": "assistant", "at": stamp(now), "text": cleaned},),
+            previous=previous,
+        )
+        if decision.tier == "tier2_jev" and decision.choice == "yes" and not self.closed:
+            return await asyncio.to_thread(
+                self.mark_continuity_changed, context, at=now, reason="laya_semantic_wakeup",
+            )
+        return False
+
     def foreground_busy(self, context):
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context, at=self.tasks.now()):
+        if foreground_busy(self.runtime, context, at=self.tasks.now(), role_wide=True):
             return True
         return self.runtime.read_one("""SELECT 1 FROM conversation_flows f JOIN conversation_batches b USING(batch_id)
             WHERE f.state IN ('collecting','generating','delivering')
@@ -932,10 +1152,15 @@ class StateMaintenance:
                 WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
                 (stamp(until), row["context_key"], row["next_at"], row["revision"]))
 
-    def _claim_cycle(self, row, at, *, interval, periodic, review):
+    def _claim_cycle(self, row, at, *, interval, periodic, review, context=None):
         key = row["context_key"]
         match = (key, row["next_at"], row["revision"])
-        next_at = stamp(at + timedelta(minutes=interval)) if periodic else None
+        if periodic:
+            due = (self._next_periodic_due(context, interval, at)
+                   if context is not None else at + timedelta(minutes=interval))
+            next_at = stamp(due)
+        else:
+            next_at = None
         retry_at = stamp(at + timedelta(minutes=5)) if review is not None else None
         with self.runtime.transaction() as connection:
             if review is not None and review_appointment.read(self.runtime, key, connection=connection) != review:
@@ -983,7 +1208,8 @@ class StateMaintenance:
         worker.add_done_callback(lambda done: self.app.notify())
 
     def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
-                          sleep_execution=None, cycle_timeline=None, growth_refs=None):
+                          sleep_execution=None, cycle_timeline=None, growth_refs=None,
+                          active_life_lease=None, recent_self_utterances=None):
         if calendar is None:
             calendar = self._calendar(context, now)
         if activities is None:
@@ -1022,6 +1248,20 @@ class StateMaintenance:
              cycle_timeline.get("day"))
             if isinstance(cycle_timeline, dict) else None
         )
+        if active_life_lease is None:
+            active_life_lease = read_active_life_lease(self.runtime, context, now=now)
+        if recent_self_utterances is None:
+            recent_self_utterances = read_recent_self_utterances(self.runtime, context, now=now)
+        lease_node = (
+            (active_life_lease.get("activity"), active_life_lease.get("updated_at"),
+             active_life_lease.get("locked_until"))
+            if isinstance(active_life_lease, dict) else None
+        )
+        utterance_nodes = [
+            (item.get("at"), item.get("scope_kind"), item.get("text"))
+            for item in (recent_self_utterances or ())
+            if isinstance(item, dict)
+        ]
         return digest({
             "settings_token": token,
             "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
@@ -1030,6 +1270,8 @@ class StateMaintenance:
             "sleep": sleep_node,
             "cycle": cycle_node,
             "growth": growth_refs,
+            "life_lease": lease_node,
+            "self_utterances": utterance_nodes,
         })
 
     def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint):
@@ -1432,6 +1674,8 @@ class StateMaintenance:
         self.service.evidence.validate(context, sources)
         sleep_cfg = self.service.body_clock.sleep_settings(context)
         sleep_enabled = True if sleep_cfg is None else bool(sleep_cfg.get("sleep_enabled", False))
+        active_life_lease = read_active_life_lease(self.runtime, context, now=now)
+        recent_self_utterances = read_recent_self_utterances(self.runtime, context, now=now)
         return {"context": context, "instruction": instruction, "request_id": request_id, "at": now,
             "revision": record["revision"] if record else 0, "record_hash": digest(record), "record": record,
             "previous": previous,
@@ -1446,6 +1690,8 @@ class StateMaintenance:
             "simulation_history": maintenance_context.simulation_history(self.service, context, now),
             "recent_dialogue": recent_dialogue, "dialogue_start": dialogue_start,
             "dialogue_stale": None if intervention else self._read_dialogue_stale(context),
+            "active_life_lease": active_life_lease,
+            "recent_self_utterances": recent_self_utterances,
             "growth_refs": growth_refs, "skills_partial": skills_partial,
             "intervention": bool(intervention),
             "intervention_dialogue": intervention_dialogue,
@@ -1750,6 +1996,9 @@ class StateMaintenance:
             "sleep_profile": job["sleep_profile"], "sleep_schedule": job.get("sleep_schedule"),
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
+            **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
+            **({"recent_self_utterances": list(job["recent_self_utterances"])}
+               if job.get("recent_self_utterances") else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}
                if isinstance(job.get("dialogue_stale"), dict) and job["dialogue_stale"].get("state_delta") else {}),
@@ -1783,11 +2032,18 @@ class StateMaintenance:
         )
         pending_post_wake = self._pending_post_wake_effect(context, job["at"])
         round_guidance = _round_user_instruction(job, mood_round, post_wake_effect=pending_post_wake)
-        request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
-            job["instruction"], SealedForegroundContext(materials, (), ()),
+        stable_role_instruction, role_expression_suffix = split_background_role_instruction(job["instruction"])
+        full_user_instruction = "\n".join(filter(None, (
+            role_expression_suffix,
             static_instruction,
+            round_guidance,
+        )))
+        request = PromptRequest(BackgroundPromptTrigger(job["request_id"], context.actor.principal, context.scope, job["at"]),
+            stable_role_instruction, SealedForegroundContext(materials, (), ()),
+            BACKGROUND_ROLE_WORK_SYSTEM_INSTRUCTION,
             context.role_binding, output_format="role_state", response_format="json_object",
-            user_instruction=round_guidance)
+            user_instruction=full_user_instruction,
+            role_guard_instruction=job["instruction"])
         logger.debug("[CompanionV2][开发者追踪] 状态维护提示词 task=%s instruction=%r role_instruction=%r materials=%r",
                      run.task.task_id, request.instruction, request.role_instruction,
                      tuple(material.payload for material in request.context.materials))
@@ -1885,7 +2141,9 @@ class StateMaintenance:
                     context, job["settings"], job["token"], job["at"],
                     calendar=job["calendar"], activities=job["activities"],
                     sleep_execution=job["sleep_execution"],
-                    cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"])
+                    cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"],
+                    active_life_lease=job.get("active_life_lease"),
+                    recent_self_utterances=job.get("recent_self_utterances"))
                 committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
                 if type(committed_revision) is not int:
                     committed_revision = job["revision"] + 1
@@ -2165,6 +2423,8 @@ class StateMaintenance:
                     continue
                 deferred_until = self._sleep_wake_at(context, now)
                 if deferred_until is None and not self._is_manual_queued(row):
+                    deferred_until = self._life_lease_defer_until(context, now)
+                if deferred_until is None and not self._is_manual_queued(row):
                     deferred_until = self._dialogue_debounce_until(context, now)
                 if deferred_until is not None:
                     if periodic:
@@ -2175,15 +2435,16 @@ class StateMaintenance:
                 idle_reason = self._idle_skip_reason(context, settings, token, now) if review is None else None
                 if idle_reason is not None:
                     skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
+                    next_due = self._next_periodic_due(context, settings["maintenance_minutes"], now)
                     with self.runtime.transaction() as connection:
                         connection.execute("""UPDATE role_state_schedules
                             SET next_at = ?, result_json = ?
                             WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
-                            (stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                            (stamp(next_due),
                              encode(skipped), row["context_key"], row["next_at"], row["revision"]))
                     self.results[context.key] = skipped
-                    logger.debug("[CompanionV2] 状态维护无变化跳过模型调用 schedule=%s reason=%s",
-                                 row["context_key"][:12], idle_reason)
+                    logger.debug("[CompanionV2] 状态维护无变化跳过模型调用 schedule=%s reason=%s next_at=%s",
+                                 row["context_key"][:12], idle_reason, stamp(next_due))
                     continue
                 stage = "budget"
                 deferred = self.gateway.ledger.background_deferral(context, KIND, at=now)
@@ -2198,7 +2459,7 @@ class StateMaintenance:
                     continue
                 self._budget_checks.pop(context.key, None)
                 claim = self._claim_cycle(row, now, interval=settings["maintenance_minutes"],
-                                          periodic=periodic, review=review)
+                                          periodic=periodic, review=review, context=context)
                 if claim is None:
                     continue
                 self._launch_cycle(context, instruction, row, claim, review)

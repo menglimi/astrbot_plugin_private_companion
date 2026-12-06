@@ -108,6 +108,7 @@ from .astrbot_host.core_reply_forwards import (
 from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
     inject_core_reply_perception_context, inject_core_reply_perception_policy,
+    prefetch_core_reply_perception_io,
 )
 from .astrbot_host.relationship_authority_bridge import attach_v2_relationship_authority_async
 from .astrbot_host.native_extensions.host_events import (
@@ -2805,38 +2806,71 @@ class PrivateCompanionV2StagingPlugin(Star):
             inject_core_reply_forwards(event, req, prepared=prepared)
         mark_core_reply_inflight(event)
         application = getattr(getattr(self.staging, "session", None), "application", None)
-        try:
-            await attach_v2_relationship_authority_async(
-                event, req, prepared, application=application, now=self.staging.now, cache=state)
-        except Exception as error:
-            logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
-                           type(error).__name__)
+        native_context = getattr(self.staging, "context", None)
         if internal_report:
-            try:
-                await inject_core_reply_perception_context(
-                    event, req, native_context=getattr(self.staging, "context", None),
-                    application=application)
-            except Exception as error:
-                logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
+            async def _run_rel():
+                try:
+                    await attach_v2_relationship_authority_async(
+                        event, req, prepared, application=application, now=self.staging.now, cache=state)
+                except Exception as error:
+                    logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
+                                   type(error).__name__)
+
+            async def _run_internal_perc():
+                try:
+                    await inject_core_reply_perception_context(
+                        event, req, native_context=native_context, application=application)
+                except Exception as error:
+                    logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
+
+            await asyncio.gather(_run_rel(), _run_internal_perc())
             return
+
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         self._observe_core_phase(prepared, "running")
         classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
-        if application is not None:
+
+        async def _step_relationship():
+            try:
+                await attach_v2_relationship_authority_async(
+                    event, req, prepared, application=application, now=self.staging.now, cache=state)
+            except Exception as error:
+                logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
+                               type(error).__name__)
+
+        async def _step_tools():
+            if application is None:
+                return
             try:
                 with measure_core_preparation(event, "tool_injection", now=self.staging.now):
                     await inject_core_reply_tools_async(event, req, application=application)
             except Exception as error:
                 logger.warning("[CompanionV2] V2 工具暂不可用，保留 AstrBot 核心工具 error_type=%s",
                                type(error).__name__)
+
+        async def _step_cadence():
+            try:
+                with measure_core_preparation(event, "passive_cadence", now=self.staging.now):
+                    await prepare_core_reply_passive_cadence(
+                        event, req, application=application, now=self.staging.now)
+            except Exception as error:
+                logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
+                               type(error).__name__)
+
+        async def _step_prefetch_perception():
+            try:
+                return await prefetch_core_reply_perception_io(
+                    event, req, native_context=native_context, application=application)
+            except Exception:
+                return None
+
+        _, _, _, prefetched_perception = await asyncio.gather(
+            _step_relationship(),
+            _step_tools(),
+            _step_cadence(),
+            _step_prefetch_perception(),
+        )
         prepare_native_host_request(self.staging, event, req)
-        try:
-            with measure_core_preparation(event, "passive_cadence", now=self.staging.now):
-                await prepare_core_reply_passive_cadence(
-                    event, req, application=application, now=self.staging.now)
-        except Exception as error:
-            logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
-                           type(error).__name__)
         inject_core_turn_notes(event, req)
         inject_functional_command_instruction(
             event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,
@@ -2847,8 +2881,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             with measure_core_preparation(event, "perception_injection", now=self.staging.now):
                 await inject_core_reply_perception_context(
-                    event, req, native_context=getattr(self.staging, "context", None),
-                    application=application)
+                    event, req, native_context=native_context,
+                    application=application, prefetched=prefetched_perception)
         except Exception as error:
             logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                            type(error).__name__)
@@ -3697,6 +3731,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     prepared_pre["trailing_meta"] = trailing_meta.to_dict()
                     if trailing_meta.room_hint is not None:
                         prepared_pre["room_hint"] = dict(trailing_meta.room_hint)
+                    if trailing_meta.life_lease is not None:
+                        prepared_pre["life_lease"] = dict(trailing_meta.life_lease)
             # Strip invisible tags before reaction/voice/history observers run so
             # extract_reply_intent cannot swallow them before capture and no tag
             # ever leaks into voice capture, native history, or observer.output.
