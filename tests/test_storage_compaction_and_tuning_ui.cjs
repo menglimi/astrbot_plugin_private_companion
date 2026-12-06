@@ -419,13 +419,12 @@ test("tuning page renders 5 profiles, sparse overrides, switch prompt, clamp not
   assert.equal(saveCall[2].profile, "compat");
   assert.equal(JSON.stringify(saveCall[2].overrides), "{}");
 
-  // Lite page toggle saves cleanly
+  // Client-side 3D cottage render toggle works immediately without any backend POST or plugin reload
+  const postCountBefore = calls.filter(c => c[0] === "POST").length;
   handlers.click({target: fakeButton({"data-tuning-lite-toggle": ""})});
-  await new Promise(resolve => setTimeout(resolve, 10));
-  const liteCall = calls.find(c => c[0] === "POST" && c[2].action === "lite_page");
-  assert.ok(liteCall);
-  assert.equal(liteCall[2].lite_page_enabled, true);
-  assert.match(root.innerHTML, /请重载插件后生效/);
+  assert.equal(calls.filter(c => c[0] === "POST").length, postCountBefore);
+  assert.match(root.innerHTML, /关闭 3D 小屋场景渲染（仅保留轻量文字入口）/);
+  assert.match(root.innerHTML, /无需重载插件/);
 });
 
 test("global search engine indexes DB compaction, 5-tier profiles, and tuning fields", () => {

@@ -463,8 +463,7 @@ class PerformancePlan:
     def override_count(self) -> int:
         return len(self.overrides)
 
-    def to_payload(self, *, lite_page_enabled: bool = False, lite_page_effective: bool | None = None) -> dict[str, Any]:
-        effective_lite = bool(lite_page_enabled if lite_page_effective is None else lite_page_effective)
+    def to_payload(self) -> dict[str, Any]:
         selected_meta = PROFILE_META_BY_ID[self.selected_profile]
         resolved_meta = PROFILE_META_BY_ID[self.resolved_profile]
         baselines = {
@@ -486,11 +485,6 @@ class PerformancePlan:
             "profiles": [item.to_dict() for item in PROFILE_CATALOG],
             "groups": [item.to_dict() for item in TUNING_GROUPS],
             "fields": [spec.to_dict() for spec in TUNING_FIELDS],
-            "lite_page": {
-                "saved_enabled": bool(lite_page_enabled),
-                "effective_enabled": effective_lite,
-                "reload_required": bool(lite_page_enabled) != effective_lite,
-            },
         }
 
 

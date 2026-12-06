@@ -621,7 +621,7 @@ const probes = [
   { q: "指定主站", expectField: "quota_awareness_primary_station" },
   { q: "主站", expectField: "quota_awareness_primary_station" },
   { q: "zhuzhan", expectField: "quota_awareness_primary_station" },
-  { q: "极简", expectField: "performance.enabled" },
+  { q: "极简", expectField: "performance_tuning_profile" },
   { q: "NewAPI 地址", expectField: "service_balance.url" },
   { q: "余额管理令牌", expectField: "service_balance.api_key" },
   { q: "余额脚本", expectField: "service_balance.advanced_script" },

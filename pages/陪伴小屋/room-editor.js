@@ -78,7 +78,7 @@ function loadRoomEditorEngine() {
   if (window.PrivateCompanionHomeRoom3D) return Promise.resolve();
   if (roomEngineLoad) return roomEngineLoad;
   // Use the published URL, including the host's asset token and cache version.
-  const source = document.getElementById('companion-full-assets')?.content.querySelector('script[data-voxel-engine]')?.src;
+  const source = document.querySelector('script[data-voxel-engine]')?.src;
   if (!source) return Promise.reject(new Error('房间布置资源尚未发布'));
   roomEngineLoad = new Promise((resolve, reject) => {
     const script = document.createElement('script');

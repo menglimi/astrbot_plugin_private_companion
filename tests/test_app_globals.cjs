@@ -52,14 +52,7 @@ function pageScripts(html = INDEX) {
     .filter(name => !name.startsWith("assets/"));
 }
 
-/* 完整资源模板的范围。模板里的脚本由 performance-gate.js 按原顺序克隆激活，
-   所以模板内的文档顺序就是真实的执行顺序。 */
-function fullAssetTemplate() {
-  const start = INDEX.indexOf('<template id="companion-full-assets">');
-  const end = INDEX.indexOf("</template>", start);
-  assert.ok(start > 0 && end > start, "缺少 companion-full-assets 模板");
-  return INDEX.slice(start, end);
-}
+/* index.html 直接按文档顺序加载全部样式与脚本，不再经过惰性 template 门控。 */
 
 test("决策页模块在 modules-ready 之前落地，由 app.js 的重绘挂上", () => {
   const context = loadApp();
@@ -85,9 +78,9 @@ test("决策页模块在 modules-ready 之前落地，由 app.js 的重绘挂上
     "app.js 必须早于页面模块（外壳先画、模块后补），顺序被改回去时这条会提示架构方向变了");
   assert.ok(scripts.indexOf("decision-page.js") < scripts.indexOf("module-ready.js"),
     "module-ready.js 必须晚于 decision-page.js：事件早发，app.js 的重绘会拿不到决策页模块");
-  const inert = pageScripts(fullAssetTemplate());
-  assert.strictEqual(inert[inert.length - 1], "module-ready.js",
-    "module-ready.js 必须是完整资源模板里的最后一个脚本，否则它之后落地的模块永远等不到重绘");
+  const pageModules = scripts.filter(name => !name.startsWith("workspace-bundles/"));
+  assert.strictEqual(pageModules[pageModules.length - 1], "module-ready.js",
+    "module-ready.js 必须是 index.html 里的最后一个页面模块脚本，否则它之后落地的模块永远等不到重绘");
 
   /* app.js 侧的两半：挂载走惰性 ?.，补挂走 modules-ready 重绘。删掉任一半，
      决策页在首屏就只剩骨架，而 node --check 依然通得过。 */

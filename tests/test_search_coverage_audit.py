@@ -39,10 +39,10 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
-        self.assertEqual(len(catalog["plugin_config"]), 120)
+        self.assertEqual(len(catalog["plugin_config"]), 119)
 
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
-        self.assertIs(by_path["performance.enabled"]["current_value"], True)
+        self.assertNotIn("performance.enabled", by_path)
         self.assertIs(by_path["storage.auto_backup_enabled"]["current_value"], True)
         self.assertIs(by_path["model.fallback_on_refusal"]["current_value"], True)
         self.assertIs(by_path["model.streaming"]["current_value"], False)
@@ -72,15 +72,15 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 42})
+        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 45})
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
-        self.assertEqual(result["conf_schema_visible_count"], 120)
+        self.assertEqual(result["conf_schema_visible_count"], 119)
         self.assertGreaterEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 277)
+        self.assertEqual(result["frontend"]["native_extension_fields"], 280)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
         self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
@@ -126,7 +126,7 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["plugin_config"]), 120)
+        self.assertEqual(len(data["plugin_config"]), 119)
         self.assertEqual(len(data["native_extensions"]), 4)
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
 

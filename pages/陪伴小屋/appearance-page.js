@@ -106,7 +106,7 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
+             liteRoom3D: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
   /* 读当前外观。product 还没就绪时（宿主注入比页面脚本晚）用默认值，
@@ -121,6 +121,11 @@ window.CompanionAppearancePage = (() => {
       motion: current.motion || next.motion });
     if (api && typeof api.followLight === "function") next.followLight = !!api.followLight();
     next.largeText = !!window.CompanionDisplayPreferences?.largeText?.();
+    next.liteRoom3D = !!(
+      typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
+        ? window.CompanionDisplayPreferences.liteRoom3D()
+        : (typeof document !== "undefined" && document.documentElement?.dataset?.performanceMode === "lite")
+    );
     next.systemReduced = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     const hintState = window.CompanionMemoryCompanionHint?.current?.();
     if (hintState && typeof hintState.hint_dismissed === "boolean") {
@@ -200,6 +205,11 @@ window.CompanionAppearancePage = (() => {
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
           aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></span>
+      </label>
+      <label class="ap-switch-row">
+        <span><b>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</b><small>仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。</small></span>
+        <span class="ap-switch${state.liteRoom3D ? " on" : ""}" role="switch" tabindex="0"
+          aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></span>
       </label>
       <div class="ap-switch-row static">
         <span><b>尊重系统减少动态效果</b><small>与动效设置取更严格的一项。</small></span>
@@ -429,6 +439,21 @@ window.CompanionAppearancePage = (() => {
       refreshSummary();
       return;
     }
+    const lite3dSwitch = target.closest("[data-ap-lite-3d]");
+    if (lite3dSwitch) {
+      const next = !state.liteRoom3D;
+      if (typeof window.CompanionDisplayPreferences?.setLiteRoom3D === "function") {
+        state.liteRoom3D = !!window.CompanionDisplayPreferences.setLiteRoom3D(next);
+      } else {
+        state.liteRoom3D = next;
+        if (typeof document !== "undefined" && document.documentElement?.dataset) {
+          if (next) document.documentElement.dataset.performanceMode = "lite";
+          else delete document.documentElement.dataset.performanceMode;
+        }
+      }
+      setSwitch(lite3dSwitch, state.liteRoom3D);
+      return;
+    }
     const hintSwitch = target.closest("[data-ap-hint]");
     if (hintSwitch && hintSwitch.dataset.apHint === "memoryCompanion") {
       const nextDismissed = !state.memoryCompanionHintDismissed;
@@ -463,7 +488,7 @@ window.CompanionAppearancePage = (() => {
 
   function onKeydown(event) {
     if (event.key !== " " && event.key !== "Enter") return;
-    const switcher = event.target.closest?.("[data-ap-follow],[data-ap-large],[data-ap-hint]");
+    const switcher = event.target.closest?.("[data-ap-follow],[data-ap-large],[data-ap-lite-3d],[data-ap-hint]");
     if (!switcher) return;
     event.preventDefault();
     switcher.click();

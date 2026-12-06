@@ -303,7 +303,7 @@
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
     ["现实触及", "叫醒", "闹钟", "reality"],
     ["群聊", "插话", "复读", "接话", "旁听", "话题线", "interjection"],
-    ["性能模式", "极简", "极简模式", "极简网页", "极简网页模式", "低配", "低配机", "低配设备", "省内存", "精简模式", "轻量模式", "性能调优", "性能档位", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
+    ["性能调优", "性能档位", "关闭 3D", "关闭3D", "3D 小屋", "轻量模式", "轻量文字入口", "低配", "低配机", "低配设备", "省内存", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
     ["分段", "拆句", "多条发送", "segmentation", "segment"],
     ["表情", "表情包", "贴纸", "reaction", "emoji"],
     ["联网", "搜索服务", "网页搜索", "deepseek"],
@@ -1114,7 +1114,7 @@
       };
     }
     if (section === "performance") {
-      return { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-lite-card]" };
+      return { next: "manage", tab: "data", subtab: "tuning", root: "#tuningWorkspace", selector: "[data-tuning-profiles]" };
     }
     if (section === "multi_host" || section === "staging" || section === "target") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#binding-editor-heading" } };
@@ -1970,7 +1970,6 @@
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
     const PLUGIN_CONFIG_EXTRA_ALIASES = {
-      "performance.enabled": ["极简", "极简模式", "极简网页", "极简网页模式", "低配设备", "低配模式"],
       "service_balance.url": ["NewAPI 地址", "余额接口地址", "余额服务地址", "NewAPI"],
       "service_balance.api_key": ["余额令牌", "余额管理令牌", "NewAPI 令牌", "NewAPI API Key"],
       "service_balance.advanced_enabled": ["高级余额模式", "余额高级模式", "自定义余额脚本模式"],

@@ -31,7 +31,7 @@
 | 当前版本 | `7.5.3`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
-| 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持低配设备开启「性能模式」切换为轻量状态页） |
+| 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
 | 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Game`、`Live` 七项能力随包内置 |
 | 开发者 | `menglimi` |
@@ -133,12 +133,12 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - 使用官方发布的完整交付包 ZIP 在 AstrBot WebUI 中选择「从本地上传」安装。
 - 手动安装时，将完整插件目录放入 AstrBot 插件目录，并确保目录名为 `astrbot_plugin_private_companion`（例如 `C:\Users\<用户名>\.astrbot\data\plugins\astrbot_plugin_private_companion`）。
 
-#### 性能模式（低配置或远程访问设备）
+#### 低配浏览与性能调优
 
-如果运行设备配置较低，或通过远程网络打开扩展页感到卡顿，可在 AstrBot 官方插件配置页顶部开启 **「性能模式」** 并重载插件：
+如果浏览器设备配置较低或远程访问首页 3D 小屋感到卡顿，可在陪伴小屋「资料与维护 → 性能调优」或「外观与设置」中随时开启 **「关闭 3D 小屋场景渲染（仅保留轻量文字入口）」**：
 
-- 开启后，「陪伴小屋」只展示轻量状态页，不再请求 3D 体素包、整套样式和工作区脚本，同时跳过小屋管理接口注册。
-- 聊天陪伴、长期记忆与已配置的主动功能均在后台照常运行；需要修改高级配置时，关闭该开关并重载即可恢复完整小屋。
+- 切换仅作用于当前浏览器渲染，立即生效、随时可一键恢复，无需重载插件。
+- 所有设置页、工作区与管理接口保持完整可用；数据库与运行期并发参数亦可在「性能调优」中按本机硬件一键选择档位并热生效。
 
 ---
 
@@ -583,7 +583,7 @@ pages/陪伴小屋/                 唯一公开 Dashboard 页面规范源（3D 
 tools/                          页面同步、运行目录同步、交付包构建与宿主验证脚本
 tests/ & fixtures/              自动化回归测试与合成夹具
 docs/                           工程合同、核心回复路径设计与开发者排障文档
-_conf_schema.json               AstrBot 官方插件配置 Schema（含性能模式与存储设置）
+_conf_schema.json               AstrBot 官方插件配置 Schema（含性能调优与存储设置）
 metadata.yaml                   插件元数据与版本声明
 ```
 
