@@ -672,12 +672,14 @@ def _slim_signature_dict(sig):
     return sig
 
 
-def slim_observation_record(record):
+def slim_observation_record(record, *, trim_aged_details: bool = False):
     """Return a slimmed copy of one core-reply telemetry record with zero metric loss.
 
-    Never touches conversation history or token/cache/latency counters; only strips
-    redundant large hash arrays (e.g. legacy 256-entry ``context_hashes`` blobs that
-    caused ``record_json`` to bloat to 38 KB–1.8 MB per row).
+    Never touches conversation history or token/cache/latency counters; always strips
+    redundant large hash arrays (``context_hashes``). When ``trim_aged_details=True``
+    (for oversized or aged live telemetry rows), also compacts verbose per-turn
+    ``offered_tools``, ``materials``, and ``preparation_steps`` lists while keeping
+    100% of token usage, cache diagnostics, latencies, and record schema validity.
     """
     if type(record) is not dict:
         return record
@@ -704,6 +706,12 @@ def slim_observation_record(record):
         if req_changed:
             out["requests"] = new_requests
             changed = True
+    if trim_aged_details:
+        for list_field in ("offered_tools", "materials", "preparation_steps"):
+            val = out.get(list_field)
+            if isinstance(val, list) and val:
+                out[list_field] = []
+                changed = True
     return out if changed else record
 
 

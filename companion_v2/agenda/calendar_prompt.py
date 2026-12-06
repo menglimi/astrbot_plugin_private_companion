@@ -39,7 +39,7 @@ def continuous_schedule_projection(calendar):
     return {"items": plans, "partial": partial}
 
 
-def orchestrated_schedule_instruction(projection):
+def orchestrated_schedule_instruction(projection, *, include_items=True):
     """Render the narrow current/next window used by orchestrated schedules.
 
     The orchestrated planner keeps the full day in the calendar page; the chat
@@ -51,34 +51,40 @@ def orchestrated_schedule_instruction(projection):
     plans = [item for item in items if type(item) is dict
              and set(item) == {"title", "start", "end", "detail"}]
     partial = bool(projection.get("partial")) if type(projection) is dict else False
+    partial_note = "（材料可能不完整；未列出的安排不能据此视为不存在。）" if partial else ""
+    if not include_items:
+        return "\n" + ORCHESTRATED_SCHEDULE_RULES + partial_note
     rows = json.dumps(plans[:MAX_ITEMS], ensure_ascii=False, separators=(",", ":"))
     return (
         "\n" + ORCHESTRATED_SCHEDULE_RULES
         + f"\n当前窄窗口内已接受的角色计划：{rows}"
-        + ("（材料可能不完整；未列出的安排不能据此视为不存在。）" if partial else "")
+        + partial_note
     )
 
 
-def continuous_schedule_instruction(projection):
+def continuous_schedule_instruction(projection, *, include_items=True):
     """Render the already bounded and source-checked schedule projection."""
     items = projection.get("items", ()) if type(projection) is dict else ()
     plans = [item for item in items if type(item) is dict
              and set(item) == {"title", "start", "end", "detail"}]
     partial = bool(projection.get("partial")) if type(projection) is dict else False
+    partial_note = "（材料可能不完整；未列出的安排不能据此视为不存在。）" if partial else ""
+    if not include_items:
+        return "\n" + CONTINUOUS_SCHEDULE_RULES + partial_note
     rows = json.dumps(plans[:MAX_ITEMS], ensure_ascii=False, separators=(",", ":"))
     return (
         "\n" + CONTINUOUS_SCHEDULE_RULES
         + f"\n接下来 24 小时内已接受的角色计划：{rows}"
-        + ("（材料可能不完整；未列出的安排不能据此视为不存在。）" if partial else "")
+        + partial_note
     )
 
 
-def schedule_instruction(projection):
+def schedule_instruction(projection, *, include_items=True):
     """Pick the wording that matches the sealed schedule mode."""
     if type(projection) is not dict:
         return ""
     mode = projection.get("schedule_simulation_mode")
     calendar = projection.get("calendar", {})
     if mode == "continuous":
-        return continuous_schedule_instruction(calendar)
-    return orchestrated_schedule_instruction(calendar)
+        return continuous_schedule_instruction(calendar, include_items=include_items)
+    return orchestrated_schedule_instruction(calendar, include_items=include_items)

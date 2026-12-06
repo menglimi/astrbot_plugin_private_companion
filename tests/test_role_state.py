@@ -436,7 +436,7 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope.original.role_instruction, "原角色人格提示")
         self.assertEqual(envelope.original.output_format, "role_state")
         self.assertEqual(envelope.original.response_format, "json_object")
-        self.assertIn("不能根据时间经过", envelope.original.instruction)
+        self.assertIn("不能根据时间经过", envelope.original.user_instruction)
         replay = await app.state_maintenance.run(context, "原角色人格提示", "manual")
         self.assertTrue(replay["replayed"])
         self.assertEqual(len(self.called), 1)
@@ -857,7 +857,7 @@ class StateSkillMaterialTests(StateMaintenanceTests):
         self.assertFalse(partial)
 
     def instruction_of(self, envelope):
-        return envelope.original.instruction
+        return envelope.original.instruction + "\n" + envelope.original.user_instruction
 
     def growth_materials(self, envelope):
         return [item for item in envelope.original.context.materials

@@ -38,6 +38,8 @@ from companion_v2.storage.runtime import table_exists
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
 
 DEFAULT_TELEMETRY_TTL_DAYS = 14
+DEFAULT_LIVE_DETAIL_TRIM_DAYS = 3
+DEFAULT_MAX_LIVE_RECORD_BYTES = 8192
 DEFAULT_SAMPLE_PENDING_TTL_DAYS = 30
 DEFAULT_LEGACY_EXPRESSION_STAGE_KEEP = 500
 ARCHIVE_FILENAME = "telemetry-archive.sqlite3"
@@ -599,12 +601,17 @@ def slim_live_core_observations(
     *,
     min_bytes: int = 4096,
     batch_size: int = 256,
-    vacuum_pages: int = 256,
+    vacuum_pages: int = 512,
+    now: datetime | None = None,
+    detail_trim_days: int | None = DEFAULT_LIVE_DETAIL_TRIM_DAYS,
+    max_record_bytes: int = DEFAULT_MAX_LIVE_RECORD_BYTES,
 ) -> dict[str, int]:
     """Safely slim oversized ``astrbot_core_reply_observations.record_json`` payloads in place.
 
     Preserves 100% of token usage, cache diagnostics, latencies, and never touches any
-    conversation history table. Reclaims freed SQLite pages via bounded incremental vacuum.
+    conversation history table. For rows older than ``detail_trim_days`` or larger than
+    ``max_record_bytes``, also compacts verbose per-turn detail lists. Reclaims freed
+    SQLite pages via bounded ``incremental_vacuum(vacuum_pages)``.
     """
     from companion_v2.model_gateway.core_observations import slim_observation_record
 
@@ -613,10 +620,15 @@ def slim_live_core_observations(
         return stats
     chunk = max(16, min(500, int(batch_size)))
     threshold = max(256, int(min_bytes))
+    max_bytes = max(threshold, int(max_record_bytes)) if max_record_bytes else 0
+    detail_cutoff_iso: str | None = None
+    if detail_trim_days is not None and int(detail_trim_days) >= 0:
+        now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        detail_cutoff_iso = (now_utc - timedelta(days=int(detail_trim_days))).isoformat()
     last_rowid = 0
     while True:
         rows = runtime.read_all(
-            f"""SELECT rowid, turn_id, revision, record_json
+            f"""SELECT rowid, turn_id, revision, received_at, record_json
                 FROM {CORE_OBS_TABLE}
                 WHERE rowid > ? AND length(record_json) >= ?
                 ORDER BY rowid ASC LIMIT ?""",
@@ -633,13 +645,19 @@ def slim_live_core_observations(
                 parsed = json.loads(raw_json)
             except (TypeError, ValueError):
                 continue
-            slimmed = slim_observation_record(parsed)
+            raw_size = len(raw_json.encode("utf-8"))
+            received_at = str(row["received_at"] or "")
+            trim_details = bool(
+                (max_bytes and raw_size >= max_bytes)
+                or (detail_cutoff_iso is not None and received_at and received_at < detail_cutoff_iso)
+            )
+            slimmed = slim_observation_record(parsed, trim_aged_details=trim_details)
             if slimmed is parsed:
                 continue
             encoded = encode(slimmed)
             if len(encoded) < len(raw_json):
                 updates.append((encoded, row["turn_id"], int(row["revision"] or 0)))
-                stats["bytes_reclaimed"] += len(raw_json.encode("utf-8")) - len(encoded.encode("utf-8"))
+                stats["bytes_reclaimed"] += raw_size - len(encoded.encode("utf-8"))
         if updates:
             with runtime.transaction() as connection:
                 for encoded, turn_id, rev in updates:
@@ -830,7 +848,12 @@ def archive_cold_telemetry(
                 stats["core_bytes_reclaimed_estimate"] += sum(item["raw_bytes"] for item in live_items)
 
     stats["core_rollup_days_updated"] = len(updated_rollup_keys)
-    slim_stats = slim_live_core_observations(runtime, batch_size=chunk)
+    slim_stats = slim_live_core_observations(
+        runtime,
+        batch_size=chunk,
+        now=now_utc,
+        detail_trim_days=min(DEFAULT_LIVE_DETAIL_TRIM_DAYS, effective_ttl),
+    )
     stats["live_core_rows_slimmed"] = slim_stats["rows_slimmed"]
     stats["live_core_bytes_reclaimed"] = slim_stats["bytes_reclaimed"]
 

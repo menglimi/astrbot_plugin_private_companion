@@ -26,6 +26,7 @@ from companion_v2.model_gateway.media_budget import (
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall
 from companion_v2.model_gateway.perception import capability_instruction
 from companion_v2.model_gateway.prompt_composer import compose_prompt
+from companion_v2.role_work.background_prefix import BACKGROUND_ROLE_WORK_OUTPUT_NOTE
 from companion_v2.conversation.media.animation import PromptAnimation
 from companion_v2.conversation.media.generated import OWNER as GENERATED_IMAGE_OWNER, _GeneratedPromptImage
 from companion_v2.conversation.media.reply import ImageReplyDraft, INSTRUCTION as REPLY_IMAGE_INSTRUCTION
@@ -57,8 +58,8 @@ REPLY_CONTRACT = (
 )
 
 BACKGROUND_OUTPUT_NOTES = {
-    "role_state": "本轮是后台状态维护。只输出包含 energy、hunger、health、sleep、busy、mood、location、cycle、presence、online_mode、conditions 的完整 JSON 对象。可以选填 review_after_minutes（整数或 null）。字段类型遵循本轮状态协议，不写聊天回复。",
-    "calendar_planning": "本轮是后台日程规划。仅输出本轮模式要求的 JSON 对象：daily/horizon 使用 items，refine 使用 detail，intervention 使用 changes；不写聊天回复或额外说明。",
+    "role_state": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
+    "calendar_planning": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
     "role_self_review": (
         "本轮是后台自我复盘。只输出一个 JSON 对象，顶层只允许 summary 和 guidance 两个字段："
         "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条必须且只能包含 "
