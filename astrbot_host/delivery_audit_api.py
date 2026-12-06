@@ -24,9 +24,10 @@ from .management_identity import current_request_username, require_controller_ma
 logger = logging.getLogger(__name__)
 
 PREFIX = "/astrbot_plugin_private_companion/delivery-audit"
-VALID_STATUSES = frozenset({"all", "sent", "skipped", "failed", "queued"})
+VALID_STATUSES = frozenset({"all", "sent", "skipped", "failed", "queued", "unknown"})
 VALID_KINDS = frozenset({"all", "inbound", "outbound", "proactive", "background"})
 MAX_LIMIT = 500
+RECENT_ROWS_PER_SOURCE = 1500
 
 # Bounded subquery query: cap recent turns first before LEFT JOINing sends so
 # large production SQLite databases avoid full-table join + group scans.
@@ -97,13 +98,15 @@ def _normalize_native_turn_status(generation_state: str, has_send: bool) -> tupl
 def _normalize_background_status(state: str, reason: str) -> tuple[str, str]:
     norm = (state or "").strip().lower()
     clean_reason = str(reason or "").strip()
-    if norm in ("delivered", "accepted"):
+    if norm == "delivered":
         return "sent", clean_reason or norm
     if norm == "cancelled":
         return "skipped", clean_reason or "cancelled"
-    if norm in ("failed", "unknown"):
+    if norm == "failed":
         return "failed", clean_reason or norm
-    if norm in ("pending", "dispatched"):
+    if norm == "unknown":
+        return "unknown", clean_reason or norm
+    if norm in ("pending", "dispatched", "accepted"):
         return "queued", clean_reason or norm
     return "queued", clean_reason or norm or "unknown"
 
@@ -154,13 +157,14 @@ def query_delivery_audit(
                 "skipped": 0,
                 "failed": 0,
                 "queued": 0,
+                "unknown": 0,
                 "avg_latency_ms": None,
                 "p95_latency_ms": None,
             },
         }
 
     records: list[dict[str, Any]] = []
-    fetch_cap = min(max(limit + offset + 200, 400), 1500)
+    fetch_cap = RECENT_ROWS_PER_SOURCE
 
     # 1. Native conversation turns (+ optional send timestamp via pre-bounded subquery)
     if _table_exists(runtime, "conversation_native_turns"):
@@ -206,7 +210,7 @@ def query_delivery_audit(
     if _table_exists(runtime, "background_deliveries"):
         rows = runtime.read_all(
             """SELECT delivery_id, owner, origin_key, request_json, state,
-                      dispatched_at, delivered_at, reason, platform_ref, receipt_ref
+                      dispatched_at, delivered_at, reason
                FROM background_deliveries
                ORDER BY COALESCE(delivered_at, dispatched_at, '') DESC, rowid DESC
                LIMIT ?""",
@@ -233,7 +237,6 @@ def query_delivery_audit(
                 "raw_state": str(row["state"] or ""),
                 "reason_code": reason_code,
                 "latency_ms": latency_ms,
-                "platform_ref": str(row["platform_ref"] or ""),
             })
 
     # 3. Suppressed / skipped inbound attempts
@@ -263,7 +266,7 @@ def query_delivery_audit(
                 "status": "failed" if is_failure else "skipped",
                 "raw_state": "no_reply",
                 "reason_code": reason_code,
-                "latency_ms": 0,
+                "latency_ms": None,
             })
 
     # Sort newest first deterministically
@@ -305,7 +308,7 @@ def query_delivery_audit(
                 continue
         filtered.append(item)
 
-    counts = {"sent": 0, "skipped": 0, "failed": 0, "queued": 0}
+    counts = {"sent": 0, "skipped": 0, "failed": 0, "queued": 0, "unknown": 0}
     latencies: list[int] = []
     for item in filtered:
         st = item["status"]
@@ -352,28 +355,24 @@ class DeliveryAuditWebAPI:
         ]
 
     def _require_operator_sync(self, username: Any) -> str:
-        require_controller_management_operator(self.controller, username)
-        if getattr(self.controller, "_terminated", False):
+        runtime = getattr(self.controller, "runtime", None)
+        require_controller_management_operator(self.controller, username, require_runtime=True)
+        if self.controller.runtime is not runtime or getattr(self.controller, "_terminated", False):
             raise TaskError("staging_host_terminated", "plugin is stopped")
-        return str(username or "").strip()
+        return runtime
 
-    async def _require_operator(self) -> str:
+    async def _require_operator(self):
         username = current_request_username(request)
         return await asyncio.to_thread(self._require_operator_sync, username)
 
-    def _runtime(self):
-        controller = self.controller
-        if getattr(controller, "_terminated", False):
-            raise TaskError("staging_host_terminated", "plugin is stopped")
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-            runtime = getattr(getattr(session, "application", None), "runtime", None)
-        return runtime
+    @staticmethod
+    def _read_snapshot(runtime, **filters):
+        with runtime.read_snapshot():
+            return query_delivery_audit(runtime, **filters)
 
     async def timeline(self):
         try:
-            await self._require_operator()
+            runtime = await self._require_operator()
             q = request.query
             scope = str(q.get("scope") or "all").strip()
             kind = str(q.get("kind") or "all").strip().lower()
@@ -385,9 +384,8 @@ class DeliveryAuditWebAPI:
                 raise ValueError("invalid kind filter")
             if status not in VALID_STATUSES:
                 raise ValueError("invalid status filter")
-            runtime = self._runtime()
             data = await asyncio.to_thread(
-                query_delivery_audit,
+                self._read_snapshot,
                 runtime,
                 scope=scope,
                 kind=kind,

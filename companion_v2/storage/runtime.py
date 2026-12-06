@@ -578,6 +578,29 @@ class StorageRuntime:
     OPTIMIZE_ANALYSIS_LIMIT = 400
     _PERFORMANCE_INDEX_STATEMENTS = (
         (
+            "conversation_native_turns",
+            "idx_delivery_audit_turn_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_turn_time "
+            "ON conversation_native_turns(observed_at)",
+        ),
+        (
+            "conversation_native_sends",
+            "idx_delivery_audit_send_turn",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_send_turn "
+            "ON conversation_native_sends(turn_id, sent_at)",
+        ),
+        (
+            "background_deliveries",
+            "idx_delivery_audit_background_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_background_time "
+            "ON background_deliveries(COALESCE(delivered_at, dispatched_at, ''))",
+        ),
+        (
+            "inbound_no_replies",
+            "idx_delivery_audit_inbound_time",
+            "CREATE INDEX IF NOT EXISTS idx_delivery_audit_inbound_time ON inbound_no_replies(observed_at)",
+        ),
+        (
             "execution_tasks",
             "idx_execution_tasks_origin_kind_id",
             "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_id "

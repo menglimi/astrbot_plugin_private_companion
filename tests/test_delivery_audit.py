@@ -146,6 +146,13 @@ class DeliveryAuditLedgerTests(unittest.TestCase):
             finally:
                 rt.close()
 
+    def test_background_acceptance_keeps_receipt_unconfirmed(self):
+        from astrbot_host.delivery_audit_api import _normalize_background_status
+
+        self.assertEqual(_normalize_background_status("accepted", ""), ("queued", "accepted"))
+        self.assertEqual(_normalize_background_status("unknown", ""), ("unknown", "unknown"))
+        self.assertEqual(_normalize_background_status("delivered", ""), ("sent", "delivered"))
+
     def test_pre_bounded_subquery_plan_and_large_table_latency(self):
         from astrbot_host import delivery_audit_api as daa
 
@@ -218,7 +225,7 @@ class DeliveryAuditLedgerTests(unittest.TestCase):
         loop_threads: list[int] = []
         db_touched = {"flag": False}
 
-        def _deny_auth(controller, username):
+        def _deny_auth(controller, username, **_options):
             auth_threads.append(threading.get_ident())
             raise TaskError("dashboard_identity_required", "login required")
 

@@ -9,7 +9,8 @@
     sent: {label: "已送达", cls: "is-ok"},
     skipped: {label: "已跳过", cls: "is-warn"},
     failed: {label: "投递失败", cls: "is-risk"},
-    queued: {label: "排队中", cls: "is-accent"},
+    queued: {label: "等待回执", cls: "is-accent"},
+    unknown: {label: "待核实", cls: "is-accent"},
   };
   const KIND_LABELS = {
     inbound: "入站消息",
@@ -106,16 +107,17 @@
   }
 
   function renderLedgerMarkup(data) {
-    const summary = data?.summary || {total: 0, sent: 0, skipped: 0, failed: 0, queued: 0, avg_latency_ms: null, p95_latency_ms: null};
+    const summary = data?.summary || {total: 0, sent: 0, skipped: 0, failed: 0, queued: 0, unknown: 0, avg_latency_ms: null, p95_latency_ms: null};
     const items = Array.isArray(data?.items) ? data.items : [];
 
     const kpiHtml = `
       <div class="audit-kpi-grid" aria-label="投递审计汇总">
-        <div class="audit-kpi-card"><span>总记录</span><strong>${escapeHtml(summary.total || 0)}</strong></div>
+        <div class="audit-kpi-card"><span>近期记录</span><strong>${escapeHtml(summary.total || 0)}</strong></div>
         <div class="audit-kpi-card is-ok"><span>已送达</span><strong>${escapeHtml(summary.sent || 0)}</strong></div>
         <div class="audit-kpi-card is-warn"><span>已跳过</span><strong>${escapeHtml(summary.skipped || 0)}</strong></div>
         <div class="audit-kpi-card is-risk"><span>投递失败</span><strong>${escapeHtml(summary.failed || 0)}</strong></div>
-        <div class="audit-kpi-card"><span>排队中</span><strong>${escapeHtml(summary.queued || 0)}</strong></div>
+        <div class="audit-kpi-card"><span>等待回执</span><strong>${escapeHtml(summary.queued || 0)}</strong></div>
+        <div class="audit-kpi-card"><span>待核实</span><strong>${escapeHtml(summary.unknown || 0)}</strong></div>
         <div class="audit-kpi-card"><span>平均 / P95 耗时</span><strong>${escapeHtml(formatLatency(summary.avg_latency_ms))} / ${escapeHtml(formatLatency(summary.p95_latency_ms))}</strong></div>
       </div>
     `;
@@ -238,7 +240,8 @@
               <option value="sent"${state.status === "sent" ? " selected" : ""}>已送达</option>
               <option value="skipped"${state.status === "skipped" ? " selected" : ""}>已跳过</option>
               <option value="failed"${state.status === "failed" ? " selected" : ""}>投递失败</option>
-              <option value="queued"${state.status === "queued" ? " selected" : ""}>排队中</option>
+              <option value="queued"${state.status === "queued" ? " selected" : ""}>等待回执</option>
+              <option value="unknown"${state.status === "unknown" ? " selected" : ""}>待核实</option>
             </select>
           </div>
           <div class="audit-field">
