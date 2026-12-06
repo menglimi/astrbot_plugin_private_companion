@@ -654,8 +654,8 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], off_req.user_instruction)
         # Factual rhythm summary & safety/JSON contracts stay intact!
         self.assertIn(RHYTHM_FACTS_INSTRUCTION, off_req.user_instruction)
-        self.assertIn(CONTACT_EVIDENCE, off_req.instruction)
-        self.assertIn(CONTACT_FORMAT.strip(), off_req.instruction)
+        self.assertIn(CONTACT_EVIDENCE, off_req.user_instruction)
+        self.assertIn(CONTACT_FORMAT.strip(), off_req.user_instruction)
         intent_material = next(m for m in off_req.context.materials if m.purpose == "contact_intent")
         intent_data = json.loads(intent_material.payload)
         self.assertEqual(intent_data["rhythm"]["delivered_today"], 1)
@@ -688,7 +688,8 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         self.assertNotIn("最近常听一张专辑", custom_req.user_instruction)
         self.assertNotIn("主动换个生活侧面、表达方式或留白", custom_req.user_instruction)
         self.assertIn(RHYTHM_FACTS_INSTRUCTION, custom_req.user_instruction)
-        self.assertIn(CONTACT_FORMAT.strip(), custom_req.instruction)
+        self.assertIn(CONTACT_FORMAT.strip(), custom_req.user_instruction)
+        self.assertEqual(off_req.instruction, custom_req.instruction)
 
     def test_two_stage_plan_and_write_honor_per_purpose_guidance_mode(self):
         off_prefs = _proactive_preferences({"chat.guidance_mode": "off"})
@@ -708,8 +709,9 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         )
         self.assertNotIn("最近常听一张专辑", plan_off.user_instruction)
         self.assertNotIn("最近常听一张专辑", write_off.user_instruction)
-        self.assertIn(CONTACT_EVIDENCE, plan_off.instruction)
-        self.assertIn(CONTACT_EVIDENCE, write_off.instruction)
+        self.assertIn(CONTACT_EVIDENCE, plan_off.user_instruction)
+        self.assertIn(CONTACT_EVIDENCE, write_off.user_instruction)
+        self.assertEqual(plan_off.instruction, write_off.instruction)
 
         base_custom = request_for(chat_job, (), custom_prefs)
         plan_custom = plan_request_for(base_custom, chat_job, (), preferences=custom_prefs)
@@ -752,7 +754,7 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         self.assertNotIn("最近常听一张专辑", captured[0].original.user_instruction)
         self.assertNotIn("主动换个生活侧面、表达方式或留白", captured[0].original.user_instruction)
         self.assertIn(RHYTHM_FACTS_INSTRUCTION, captured[0].original.user_instruction)
-        self.assertIn(CONTACT_FORMAT.strip(), captured[0].original.instruction)
+        self.assertIn(CONTACT_FORMAT.strip(), captured[0].original.user_instruction)
         self.assertEqual([m.text for m in self.sent], ["窗外刚好停雨了，空气闻起来很清爽。"])
 
         # Sibling purpose ("greeting") on the exact same live preferences still gets built-in greeting guidance.

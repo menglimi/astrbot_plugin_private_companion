@@ -14,6 +14,7 @@ from pathlib import Path
 from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptRequest,
                                                    SealedForegroundContext)
 from companion_v2.conversation.media.models import ImageDescriptor
+from companion_v2.delivery.history import HistoricalText
 from companion_v2.delivery.media import payload_hash
 from companion_v2.delivery.plan import DeliveryContent
 from companion_v2.delivery.service import DeliveryRequest
@@ -339,6 +340,16 @@ class PhoneActionService:
         if record.state == "awaiting_confirmation" and datetime.fromisoformat(record.checkout["expires_at"]) <= at:
             raise TaskError("phone_notice_expired", "the original checkout expired")
         return self._notice_content(record, request.context)
+
+    @outcome
+    def history_text(self, request, at):
+        """Archive-safe read for confirmed device/phone notices without live expiry checks."""
+        record = self._read(request.source_ref)
+        if (record is None or not record.notice
+                or request.logical_key != self._notice_key(record)
+                or TaskContext.restore(json.loads(record.context_json)) != request.context):
+            raise TaskError("phone_notice_unavailable", "the original private phone notice is unavailable")
+        return HistoricalText(record.notice)
 
     @staticmethod
     def _checkout_picture(task_id, step, descriptor):

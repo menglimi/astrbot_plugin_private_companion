@@ -260,7 +260,7 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIn("news_event", saved["diagnostic_origin"])
         request = self.contact_calls()[0].original
         self.assertIn("新闻按来源标题、摘要与发布时间分享", request.user_instruction)
-        self.assertIn("沿用原人格", request.instruction)
+        self.assertIn("沿用原人格", request.user_instruction)
         self.assertIn("不固定兴奋、卖萌", request.user_instruction)
         self.assertTrue(any(item.owner == SOURCE_OWNER for item in request.context.materials))
 
@@ -595,6 +595,8 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         async def share(envelope):
             material = next(item for item in envelope.original.context.materials if item.owner == SOURCE_OWNER)
             title = json.loads(material.payload)["title"]
+            if title.endswith("story-b"):
+                return answered(json.dumps({"decision": "send", "text": "刚刷到另一篇新报道挺意外的：" + title}, ensure_ascii=False))
             return answered(json.dumps({"decision": "send", "text": "这个点让我挺好奇的：" + title}, ensure_ascii=False))
 
         self.model_behavior = share

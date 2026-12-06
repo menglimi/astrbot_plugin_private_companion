@@ -7,7 +7,7 @@ import base64
 import json
 import logging
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
@@ -91,7 +91,8 @@ from .core_reply_mobile import (
 
 logger = logging.getLogger(__name__)
 _POLICY = CORE_REPLY_POLICY + "\n" + PRIVATE_REPLY_INSTRUCTION
-_SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder"})
+_SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
+_FALLBACK_SESSION_LOCKS = defaultdict(asyncio.Lock)
 _PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息 · ([^】]+)】\n")
 _PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
@@ -802,23 +803,30 @@ def _part_text(part):
     return getattr(part, "text", None) if getattr(part, "type", None) == "text" else None
 
 
-def _host_history_keys(request):
+def _extract_history_keys(messages):
     keys = []
-    for message in getattr(request, "contexts", ()) or ():
+    for message in messages or ():
         role = message.get("role") if isinstance(message, Mapping) else getattr(message, "role", None)
         if role not in ("user", "assistant"):
             continue
         content = message.get("content") if isinstance(message, Mapping) else getattr(message, "content", None)
         if isinstance(content, str):
             value = content.strip()
-        elif isinstance(content, (list, tuple)) and content and all(
-                isinstance(_part_text(part), str) for part in content):
-            value = "".join(_part_text(part) for part in content).strip()
+        elif isinstance(content, (list, tuple)) and content:
+            text_parts = [
+                text for part in content
+                if isinstance((text := _part_text(part)), str) and text
+            ]
+            value = "".join(text_parts).strip()
         else:
             continue
         if value:
             keys.append((role, value))
     return keys
+
+
+def _host_history_keys(request):
+    return _extract_history_keys(getattr(request, "contexts", ()) or ())
 
 
 def _parse_iso_moment(value):
@@ -848,18 +856,32 @@ def _normalize_sync_text(text: str) -> str:
 def _format_contact_body(item) -> str:
     text = item.get("text") if isinstance(item, Mapping) else None
     cleaned = text.strip() if isinstance(text, str) else ""
+    voice_speech = item.get("voice_speech") if isinstance(item, Mapping) else None
+    voice_mode = item.get("voice_delivery_mode") if isinstance(item, Mapping) else None
+    voice_cleaned = voice_speech.strip() if isinstance(voice_speech, str) else ""
+    if voice_cleaned:
+        if voice_mode == "voice_only":
+            cleaned = f"[语音] {voice_cleaned}" if not cleaned or _normalize_sync_text(cleaned) == _normalize_sync_text(voice_cleaned) else f"{cleaned}\n[语音] {voice_cleaned}"
+        elif not cleaned:
+            cleaned = f"[语音] {voice_cleaned}"
+        elif _normalize_sync_text(voice_cleaned) != _normalize_sync_text(cleaned):
+            cleaned = f"{cleaned}\n[语音] {voice_cleaned}"
     image_count = item.get("image_count") if isinstance(item, Mapping) else None
+    image_caption = item.get("image_caption") if isinstance(item, Mapping) else None
+    caption_cleaned = " ".join(image_caption.split())[:120] if isinstance(image_caption, str) and image_caption.strip() else ""
     if type(image_count) is int and image_count > 0:
         marker = "[图片]" if image_count == 1 else f"[{image_count}张图片]"
+        media_line = f"{marker} {caption_cleaned}" if caption_cleaned else marker
         if not cleaned:
-            return marker
+            return media_line
         if marker not in cleaned:
-            return f"{cleaned}\n{marker}"
+            return f"{cleaned}\n{media_line}"
     return cleaned
 
 
 def _host_contact_entry(item):
-    when = datetime.fromisoformat(item["at"]).isoformat(timespec="seconds")
+    stamp_raw = item.get("at") or item.get("delivered_at")
+    when = datetime.fromisoformat(stamp_raw).isoformat(timespec="seconds")
     return "assistant", f"【已送达主动消息 · {when}】\n{_format_contact_body(item)}"
 
 
@@ -870,14 +892,18 @@ def _parse_synced_proactive_timestamp(text: str):
     return _parse_iso_moment(match.group(1)) if match else None
 
 
-def _scope_matches_native_conversation(context, cid) -> bool:
-    """Verify the private context owns this exact AstrBot cid (including :v2-role: suffix)."""
+def _scope_matches_native_conversation(context, cid, *, allow_group: bool = False, allow_unopened: bool = False) -> bool:
+    """Verify the context owns this exact AstrBot cid (including :v2-role: suffix)."""
     scope = getattr(context, "scope", None)
-    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE or not isinstance(cid, str) or not cid:
+    kind = getattr(scope, "kind", None)
+    allowed_kinds = (ScopeKind.PRIVATE, ScopeKind.GROUP) if allow_group else (ScopeKind.PRIVATE,)
+    if kind not in allowed_kinds or not isinstance(cid, str) or not cid:
         return False
     conversation_id = getattr(scope, "conversation_id", None)
     if not isinstance(conversation_id, str) or not conversation_id:
         return False
+    if allow_unopened and conversation_id.startswith("astrbot-conversation:unopened-"):
+        return True
     base = "astrbot-conversation:" + cid
     if conversation_id == base:
         return True
@@ -887,6 +913,178 @@ def _scope_matches_native_conversation(context, cid) -> bool:
         from companion_v2.execution.models import digest
         return conversation_id == base + ":v2-role:" + digest(role_id)
     return False
+
+
+def _acquire_session_lock(umo: str):
+    """Acquire AstrBot's native per-UMO lock (v4.29.4+ / v4.30+) with safe fallback."""
+    try:
+        from astrbot.core.utils.session_lock import session_lock_manager
+        acquire = getattr(session_lock_manager, "acquire_lock", None)
+        if callable(acquire):
+            return acquire(umo)
+    except Exception:
+        pass
+    return _FALLBACK_SESSION_LOCKS[umo]
+
+
+def _canonical_umo_and_cid(context):
+    """Resolve canonical AstrBot UMO and raw cid from a V2 TaskContext."""
+    scope = getattr(context, "scope", None)
+    if scope is None:
+        return None, None
+    kind = getattr(scope, "kind", None)
+    if kind is ScopeKind.PRIVATE:
+        msg_type = "FriendMessage"
+    elif kind is ScopeKind.GROUP:
+        msg_type = "GroupMessage"
+    else:
+        return None, None
+    platform = str(getattr(scope, "platform", "") or "").strip()
+    session_id = str(getattr(scope, "session_id", "") or getattr(scope, "native_scope_id", "") or "").strip()
+    if not platform or not session_id:
+        return None, None
+    umo = f"{platform}:{msg_type}:{session_id}"
+    raw_conv = str(getattr(scope, "conversation_id", "") or "").strip()
+    cid = ""
+    if raw_conv.startswith("astrbot-conversation:"):
+        cid = raw_conv[len("astrbot-conversation:"):]
+    else:
+        cid = raw_conv
+    if ":v2-role:" in cid:
+        cid = cid.split(":v2-role:", 1)[0]
+    if cid.startswith("unopened-"):
+        cid = ""
+    return umo, cid
+
+
+_EAGER_APPEND_MAX_AGE = timedelta(hours=2)
+
+
+def _read_scope_reset_at_sync(runtime, scope):
+    if runtime is None or scope is None:
+        return None
+    try:
+        from companion_v2.conversation.reset import boundary as reset_boundary
+        saved = reset_boundary(runtime, scope)
+    except Exception:
+        return None
+    if isinstance(saved, Mapping) and isinstance(saved.get("reset_at"), str):
+        return saved["reset_at"]
+    return None
+
+
+async def eager_append_background_delivery_to_conversation(
+    native_context,
+    delivery,
+    *,
+    runtime=None,
+    now=None,
+) -> bool:
+    """Strictly tail-append one confirmed background delivery into AstrBot's conversation_manager.
+
+    Compatible with stock unpatched AstrBot ``<= v4.29.4`` and ``v4.30+``:
+    acquires ``session_lock_manager.acquire_lock(umo)``, validates ``conv.user_id == umo``,
+    enforces ``/reset`` (``reset_at``) and staleness (``<= 2h``) guardrails, deduplicates
+    idempotently, anchors empty conversations with one leading user boundary turn for
+    Gemini/Anthropic/OpenAI, and tail-appends without mutating any earlier message
+    (0% KV-cache invalidation).
+    """
+    if native_context is None or not isinstance(delivery, Mapping):
+        return False
+    owner = str(delivery.get("owner") or "")
+    if owner not in _SYNCABLE_BACKGROUND_OWNERS:
+        return False
+    conv_manager = getattr(native_context, "conversation_manager", None)
+    if conv_manager is None:
+        return False
+    context = delivery.get("actual_context") or delivery.get("context")
+    umo, cid = _canonical_umo_and_cid(context)
+    if not umo:
+        return False
+    delivered_at = _parse_iso_moment(delivery.get("delivered_at"))
+    reference_now = _parse_iso_moment(delivery.get("observed_at")) or _parse_iso_moment(now)
+    if delivered_at is not None and reference_now is not None and (reference_now - delivered_at) > _EAGER_APPEND_MAX_AGE:
+        return False
+    reset_at_raw = delivery.get("reset_at")
+    if not reset_at_raw and runtime is not None:
+        scope = getattr(context, "scope", None)
+        reset_at_raw = await asyncio.to_thread(_read_scope_reset_at_sync, runtime, scope)
+    reset_at = _parse_iso_moment(reset_at_raw)
+    if delivered_at is not None and reset_at is not None and delivered_at <= reset_at:
+        return False
+    body = _format_contact_body(delivery)
+    if not body:
+        return False
+    _, formatted = _host_contact_entry(delivery)
+    norm_formatted = _normalize_sync_text(formatted)
+    norm_body = _normalize_sync_text(body)
+    try:
+        async with _acquire_session_lock(umo):
+            effective_cid = cid
+            if not effective_cid:
+                getter = getattr(conv_manager, "get_curr_conversation_id", None)
+                if not callable(getter):
+                    return False
+                effective_cid = await getter(umo)
+            if not effective_cid:
+                return False
+            get_conv = getattr(conv_manager, "get_conversation", None)
+            update_conv = getattr(conv_manager, "update_conversation", None)
+            if not callable(get_conv) or not callable(update_conv):
+                return False
+            try:
+                conv = await get_conv(umo, effective_cid, create_if_not_exists=False)
+            except TypeError:
+                conv = await get_conv(umo, effective_cid)
+            if conv is None:
+                return False
+            conv_user_id = getattr(conv, "user_id", None)
+            if conv_user_id is not None and str(conv_user_id).strip() and str(conv_user_id).strip() != umo:
+                logger.warning(
+                    "[CompanionV2] 拒绝跨会话串台写入原生历史 owner=%s expected_umo=%s actual_user_id=%s",
+                    owner, umo, conv_user_id,
+                )
+                return False
+            if hasattr(conv, "history"):
+                raw_history = getattr(conv, "history")
+            elif hasattr(conv, "content"):
+                raw_history = getattr(conv, "content")
+            else:
+                return False
+            if isinstance(raw_history, list):
+                history = list(raw_history)
+            elif isinstance(raw_history, str):
+                history = json.loads(raw_history or "[]")
+            elif raw_history is None:
+                history = []
+            else:
+                return False
+            if not isinstance(history, list):
+                return False
+            existing_keys = _extract_history_keys(history)
+            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
+            if ("assistant", formatted) in existing_keys or ("assistant", norm_formatted) in existing_norm:
+                return False
+            if existing_keys and existing_keys[-1][0] == "assistant":
+                tail_text = existing_keys[-1][1]
+                tail_stripped = _PROACTIVE_MARKER_RE.sub("", tail_text, count=1)
+                if norm_body and _normalize_sync_text(tail_stripped) == norm_body:
+                    return False
+            has_dialogue = any(
+                (msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)) in ("user", "assistant")
+                for msg in history
+            )
+            if not has_dialogue:
+                history.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
+            history.append({"role": "assistant", "content": formatted})
+            await update_conv(umo, effective_cid, history=history)
+            return True
+    except Exception as exc:
+        logger.warning(
+            "[CompanionV2] 主动消息实时写入原生会话历史降级 owner=%s error_type=%s",
+            owner, type(exc).__name__,
+        )
+        return False
 
 
 def _host_entry_matches_timeline_item(host_entry, item) -> bool:
@@ -925,7 +1123,7 @@ def _sync_native_contact_history(request, prepared, timeline):
     conversation = getattr(request, "conversation", None)
     cid = getattr(conversation, "cid", None)
     contexts = getattr(request, "contexts", None)
-    if not _scope_matches_native_conversation(context, cid) or not isinstance(contexts, list):
+    if not _scope_matches_native_conversation(context, cid, allow_group=True, allow_unopened=True) or not isinstance(contexts, list):
         return
 
     before = list(timeline.get("before_input", ()))
@@ -1129,6 +1327,12 @@ def _fallback_timeline_from_contacts(contacts, now):
         }
         if type(contact.get("image_count")) is int and contact["image_count"] > 0:
             entry["image_count"] = contact["image_count"]
+        if isinstance(contact.get("image_caption"), str) and contact["image_caption"]:
+            entry["image_caption"] = contact["image_caption"]
+        if isinstance(contact.get("voice_speech"), str) and contact["voice_speech"]:
+            entry["voice_speech"] = contact["voice_speech"]
+        if isinstance(contact.get("voice_delivery_mode"), str) and contact["voice_delivery_mode"]:
+            entry["voice_delivery_mode"] = contact["voice_delivery_mode"]
         entries.append(entry)
     entries.sort(key=lambda item: item["at"])
     return {"before_input": entries, "after_input": [], "current_inputs": []}
@@ -1137,7 +1341,7 @@ def _fallback_timeline_from_contacts(contacts, now):
 def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, existing_contacts, perception_values, now):
     """Re-read receipts when preparation missed history or the input boundary moved."""
     owner = getattr(application, "background_history", None)
-    if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) is not ScopeKind.PRIVATE
+    if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) not in (ScopeKind.PRIVATE, ScopeKind.GROUP)
             or int(perception_values.get("sent_history_round_limit", 8) or 0) <= 0):
         return existing_contacts, set(prepared.get("native_contact_parts", ()))
     initial_at = _parse_iso_moment(getattr(original, "at", None) or getattr(original, "received_at", None))
@@ -1153,7 +1357,10 @@ def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, exist
     effective_cutoff = min(latest_input, now)
     if latest_input.microsecond == 0 and effective_cutoff < now:
         effective_cutoff = min(latest_input + timedelta(microseconds=999999), now)
-    if effective_cutoff <= initial_cutoff and prepared.get("native_contact_parts"):
+    is_group = getattr(getattr(turn_ctx, "scope", None), "kind", None) is ScopeKind.GROUP
+    if (effective_cutoff <= initial_cutoff
+            and prepared.get("native_contact_parts")
+            and not (is_group and not existing_contacts)):
         return existing_contacts, set(prepared.get("native_contact_parts", ()))
 
     from companion_v2.conversation.perception_settings import sent_history_options
@@ -1192,6 +1399,12 @@ def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, exist
         image_count = item.get("_history_image_count")
         if type(image_count) is int and image_count > 0:
             visible["image_count"] = image_count
+        if isinstance(item.get("_history_image_caption"), str) and item["_history_image_caption"]:
+            visible["image_caption"] = item["_history_image_caption"]
+        if isinstance(item.get("_history_voice_speech"), str) and item["_history_voice_speech"]:
+            visible["voice_speech"] = item["_history_voice_speech"]
+        if isinstance(item.get("_history_voice_mode"), str) and item["_history_voice_mode"]:
+            visible["voice_delivery_mode"] = item["_history_voice_mode"]
         visible["ref"] = ref
         visible["part"] = part
         contacts.append(visible)

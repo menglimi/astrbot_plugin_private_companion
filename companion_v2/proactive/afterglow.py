@@ -1,0 +1,118 @@
+"""Persona-adaptive unanswered afterglow & shared cache-prefix constants for proactive contacts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import re
+
+from .rhythm import sample
+
+
+# Shared byte-identical system prefix across proactive.plan / proactive.compose / proactive.judge
+# so KV prompt cache hit rate stays high (>=75-85%) across every proactive stage.
+PROACTIVE_SHARED_TASK_PROMPT = (
+    "保持原人格与稳定档案；按用户消息中的本轮任务指引（round_guidance）与已核验材料完成本次主动联系相关判断、写作或复核。"
+)
+
+PROACTIVE_SHARED_SYSTEM_INSTRUCTION = (
+    "本轮属于同一角色的后台主动联系流程（规划、起草或发送前人格复核），严格保持当前角色人格、稳定档案、世界观与关系边界。"
+    "本轮具体任务分工、联系目的、来源边界、回复表达要求与输出格式均位于用户消息的 round_guidance 中，请一并严格遵循。"
+)
+
+UNANSWERED_AFTERGLOW_INSTRUCTION = (
+    "上一条主动消息目前还没有收到回应（unanswered_afterglow）。"
+    "结合上一条发出的内容和之前的真实对话语境，按当前角色性格决定是否轻轻回扣一下或自然带过——"
+    "黏人、傲娇或活泼型可以轻声撒娇、小声吐槽或把刚才没说完的话自然接上；"
+    "温和型可轻巧关心或换个柔和切口；高冷克制型保持留白或跳过。"
+    "不要指责、不要盘问、不要连续追问。"
+)
+
+_CLINGY_RE = re.compile(
+    r"黏人|粘人|撒娇|爱粘|爱黏|黏着|粘着|依赖|想你|患得患失|容易委屈|离不开|求抱抱|贴贴|腻歪",
+    re.IGNORECASE,
+)
+_TSUNDERE_RE = re.compile(
+    r"傲娇|口是心非|别扭|娇嗔|吃醋|小脾气|嘴硬心软|哼|才不是",
+    re.IGNORECASE,
+)
+_PLAYFUL_RE = re.compile(
+    r"调皮|活泼|爱闹|顽皮|元气|古灵精怪|爱开玩笑|俏皮|话痨|戏精|逗趣",
+    re.IGNORECASE,
+)
+_RESERVED_RE = re.compile(
+    r"高冷|冷淡|寡言|克制|内敛|沉稳|冷静|不多话|疏离|清冷|沉默寡言|少言|理性冷静|淡漠",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class PersonaProactiveProfile:
+    """Static persona-derived cadence profile for unanswered follow-ups & pre-poke."""
+
+    style: str  # "expressive" | "warm" | "reserved"
+    clingy: bool = False
+    playful: bool = False
+    tsundere: bool = False
+    reserved: bool = False
+    allows_unanswered_afterglow: bool = True
+    prefers_pre_poke: bool = False
+    afterglow_pre_poke_chance: float = 0.0
+
+
+def analyze_persona_proactive_profile(role_instruction: str | None) -> PersonaProactiveProfile:
+    """Derive a lightweight persona profile from static role text (zero runtime LLM cost)."""
+    text = str(role_instruction or "")
+    clingy = bool(_CLINGY_RE.search(text))
+    tsundere = bool(_TSUNDERE_RE.search(text))
+    playful = bool(_PLAYFUL_RE.search(text))
+    reserved = bool(_RESERVED_RE.search(text))
+    expressive = clingy or tsundere or playful
+    if reserved and not expressive:
+        return PersonaProactiveProfile(
+            style="reserved",
+            reserved=True,
+            allows_unanswered_afterglow=False,
+            prefers_pre_poke=False,
+            afterglow_pre_poke_chance=0.0,
+        )
+    if expressive:
+        chance = 0.45 + (0.15 if clingy else 0.0) + (0.10 if playful or tsundere else 0.0)
+        return PersonaProactiveProfile(
+            style="expressive",
+            clingy=clingy,
+            playful=playful,
+            tsundere=tsundere,
+            reserved=reserved,
+            allows_unanswered_afterglow=True,
+            prefers_pre_poke=True,
+            afterglow_pre_poke_chance=min(0.72, chance),
+        )
+    return PersonaProactiveProfile(
+        style="warm",
+        allows_unanswered_afterglow=True,
+        prefers_pre_poke=False,
+        afterglow_pre_poke_chance=0.0,
+    )
+
+
+def is_unanswered_afterglow(origin: object) -> bool:
+    """True when a proactive opportunity is a persona-adaptive unanswered afterglow follow-up."""
+    if not isinstance(origin, Mapping):
+        return False
+    if origin.get("unanswered_afterglow") is True:
+        return True
+    followup = origin.get("followup_event")
+    return isinstance(followup, Mapping) and followup.get("afterglow") is True
+
+
+def should_decoupled_pre_poke(
+    profile: PersonaProactiveProfile,
+    *,
+    contact_seed: str,
+    afterglow: bool,
+) -> bool:
+    """Deterministic seeded check for optional decoupled pre-poke on expressive afterglow."""
+    if not afterglow or not profile.prefers_pre_poke or profile.afterglow_pre_poke_chance <= 0:
+        return False
+    return sample([contact_seed, "afterglow-pre-poke"]) < profile.afterglow_pre_poke_chance

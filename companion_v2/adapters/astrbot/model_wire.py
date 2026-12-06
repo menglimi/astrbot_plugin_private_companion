@@ -194,15 +194,39 @@ def build_wire(envelope, *, model_name=""):
             "statement 必须是 text 的逐字连续原文，observed 使用提供的 evidence 句柄，"
             "subjective/question 的 evidence 为 null。" + stream_contract
             if request.output_format == "conversation" else BACKGROUND_OUTPUT_NOTES.get(request.output_format, "")))
-    user_document = {
-        "materials": materials,
-        "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
-        "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
-    }
-    if request.user_instruction:
-        user_document["round_guidance"] = request.user_instruction
+    if request.output_format in ("proactive_contact", "proactive_plan"):
+        # Cache-friendly ordering: place static/semi-static contact profile,
+        # expression rules, memory, and slim round_guidance BEFORE volatile
+        # dynamic dialogue/trigger materials so KV-cache prefix hits stay high.
+        static_purposes = frozenset({
+            "relationship_profile", "person_card", "expression_style_rule", "learned_style",
+            "pinned_memory", "current_memory", "external_memory",
+        })
+        trigger_purposes = frozenset({
+            "contact_evidence", "communication_state", "contact_intent", "proactive_draft", "contact_brief",
+        })
+        static_mats = [m for m in materials if m["purpose"] in static_purposes]
+        dialogue_mats = [m for m in materials if m["purpose"] not in static_purposes and m["purpose"] not in trigger_purposes]
+        trigger_mats = [m for m in materials if m["purpose"] in trigger_purposes]
+        ordered_materials = [*static_mats, *dialogue_mats, *trigger_mats]
+        user_document = {}
+        if request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_document["materials"] = ordered_materials
+        user_document["deferred"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred]
+        user_document["unavailable"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]
+        user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    else:
+        user_document = {
+            "materials": materials,
+            "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
+            "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
+        }
+        if request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_content = encode_prompt(user_document)
     messages = [*composition.system_messages,
-                {"role": "user", "content": encode_prompt(user_document)}]
+                {"role": "user", "content": user_content}]
     raw_policy = getattr(envelope, "image_history_budget", None)
     image_budget_policy = raw_policy if isinstance(raw_policy, ImageHistoryBudgetPolicy) else ImageHistoryBudgetPolicy()
     inline_image_count = 0
