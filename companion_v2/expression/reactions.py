@@ -667,17 +667,18 @@ class ReactionLibrary:
                     gate.reason, gate.tier, gate.engine,
                 )
                 return [], {"items": [], "gate": gate.to_dict()}
-        owner = self.service.ensure_reaction_catalog(context)
-        settings, configuration_revision = self.service.reaction_settings(context)
+        def _prepare_lookup_sync():
+            owner_val = self.service.ensure_reaction_catalog(context)
+            settings_val, config_rev = self.service.reaction_settings(context)
+            cache_k = (self._cache_key(owner_val, intent, config_rev)
+                       if settings_val.low_latency_enabled else None)
+            cached_res = self._cached_lookup(cache_k) if cache_k is not None else None
+            return owner_val, settings_val, cache_k, cached_res
+
+        owner, settings, cache_key, result = await asyncio.to_thread(_prepare_lookup_sync)
         # Vector upkeep is scheduled from the retrieval path (V1 did the same at
         # llm_tool_actions.py:7199-7213) and is throttled by its own interval.
         self.service.schedule_reaction_backfill(context, settings)
-        # Low-latency mode caches one retrieval result per owner/intent/revision
-        # (V1 llm_tool_actions.py:7227-7244,7287-7288).  Rotation, review and
-        # validation still run on every turn: only the catalog scan is skipped.
-        cache_key = (self._cache_key(owner, intent, configuration_revision)
-                     if settings.low_latency_enabled else None)
-        result = self._cached_lookup(cache_key) if cache_key is not None else None
         logger.debug("[CompanionV2][media-cache] media=reaction_lookup state=%s",
                      "hit" if result is not None else "miss" if cache_key is not None else "disabled")
         if result is None:
@@ -693,34 +694,44 @@ class ReactionLibrary:
                 minimum_relevance=MINIMUM_RELEVANCE,
                 shared_clusters=reaction_lexicon.shared_clusters,
                 query_terms_fn=reaction_lexicon.query_terms)
-            check(context)
+            await asyncio.to_thread(check, context)
             if cache_key is not None:
                 self._remember_lookup(cache_key, result)
         # V1 re-ranks the retrieved pool per turn: a recent send, a long usage
         # history and the learned affinity all live outside the cached lookup.
-        now = self.service.app.now().timestamp()
-        affinity = self.service.reaction_preferences.scores(context)
-        usage = self._usage(owner, [candidate["id"] for candidate in result["items"]])
-        candidates = self._ranked(result["items"], usage, affinity, now, self._duplicate_window())
+        def _prepare_candidates_sync():
+            now_ts = self.service.app.now().timestamp()
+            affinity_val = self.service.reaction_preferences.scores(context)
+            usage_val = self._usage(owner, [candidate["id"] for candidate in result["items"]])
+            ranked = self._ranked(result["items"], usage_val, affinity_val, now_ts, self._duplicate_window())
+            prepared_items = []
+            invalidate_cache = False
+            for candidate in ranked[:max(1, min(MAX_REVIEW_ATTEMPTS, settings.candidate_limit))]:
+                try:
+                    item_val = self.store.get(owner, "reaction", candidate["id"])
+                except TaskError as error:
+                    if error.code != "semantic_item_missing":
+                        raise
+                    invalidate_cache = True
+                    continue
+                if item_val["revision"] != candidate["revision"]:
+                    invalidate_cache = True
+                    continue
+                if not validate(item_val, context):
+                    continue
+                prepared_items.append((candidate, item_val))
+            return prepared_items, invalidate_cache
+
+        prepared_candidates, should_invalidate = await asyncio.to_thread(_prepare_candidates_sync)
+        if should_invalidate and cache_key is not None:
+            self.lookups.pop(cache_key, None)
         accepted = []
-        for candidate in candidates[:max(1, min(MAX_REVIEW_ATTEMPTS, settings.candidate_limit))]:
-            try:
-                item = self.store.get(owner, "reaction", candidate["id"])
-            except TaskError as error:
-                if error.code != "semantic_item_missing":
-                    raise
-                self.lookups.pop(cache_key, None)
-                continue
-            if item["revision"] != candidate["revision"]:
-                self.lookups.pop(cache_key, None)
-                continue
-            if not validate(item, context):
-                continue
+        for candidate, item in prepared_candidates:
             review = await self._review(context, settings, candidate, item, intent, review_reply=review_reply)
             if review["state"] == "rejected":
                 continue
-            check(context)
-            if not validate(item, context):
+            valid = await asyncio.to_thread(lambda it=item: (check(context), validate(it, context))[1])
+            if not valid:
                 continue
             accepted.append({"id": item["id"], "revision": item["revision"], "review": review})
             break
@@ -736,7 +747,7 @@ class ReactionLibrary:
         "the offered original is the one that may be sent", so a fail-open
         fallback keeps an otherwise valid reply intact.
         """
-        cfg = self.store.settings()
+        cfg = await asyncio.to_thread(self.store.settings)
         mode = settings.vision_verify_mode
         if not cfg["vision_review"] or mode == "off":
             return {"state": "not_requested"}
@@ -746,7 +757,7 @@ class ReactionLibrary:
         fallback_id = str(cfg.get("vision_review_fallback_provider") or "").strip()
         timeout_seconds = cfg.get("vision_review_timeout_seconds", cfg["timeout_seconds"])
         try:
-            urls = self.visual_urls(item)
+            urls = await asyncio.to_thread(self.visual_urls, item)
             value = await self._call_analyze(
                 provider_id,
                 '判断图片是否适合下面的回应意图。图片应补充角色回复的交流用途和态度，不机械复刻用户情绪。'

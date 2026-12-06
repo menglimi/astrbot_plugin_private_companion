@@ -1,7 +1,9 @@
 """Host lifecycle for independently bound private role routines."""
 
 import asyncio
+from contextlib import contextmanager
 from datetime import time, timedelta
+import threading
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError
@@ -19,6 +21,7 @@ class RoleLifeCoordinator:
         self.routines = {}
         self._generation = None
         self._closed = False
+        self._tick_local = threading.local()
 
     def for_context(self, context):
         if context.scope.kind is not ScopeKind.PRIVATE:
@@ -93,9 +96,36 @@ class RoleLifeCoordinator:
         return await self.app.journal_triggers.daily(schedule.context, schedule.event, local_date=day,
             timezone=schedule.timezone, role_instruction=schedule.role_instruction)
 
+    @contextmanager
+    def election_tick(self):
+        """Scope per-owner sleep-executor election & refresh deduplication to one tick."""
+        previous = getattr(self._tick_local, "state", None)
+        if previous is not None:
+            yield previous
+            return
+        state = {"refreshed": set(), "executors": {}}
+        self._tick_local.state = state
+        try:
+            yield state
+        finally:
+            self._tick_local.state = None
+
+    def refresh_once_in_tick(self, routine):
+        """Call ``routine.refresh()`` at most once per active election tick."""
+        state = getattr(self._tick_local, "state", None)
+        if state is None:
+            routine.refresh()
+            return
+        key = routine.context.key if routine.context is not None else id(routine)
+        if key not in state["refreshed"]:
+            state["refreshed"].add(key)
+            routine.refresh()
+
     def advance(self):
-        if not self._closed:
-            for routine in tuple(self.routines.values()):
+        if self._closed:
+            return
+        with self.election_tick():
+            for routine in tuple(dict.fromkeys(self.routines.values())):
                 routine.advance()
 
     def _in_read_snapshot(self):
@@ -108,13 +138,17 @@ class RoleLifeCoordinator:
         return False
 
     def _select_sleep_executor(self, routine, *, refresh, now=None):
+        state = getattr(self._tick_local, "state", None)
+        cache_key = (routine.owner, bool(refresh))
+        if state is not None and now is None and cache_key in state["executors"]:
+            return state["executors"][cache_key]
         eligible = []
-        for candidate in tuple(self.routines.values()):
+        for candidate in tuple(dict.fromkeys(self.routines.values())):
             if candidate.owner != routine.owner or candidate._closed or candidate._retired or candidate.instruction is None:
                 continue
             try:
                 if refresh:
-                    candidate.refresh()
+                    self.refresh_once_in_tick(candidate)
                     if candidate.settings and candidate.settings["enabled"] and candidate.settings["sleep_enabled"]:
                         candidate.authorize()
                         eligible.append((candidate, candidate._next_sleep))
@@ -125,7 +159,10 @@ class RoleLifeCoordinator:
                         eligible.append((candidate, next_sleep))
             except (TaskError, ValueError, KeyError):
                 continue
-        return min(eligible, key=lambda item: item[0].context.key) if eligible else (None, None)
+        selected = min(eligible, key=lambda item: item[0].context.key) if eligible else (None, None)
+        if state is not None and now is None:
+            state["executors"][cache_key] = selected
+        return selected
 
     def owns_sleep_schedule(self, routine):
         return self.sleep_executor(routine) is routine

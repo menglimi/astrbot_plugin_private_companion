@@ -21,27 +21,77 @@ def maintenance(*, reference, allowed, baseline, half_life_minutes, interest_lev
             + ("该角色为跨窗口共享本体，其他窗口可能读到这组数值。" if cross_window else ""))
 
 
+_AXIS_QUALITATIVE = {
+    "joy": ("有些开心", "挺开心的", "很开心"),
+    "anger": ("带着一点烦躁", "有些恼火", "相当生气"),
+    "sorrow": ("带着一点低落", "有些难过", "很失落"),
+    "fear": ("带着一点顾虑", "有些担心", "很紧张"),
+}
+_AXIS_EASED_NAME = {
+    "joy": "兴致",
+    "anger": "火气",
+    "sorrow": "失落感",
+    "fear": "担忧",
+}
+_INTENSITY_PHRASE = {
+    "low": "偏淡",
+    "mild": "偏淡",
+    "moderate": "中等",
+    "medium": "中等",
+    "high": "偏浓",
+    "strong": "偏浓",
+}
+
+
+def _describe_axis(name: str, value) -> str:
+    if not isinstance(value, (int, float)) or value < 4:
+        return ""
+    low, mid, high = _AXIS_QUALITATIVE[name]
+    if value >= 8:
+        return high
+    if value >= 6:
+        return mid
+    return low
+
+
 def reply(mood, dynamics, *, neutral):
-    """The tone block appended after the state material; empty when mood carries no numbers."""
+    """The tone block appended after the state material; qualitative natural prose only."""
     if type(mood) is not dict:
         return ""
     if neutral:
         return NEUTRAL
     parts = [REPLY]
-    axes = "、".join(f"{name}={mood[name]}" for name in AXES)
-    parts.append(f"当前情绪：{axes}；基线 {mood['baseline']}；强度 {mood['intensity'] or '未定'}。")
+    active_axes = [
+        phrase for name in AXES
+        if (phrase := _describe_axis(name, mood.get(name)))
+    ]
+    intensity_raw = str(mood.get("intensity") or "").strip().lower()
+    intensity_label = _INTENSITY_PHRASE.get(intensity_raw, "")
+    if active_axes:
+        tone_line = "当前心绪：" + "、".join(active_axes)
+        if intensity_label:
+            tone_line += f"（整体情绪浓度{intensity_label}）"
+        parts.append(tone_line + "。")
+    elif intensity_label:
+        parts.append(f"当前整体情绪浓度{intensity_label}。")
     reference = dynamics.get("reference") if type(dynamics) is dict else None
     if isinstance(reference, dict):
-        fading = [f"{name}→{reference[name]:g}" for name in AXES
-                  if name in reference and abs(mood[name] - reference[name]) >= 1.0]
+        fading = [
+            _AXIS_EASED_NAME[name]
+            for name in AXES
+            if name in reference
+            and isinstance(mood.get(name), (int, float))
+            and isinstance(reference.get(name), (int, float))
+            and abs(mood[name] - reference[name]) >= 1.0
+        ]
         if fading:
-            parts.append("随时间缓和后的当前参考：" + "、".join(fading)
-                         + "（原情绪已在慢慢消退，按平复中的余韵拿捏分寸，不必维持刚发生时的顶峰强度）。")
+            parts.append("随时间缓和后的当前余韵：先前的" + "、".join(fading)
+                         + "已在慢慢消退，按平复中的余韵拿捏分寸，不必维持刚发生时的顶峰强度。")
     active_negative = [name for name in ("anger", "sorrow", "fear") if mood.get(name, 1) >= 4]
     if mood.get("joy", 1) >= 6 and active_negative:
         parts.append("当前喜悦与顾虑/低落并存，语气可自然流露一点百感交集或又高兴又挂心，不必非黑即白。")
     if mood.get("description"):
         parts.append(f"你自己的描述：{mood['description']}。")
     if type(dynamics) is dict and dynamics.get("cross_window"):
-        parts.append("这些数值可能来自同一角色的其他窗口，只说明角色当前状态，不证明此处发生过什么。")
+        parts.append("这种情绪状态可能来自同一角色的其他窗口，只说明角色当前状态，不证明此处发生过什么。")
     return "".join(parts)

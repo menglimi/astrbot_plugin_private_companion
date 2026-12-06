@@ -1662,6 +1662,8 @@ def prepare_core_reply_event(
         state["_notify_sent"] = notify_sent
         state["_deliver_deferred_reaction"] = deliver_deferred_reaction
         state["_dispatch_post_text_delivery"] = dispatch_post_text_delivery
+        state["_pace_qq_send"] = _pace_qq_send
+        state["_record_qq_send"] = _record_qq_send
 
     state.pop("_text_presentation", None)
     state.pop("_post_delivery_task", None)

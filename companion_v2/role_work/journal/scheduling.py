@@ -15,6 +15,9 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.outcome import Outcome
 
 
+CROSS_MIDNIGHT_GRACE = timedelta(hours=2)
+
+
 def next_daily(now, timezone, local_time):
     zone = ZoneInfo(timezone)
     day = now.astimezone(zone).date()
@@ -22,6 +25,27 @@ def next_daily(now, timezone, local_time):
     if candidate < now:
         candidate = datetime.combine(day + timedelta(days=1), local_time, zone).astimezone(utc_timezone.utc)
     return candidate
+
+
+def resolve_due_run_day(schedule, now):
+    """Resolve the local date to write for a due journal schedule.
+
+    A slightly delayed late-night trigger (e.g. 23:50 firing at 00:05) within
+    ``CROSS_MIDNIGHT_GRACE`` still attributes to yesterday's ``due_day`` rather
+    than silently dropping the entry; multi-day backlogs are never replayed.
+    """
+    zone = ZoneInfo(schedule.timezone)
+    local_now = now.astimezone(zone)
+    due_day = schedule.next_at.astimezone(zone).date()
+    if due_day == local_now.date():
+        return due_day.isoformat()
+    if (due_day == local_now.date() - timedelta(days=1)
+            and timedelta(0) <= (now - schedule.next_at) <= CROSS_MIDNIGHT_GRACE):
+        return due_day.isoformat()
+    today = datetime.combine(local_now.date(), schedule.local_time, zone)
+    if today.astimezone(utc_timezone.utc) <= now:
+        return local_now.date().isoformat()
+    return None
 
 
 @dataclass(frozen=True)
@@ -84,17 +108,12 @@ class JournalScheduleDriver:
                 break
             if schedule.next_at > now or key in self._workers:
                 continue
-            local_now = now.astimezone(ZoneInfo(schedule.timezone))
-            # A delayed tick may run today's due occurrence; never a backlog of missed dates.
-            due_day = schedule.next_at.astimezone(ZoneInfo(schedule.timezone)).date()
+            run_day = resolve_due_run_day(schedule, now)
             self._schedules[key] = replace(schedule, next_at=next_daily(
                 now + timedelta(microseconds=1), schedule.timezone, schedule.local_time))
-            if due_day != local_now.date():
-                # If today's configured time already passed, prepare only today's occurrence.
-                today = datetime.combine(local_now.date(), schedule.local_time, ZoneInfo(schedule.timezone))
-                if today.astimezone(utc_timezone.utc) > now:
-                    continue
-            worker = asyncio.create_task(self._run(schedule, local_now.date().isoformat()),
+            if run_day is None:
+                continue
+            worker = asyncio.create_task(self._run(schedule, run_day),
                                          name="companion:journal-daily:" + key)
             self._workers[key] = worker
             worker.add_done_callback(lambda done: self.notify())

@@ -33,8 +33,8 @@ def variation_for(owner, local_day: date, maximum_minutes: int) -> int:
 
 def bedtime_at(owner, local_day: date, timezone_id: str, local_time: time, maximum_minutes: int) -> datetime:
     offset = variation_for(owner, local_day, maximum_minutes)
-    local = datetime.combine(local_day, local_time) + timedelta(minutes=offset)
-    return local.replace(tzinfo=ZoneInfo(timezone_id)).astimezone(timezone.utc)
+    base_utc = datetime.combine(local_day, local_time, tzinfo=ZoneInfo(timezone_id)).astimezone(timezone.utc)
+    return base_utc + timedelta(minutes=offset)
 
 
 def next_bedtime_occurrence(

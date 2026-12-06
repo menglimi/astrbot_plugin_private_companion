@@ -33,7 +33,7 @@ or unknown judgement always keeps the role asleep.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 import json
 import random
 import re
@@ -187,8 +187,15 @@ def _active_window_instance(settings, *, now):
     for start, end in windows:
         for candidate in (minutes, minutes + 24 * 60):
             if start <= candidate < end:
-                wake_at = now + timedelta(minutes=end - candidate)
                 origin_date = local.date() - timedelta(days=1 if candidate >= 24 * 60 else 0)
+                end_day = origin_date + timedelta(days=end // (24 * 60))
+                end_minute = end % (24 * 60)
+                wake_local = datetime.combine(
+                    end_day,
+                    time(end_minute // 60, end_minute % 60),
+                    tzinfo=local.tzinfo,
+                )
+                wake_at = wake_local.astimezone(timezone.utc)
                 return wake_at, f"rest_window:{origin_date.isoformat()}:{start}-{end}"
     return None
 
@@ -677,7 +684,8 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
     settings = settings or read_settings(runtime, context)
     sleep = sleep_context(runtime, context, now=now, settings=settings)
     if not settings.enable_rest_reply_simulation:
-        if body_clock is not None and sleep.get("resting") and sleep.get("reason") == "sleep_window" and sleep.get("sleep"):
+        if (body_clock is not None and sleep.get("sleep")
+                and sleep.get("reason") in ("sleep_window", "outside_active_window")):
             body_clock.interrupt(context, sleep["sleep"], observed_at=now,
                                  grace_minutes=settings.rest_reply_awake_grace_minutes)
         return 0.0
@@ -694,7 +702,8 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
                                entry=backlog_entry(now=now, reason=decision["reason"], source=source,
                                                    capability=capability, sleep=sleep.get("sleep")))
     else:
-        if body_clock is not None and sleep.get("resting") and sleep.get("reason") == "sleep_window" and sleep.get("sleep"):
+        if (body_clock is not None and sleep.get("sleep")
+                and sleep.get("reason") in ("sleep_window", "outside_active_window")):
             body_clock.interrupt(context, sleep["sleep"], observed_at=now,
                                  grace_minutes=settings.rest_reply_awake_grace_minutes)
         if sleep.get("resting") and decision["reason"] != "awake_grace":

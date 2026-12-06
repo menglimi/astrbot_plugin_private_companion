@@ -674,5 +674,80 @@ class PrivateCatalogProviderSchemaTests(ExternalFixture, unittest.IsolatedAsynci
             self.assert_portable(json.loads(spec.parameters_json), spec.action)
 
 
+class AutoSendGeneratedImageGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Verify generated image auto_send obeys unified abort predicates, QQ pacing, and delivery recording."""
+
+    async def test_auto_send_aborts_on_recall_silent_barge_in_or_interrupt(self):
+        for flag in ("recall_aborted", "soft_barge_in_aborted", "silent_suppressed", "reply_interrupted"):
+            with self.subTest(flag=flag):
+                sent = []
+
+                async def fake_send(payload):
+                    sent.append(payload)
+
+                session = CoreReplyToolSession.__new__(CoreReplyToolSession)
+                session.event = NS(send=fake_send)
+                session.state = {flag: True, "_original_send": fake_send}
+                session.prepared = {}
+                session.context = NS(scope=NS(kind=ScopeKind.PRIVATE))
+                session.application = NS(runtime=None)
+
+                result = {"state": "succeeded"}
+                img = picture()
+                with patch(
+                    "companion_v2.conversation.media.output_settings.effective_settings",
+                    return_value={"image_delivery_mode": "auto_send", "inspect_generated_image": False},
+                ):
+                    encoded = await session._maybe_auto_send_generated_images("image.generate", "c-1", result, (img,))
+                self.assertEqual(sent, [])
+                parsed = json.loads(encoded)
+                self.assertFalse(parsed["delivered"])
+                self.assertTrue(parsed["aborted"])
+                self.assertEqual(parsed["abort_reason"], flag)
+
+    async def test_auto_send_uses_qq_pacing_and_records_delivery_when_allowed(self):
+        events_order = []
+
+        async def fake_pace(*, current_has_record=False):
+            events_order.append(("pace", current_has_record))
+
+        def fake_record_qq(*, had_record=False):
+            events_order.append(("record_qq", had_record))
+
+        async def fake_send(_payload):
+            events_order.append("send")
+
+        def fake_record_delivery(_event, _payload):
+            events_order.append("record_delivery")
+
+        session = CoreReplyToolSession.__new__(CoreReplyToolSession)
+        session.event = NS(send=fake_send, get_extra=lambda *_args, **_kwargs: None)
+        session.state = {
+            "_original_send": fake_send,
+            "_pace_qq_send": fake_pace,
+            "_record_qq_send": fake_record_qq,
+        }
+        session.prepared = {}
+        session.context = NS(scope=NS(kind=ScopeKind.PRIVATE))
+        session.application = NS(runtime=None)
+
+        result = {"state": "succeeded"}
+        img = picture()
+        with (
+            patch(
+                "companion_v2.conversation.media.output_settings.effective_settings",
+                return_value={"image_delivery_mode": "auto_send", "inspect_generated_image": False},
+            ),
+            patch(
+                "astrbot_host.core_reply_idempotency.record_core_reply_delivery",
+                side_effect=fake_record_delivery,
+            ),
+        ):
+            encoded = await session._maybe_auto_send_generated_images("image.generate", "c-2", result, (img,))
+        parsed = json.loads(encoded)
+        self.assertTrue(parsed["delivered"])
+        self.assertEqual(events_order, [("pace", False), "send", ("record_qq", False), "record_delivery"])
+
+
 if __name__ == "__main__":
     unittest.main()

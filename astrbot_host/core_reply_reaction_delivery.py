@@ -308,14 +308,17 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
             context, turn_id, "reply-attachment", reaction["intent"], **kwargs),
             timeout=outer_timeout)
         await authorize()
-        images = semantic.reactions.native_images(context, turn_id, "reply-attachment", payload)
+        images = await asyncio.to_thread(
+            semantic.reactions.native_images, context, turn_id, "reply-attachment", payload
+        )
         if not images:
             reaction["reason"] = "no_matching_image"
             logger.info("[CompanionV2] 表情附件未命中 event_ref=%s reason=%s",
                         core["prepared"].get("event_ref", "unknown"), reaction["reason"])
             return None
         original = images[0]
-        image = Image.fromBase64(base64.b64encode(original.content).decode("ascii"))
+        encoded = await asyncio.to_thread(lambda data=original.content: base64.b64encode(data).decode("ascii"))
+        image = Image.fromBase64(encoded)
         object.__setattr__(image, "_companion_v2_reaction_attachment", reaction)
         reaction.update(payload=payload, content_hash=original.descriptor.content_hash,
                         delivery_mode=delivery_mode, image_format=settings["reactions_image_format"],

@@ -234,32 +234,36 @@ class OutboundDelivery:
 
     async def deliver(self, run):
         if self.private_account_router is not None:
-            request = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
-            if not self.private_account_router.ready(request, delivery_id=run.task.spec.request_ref):
+            def _check_router_ready():
+                req = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
+                return self.private_account_router.ready(req, delivery_id=run.task.spec.request_ref)
+
+            if not await asyncio.to_thread(_check_router_ready):
                 # No sender was entered and no effect begun: use the supervisor's
                 # established bounded backoff/deadline, keeping this exact outbox.
                 return TaskResult("failed", retryable=True)
-        envelope = self._dispatch(run)
+        envelope = await asyncio.to_thread(self._dispatch, run)
         try:
             if self.private_account_router is not None:
-                request = DeliveryRequest.restore(self._row(envelope.part_id)["request_json"])
+                request = await asyncio.to_thread(
+                    lambda: DeliveryRequest.restore(self._row(envelope.part_id)["request_json"])
+                )
                 receipt = await self.private_account_router.send(envelope, request, self.sender)
             else:
                 receipt = await self.sender.send(envelope)
             if not isinstance(receipt, DeliveryReceipt) or (receipt.part_id, receipt.operation_id) != (envelope.part_id, envelope.operation_id):
                 raise TaskError("delivery_receipt_mismatch", "sender returned no receipt for this dispatch")
-            require(self.record_receipt(receipt))
+            return await asyncio.to_thread(self._complete_receipt_and_result, receipt)
         except asyncio.CancelledError:
-            self._unknown(envelope.part_id)
+            await asyncio.to_thread(self._unknown, envelope.part_id)
             raise
         except Exception as error:
             logger.warning("V2 outbound receipt could not be recorded delivery=%s error_type=%s code=%s",
                            envelope.part_id, type(error).__name__, getattr(error, "code", "delivery_receipt_failed"))
-            self._unknown(envelope.part_id)
-        return self._result(self._row(envelope.part_id))
+            return await asyncio.to_thread(self._unknown_and_result, envelope.part_id)
 
     @outcome
-    def record_receipt(self, receipt: DeliveryReceipt):
+    def _record_receipt_db(self, receipt: DeliveryReceipt):
         with self.runtime.transaction() as connection:
             row = self._row(receipt.part_id)
             if self.private_account_router is not None:
@@ -298,9 +302,27 @@ class OutboundDelivery:
                         OperationState.UNKNOWN if state == "unknown" else OperationState.ACCEPTED)
                 if self.on_receipt is not None:
                     self.on_receipt(request, receipt)
-        if state == "delivered" and self.on_delivered is not None:
-            self.on_delivered(receipt.part_id)
+            if state == "delivered" and self.on_delivered is not None:
+                try:
+                    self.on_delivered(receipt.part_id)
+                except Exception as error:
+                    logger.warning(
+                        "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
+                        receipt.part_id, type(error).__name__,
+                    )
         return state
+
+    @outcome
+    def record_receipt(self, receipt: DeliveryReceipt):
+        return require(self._record_receipt_db(receipt))
+
+    def _complete_receipt_and_result(self, receipt: DeliveryReceipt):
+        require(self.record_receipt(receipt))
+        return self._result(self._row(receipt.part_id))
+
+    def _unknown_and_result(self, delivery_id: str):
+        self._unknown(delivery_id)
+        return self._result(self._row(delivery_id))
 
     @staticmethod
     def _result(row):

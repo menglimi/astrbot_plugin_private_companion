@@ -317,15 +317,18 @@ class BackgroundHistory:
         unresolved_cutoff = stamp(at - UNRESOLVED_LOOKBACK)
         reset_grace_cutoff = stamp(at - RESET_UNRESOLVED_GRACE)
         counts = self.runtime.read_one("""SELECT
-            COUNT(DISTINCT CASE WHEN state = 'delivered' AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
-                THEN json_extract(request_json, '$.source_ref') END) AS unanswered,
-            COUNT(DISTINCT CASE WHEN state IN ('dispatched', 'accepted', 'unknown')
-                AND COALESCE(dispatched_at, '') >= ? AND COALESCE(dispatched_at, '') <= ?
-                AND (rowid > ? OR COALESCE(dispatched_at, '') >= ?)
-                THEN json_extract(request_json, '$.source_ref') END) AS unresolved
-            FROM background_deliveries WHERE origin_key = ? AND owner = 'proactive.contact'""",
-            (latest["last_input_at"] or "", at_stamp, reset_sequence,
-             unresolved_cutoff, at_stamp, reset_sequence, reset_grace_cutoff, context.key))
+            (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+             FROM background_deliveries
+             WHERE origin_key = ? AND owner = 'proactive.contact' AND state = 'delivered'
+               AND delivered_at > ? AND delivered_at <= ? AND rowid > ?) AS unanswered,
+            (SELECT COUNT(DISTINCT json_extract(request_json, '$.source_ref'))
+             FROM background_deliveries
+             WHERE origin_key = ? AND owner = 'proactive.contact'
+               AND state IN ('dispatched', 'accepted', 'unknown')
+               AND dispatched_at >= ? AND dispatched_at <= ?
+               AND (rowid > ? OR dispatched_at >= ?)) AS unresolved""",
+            (context.key, latest["last_input_at"] or "", at_stamp, reset_sequence,
+             context.key, unresolved_cutoff, at_stamp, reset_sequence, reset_grace_cutoff))
         return {**latest, "contacts_since_last_input": counts["unanswered"],
                 "unresolved_contacts": counts["unresolved"], "recipient_read": "unknown"}
 
@@ -334,7 +337,7 @@ class BackgroundHistory:
         self._authorize(context, action, at)
         cutoff = stamp(at - timedelta(minutes=within_minutes)) if within_minutes else ""
         reset = None if historical else boundary(self.runtime, context.scope)
-        query = """SELECT h.*, p.text, p.payload_hash, p.operation_id,
+        base_query = """SELECT h.*, p.text, p.payload_hash, p.operation_id,
             p.sender_json, p.platform_ref, p.state, p.receipt_ref AS part_receipt_ref,
             p.delivered_at AS part_delivered_at, p.batch_id AS part_batch_id,
             b.context_json, r.receipt_json
@@ -343,11 +346,10 @@ class BackgroundHistory:
             JOIN conversation_delivery_receipts r ON r.part_id = h.part_id AND r.receipt_ref = h.receipt_ref
             WHERE h.origin_key = ? AND h.delivered_at >= ? AND h.delivered_at <= ? AND b.rowid > ?
             """
+        base_params = [context.key, cutoff, stamp(at), reset["batch_sequence"] if reset is not None else 0]
         if part_id is not None:
-            query += " AND h.part_id = ?"
-        query += " ORDER BY h.history_sequence DESC"
-        rows = self.runtime.read_all(query, (context.key, cutoff, stamp(at),
-            reset["batch_sequence"] if reset is not None else 0, *((part_id,) if part_id is not None else ())))
+            base_query += " AND h.part_id = ?"
+            base_params.append(part_id)
         native_reply = None
         if self.messages is not None:
             from companion_v2.conversation.native_history import body, reference, rows as native_rows
@@ -362,49 +364,66 @@ class BackgroundHistory:
                 if item["delivered_at"] >= cutoff:
                     native_reply = {"owner": "conversation.native_assistant", **item, "reference": ref}
                     break
-        for row in rows:
-            try:
-                if (row["state"] != "delivered" or row["part_receipt_ref"] != row["receipt_ref"]
-                    or row["part_delivered_at"] != row["delivered_at"]
-                    or row["part_batch_id"] != row["batch_id"] or not row["platform_ref"]
-                    or TaskContext.restore(json.loads(row["context_json"])).key != context.key):
-                    continue
-                proof = json.loads(row["receipt_json"])
-                if any(proof.get(key) != value for key, value in {
-                    "part_id": row["part_id"], "operation_id": row["operation_id"],
-                    "origin_key": context.key, "payload_hash": row["payload_hash"],
-                    "status": "delivered", "delivered_at": row["delivered_at"],
-                    "sender": json.loads(row["sender_json"]), "platform_ref": row["platform_ref"],
-                    "receipt_ref": row["receipt_ref"],
-                }.items()):
-                    continue
-                if self.verify_platform_message is not None:
-                    self.verify_platform_message(context.scope, row["platform_ref"])
-                if self.messages is None:
-                    continue
-                batch = self.messages.batch(row["batch_id"])
-                active = self._reply_reads.get()
-                if row["part_id"] in active or len(active) >= 32:
-                    raise TaskError("delivery_history_invalid", "reply history ancestry is cyclic or too deep")
-                token = self._reply_reads.set(active | {row["part_id"]})
+        before_seq = None
+        page_limit = 1
+        while True:
+            page_sql = base_query
+            page_params = list(base_params)
+            if before_seq is not None:
+                page_sql += " AND h.history_sequence < ?"
+                page_params.append(before_seq)
+            page_sql += " ORDER BY h.history_sequence DESC LIMIT ?"
+            page_params.append(page_limit)
+            rows = self.runtime.read_all(page_sql, tuple(page_params))
+            if not rows:
+                break
+            for row in rows:
                 try:
-                    request = self.messages._request(batch, context, at, include_tools=False, historical=True)
-                    owner = self.messages.confirmed_reply_sources
-                    if owner is not None:
-                        owner._tool_dependencies(context, row["batch_id"], request)
-                    images, _, image_position = self.messages.reply_images.for_part(
-                        row, batch, context, at, request=request, with_position=True)
-                finally:
-                    self._reply_reads.reset(token)
-                if payload_hash(row["text"], images, image_position=image_position) != row["payload_hash"]:
+                    if (row["state"] != "delivered" or row["part_receipt_ref"] != row["receipt_ref"]
+                        or row["part_delivered_at"] != row["delivered_at"]
+                        or row["part_batch_id"] != row["batch_id"] or not row["platform_ref"]
+                        or TaskContext.restore(json.loads(row["context_json"])).key != context.key):
+                        continue
+                    proof = json.loads(row["receipt_json"])
+                    if any(proof.get(key) != value for key, value in {
+                        "part_id": row["part_id"], "operation_id": row["operation_id"],
+                        "origin_key": context.key, "payload_hash": row["payload_hash"],
+                        "status": "delivered", "delivered_at": row["delivered_at"],
+                        "sender": json.loads(row["sender_json"]), "platform_ref": row["platform_ref"],
+                        "receipt_ref": row["receipt_ref"],
+                    }.items()):
+                        continue
+                    if self.verify_platform_message is not None:
+                        self.verify_platform_message(context.scope, row["platform_ref"])
+                    if self.messages is None:
+                        continue
+                    batch = self.messages.batch(row["batch_id"])
+                    active = self._reply_reads.get()
+                    if row["part_id"] in active or len(active) >= 32:
+                        raise TaskError("delivery_history_invalid", "reply history ancestry is cyclic or too deep")
+                    token = self._reply_reads.set(active | {row["part_id"]})
+                    try:
+                        request = self.messages._request(batch, context, at, include_tools=False, historical=True)
+                        owner = self.messages.confirmed_reply_sources
+                        if owner is not None:
+                            owner._tool_dependencies(context, row["batch_id"], request)
+                        images, _, image_position = self.messages.reply_images.for_part(
+                            row, batch, context, at, request=request, with_position=True)
+                    finally:
+                        self._reply_reads.reset(token)
+                    if payload_hash(row["text"], images, image_position=image_position) != row["payload_hash"]:
+                        continue
+                except (TaskError, ValueError, KeyError, TypeError):
                     continue
-            except (TaskError, ValueError, KeyError, TypeError):
-                continue
-            if native_reply is not None and native_reply["delivered_at"] >= row["delivered_at"]:
-                return native_reply
-            return {"owner": "conversation.confirmed_reply", "delivered_at": row["delivered_at"],
-                    "recipient_read": "unknown", "text": row["text"],
-                    "reference": {key: row[key] for key in ("part_id", "payload_hash", "receipt_ref", "delivered_at")}}
+                if native_reply is not None and native_reply["delivered_at"] >= row["delivered_at"]:
+                    return native_reply
+                return {"owner": "conversation.confirmed_reply", "delivered_at": row["delivered_at"],
+                        "recipient_read": "unknown", "text": row["text"],
+                        "reference": {key: row[key] for key in ("part_id", "payload_hash", "receipt_ref", "delivered_at")}}
+            if len(rows) < page_limit:
+                break
+            before_seq = rows[-1]["history_sequence"]
+            page_limit = 16
         return native_reply
 
     def verify_reply(self, reference, context, at, *, historical=False):

@@ -516,7 +516,7 @@ async def preseal_laya_for_expression_style(event, prepared, *, application, at,
     if application is None or not isinstance(prepared, dict):
         return None
     context = prepared.get("context")
-    if context is None or not laya_style_classifier_active(application, context):
+    if context is None or not await asyncio.to_thread(laya_style_classifier_active, application, context):
         return None
     from .core_reply_context import has_narrow_expression_style_candidates
     has_narrow = await asyncio.to_thread(has_narrow_expression_style_candidates, application, context, at)
@@ -526,10 +526,10 @@ async def preseal_laya_for_expression_style(event, prepared, *, application, at,
     if not callable(resolver):
         return None
     try:
-        service = resolver(context)
+        service = await asyncio.to_thread(resolver, context)
         if service is None:
             return None
-        facts = core_decision_facts(event, prepared, application, at=at)
+        facts = await asyncio.to_thread(core_decision_facts, event, prepared, application, at=at)
         if facts.get("is_bot_message") is True:
             return None
         channel = prepared.get("channel")
@@ -591,13 +591,13 @@ async def review_group_candidate(event, prepared, *, application, at):
     """Use the configured Laya route once and retain rule admission on failure."""
     resolver = getattr(application, "laya_decision_resolver", None)
     try:
-        service = resolver(prepared["context"]) if callable(resolver) else None
+        service = await asyncio.to_thread(resolver, prepared["context"]) if callable(resolver) else None
         if service is None:
             return {"status": "skipped", "reason": "laya_resolver_unavailable"}
         trace = getattr(service, "set_trace", None)
         if callable(trace):
             trace(event_ref=prepared["native_input"].event_id, source="group_admission")
-        facts = core_decision_facts(event, prepared, application, at=at)
+        facts = await asyncio.to_thread(core_decision_facts, event, prepared, application, at=at)
         result = await asyncio.wait_for(service.decide(facts, action_only=True), timeout=1.5)
         if isinstance(result, dict):
             return result
@@ -676,12 +676,12 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
                 }
             elif not isinstance(prior, dict):
                 if callable(resolver):
-                    service = resolver(prepared.get("context"))
+                    service = await asyncio.to_thread(resolver, prepared.get("context"))
                 if service is not None:
                     trace = getattr(service, "set_trace", None)
                     if callable(trace):
                         trace(event_ref=prepared.get("turn_id"), source="conversation")
-                    facts = core_decision_facts(event, prepared, application, at=at)
+                    facts = await asyncio.to_thread(core_decision_facts, event, prepared, application, at=at)
                     result = await service.decide(facts)
                     if not isinstance(result, dict):
                         raise ValueError("Laya service returned an invalid decision")
@@ -758,7 +758,7 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
     if callable(record_application_async):
         await record_application_async(app_payload)
     elif callable(record_application):
-        record_application(app_payload)
+        await asyncio.to_thread(record_application, app_payload)
     result.setdefault("elapsed_ms", round((perf_counter() - started) * 1000))
     prepared["laya_decision"] = result
     if instruction:

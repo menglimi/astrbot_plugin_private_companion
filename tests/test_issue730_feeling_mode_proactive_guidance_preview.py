@@ -370,8 +370,9 @@ class Deliverable1StateInjectionModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("sleep_pressure", context_text)
         self.assertIn("awake_minutes", context_text)
         self.assertIn("cycle_timeline", context_text)
-        self.assertIn("joy=7", context_text)
-        self.assertIn("随时间缓和后的当前参考", context_text)
+        self.assertIn("当前心绪", context_text)
+        self.assertIn("随时间缓和后的当前余韵", context_text)
+        self.assertNotIn("joy=7", context_text)
         self.assertIn(STATE_INSTRUCTION, request.system_prompt)
         self.assertIn(MOOD_REPLY_INSTRUCTION, request.system_prompt)
         self.assertIn(CYCLE_INSTRUCTION, request.system_prompt)
@@ -404,7 +405,7 @@ class Deliverable1StateInjectionModeTests(unittest.IsolatedAsyncioTestCase):
             "joy=", "anger=", "sorrow=", "fear=",
             '"energy"', "sleep_pressure", "awake_minutes", "sleep_debt_minutes",
             "cycle_timeline", "phase_expression", "energy_tendency", "reference_probability",
-            "情绪数值只影响", "随时间缓和后的当前参考",
+            "情绪数值只影响", "随时间缓和后的当前余韵",
             STATE_INSTRUCTION, MOOD_REPLY_INSTRUCTION, CYCLE_INSTRUCTION,
         ):
             self.assertNotIn(forbidden, combined, f"unexpected numeric token or rule leaked: {forbidden}")
@@ -433,7 +434,7 @@ class Deliverable1StateInjectionModeTests(unittest.IsolatedAsyncioTestCase):
             '"joy"', '"anger"', '"sorrow"', '"fear"', '"energy"',
             "joy=", "anger=", "sorrow=", "fear=",
             "sleep_pressure", "awake_minutes", "sleep_debt_minutes", "cycle_timeline",
-            "情绪数值只影响", "随时间缓和后的当前参考",
+            "情绪数值只影响", "随时间缓和后的当前余韵",
             STATE_INSTRUCTION, MOOD_REPLY_INSTRUCTION, CYCLE_INSTRUCTION, STATE_BAND_INSTRUCTION,
         ):
             self.assertNotIn(forbidden, combined, f"zero intensity leaked: {forbidden}")

@@ -187,32 +187,41 @@ class SelfReviewService:
             raise TaskError("self_review_material_changed", "reviewed behaviour changed or was withdrawn")
         return True
 
-    async def run(self, context, instruction):
+    async def run(self, context, instruction, *, prepared_job=None):
         if self.closed:
             raise TaskError("self_review_closed", "self-review worker is stopped")
         if KIND not in self.gateway.router.profiles:
             raise TaskError("model_task_unregistered", "self-review needs its background profile")
         await self.guard(context, instruction)
-        job = self.prepare(context, instruction, self.tasks.now())
+        job = prepared_job if prepared_job is not None else await asyncio.to_thread(
+            self.prepare, context, instruction, self.tasks.now()
+        )
         if job is None:
             return {"state": "no_reviewable_window"}
         request_key = digest([job["material_hash"], job["window_document"]])
         identifier = self.identifier(context, request_key)
-        if self.operations.get(identifier).is_success:
+
+        def _reserve_task_sync():
+            if self.operations.get(identifier).is_success:
+                return False
+            with self.runtime.transaction():
+                reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
+                    VersionRef(identifier, 1), identifier),
+                    parameter_hash=digest([context.key, request_key]), observed_at=job["at"]))
+                if reservation.replayed:
+                    return False
+                self.pending[identifier] = {**job, "request_key": request_key}
+                try:
+                    require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
+                        job["at"], job["at"] + timedelta(seconds=SELF_REVIEW_BUDGET_SECONDS))))
+                except BaseException:
+                    self.pending.pop(identifier, None)
+                    raise
+            return True
+
+        reserved = await asyncio.to_thread(_reserve_task_sync)
+        if not reserved:
             return {"state": "already_attempted", "task_id": identifier}
-        with self.runtime.transaction():
-            reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
-                VersionRef(identifier, 1), identifier),
-                parameter_hash=digest([context.key, request_key]), observed_at=job["at"]))
-            if reservation.replayed:
-                return {"state": "already_attempted", "task_id": identifier}
-            self.pending[identifier] = {**job, "request_key": request_key}
-            try:
-                require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
-                    job["at"], job["at"] + timedelta(seconds=SELF_REVIEW_BUDGET_SECONDS))))
-            except BaseException:
-                self.pending.pop(identifier, None)
-                raise
         try:
             result = require(await self.runner.run(context, identifier))
             state = result.task.state
@@ -227,21 +236,24 @@ class SelfReviewService:
             self.pending.pop(identifier, None)
             self.committed.discard(identifier)
 
-    async def _run_scheduled(self, context, instruction, cursor_key, at):
+    async def _run_scheduled(self, context, instruction, cursor_key, at, *, prepared_job=None):
         try:
-            result = await self.run(context, instruction)
+            if prepared_job is not None and getattr(self.run, "__func__", None) is SelfReviewService.run:
+                result = await self.run(context, instruction, prepared_job=prepared_job)
+            else:
+                result = await self.run(context, instruction)
         except Exception as error:
             # Remember the failure before re-raising it: the retry deadline and,
             # later, a restarted process both explain the window from this record.
-            self._record_failure(context, "failed", failure_code(error), at)
+            await asyncio.to_thread(self._record_failure, context, "failed", failure_code(error), at)
             raise
         if result["state"] in {"succeeded", "completed", "already_attempted"}:
-            self._advance_cursor(cursor_key, at)
+            await asyncio.to_thread(self._advance_cursor, cursor_key, at)
         elif result["state"] == "no_reviewable_window":
             self.next_checks[context.key] = self.tasks.now() + timedelta(seconds=self.empty_retry_seconds)
         else:
             code = failure_code(result.get("code"))
-            self._record_failure(context, "failed", code, at)
+            await asyncio.to_thread(self._record_failure, context, "failed", code, at)
             self.next_checks[context.key] = self.tasks.now() + timedelta(seconds=retry_delay(code))
         return result
 
@@ -249,12 +261,17 @@ class SelfReviewService:
         job = self.pending[run.task.task_id]
         context = job["context"]
         await self.guard(context, job["instruction"])
-        run.validate()
-        owner_key = digest(self.evidence.receipts.life.owner(context))
-        scope_key = digest(context.scope)
-        active_rules = expression_feedback.recent_adopted_rules(
-            self.runtime, owner_key=owner_key, scope_key=scope_key, at=self.tasks.now(),
-        )
+
+        def _prepare_prompt_inputs_sync():
+            run.validate()
+            owner_key = digest(self.evidence.receipts.life.owner(context))
+            scope_key = digest(context.scope)
+            active_rules = expression_feedback.recent_adopted_rules(
+                self.runtime, owner_key=owner_key, scope_key=scope_key, at=self.tasks.now(),
+            )
+            return owner_key, scope_key, active_rules
+
+        owner_key, scope_key, active_rules = await asyncio.to_thread(_prepare_prompt_inputs_sync)
         material = {"review_window": job["window_document"], "evidence": job["catalogue"]}
         # Keep the system instruction strictly fixed to PROMPT for 100% KV-cache stability;
         # per-round conditional rule feedback and the 5th inner voice channel ride in user_instruction.
@@ -285,47 +302,52 @@ class SelfReviewService:
                 allowed_evidence=evidence_handles(job["window"]), now=self.tasks.now(),
                 allowed_signal_ids=allowed_signals)
             await self.guard(context, job["instruction"])
-            with self.runtime.transaction() as connection:
-                run.validate()
-                run.begin_effect()
-                run_id = "self-review:" + digest([context.key, job["request_key"]])
-                now = self.tasks.now()
-                at = stamp(now)
-                has_questions = any(item.kind == "ask_user" for item in output.guidance)
-                connection.execute("""INSERT INTO role_self_review_runs VALUES
-                    (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (run_id, owner_key, scope_key,
-                     encode(job["window_document"]), job["material_hash"], output.summary,
-                     "pending" if has_questions else "decided", at, None if has_questions else at))
-                for ordinal, item in enumerate(output.guidance):
-                    if item.kind == "no_change":
-                        continue
-                    automatic = item.kind in AUTO_APPLY_KINDS
-                    state = "accepted" if automatic else "pending"
-                    decided_at = at if automatic else None
-                    decided_by = AUTO_ACTOR if automatic else None
-                    decision_key = digest([run_id, ordinal, "automatic"]) if automatic else None
-                    connection.execute("""INSERT INTO role_self_review_items VALUES
-                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (run_id + ":item:" + str(ordinal), run_id, owner_key,
-                         scope_key, item.kind, item.observation, item.next_action,
-                         item.confidence, encode(sorted(item.evidence_handles)), stamp(item.expires_at),
-                         state, at, decided_at, decided_by, decision_key, ordinal))
-                if output.rule_feedback:
-                    expression_feedback.apply_structured_feedback(
-                        connection, owner_key=owner_key, scope_key=scope_key,
-                        verdicts=output.rule_feedback, source_run_id=run_id, at=now,
-                    )
-                require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=now))
-                self.committed.add(run.task.task_id)
-                run.record_operation(run.task.task_id)
+
+            def _commit_review_sync():
+                with self.runtime.transaction() as connection:
+                    run.validate()
+                    run.begin_effect()
+                    run_id = "self-review:" + digest([context.key, job["request_key"]])
+                    now = self.tasks.now()
+                    at = stamp(now)
+                    has_questions = any(item.kind == "ask_user" for item in output.guidance)
+                    connection.execute("""INSERT INTO role_self_review_runs VALUES
+                        (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (run_id, owner_key, scope_key,
+                         encode(job["window_document"]), job["material_hash"], output.summary,
+                         "pending" if has_questions else "decided", at, None if has_questions else at))
+                    for ordinal, item in enumerate(output.guidance):
+                        if item.kind == "no_change":
+                            continue
+                        automatic = item.kind in AUTO_APPLY_KINDS
+                        state = "accepted" if automatic else "pending"
+                        decided_at = at if automatic else None
+                        decided_by = AUTO_ACTOR if automatic else None
+                        decision_key = digest([run_id, ordinal, "automatic"]) if automatic else None
+                        connection.execute("""INSERT INTO role_self_review_items VALUES
+                            (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (run_id + ":item:" + str(ordinal), run_id, owner_key,
+                             scope_key, item.kind, item.observation, item.next_action,
+                             item.confidence, encode(sorted(item.evidence_handles)), stamp(item.expires_at),
+                             state, at, decided_at, decided_by, decision_key, ordinal))
+                    if output.rule_feedback:
+                        expression_feedback.apply_structured_feedback(
+                            connection, owner_key=owner_key, scope_key=scope_key,
+                            verdicts=output.rule_feedback, source_run_id=run_id, at=now,
+                        )
+                    require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=now))
+                    self.committed.add(run.task.task_id)
+                    run.record_operation(run.task.task_id)
+                return run_id
+
+            run_id = await asyncio.to_thread(_commit_review_sync)
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run_id,
                 receipt_ref=run.task.task_id, operation_id=run.task.task_id)
         except BaseException:
             if run.task.task_id not in self.committed:
-                self.gateway.ledger.discard(completion.call_id)
+                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
             raise
 
     def _metadata_key(self, prefix, context):
@@ -334,8 +356,7 @@ class SelfReviewService:
     def _cursor(self, context):
         """Persisted review cursor: the last closed window this role was reviewed over."""
         key = self._metadata_key(CURSOR_PREFIX, context)
-        with self.runtime.transaction() as connection:
-            row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
         if row is None:
             return key, None
         value = json.loads(row["value"])
