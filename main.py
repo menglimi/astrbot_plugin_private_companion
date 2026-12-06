@@ -51,12 +51,14 @@ from .astrbot_host.core_reply import (
     finish_core_reply_presence,
     inject_core_reply_prompt,
     is_core_sendable_message,
+    is_task_error,
     prepare_core_reply_event,
     register_active_core_reply,
     repair_tool_call_history,
     restore_core_reply_event,
     restore_core_reply_prepared,
     suppress_recalled_turn_history,
+    task_error_code,
     unregister_active_core_reply,
 )
 from .astrbot_host.core_reply_tools import (
@@ -146,6 +148,7 @@ from .astrbot_host.event_routing import (
 from .astrbot_host.shared_host_migration import migrate_single_target_config
 from .astrbot_host.storage_location import prepare_storage_root, resolve_data_root
 from companion_v2.product import PRODUCT_VERSION
+from companion_v2.execution.models import TaskError
 from companion_v2.diagnostics.inbound import InboundNoReplyLedger, SUPPRESSED, UNMET
 from companion_v2.conversation.private_reply_context import merged_input_sequence
 from .astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
@@ -201,6 +204,7 @@ CORE_REPLY_SEND_DENIAL_HINTS = {
     "host_not_running": "共享宿主未在运行，本条回复作废",
     "host_terminated": "共享宿主正在停止，本条回复作废",
     "host_target_mismatch": "本轮回复的目标在生成期间改变，本条回复作废",
+    "host_connection_changed": "该账号的原生连接在热重载前后已被替换，本条回复作废（不会补发）",
     "core_reply_target_changed": "本轮回复的目标在准入之后改变，本条回复作废",
     "core_reply_event_changed": "原生事件在准入之后改变，本条回复作废",
     "core_reply_context_changed": "身份、路由或角色在准入之后改变，本条回复作废",
@@ -327,7 +331,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             super().__init__(context, config)
             self._host_start_task = None
-            self._core_reply_owner = object()
+            self._core_reply_owner = None
             self._startup_failure_key = None
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
@@ -1370,22 +1374,54 @@ class PrivateCompanionV2StagingPlugin(Star):
         await handle_command(self, event)
 
     def _core_reply_owner_token(self):
-        token = getattr(self, "_core_reply_owner", None)
-        if token is None:
-            token = object()
-            self._core_reply_owner = token
+        # The token captures the running shared host session as well as this
+        # plugin instance. A reload that keeps the instance but rebuilds
+        # ``staging.session`` swaps the delivery callbacks (application, lease
+        # and connection watcher) without changing the instance, so an in-flight
+        # reply must be able to notice that handover too.
+        session = getattr(getattr(self, "staging", None), "session", None)
+        cached = getattr(self, "_core_reply_owner", None)
+        if cached is not None and cached[0] is session:
+            return cached[1]
+        token = object()
+        self._core_reply_owner = (session, token)
         return token
 
     def _core_reply_delivery_callbacks(self, event, prepared, *, target):
         event_ref = prepared.get("event_ref")
         origin_key = prepared.get("origin_key")
         channel = prepared.get("channel")
-        session = getattr(self.staging, "session", None)
+
+        def current_session():
+            return getattr(self.staging, "session", None)
+
+        def assert_current_connection():
+            session = current_session()
+            if session is None:
+                raise TaskError("host_not_running", "the shared host is not running")
+            session.assert_connection_current(prepared)
+
+        install_session = current_session()
+
+        async def wait_current_connection_changed():
+            # Only installed while a session exists, so the fallback is never
+            # None here: prefer the session running now (a rebuilt session inside
+            # the same instance must be watched too) and never return early --
+            # returning would cancel a healthy turn.
+            session = current_session() or install_session
+            await session.wait_connection_changed(prepared)
+
         connection_callbacks = {}
         if prepared.get("connection_lease") is not None:
+            # Without a running session there is nothing to watch yet. Leaving
+            # ``wait_connection_changed`` as None keeps the guard from cancelling
+            # this turn immediately or from waiting forever; ``_adopt_core_reply_delivery``
+            # re-installs a real watcher as soon as a session takes over.
             connection_callbacks = {
-                "assert_connection_current": lambda: session.assert_connection_current(prepared),
-                "wait_connection_changed": lambda: session.wait_connection_changed(prepared),
+                "assert_connection_current": assert_current_connection,
+                "wait_connection_changed": (
+                    wait_current_connection_changed if install_session is not None else None
+                ),
             }
 
         async def authorize_core_send(current):
@@ -1410,7 +1446,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             dsh = getattr(self, "_dsh_tasks", None)
             if dsh is not None:
                 dsh.confirm_sent(event, text)
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+            observer = getattr(current_session(), "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
 
@@ -1421,10 +1457,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 observe_core_reply_delivery(event, stage)
                 if stage in {"started", "stream_started", "returned"}:
                     presence_stage = "returned" if stage == "returned" else "delivering"
-                    observe_native_reply_presence(getattr(session, "application", None), prepared, presence_stage)
+                    observe_native_reply_presence(getattr(current_session(), "application", None), prepared, presence_stage)
 
         def finish_core_reply_end():
-            application = getattr(getattr(self.staging, "session", None), "application", None)
+            application = getattr(current_session(), "application", None)
             observe_native_reply_presence(application, prepared, "finished")
 
         def release_followups_on_recall(aborted_event):
@@ -1462,7 +1498,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.core_reply_voice import prepare_core_reply_voice_message
             from .astrbot_host.core_reply_reaction_delivery import prepare_core_reaction_message
             from .astrbot_host.core_reply_outbound import prepare_core_reply_outbound_message
-            session = getattr(self.staging, "session", None)
+            session = current_session()
             message = await prepare_core_reaction_message(
                 event, message, authorize=authorize,
                 segment_index=segment_index, segment_count=segment_count)
@@ -1477,8 +1513,17 @@ class PrivateCompanionV2StagingPlugin(Star):
             return prepare_core_reply_outbound_message(
                 event, current, message, segment_index=segment_index)
 
-        observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
-        application = getattr(getattr(self.staging, "session", None), "application", None)
+        def submit_core_media(work):
+            session = current_session()
+            observer = getattr(session, "core_reply_observations", None)
+            submit = getattr(observer, "submit", None)
+            if callable(submit):
+                return submit(work)
+            if session is None or getattr(session, "application", None) is None:
+                raise RuntimeError("shared host session is not running")
+            return work()
+
+        application = getattr(current_session(), "application", None)
         return {
             **connection_callbacks,
             "authorize": authorize_core_send,
@@ -1489,7 +1534,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             "on_recall_abort": release_followups_on_recall,
             "has_surviving_followups": has_surviving_followups,
             "prepare_send": prepare_core_voice,
-            "media_submit": getattr(observer, "submit", None),
+            "media_submit": submit_core_media,
             "application": application,
             "astrbot_context": getattr(self, "context", None),
         }
@@ -1508,22 +1553,79 @@ class PrivateCompanionV2StagingPlugin(Star):
             target = None
         owner = self._core_reply_owner_token()
         changed_owner = state.get("owner") is not owner
+        # A denial outlives this call. ``on_decorating_result`` re-enters adoption
+        # under the same owner, and a second hot reload can hand the turn to yet
+        # another instance; reading the denial back keeps both passes from
+        # re-installing the watcher and washing the guard away.
+        rebind_denied_error = state.get("_rebind_denied_error")
         if changed_owner:
             prepared = restore_core_reply_prepared(prepared)
+            # A half-started replacement must never take ownership: switching the
+            # owner before its shared host session can authorize would fence this
+            # turn behind an instance that cannot deliver it.
+            session = getattr(self.staging, "session", None)
+            application = getattr(session, "application", None)
+            if session is None or application is None:
+                return False
+            require_running = getattr(application, "require_running", None)
+            if callable(require_running):
+                try:
+                    require_running()
+                except BaseException as error:
+                    if is_task_error(error):
+                        return False
+                    raise
+            if rebind_denied_error is None and prepared.get("connection_lease") is not None:
+                rebind = getattr(session, "rebind_connection_lease", None)
+                if callable(rebind):
+                    try:
+                        prepared = rebind(prepared)
+                    except BaseException as error:
+                        code = task_error_code(error)
+                        if code in {"host_not_running", "host_account_offline"}:
+                            # Transient: the account may still come online under
+                            # this very connection.  Keep the previous owner so a
+                            # later attempt can rebind; a send attempted while the
+                            # account stays offline is refused before delivery.
+                            return False
+                        if code == "host_connection_changed":
+                            # Irreversible: the underlying connection was replaced.
+                            # Adopt the owner so the new instance records the
+                            # denial, but never let a background watcher cancel
+                            # this turn around authorize_delivery / on_denied.
+                            rebind_denied_error = error
+                        else:
+                            raise
         callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
+        if rebind_denied_error is not None:
+            denied = rebind_denied_error
+
+            def refuse_rebind_denied():
+                raise denied
+
+            callbacks["wait_connection_changed"] = None
+            callbacks["assert_connection_current"] = refuse_rebind_denied
         if not adopt_core_reply_event(event, owner=owner, prepared=prepared, **callbacks):
             return False
+        if rebind_denied_error is not None:
+            # Keep the denial on the turn itself so every later adoption -- the
+            # same owner in ``on_decorating_result`` or a newer instance after
+            # another reload -- still refuses to send and never re-arms a watcher.
+            state["_rebind_denied_error"] = rebind_denied_error
         if prepared.get("channel") == "group":
             try:
                 application = getattr(getattr(self.staging, "session", None), "application", None)
                 participation = getattr(getattr(application, "tools", None), "group_participation", None)
                 admission = getattr(participation, "admission", None)
-                observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
                 if admission is not None:
                     adopt_core_reply_tracking(
                         event, admission=admission, now=self.staging.now,
-                        submit=getattr(observer, "submit", None), prepared=prepared,
-                        reopen=changed_owner)
+                        submit=callbacks.get("media_submit"), prepared=prepared,
+                        # A rebind denial is irreversible: the turn is already
+                        # fenced for this delivery, so reopening the group
+                        # tracking as in-flight would promise a send that can
+                        # never happen.
+                        reopen=changed_owner and rebind_denied_error is None)
             except Exception:
                 logger.warning("[CompanionV2] 核心群回复跟踪接管失败", exc_info=True)
         return True
@@ -2129,9 +2231,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 self._observe_core_phase(prepared, "completed")
             return
 
+        delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
         prepare_core_reply_event(
             event, prepared, owner=self._core_reply_owner_token(),
-            **self._core_reply_delivery_callbacks(event, prepared, target=target))
+            **delivery_callbacks)
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
         media = getattr(observer, "media", None)
         if callable(media):
@@ -2147,12 +2250,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "group" and group_admission is not None:
             application = getattr(getattr(self.staging, "session", None), "application", None)
             participation = getattr(getattr(application, "tools", None), "group_participation", None)
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
             if participation is not None:
                 prepare_core_reply_tracking(
                     event, prepared, admission=participation.admission, now=self.staging.now,
                     reason=group_admission.get("reason", ""), mentioned=group_admission.get("mentioned", False),
-                    submit=getattr(observer, "submit", None))
+                    submit=delivery_callbacks.get("media_submit"))
         prepare_core_reply_segmentation(event)
         self._observe_session(event)
         if suppress_reply:

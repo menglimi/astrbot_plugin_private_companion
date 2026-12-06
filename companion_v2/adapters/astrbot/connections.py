@@ -18,6 +18,7 @@ class NativeConnectionLease:
     generation: int
     platform: object
     client: object
+    transport: object = None
 
 
 @dataclass
@@ -192,12 +193,23 @@ class NativeAccountConnections:
             if record.state != "online" and (connected or record.reason_code != "host_account_offline"):
                 raise TaskError(record.reason_code, "the configured account has no usable native connection")
             return NativeConnectionLease((record.account.platform_id, record.account.self_id),
-                                         record.generation, record.platform, record.client)
+                                         record.generation, record.platform, record.client, record.transport)
 
     def assert_current(self, lease, *, connected=True):
         with self._lock:
             current = self.acquire(lease.account_key, connected=connected)
+            transport_changed = hasattr(lease, "transport") and current.transport is not lease.transport
             if (current.generation != lease.generation or current.platform is not lease.platform
-                    or current.client is not lease.client):
+                    or current.client is not lease.client or transport_changed):
                 raise TaskError("host_connection_changed", "the account connection changed during this operation")
+            return current
+
+    def rebind_lease(self, lease, *, connected=True):
+        """Rebind a lease from a previous plugin instance only if the live underlying connection is identical."""
+        with self._lock:
+            current = self.acquire(lease.account_key, connected=connected)
+            transport_changed = hasattr(lease, "transport") and current.transport is not lease.transport
+            if (current.platform is not lease.platform or current.client is not lease.client
+                    or transport_changed):
+                raise TaskError("host_connection_changed", "the account connection changed across reload")
             return current

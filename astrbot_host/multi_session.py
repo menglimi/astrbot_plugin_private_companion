@@ -823,6 +823,14 @@ class MultiHostSession:
         if lease is not None:
             self.bridge.connections.assert_current(lease)
 
+    def rebind_connection_lease(self, prepared):
+        lease = prepared.get("connection_lease")
+        if lease is None:
+            return prepared
+        self.application.require_running()
+        rebound = self.bridge.connections.rebind_lease(lease)
+        return {**prepared, "connection_lease": rebound}
+
     async def wait_connection_changed(self, prepared):
         lease = prepared.get("connection_lease")
         if lease is not None:
