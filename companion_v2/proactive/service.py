@@ -766,10 +766,15 @@ class ProactiveContacts:
 
     def _last_plan_at(self, context, name):
         """When this relationship last sealed a voice or poke plan, if ever."""
-        document_path = {"voice": "$.voice", "poke": "$.poke"}[name]
-        row = self.runtime.read_one("""SELECT created_at FROM proactive_contacts
-            WHERE origin_key = ? AND json_extract(record_json, ?) IS NOT NULL
-            ORDER BY created_at DESC LIMIT 1""", (context.key, document_path))
+        query = {
+            "voice": """SELECT created_at FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.voice') IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1""",
+            "poke": """SELECT created_at FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.poke') IS NOT NULL
+                ORDER BY created_at DESC LIMIT 1""",
+        }[name]
+        row = self.runtime.read_one(query, (context.key,))
         return datetime.fromisoformat(row["created_at"]) if row is not None else None
 
     def _planned_pokes(self, context, preferences, at):
@@ -1184,6 +1189,7 @@ class ProactiveContacts:
                             else:
                                 self._continuity(context, history, interaction, automatic_origin, at)
                             feasible, originals, records_by_id = [], {}, {}
+                            prior_by_purpose = {}
                             for intent in intents:
                                 if not explicit_reminder and preferences.reason(
                                         intent.purpose, ignore_time_restrictions=administrator_test,
@@ -1198,9 +1204,14 @@ class ProactiveContacts:
                                 # Preference weights affect this competition only, never rights or scheduling.
                                 weight = preferences.weight(intent.purpose)
                                 if automatic_origin is not None:
-                                    prior = self.runtime.read_one("""SELECT record_json FROM proactive_contacts
-                                        WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
-                                        ORDER BY created_at DESC LIMIT 1""", (context.key, intent.purpose))
+                                    if intent.purpose not in prior_by_purpose:
+                                        prior_by_purpose[intent.purpose] = self.runtime.read_one(
+                                            """SELECT record_json FROM proactive_contacts
+                                            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = ?
+                                            ORDER BY created_at DESC LIMIT 1""",
+                                            (context.key, intent.purpose),
+                                        )
+                                    prior = prior_by_purpose[intent.purpose]
                                     if prior is not None:
                                         previous = json.loads(prior["record_json"])
                                         feedback = previous.get("silence_feedback", {})

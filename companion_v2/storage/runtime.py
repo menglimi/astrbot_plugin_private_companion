@@ -607,6 +607,32 @@ class StorageRuntime:
             "json_extract(value, '$.task_id')) "
             "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' AND json_valid(value)",
         ),
+        (
+            "execution_tasks",
+            "idx_execution_tasks_origin_kind_created",
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_created "
+            "ON execution_tasks(origin_key, kind, created_at DESC, task_id)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_purpose_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_purpose_recent "
+            "ON proactive_contacts(origin_key, json_extract(record_json, '$.purpose'), created_at DESC)",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_voice_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_voice_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.voice') IS NOT NULL",
+        ),
+        (
+            "proactive_contacts",
+            "idx_proactive_contacts_origin_poke_recent",
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_poke_recent "
+            "ON proactive_contacts(origin_key, created_at DESC) "
+            "WHERE json_extract(record_json, '$.poke') IS NOT NULL",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024

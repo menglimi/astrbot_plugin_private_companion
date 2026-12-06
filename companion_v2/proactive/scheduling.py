@@ -1568,7 +1568,7 @@ class ContactSchedule:
                 lambda: (
                     row["at"]
                     if (row := self.runtime.read_one(
-                        "SELECT MAX(created_at) AS at FROM execution_tasks WHERE origin_key = ? AND kind = ?",
+                        "SELECT created_at AS at FROM execution_tasks WHERE origin_key = ? AND kind = ? ORDER BY created_at DESC LIMIT 1",
                         (context.key, CONTACT_KIND),
                     ))
                     else None
@@ -1582,10 +1582,11 @@ class ContactSchedule:
             lambda: (
                 row["at"]
                 if (row := self.runtime.read_one(
-                    """SELECT MAX(t.created_at) AS at FROM execution_tasks t
+                    """SELECT t.created_at AS at FROM execution_tasks t
                         LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
                         WHERE t.origin_key = ? AND t.kind = ?
-                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'""",
+                          AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'
+                        ORDER BY t.created_at DESC LIMIT 1""",
                     (context.key, CONTACT_KIND),
                 ))
                 else None
