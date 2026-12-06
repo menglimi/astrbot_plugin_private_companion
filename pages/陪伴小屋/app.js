@@ -1239,50 +1239,25 @@ function syncRailTierFiltering(){
     dirtySections:collectDirtyNavSections(),
   });
 }
-function configTierShellMarkup(section){
-  const tiers=window.CompanionConfigTiers;
-  if(!tiers||!section)return '';
-  const {hiddenCount}=syncRailTierFiltering();
-  const extraDirty=typeof allFeatureDirtyCount==='function'?allFeatureDirtyCount():0;
-  const dirtyCount=tiers.collectDirtyCount()+extraDirty;
-  return tiers.renderTierBar({
-    activeSection:section,
-    dirtyCount,
-    hiddenNavCount:hiddenCount,
-    showCoreHub:true,
-  });
-}
-function insertConfigTierShell(host,section){
-  const markup=configTierShellMarkup(section);
-  if(!markup||!host)return;
-  const body=host.querySelector(':scope > .shell-panel-body')||host.querySelector('.shell-panel-body');
-  if(body){body.insertAdjacentHTML('afterbegin',markup);return;}
-  const anchor=host.querySelector('.role-context')||host.querySelector('.shell-panel-head');
-  if(anchor)anchor.insertAdjacentHTML('afterend',markup);
-  else host.insertAdjacentHTML('afterbegin',markup);
+function pruneStrayConfigTierShells(host){
+  if(!host||typeof host.querySelectorAll!=='function')return;
+  const appearanceRoot=host.querySelector('#appearanceWorkspace');
+  for(const node of host.querySelectorAll('[data-cfg-tier-shell]')){
+    if(!appearanceRoot||!appearanceRoot.contains(node))node.remove();
+  }
 }
 function updateConfigTierShell(){
   syncRailTierFiltering();
   const host=$('#shellPanel');
+  pruneStrayConfigTierShells(host);
   const section=window.CompanionShell?.section||null;
-  if(host&&!host.hidden&&section){
-    const existing=host.querySelector('[data-cfg-tier-shell]');
-    const markup=configTierShellMarkup(section);
-    if(existing&&markup){
-      existing.outerHTML=markup;
-      icons(host.querySelector('[data-cfg-tier-shell]')||host);
-    }else if(!existing&&markup){
-      insertConfigTierShell(host,section);
-      icons(host.querySelector('[data-cfg-tier-shell]')||host);
-    }
-  }
   if(section==='all'&&document.querySelector('#allFeatureResultsHost')){
     filterAllFeatures(allFeaturesState.query||'');
   }
 }
 window.addEventListener('companion:config-tier-changed',updateConfigTierShell);
 window.addEventListener('companion:workbench-state',()=>{
-  if(window.CompanionConfigTiers&&window.CompanionShell?.section)updateConfigTierShell();
+  if(window.CompanionConfigTiers)updateConfigTierShell();
 });
 function updateRoleContext(){
   const host=$('#shellPanel');
@@ -1312,7 +1287,6 @@ function paintPanel(){
       :view?renderViewPanel(view)
       :renderHomePanel();
     if(host.innerHTML.trim())insertRoleContext(host,roleContextMarkup());
-    if(host.innerHTML.trim()&&section)insertConfigTierShell(host,section);
     host.hidden=!host.innerHTML.trim();
     if(fromRail&&!host.hidden){
       const heading=host.querySelector('.shell-panel-head h2');
@@ -1325,6 +1299,7 @@ function paintPanel(){
   /* 面板里可能有需要挂载的工作区（记忆、模型、语义等）。
      这一步必须在 innerHTML 之后，否则容器还不存在。 */
   mountPanelWorkspaces();
+  pruneStrayConfigTierShells(host);
   icons();
 }
 
@@ -6838,7 +6813,7 @@ const searchIndex=[
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
-  ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['外观与设置','主题、密度、圆角、字号、动效与配置视图','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','配置视图','新手核心','新手核心 6 项','常用进阶','专家实验室']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];

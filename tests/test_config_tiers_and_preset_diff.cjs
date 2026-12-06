@@ -567,10 +567,115 @@ test("原生 <dialog> 无障碍弹窗：支持 showModal、Escape 取消关闭�
   assert.equal(focusedEl, triggerBtn, "关闭弹窗后焦点必须回退到原触发按钮");
 });
 
+test("外观与设置页收纳：唯一槽位幂等刷新、完整解绑监听与非外观页零残留", () => {
+  const winListeners = new Map();
+  const rootListeners = new Map();
+  let slotHtml = "";
+  const panel = { hidden: false };
+  const slot = {
+    innerHTML: "",
+    closest: sel => (sel === ".ap-config-tier-panel" ? panel : null),
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  Object.defineProperty(slot, "innerHTML", {
+    get: () => slotHtml,
+    set: v => { slotHtml = String(v); },
+  });
+
+  let rootHtml = "";
+  const root = {
+    innerHTML: "",
+    addEventListener(type, fn) { rootListeners.set(type, fn); },
+    removeEventListener(type) { rootListeners.delete(type); },
+    querySelector(sel) {
+      if (sel === "[data-ap-config-tier-slot]") return slot;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  Object.defineProperty(root, "innerHTML", {
+    get: () => rootHtml,
+    set: v => {
+      rootHtml = String(v);
+      const m = rootHtml.match(/data-ap-config-tier-slot>([\s\S]*?)<\/div>\s*<\/section>/);
+      if (m) slotHtml = m[1];
+    },
+  });
+
+  const registeredSources = new Map();
+  const { win } = loadInSandbox(["config-tiers.js", "appearance-page.js"], {
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
+      return true;
+    },
+    document: {
+      activeElement: null,
+      getElementById: () => null,
+    },
+    matchMedia: () => ({ matches: false }),
+    CompanionTheme: { THEMES: [{ id: "courtyard", label: "庭院", note: "清爽", mode: "light" }] },
+    CompanionProduct: {
+      appearance: () => ({ theme: "courtyard", density: "standard", radius: "standard", typeScale: "m", motion: "full" }),
+      followLight: () => false,
+    },
+    CompanionSearchRegistry: {
+      register(id, fn) { registeredSources.set(id, fn); },
+    },
+  });
+
+  /* 全局搜索注册校验 */
+  const regFn = registeredSources.get("module.appearance.config_tier");
+  assert.equal(typeof regFn, "function", "appearance-page.js 必须向 CompanionSearchRegistry 注册配置视图词条");
+  const regItems = regFn();
+  assert.equal(regItems.length, 1);
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(regItems[0].location)),
+    { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-cfg-tier-shell]" },
+  );
+
+  /* 挂载后槽位中严格有 1 个 [data-cfg-tier-shell] */
+  win.CompanionAppearancePage.mount(root);
+  assert.equal((rootHtml.match(/data-cfg-tier-shell/g) || []).length, 1, "首次渲染外观页应严格包含 1 个配置视图条");
+  assert.equal((slotHtml.match(/data-cfg-tier-shell/g) || []).length, 1);
+
+  /* 反复派发高频事件（workbench-state / scope-changed / config-tier-changed / modules-ready），始终严格为 1 */
+  for (let i = 0; i < 6; i++) {
+    win.dispatchEvent(new win.CustomEvent("companion:workbench-state"));
+    win.dispatchEvent(new win.CustomEvent("companion:scope-changed"));
+    win.dispatchEvent(new win.CustomEvent("companion:modules-ready"));
+  }
+  win.CompanionConfigTiers.setTier("core");
+  assert.equal((slotHtml.match(/data-cfg-tier-shell/g) || []).length, 1, "高频事件叠加切档后槽位内仍必须严格为 1 个");
+  assert.match(slotHtml, /data-active-tier="core"/);
+  assert.equal((slotHtml.match(/data-cfg-core-jump="/g) || []).length, 6);
+
+  /* 卸载后监听必须彻底清理，不再响应后续事件 */
+  win.CompanionAppearancePage.unmount();
+  assert.equal(winListeners.get("companion:config-tier-changed")?.size || 0, 0);
+  assert.equal(winListeners.get("companion:workbench-state")?.size || 0, 0);
+  assert.equal(winListeners.get("companion:scope-changed")?.size || 0, 0);
+  assert.equal(winListeners.get("companion:modules-ready")?.size || 0, 0);
+
+  /* 静态防回退：app.js 不得再向非外观页无条件注入配置视图条 */
+  const appSrc = readPageFile("app.js");
+  assert.doesNotMatch(appSrc, /insertConfigTierShell\s*\(/, "app.js 不得保留非外观页无条件注入函数");
+  assert.match(appSrc, /function\s+pruneStrayConfigTierShells\s*\(/, "app.js 必须保留外观页外残留清理函数");
+});
+
 test("静态工程门禁：零原生 alert/confirm/prompt、脚本哈希与样式注册表完整", () => {
   const checkedScripts = [
     "config-tiers.js",
     "preset-diff-undo.js",
+    "appearance-page.js",
     "app.js",
     "workbench-page.js",
     "contact-page.js",

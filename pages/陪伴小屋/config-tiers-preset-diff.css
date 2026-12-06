@@ -6,6 +6,25 @@
  */
 
 /* === 1. 三层渐进视图切换条 === */
+.ap-config-tier-panel[hidden] {
+  display: none;
+}
+
+.ap-config-tier-slot {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ap-config-tier-slot .cfg-tier-shell {
+  margin: 0;
+}
+
+.ap-config-tier-slot .cfg-tier-bar,
+.ap-config-tier-slot .cfg-core-hub {
+  border-radius: calc(var(--r-xs) * 1.2);
+}
+
 .cfg-tier-shell {
   display: flex;
   flex-direction: column;
@@ -931,6 +950,38 @@
 }
 
 /* === 6. 响应式断点（平板与 375px 手机零横向溢出） === */
+@container ap-page (max-width: 860px) {
+  .ap-config-tier-slot .cfg-core-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ap-config-tier-slot .cfg-tier-bar-meta {
+    justify-content: flex-start;
+  }
+}
+
+@container ap-page (max-width: 560px) {
+  .ap-config-tier-slot .cfg-tier-bar {
+    padding: var(--sp-3);
+  }
+  .ap-config-tier-slot .cfg-tier-segmented {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ap-config-tier-slot .cfg-tier-pill {
+    padding: var(--sp-1) var(--sp-2);
+    font-size: var(--fs-micro);
+    white-space: normal;
+    text-align: center;
+  }
+  .ap-config-tier-slot .cfg-core-hub {
+    padding: var(--sp-3);
+  }
+  .ap-config-tier-slot .cfg-core-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 @media (max-width: 960px) {
   .cfg-core-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

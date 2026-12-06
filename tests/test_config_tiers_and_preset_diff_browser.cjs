@@ -215,7 +215,12 @@ async function startTestServer() {
   };
 }
 
-test("真实 Chromium：三层配置视图 + 预设人话 Diff 弹窗 + 一键撤销 + 4 视口零溢出 + 6 主题校验", {
+async function openSection(frame, section) {
+  await frame.locator(`#shellNav [data-shell-section="${section}"]`).click();
+  await frame.waitForFunction(expected => window.CompanionShell?.section === expected, section);
+}
+
+test("真实 Chromium：配置视图唯一落位外观页（非外观页=0/外观页恒=1防双行）+ 搜索直达 + 三档过滤 + 预设 Diff/Undo + 4 视口 + 6 主题", {
   skip: chromium ? false : "未安装 playwright",
 }, async t => {
   const server = await startTestServer();
@@ -248,22 +253,121 @@ test("真实 Chromium：三层配置视图 + 预设人话 Diff 弹窗 + 一键�
   assert.ok(frame, "陪伴小屋 iframe 应成功挂载");
 
   await frame.waitForFunction(() => window.CompanionProduct?.connection?.().state === "connected");
-  await frame.locator("[data-cfg-tier-shell]").waitFor({ state: "visible" });
   await frame.locator('[data-contact-preset="daily_balanced"]').waitFor({ state: "visible" });
 
-  await t.test("三层配置视图切换：新手核心 6 项卡片、左侧导航分层过滤、搜索穿透徽标", async () => {
+  await t.test("硬回归一：非外观页（contact / models / understanding）DOM 中 [data-cfg-tier-shell] 严格为 0", async () => {
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0, "contact 页不得渲染 [data-cfg-tier-shell]");
+
+    await openSection(frame, "models");
+    await frame.waitForTimeout(80);
+    await frame.evaluate(() => {
+      for (let i = 0; i < 4; i++) window.dispatchEvent(new CustomEvent("companion:workbench-state"));
+    });
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0, "models 页及高频 workbench-state 后必须恒为 0");
+
+    /* 模拟任何历史/缓存泄漏节点，验证 updateConfigTierShell 自动清理归零 */
+    const afterPrune = await frame.evaluate(() => {
+      const host = document.getElementById("shellPanel");
+      const stray = document.createElement("div");
+      stray.setAttribute("data-cfg-tier-shell", "");
+      host.prepend(stray);
+      window.dispatchEvent(new CustomEvent("companion:workbench-state"));
+      return document.querySelectorAll("[data-cfg-tier-shell]").length;
+    });
+    assert.equal(afterPrune, 0, "非外观页任何残留 [data-cfg-tier-shell] 必须被立即清理为 0");
+
+    await openSection(frame, "understanding");
+    await frame.waitForTimeout(80);
+    await frame.evaluate(() => window.dispatchEvent(new CustomEvent("companion:workbench-state")));
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0, "understanding 页必须恒为 0");
+  });
+
+  await t.test("硬回归二：外观页反复切页/切配置范围/高频 workbench-state 后 [data-cfg-tier-shell] 严格恒为 1（根治双行重复）", async () => {
+    await openSection(frame, "appearance");
+    await frame.locator("#appearanceWorkspace [data-ap-config-tier-slot] [data-cfg-tier-shell]").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 1, "外观页首次进入必须严格为 1 个");
+
+    /* 反复在 appearance / models / contact / understanding 间来回切换 */
+    for (const next of ["models", "appearance", "contact", "appearance", "understanding", "appearance"]) {
+      await openSection(frame, next);
+      await frame.waitForTimeout(40);
+      const expected = next === "appearance" ? 1 : 0;
+      assert.equal(
+        await frame.locator("[data-cfg-tier-shell]").count(),
+        expected,
+        `切换到 ${next} 页后 [data-cfg-tier-shell] 必须严格为 ${expected}`,
+      );
+    }
+
+    /* 在外观页连续触发配置范围变化、高频 workbench-state、模块补载、档位变化与残留节点注入 */
+    const stressCount = await frame.evaluate(() => {
+      const host = document.getElementById("shellPanel");
+      const stray = document.createElement("div");
+      stray.setAttribute("data-cfg-tier-shell", "");
+      host.prepend(stray);
+      for (let i = 0; i < 8; i++) {
+        window.dispatchEvent(new CustomEvent("companion:workbench-state"));
+        window.dispatchEvent(new CustomEvent("companion:scope-changed"));
+      }
+      window.dispatchEvent(new CustomEvent("companion:modules-ready"));
+      return {
+        total: document.querySelectorAll("[data-cfg-tier-shell]").length,
+        inSlot: document.querySelectorAll("#appearanceWorkspace [data-ap-config-tier-slot] [data-cfg-tier-shell]").length,
+      };
+    });
+    assert.equal(stressCount.total, 1, "高频事件叠加残留清理后全页 [data-cfg-tier-shell] 必须严格为 1");
+    assert.equal(stressCount.inSlot, 1, "配置视图条必须唯一位于 #appearanceWorkspace [data-ap-config-tier-slot] 内");
+  });
+
+  await t.test("硬回归三：全局搜索「配置视图 / 新手核心 / 常用进阶 / 专家实验室」直达外观页并聚焦切换条", async () => {
+    await openSection(frame, "contact");
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0);
+
+    await frame.locator("#searchButton").click();
+    await frame.locator("#globalSearch").waitFor({ state: "visible" });
+    for (const keyword of ["配置视图", "常用进阶", "专家实验室", "新手核心"]) {
+      await frame.locator("#globalSearch").fill(keyword);
+      await frame.waitForFunction(() => {
+        const items = [...document.querySelectorAll("#searchResults .search-result")];
+        return items.some(item => (item.textContent || "").includes("配置视图（新手核心 6 项 / 常用进阶 / 专家实验室）"));
+      });
+    }
+    await frame.locator("#searchResults .search-result", { hasText: "配置视图（新手核心 6 项 / 常用进阶 / 专家实验室）" }).first().click();
+
+    await frame.waitForFunction(() => window.CompanionShell?.section === "appearance");
+    await frame.locator("#appearanceWorkspace [data-cfg-tier-shell]").waitFor({ state: "visible" });
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 1, "从全局搜索跳转外观页后必须唯一显示 1 份配置视图条");
+  });
+
+  await t.test("三层配置视图切换：外观页切档、6 项清单图标与直达、左侧导航分层过滤、跨页生效与搜索穿透徽标", async () => {
     assert.equal(await frame.evaluate(() => window.CompanionConfigTiers.getTier()), "expert");
 
-    /* 切换到新手核心 */
-    await frame.locator('.cfg-tier-pill[data-cfg-tier="core"]').click();
+    /* 在外观页切换到新手核心 */
+    await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="core"]').click();
     assert.equal(await frame.evaluate(() => window.CompanionConfigTiers.getTier()), "core");
-    assert.equal(await frame.locator('.cfg-tier-pill[data-cfg-tier="core"]').getAttribute("aria-checked"), "true");
+    assert.equal(await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="core"]').getAttribute("aria-checked"), "true");
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 1);
 
-    const coreCards = await frame.locator("[data-cfg-core-jump]").count();
+    const coreCards = await frame.locator("#appearanceWorkspace [data-cfg-core-jump]").count();
     assert.equal(coreCards, 6, "新手核心视图必须完整展示 6 大核心入口");
+    const hydratedIcons = await frame.locator("#appearanceWorkspace .cfg-core-card-icon svg").count();
+    assert.equal(hydratedIcons, 6, "外观页槽位内 6 大核心入口的 Lucide SVG 图标必须完整渲染");
+
+    /* 验证「收起清单 / 展开 6 项清单」单次点击生效，无事件冒泡双次翻转 Bug */
+    await frame.locator("#appearanceWorkspace [data-cfg-core-hub-toggle]").click();
+    assert.equal(await frame.locator("#appearanceWorkspace [data-cfg-core-hub-toggle]").getAttribute("aria-expanded"), "false");
+    await frame.locator("#appearanceWorkspace [data-cfg-core-hub-toggle]").click();
+    assert.equal(await frame.locator("#appearanceWorkspace [data-cfg-core-hub-toggle]").getAttribute("aria-expanded"), "true");
 
     const railHiddenInCore = await frame.locator("#shellNav [data-shell-section][hidden]").count();
     assert.ok(railHiddenInCore > 0, "新手核心模式下左侧专家/进阶导航项应按层级收敛");
+
+    /* 点击 6 大核心入口之一「主动找你节奏」直达 contact 页：确认无 [data-cfg-tier-shell]，且核心档位过滤全站保持生效 */
+    await frame.locator('#appearanceWorkspace [data-cfg-core-jump="proactive_rhythm"]').click();
+    await frame.waitForFunction(() => window.CompanionShell?.section === "contact");
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0);
+    assert.equal(await frame.evaluate(() => window.CompanionConfigTiers.getTier()), "core");
+    assert.ok(await frame.locator("#shellNav [data-shell-section][hidden]").count() > 0);
 
     /* 搜索穿透：在核心视图下打开全局搜索并搜高阶/专家项，结果必须携带层级徽标 */
     await frame.locator("#searchButton").click();
@@ -278,16 +382,24 @@ test("真实 Chromium：三层配置视图 + 预设人话 Diff 弹窗 + 一键�
     await page.keyboard.press("Escape");
     await frame.waitForFunction(() => !document.querySelector("#searchDialog")?.open);
 
-    /* 切到常用进阶与专家实验室 */
-    await frame.locator('.cfg-tier-pill[data-cfg-tier="advanced"]').click();
+    /* 回到外观页切到常用进阶与专家实验室 */
+    await openSection(frame, "appearance");
+    await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="advanced"]').click();
     assert.equal(await frame.evaluate(() => window.CompanionConfigTiers.getTier()), "advanced");
-    await frame.locator('.cfg-tier-pill[data-cfg-tier="expert"]').click();
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 1);
+
+    await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="expert"]').click();
     assert.equal(await frame.evaluate(() => window.CompanionConfigTiers.getTier()), "expert");
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 1);
     assert.equal(await frame.locator("#shellNav [data-shell-section][hidden]").count(), 0, "专家实验室应完整展示所有导航项");
   });
 
   await t.test("预设人话前后对比 <dialog>：Escape 关闭与焦点回退、确认应用与一键撤销精确还原", async () => {
+    await openSection(frame, "contact");
+    assert.equal(await frame.locator("[data-cfg-tier-shell]").count(), 0);
+
     const presetBtn = frame.locator('[data-contact-preset="daily_balanced"]');
+    await presetBtn.waitFor({ state: "visible" });
     await presetBtn.focus();
     await presetBtn.click();
 
@@ -339,53 +451,92 @@ test("真实 Chromium：三层配置视图 + 预设人话 Diff 弹窗 + 一键�
   });
 
   await t.test("1920 / 1440 / 1280 / 375px 全视口零横向溢出、零裁切", async () => {
+    await openSection(frame, "appearance");
+    await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="core"]').click();
+
     for (const vp of VIEWPORTS) {
       await page.setViewportSize({ width: vp.width, height: vp.height });
-
-      /* 检查新手核心视图（含 6 项卡片区） */
-      await frame.locator('.cfg-tier-pill[data-cfg-tier="core"]').click();
       await frame.waitForTimeout(80);
-      const coreMetrics = await frame.evaluate(() => ({
-        innerWidth: window.innerWidth,
-        docScrollWidth: document.documentElement.scrollWidth,
-        bodyScrollWidth: document.body.scrollWidth,
-      }));
+      const coreMetrics = await frame.evaluate(() => {
+        const shell = document.querySelector("#appearanceWorkspace [data-cfg-tier-shell]");
+        const rect = shell ? shell.getBoundingClientRect() : null;
+        return {
+          innerWidth: window.innerWidth,
+          docScrollWidth: document.documentElement.scrollWidth,
+          bodyScrollWidth: document.body.scrollWidth,
+          count: document.querySelectorAll("[data-cfg-tier-shell]").length,
+          left: rect ? rect.left : -999,
+          right: rect ? rect.right : 99999,
+        };
+      });
+      assert.equal(coreMetrics.count, 1, `${vp.name} 外观页必须恒为 1 个配置视图条`);
       assert.ok(
         coreMetrics.docScrollWidth <= coreMetrics.innerWidth + 1,
-        `${vp.name}（新手核心）横向溢出：scrollWidth=${coreMetrics.docScrollWidth} > innerWidth=${coreMetrics.innerWidth}`,
+        `${vp.name}（外观页新手核心）横向溢出：scrollWidth=${coreMetrics.docScrollWidth} > innerWidth=${coreMetrics.innerWidth}`,
       );
+      assert.ok(
+        coreMetrics.left >= -1 && coreMetrics.right <= coreMetrics.innerWidth + 1,
+        `${vp.name}（外观页配置视图条）横向裁切：left=${coreMetrics.left}, right=${coreMetrics.right}, vw=${coreMetrics.innerWidth}`,
+      );
+    }
 
-      /* 检查 1280px 与 375px 下打开 Diff 弹窗时零裁切、零溢出 */
-      if (vp.width === 1280 || vp.width === 375) {
-        await frame.locator('[data-contact-preset="daily_balanced"]').click();
-        await frame.locator("#presetDiffDialog").waitFor({ state: "visible" });
-        const dialogMetrics = await frame.evaluate(() => {
-          const d = document.getElementById("presetDiffDialog");
-          const rect = d.getBoundingClientRect();
-          return {
-            innerWidth: window.innerWidth,
-            innerHeight: window.innerHeight,
-            left: rect.left,
-            right: rect.right,
-            top: rect.top,
-            bottom: rect.bottom,
-            dialogScrollW: d.scrollWidth,
-            dialogClientW: d.clientWidth,
-          };
-        });
-        assert.ok(dialogMetrics.left >= -1 && dialogMetrics.right <= dialogMetrics.innerWidth + 1,
-          `${vp.name} Diff 弹窗水平越界：left=${dialogMetrics.left}, right=${dialogMetrics.right}, vw=${dialogMetrics.innerWidth}`);
-        assert.ok(dialogMetrics.dialogScrollW <= dialogMetrics.dialogClientW + 2,
-          `${vp.name} Diff 弹窗内部横向溢出：scrollWidth=${dialogMetrics.dialogScrollW} > clientWidth=${dialogMetrics.dialogClientW}`);
-        await page.keyboard.press("Escape");
-        await frame.waitForFunction(() => !document.getElementById("presetDiffDialog")?.open);
-      }
+    await openSection(frame, "contact");
+    for (const vp of VIEWPORTS.filter(item => item.width === 1280 || item.width === 375)) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await frame.waitForTimeout(60);
+      await frame.locator('[data-contact-preset="daily_balanced"]').click();
+      await frame.locator("#presetDiffDialog").waitFor({ state: "visible" });
+      const dialogMetrics = await frame.evaluate(() => {
+        const d = document.getElementById("presetDiffDialog");
+        const rect = d.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+          dialogScrollW: d.scrollWidth,
+          dialogClientW: d.clientWidth,
+        };
+      });
+      assert.ok(dialogMetrics.left >= -1 && dialogMetrics.right <= dialogMetrics.innerWidth + 1,
+        `${vp.name} Diff 弹窗水平越界：left=${dialogMetrics.left}, right=${dialogMetrics.right}, vw=${dialogMetrics.innerWidth}`);
+      assert.ok(dialogMetrics.dialogScrollW <= dialogMetrics.dialogClientW + 2,
+        `${vp.name} Diff 弹窗内部横向溢出：scrollWidth=${dialogMetrics.dialogScrollW} > clientWidth=${dialogMetrics.dialogClientW}`);
+      await page.keyboard.press("Escape");
+      await frame.waitForFunction(() => !document.getElementById("presetDiffDialog")?.open);
     }
     await page.setViewportSize({ width: 1280, height: 800 });
   });
 
   await t.test("6 套原生主题视觉令牌响应完整（dawn / courtyard / dusk / night / walnut / contrast）", async () => {
-    await frame.locator('.cfg-tier-pill[data-cfg-tier="core"]').click();
+    await openSection(frame, "appearance");
+    await frame.locator('#appearanceWorkspace .cfg-tier-pill[data-cfg-tier="core"]').click();
+
+    const tierBarByTheme = {};
+    for (const theme of THEMES) {
+      await frame.evaluate(nextTheme => {
+        document.documentElement.dataset.theme = nextTheme;
+      }, theme);
+      const styles = await frame.evaluate(() => {
+        const readColors = sel => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          return { bg: cs.backgroundColor, color: cs.color, border: cs.borderTopColor };
+        };
+        return {
+          tierBar: readColors("#appearanceWorkspace .cfg-tier-bar"),
+          coreHub: readColors("#appearanceWorkspace [data-cfg-core-hub]"),
+        };
+      });
+      assert.ok(styles.tierBar && styles.tierBar.bg && styles.tierBar.bg !== "rgba(0, 0, 0, 0)", `${theme}: tierBar 背景色无效`);
+      assert.ok(styles.coreHub && styles.coreHub.bg && styles.coreHub.bg !== "rgba(0, 0, 0, 0)", `${theme}: coreHub 背景色无效`);
+      tierBarByTheme[theme] = styles.tierBar.bg;
+    }
+
+    await openSection(frame, "contact");
     const seenDialogBgs = new Set();
     const seenThemeSignatures = new Set();
 
@@ -404,21 +555,17 @@ test("真实 Chromium：三层配置视图 + 预设人话 Diff 弹窗 + 一键�
           return { bg: cs.backgroundColor, color: cs.color, border: cs.borderTopColor };
         };
         return {
-          tierBar: readColors(".cfg-tier-bar"),
-          coreHub: readColors("[data-cfg-core-hub]"),
           presetCard: readColors('[data-contact-preset="daily_balanced"]'),
           dialog: readColors("#presetDiffDialog"),
           dialogMark: readColors(".preset-diff-mark"),
         };
       });
 
-      assert.ok(styles.tierBar && styles.tierBar.bg && styles.tierBar.bg !== "rgba(0, 0, 0, 0)", `${theme}: tierBar 背景色无效`);
-      assert.ok(styles.coreHub && styles.coreHub.bg && styles.coreHub.bg !== "rgba(0, 0, 0, 0)", `${theme}: coreHub 背景色无效`);
       assert.ok(styles.presetCard && styles.presetCard.bg && styles.presetCard.bg !== "rgba(0, 0, 0, 0)", `${theme}: presetCard 背景色无效`);
       assert.ok(styles.dialog && styles.dialog.bg && styles.dialog.bg !== "rgba(0, 0, 0, 0)", `${theme}: dialog 背景色无效`);
       assert.ok(styles.dialogMark && styles.dialogMark.color, `${theme}: dialogMark 强调色无效`);
       seenDialogBgs.add(styles.dialog.bg);
-      seenThemeSignatures.add(`${styles.tierBar.bg}|${styles.dialog.bg}|${styles.dialogMark.color}`);
+      seenThemeSignatures.add(`${tierBarByTheme[theme]}|${styles.dialog.bg}|${styles.dialogMark.color}`);
 
       await page.keyboard.press("Escape");
       await frame.waitForFunction(() => !document.getElementById("presetDiffDialog")?.open);
