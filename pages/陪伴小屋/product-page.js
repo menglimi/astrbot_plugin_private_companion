@@ -107,7 +107,20 @@ window.CompanionProduct = (() => {
     role_profile_configuration_invalid:"角色档案没有通过校验：头像需为 24 KB 以内的 JPEG，单个字段与整份档案都有字数上限。草稿已保留，请调整后再保存。",
     configuration_request_invalid:"配置请求未通过校验，请重新读取后重试。",
     configuration_revision_conflict:"配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。"};
+    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
+    soul_context_unavailable:"请先选择已初始化的私聊角色后再配置灵魂画像与预设。",
+    soul_scope_unsupported:"当前选中的是群聊专属角色，灵魂画像与主动联系预设仅对私聊角色生效。",
+    soul_target_changed:"当前角色路由已切换，为避免误写其他角色已拦截本次操作，请刷新核对。",
+    soul_profile_unavailable:"暂时读不到角色灵魂画像，请确认角色已就绪后刷新重试。",
+    soul_profile_request_invalid:"灵魂画像读取请求无效，请刷新页面后重试。",
+    soul_profile_update_invalid:"灵魂画像参数未通过校验，请核对滑块与称呼内容后再保存。",
+    soul_profile_refresh_invalid:"灵魂画像重新识别请求无效，请刷新页面后重试。",
+    soul_preset_not_found:"找不到所选的灵魂预设档位，请刷新页面后重试。",
+    soul_preset_invalid:"所选灵魂预设参数无效，原有设置未被修改。",
+    soul_preset_request_invalid:"灵魂预设读取请求无效，请刷新页面后重试。",
+    soul_preset_preview_invalid:"灵魂预设差异预览请求无效，请刷新页面后重试。",
+    soul_preset_apply_invalid:"灵魂预设应用请求无效，原有设置未被修改。",
+    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
