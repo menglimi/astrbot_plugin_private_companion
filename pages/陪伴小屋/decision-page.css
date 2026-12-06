@@ -163,6 +163,6 @@
 .guard-json{font-family:var(--numeric-font);font-size:var(--fs-micro)}
 .guard-footer{display:flex;flex-wrap:wrap;gap:var(--sp-2);align-items:center}
 @media (min-width:761px){
-  #homeShell[data-away="true"] .guard-footer{padding-right:calc(var(--shell-pip-w, 0px) + var(--sp-4))}
+  #homeShell[data-away="true"] .guard-footer{padding-right:calc(var(--shell-pip-avoid-w, var(--shell-pip-w, 0px)) + var(--sp-4))}
 }
 .decision-empty-row{color:var(--t-text-faint);text-align:center}

@@ -792,7 +792,7 @@
 .model-img-capabilities .model-pvl{gap:var(--sp-2)}
 .model-img-capabilities .model-editor-actions{padding-top:0}
 @media(max-width:760px){.model-img-overview{grid-template-columns:minmax(0,1fr)}.model-img-overview-side{align-items:flex-start}.model-img-statusline{justify-content:flex-start}.model-img-nav{display:grid;grid-template-columns:minmax(0,1fr)}.model-hrs span:nth-child(even){visibility:hidden}}
-#homeShell[data-away="true"] .model-dock,#homeShell[data-away="true"] .model-img-savebar{padding-right:calc(var(--shell-pip-w,0px) + var(--sp-4))}
+#homeShell[data-away="true"] .model-dock,#homeShell[data-away="true"] .model-img-savebar{padding-right:calc(var(--shell-pip-avoid-w,var(--shell-pip-w,0px)) + var(--sp-4))}
 
 /* 生图模型队列：相邻模型可区分、展开入口更明确 */
 .model-img-route{border-left:3px solid var(--route-tone,var(--m-accent));transition:border-color .16s ease,box-shadow .16s ease}
@@ -1028,7 +1028,7 @@
   .model-insp-desc{line-height:1.45}
   .model-insp-sec{padding:var(--sp-3)}
   .model-drawer.model-inspector{width:100%;max-width:100%}
-  #homeShell[data-away="true"] .model-dock{padding-right:0;bottom:calc(var(--shell-pip-h,0px) + var(--sp-3))}
+  #homeShell[data-away="true"] .model-dock{padding-right:0;bottom:calc(var(--shell-pip-avoid-h,var(--shell-pip-h,0px)) + var(--sp-3))}
   .model-rgroup-head,.model-rrow{padding-left:var(--sp-3);padding-right:var(--sp-3)}
   .model-selbar select{max-width:none;width:100%}
   .model-policy-bar{align-items:stretch}

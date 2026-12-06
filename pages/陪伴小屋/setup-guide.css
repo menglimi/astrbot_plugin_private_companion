@@ -1167,7 +1167,7 @@
   gap: var(--sp-2);
   margin: var(--sp-5) calc(var(--sp-5) * -1) 0;
   /* 小屋画中画固定占用右下角 176×104；主按钮必须让开它，否则会被盖住。 */
-  padding: var(--sp-3) calc(var(--sp-5) + var(--shell-pip-w, 0px) + var(--sp-2)) var(--sp-3) var(--sp-5);
+  padding: var(--sp-3) calc(var(--sp-5) + var(--shell-pip-avoid-w, var(--shell-pip-w, 0px)) + var(--sp-2)) var(--sp-3) var(--sp-5);
   border-top: 1px solid var(--t-line);
   border-radius: 0 0 var(--r-md) var(--r-md);
   background: color-mix(in srgb, var(--t-surface) 92%, transparent);

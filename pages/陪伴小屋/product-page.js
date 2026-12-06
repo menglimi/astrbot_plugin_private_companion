@@ -297,7 +297,7 @@ window.CompanionProduct = (() => {
   let bridge, catalog, manifest, data = {}, failures = {}, failureCodes = {}, selected = {target_id:null,role_id:null,bot_id:null};
   let selectionGuard = () => true, selectionIntent = 0, selectionNotice = "";
   let browserPreferenceIdentity = null, browserPreferenceNotice = "";
-  let browserPreferenceValues = {selection:null, room_card_position:null};
+  let browserPreferenceValues = {selection:null, room_card_position:null, room_card_collapsed:null};
   const loadedBrowserPreferences = new Set();
   let browserPreferenceWrites = Promise.resolve();
   let browserPreferenceRevision = 0;
@@ -535,11 +535,16 @@ window.CompanionProduct = (() => {
     changed({kind:"browser-preferences", message});
   }
   function restoreBrowserPreferences(preferences) {
-    for (const name of ["selection", "room_card_position"]) {
+    for (const name of ["selection", "room_card_position", "room_card_collapsed"]) {
       if (loadedBrowserPreferences.has(name)) continue;
       browserPreferenceValues[name] = preferences?.[name] ?? null;
       loadedBrowserPreferences.add(name);
     }
+  }
+  function browserPreferenceMatches(saved, name, value) {
+    if (value === null) return (saved?.[name] ?? null) === null;
+    if (typeof value === "boolean") return saved?.[name] === value;
+    return Boolean(saved?.[name]) && Object.entries(value).every(([key, item]) => saved[name][key] === item);
   }
   function saveBrowserPreferences(patch) {
     const identity = browserPreferenceIdentity;
@@ -556,15 +561,17 @@ window.CompanionProduct = (() => {
       if (!revisions.size) return true;
       const snapshot = JSON.parse(JSON.stringify(Object.fromEntries(
         [...revisions.keys()].map(name => [name, browserPreferenceValues[name]]))));
-      try {
+      const commit = async payload => {
         // Save outstanding edits together, including edits from a failed request.
-        await api("POST", "page/browser-preferences", snapshot);
+        await api("POST", "page/browser-preferences", payload);
         const result = await api("GET", "page/browser-preferences");
         const saved = result?.preferences;
-        const matches = Object.entries(snapshot).every(([name, value]) => value === null
-          ? saved?.[name] === null
-          : saved?.[name] && Object.entries(value).every(([key, item]) => saved[name][key] === item));
+        const matches = Object.entries(payload).every(([name, value]) => browserPreferenceMatches(saved, name, value));
         if (!matches) throw fail("browser_preferences_not_saved");
+        return saved;
+      };
+      try {
+        const saved = await commit(snapshot);
         if (identity === browserPreferenceIdentity) {
           restoreBrowserPreferences(saved);
           for (const [name, savedRevision] of revisions)
@@ -572,7 +579,27 @@ window.CompanionProduct = (() => {
           if (!unsavedBrowserPreferences.size) browserPreferencesFeedback("");
         }
         return true;
-      } catch (_) {
+      } catch (error) {
+        // Graceful fallback when running against an older host that does not yet recognize room_card_collapsed.
+        if (error?.code === "browser_preferences_invalid" && Object.hasOwn(snapshot, "room_card_collapsed")) {
+          if (unsavedBrowserPreferences.get("room_card_collapsed") === revisions.get("room_card_collapsed")) {
+            unsavedBrowserPreferences.delete("room_card_collapsed");
+          }
+          const requiredOnly = Object.fromEntries(
+            Object.entries(snapshot).filter(([name]) => name !== "room_card_collapsed"));
+          if (!Object.keys(requiredOnly).length) return false;
+          try {
+            const saved = await commit(requiredOnly);
+            if (identity === browserPreferenceIdentity) {
+              restoreBrowserPreferences(saved);
+              for (const [name, savedRevision] of revisions)
+                if (name !== "room_card_collapsed" && unsavedBrowserPreferences.get(name) === savedRevision)
+                  unsavedBrowserPreferences.delete(name);
+              if (!unsavedBrowserPreferences.size) browserPreferencesFeedback("");
+            }
+            return true;
+          } catch (_) { /* fall through to standard cookie feedback */ }
+        }
         if (identity === browserPreferenceIdentity) browserPreferencesFeedback(
           "浏览器 Cookie 未能保存，角色、窗口或卡片位置的更改可能在重新打开后丢失。请检查浏览器 Cookie 设置与连接。");
         return false;
@@ -734,7 +761,7 @@ window.CompanionProduct = (() => {
       unsavedBrowserPreferences.clear();
       loadedBrowserPreferences.clear();
       browserPreferenceIdentity = key;
-      browserPreferenceValues = {selection:null, room_card_position:null};
+      browserPreferenceValues = {selection:null, room_card_position:null, room_card_collapsed:null};
       browserPreferenceNotice = "";
     }
     if (preferencesResult?.status === "fulfilled") {

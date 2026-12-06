@@ -65,6 +65,9 @@
 .expression-voice-workspace{
   padding-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-4));
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .expression-voice-workspace{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-4));
+}
 #replyWorkspace.expression-voice-focus .wb-card{border:0;background:transparent;overflow:visible}
 #replyWorkspace.expression-voice-focus .wb-card-head{display:none}
 #replyWorkspace.expression-voice-focus .wb-rail-legend{display:none}

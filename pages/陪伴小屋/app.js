@@ -293,9 +293,9 @@ function navigationDestination(next,tab='',subtab=''){
     if(tab==='schedule')tab='state';
     if(['archive','reading','sleep','receipts'].includes(tab)){subtab=tab;tab='diary';}
     tab=lifeTabs.some(item=>item[0]===tab)?tab:'home';
-    subtab=tab==='diary'&&['archive','reading','sleep','receipts'].includes(subtab)?subtab
+    subtab=tab==='diary'?(['archive','reading','sleep','receipts'].includes(subtab)?subtab:'archive')
       :tab==='state'&&['energy','health','hunger','sleep','cycle','busy','location','mood','planning','weather','datetime','patrol','presentation'].includes(subtab)?subtab
-        :'archive';
+        :'';
   }else if(next==='manage'){
     tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
@@ -381,7 +381,9 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
   const destination=navigationDestination(next,tab,subtab),shell=window.CompanionShell;
   const href=navHref(destination.next,destination.tab,destination.subtab);
   const memorySubtabChanging=destination.next==='manage'&&destination.tab==='memory'&&destination.subtab&&destination.subtab!==memoryWorkspaceRoute;
-  const same=navigationInitialized&&currentNavigationHref()===href&&!shell?.furniture&&!memorySubtabChanging
+  const decisionSubtabChanging=destination.next==='manage'&&destination.tab==='decision'&&Boolean(destination.subtab)
+    &&window.CompanionDecisionPage?.currentView?.()!==destination.subtab;
+  const same=navigationInitialized&&currentNavigationHref()===href&&!shell?.furniture&&!memorySubtabChanging&&!decisionSubtabChanging
     &&(destination.next==='manage'?shell?.section===destination.tab
       :!shell?.section&&shell?.view===(destination.tab==='home'?null:destination.tab));
   const inPlaceModelsTab=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='models'&&shell?.section==='models'
@@ -433,11 +435,12 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
       requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(destination.subtab));
     if(!same&&!inPlaceDecisionView&&destination.next==='manage'&&destination.tab==='contact'&&destination.subtab)
       requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${destination.subtab}"]`)?.click());
-    if(!same&&!inPlaceDecisionView&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
+    if(!inPlaceDecisionView&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionStatePage?.openFeature?.(destination.subtab));
     if(scroll&&!same&&!inPlaceModelsTab&&!inPlaceDecisionView)window.scrollTo({top:0,behavior:'instant'});
   };
-  if(same||inPlaceModelsTab||inPlaceDecisionView){commit();return true;}
+  const decisionViewSame=inPlaceDecisionView&&window.CompanionDecisionPage?.currentView?.()===destination.subtab;
+  if(same||inPlaceModelsTab||decisionViewSame){commit();return true;}
   return afterPageLeave(ticket,commit);
 }
 /* Cross-page modules and workspace iframes use this public entry point. */
@@ -7991,16 +7994,39 @@ document.addEventListener('click',event=>{
   if(el.dataset.detail){showDetail(el.dataset.detail);return;}
   if(el.dataset.go){
     const modelTabs=['fn','voice','image','search','laya','pricing','quota'];
-    if(el.dataset.setupReplySection)navigateToReplySection(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,
-      el.dataset.manageSubtab,el.dataset.setupReplySection);
-    else navigate(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,el.dataset.manageSubtab);
-    if(el.dataset.outputTarget)activateOutputTab(el.dataset.outputTarget,{focus:true,scroll:true});
-    if(el.dataset.decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(el.dataset.decisionView));
-    if(el.dataset.contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${el.dataset.contactView}"]`)?.click());
-    if(modelTabs.includes(el.dataset.modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${el.dataset.modelTabTarget}"]`)?.click());
-    if(el.dataset.understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget,{focus:true}));
-    if(el.dataset.perceptionTabTarget)requestAnimationFrame(()=>activatePerceptionTab(el.dataset.perceptionTabTarget,{focus:true,scroll:true}));
-    if(el.dataset.pageAnchor)requestAnimationFrame(()=>scrollToPageAnchor(el.dataset.pageAnchor));
+    const outputTarget=el.dataset.outputTarget||'';
+    const decisionView=el.dataset.decisionView||'';
+    const contactView=el.dataset.contactView||'';
+    const modelTabTarget=el.dataset.modelTabTarget||'';
+    const understandingTabTarget=el.dataset.understandingTabTarget||'';
+    const perceptionTabTarget=el.dataset.perceptionTabTarget||'';
+    const anchorTarget=el.dataset.pageAnchor||'';
+    const anchorFallback=el.dataset.pageAnchorFallback||'';
+    const runPostNav=()=>{
+      if(outputTarget)activateOutputTab(outputTarget,{focus:true,scroll:true});
+      if(decisionView)requestAnimationFrame(()=>window.CompanionDecisionPage?.setView?.(decisionView));
+      if(contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${contactView}"]`)?.click());
+      if(modelTabs.includes(modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${modelTabTarget}"]`)?.click());
+      if(understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget||understandingTabTarget,{focus:true}));
+      if(perceptionTabTarget)requestAnimationFrame(()=>activatePerceptionTab(perceptionTabTarget,{focus:true,scroll:true}));
+      if(anchorTarget){
+        requestAnimationFrame(()=>{
+          if(scrollToPageAnchor(anchorTarget))return;
+          setTimeout(()=>{
+            if(!scrollToPageAnchor(anchorTarget)&&anchorFallback)scrollToPageAnchor(anchorFallback);
+          },180);
+        });
+      }
+    };
+    const navResult=el.dataset.setupReplySection
+      ?navigateToReplySection(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,
+        el.dataset.manageSubtab,el.dataset.setupReplySection)
+      :navigate(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,el.dataset.manageSubtab);
+    if(navResult&&typeof navResult.then==='function'){
+      navResult.then(allowed=>{if(allowed)runPostNav();});
+    }else if(navResult!==false){
+      runPostNav();
+    }
     return;
   }
   if(el.dataset.life){navigate('life',el.dataset.life);return;}

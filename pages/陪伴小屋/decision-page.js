@@ -343,8 +343,10 @@ window.CompanionDecisionPage = (() => {
         window.CompanionLayaControlCenter?.mount?.(layaHost, {
           scopeKind,
           harassmentApi: harassment.endpoint,
+          refreshOnReenter: true,
           onSaved: () => {
             if (harassment.endpoint && harassmentApplies()) void loadHarassment();
+            void window.CompanionReplyPage?.state?.instance?.refresh?.();
           },
         });
       }
@@ -357,6 +359,17 @@ window.CompanionDecisionPage = (() => {
     groupEditor?.setVisibleGroups?.(groupSections, groupSections[0] || "");
     renderPanels();
     return true;
+  }
+
+  function requestViewSwitch(view) {
+    if (!view) return;
+    if (activeView === "laya" && view !== "laya"
+      && window.CompanionLayaControlCenter?.isDirty?.()
+      && typeof window.navigate === "function") {
+      void window.navigate("manage", "decision", view);
+      return;
+    }
+    setView(view);
   }
 
   function onClick(event) {
@@ -374,7 +387,7 @@ window.CompanionDecisionPage = (() => {
     const button = event.target?.closest?.("[data-decision-tab], [data-decision-open]");
     if (!button) return;
     const view = button.dataset.decisionTab || button.dataset.decisionOpen;
-    if (view) setView(view);
+    if (view) requestViewSwitch(view);
   }
 
   function onKeydown(event) {
@@ -392,7 +405,7 @@ window.CompanionDecisionPage = (() => {
     event.preventDefault();
     const target = root?.querySelector?.(`[data-decision-tab="${tabs[next][0]}"]`);
     target?.focus?.();
-    setView(tabs[next][0]);
+    requestViewSwitch(tabs[next][0]);
   }
 
   function onGroupInput(event) {
@@ -852,5 +865,5 @@ window.CompanionDecisionPage = (() => {
     windowStatus = null;
   }
 
-  return {mount, unmount, setView, updateReplyStatus, updateParticipationStatus};
+  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus};
 })();

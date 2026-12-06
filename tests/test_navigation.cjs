@@ -755,3 +755,59 @@ test("the video understanding card opens its external provider detail", () => {
     "the dialog comes from providerDetail(), not the 这件事在别处 fallback");
   assert.deepEqual(h.nativeMounts, [], "an external provider mounts no native settings panel");
 });
+
+test("life/state never falls back to broken archive subtab and in-place decision subtab switch respects dirty guard", async () => {
+  const h = harness();
+  const openedFeatures = [];
+  h.window.CompanionStatePage = {openFeature: feature => openedFeatures.push(feature)};
+
+  // 1) life/state without subtab resolves to empty subtab (never 'archive')
+  const stateDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','state',''))"));
+  assert.deepEqual(stateDest, {next: "life", tab: "state", subtab: ""});
+  const patrolDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','state','patrol'))"));
+  assert.deepEqual(patrolDest, {next: "life", tab: "state", subtab: "patrol"});
+  const diaryDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','diary',''))"));
+  assert.deepEqual(diaryDest, {next: "life", tab: "diary", subtab: "archive"});
+
+  h.window.navigate("life", "state", "");
+  assert.deepEqual(openedFeatures, [], "life/state with empty subtab must not call openFeature('archive')");
+  h.window.navigate("life", "state", "patrol");
+  assert.deepEqual(openedFeatures, ["patrol"]);
+
+  // 2) in-place decision subtab switch (laya -> tempo) respects dirty guard confirmation
+  const decisionViews = [];
+  let activeDecisionView = "laya";
+  h.target("#decisionWorkspace", {});
+  h.window.CompanionDecisionPage = {
+    currentView: () => activeDecisionView,
+    setView: v => { activeDecisionView = v; decisionViews.push(v); },
+  };
+  h.window.navigate("manage", "decision", "laya");
+  assert.equal(activeDecisionView, "laya");
+
+  let dirty = true;
+  const confirmCalls = [];
+  let confirmAnswer = false;
+  h.window.CompanionPageGuards.register("laya-control-center", "Laya 决策控制中心", () => dirty, {
+    fields: () => ["private_debounce_semantic_mode"],
+    discard: () => { dirty = false; return true; },
+  });
+  h.window.CompanionConfirm = async options => {
+    confirmCalls.push(options);
+    if (confirmAnswer) await options.onConfirm();
+    return confirmAnswer;
+  };
+
+  // Cancel blocks leaving laya -> tempo
+  const canceled = await h.window.navigate("manage", "decision", "tempo");
+  assert.equal(canceled, false);
+  assert.equal(confirmCalls.length, 1);
+  assert.equal(activeDecisionView, "laya");
+
+  // Confirm discards and switches cleanly to tempo
+  confirmAnswer = true;
+  const allowed = await h.window.navigate("manage", "decision", "tempo");
+  assert.equal(allowed, true);
+  assert.equal(confirmCalls.length, 2);
+  assert.equal(activeDecisionView, "tempo");
+});

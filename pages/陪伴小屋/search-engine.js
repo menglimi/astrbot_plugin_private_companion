@@ -1426,7 +1426,7 @@
         sectionTitle: "Laya 决策控制中心",
         field: "laya_control_center",
         label: "Laya 决策控制中心（统一管理全部模块开关与一键预设）",
-        help: "一屏查看与切换全部 10 项 Laya / JEV 模块决策引擎、一键全局预设及 6 项内置联动门控。",
+        help: "一屏查看与切换全部 11 项 Laya / JEV 模块决策引擎、一键全局预设及 6 项内置联动门控。",
         aliases: [
           "Laya 控制中心", "Laya 决策控制中心", "控制中心", "决策中心", "决策控制中心",
           "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev",

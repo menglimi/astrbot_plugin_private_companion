@@ -11,7 +11,7 @@ window.CompanionHostOptionsPage = (() => {
     host_options_save_failed: "设置未能写入，请检查插件配置权限。",
     host_options_unavailable: "插件设置暂时不可读取。",
   };
-  const state = {voice: null, poke: null, forwardIntake: null, forwardBounds: {},
+  const state = {voice: null, poke: null, qqPreReplyReaction: null, forwardIntake: null, forwardBounds: {},
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -141,7 +141,7 @@ window.CompanionHostOptionsPage = (() => {
       ? value.poke_response_mode : "independent";
     const decisionEngine = POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === value.poke_decision_engine)
       ? value.poke_decision_engine : "auto_jev";
-    return `<section class="host-options-panel" aria-label="收到戳一戳回应">
+    return `<section id="pokePolicySection" class="host-options-panel" aria-label="收到戳一戳回应">
       <header class="host-options-heading"><div><h3>收到戳一戳</h3>
         <p>仅响应已配置目标发给当前 Bot 的 OneBot 戳一戳。保存后立即生效。</p></div></header>
       <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含戳一戳决策与 QQ 回复前表情）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
@@ -235,11 +235,55 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  const QQ_REACTION_PICKER_OPTIONS = [
+    ["auto_jev", "优先 Laya 动态选表情"],
+    ["static", "固定表情编号"],
+  ];
+  const QQ_REACTION_SCOPE_OPTIONS = [
+    ["all", "所有会话"],
+    ["companion", "仅陪伴对象"],
+  ];
+
+  function renderQqReaction() {
+    const value = state.qqPreReplyReaction;
+    if (!value) return "";
+    const pickerMode = value.picker_mode === "static" || value.picker_mode === "fixed" ? "static" : "auto_jev";
+    const scope = value.scope === "companion" ? "companion" : "all";
+    const emojiId = Number.isInteger(Number(value.emoji_id)) ? Number(value.emoji_id) : 212;
+    return `<section id="qqReactionPolicySection" class="host-options-panel" aria-label="QQ 消息气泡贴回应（回复前）">
+      <header class="host-options-heading"><div><h3>QQ 消息气泡贴回应（回复前）</h3>
+        <p>NapCat / OneBot v11 确认进入回复后先在原消息上贴表情，支持 Laya 按语气挑选或使用固定表情，保存后立即生效。</p></div></header>
+      <form data-host-form="qq_pre_reply_reaction" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>开启回复前气泡贴表情</strong>
+          <small>关闭后回复前不再贴表情。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
+            <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情选择方式</strong>
+          <small>优先 Laya 选时按消息语气动态挑选或严肃语境跳过；不可用时自动回落下方固定表情。</small></div>
+          <select class="host-options-select" name="picker_mode" data-wb-field="picker_mode">${renderSelectOptions(QQ_REACTION_PICKER_OPTIONS, pickerMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>固定 / 兜底 QQ 表情编号</strong>
+          <small>0–999999 整数，常用如 212（托腮）/ 76（赞）。</small></div>
+          <input class="host-options-number" type="number" name="emoji_id" min="0" max="999999" step="1"
+            inputmode="numeric" data-wb-field="emoji_id" value="${emojiId}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>生效范围</strong>
+          <small>控制全部会话生效还是仅对陪伴对象生效。</small></div>
+          <select class="host-options-select" name="scope" data-wb-field="scope">${renderSelectOptions(QQ_REACTION_SCOPE_OPTIONS, scope)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回复完成后自动撤回表情</strong>
+          <small>开启后发送完回复即自动取消气泡上的表情回应。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="clear_after_reply" data-wb-field="clear_after_reply" ${value.clear_after_reply ? "checked" : ""}>
+            <span>${value.clear_after_reply ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_pre_reply_reaction")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_pre_reply_reaction" ? "disabled" : ""}>${state.saving === "qq_pre_reply_reaction" ? "正在保存…" : "保存贴回应设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function paint() {
     for (const root of state.roots) {
       if (!root) continue;
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
-      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke();
+      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
     }
   }
@@ -247,6 +291,7 @@ window.CompanionHostOptionsPage = (() => {
   function adopt(value) {
     state.voice = value.voice_reply || null;
     state.poke = value.poke || null;
+    state.qqPreReplyReaction = value.qq_pre_reply_reaction || null;
     state.forwardIntake = value.forward_intake || null;
     state.forwardBounds = value.forward_bounds || {};
     state.editTokens = value.edit_tokens || {};
@@ -266,7 +311,7 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.forwardIntake = null;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.forwardIntake = null;
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -326,6 +371,24 @@ window.CompanionHostOptionsPage = (() => {
             throw new Error("请选择有效的戳一戳智能决策引擎。");
           changes.poke_decision_engine = decisionEngine;
         }
+      } else if (group === "qq_pre_reply_reaction") {
+        const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "");
+        const emojiId = Number(emojiRaw);
+        if (!Number.isInteger(emojiId) || emojiId < 0 || emojiId > 999999)
+          throw new Error("QQ 表情编号请输入 0 到 999999 之间的整数。");
+        const pickerMode = String(formElement(form, "picker_mode")?.value || "auto_jev").trim();
+        if (!["auto_jev", "static"].includes(pickerMode))
+          throw new Error("请选择有效的贴表情选择方式。");
+        const scope = String(formElement(form, "scope")?.value || "all").trim();
+        if (!["all", "companion"].includes(scope))
+          throw new Error("请选择有效的生效范围。");
+        changes = {
+          enabled: !!formElement(form, "enabled")?.checked,
+          picker_mode: pickerMode,
+          emoji_id: emojiId,
+          scope,
+          clear_after_reply: !!formElement(form, "clear_after_reply")?.checked,
+        };
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -354,7 +417,8 @@ window.CompanionHostOptionsPage = (() => {
       const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
       adopt(value);
       state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
-        : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。" : "已保存";
+        : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
+          : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -364,7 +428,8 @@ window.CompanionHostOptionsPage = (() => {
       state.saving = "";
       if (saved) paint();
       else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
-        : group === "poke" ? "保存戳一戳设置" : "保存合并转发设置";}
+        : group === "poke" ? "保存戳一戳设置"
+          : group === "qq_pre_reply_reaction" ? "保存贴回应设置" : "保存合并转发设置";}
     }
   }
 

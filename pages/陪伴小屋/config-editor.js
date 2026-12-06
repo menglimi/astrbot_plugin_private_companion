@@ -295,6 +295,11 @@ window.CompanionConfigEditors = (() => {
     const title = document.querySelector("[data-profile-name]");
     if (title) title.textContent = name || title.dataset.profileFallback || "当前角色";
     const avatarUrl = String(settings.avatar_data_url || "");
+    if (typeof window.dispatchEvent === "function" && typeof window.CustomEvent === "function") {
+      window.dispatchEvent(new window.CustomEvent("companion:role-avatar-sync", {
+        detail: {avatar_data_url: avatarUrl, name},
+      }));
+    }
     document.querySelectorAll("[data-profile-portrait]").forEach(portrait => {
       portrait.classList.toggle("has-avatar", Boolean(avatarUrl));
     });
@@ -2001,7 +2006,10 @@ window.CompanionConfigEditors = (() => {
           const query = {sections: sectionNames,
             ...(selection.target_id ? {target_id: selection.target_id} : {}),
             ...(selection.role_id ? {role_id: selection.role_id} : {})};
-          batchRead.promise = Promise.resolve(product.request("GET", endpoint,
+          const relativeEndpoint = typeof product?.relative === "function"
+            ? product.relative(endpoint)
+            : (endpoint.startsWith(PREFIX) ? endpoint.slice(PREFIX.length) : endpoint).replace(/^\/+/, "");
+          batchRead.promise = Promise.resolve(product.request("GET", relativeEndpoint,
             query)).then(payload => {
               if (!payload || typeof payload !== "object" || typeof payload.sections !== "object") {
                 throw new Error("batch configuration response is invalid");

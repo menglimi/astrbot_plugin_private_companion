@@ -2914,11 +2914,39 @@ window.CompanionModelsPage = (() => {
     if (l.logsUnavailable) return '<p class="model-laya-history-empty">当前群聊的近期决策记录暂不能按会话汇总；全局 Laya 配置仍可在此管理。</p>';
     if (!events.length) return '<p class="model-laya-history-empty">暂无 Laya 调用记录。</p>';
     const labels = {ok: "成功", skipped: "跳过", failed: "失败"},
-      sources = {conversation: "实际对话", dashboard_preview: "页面预览", probe: "连接测试",
-        role_intervention: "角色维护路由", private_debounce: "私聊补话判断",
-        harassment_guard: "防骚扰语义分诊", image_review_gate: "图片多模态预审",
-        proactive_judge_prescreen: "主动消息快筛", qq_pre_reply_reaction: "QQ 预回应选表情",
-        private_closing: "私聊自然收尾", followup_guard: "追发语义判断", group_repeat: "群复读玩梗判断"};
+      sources = {
+        conversation: "实际对话",
+        dashboard_preview: "页面预览",
+        probe: "连接测试",
+        dry_run: "试测沙盒",
+        role_intervention: "角色维护路由",
+        private_debounce: "私聊补话判断",
+        harassment_guard: "防骚扰语义分诊",
+        harassment_triage: "防骚扰边界语义分诊",
+        image_review_gate: "图片多模态预审",
+        proactive_judge_prescreen: "主动开场预筛",
+        proactive_cadence: "主动联系节奏",
+        qq_pre_reply_reaction: "QQ 预回应选表情",
+        private_closing: "私聊自然收尾",
+        followup_guard: "追发语义判断",
+        group_repeat: "群复读玩梗判断",
+        group_admission: "群聊准入复核",
+        group_wakeup_review: "群聊提问与兴趣复核",
+        expression_style_preseal: "表达风格预判",
+        passive_cadence: "日常防单调节奏",
+        multimodal_gate: "多模态触发门控",
+        state_background_gate: "后台状态与日记预筛",
+        qzone_gate: "QQ 空间动态分流",
+        poke: "戳一戳智能决策",
+        poke_decision: "戳一戳智能决策",
+        poke_action: "戳一戳动作选择",
+        poke_context_gate: "戳一戳语境门控",
+        turn_intent_bundle: "单次意图汇总加速",
+        recall_gate: "记忆召回门控",
+        "memory_companion.recall_gate": "记忆召回门控（外部记忆插件）",
+        external_plugin: "跨插件语义总线",
+        laya_gate: "通用 Laya 门控",
+      };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map(event => {
       const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
@@ -2930,7 +2958,7 @@ window.CompanionModelsPage = (() => {
       const diagnostics = hasDiagnostics
         ? `<div class="model-laya-diagnostics">${diagnostic("模型输入 · state 与分类问题", event.request, "未记录请求")}${diagnostic("模型原始响应", event.response, "未收到模型响应")}${diagnostic("处理结果 · 合同解析、范围修正与实际应用", event.processing, "未记录处理过程")}</div>`
         : '<small>该记录生成于详细诊断字段启用前。</small>';
-      const sourceLabel = sources[event.source] || event.source || "未知来源";
+      const sourceLabel = sources[event.source] || window.CompanionLayaControlCenter?.sourceLabel?.(event.source) || event.source || "未知来源";
       const scopeLabel = layaScopeLabel(event);
       const metaParts = [scopeLabel, scopeLabel === sourceLabel ? "" : sourceLabel, event.mode].filter(Boolean);
       const action = event.decision && typeof event.decision === "object" && event.decision.action ? String(event.decision.action) : "";
@@ -3057,7 +3085,15 @@ window.CompanionModelsPage = (() => {
             <button type="button" class="button small" data-laya-refresh ${disabled ? "disabled" : ""}>刷新</button>
           </div>
         </div>
-        <div class="model-kpis model-laya-kpis">${kpi(!l.data.enabled ? "未启用" : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热" : "已启用", "运行状态", l.data.enabled ? "g" : "a")}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
+        <div class="model-kpis model-laya-kpis">${kpi(
+          !l.data.enabled ? "未启用"
+            : l.data.breaker?.state === "open" ? "熔断冷却中"
+            : l.data.endpoint_configured === false ? "未就绪 · 待配置"
+            : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热"
+            : "已启用",
+          "运行状态",
+          l.data.enabled && l.data.breaker?.state !== "open" && l.data.endpoint_configured !== false ? "g" : "a"
+        )}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
         ${window.CompanionLayaControlCenter?.jumpBannerMarkup?.({
           text: "此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」",
           cta: "前往控制中心 ›",
