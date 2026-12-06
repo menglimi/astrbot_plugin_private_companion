@@ -9,7 +9,13 @@ from .models import (
     OutboxRecord,
     StorageNamespace,
 )
-from .runtime import StorageOpenError, StoragePathError, StorageRuntime
+from .runtime import (
+    SYNC_SQLITE_GUARD_ENV_VAR,
+    StorageOpenError,
+    StoragePathError,
+    StorageRuntime,
+    guard_main_thread_sync_sqlite,
+)
 from .repositories import InboxRepository, MigrationLedger, NamespaceRepository, OperationRepository
 
 __all__ = [
@@ -23,8 +29,10 @@ __all__ = [
     "OperationRepository",
     "OperationState",
     "OutboxRecord",
+    "SYNC_SQLITE_GUARD_ENV_VAR",
     "StorageNamespace",
     "StorageOpenError",
     "StoragePathError",
     "StorageRuntime",
+    "guard_main_thread_sync_sqlite",
 ]
