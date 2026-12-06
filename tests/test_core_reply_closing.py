@@ -2,9 +2,13 @@
 
 import asyncio
 from datetime import timedelta
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.private_reply_decision import HEAD, PrivateReplyDecision
 from companion_v2.conversation.reply_settings import ReplyConfigurationOwner, configuration_fields, target_for
 from companion_v2.model_gateway.core_observations import observations_for_role
 from tests.multi_host_support import MultiFixture
@@ -46,6 +50,105 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["channel"], "private")
         return row
+
+    def configure_reply_decision(self, context, *, enabled=True, closing_enabled=False):
+        common = self.controller.settings.common
+        fields = configuration_fields(common.segmentation, common.streaming, common.policy.part_gap_seconds)
+        owner, target = ReplyConfigurationOwner(self.app.runtime), target_for(context)
+        settings = dict(private_debounce_enabled=False, private_reply_decision_enabled=enabled,
+                        private_reply_decision_wait_seconds=1, private_closing_guard_enabled=closing_enabled)
+        owner.write(target, fields,
+                    changes={"conversation.presentation." + name: value for name, value in settings.items()},
+                    reset=(), expected_revision=owner.read(target, fields).revision,
+                    observed_at=self.clock.now())
+
+    def laya_reply_decision(self, action, *, confidence=0.95):
+        classify = AsyncMock(return_value={"status": "ok", "answers": {
+            HEAD: {"choice": action, "answer_confidence": confidence},
+        }})
+        async def classify_questions(*args, **kwargs):
+            if kwargs.get("logical_source") == "private_reply_decision":
+                return await classify(*args, **kwargs)
+            return {"status": "skipped"}
+        self.app.laya_decision_resolver = lambda _context: SimpleNamespace(classify_questions=classify_questions)
+        return classify
+
+    async def test_opt_in_silence_and_streak_limit_at_real_intake(self):
+        prior = await self.role_replies("今天的事情都安排好了。", user_text="今天辛苦啦")
+        self.configure_reply_decision(prior["context"], enabled=False)
+        classify = self.laya_reply_decision("silent")
+        baseline = await self.intake("嗯", identifier="undecided")
+        self.assertTrue(baseline.is_at_or_wake_command)
+        classify.assert_not_called()
+
+        self.configure_reply_decision(prior["context"])
+        for index in range(2):
+            event = await self.intake("嗯", identifier="ack-" + str(index))
+            self.assertTrue(event.call_llm)
+            self.assertFalse(getattr(event, "is_at_or_wake_command", False))
+        self.assert_ledger("private_reply_decision_silent")
+        event = await self.intake("嗯", identifier="ack-after-two")
+        self.assertTrue(event.is_at_or_wake_command)
+        self.plugin._finish_private_followup_event(event)
+        request = await self.intake("明天几点出门？", identifier="explicit-request")
+        self.assertTrue(request.is_at_or_wake_command)
+        self.assertEqual(classify.await_count, 3)
+        report = self.event(identifier="ask-about-error", text="帮我看看这个报错")
+        plan = SimpleNamespace(context=prior["context"])
+        assessment = await PrivateReplyDecision().assess(report, plan, self.app, event_ref="question")
+        self.assertEqual((assessment.action, assessment.reason), ("reply", "explicit_or_non_text"))
+
+    async def test_wait_merges_into_the_newest_event(self):
+        prior = await self.role_replies("今天的事情都安排好了。", user_text="今天辛苦啦")
+        self.configure_reply_decision(prior["context"])
+        classify = self.laya_reply_decision("wait")
+        judging = asyncio.Event()
+
+        async def decide(*_args, **_kwargs):
+            judging.set()
+            return {"status": "ok", "answers": {HEAD: {"choice": "wait", "answer_confidence": 0.95}}}
+
+        classify.side_effect = decide
+        first = self.event(identifier="waiting-first", text="我刚想到一件事……")
+        second = self.event(identifier="waiting-second", text="明天一起看电影吧")
+        task = asyncio.create_task(self.plugin.receive_companion_message(first))
+        try:
+            await asyncio.wait_for(judging.wait(), 2)
+            await asyncio.wait_for(self.plugin.receive_companion_message(second), 2)
+            await asyncio.wait_for(task, 2)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertFalse(getattr(first, "is_at_or_wake_command", False))
+        self.assertTrue(second.is_at_or_wake_command)
+        self.assertEqual(self.prepared(second)["text"], "我刚想到一件事……\n明天一起看电影吧")
+        classify.assert_awaited_once()
+
+    async def test_existing_closing_guard_runs_before_the_new_decision(self):
+        prior = await self.role_replies("晚安，睡个好觉呀")
+        self.configure_reply_decision(prior["context"], closing_enabled=True)
+        classify = self.laya_reply_decision("silent")
+        event = await self.intake("嗯", identifier="closing-precedence")
+        self.assertFalse(getattr(event, "is_at_or_wake_command", False))
+        self.assertTrue(self.prepared(event)["private_closing"]["suppress_reply"])
+        classify.assert_not_called()
+
+    async def test_slow_decision_falls_back_to_the_reply(self):
+        prior = await self.role_replies("今天的事情都安排好了。", user_text="今天辛苦啦")
+        self.configure_reply_decision(prior["context"])
+        classify = self.laya_reply_decision("wait")
+
+        async def pending(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        classify.side_effect = pending
+        decision_module = sys.modules[type(self.plugin._private_reply_decider()).__module__]
+        event = self.event(identifier="decision-timeout", text="我刚想到一件事……")
+        with patch.object(decision_module, "TIMEOUT_SECONDS", 0.25):
+            await asyncio.wait_for(self.plugin.receive_companion_message(event), 2)
+        self.assertTrue(event.is_at_or_wake_command)
+        classify.assert_awaited_once()
 
     async def test_second_goodnight_is_suppressed_before_the_model(self):
         await self.role_replies("晚安，睡个好觉呀")
@@ -111,6 +214,21 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(getattr(event, "call_llm", False))
         self.assertTrue(event.is_at_or_wake_command)
         self.assertEqual(self.prepared(event)["private_closing"]["reason"], "disabled")
+
+
+class PrivateReplySilenceBudgetTests(unittest.TestCase):
+    def test_hourly_limit_and_streak_are_isolated_per_window(self):
+        now = [0]
+        decision = PrivateReplyDecision(clock=lambda: now[0])
+        self.assertTrue(decision.allow_silent("first", max_per_hour=3))
+        self.assertTrue(decision.allow_silent("first", max_per_hour=3))
+        self.assertFalse(decision.allow_silent("first", max_per_hour=3))
+        self.assertTrue(decision.allow_silent("first", max_per_hour=3))
+        decision.note_reply("first")
+        self.assertFalse(decision.allow_silent("first", max_per_hour=3))
+        self.assertTrue(decision.allow_silent("second", max_per_hour=3))
+        now[0] = 3600
+        self.assertTrue(decision.allow_silent("first", max_per_hour=3))
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ class Pending:
     event_ref: str | None = None
     last_judged_text: str | None = None
     semantic_calls: int = 0
+    waiting_for_reply_input: bool = False
 
     @property
     def latest_text(self):
@@ -485,6 +486,32 @@ class PrivateDebounce:
                 await asyncio.wait_for(pending.wake.wait(), timeout=timeout)
             except asyncio.TimeoutError:
                 continue
+
+    async def wait_for_reply_input(self, reservation, event, *, seconds):
+        """Keep this burst available while the optional reply decision waits."""
+        pending = reservation.pending
+        deadline = self._clock() + seconds
+        while True:
+            if self._closed or pending.state == "closed":
+                return "closed"
+            if pending.owner_ticket != reservation.ticket or pending.owner is not event:
+                return "superseded"
+            if not self._is_live(pending) or pending.state != "active":
+                return pending.state
+            remaining = deadline - self._clock()
+            if pending.force_ready or remaining <= 0:
+                return "ready"
+            pending.wake.clear()
+            try:
+                await asyncio.wait_for(pending.wake.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                continue
+
+    def release_reply_wait(self, key):
+        """Release a waiting burst when an input cannot join its text merge."""
+        pending = self._pending.get(key)
+        if pending is not None and pending.waiting_for_reply_input:
+            self.flush(key)
 
     async def finish(self, reservation, event):
         """Atomically close the turn only for its latest event."""

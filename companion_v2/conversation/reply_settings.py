@@ -23,6 +23,9 @@ from .private_debounce import DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS
 from .private_debounce import LIMITS as PRIVATE_DEBOUNCE_LIMITS
 from .private_debounce import Policy as PrivateDebounceSettings
 from .private_debounce import SEMANTIC_MODES as PRIVATE_DEBOUNCE_SEMANTIC_MODES
+from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
+from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
+from .private_reply_decision import Settings as PrivateReplyDecisionSettings
 from .text_processing import TEXT_DEFAULTS, text_policy
 from .voice_reply import VoiceReplyPolicy
 from .media.understanding import (
@@ -176,7 +179,7 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(("voice_enabled", *("voice_" + key for key in VOICE_FIELDS)))
     | frozenset(GROUP_AIR_DEFAULTS)
     | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(PRIVATE_CLOSING_DEFAULTS)
-    | frozenset(PRIVATE_DEBOUNCE_DEFAULTS)
+    | frozenset(PRIVATE_DEBOUNCE_DEFAULTS) | frozenset(PRIVATE_REPLY_DECISION_DEFAULTS)
     | (frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_GROUP_FIELDS)
     | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
@@ -399,6 +402,7 @@ def validate(values):
     continuation = set(GROUP_CONTINUATION_DEFAULTS)
     private_closing = set(PRIVATE_CLOSING_DEFAULTS)
     private_debounce = set(PRIVATE_DEBOUNCE_DEFAULTS)
+    private_reply_decision = set(PRIVATE_REPLY_DECISION_DEFAULTS)
     private_debounce_timing = private_debounce - {
         "private_debounce_semantic_enabled",
         "private_debounce_semantic_mode",
@@ -423,7 +427,9 @@ def validate(values):
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
+            or optional - voice - air - continuation - private_closing - private_debounce - private_reply_decision
+            - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration
+            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air, continuation, private_closing, private_debounce_timing, presentation))
@@ -469,6 +475,7 @@ def validate(values):
         group_air_settings(values)
         group_continuation_settings(values)
         PrivateClosingSettings.from_values(values)
+        PrivateReplyDecisionSettings.from_values(values)
         private_debounce_settings(values)
         group_wakeup_settings(values)
         group_safety_settings(values)
@@ -520,7 +527,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults = {**asdict(segmentation), "streaming": streaming, "part_gap_ms": round(gap * 1000),
               **SPACING_DEFAULTS, "image_position": "after_text", **voice_settings(voice), **GROUP_AIR_DEFAULTS,
               **GROUP_CONTINUATION_DEFAULTS, **PRIVATE_CLOSING_DEFAULTS,
-              **PRIVATE_DEBOUNCE_DEFAULTS, **GROUP_WAKEUP_DEFAULTS,
+              **PRIVATE_DEBOUNCE_DEFAULTS, **PRIVATE_REPLY_DECISION_DEFAULTS, **GROUP_WAKEUP_DEFAULTS,
               **GROUP_SAFETY_DEFAULTS, **SILENCE_DEFAULTS, **OUTBOUND_DEFAULTS, **TEXT_DEFAULTS}
     # The field remains in the backend contract so older snapshots can still
     # be read, but it is no longer a choice: deterministic rule completion is
@@ -545,7 +552,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
               "reply_diagnostic_limit": (10, 300),
               **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **PRIVATE_CLOSING_LIMITS,
-              **PRIVATE_DEBOUNCE_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
+              **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
     limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1)})
     limits["context_image_caption_max_items"] = (0, 8)
     limits.update(UNDERSTANDING_LIMITS)
