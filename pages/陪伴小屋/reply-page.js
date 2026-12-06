@@ -543,14 +543,28 @@ window.CompanionReplyPage = (() => {
         "主动生图门控", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
         "multimodal_gate_engine",
       ],
+      private_reply_decision_enabled: [
+        "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
+        "private_reply_decision", "private_reply_decision_enabled",
+      ],
+      private_reply_decision_min_confidence: [
+        "私聊接话置信度", "等待静默置信度", "private_reply_decision_min_confidence",
+      ],
+      private_reply_decision_wait_seconds: [
+        "私聊未说完等待", "接话等待秒数", "private_reply_decision_wait_seconds",
+      ],
+      private_reply_decision_max_silent_per_hour: [
+        "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
+      ],
     },
   };
   const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
     "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "private_debounce",
+    "private_reply_decision",
     "silence_policy", "group_air_guard", "private_closing", "group_content_safety"]);
   const decisionViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
-    tempo: ["group_continuation", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"],
+    tempo: ["group_continuation", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
   const decisionSectionViews = Object.fromEntries(Object.entries(decisionViewSections)
@@ -1958,6 +1972,36 @@ window.CompanionReplyPage = (() => {
     return options;
   }
 
+  function dependencyOf(field) {
+    const rule = spec.visibility?.[field];
+    if (!rule || typeof rule !== "object") return null;
+    const conditions = Object.entries(rule).map(([depField, expected]) => {
+      const expectedLabel = expected === true
+        ? "开启"
+        : expected === false
+          ? "关闭"
+          : (choices[depField]?.[String(expected)] || String(expected));
+      return {
+        field: depField,
+        label: spec.labels[depField] || depField,
+        expected,
+        expectedLabel,
+      };
+    });
+    if (!conditions.length) return null;
+    return {
+      field,
+      label: spec.labels[field] || field,
+      conditions,
+    };
+  }
+
+  function visibilityRules() {
+    return Object.fromEntries(
+      Object.keys(spec.visibility || {}).map(field => [field, dependencyOf(field)])
+    );
+  }
+
   function searchEntries() {
     return spec.sections.flatMap(section => (section.fields || []).map(field => ({
       group: GROUP, groupTitle: "回复与表达", field,
@@ -1968,6 +2012,7 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
+    dependencyOf, visibilityRules,
     searchEntries, debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
     passiveCadenceStatusMeta, passiveCadenceBadgeMarkup,
     get state() { return {instance, example: state.example, imageCount: state.imageCount,

@@ -1619,7 +1619,7 @@ window.CompanionProduct = (() => {
         host:{tab:"host"},
         setup:{tab:"setup"},
         models:{tab:"models"},
-        perception:{tab:"perception",subtab:"config-screen"},
+        perception:{tab:"perception",subtab:"screen",perceptionTab:"config-screen"},
         selfProfile:{tab:"governance",subtab:"profile"},
       };
       const route=routes[target?.tab];
@@ -1627,7 +1627,22 @@ window.CompanionProduct = (() => {
       // Workspace actions are constrained to known cottage destinations. This
       // keeps an embedded member page from turning a display hint into an
       // arbitrary top-level navigation.
-      if(typeof window.navigate==="function") window.navigate("manage", route.tab, route.subtab || "");
+      if(typeof window.navigate==="function"){
+        const nav=window.navigate("manage", route.tab, route.subtab || "");
+        if(route.perceptionTab){
+          Promise.resolve(nav).then(allowed=>{
+            if(allowed!==false)requestAnimationFrame(()=>window.CompanionActivatePerceptionTab?.(route.perceptionTab,{focus:true,scroll:true}));
+          });
+        }
+      }
+      return;
+    }
+    if(message.kind==="open-search"){
+      if(typeof window.CompanionOpenSearch==="function"){
+        window.CompanionOpenSearch({toggle:Boolean(message.toggle),query:typeof message.query==="string"?message.query:""});
+      }else{
+        document.dispatchEvent(new CustomEvent("companion:open-search",{detail:{toggle:Boolean(message.toggle)}}));
+      }
       return;
     }
     if(message.kind==="open-settings"){

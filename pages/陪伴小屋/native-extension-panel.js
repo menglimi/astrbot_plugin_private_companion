@@ -293,9 +293,13 @@ window.CompanionNativeExtensionPanel = (() => {
       }
       this.filter(); this.setBusy(this.busy);
       if (pendingFieldFocus && pendingFieldFocus.extensionId === this.name) {
-        const targetField = pendingFieldFocus.fieldPath;
-        pendingFieldFocus = null;
-        this.applyFieldFocus(targetField);
+        const expectedGroup = pendingFieldFocus.onlyGroup || "";
+        const actualGroup = this.onlyGroup || "";
+        if (expectedGroup === actualGroup) {
+          const targetField = pendingFieldFocus.fieldPath;
+          pendingFieldFocus = null;
+          this.applyFieldFocus(targetField);
+        }
       }
     }
     resolveConditionalParent(fieldPath) {
@@ -1009,15 +1013,20 @@ window.CompanionNativeExtensionPanel = (() => {
     for (const panel of sessions.values()) panel.stop();
     sessions.clear();
   }
-  function focusField(extensionId, fieldPath) {
+  function focusField(extensionId, fieldPath, options = {}) {
     if (!extensionId || !fieldPath) return false;
     prune();
+    const inferredGroup = extensionId === "reality" && String(fieldPath).startsWith("mobile.") ? "mobile" : "";
+    const targetOnlyGroup = options && Object.prototype.hasOwnProperty.call(options, "onlyGroup")
+      ? String(options.onlyGroup || "")
+      : inferredGroup;
     for (const panel of sessions.values()) {
-      if (panel.name === extensionId && panel.record && panel.applyFieldFocus(fieldPath)) {
+      const panelGroup = panel.onlyGroup || "";
+      if (panel.name === extensionId && panelGroup === targetOnlyGroup && panel.record && panel.applyFieldFocus(fieldPath)) {
         return true;
       }
     }
-    pendingFieldFocus = {extensionId, fieldPath};
+    pendingFieldFocus = {extensionId, fieldPath, onlyGroup: targetOnlyGroup};
     return true;
   }
   return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField,

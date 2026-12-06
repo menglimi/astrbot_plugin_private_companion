@@ -547,5 +547,54 @@ window.CompanionAppearancePage = (() => {
     ++version;
   }
 
+  window.CompanionSearchRegistry?.register?.("module.appearance", () => [
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 可读性",
+      section: "readability",
+      sectionTitle: "辅助文字放大",
+      field: "appearance_large_text",
+      label: "放大辅助文字（提升说明与详情字号）",
+      help: "开启后同步放大陪伴小屋与嵌入式工作区中的辅助说明与详情文本。",
+      aliases: ["放大辅助文字", "辅助文字", "大字辅助", "可读性"],
+      inlineAction: "large_text",
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-large]" },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 可读性",
+      section: "readability",
+      sectionTitle: "关闭 3D 场景渲染",
+      field: "appearance_lite_room_3d",
+      label: "关闭 3D 小屋场景渲染（仅保留轻量文字入口）",
+      help: "仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。",
+      aliases: ["关闭 3D", "关闭3D", "3D 小屋", "3D 渲染", "轻量文字入口", "轻量模式", "无损 3D 开关", "liteRoom3D", "lite_3d"],
+      inlineAction: "lite_3d",
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-lite-3d]" },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 可读性",
+      section: "readability",
+      sectionTitle: "系统动效偏好",
+      field: "appearance_system_reduced_motion",
+      label: "尊重系统减少动态效果（无障碍动效偏好）",
+      help: "读取操作系统 prefers-reduced-motion 设置，与页内动效选项取更严格的一项。",
+      aliases: ["尊重系统减少动态效果", "系统减少动效", "无障碍动效", "prefers-reduced-motion"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '.ap-assist-panel, [data-ap-dim="motion"], #appearanceWorkspace' },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 提示与引导",
+      section: "hints",
+      sectionTitle: "记忆搭档提醒",
+      field: "appearance_memory_hint",
+      label: "显示记忆搭档安装提醒（我会牢牢记住你）",
+      help: "控制是否在记忆与管理面板中展示记忆搭档扩展的引导提示条。",
+      aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+    },
+  ]);
+
   return {mount, unmount, refresh};
 })();

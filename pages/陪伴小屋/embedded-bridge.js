@@ -168,6 +168,26 @@
     }
     return Math.ceil(body.offsetHeight||body.scrollHeight||0);
   };
+  const isEditableTarget=target=>{
+    if(!target||typeof target!=="object")return false;
+    const tag=String(target.tagName||"").toUpperCase();
+    if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT")return true;
+    if(target.isContentEditable)return true;
+    return Boolean(target.closest?.('input,textarea,select,[contenteditable=""],[contenteditable="true"]'));
+  };
+  document.addEventListener("keydown",event=>{
+    if(!event||event.isComposing||event.keyCode===229)return;
+    const key=String(event.key||"");
+    if((event.metaKey||event.ctrlKey)&&key.toLowerCase()==="k"){
+      event.preventDefault();
+      send({kind:"open-search",toggle:true});
+      return;
+    }
+    if(key==="/"&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!isEditableTarget(event.target)){
+      event.preventDefault();
+      send({kind:"open-search",toggle:false});
+    }
+  });
   document.addEventListener("DOMContentLoaded",async()=>{
     document.querySelectorAll("#start-host,#stop-host").forEach(el=>el.hidden=true);
     await ready;

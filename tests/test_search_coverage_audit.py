@@ -19,7 +19,11 @@ from starlette.requests import Request
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
 from astrbot_host.search_catalog import build_search_catalog
-from tools.audit_search_coverage import run_audit
+from tools.audit_search_coverage import (
+    run_audit,
+    verify_index_html_search_script_order,
+    verify_json_no_duplicate_keys,
+)
 
 
 class SearchCatalogUnitTests(unittest.TestCase):
@@ -83,8 +87,32 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertEqual(result["frontend"]["native_extension_fields"], 280)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1250)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
+        self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 5)
+
+    def test_duplicate_json_key_gate_catches_silent_overwrite(self):
+        with TemporaryDirectory(prefix="dup-json-") as tmp:
+            bad = Path(tmp) / "dup.json"
+            bad.write_text('{"mobile": {"enabled": false, "enabled": true}}', encoding="utf-8")
+            dups = verify_json_no_duplicate_keys(bad)
+            self.assertTrue(any("enabled" in msg for msg in dups), dups)
+
+    def test_index_html_search_script_order_gate_catches_premature_registration(self):
+        errors, registrants = verify_index_html_search_script_order()
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(len(registrants), 5)
+        with TemporaryDirectory(prefix="script-order-") as tmp:
+            page_dir = Path(tmp)
+            (page_dir / "search-engine.js").write_text("window.CompanionSearchRegistry = {};", encoding="utf-8")
+            (page_dir / "early-module.js").write_text("window.CompanionSearchRegistry?.register?.('x', () => []);", encoding="utf-8")
+            (page_dir / "index.html").write_text(
+                '<script defer src="early-module.js"></script><script defer src="search-engine.js"></script>',
+                encoding="utf-8",
+            )
+            bad_errors, _ = verify_index_html_search_script_order(page_dir)
+            self.assertTrue(any("early-module.js" in err for err in bad_errors), bad_errors)
 
 
 class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
