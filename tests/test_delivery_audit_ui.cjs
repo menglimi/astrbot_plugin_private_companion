@@ -47,7 +47,8 @@ async function testChineseLocalizationNoRawJargon() {
   assert.match(html, /已送达/);
   assert.match(html, /已跳过/);
   assert.match(html, /投递失败/);
-  assert.match(html, /排队中/);
+  assert.match(html, /等待回执/);
+  assert.match(html, /待核实/);
   assert.match(html, /已成功投递/);
   assert.match(html, /本群陪伴回复已暂停/);
   assert.match(html, /主动联系/);
