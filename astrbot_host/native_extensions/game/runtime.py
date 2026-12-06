@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..service import NativeService
 from ..usage import TokenUsageTracker, flush_model_usage
 from .settings_methods import GameSettingsMethods
@@ -10,6 +11,12 @@ from .rooms_methods import GameRoomsMethods
 from .media_methods import GameMediaMethods
 from .activity_methods import GameActivityMethods
 from .model_methods import GameModelMethods
+
+class _HostJobPikafishService(PikafishService):
+    async def _start(self, binary: Path) -> None:
+        await super()._start(binary)
+        attach_process_to_host_job(self._process)
+
 
 class GameRuntime(NativeService, GameSettingsMethods, GameRoomsMethods, GameMediaMethods, GameActivityMethods, GameModelMethods):
 
@@ -83,7 +90,7 @@ class GameRuntime(NativeService, GameSettingsMethods, GameRoomsMethods, GameMedi
         self.multiplayer_turn_timeout = self._cfg_non_negative('multiplayer.turn_timeout_seconds', 60)
         self.swap_request_cooldown = self._cfg_non_negative('multiplayer.swap_request_cooldown_seconds', 30)
         self.swap_request_expiry = self._cfg_int('multiplayer.swap_request_expiry_seconds', 20, minimum=1, maximum=600)
-        self.xiangqi_engine = PikafishService(data_dir=self.data_dir, configured_path=self._cfg_str('xiangqi.engine_path', ''), download_proxy=self._cfg_str('xiangqi.download_proxy', ''), allow_download=self._cfg_bool('xiangqi.allow_engine_download', True), auto_download=self._cfg_bool('xiangqi.auto_download_engine', False))
+        self.xiangqi_engine = _HostJobPikafishService(data_dir=self.data_dir, configured_path=self._cfg_str('xiangqi.engine_path', ''), download_proxy=self._cfg_str('xiangqi.download_proxy', ''), allow_download=self._cfg_bool('xiangqi.allow_engine_download', True), auto_download=self._cfg_bool('xiangqi.auto_download_engine', False))
         self.manager = RoomManager(max_group_rooms=self._cfg_non_negative('rooms.max_group_rooms', 1), max_private_rooms=self._cfg_non_negative('rooms.max_private_rooms', 1), empty_player_timeout=self._cfg_non_negative('rooms.empty_player_timeout_seconds', 60), idle_timeout=self._cfg_non_negative('rooms.idle_timeout_seconds', 300), turtle_soup_max_hints=self.turtle_soup_max_hints, turtle_soup_content_level=self.turtle_soup_content_level, turtle_soup_max_players=self.turtle_soup_max_players, multiplayer_turn_timeout=self.multiplayer_turn_timeout, swap_request_cooldown=self.swap_request_cooldown, swap_request_expiry=self.swap_request_expiry, draw_guess_max_guesses=self.draw_guess_max_guesses, draw_guess_duration_seconds=self.draw_guess_duration_seconds, pig_dice_target_score=self.pig_dice_target_score, blackjack_max_players=self.blackjack_max_players, enabled_games=self.enabled_games, xiangqi_engine=self.xiangqi_engine, event_callback=self._on_room_event)
         self.room_server = GameRoomServer(self, self.manager, host=self.server_host, port=self.server_port, web_root=self.plugin_root / 'web')
         self.quick_tunnel = QuickTunnel(self.room_server.local_base_url, search_paths=[self.data_dir.parent.parent / 'tools' / 'bin', self.plugin_root / 'tools'], configured_path=self.cloudflared_path, download_dir=self.data_dir / 'tools' / 'bin', download_proxy=self.cloudflared_download_proxy, allow_download=self.allow_cloudflared_download)

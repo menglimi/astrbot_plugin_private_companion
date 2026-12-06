@@ -1,6 +1,7 @@
 """V2 together speech services."""
 from __future__ import annotations
 from .common import *
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 _VOICE_POLICY_UNSET = object()
 _HANGUL_RE = re.compile(r'[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]')
@@ -769,6 +770,7 @@ class TogetherSpeechMethods:
                 logger.warning('[TogetherCompanion] 未找到 FFmpeg，将把原始音频直接交给 STT Provider，识别可能失败')
             return source_path
         process = await asyncio.create_subprocess_exec(str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source_path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav_path), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        attach_process_to_host_job(process)
         try:
             _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
         except (asyncio.TimeoutError, asyncio.CancelledError):

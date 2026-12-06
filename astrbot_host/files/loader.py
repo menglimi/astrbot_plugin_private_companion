@@ -11,6 +11,7 @@ import sys
 from companion_v2.adapters.astrbot.files import NativeFileLocator, FileText, TEXT_SUFFIXES, DOCUMENT_SUFFIXES
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..media import fetch_attachment
 
 
@@ -19,6 +20,7 @@ async def decode_document(content, locator, *, maximum_chars, formats):
         locator.name, str(maximum_chars), formats, cwd=str(Path(__file__).resolve().parents[2]),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    attach_process_to_host_job(process)
     try:
         output, _ = await process.communicate(content)
         if len(output) > maximum_chars * 6 + 8192:

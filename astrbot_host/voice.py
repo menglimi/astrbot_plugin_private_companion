@@ -25,6 +25,7 @@ from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy, requested_voice_language, with_voice_override,
 )
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.runtime.windows_job_object import run_subprocess_in_host_job
 
 from .breeze_audio import is_breeze
 from .fish_audio import (
@@ -592,7 +593,7 @@ def _compress_wav_to_mp3_ffmpeg(audio, bitrate):
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return None
-    result = subprocess.run(
+    result = run_subprocess_in_host_job(
         [
             ffmpeg, "-hide_banner", "-loglevel", "error",
             "-f", "wav", "-i", "pipe:0",

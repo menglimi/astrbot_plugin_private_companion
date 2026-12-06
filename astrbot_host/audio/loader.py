@@ -12,6 +12,7 @@ from companion_v2.adapters.astrbot.native import NativeAudioLocator
 from companion_v2.conversation.media.audio.models import AudioDescriptor, CapturedAudio, MAX_AUDIO_BYTES, MAX_WAVE_BYTES
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES
 from companion_v2.execution.models import TaskError
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from ..media import fetch_image as fetch_public_attachment
 
 
@@ -28,6 +29,7 @@ async def decode_audio(content, position):
         cwd=str(Path(__file__).resolve().parents[2]),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    attach_process_to_host_job(process)
     try:
         output, _ = await asyncio.wait_for(process.communicate(content), DECODE_TIMEOUT)
         if len(output) > MAX_WAVE_BYTES + 2048:
