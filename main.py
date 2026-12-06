@@ -133,6 +133,7 @@ from .astrbot_host.group_command import receive_group_llm_command
 from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
+from .astrbot_host.zero_token_commands import receive_zero_token_command
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -1949,8 +1950,26 @@ class PrivateCompanionV2StagingPlugin(Star):
             if callable(processor):
                 await processor(event, target)
         if channel == "group":
-            # 群 LLM 开关必须先于候选准入处理：封锁期间普通消息不再请求模型，
-            # 但「开启 LLM」这条命令本身仍要能执行并回执。
+            # 群 LLM 开关与零 Token /陪伴群 快捷指令先于候选准入处理，避免烧 LLM Token。
+            try:
+                group_zero_token = await receive_zero_token_command(
+                    self.staging, event, channel=channel, target=target,
+                )
+            except Exception as error:
+                group_zero_token = None
+                logger.warning("[CompanionV2] 群零 Token 指令异常 event_ref=%s error_type=%s",
+                               event_ref, type(error).__name__)
+            if group_zero_token is not None:
+                manager = getattr(self, "_group_debounce", None)
+                if manager is not None:
+                    manager.observe(str(getattr(target, "target_id", "") or ""), "", eligible=False)
+                suppress_default_reply(event)
+                if group_zero_token.failure is not None:
+                    self._record_no_reply(event, group_zero_token.failure.code, origin_key=origin_key,
+                                          channel=channel, event_ref=event_ref, stage="command")
+                else:
+                    logger.info("[CompanionV2] 群零 Token 指令由直发快路径处理 event_ref=%s", event_ref)
+                return
             try:
                 group_command = await receive_group_llm_command(self.staging, event, target=target)
             except Exception as error:
@@ -1979,6 +1998,22 @@ class PrivateCompanionV2StagingPlugin(Star):
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
         if channel == "private":
+            try:
+                private_zero_token = await receive_zero_token_command(
+                    self.staging, event, channel=channel, target=target,
+                )
+            except Exception as error:
+                private_zero_token = None
+                logger.warning("[CompanionV2] 私聊零 Token 指令异常 event_ref=%s error_type=%s",
+                               event_ref, type(error).__name__)
+            if private_zero_token is not None:
+                suppress_default_reply(event)
+                if private_zero_token.failure is not None:
+                    self._record_no_reply(event, private_zero_token.failure.code, origin_key=origin_key,
+                                          channel=channel, event_ref=event_ref, stage="command")
+                else:
+                    logger.info("[CompanionV2] 私聊零 Token 指令由直发快路径处理 event_ref=%s", event_ref)
+                return
             phone_command = await receive_phone_command(self.staging, event, target=target)
             if phone_command is not None:
                 suppress_default_reply(event)
