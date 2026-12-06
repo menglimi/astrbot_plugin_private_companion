@@ -203,7 +203,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
 def write_output(text, confidence):
     data = json.loads(text)
     allowed = {"text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-               "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+               "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
                "coverage", "coverage_quote"}
     if (type(data) is not dict or set(data) - allowed or type(data.get("text")) is not str
             or not data["text"].strip()):

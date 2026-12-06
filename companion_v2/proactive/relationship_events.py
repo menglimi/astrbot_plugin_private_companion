@@ -1,6 +1,5 @@
 """Scheduled relationship contacts, with private text used only when a route asks for it."""
 
-import re
 from datetime import datetime, timedelta
 
 from companion_v2.conversation.reset import boundary
@@ -28,15 +27,6 @@ SLOT_PURPOSE_BRIEFS = {
 }
 SLOT_FALLBACK_BRIEF = ("关系窗口：由角色带来一个具体的小念头、观察或轻问题；不要求重大事件，"
                        "不把沉默、旧情绪或推测写成事实，没有合适内容就跳过。")
-
-# Only needed to finish validating short-lived candidates written by older versions.
-_LEGACY_PURPOSE_CUES = {
-    "affection": re.compile(r"想你|喜欢你|爱你|在乎你|抱抱|miss you|love you|care about you", re.I),
-    "care": re.compile(r"累了|疲惫|难过|伤心|焦虑|压力大|撑不住|tired|exhausted|sad|anxious", re.I),
-    "play": re.compile(r"开个玩笑|讲个笑话|玩游戏|一起玩|好玩的|joke|play a game|let's play", re.I),
-    "repair": re.compile(r"你刚才|你之前|刚刚那句|你说错|让我不舒服|别这样|stop doing|that hurt", re.I),
-    "invitation": re.compile(r"一起.{0,12}(看|玩|去|做|吃|听)|我们.{0,12}(一起|下次)|let's (watch|play|go|try)", re.I),
-}
 
 
 class RelationshipContactEvents:
@@ -131,11 +121,9 @@ class RelationshipContactEvents:
         if type(marker) is not dict:
             raise TaskError("contact_relationship_invalid", "relationship candidate marker is invalid")
 
-        if set(marker) == {"purpose", "event_key", "event_hash", "expires_at"}:
-            mode, purposes = "cue", (marker["purpose"],)
-        elif set(marker) == {"mode", "purposes", "event_key", "event_hash", "expires_at"}:
+        if set(marker) == {"mode", "purposes", "event_key", "event_hash", "expires_at"}:
             mode, purposes = marker["mode"], marker["purposes"]
-            if (mode not in ("cue", "prompt", "slot", "source") or type(purposes) is not list
+            if (mode not in ("prompt", "slot", "source") or type(purposes) is not list
                     or not purposes or any(type(purpose) is not str for purpose in purposes)
                     or len(set(purposes)) != len(purposes)):
                 raise TaskError("contact_relationship_invalid", "relationship candidate marker is invalid")
@@ -146,10 +134,9 @@ class RelationshipContactEvents:
             raise TaskError("contact_relationship_changed", "relationship candidate no longer matches its turn")
         if marker["event_hash"] != event.input_hash or event.received_at > at:
             raise TaskError("contact_relationship_changed", "relationship opportunity lost its original private turn")
-        if mode in ("cue", "prompt"):
+        if mode == "prompt":
             text = self._text(context, event, at)
-            if (digest(text) != marker["event_hash"]
-                    or mode == "cue" and not any(_LEGACY_PURPOSE_CUES[purpose].search(text) for purpose in purposes)):
+            if digest(text) != marker["event_hash"]:
                 raise TaskError("contact_relationship_changed", "legacy relationship evidence changed")
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             expires = event.received_at + timedelta(
@@ -164,7 +151,5 @@ class RelationshipContactEvents:
             if stamp(expires) != marker["expires_at"] or at >= expires:
                 raise TaskError("contact_relationship_expired", "relationship opportunity is no longer current")
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
-        if mode == "cue":
-            preferences.require_contact(purposes[0])
-        elif not any(preferences.reason(purpose) is None for purpose in purposes):
+        if not any(preferences.reason(purpose) is None for purpose in purposes):
             raise TaskError("contact_relationship_expired", "no relationship purpose remains enabled")

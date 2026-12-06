@@ -29,6 +29,8 @@ STATEMENTS = (
     "ON astrbot_core_reply_observations(role_key, received_at, turn_id)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
     "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+    "ON astrbot_core_reply_observations(context_key)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_context_hash "
     "ON astrbot_core_reply_observations(role_key, context_hash, received_at)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_role_scope_ctxhash "
@@ -110,6 +112,11 @@ def ensure_core_reply_telemetry_migrations(connection) -> bool:
             )
             changed = True
         for index_name, statement in (
+            (
+                "idx_core_reply_context_key",
+                "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+                "ON astrbot_core_reply_observations(context_key)",
+            ),
             (
                 "idx_core_reply_context_hash",
                 "CREATE INDEX IF NOT EXISTS idx_core_reply_context_hash "

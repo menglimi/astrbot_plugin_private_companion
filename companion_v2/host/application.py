@@ -234,7 +234,7 @@ class CompanionApplication:
     WAL_CHECKPOINT_INTERVAL_SECONDS = 30.0
     TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS = 600.0
     TELEMETRY_RETENTION_INTERVAL_SECONDS = 21600.0
-    TELEMETRY_RETENTION_VACUUM_PAGES = 2048
+    TELEMETRY_RETENTION_VACUUM_PAGES = 512
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
     # How long one drive pass may occupy the loop before the rest of the
@@ -1063,11 +1063,19 @@ class CompanionApplication:
         freed_pages = 0
         did_work = (
             archive_stats.get("core_rows_archived", 0) > 0
+            or archive_stats.get("live_core_rows_slimmed", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
             or task_prune.tasks_deleted > 0
         )
-        if did_work:
+        has_freelist = False
+        if not did_work:
+            try:
+                row = self.runtime.read_one("PRAGMA freelist_count", ())
+                has_freelist = bool(row and int(row[0] or 0) > 0)
+            except Exception:
+                has_freelist = False
+        if did_work or has_freelist:
             inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
             if callable(inc_vacuum):
                 try:
@@ -1077,11 +1085,14 @@ class CompanionApplication:
                         "[CompanionV2] 定时增量页回收跳过 error_type=%s",
                         type(error).__name__,
                     )
-            self._checkpoint_wal_stores()
+            if did_work or freed_pages > 0:
+                self._checkpoint_wal_stores()
+        if did_work or freed_pages > 0:
             logger.info(
-                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d laya_archived=%d "
+                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d live_slimmed=%d laya_archived=%d "
                 "metadata_pruned=%d tasks_pruned=%d task_child_rows=%d freed_pages=%d ttl_days=%d",
                 archive_stats.get("core_rows_archived", 0),
+                archive_stats.get("live_core_rows_slimmed", 0),
                 archive_stats.get("laya_payloads_archived", 0),
                 metadata_stats.get("total_pruned", 0),
                 task_prune.tasks_deleted,

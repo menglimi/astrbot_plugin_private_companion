@@ -79,7 +79,7 @@ class CoreReplyObservations:
 
     def input(self, context, native_input, *, turn_id, expression_signal_ids=()):
         from companion_v2.conversation.native_turns import begin_inflight_turn
-        begin_inflight_turn(self.session.runtime, context.key, turn_id)
+        begin_inflight_turn(self.session.runtime, context.key, turn_id, role_owner=context)
         if len(self._deferred_inputs) >= 512:
             oldest = next(iter(self._deferred_inputs), None)
             if oldest is not None:
@@ -426,6 +426,7 @@ class CoreReplyObservations:
         context, at = prepared["context"], self.session.now()
         trailing_meta = prepared.get("trailing_meta")
         state_delta = trailing_meta.get("state_delta") if isinstance(trailing_meta, dict) else None
+        life_lease = trailing_meta.get("life_lease") if isinstance(trailing_meta, dict) else None
         if isinstance(state_delta, dict) and type(state_delta.get("needs_maintain")) is bool:
             epochs = getattr(getattr(self.session.application, "state_maintenance", None), "_input_epochs", None)
             epoch = epochs.get(context.key, 0) if isinstance(epochs, dict) else 0
@@ -433,6 +434,14 @@ class CoreReplyObservations:
         should_finalize_feedback = not prepared.get("_user_feedback_scheduled")
         if should_finalize_feedback:
             prepared["_user_feedback_scheduled"] = True
+        should_apply_lease = isinstance(life_lease, dict) and not prepared.get("_life_lease_applied")
+        if should_apply_lease:
+            prepared["_life_lease_applied"] = True
+        trailing_meta_active = (
+            prepared.get("trailing_meta_enabled")
+            if type(prepared.get("trailing_meta_enabled")) is bool
+            else bool(getattr(getattr(self.session.application, "messages", None), "trailing_meta_active", True))
+        )
 
         def record():
             self.session.authorize(context)
@@ -440,6 +449,28 @@ class CoreReplyObservations:
                 self._apply_deferred_feedback_sync(prepared)
             reference = self.owner.capture_output(context, turn_id=prepared["turn_id"], event_id=prepared["event_id"],
                                                   text=text, at=at, state=state)
+            if should_apply_lease:
+                try:
+                    from companion_v2.role_work.state.continuity import apply_life_lease
+                    lease_result = apply_life_lease(
+                        self.session.runtime, context, life_lease, at=at,
+                        source_scope=context.scope.kind.value,
+                    )
+                    if isinstance(lease_result, dict) and lease_result.get("done") is True:
+                        mark_cont = getattr(self.session.application.state_maintenance, "mark_continuity_changed", None)
+                        if callable(mark_cont):
+                            mark_cont(context, at=at, reason="life_lease_released")
+                except Exception as error:
+                    logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
+            if state == "send_returned" and isinstance(text, str) and text.strip():
+                try:
+                    from companion_v2.role_work.state.continuity import record_self_utterance
+                    record_self_utterance(
+                        self.session.runtime, context, text, at=at,
+                        scope_kind=context.scope.kind.value,
+                    )
+                except Exception as error:
+                    logger.debug("[CompanionV2] 跨渠道自述缓冲写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:
@@ -457,11 +488,22 @@ class CoreReplyObservations:
                 if combined_text or isinstance(state_delta, dict):
                     mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                     if callable(mark_stale):
+                        turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
                         try:
                             try:
-                                mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                mark_stale(
+                                    context,
+                                    text=combined_text,
+                                    source="dialogue",
+                                    at=at,
+                                    state_delta=state_delta,
+                                    turn_intent_bundle=turn_bundle,
+                                )
                             except TypeError:
-                                mark_stale(context, text=combined_text, source="dialogue", at=at)
+                                try:
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at, state_delta=state_delta)
+                                except TypeError:
+                                    mark_stale(context, text=combined_text, source="dialogue", at=at)
                         except Exception as error:
                             logger.debug("[CompanionV2] 私聊回复状态刷新标记跳过 error_type=%s", type(error).__name__)
             return reference
@@ -472,6 +514,25 @@ class CoreReplyObservations:
                 if done.cancelled() or done.exception() is not None:
                     return
                 self.session.application.notify()
+                if (state == "send_returned" and not trailing_meta_active
+                        and not isinstance(life_lease, dict) and not self._closed
+                        and isinstance(text, str) and text.strip()):
+                    wakeup = getattr(
+                        getattr(self.session.application, "state_maintenance", None),
+                        "maybe_laya_semantic_wakeup", None,
+                    )
+                    if callable(wakeup):
+                        async def _run_wakeup():
+                            try:
+                                await wakeup(context, text=text, at=at, trailing_meta_enabled=False)
+                            except Exception:
+                                pass
+                        try:
+                            task = asyncio.create_task(_run_wakeup(), name="companion-v2-laya-continuity-wakeup")
+                            self._pending.add(task)
+                            task.add_done_callback(self._pending.discard)
+                        except RuntimeError:
+                            pass
             pending.add_done_callback(observed)
         return pending
 
@@ -494,12 +555,23 @@ class CoreReplyObservations:
                         if (isinstance(user_text, str) and user_text.strip()) or isinstance(state_delta, dict):
                             mark_stale = getattr(self.session.application.state_maintenance, "mark_dialogue_stale", None)
                             if callable(mark_stale):
+                                turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
                                 try:
                                     try:
-                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
-                                                   state_delta=state_delta)
+                                        mark_stale(
+                                            context,
+                                            text=user_text,
+                                            source="dialogue",
+                                            at=entry["at"],
+                                            state_delta=state_delta,
+                                            turn_intent_bundle=turn_bundle,
+                                        )
                                     except TypeError:
-                                        mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
+                                        try:
+                                            mark_stale(context, text=user_text, source="dialogue", at=entry["at"],
+                                                       state_delta=state_delta)
+                                        except TypeError:
+                                            mark_stale(context, text=user_text, source="dialogue", at=entry["at"])
                                 except Exception as error:
                                     logger.debug("[CompanionV2] 静默轮次状态刷新标记跳过 error_type=%s", type(error).__name__)
                 from companion_v2.conversation.native_turns import NativeConversationTurns
@@ -507,7 +579,7 @@ class CoreReplyObservations:
             finally:
                 if state in ("completed", "failed", "absorbed"):
                     from companion_v2.conversation.native_turns import end_inflight_turn
-                    end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"))
+                    end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"), role_owner=context)
 
         pending = self._schedule(record, context_key=context.key)
         if pending is not None:
@@ -524,7 +596,7 @@ class CoreReplyObservations:
             pending.add_done_callback(phase_observed)
         elif state in ("completed", "failed", "absorbed"):
             from companion_v2.conversation.native_turns import end_inflight_turn
-            end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"))
+            end_inflight_turn(self.session.runtime, context.key, prepared.get("turn_id"), role_owner=context)
         return pending
 
     def media(self, event, prepared, *, collection_only=False):

@@ -1307,7 +1307,114 @@ def _restore_wake_prefix(event, request, original_text, prompt_text, native_cont
         request.prompt = original_text
 
 
-async def inject_core_reply_perception_context(event, request, *, native_context=None, application=None):
+async def prefetch_core_reply_perception_io(event, request, *, native_context=None, application=None):
+    """Run independent pre-LLM perception I/O fetches concurrently via ``asyncio.gather()``.
+
+    Covers role attention lease acquisition, private reply context catchup/capture,
+    optional recall lookup, animated GIF inspection, chat provider selection,
+    TTS route lookup, and optional external world live-location lookup.
+    """
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    prepared = state.get("prepared") if isinstance(state, dict) else None
+    if not isinstance(prepared, Mapping):
+        return {}
+    original = prepared.get("native_input")
+    context = prepared.get("context")
+    turn_id = prepared.get("turn_id")
+
+    tasks: dict[str, Any] = {}
+
+    if application is not None and isinstance(prepared, dict):
+        attention = getattr(application, "role_attention", None)
+        if attention is not None and context is not None and turn_id and prepared.get("role_attention") is None:
+            tasks["attention"] = attention.acquire(context, turn_id, window=context.scope.kind.value)
+
+    if application is not None:
+        eligible_parts = set(prepared.get("native_contact_parts", ()))
+        base_contacts = tuple(
+            contact for block in prepared.get("prompt_context_blocks", ())
+            for material in block.get("materials", ())
+            if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None
+        )
+
+        def _load_private_reply_bundle():
+            from companion_v2.conversation.perception_settings import (
+                private_reply_context_options, read_perception_values,
+            )
+            from companion_v2.conversation.private_reply_context import capture_private_reply_context
+            now = application.tasks.now()
+            turn_ctx = prepared.get("context")
+            perception_values = read_perception_values(application, turn_ctx, now)
+            contacts, parts_set = base_contacts, eligible_parts
+            catchup_error = None
+            try:
+                contacts, parts_set = _catchup_confirmed_contacts(
+                    application, turn_ctx, original, prepared, contacts, perception_values, now,
+                )
+            except Exception as err:
+                catchup_error = err
+            reply_budget = private_reply_context_options(
+                perception_values,
+                non_default_only=True,
+            )
+            private_ctx = capture_private_reply_context(
+                application.messages, turn_ctx, original,
+                at=now, merged_inputs=prepared.get("debounced_inputs", ()),
+                confirmed_contacts=contacts, **reply_budget,
+            )
+            return {
+                "now": now,
+                "contacts": contacts,
+                "eligible_parts": parts_set,
+                "catchup_error": catchup_error,
+                "reply_budget": reply_budget,
+                "private_context": private_ctx,
+            }
+
+        tasks["private_bundle"] = asyncio.to_thread(_load_private_reply_bundle)
+
+    original_text = getattr(original, "group_message_text", None) or getattr(original, "text", None)
+    prompt_text = getattr(request, "prompt", None)
+    query_text = original_text if isinstance(original_text, str) and original_text.strip() else prompt_text
+    if application is not None and context is not None and _asks_recalled_messages(
+            query_text, turn_intent_bundle=prepared.get("laya_turn_bundle")):
+        def _load_recall():
+            from companion_v2.conversation.recall_management import RecallManagement
+            return RecallManagement(application, context).transcribe(context.actor, limit=5)
+        tasks["recall"] = asyncio.to_thread(_load_recall)
+
+    if (prepared.get("astrbot_animated_image_understanding_enabled") is True
+            and _request_has_image(request)):
+        montage_present, _ = _astrbot_montage_notice_state(request)
+        if not montage_present:
+            tasks["animated_gif"] = asyncio.to_thread(has_animated_gif_image, event)
+
+    options = prepared.get("perception_options")
+    if (type(options) is tuple and len(options) == 3
+            and all(type(value) is bool for value in options)):
+        _, route_enabled, modalities_enabled = options
+        if route_enabled or modalities_enabled:
+            tasks["selected_provider"] = _selected_provider(native_context, event)
+        if route_enabled:
+            tasks["tts_route"] = _tts_route(native_context, event, prepared)
+
+    world_reg = getattr(application, "world_location_registry", None) or getattr(native_context, "world_location_registry", None)
+    get_live_location = getattr(world_reg, "get_live_location", None) if world_reg is not None else None
+    if callable(get_live_location) and context is not None:
+        async def _load_world_location():
+            res = get_live_location(context)
+            return await res if isawaitable(res) else res
+        tasks["world_location"] = _load_world_location()
+
+    if not tasks:
+        return {}
+    keys = list(tasks.keys())
+    results = await asyncio.gather(*(tasks[k] for k in keys), return_exceptions=True)
+    return dict(zip(keys, results))
+
+
+async def inject_core_reply_perception_context(event, request, *, native_context=None, application=None,
+                                               prefetched=None):
     """Append per-turn perception as one idempotent user-context content part."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = state.get("prepared") if isinstance(state, dict) else None
@@ -1315,6 +1422,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         return
     state["_perception_background_injected"] = False
     state["_perception_material_injected"] = False
+    if prefetched is None:
+        prefetched = await prefetch_core_reply_perception_io(
+            event, request, native_context=native_context, application=application,
+        )
     if application is not None and isinstance(prepared, dict):
         attention = getattr(application, "role_attention", None)
         context, turn_id = prepared.get("context"), prepared.get("turn_id")
@@ -1322,8 +1433,14 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             try:
                 lease = prepared.get("role_attention")
                 if lease is None:
-                    lease = await attention.acquire(context, turn_id,
-                                                    window=context.scope.kind.value)
+                    if "attention" in prefetched:
+                        att_val = prefetched["attention"]
+                        if isinstance(att_val, BaseException):
+                            raise att_val
+                        lease = att_val
+                    else:
+                        lease = await attention.acquire(context, turn_id,
+                                                        window=context.scope.kind.value)
                     prepared["role_attention"] = lease
                 note = attention.note(lease)
                 if note and not prepared.get("_role_attention_note_applied"):
@@ -1355,31 +1472,46 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         synced = False
         now = None
         try:
-            from companion_v2.conversation.perception_settings import (
-                private_reply_context_options, read_perception_values,
-            )
-            from companion_v2.conversation.private_reply_context import capture_private_reply_context
-            now = application.tasks.now()
-            turn_ctx = prepared.get("context")
-            perception_values = read_perception_values(application, turn_ctx, now)
-            try:
-                contacts, eligible_parts = await asyncio.to_thread(
-                    _catchup_confirmed_contacts,
-                    application, turn_ctx, original, prepared, contacts, perception_values, now,
+            bundle = prefetched.get("private_bundle")
+            if isinstance(bundle, BaseException):
+                raise bundle
+            if isinstance(bundle, dict):
+                now = bundle["now"]
+                contacts = bundle["contacts"]
+                eligible_parts = bundle["eligible_parts"]
+                if bundle.get("catchup_error") is not None:
+                    logger.warning(
+                        "[CompanionV2] 主动消息补采降级 error_type=%s",
+                        type(bundle["catchup_error"]).__name__,
+                    )
+                reply_budget = bundle.get("reply_budget") or {}
+                private_context = bundle["private_context"]
+            else:
+                from companion_v2.conversation.perception_settings import (
+                    private_reply_context_options, read_perception_values,
                 )
-            except Exception as catchup_error:
-                logger.warning(
-                    "[CompanionV2] 主动消息补采降级 error_type=%s",
-                    type(catchup_error).__name__,
+                from companion_v2.conversation.private_reply_context import capture_private_reply_context
+                now = application.tasks.now()
+                turn_ctx = prepared.get("context")
+                perception_values = read_perception_values(application, turn_ctx, now)
+                try:
+                    contacts, eligible_parts = await asyncio.to_thread(
+                        _catchup_confirmed_contacts,
+                        application, turn_ctx, original, prepared, contacts, perception_values, now,
+                    )
+                except Exception as catchup_error:
+                    logger.warning(
+                        "[CompanionV2] 主动消息补采降级 error_type=%s",
+                        type(catchup_error).__name__,
+                    )
+                reply_budget = private_reply_context_options(
+                    perception_values,
+                    non_default_only=True,
                 )
-            reply_budget = private_reply_context_options(
-                perception_values,
-                non_default_only=True,
-            )
-            private_context = await asyncio.to_thread(
-                capture_private_reply_context, application.messages, turn_ctx, original,
-                at=now, merged_inputs=prepared.get("debounced_inputs", ()),
-                confirmed_contacts=contacts, **reply_budget)
+                private_context = await asyncio.to_thread(
+                    capture_private_reply_context, application.messages, turn_ctx, original,
+                    at=now, merged_inputs=prepared.get("debounced_inputs", ()),
+                    confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
                 # The prompt timeline can disable only its before-input half.
                 # Keep native history driven by the separate sent-history budget.
@@ -1425,10 +1557,14 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         context = prepared.get("context")
         if context is not None:
             try:
-                from companion_v2.conversation.recall_management import RecallManagement
-
-                transcript = await asyncio.to_thread(
-                    RecallManagement(application, context).transcribe, context.actor, limit=5)
+                if "recall" in prefetched:
+                    transcript = prefetched["recall"]
+                    if isinstance(transcript, BaseException):
+                        raise transcript
+                else:
+                    from companion_v2.conversation.recall_management import RecallManagement
+                    transcript = await asyncio.to_thread(
+                        RecallManagement(application, context).transcribe, context.actor, limit=5)
                 if transcript.is_success:
                     result = transcript.unwrap()
                     entries = [
@@ -1531,6 +1667,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 if gap is not None:
                     decoded["interaction_gap"] = gap
 
+    world_loc = prefetched.get("world_location")
+    if isinstance(world_loc, Mapping) and world_loc:
+        details["world_location"] = dict(world_loc)
+
     stt_transcribed = _apply_external_stt_to_request(event, request, parts, details)
 
     if (prepared.get("astrbot_animated_image_understanding_enabled") is True
@@ -1542,11 +1682,17 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                     "state": "astrbot_montage_detected",
                     "instruction": ASTRBOT_ANIMATED_IMAGE_INSTRUCTION,
                 }
-        elif await asyncio.to_thread(has_animated_gif_image, event):
-            details["astrbot_animated_image_understanding"] = {
-                "state": "animated_gif_detected",
-                "instruction": ASTRBOT_ANIMATED_IMAGE_INSTRUCTION,
-            }
+        else:
+            has_gif = prefetched.get("animated_gif")
+            if isinstance(has_gif, BaseException):
+                has_gif = False
+            elif "animated_gif" not in prefetched:
+                has_gif = await asyncio.to_thread(has_animated_gif_image, event)
+            if has_gif:
+                details["astrbot_animated_image_understanding"] = {
+                    "state": "animated_gif_detected",
+                    "instruction": ASTRBOT_ANIMATED_IMAGE_INSTRUCTION,
+                }
 
     options = prepared.get("perception_options")
     if (type(options) is tuple and len(options) == 3
@@ -1559,7 +1705,13 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             if platform:
                 perception["platform"] = platform
 
-        provider = await _selected_provider(native_context, event) if route_enabled or modalities_enabled else None
+        provider = None
+        if route_enabled or modalities_enabled:
+            if "selected_provider" in prefetched:
+                cand = prefetched["selected_provider"]
+                provider = None if isinstance(cand, BaseException) else cand
+            else:
+                provider = await _selected_provider(native_context, event)
         if provider is not None:
             provider_id, model, declared = _provider_metadata(provider, request)
         else:
@@ -1574,7 +1726,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             if model:
                 route["model"] = model
             perception["chat_route"] = route
-            perception["tts_route"] = await _tts_route(native_context, event, prepared)
+            if "tts_route" in prefetched and not isinstance(prefetched["tts_route"], BaseException):
+                perception["tts_route"] = prefetched["tts_route"]
+            else:
+                perception["tts_route"] = await _tts_route(native_context, event, prepared)
 
         if modalities_enabled:
             perception["configured_input_modalities"] = (
