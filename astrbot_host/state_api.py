@@ -118,6 +118,8 @@ class StateWebAPI:
 
     @staticmethod
     def _read_weather_context(session, runtime, username, observed_at):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+
         app, context = session.application, session.profile.target
         operator = dashboard_operator(runtime, username, at=observed_at)
         with app.runtime.read_snapshot():
@@ -127,6 +129,9 @@ class StateWebAPI:
             settings = {name: snapshot.values[GROUP + "." + name] for name in (
                 "planning_weather_enabled", "planning_weather_location", "planning_weather_max_age_minutes",
                 "planning_timezone")}
+            tz_policy = resolve_role_timezone_policy(
+                app.runtime, context, planning_timezone=settings["planning_timezone"])
+            settings["_timezone_policy"] = tz_policy.document()
         return app, context, settings
 
     def _weather_context(self, username=None):
@@ -149,10 +154,17 @@ class StateWebAPI:
             app, context, settings = await asyncio.to_thread(
                 self._read_weather_context, session, runtime, resolved_username, observed_at)
             location = configured_weather_location(settings["planning_weather_location"])
-            timezone = settings["planning_timezone"]
+            tz_doc = settings.get("_timezone_policy") or {}
+            effective_timezone = tz_doc.get("effective_role_timezone") or settings["planning_timezone"]
+            tz_payload = {
+                "timezone": effective_timezone,
+                "timezone_mode": tz_doc.get("timezone_mode"),
+                "user_timezone": tz_doc.get("user_timezone"),
+                "configured_role_timezone": tz_doc.get("configured_role_timezone") or settings["planning_timezone"],
+            }
             if settings["planning_weather_enabled"] is not True:
                 return outcome_response(Outcome.success({"state":"disabled", "location":location.name if location else None,
-                    "timezone":timezone, "server_time":app.now().isoformat()}))
+                    **tz_payload, "server_time":app.now().isoformat()}))
             if location is None:
                 raise TaskError("planning_weather_location_required", "set the role location before reading current weather")
             async with controller._control_lock:
@@ -178,8 +190,12 @@ class StateWebAPI:
                     or configured_weather_max_age(current_settings) != configured_weather_max_age(settings)
                     or app.calendar_planning.weather_port is not port):
                 raise TaskError("weather_settings_changed", "weather settings changed during the read")
+            current_tz_doc = current_settings.get("_timezone_policy") or {}
             return outcome_response(Outcome.success({**result, "alerts": alerts,
-                "timezone": current_settings["planning_timezone"],
+                "timezone": current_tz_doc.get("effective_role_timezone") or current_settings["planning_timezone"],
+                "timezone_mode": current_tz_doc.get("timezone_mode"),
+                "user_timezone": current_tz_doc.get("user_timezone"),
+                "configured_role_timezone": current_tz_doc.get("configured_role_timezone") or current_settings["planning_timezone"],
                 "server_time": app.now().isoformat()}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

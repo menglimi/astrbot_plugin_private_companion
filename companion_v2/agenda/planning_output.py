@@ -1,6 +1,6 @@
 """Small model contract; the host owns identity, plan IDs and side effects."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 
 from companion_v2.execution.models import TaskError, encode
@@ -286,6 +286,15 @@ def _normalize_location_enum(raw, *, kind: str) -> str:
     return normalized
 
 
+def intervals_overlap(start_a, end_a, start_b, end_b):
+    """Half-open interval overlap: back-to-back [09:00, 10:00) and [10:00, 11:00) do not overlap."""
+    return start_a < end_b and start_b < end_a
+
+
+def _utc_interval(start, end):
+    return (start.astimezone(timezone.utc), end.astimezone(timezone.utc))
+
+
 def parse_output(text, job, *, outfit=None, exploration_queries=None):
     try:
         data = decode(text)
@@ -315,6 +324,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
         from companion_v2.proactive.exploration import sanitize_exploration_queries
         exploration_queries.extend(sanitize_exploration_queries(data["exploration_queries"]))
     accepted, rejected, seen = [], [], set()
+    occupied = [_utc_interval(s, e) for s, e in (job.get("occupied_intervals") or ())]
     for index, item in enumerate(data["items"]):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
@@ -342,7 +352,12 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             if signature in seen or signature in job["existing"]:
                 rejected.append({"index": index, "code": "duplicate_plan"})
                 continue
+            cand_start, cand_end = _utc_interval(start, start + timedelta(minutes=item["minutes"]))
+            if any(intervals_overlap(cand_start, cand_end, occ_s, occ_e) for occ_s, occ_e in occupied):
+                rejected.append({"index": index, "code": "overlapping_plan"})
+                continue
             seen.add(signature)
+            occupied.append((cand_start, cand_end))
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
@@ -351,7 +366,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 **({"outing_kind": outing_kind} if outing_kind else {})}))
         except (ValueError, TypeError, KeyError, TaskError):
             rejected.append({"index": index, "code": "invalid_plan_item"})
-    if data["items"] and not accepted and any(r["code"] != "duplicate_plan" for r in rejected):
+    if data["items"] and not accepted and any(r["code"] not in ("duplicate_plan", "overlapping_plan") for r in rejected):
         raise TaskError("planning_output_invalid", "no usable plan item was returned")
     return accepted, tuple(rejected)
 

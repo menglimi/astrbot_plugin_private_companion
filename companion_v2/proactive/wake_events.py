@@ -13,7 +13,12 @@ from datetime import datetime, time, timedelta
 import json
 from zoneinfo import ZoneInfo
 
+from companion_v2.conversation.date_context import period_label
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.role_work.life.timezone_policy import (
+    resolve_role_timezone_policy,
+    sleep_receipt_plausible_for_wake,
+)
 
 from .configuration import GROUP
 from .contact_models import ContactIntent
@@ -93,9 +98,12 @@ class WakeContactEvents:
         opens, the role may greet first. This never uses user silence as
         evidence.
         """
-        woke = role_wake_at(self._body_sleep(context, at))
+        body_sleep = self._body_sleep(context, at)
+        woke = role_wake_at(body_sleep)
         if woke is not None:
-            return woke
+            tz_policy = resolve_role_timezone_policy(self.runtime, context, user_timezone=zone.key)
+            if sleep_receipt_plausible_for_wake(self.runtime, context, body_sleep, policy=tz_policy):
+                return woke
         active_window = window or predict_wake_window(profile, at=at, zone=zone.key,
                                                       confidence_floor=confidence_floor)
         if active_window.source == "manual":
@@ -328,6 +336,12 @@ class WakeContactEvents:
             return None
         if step.action not in ("role_morning", "wake_nudge"):
             return None
+        tz_policy = resolve_role_timezone_policy(self.runtime, context, user_timezone=zone.key)
+        role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
+        if step.action == "role_morning" and tz_policy.is_cross_timezone:
+            if role_local.hour < 5 or role_local.hour >= 22:
+                self.last_diagnostic = {"reason": "role_nighttime_cross_timezone"}
+                return None
         local_date = at.astimezone(zone).date().isoformat()
         episode_key = (f"morning-role:{local_date}" if step.action == "role_morning"
                        else (observation.episode_key or f"morning-nudge:{local_date}"))
@@ -357,8 +371,17 @@ class WakeContactEvents:
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
             self.last_diagnostic = {"reason": "slot_already_processed"}
             return None
-        summary = MORNING_INSTRUCTION if step.action == "role_morning" else (
-            NUDGE_INSTRUCTION + "\n" + intent_summary(observation))
+        if step.action == "role_morning":
+            summary = MORNING_INSTRUCTION
+        else:
+            nudge_note = "注意：上述设备或活跃线索仅代表用户本人刚醒来，不代表角色刚醒。"
+            if tz_policy.is_cross_timezone:
+                role_period = period_label(role_local.hour)
+                nudge_note += (
+                    f"角色自身当前当地时间为 {role_local.strftime('%H:%M')}（{role_period}，"
+                    f"{tz_policy.effective_role_timezone}），切勿写成角色刚醒或刚起床。"
+                )
+            summary = NUDGE_INSTRUCTION + "\n" + intent_summary(observation) + "\n" + nudge_note
         thought = Thought("morning-thought-" + digest([context.key, step.action, episode_key]),
             opportunity, ThoughtKind.CONVERSATION, summary,
             EvidenceSnapshot(context.scope, at, (source,) if source is not None else ()), 1.0)
@@ -387,6 +410,11 @@ class WakeContactEvents:
         if action == "role_morning":
             if not preferences.values["morning_role_greeting_enabled"]:
                 raise TaskError("contact_morning_disabled", "role morning greeting was disabled")
+            tz_policy = resolve_role_timezone_policy(self.runtime, context, user_timezone=zone.key)
+            if tz_policy.is_cross_timezone:
+                role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
+                if role_local.hour < 5 or role_local.hour >= 22:
+                    raise TaskError("contact_morning_expired", "role local time is nighttime in cross-timezone mode")
             role_woke = self._role_woke_at(context, at, profile, zone,
                                        preferences.values["morning_wake_confidence_floor"],
                                        window=window)

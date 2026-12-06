@@ -476,9 +476,28 @@ window.CompanionStatePage = (() => {
         <span>${e(timing)}</span></footer>
     </section>`;
   }
+  function effectiveTimezoneInfo(status) {
+    const valid = value => {
+      if (typeof value !== "string" || !value.trim()) return "";
+      const cleaned = value.trim();
+      try { new Intl.DateTimeFormat("zh-CN", {timeZone:cleaned}); return cleaned; }
+      catch { return ""; }
+    };
+    const policy = status?.timezone_policy || status?.sleep_schedule || null;
+    const mode = String(policy?.timezone_mode || "").trim().toLowerCase();
+    if (mode === "follow_user") {
+      let localZone = "";
+      try { localZone = valid(Intl.DateTimeFormat().resolvedOptions().timeZone); } catch {}
+      const zone = valid(policy?.effective_role_timezone) || valid(policy?.user_timezone) || localZone || "Asia/Shanghai";
+      return {zone, mode:"follow_user", label:"同频陪伴", detail:`同频陪伴（${zone}）`};
+    }
+    const zone = valid(policy?.effective_role_timezone) || valid(status?.settings?.planning_timezone) || "Asia/Shanghai";
+    return {zone, mode:mode === "role_city" ? "role_city" : "", label:zone, detail:zone};
+  }
   function extraButtons(status) {
     const settings=status.settings||{};
-    const zone=settings.planning_timezone||"Asia/Shanghai";
+    const tz=effectiveTimezoneInfo(status);
+    const zone=tz.zone;
     const local=options=>{try{return new Intl.DateTimeFormat("zh-CN",{timeZone:zone,...options}).format(new Date());}catch{return "时区待核对";}};
     const location=window.CompanionStateMaintenance?.weatherLocationParts(settings.planning_weather_location)?.name;
     const activePresentation=[settings.typing_enabled&&"正在输入",settings.online_status_enabled&&"在线状态",settings.presence_enabled&&"自定义短状态"].filter(Boolean);
@@ -489,7 +508,7 @@ window.CompanionStatePage = (() => {
       {name:"presentation",label:"QQ 状态",icon:"radio-tower",value:`${activePresentation.length} 项已开启`,help:presentationHelp},
       {name:"planning",label:"日程配置",icon:"calendar-days",value:settings.calendar_enabled?(settings.schedule_simulation_mode==="continuous"?"连续日程":"日程编排"):"日程已关闭",help:"规划方式 · 安排与公开文案"},
       {name:"weather",label:"天气",icon:"cloud-sun",value:settings.planning_weather_enabled?(location||"地点待配置"):"天气感知已关闭",help:"角色所在地 · 实况信息时效"},
-      {name:"datetime",label:"时间与日期",icon:"calendar-clock",value:local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({month:"long",day:"numeric",weekday:"long"}),help:zone+" · 日期背景"},
+      {name:"datetime",label:"时间与日期",icon:"calendar-clock",value:local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({month:"long",day:"numeric",weekday:"long"}),help:tz.label+" · 日期背景"},
     ];
     return `<nav class="state-extra-nav" aria-label="日程与环境状态设置">${cards.map(({name,label,icon,value,help,action})=>
       `<button type="button" id="state-extra-${name}" class="state-extra-card" ${action||`data-state-feature="${name}" aria-expanded="${activeFeature===name}" aria-controls="state-feature-detail"`}><i data-lucide="${icon}" aria-hidden="true"></i><span class="state-extra-copy"><strong>${label}</strong><span>${e(value)}</span><small>${e(help)}</small></span><i class="state-extra-arrow" data-lucide="chevron-right" aria-hidden="true"></i></button>`).join("")}</nav>`;
@@ -529,9 +548,13 @@ window.CompanionStatePage = (() => {
       const location=window.CompanionStateMaintenance?.weatherLocationParts(settings.planning_weather_location)||{};
       body=overviewMarkup(feature,"天气参考",settings.planning_weather_enabled?`已开启${location.name?" · "+location.name:" · 地点待配置"}`:"已关闭",`信息沿用 ${settings.planning_weather_max_age_minutes??"未提供"} 分钟；超时会按授权重新读取。`,[["数据来源","在感知页配置和风 / Open-Meteo"],["角色天气地点",[location.name,location.alert_area].filter(Boolean).join(" · ")||"尚未配置"],["信息时效",`${settings.planning_weather_max_age_minutes??"未提供"} 分钟`],["状态更新时间",status.state?.updated_at?when(status.state.updated_at):"尚无记录"]])+(editor?.markup({feature,related:section==='weather'?'':relatedSettings([["数据源与和风凭据","配置天气源、API Host、JWT / API Key 和气象预警。","cloud-sun","data-state-source-settings"]])})||"");
     } else if(feature==="datetime") {
-      const zone=settings.planning_timezone||"Asia/Shanghai";
+      const tz=effectiveTimezoneInfo(status);
+      const zone=tz.zone;
       const local=options=>{try{return new Intl.DateTimeFormat("zh-CN",{timeZone:zone,...options}).format(new Date());}catch{return "时区待核对";}};
-      body=overviewMarkup(feature,"当地时间与日期",local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({year:"numeric",month:"long",day:"numeric",weekday:"long"}),"按角色时区计算；对话日期背景在感知设置中维护。",[["小屋与日程时区",zone],["日期来源","当前系统时间按时区换算"]])
+      const note=tz.mode==="follow_user"
+        ?"当前为同频陪伴，按你的本地时区计算；对话日期背景在感知设置中维护。"
+        :"按角色时区计算；对话日期背景在感知设置中维护。";
+      body=overviewMarkup(feature,"当地时间与日期",local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({year:"numeric",month:"long",day:"numeric",weekday:"long"}),note,[["当前生效时区",tz.detail],["日期来源","当前系统时间按时区换算"]])
         +(editor?.markup({feature,related:relatedSettings([["日期与历法背景","设置对话日期时区、日期开关、节假日、农历与节气。","calendar-days","data-state-date-settings"]])})||"");
     } else if(feature==="presentation") {
       const diag=status.presentation_diagnostics;

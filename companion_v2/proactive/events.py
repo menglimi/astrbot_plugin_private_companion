@@ -7,10 +7,16 @@ deduplication ledger, including skips and interrupted model decisions.
 from collections import OrderedDict
 from datetime import timedelta
 import json
+from zoneinfo import ZoneInfo
 
+from companion_v2.conversation.date_context import period_label
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.role_work.codec import activity_from_json
+from companion_v2.role_work.life.timezone_policy import (
+    resolve_role_timezone_policy,
+    sleep_receipt_plausible_for_wake,
+)
 from companion_v2.role_work.models import RoleActivityState, RoleArtifactJournalMeaning, RoleArtifactKind
 from companion_v2.sharing.models import ShareMaterial
 from companion_v2.sharing.planner import ShareCatalog, SharePlanner
@@ -204,6 +210,8 @@ class ActivityContactEvents:
             if activity.state is not RoleActivityState.COMPLETED:
                 continue
             work_kind = activity.work.kind if activity.work is not None else ""
+            if work_kind == "sleep" and not sleep_receipt_plausible_for_wake(self.runtime, context, activity):
+                continue
             artifact = (self._artifact_for_activity(context, activity)
                         if work_kind not in ("reading", "sleep") and activity.reading is None else None)
             if activity.work is None and artifact is None:
@@ -243,7 +251,18 @@ class ActivityContactEvents:
                 summary = ("角色完成了一段真实阅读，像合上书随手跟熟人念叨一句最触动或好玩的点，"
                            "自然带出自己的感受或碎片观察即可，不写读书报告，也不必强行追问；不合适就跳过。")
             else:
-                summary = ("角色的一段睡眠已结束，可以按醒后的自然神态带一句此刻的感受或近况；不要凭空补出梦或醒后经历。")
+                tz_policy = resolve_role_timezone_policy(
+                    self.runtime, context, user_timezone=preferences.values["quiet_timezone"])
+                if tz_policy.is_cross_timezone:
+                    role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
+                    role_period = period_label(role_local.hour)
+                    summary = (
+                        f"角色的一段睡眠确实结束了（角色自身当前当地时间为 {role_local.strftime('%H:%M')}，"
+                        f"{role_period}，{tz_policy.effective_role_timezone}），可以结合此刻角色当地时间自然带一句状态或近况；"
+                        "不要凭空补出梦或醒后经历，也不要把对方时区的早上当成角色刚睡醒。"
+                    )
+                else:
+                    summary = ("角色的一段睡眠已结束，可以按醒后的自然神态带一句此刻的感受或近况；不要凭空补出梦或醒后经历。")
             thought = Thought("activity-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION, summary,
                               EvidenceSnapshot(context.scope, at, (source,)), 1.0)
             return (opportunity, (ContactIntent(candidate_purpose, thought),), marker), True
@@ -267,6 +286,9 @@ class ActivityContactEvents:
         expires = activity.updated_at + timedelta(seconds=preferences.values["event_max_age_seconds"])
         if operation_id != marker["operation_id"] or marker["expires_at"] != stamp(expires) or at >= expires:
             raise TaskError("contact_activity_expired", "the original activity opportunity is no longer current")
+        if activity.work is not None and activity.work.kind == "sleep":
+            if not sleep_receipt_plausible_for_wake(self.runtime, context, activity):
+                raise TaskError("contact_activity_expired", "sleep receipt no longer matches the active timezone schedule")
         purpose, _, _ = self._material(context, activity, at)
         if marker["purpose"] != purpose:
             raise TaskError("contact_activity_changed", "contact cannot change its factual purpose")

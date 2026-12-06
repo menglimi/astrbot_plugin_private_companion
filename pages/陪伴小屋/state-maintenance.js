@@ -659,11 +659,15 @@ window.CompanionStateMaintenance = (() => {
       Number.isInteger(rejected)&&rejected>=0?`未采用 ${rejected} 项`:null].filter(Boolean).join(" · "):"";
     const next=typeof planning?.next_check==="string"?new Date(planning.next_check):null;
     const nextText=next&&!Number.isNaN(next.valueOf())?next.toLocaleString("zh-CN",{hour12:false}):next?"检查时间暂不可用":"尚未排程";
+    const tzPolicy=status.timezone_policy||status.sleep_schedule||null;
+    const tzLabel=tzPolicy?.timezone_mode==="follow_user"
+      ? `同频陪伴（${tzPolicy.effective_role_timezone||tzPolicy.user_timezone||"Asia/Shanghai"}）`
+      : (tzPolicy?.effective_role_timezone||settings.planning_timezone);
     return heading+`<div class="state-planning-statusbar"><div><span class="state-planning-status-dot ${calendar&&continuous?"is-continuous":enabled&&calendar?"is-active":"is-paused"}"></span><div><small>当前运行</small><strong>${e(state)}</strong></div></div>
       <div class="state-planning-mode-label"><small>所选模式</small><strong>${e(scheduleModes[scheduleMode]||"暂不可用")}</strong></div></div>
       <dl class="state-maintenance-summary"><div><dt>角色日程</dt><dd>${calendar?"全局已启用 · 私聊安排彼此隔离":"全局关闭"}</dd></div>
       <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排（"+e(planningDensities[settings.planning_density||"sparse"]||planningDensities.sparse)+"）· 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
-      <div><dt>规划范围</dt><dd>${e(settings.planning_horizon_days)} 天 · 每次最多 ${e(settings.planning_max_items)} 项 · ${e(settings.planning_timezone)}</dd></div>
+      <div><dt>规划范围</dt><dd>${e(settings.planning_horizon_days)} 天 · 每次最多 ${e(settings.planning_max_items)} 项 · ${e(tzLabel)}</dd></div>
       <div><dt>天气参考</dt><dd>${settings.planning_weather_enabled?"已开启 · "+e(weatherLocationParts(settings.planning_weather_location).name||"地点待配置")+" · 沿用 "+e(settings.planning_weather_max_age_minutes)+" 分钟":"已关闭"}</dd></div>
       <div><dt>最近一次</dt><dd>${e(last)}${counts?` · ${e(counts)}`:""}</dd></div><div><dt>下次检查</dt><dd>${e(nextText)}</dd></div></dl>
       ${result?.code||result?.task_id?`<details class="state-receipt-reference" data-receipt="${e("planning:"+(result.task_id||result.mode||"latest"))}"><summary id="state-planning-receipt-summary">查看规划处理记录</summary><p>${e(last)}${counts?` · ${e(counts)}`:""}</p>${result.code?`<p>${e(({host_not_running:"角色尚未运行，请重新读取状态。",calendar_disabled:"角色日程总开关已关闭，请在本页启用。",authorization_denied:"当前身份未通过会话授权，请核对角色与私聊绑定。",model_task_unregistered:"规划模型尚未就绪，请检查模型设置。"})[result.code] || "本次规划未完成，请检查角色日程开关与模型设置。")}</p>`:""}</details>`:""}

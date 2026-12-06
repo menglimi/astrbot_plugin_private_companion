@@ -117,6 +117,9 @@ MATERIALIZED_INDEX_STATEMENTS = (
     # Fast index seek on deduplicated context hashes for latest_scope & scope_family.
     "CREATE INDEX IF NOT EXISTS idx_native_turns_context_hash "
     "ON conversation_native_turns(context_hash, observed_at)",
+    # Covering index for ``ContactRhythm.first_opening`` MAX(last_sent_at) lookups per context.
+    "CREATE INDEX IF NOT EXISTS idx_native_turns_context_last_sent "
+    "ON conversation_native_turns(context_key, last_sent_at)",
     # Materialized effective_at = COALESCE(sent_at, observed_at) lets
     # ``native_history.rows`` scan backwards in exact (effective_at DESC, rowid DESC)
     # order with zero temp B-tree even when LEFT JOINing conversation_native_sends.
@@ -143,6 +146,10 @@ MATERIALIZED_INDEX_STATEMENTS = (
     # Fast index seek on deduplicated context hashes for private_scope & recalls/reset.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
     "ON conversation_native_observations(kind, context_hash, observed_at)",
+    # Partial time-range index for 24h inbound workload counts on legacy observations.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_input_observed "
+    "ON conversation_native_observations(kind, delivery_state, observed_at) "
+    "WHERE kind = 'input' AND delivery_state = 'input_observed'",
 )
 
 TURN_TRIGGER_STATEMENTS = (
@@ -458,6 +465,11 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "CREATE INDEX IF NOT EXISTS idx_native_turns_context_hash "
                 "ON conversation_native_turns(context_hash, observed_at)",
             ),
+            (
+                "idx_native_turns_context_last_sent",
+                "CREATE INDEX IF NOT EXISTS idx_native_turns_context_last_sent "
+                "ON conversation_native_turns(context_key, last_sent_at)",
+            ),
         ):
             if name not in existing_indexes:
                 connection.execute(stmt)
@@ -617,6 +629,12 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "idx_native_obs_context_hash",
                 "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
                 "ON conversation_native_observations(kind, context_hash, observed_at)",
+            ),
+            (
+                "idx_native_obs_input_observed",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_input_observed "
+                "ON conversation_native_observations(kind, delivery_state, observed_at) "
+                "WHERE kind = 'input' AND delivery_state = 'input_observed'",
             ),
         ):
             if name not in existing_indexes:

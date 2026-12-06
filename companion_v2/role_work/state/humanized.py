@@ -126,12 +126,18 @@ def facets(simulation, *, intensity):
     if limit <= 0 or type(simulation) is not dict:
         return ()
     values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
+    execution = simulation.get("sleep_execution")
+    suppress_sleep_prose = (
+        isinstance(execution, dict)
+        and execution.get("state") == "sleeping"
+        and bool(execution.get("pre_bedtime_state_stale"))
+    )
     result = []
     for text in (_energy_text(values.get("energy")), _sleep_execution_text(simulation)):
         if text:
             result.append(text)
     for text in (_mood_text(values.get("mood")),
-                 " ".join(str(values.get("sleep") or "").split())[:120],
+                 "" if suppress_sleep_prose else " ".join(str(values.get("sleep") or "").split())[:120],
                  " ".join(str(values.get("health") or "").split())[:120],
                  " ".join(str(values.get("hunger") or "").split())[:120],
                  " ".join(str(values.get("cycle") or "").split())[:120]):
@@ -143,14 +149,36 @@ def facets(simulation, *, intensity):
     return tuple(result[:limit])
 
 
+def _format_minutes_brief(minutes):
+    total = max(0, int(minutes))
+    hours, rem = divmod(total, 60)
+    if hours and rem:
+        return f"{hours}小时{rem}分钟"
+    if hours:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
 def _sleep_execution_text(simulation):
     """Only an actual sleep receipt is described; a plan never becomes a claim."""
     execution = simulation.get("sleep_execution")
     if not isinstance(execution, dict):
         return ""
     state = execution.get("state")
-    if state == "sleeping" and execution.get("planned_wake_at"):
-        return "正在休息，计划 " + str(execution["planned_wake_at"])[11:16] + " 醒来"
+    if state == "sleeping":
+        slept = execution.get("slept_minutes")
+        until = execution.get("minutes_until_wake")
+        if type(slept) is int and slept >= 0:
+            slept_label = _format_minutes_brief(slept)
+            if type(until) is int and until >= 0:
+                until_label = _format_minutes_brief(until)
+                if until <= 45 and slept >= 180:
+                    return f"正在休息，已睡 {slept_label}，距计划醒来仅剩 {until_label}，快醒或半睡半醒"
+                return f"正在休息，已睡 {slept_label}，距计划醒来约 {until_label}"
+            return f"正在休息，已睡 {slept_label}"
+        if execution.get("planned_wake_at"):
+            return "正在休息，计划 " + str(execution["planned_wake_at"])[11:16] + " 醒来"
+        return "正在休息"
     if state == "interrupted":
         if execution.get("early_interruptions"):
             return "刚入睡不久被唤醒，人还有点迷糊"
@@ -295,7 +323,8 @@ def patrol_due(runtime, context, *, settings, now):
     """
     if not settings.get("daily_state_patrol_enabled", DEFAULTS["daily_state_patrol_enabled"]):
         return False
-    zone = _zone(settings.get("planning_timezone"))
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    zone = _zone(effective_planning_timezone(runtime, settings.get("planning_timezone"), context=context))
     local_now = normalize_utc(now, field="state patrol time").astimezone(zone)
     if document(runtime, context).get("day") == local_now.date().isoformat():
         return False
@@ -317,7 +346,8 @@ def patrol(service, context, *, settings, now):
     state = service.read(context)  # raises when the caller has no role.state.read
     if state.get("state") == "disabled":
         return {"state": "disabled", "day": None, "kept": 0, "pruned": 0}
-    zone = _zone(settings.get("planning_timezone"))
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    zone = _zone(effective_planning_timezone(service.runtime, settings.get("planning_timezone"), context=context))
     local_now = now.astimezone(zone)
     retention = settings.get("daily_state_patrol_retention_days",
                              DEFAULTS["daily_state_patrol_retention_days"])

@@ -125,6 +125,13 @@ EXPRESSION_REVIEW_INSTRUCTION = (
     "给出小幅润色后的完整正文。若提供 protected_statements，其中每项原文必须逐字保留，"
     "不改事实、时间、数字、名称、引用、承诺边界和不确定性，不扩写新内容。"
 )
+CROSS_TIMEZONE_JUDGE_INSTRUCTION = (
+    "当前处于异地时区模式：local_time / period / timezone 是用户当地时间，"
+    "role_local_time / role_period / role_timezone 是角色自身当地时间。"
+    "请严格核对作息与时间一致性：若角色当地时间是深夜/凌晨或刚发过准备去睡的消息，"
+    "而草稿声称角色「刚醒」「刚起床」「准备吃早饭」，或与刚发出的主动消息/私聊直接自相矛盾，"
+    "必须输出 drop（category=facts 或 timing）。"
+)
 
 
 @dataclass(frozen=True)
@@ -208,6 +215,17 @@ def judge_request(job, *, prompt_overrides=None):
         )
     if recent_timing:
         draft["recent_timing"] = recent_timing
+    role_local = job.get("role_local")
+    if isinstance(role_local, dict) and role_local.get("timezone"):
+        draft.update({
+            "timezone_mode": job.get("timezone_mode", "role_city"),
+            "role_timezone": role_local["timezone"],
+            "role_local_now": role_local["local_now"],
+            "role_local_date": role_local["local_date"],
+            "role_local_time": role_local["local_time"],
+            "role_weekday": role_local["weekday"],
+            "role_period": role_local["period"],
+        })
     if job.get("role_state"):
         draft["role_state"] = job["role_state"]
     if job.get("invitation_schedule") is not None:
@@ -252,6 +270,7 @@ def judge_request(job, *, prompt_overrides=None):
         CONTEXT_INSTRUCTION,
         MEMORY_INSTRUCTION if memory_materials else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
+        CROSS_TIMEZONE_JUDGE_INSTRUCTION if isinstance(role_local, dict) and role_local.get("timezone") else "",
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))

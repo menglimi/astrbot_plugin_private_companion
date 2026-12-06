@@ -836,14 +836,21 @@ class StateMaintenance:
         from companion_v2.agenda.planning_config import configured_annual_calendars
         from companion_v2.conversation.date_context import project_local_date
         from companion_v2.conversation.perception_settings import read_perception_values
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
 
         try:
             calendars = configured_annual_calendars(settings.get("planning_annual_calendars") or "")
             perception = read_perception_values(self.app, context, at)
             solar_term_port = getattr(getattr(self.app, "messages", None), "solar_term_port", None)
+            effective_tz = settings.get("planning_timezone") or "Asia/Shanghai"
+            if context is not None:
+                tz_policy = resolve_role_timezone_policy(
+                    self.runtime, context, planning_timezone=effective_tz)
+                if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
+                    effective_tz = tz_policy.effective_role_timezone
             return project_local_date(
                 at,
-                settings.get("planning_timezone") or "Asia/Shanghai",
+                effective_tz,
                 calendars,
                 holiday_enabled=perception["holiday_enabled"],
                 holiday_country=perception["holiday_country"],
@@ -856,7 +863,13 @@ class StateMaintenance:
     def _idle_fingerprint_key(self, context):
         return IDLE_FINGERPRINT_PREFIX + role_schedule_key(context)
 
-    def _idle_timezone(self, settings):
+    def _idle_timezone(self, settings, context=None):
+        if context is not None:
+            from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+            tz_policy = resolve_role_timezone_policy(
+                self.runtime, context, planning_timezone=settings.get("planning_timezone"))
+            if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
+                return tz_policy.effective_role_timezone
         return (settings.get("planning_timezone")
                 or settings.get("daily_state_patrol_timezone")
                 or getattr(getattr(self.app, "messages", None), "timezone_name", None)
@@ -1013,7 +1026,7 @@ class StateMaintenance:
         )
         return digest({
             "settings_token": token,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
             "calendar": calendar_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
@@ -1682,10 +1695,19 @@ class StateMaintenance:
         job = self.pending[run.task.task_id]
         context = job["context"]
         mood_round = job["mood_round"]
+        from companion_v2.role_work.life.timezone_policy import (
+            resolve_role_timezone_policy,
+            sleep_receipt_plausible_for_wake,
+        )
+        tz_policy = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=job["settings"].get("planning_timezone"))
         sleep_execution = job["sleep_execution"]
         if (isinstance(sleep_execution, dict)
                 and sleep_execution.get("state") not in ("sleeping", "interrupted")
                 and sleep_execution.get("has_sleep_history") is False):
+            sleep_execution = None
+        elif (isinstance(sleep_execution, dict)
+                and not sleep_receipt_plausible_for_wake(self.runtime, context, sleep_execution, policy=tz_policy)):
             sleep_execution = None
         previous = job["previous"]
         previous_cycle = previous.get("cycle_timeline")

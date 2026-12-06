@@ -401,6 +401,13 @@ async def prepare_image_scene_context(session):
         except Exception:
             pass
     try:
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+        timezone_name = effective_conversation_timezone(
+            getattr(app, "runtime", None), timezone_name, context=session.context)
+    except Exception:
+        pass
+    try:
         local = at.astimezone(ZoneInfo(timezone_name))
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         timezone_name = "Asia/Shanghai"
