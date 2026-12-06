@@ -28,7 +28,7 @@ from .pricing_catalog import PriceCatalogStore
 from .reply_efficiency import reply_efficiency_report
 from .refusal import canonical_refusal_terms
 from .fallbacks import fallback_ids
-from .replacement_rules import checked_rules, output_capabilities, validate_targets
+from .replacement_rules import checked_rules, match_route, output_capabilities, validate_targets
 from .usage import MAIN_CHAIN_KIND, ModelUsageReport, usage_source
 from .maintenance_cache import (
     CORE_USAGE_KEYS,
@@ -514,18 +514,87 @@ class ModelManagement:
                     fields[name]["stale_reason"] = "AstrBot 中已删除或停用该模型"
                     if name == "fallback" and len(tokens) > 1:
                         fields[name]["stale_ids"] = stale_ids
+        observed_at = self.app.now()
         application = require(self.app.configuration.application_status(operator,
-            target=_target(self.context, layer), group_id=profile.group, observed_at=self.app.now()))
+            target=_target(self.context, layer), group_id=profile.group, observed_at=observed_at))
         sections = self._prompt_sections(operator, profile, layer)
         layers = [dict(layer) for layer in PROMPT_LAYERS]
         if any(section["editable"] for section in sections):
             layers[1].update(editable=True, description="完整业务模板在下方按场景查看；表达模板可编辑，事实与协议规则固定保留。")
+        active_rule = self._evaluate_active_rule(fields, observed_at)
         return {"kind": profile.kind, "configuration_layer": layer.value,
                 "lane": profile.lane.value, "capabilities": list(profile.capabilities),
                 "default_prompt": profile.default_prompt, "prompt_version": profile.version,
                 "prompt_layers": layers, "prompt_sections": sections,
-                "fields": fields, "edit_token": current.edit_token, "application_state": application.state,
+                "fields": fields, "active_rule": active_rule,
+                "edit_token": current.edit_token, "application_state": application.state,
                 "apply_mode": current.apply_mode.value, "revision": current.revision}
+
+    @staticmethod
+    def _evaluate_active_rule(fields, observed_at):
+        """Evaluate whether a time-window or day-scope replacement rule hits right now."""
+        raw_rules = fields.get("replacement_rules", {}).get("value", "[]")
+        if not isinstance(raw_rules, str) or not raw_rules.strip() or raw_rules.strip() == "[]":
+            return None
+        try:
+            rules = checked_rules(raw_rules)
+            if not rules:
+                return None
+            at = observed_at if observed_at.tzinfo is not None else observed_at.replace(tzinfo=timezone.utc)
+            matched = match_route(rules, "", at)
+        except (ValueError, TypeError):
+            return None
+        if matched is None:
+            return None
+        rule_obj = next((item for item in rules if item.rule_id == matched.rule_id), None)
+        return {
+            "rule_id": matched.rule_id,
+            "provider_id": matched.provider_id,
+            "model": matched.model,
+            "reason": matched.reason,
+            "day_scope": rule_obj.day_scope if rule_obj is not None else "all",
+            "holiday_country": rule_obj.holiday_country if rule_obj is not None else "CN",
+            "evaluated_at": at.isoformat(),
+        }
+
+    @staticmethod
+    def _calendar_context(observed_at):
+        """Return today's CN workday/holiday classification so the UI previews day_scope accurately."""
+        try:
+            from zoneinfo import ZoneInfo
+            from companion_v2.conversation.date_context import project_local_date
+
+            at = observed_at if observed_at.tzinfo is not None else observed_at.replace(tzinfo=timezone.utc)
+            local = at.astimezone(ZoneInfo("Asia/Shanghai"))
+            projection = project_local_date(
+                local,
+                "Asia/Shanghai",
+                holiday_enabled=True,
+                holiday_country="CN",
+                lunar_enabled=False,
+                automatic_solar_terms_enabled=False,
+            )
+            holiday = projection.get("holiday") if isinstance(projection, dict) else None
+            kind = str(holiday.get("kind") or "") if isinstance(holiday, dict) else ""
+            name = str(holiday.get("label") or holiday.get("name") or "") if isinstance(holiday, dict) else ""
+            label_map = {
+                "workday": "工作日",
+                "makeup_workday": "调休上班日",
+                "weekend": "周末",
+                "holiday": name or "法定节假日",
+            }
+            return {
+                "evaluated_at": at.isoformat(),
+                "timezone": "Asia/Shanghai",
+                "local_date": str(projection.get("local_date") or local.date().isoformat()),
+                "weekday": local.weekday(),
+                "holiday_kind": kind or ("weekend" if local.weekday() >= 5 else "workday"),
+                "holiday_label": label_map.get(kind, "周末" if local.weekday() >= 5 else "工作日"),
+                "is_cn_workday": kind in {"workday", "makeup_workday"} if kind else local.weekday() < 5,
+                "is_cn_holiday": kind in {"holiday", "weekend"} if kind else local.weekday() >= 5,
+            }
+        except Exception:
+            return None
 
     def _runtime_diagnostics(self):
         runtime = self.app.runtime
@@ -653,6 +722,7 @@ class ModelManagement:
         with self.app.runtime.read_snapshot():
             self._authorize(operator)
             live_providers = self.app.router.live_providers()
+            observed_at = self.app.now()
             return {"configuration_layer": selected_layer.value,
                     "tasks": [self._project(operator, profile, selected_layer)
                               for profile in self.app.router.profiles.values()],
@@ -662,6 +732,7 @@ class ModelManagement:
                                    "supports_video_relay": provider.supports_video_relay,
                                    "model": provider.model}
                                    for provider in live_providers.values()],
+                    "calendar_context": self._calendar_context(observed_at),
                     "host_state": self.app.state}
 
     @outcome
@@ -1590,11 +1661,12 @@ class ModelManagement:
                                 " by provider " + provider_id)
         try:
             rules = checked_rules(values["replacement_rules"])
+            live_ids = self.app.router._current_live_ids()
             for rule in rules:
                 self.app.router.provider_for(rule.provider_id)
             validate_targets(rules, self.app.router.providers, capabilities=profile.capabilities,
                              max_output_tokens=values["max_output_tokens"] if limit_explicit else None,
-                             task_kind=profile.kind)
+                             task_kind=profile.kind, live_provider_ids=live_ids)
         except TaskError:
             raise
         except ValueError as error:

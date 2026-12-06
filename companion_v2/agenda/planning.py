@@ -16,6 +16,11 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
+from companion_v2.model_gateway.failures import (
+    ConfigErrorBackoff,
+    is_permanent_model_config_error,
+    routing_change_signature,
+)
 from companion_v2.model_gateway.models import ModelTaskProfile
 from companion_v2.model_gateway.service import (
     BackgroundValidationError,
@@ -61,6 +66,7 @@ class CalendarPlanning:
         self.weather_port = weather_port
         self.operations = OperationRepository(runtime)
         self.pending, self.workers, self.results, self.next_checks = {}, {}, {}, {}
+        self._config_backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
         self.committed = set()
         self.invocations = set()
         self.closed, self.cursor = False, 0
@@ -137,9 +143,13 @@ class CalendarPlanning:
         for bound, _, _ in self._role_bindings().get(role_key, ()):
             self.results[bound.key] = result
 
+    def _routing_signature(self):
+        return routing_change_signature(getattr(self, "app", None))
+
     def invalidate(self, context):
         role_key = self.app.calendar.records.role_key(context)
         self.next_checks.pop(role_key, None)
+        self._config_backoff.clear(role_key)
         for bound, _, _ in self._role_bindings().get(role_key, ()):
             self.next_checks.pop(bound.key, None)
         self.next_checks.pop(context.key, None)
@@ -149,11 +159,27 @@ class CalendarPlanning:
         candidates.extend(self.next_checks.get(context.key) for context, _, _ in bindings)
         return max((item for item in candidates if item is not None), default=None)
 
-    def _set_next_check(self, role_key, bindings, at):
-        deadline = at + timedelta(seconds=30)
-        self.next_checks[role_key] = deadline
+    def _set_next_check(self, role_key, bindings, at, *, deadline=None):
+        target = at + timedelta(seconds=30) if deadline is None else deadline
+        self.next_checks[role_key] = target
         for context, _, _ in bindings:
-            self.next_checks[context.key] = deadline
+            self.next_checks[context.key] = target
+
+    def _record_config_backoff(self, role_key, bindings, at, code):
+        retry_at, should_log = self._config_backoff.record_failure(
+            role_key,
+            at,
+            code=code,
+            task_kind=KIND,
+            signature=self._routing_signature(),
+        )
+        self._set_next_check(role_key, bindings, at, deadline=retry_at)
+        if should_log:
+            logger.warning(
+                "[CompanionV2] 日程规划因模型配置失效已退避 role=%s code=%s next_retry_at=%s"
+                "（请在陪伴小屋模型页更换为有效模型，保存后立即恢复）",
+                str(role_key)[:12], code, stamp(retry_at),
+            )
 
     def _check_intervention(self, context, at):
         require_capability(self.tasks, context, CALENDAR_INTERVENTION, at=at)
@@ -561,12 +587,22 @@ class CalendarPlanning:
 
     async def _automatic(self, context, instruction, opportunity):
         mode, slot, occurrence = opportunity
+        role_key = self.app.calendar.records.role_key(context)
         try:
-            return await self.run(context, instruction, mode=mode, slot=slot, occurrence=occurrence,
-                                  automatic=True)
+            result = await self.run(context, instruction, mode=mode, slot=slot, occurrence=occurrence,
+                                    automatic=True)
+            if isinstance(result, dict) and is_permanent_model_config_error(result):
+                bindings = self._role_bindings().get(role_key, ((context, instruction, None),))
+                self._record_config_backoff(role_key, bindings, self.tasks.now(), str(result.get("code") or ""))
+            else:
+                self._config_backoff.record_success(role_key)
+            return result
         except (TaskError, ValueError) as error:
-            self._set_result(context, {"state": "blocked", "mode": mode,
-                "code": getattr(error, "code", "planning_input_invalid")})
+            code = getattr(error, "code", "planning_input_invalid")
+            self._set_result(context, {"state": "blocked", "mode": mode, "code": code})
+            if is_permanent_model_config_error(error):
+                bindings = self._role_bindings().get(role_key, ((context, instruction, None),))
+                self._record_config_backoff(role_key, bindings, self.tasks.now(), code)
 
     def advance(self):
         if self.closed:
@@ -582,12 +618,15 @@ class CalendarPlanning:
         if not groups:
             return
         roles = sorted(groups.items())
+        current_sig = self._routing_signature()
         # Rotate across roles; private windows sharing one role form a single scheduler entry.
         for offset in range(min(16, len(roles))):
             index = (self.cursor + offset) % len(roles)
             role_key, role_bindings = roles[index]
             context, instruction, _ = self._role_anchor(role_bindings)
             at = self.tasks.now()
+            if self._config_backoff.detect_recovery(role_key, signature=current_sig):
+                self.invalidate(context)
             if (self._next_check(role_key, role_bindings) or at) > at:
                 continue
             self._set_next_check(role_key, role_bindings, at)
@@ -613,6 +652,8 @@ class CalendarPlanning:
                 if code in ("supervisor_fenced", "supervisor_generation_conflict"):
                     raise
                 self._set_result(context, {"state": "blocked", "code": code})
+                if is_permanent_model_config_error(error):
+                    self._record_config_backoff(role_key, role_bindings, at, code)
 
     def _outfit_key(self, context, *, role_global=False):
         if role_global:

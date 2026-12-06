@@ -280,6 +280,32 @@ def _has_chinese_translation(text, *, speech=""):
     return han[0] in _SINGLE_HAN_TRANSLATIONS
 
 
+MAX_TTS_FALLBACK_PROVIDERS = 5
+
+
+def parse_tts_provider_chain(raw, *, max_items=MAX_TTS_FALLBACK_PROVIDERS):
+    """Parse a single TTS provider ID or comma/newline-separated fallback chain."""
+    if raw is None:
+        items = ()
+    elif isinstance(raw, str):
+        items = re.split(r"[,，;；\r\n]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        items = [item for item in raw if isinstance(item, str)]
+    else:
+        return ()
+    seen = set()
+    ordered = []
+    for item in items:
+        pid = item.strip()
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        ordered.append(pid)
+        if len(ordered) >= max_items:
+            break
+    return tuple(ordered)
+
+
 @dataclass(frozen=True)
 class VoiceReplyPolicy:
     trigger_mode: str = "always"
@@ -303,8 +329,10 @@ class VoiceReplyPolicy:
     primary_mention_probability: float = 0.8
     primary_mention_prompt: str = ""
     provider_id: str = ""
+    fallback_provider_ids: str = ""
     zh_provider_id: str = ""
     ja_provider_id: str = ""
+    ja_fallback_provider_ids: str = ""
     en_provider_id: str = ""
     private_zh_provider_id: str = ""
     private_ja_provider_id: str = ""
@@ -341,12 +369,14 @@ class VoiceReplyPolicy:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("voice reply limit is invalid")
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),
-                             (self.primary_mention_prompt, 2000), (self.provider_id, 128),
-                             (self.zh_provider_id, 128), (self.ja_provider_id, 128),
-                             (self.en_provider_id, 128), (self.private_zh_provider_id, 128),
-                             (self.private_ja_provider_id, 128), (self.private_en_provider_id, 128),
-                             (self.group_zh_provider_id, 128), (self.group_ja_provider_id, 128),
-                             (self.group_en_provider_id, 128), (self.extra_prompt, 2000)):
+                             (self.primary_mention_prompt, 2000), (self.provider_id, 512),
+                             (self.fallback_provider_ids, 512),
+                             (self.zh_provider_id, 512), (self.ja_provider_id, 512),
+                             (self.ja_fallback_provider_ids, 512),
+                             (self.en_provider_id, 512), (self.private_zh_provider_id, 512),
+                             (self.private_ja_provider_id, 512), (self.private_en_provider_id, 512),
+                             (self.group_zh_provider_id, 512), (self.group_ja_provider_id, 512),
+                             (self.group_en_provider_id, 512), (self.extra_prompt, 2000)):
             if not isinstance(value, str) or len(value) > limit:
                 raise ValueError("voice reply text setting is invalid")
         words = tuple(word.strip() for word in re.split(r"[,，;；\n]+", self.primary_mention_keywords)
@@ -422,16 +452,28 @@ class VoiceReplyPolicy:
             prompt += "\n" + self.extra_prompt.strip()
         return prompt
 
-    def provider_for_language(self, channel=None, language=None):
+    def provider_chain_for_language(self, channel=None, language=None):
         transient = getattr(self, "_provider_override", "")
         if transient:
-            return transient
-        language = language if language in ("zh", "ja", "en") else self.language
+            return parse_tts_provider_chain(transient)
+        resolved_lang = language if language in ("zh", "ja", "en") else self.language
+        parts = []
         if channel in ("private", "group"):
-            channel_override = getattr(self, f"{channel}_{language}_provider_id", "")
+            channel_override = getattr(self, f"{channel}_{resolved_lang}_provider_id", "")
             if channel_override:
-                return channel_override
-        return getattr(self, language + "_provider_id") or self.provider_id
+                parts.extend(parse_tts_provider_chain(channel_override))
+        if not parts:
+            lang_primary = getattr(self, resolved_lang + "_provider_id") or self.provider_id
+            parts.extend(parse_tts_provider_chain(lang_primary))
+        if resolved_lang == "ja" and self.ja_fallback_provider_ids:
+            parts.extend(parse_tts_provider_chain(self.ja_fallback_provider_ids))
+        if self.fallback_provider_ids:
+            parts.extend(parse_tts_provider_chain(self.fallback_provider_ids))
+        return parse_tts_provider_chain(parts)
+
+    def provider_for_language(self, channel=None, language=None):
+        chain = self.provider_chain_for_language(channel=channel, language=language)
+        return ",".join(chain)
 
     def chance(self, kind):
         override = self.group_probability if kind == "group" else self.private_probability

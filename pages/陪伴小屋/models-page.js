@@ -919,38 +919,226 @@ window.CompanionModelsPage = (() => {
   }
   function notice(s) { const text = s.notice || (s.loading ? "正在读取任务配置…" : "点击任意任务行即可在右侧抽屉精调；改动保存后在下一次任务生效。");
     return `<div class="model-notice ${s.bad ? "error" : ""}" role="status" aria-live="polite">${esc(text)}</div>`; }
+  const MAX_FALLBACK_CHAIN = 8;
+  const providerSourceOf = provider => {
+    if (!provider) return "默认来源";
+    const explicit = String(provider.source || provider.provider_source || provider.provider_type || "").trim();
+    if (explicit) return explicit;
+    const id = String(provider.id || "");
+    const slash = id.indexOf("/");
+    return slash > 0 ? id.slice(0, slash) : "默认来源";
+  };
+  const formatCompactTokens = value => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1000000) return `${Math.round(n / 100000) / 10}M`;
+    if (n >= 1000) return `${Math.round(n / 1000)}K`;
+    return String(n);
+  };
+  function fuzzyTokenBoundaryMatch(target, needle) {
+    if (!needle || needle.length > target.length) return false;
+    let qi = 0;
+    let lastMatch = -2;
+    for (let ti = 0; ti < target.length && qi < needle.length; ti++) {
+      if (target[ti] !== needle[qi]) continue;
+      const prev = ti > 0 ? target[ti - 1] : "";
+      const isBoundary = ti === 0 || prev === "/" || prev === "-" || prev === "_" || prev === "." || prev === ":" || prev === " "
+        || (/[a-z]/.test(prev) && /[0-9]/.test(target[ti]))
+        || (/[0-9]/.test(prev) && /[a-z]/.test(target[ti]));
+      if (ti === lastMatch + 1 || isBoundary) {
+        lastMatch = ti;
+        qi++;
+      }
+    }
+    return qi === needle.length;
+  }
+  function matchesProviderQuery(provider, rawQuery) {
+    const query = String(rawQuery || "").trim().toLowerCase();
+    if (!query) return true;
+    const hay = `${provider.id || ""} ${provider.model || ""} ${provider.name || ""} ${providerSourceOf(provider)}`.toLowerCase();
+    const tokens = query.split(/\s+/).filter(Boolean);
+    if (tokens.every(tok => hay.includes(tok))) return true;
+    if (tokens.length === 1 && query.length >= 2) {
+      const compactTarget = `${provider.id || ""} ${provider.model || ""}`.toLowerCase();
+      return fuzzyTokenBoundaryMatch(compactTarget, query);
+    }
+    return false;
+  }
+  function fbPopoverContext(s, scope) {
+    if (!s || !s.status) return null;
+    if (scope === "global") {
+      const g = globalDefaultsInfo(s);
+      const providers = s.status.providers || [];
+      const primary = s.globalDraft?.provider_id ?? g.provider_id;
+      const value = s.globalDraft?.fallback_provider_id ?? g.fallback_provider_id;
+      const disabled = s.busy || s.loading || s.denied || s.globalBusy || !g.editable;
+      return { providers, primary, current: routeBackups(value, primary), disabled };
+    }
+    const kind = scope.slice(scope.indexOf(":") + 1);
+    const task = taskOf(s, kind), draft = task && s.drafts.get(kind);
+    if (!task || !draft) return null;
+    const primary = providerFor(task, draft);
+    const value = effective(task, draft, "fallback");
+    const disabled = s.busy || s.loading || s.denied || !!draft.pending;
+    return { providers: available(s, task), primary, current: routeBackups(value, primary), disabled };
+  }
+  function fbPopoverSelectable(providers, primary, current, disabled, sourceFilter, query) {
+    const sources = Array.from(new Set(providers.map(providerSourceOf))).sort((a, b) => a.localeCompare(b));
+    const activeSource = sourceFilter && sources.includes(sourceFilter) ? sourceFilter : "";
+    const filtered = providers.filter(p => {
+      if (activeSource && providerSourceOf(p) !== activeSource) return false;
+      return matchesProviderQuery(p, query);
+    });
+    const grouped = new Map();
+    for (const p of filtered) {
+      const src = providerSourceOf(p);
+      if (!grouped.has(src)) grouped.set(src, []);
+      grouped.get(src).push(p);
+    }
+    const selectableIds = [];
+    for (const items of grouped.values()) {
+      for (const p of items) {
+        const isSelected = current.includes(p.id);
+        const isPrimary = Boolean(primary) && p.id === primary;
+        const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
+        if (!(disabled || isPrimary || atLimit)) selectableIds.push(p.id);
+      }
+    }
+    return { sources, activeSource, filtered, grouped, selectableIds };
+  }
   function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
+    const s = state;
     const current = routeBackups(value, primary);
-    const choices = providers.filter(provider => provider.id !== primary && !current.includes(provider.id));
-    const button = (action, index, label, shown, blocked = false) =>
-      `<button type="button" class="button small" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
-    return `<div class="model-fallback-chain" data-fallback-chain="${esc(scope)}">
-      ${current.length ? `<ol>${current.map((providerId, index) => {
+    const isOpen = Boolean(s?.fbPop && s.fbPop.key === scope && !disabled);
+    const inline = scope !== "global";
+    const first = current[0] || "";
+    const firstProvider = first ? providers.find(item => item.id === first) : null;
+    const emptyLabel = scope === "global" ? "不使用全局备用模型" : "未设置备用模型";
+    const summaryText = current.length === 0
+      ? emptyLabel
+      : current.length === 1
+        ? `已选 1 个备用 · ${firstProvider ? firstProvider.id : first}`
+        : `已选 ${current.length} / ${MAX_FALLBACK_CHAIN} 个备用模型`;
+    const dotColor = first ? pillColor(first) : "var(--m-line2)";
+    const opButton = (action, index, label, shown, blocked = false, extraClass = "") =>
+      `<button type="button" class="model-fb-op${extraClass ? " " + extraClass : ""}" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+    let popoverMarkup = "";
+    if (isOpen) {
+      const { sources, activeSource, filtered, grouped, selectableIds } = fbPopoverSelectable(
+        providers, primary, current, disabled, s.fbPop.source || "", s.fbPop.query || "",
+      );
+      let activeIdx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
+      if (!selectableIds.length) activeIdx = -1;
+      else activeIdx = ((activeIdx % selectableIds.length) + selectableIds.length) % selectableIds.length;
+      s.fbPop.activeIndex = activeIdx;
+      const activeProviderId = activeIdx >= 0 ? selectableIds[activeIdx] : "";
+      const activeDomId = activeIdx >= 0 ? `fb-pop-opt-${activeIdx}` : "";
+      const pinnedRows = current.length
+        ? current.map((pid, idx) => {
+            const provider = providers.find(item => item.id === pid);
+            const name = provider ? providerLabel(provider) : `${pid} · 当前不可用`;
+            return `<li class="model-fb-pop-sel-row${!provider ? " is-warn" : ""}" data-fb-pop-slot="${idx}">
+              <span class="model-fb-rank">#${idx + 1}</span>
+              <i class="model-fb-dot" style="background:${pillColor(pid)}"></i>
+              <span class="model-fb-pop-sel-name" title="${esc(name)}">${esc(name)}</span>
+              <span class="model-fb-ops">
+                ${opButton("up", idx, `提高 ${name} 的优先级`, "↑", idx === 0)}
+                ${opButton("down", idx, `降低 ${name} 的优先级`, "↓", idx === current.length - 1)}
+                ${opButton("remove", idx, `移除 ${name}`, "×", false, "danger")}
+              </span></li>`;
+          }).join("")
+        : '<li class="model-fb-pop-empty-sel">尚未选择备用模型，点击下方目录或按 ↑↓ / Enter 加入</li>';
+      const catalogGroups = grouped.size
+        ? Array.from(grouped.entries()).map(([src, items]) => `<div class="model-fb-pop-group">
+            ${sources.length > 1 || src !== "默认来源" ? `<div class="model-fb-pop-group-head">${esc(src)}</div>` : ""}
+            <div class="model-fb-pop-group-list" role="listbox" aria-label="备选模型目录">${items.map(p => {
+              const rankIdx = current.indexOf(p.id);
+              const isSelected = rankIdx >= 0;
+              const isPrimary = Boolean(primary) && p.id === primary;
+              const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
+              const optDisabled = disabled || isPrimary || atLimit;
+              const navIdx = optDisabled ? -1 : selectableIds.indexOf(p.id);
+              const isActive = !optDisabled && p.id === activeProviderId;
+              const capChips = (p.capabilities || []).filter(cap => cap !== "text").map(cap =>
+                `<span class="model-fb-pop-cap">${esc(CAP_SHORT[cap] || capabilityLabel(cap))}</span>`).join("");
+              const tok = formatCompactTokens(p.max_output_tokens);
+              return `<button type="button"${navIdx >= 0 ? ` id="fb-pop-opt-${navIdx}"` : ""} class="model-fb-pop-opt${isSelected ? " is-selected" : ""}${isPrimary ? " is-primary" : ""}${isActive ? " is-active" : ""}" data-fb-pop-toggle="${esc(p.id)}" aria-pressed="${isSelected ? "true" : "false"}"${isActive ? ' data-fb-pop-active="true"' : ""} ${optDisabled ? "disabled" : ""}>
+                <i class="model-fb-dot" style="background:${pillColor(p.id)}"></i>
+                <span class="model-fb-pop-opt-copy">
+                  <strong>${esc(p.id)}</strong>
+                  <small>${p.model ? `<span class="model-fb-pop-model">${esc(p.model)}</span>` : ""}${capChips}${tok ? `<span class="model-fb-pop-tok">${esc(tok)}</span>` : ""}</small>
+                </span>
+                <span class="model-fb-pop-opt-end">${isPrimary ? '<span class="model-fb-pop-badge">主模型</span>' : isSelected ? `<span class="model-fb-pop-rank">#${rankIdx + 1}</span><span class="model-fb-pop-check" aria-hidden="true">✓</span>` : '<span class="model-fb-pop-plus" aria-hidden="true">+</span>'}</span>
+              </button>`;
+            }).join("")}</div></div>`).join("")
+        : '<div class="model-fb-pop-empty">未找到匹配的模型提供方</div>';
+      popoverMarkup = `<div class="model-fb-popover${inline ? " is-inline" : ""}" role="dialog" aria-label="选择备用模型提供方" data-fb-popover="${esc(scope)}">
+        <div class="model-fb-pop-bar">
+          ${sources.length > 1
+            ? `<select class="model-fb-pop-source" data-fb-pop-source aria-label="按来源筛选"><option value="">全部来源</option>${sources.map(src => `<option value="${esc(src)}" ${activeSource === src ? "selected" : ""}>${esc(src)}</option>`).join("")}</select>`
+            : '<span class="model-fb-pop-source-pill">已加载目录</span>'}
+          <span class="model-fb-pop-search-wrap">
+            <span class="model-fb-pop-search-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+            <input type="search" class="model-fb-pop-search" data-fb-pop-search role="combobox" aria-autocomplete="list" aria-expanded="true"${activeDomId ? ` aria-activedescendant="${esc(activeDomId)}"` : ""} value="${esc(s.fbPop.query || "")}" placeholder="模糊搜索提供方 ID 或模型名…（↑↓ 选择 / Enter 切换）" aria-label="搜索备用模型提供方">
+          </span>
+        </div>
+        <div class="model-fb-pop-selected-head">
+          <span>已选顺位 <b>${current.length} / ${MAX_FALLBACK_CHAIN}</b></span>
+          ${current.length ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>' : ""}
+        </div>
+        <ol class="model-fb-pop-pinned">${pinnedRows}</ol>
+        <div class="model-fb-pop-catalog">${catalogGroups}</div>
+        <div class="model-fb-pop-foot">
+          <span>共 ${filtered.length} / ${providers.length} 个可用提供方</span>
+          <button type="button" class="button small" data-fb-pop-close>完成</button>
+        </div>
+      </div>`;
+    }
+    const chipRail = current.length ? `<div class="model-fb-rail${inline ? " is-compact" : ""}">
+      ${!inline ? '<span class="model-fb-rail-label">回退顺位</span>' : ""}
+      <ol class="model-fb-chips">${current.map((providerId, index) => {
         const provider = providers.find(item => item.id === providerId);
         const name = provider ? providerLabel(provider) : `${providerId} · 当前不可用`;
-        return `<li><span>${esc(name)}</span><span class="model-fallback-actions">
-          ${button("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
-          ${button("down", index, `降低 ${name} 的优先级`, "↓", index === current.length - 1)}
-          ${button("remove", index, `移除 ${name}`, "移除")}
-        </span></li>`; }).join("")}</ol>` : ""}
-      <div class="model-fallback-add"><select ${id ? `id="${esc(id)}"` : ""} data-fallback-add aria-label="添加备用模型" ${disabled || current.length >= 8 || !choices.length ? "disabled" : ""}>
-        <option value="">${current.length >= 8 ? "已添加 8 个备用模型" : "添加备用模型…"}</option>
-        ${choices.map(provider => `<option value="${esc(provider.id)}">${esc(providerLabel(provider))}</option>`).join("")}
-      </select>${current.length ? button("clear", -1, "清空备用模型", "清空") : ""}</div>
+        return `<li class="model-fb-chip${!provider ? " is-warn" : ""}"><span class="model-fb-rank">#${index + 1}</span>
+          <i class="model-fb-dot" style="background:${pillColor(providerId)}"></i>
+          <span class="model-fb-name" title="${esc(name)}">${esc(name)}</span>
+          <span class="model-fb-ops">
+            ${opButton("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
+            ${opButton("down", index, `降低 ${name} 的优先级`, "↓", index === current.length - 1)}
+            ${opButton("remove", index, `移除 ${name}`, "×", false, "danger")}
+          </span></li>`;
+      }).join("")}</ol>
+      ${!disabled && current.length < MAX_FALLBACK_CHAIN ? `<button type="button" class="model-fb-chip-add" data-fb-pop-open="${esc(scope)}">+ 添加备选</button>` : ""}
+    </div>` : "";
+    return `<div class="model-fallback-chain model-fb-picker${isOpen ? " is-open" : ""}" data-fallback-chain="${esc(scope)}" data-fb-picker="${esc(scope)}">
+      <button type="button"${id ? ` id="${esc(id)}"` : ""} class="model-fb-trigger${current.length ? " has-items" : ""}" data-fb-pop-open="${esc(scope)}" aria-haspopup="dialog" aria-expanded="${isOpen ? "true" : "false"}" ${disabled ? "disabled" : ""}>
+        <i class="model-fb-dot" style="background:${dotColor}"></i>
+        <span class="model-fb-trigger-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
+        <span class="model-fb-trigger-cta">${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span></span>
+      </button>
+      ${popoverMarkup}
+      ${chipRail}
     </div>`;
   }
-  function fallbackChainInput(s, target, action, value) {
-    const container = target.closest("[data-fallback-chain]");
-    if (!container || s.busy || s.loading || s.denied) return;
-    const scope = container.dataset.fallbackChain, global = scope === "global";
+  function fallbackChainInput(s, target, action, value, explicitScope = "") {
+    const container = target?.closest?.("[data-fallback-chain]");
+    const scope = explicitScope || container?.dataset?.fallbackChain || "";
+    if (!scope || s.busy || s.loading || s.denied) return;
+    const global = scope === "global";
     const kind = global ? "" : scope.slice(scope.indexOf(":") + 1);
     const task = kind ? taskOf(s, kind) : null, draft = task && s.drafts.get(kind);
     if (global ? s.globalBusy || !s.globalDraft : !draft || draft.pending) return;
     const primary = global ? s.globalDraft.provider_id : providerFor(task, draft);
     const current = routeBackups(global ? s.globalDraft.fallback_provider_id : effective(task, draft, "fallback"), primary);
     let focusIndex = Number(value);
-    if (action === "add") {
-      if (!value || value === primary || current.includes(value) || current.length >= 8) return;
+    if (action === "toggle") {
+      if (!value || value === primary) return;
+      const existing = current.indexOf(value);
+      if (existing >= 0) current.splice(existing, 1);
+      else if (current.length < MAX_FALLBACK_CHAIN) current.push(value);
+      else return;
+    } else if (action === "add") {
+      if (!value || value === primary || current.includes(value) || current.length >= MAX_FALLBACK_CHAIN) return;
       current.push(value);
     } else if (action === "clear") {
       current.length = 0;
@@ -979,7 +1167,7 @@ window.CompanionModelsPage = (() => {
     const next = root.querySelector(`[data-fallback-chain="${scope}"]`);
     const ordered = next?.querySelector(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
     const alternative = next?.querySelector(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
-    (ordered || alternative || next?.querySelector("[data-fallback-add]"))?.focus();
+    (ordered || alternative || next?.querySelector("[data-fb-pop-search], [data-fb-pop-open], [data-fallback-add]"))?.focus();
   }
   function followMatrixPanel(s, locked) {
     if (!s.followMatrixOpen) return "";
@@ -1238,6 +1426,8 @@ window.CompanionModelsPage = (() => {
       if (draft && !draft.inherited.prompt && String(effective(task, draft, "prompt") || "").trim()) chips.push('<span class="model-tag">自定义提示词</span>');
       const rules = ruleOf(s, task.kind).length;
       if (rules) chips.push(`<span class="model-tag n">${rules} 规则</span>`);
+      const activeHit = evaluateActiveRule(s, task);
+      if (activeHit) chips.push(`<span class="model-tag g" data-row-active-rule="${esc(task.kind)}" title="当前命中替换规则 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}">命中：${esc(activeHit.provider_id)}</span>`);
       return chips;
     }
     if (draft && limitHint(s, task, draft)) chips.push('<span class="model-tag a">上限提示</span>');
@@ -1257,6 +1447,8 @@ window.CompanionModelsPage = (() => {
     if (draft && !draft.inherited.prompt && String(effective(task, draft, "prompt") || "").trim()) chips.push('<span class="model-tag n">自定义提示词</span>');
     const rules = ruleOf(s, task.kind).length;
     if (rules) chips.push(`<span class="model-tag n">${rules} 规则</span>`);
+    const activeHit = evaluateActiveRule(s, task);
+    if (activeHit) chips.push(`<span class="model-tag g" data-row-active-rule="${esc(task.kind)}" title="当前命中替换规则 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}">命中：${esc(activeHit.provider_id)}</span>`);
     const refusal = draft
       ? (draft.inherited.fallback_on_refusal ? !!task.fields.fallback_on_refusal.inherited_value : !!draft.values.fallback_on_refusal)
       : task.fields.fallback_on_refusal.value === true;
@@ -1403,6 +1595,7 @@ window.CompanionModelsPage = (() => {
     const picked = s.selection.includes(task.kind), waiting = dirty(task, draft) && !draft.pending;
     const limit = limitFor(s, task, draft), limitMessage = limitHint(s, task, draft);
     const main = providerFor(task, draft), fallback = effective(task, draft, "fallback");
+    const activeHit = evaluateActiveRule(s, task);
     const own = fields.some(name => !draft.inherited[name]);
     const testing = main && s.testing.has(main), result = main ? s.providerTests[main] : null;
     const timeoutVal = effective(task, draft, "timeout_seconds");
@@ -1434,6 +1627,7 @@ window.CompanionModelsPage = (() => {
               <div class="model-fd">${fieldHeader("备用模型提供方", "主模型需要切换时按顺序尝试", draft.inherited.fallback, "fallback", task.kind, fieldLocked)}
                 ${supportsFallbackChain(s) ? fallbackEditor({scope:"task:" + task.kind, value:fallback, providers:available(s, task), primary:main, disabled:fieldLocked, id:fieldDomId(task.kind, "fallback")})
                 : `<span class="model-msel"><i style="background:${pillColor(fallback)}"></i><select id="${esc(fieldDomId(task.kind, "fallback"))}" data-model-field="fallback" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 备用模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "fallback")}</select></span>`}</div>
+              ${activeHit ? `<div class="model-active-hit-bar" data-inspector-active-rule="${esc(task.kind)}"><span class="model-tag g">● 当前命中规则</span><span class="model-active-hit-copy">${esc(activeHit.rule_id)} → <b>${esc(activeHit.provider_id)}</b>${activeHit.model ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span></div>` : ""}
               <div class="model-insp-probe">
                 <div class="model-insp-route-preview"><span class="model-mono">${esc([main || "未设置", ...routeBackups(fallback, main)].join(" → "))}</span></div>
                 <span class="model-res">${result ? `<span class="model-resk ${result.status === "ok" ? "ok" : "bad"}">${result.status === "ok" ? "✓" : "！"}</span>${esc(probeLabel(result))}` : testing ? '<span class="model-sp"></span>测试中' : ""}</span>
@@ -1882,6 +2076,23 @@ window.CompanionModelsPage = (() => {
   }
   /* ---------- functional events ---------- */
   function fnInput(event) { const s = state; if (!s || s.busy || s.loading || s.denied) return; const target = event.target;
+    if (target.matches("[data-fb-pop-search]")) {
+      if (!s.fbPop) return;
+      s.fbPop.query = target.value;
+      s.fbPop.activeIndex = 0;
+      render();
+      const next = root.querySelector("[data-fb-pop-search]");
+      if (next) { next.focus(); try { next.setSelectionRange(next.value.length, next.value.length); } catch {} }
+      return;
+    }
+    if (target.matches("[data-fb-pop-source]")) {
+      if (!s.fbPop) return;
+      s.fbPop.source = target.value;
+      s.fbPop.activeIndex = 0;
+      render();
+      root.querySelector("[data-fb-pop-source]")?.focus();
+      return;
+    }
     if (target.matches("[data-fallback-add]")) {
       if (event.type === "change") fallbackChainInput(s, target, "add", target.value);
       return;
@@ -1966,8 +2177,35 @@ window.CompanionModelsPage = (() => {
       }
     } else syncInput(kind); }
   function fnClick(event) { const s = state; if (!s) return;
+    const popOpen = event.target.closest("[data-fb-pop-open]");
+    if (popOpen) {
+      const popKey = popOpen.dataset.fbPopOpen || "";
+      if (!popKey) return;
+      s.fbPop = s.fbPop?.key === popKey ? null : { key: popKey, query: "", source: "", activeIndex: 0 };
+      render();
+      if (s.fbPop) root.querySelector("[data-fb-pop-search]")?.focus();
+      return;
+    }
+    if (event.target.closest("[data-fb-pop-close]")) {
+      const prevKey = s.fbPop?.key || "";
+      s.fbPop = null;
+      render();
+      if (prevKey) root.querySelector(`[data-fb-pop-open="${prevKey}"]`)?.focus();
+      return;
+    }
+    const popToggle = event.target.closest("[data-fb-pop-toggle]");
+    if (popToggle) {
+      fallbackChainInput(s, popToggle, "toggle", popToggle.dataset.fbPopToggle);
+      return;
+    }
     const backupAction = event.target.closest("[data-fallback-chain-action]");
     if (backupAction) { fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex); return; }
+    if (s.fbPop && !event.target.closest("[data-fb-picker]")) {
+      s.fbPop = null;
+      if (!event.target.closest("button, a, input, select, textarea, label, [data-model-open], [data-provider-pill]")) {
+        render(); return;
+      }
+    }
     if (event.target.closest("[data-drawer-close]")) { s.drawer = null; render(); return; }
     if (event.target.closest("[data-inspector-close]")) { s.expanded = null; render(); return; }
     const step = event.target.closest("[data-inspector-step]");
@@ -4189,8 +4427,120 @@ window.CompanionModelsPage = (() => {
   const RULE_SEED = { id: "rule-1", provider_id: "", model: "", priority: 0, keywords: [], match_mode: "contains", keyword_logic: "any", case_sensitive: false, enabled: true };
   const MATCH_MODES = [["contains", "包含"], ["exact", "精确"], ["regex", "正则"]];
   const LOGICS = [["any", "任一"], ["all", "全部"]];
+  const DAY_SCOPES = [
+    ["all", "每天（不区分节假日）"],
+    ["workdays_only", "仅工作日（含调休上班日）"],
+    ["holidays_only", "仅节假日与周末"],
+  ];
+  const DAY_SCOPE_SHORT = {
+    all: "每天",
+    workdays_only: "仅工作日",
+    holidays_only: "仅节假日/周末",
+  };
+  const HOLIDAY_COUNTRIES = [
+    ["CN", "中国法定节假日与调休"],
+    ["WEEKEND_ONLY", "仅按周六日"],
+  ];
   const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
   const DEFAULT_WINDOW = "09:00-12:00\n14:00-18:00";
+  const ruleDayScope = rule => {
+    const tw = rule?.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+    const raw = tw ? (tw.day_scope ?? rule.day_scope) : rule?.day_scope;
+    if (DAY_SCOPE_SHORT[raw]) return raw;
+    if (tw?.workdays_only === true) return "workdays_only";
+    return "all";
+  };
+  const ruleHolidayCountry = rule => {
+    const raw = rule?.time_window && typeof rule.time_window === "object"
+      ? (rule.time_window.holiday_country ?? rule.holiday_country)
+      : rule?.holiday_country;
+    return raw === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+  };
+  const parseMinuteOfDay = text => {
+    if (!timeValid(String(text || ""))) return null;
+    const [h, m] = String(text).split(":").map(Number);
+    return h * 60 + m;
+  };
+  function localTimeParts(date, timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: timeZone || "Asia/Shanghai",
+        hour12: false,
+        weekday: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).formatToParts(date);
+      const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+      const wdMap = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+      const hour = Number(map.hour) % 24;
+      const minute = Number(map.minute) || 0;
+      return { weekday: wdMap[map.weekday] ?? ((date.getDay() + 6) % 7), minuteOfDay: hour * 60 + minute };
+    } catch {
+      return { weekday: (date.getDay() + 6) % 7, minuteOfDay: date.getHours() * 60 + date.getMinutes() };
+    }
+  }
+  function matchesDayScope(dayScope, holidayCountry, weekday, cal, shiftedPrevDay) {
+    if (dayScope === "all") return true;
+    if (holidayCountry === "CN" && cal && !shiftedPrevDay) {
+      if (dayScope === "workdays_only" && typeof cal.is_cn_workday === "boolean") return cal.is_cn_workday;
+      if (dayScope === "holidays_only" && typeof cal.is_cn_holiday === "boolean") return cal.is_cn_holiday;
+    }
+    const isWeekend = weekday >= 5;
+    return dayScope === "workdays_only" ? !isWeekend : isWeekend;
+  }
+  function evaluateActiveRule(s, task) {
+    if (!task) return null;
+    const draft = s.drafts.get(task.kind);
+    if (draft && !dirty(task, draft) && Object.hasOwn(task, "active_rule")) {
+      return task.active_rule || null;
+    }
+    const rules = ruleOf(s, task.kind);
+    if (!rules.length) return null;
+    const cal = s.status?.calendar_context || null;
+    const now = cal?.evaluated_at ? new Date(cal.evaluated_at) : new Date();
+    if (Number.isNaN(now.getTime())) return null;
+    const ordered = rules.map((rule, order) => ({ rule, order }))
+      .sort((a, b) => ((Number.isInteger(b.rule.priority) ? b.rule.priority : 0)
+        - (Number.isInteger(a.rule.priority) ? a.rule.priority : 0)) || (a.order - b.order));
+    for (const { rule } of ordered) {
+      if (rule.enabled === false || !rule.provider_id) continue;
+      if (Array.isArray(rule.keywords) && rule.keywords.length > 0) continue;
+      const dayScope = ruleDayScope(rule);
+      const holidayCountry = ruleHolidayCountry(rule);
+      const tw = rule.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+      if (!tw && dayScope === "all") continue;
+      const tz = tw?.timezone || rule.timezone || "Asia/Shanghai";
+      const { weekday, minuteOfDay } = localTimeParts(now, tz);
+      const weekdays = Array.isArray(tw?.weekdays) && tw.weekdays.length ? tw.weekdays : [0, 1, 2, 3, 4, 5, 6];
+      const start = tw ? parseMinuteOfDay(tw.start) : null;
+      const end = tw ? parseMinuteOfDay(tw.end) : null;
+      let hit = false;
+      if (start === null || end === null) {
+        hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : false;
+      } else if (start < end) {
+        const inRange = minuteOfDay >= start && minuteOfDay < end;
+        hit = inRange && (dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : weekdays.includes(weekday));
+      } else if (start > end) {
+        if (minuteOfDay >= start) {
+          hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : weekdays.includes(weekday);
+        } else if (minuteOfDay < end) {
+          const prevDay = (weekday + 6) % 7;
+          hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, prevDay, cal, true) : weekdays.includes(prevDay);
+        }
+      }
+      if (hit) {
+        return {
+          rule_id: String(rule.id || ""),
+          provider_id: String(rule.provider_id),
+          model: String(rule.model || ""),
+          day_scope: dayScope,
+          holiday_country: holidayCountry,
+          reason: "time",
+        };
+      }
+    }
+    return null;
+  }
   const refusalTerms = text => { const seen = new Set();
     return String(text || "").replace(/\r\n?/g, "\n").split(/[\n;；]+/).map(term => term.trim()).filter(term => {
       const key = term.toLocaleLowerCase(); if (!key || seen.has(key)) return false; seen.add(key); return true; }); };
@@ -4235,16 +4585,19 @@ window.CompanionModelsPage = (() => {
      对话回复也在列表里：纯时段规则由宿主在核心管线按轮临时切换 Provider。 */
   const policyTask = s => snapshot(s).find(task => task.kind === s.pol)
     || snapshot(s)[0] || null;
-  function ruleCard(s, task, rule, index) {
+  function ruleCard(s, task, rule, index, activeHit = null) {
     const info = taskName(task.kind), draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const providers = available(s, task), picked = typeof rule.provider_id === "string" ? rule.provider_id : "";
     const extra = providers.some(provider => provider.id === picked) ? "" : picked ? `<option value="${esc(picked)}" selected>${esc(picked)} · 当前不可用</option>` : "";
     const window = rule.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+    const dayScope = ruleDayScope(rule), holidayCountry = ruleHolidayCountry(rule);
+    const isHit = Boolean(activeHit && rule.enabled !== false && activeHit.rule_id === rule.id);
     const ref = `${esc(task.kind)}:${index}`;
-    return `<li class="model-kw${rule.enabled === false ? " off" : ""}" data-rule-card="${ref}">
+    return `<li class="model-kw${rule.enabled === false ? " off" : ""}${isHit ? " is-hit" : ""}" data-rule-card="${ref}">
       <div class="model-kwh">
         <span class="model-ix">#${index + 1}</span>
         <input class="model-kn" value="${esc(rule.id || "")}" data-rule-id="${ref}" aria-label="规则名" ${locked ? "disabled" : ""}>
+        ${isHit ? `<span class="model-tag g model-rule-hit-badge" data-rule-active-badge="${ref}">● 当前生效</span>` : ""}
         <label class="model-switch sm"><input type="checkbox" data-rule-enabled="${ref}" ${rule.enabled === false ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
         <button type="button" class="button small danger" data-rule-del="${ref}" ${locked ? "disabled" : ""}>删除</button>
       </div>
@@ -4265,7 +4618,14 @@ window.CompanionModelsPage = (() => {
         <input class="model-mo" data-rule-model="${ref}" value="${esc(rule.model || "")}" placeholder="${esc(picked && providers.find(provider => provider.id === picked)?.supports_model_override ? "该模型提供方支持覆盖" : "留空沿用默认")}" ${locked ? "disabled" : ""}>
       </div>
       <div class="model-rule-time">
-        <label class="model-cap"><input type="checkbox" data-rule-window="${ref}" ${window ? "checked" : ""} ${locked ? "disabled" : ""}> 限定生效时段</label>
+        <div class="model-rule-time-head">
+          <label class="model-cap"><input type="checkbox" data-rule-window="${ref}" ${window ? "checked" : ""} ${locked ? "disabled" : ""}> 限定生效时段</label>
+          <div class="model-rule-day-controls">
+            <span class="model-cap">日期范围</span>
+            <select data-rule-day-scope="${ref}" aria-label="规则生效日期范围" ${locked ? "disabled" : ""}>${DAY_SCOPES.map(([id, label]) => `<option value="${id}" ${dayScope === id ? "selected" : ""}>${label}</option>`).join("")}</select>
+            ${dayScope !== "all" ? `<select data-rule-holiday-country="${ref}" aria-label="节假日日历口径" ${locked ? "disabled" : ""}>${HOLIDAY_COUNTRIES.map(([id, label]) => `<option value="${id}" ${holidayCountry === id ? "selected" : ""}>${label}</option>`).join("")}</select>` : ""}
+          </div>
+        </div>
         ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(rule))}">${Array.from({ length: 24 }, (_, hour) =>
           `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
         <div class="model-kwc">
@@ -4273,34 +4633,37 @@ window.CompanionModelsPage = (() => {
           <span class="model-cap">结束</span><input class="model-num" data-rule-end="${ref}" value="${esc(window.end || "")}" maxlength="5" placeholder="18:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">时区</span><input class="model-mo" data-rule-zone="${ref}" value="${esc(window.timezone || "Asia/Shanghai")}" ${locked ? "disabled" : ""}>
         </div>
-        <label class="model-cap"><input type="checkbox" data-rule-workdays="${ref}" ${window.workdays_only === true ? "checked" : ""} ${locked ? "disabled" : ""}> 仅中国大陆工作日（含调休）</label>
-        <p class="model-note">${window.workdays_only === true ? "未覆盖的日期跳过本规则" : esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : ``}
+        <p class="model-note">${dayScope !== "all" ? `${esc(DAY_SCOPE_SHORT[dayScope])}（${holidayCountry === "WEEKEND_ONLY" ? "仅按周六日" : "中国法定节假日与调休"}）` : esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : (dayScope !== "all" ? `<p class="model-note">整天按日期范围生效：${esc(DAY_SCOPE_SHORT[dayScope])}（${holidayCountry === "WEEKEND_ONLY" ? "仅按周六日" : "中国法定节假日与调休"}）</p>` : ``)}
       </div>
       ${Array.isArray(rule.keywords) && rule.keywords.length ? `<div class="model-chips">${rule.keywords.map(word => `<span class="model-kchip">${esc(word)}</span>`).join("")}</div>` : ""}
       <p class="model-rule-src">${esc(info.label)} · ${esc(task.kind)}</p></li>`; }
   function policyTaskOptions(s, picked) { return snapshot(s).map(task => {
     const info = taskName(task.kind), count = ruleOf(s, task.kind).length;
-    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? " · ${count} 条规则" : ""}</option>`;
+    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? ` · ${count} 条规则` : ""}</option>`;
   }).join(""); }
   function keywordPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const rules = ruleOf(s, task.kind), custom = !draft.inherited.replacement_rules;
     const inherited = task.fields.replacement_rules.inherited_value || "[]";
     const savedSource = configSource(task.fields.replacement_rules.source);
+    const activeHit = evaluateActiveRule(s, task);
     return `<article class="model-pol-card"><header class="model-rule-title"><div><h3>关键词替换规则</h3>
-        <p class="model-note">命中时使用目标模型提供方。</p></div>
+        <p class="model-note">命中时使用目标模型提供方；支持结合时段与节假日/调休工作日范围。</p></div>
         <div class="model-rule-actions"><button type="button" class="button small" data-rule-add ${locked ? "disabled" : ""}>+ 新增规则</button></div></header>
-      <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
+      <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index, activeHit)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
       <p class="model-note">已保存规则来自${esc(savedSource)} · 上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条 · ${custom ? "单独设置" : "跟随上级"}</p>
       <details class="model-rule-json"><summary>JSON 源码</summary>
         <textarea rows="7" spellcheck="false" data-model-pol-json ${locked ? "disabled" : ""}>${esc(serializeRules(rules))}</textarea>
         <p class="model-note">失焦后提交；格式错误时保留原值。</p></details></article>`; }
   function peakPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
-    const rules = ruleOf(s, task.kind), windows = rules.filter(rule => !ruleKeywordText(rule) && rule.time_window);
+    const rules = ruleOf(s, task.kind), windows = rules.filter(rule => !ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all"));
     const saved = parseRules(task.fields.replacement_rules.value)
-      .filter(rule => !ruleKeywordText(rule) && rule.time_window && rule.enabled !== false);
+      .filter(rule => !ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all") && rule.enabled !== false);
     const providers = available(s, task), alternative = s.peak.provider;
+    const peakDayScope = DAY_SCOPE_SHORT[s.peak.day_scope] ? s.peak.day_scope : (s.peak.workdaysOnly ? "workdays_only" : "all");
+    const peakHolidayCountry = s.peak.holiday_country === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+    const activeHit = evaluateActiveRule(s, task);
     const extra = providers.some(provider => provider.id === alternative) ? "" : alternative ? `<option value="${esc(alternative)}" selected>${esc(alternative)} · 当前不可用</option>` : "";
     return `<article class="model-pol-card">
       <div class="model-phead"><div class="model-grow"><h3>高价时段替代</h3>
@@ -4310,7 +4673,12 @@ window.CompanionModelsPage = (() => {
       ${s.peak.on ? `<div class="model-pol-body">
         <label class="model-fd"><span class="model-cap">高价时段替代模型提供方 <em>时段内整体改走这里</em></span>
           <select data-peak-provider ${locked ? "disabled" : ""}><option value="">请选择替代模型提供方</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === alternative ? "selected" : ""}>${esc(provider.id)}</option>`).join("")}${extra}</select></label>
-        <label class="model-cap"><input type="checkbox" data-peak-workdays ${s.peak.workdaysOnly ? "checked" : ""} ${locked ? "disabled" : ""}> 仅中国大陆工作日（含调休）</label>
+        <div class="model-fd"><span class="model-cap">日期范围 <em>支持自动识别中国法定节假日与周末调休上班日</em></span>
+          <div class="model-peak-scope-row">
+            <div class="model-seg model-day-scope-seg" role="group" aria-label="高价时段生效日期范围">${[["all", "每天"], ["workdays_only", "仅工作日（含调休）"], ["holidays_only", "仅节假日与周末"]].map(([id, label]) =>
+              `<button type="button" data-peak-day-scope="${id}" aria-pressed="${peakDayScope === id}" class="${peakDayScope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div>
+            ${peakDayScope !== "all" ? `<select class="model-peak-country" data-peak-holiday-country aria-label="节假日日历口径" ${locked ? "disabled" : ""}>${HOLIDAY_COUNTRIES.map(([id, label]) => `<option value="${id}" ${peakHolidayCountry === id ? "selected" : ""}>${label}</option>`).join("")}</select>` : ""}
+          </div></div>
         <div class="model-fd"><span class="model-cap">高价时段 <em>点击格子切换 · 每行一个区间 · 支持跨午夜</em></span>
           <div class="model-band" data-peak-band>${Array.from({ length: 24 }, (_, hour) => {
             const on = peakWindows(s.peak).has(hour);
@@ -4328,9 +4696,9 @@ window.CompanionModelsPage = (() => {
           <span class="model-grow"></span>
           <button type="button" class="button small primary" data-peak-apply ${locked ? "disabled" : ""}>写入这项任务的时段规则</button></div>
         <div class="model-runstat">
-          <div class="rs"><span>当前选择</span><b>${esc(s.peak.windows.replaceAll(String.fromCharCode(10), " · ") || "无")}</b></div>
+          <div class="rs"><span>当前选择</span><b>${esc(s.peak.windows.replaceAll(String.fromCharCode(10), " · ") || "无")} · ${esc(DAY_SCOPE_SHORT[peakDayScope])}</b></div>
           <div class="rs"><span>已配置时段规则</span><b>${windows.length} 条</b></div>
-          <div class="rs"><span>写入行为</span><b>替换本任务原有的纯时段规则</b></div>
+          <div class="rs"><span>当前命中状态</span><b>${activeHit ? `命中 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}` : "当前走默认主路由"}</b></div>
         </div></div>` : ""}
       </article>`; }
   function refusalPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
@@ -4362,6 +4730,15 @@ window.CompanionModelsPage = (() => {
     const scopes = [["plugin", "仅插件调用"], ["conversation", "仅普通对话模型"], ["all", "全部生效"]];
     const panel = s.pm === "peak" ? peakPolicy(s) : s.pm === "refuse" && !coreReply(task) ? refusalPolicy(s) : keywordPolicy(s);
     const status = s.loading || (s.notice && s.notice !== "已读取当前任务配置。") ? notice(s) : "";
+    const activeHit = task ? evaluateActiveRule(s, task) : null;
+    const cal = s.status?.calendar_context || null;
+    const mainRoute = task && draft ? (coreReply(task) ? "AstrBot 当前会话模型" : (providerFor(task, draft) || "未设置")) : "";
+    const liveStatusBar = task ? `<div class="model-policy-live" role="status" aria-live="polite">
+      ${activeHit
+        ? `<span class="model-tag g model-hit-pill" data-active-rule-badge="${esc(task.kind)}">● 当前命中规则：${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}${activeHit.model ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span>`
+        : `<span class="model-tag n model-hit-pill" data-active-rule-badge="${esc(task.kind)}">当前未命中时段规则 · 走默认路由（${esc(mainRoute)}）</span>`}
+      ${cal ? `<span class="model-policy-cal">今日日历：${esc(cal.local_date)} · ${esc(cal.holiday_label)}</span>` : ""}
+    </div>` : "";
     return `<div class="model-subpane model-policy">
       <div class="model-policy-bar">
         <div class="model-seg model-policy-modes" role="group" aria-label="替换策略">${modes.map(([id, label]) =>
@@ -4373,6 +4750,7 @@ window.CompanionModelsPage = (() => {
         ${task ? `<div class="model-pol-actions"><button type="button" class="button primary" data-policy-save="${esc(task.kind)}" ${s.busy || s.loading || s.denied || draft.stale || !dirty(task, draft) ? "disabled" : ""}>保存</button>
           <button type="button" class="button" data-policy-discard="${esc(task.kind)}" ${s.busy || s.loading || draft.pending ? "disabled" : ""}>放弃草稿</button></div>` : ""}
       </div>
+      ${liveStatusBar}
       ${status}
       <div class="model-policy-editor">${task ? panel : '<div class="model-empty">当前没有可用的模型任务。</div>'}</div>
     </div>`; }
@@ -4401,6 +4779,11 @@ window.CompanionModelsPage = (() => {
       try { JSON.parse(t.value || "[]"); } catch { s.bad = true; s.notice = "JSON 解析失败，已保留原有规则。"; render(); return; }
       editRules(s, task.kind, rules => { rules.length = 0; parsed.forEach(rule => rules.push(rule)); }); return; }
     if (t.matches("[data-peak-provider]")) { s.peak.provider = t.value; render(); return; }
+    if (t.matches("[data-peak-holiday-country]")) {
+      s.peak.holiday_country = t.value === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+      s.peak.workdaysOnly = s.peak.day_scope === "workdays_only" && s.peak.holiday_country === "CN";
+      render(); return;
+    }
     if (t.matches("[data-refusal-provider]")) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.fallback = t.value; draft.inherited.fallback = false;
@@ -4424,13 +4807,16 @@ window.CompanionModelsPage = (() => {
       if (event.type === "change") render(); return; }
     const idRef = t.dataset.ruleId, kwRef = t.dataset.ruleKeywords, matchRef = t.dataset.ruleMatch, logicRef = t.dataset.ruleLogic,
       prioRef = t.dataset.rulePriority, provRef = t.dataset.ruleProvider, modelRef = t.dataset.ruleModel,
-      startRef = t.dataset.ruleStart, endRef = t.dataset.ruleEnd, zoneRef = t.dataset.ruleZone;
-    const ref = idRef || kwRef || matchRef || logicRef || prioRef || provRef || modelRef || startRef || endRef || zoneRef;
+      startRef = t.dataset.ruleStart, endRef = t.dataset.ruleEnd, zoneRef = t.dataset.ruleZone,
+      dayScopeRef = t.dataset.ruleDayScope, holidayCountryRef = t.dataset.ruleHolidayCountry;
+    const ref = idRef || kwRef || matchRef || logicRef || prioRef || provRef || modelRef || startRef || endRef || zoneRef || dayScopeRef || holidayCountryRef;
     if (!ref) return;
     const { kind, index } = ruleTarget(ref);
     const name = t.matches("[data-rule-id]") ? "id" : t.matches("[data-rule-keywords]") ? "keywords" : t.matches("[data-rule-match]") ? "match_mode"
       : t.matches("[data-rule-logic]") ? "keyword_logic" : t.matches("[data-rule-priority]") ? "priority" : t.matches("[data-rule-provider]") ? "provider_id"
-      : t.matches("[data-rule-model]") ? "model" : "window";
+      : t.matches("[data-rule-model]") ? "model"
+      : t.matches("[data-rule-day-scope]") ? "day_scope"
+      : t.matches("[data-rule-holiday-country]") ? "holiday_country" : "window";
     const value = name === "keywords" ? keywordChips(t.value) : name === "priority" ? (Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : 0) : t.value;
     /* Free-text fields must not re-render on every keystroke or the caret is lost. */
     const typing = (name === "id" || name === "keywords" || name === "model") && event.type === "input";
@@ -4441,6 +4827,34 @@ window.CompanionModelsPage = (() => {
       draft.values.replacement_rules = serializeRules(rules); draft.inherited.replacement_rules = false; draft.touched = true;
       return; }
     editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
+      if (name === "day_scope") {
+        const nextScope = DAY_SCOPE_SHORT[value] ? value : "all";
+        if (rule.time_window && typeof rule.time_window === "object") {
+          const nextCountry = rule.time_window.holiday_country || "CN";
+          if (nextScope === "all") {
+            delete rule.time_window.day_scope; delete rule.time_window.holiday_country; delete rule.time_window.workdays_only;
+          } else {
+            rule.time_window.day_scope = nextScope;
+            rule.time_window.holiday_country = nextCountry;
+            rule.time_window.workdays_only = nextScope === "workdays_only" && nextCountry === "CN";
+          }
+          delete rule.day_scope; delete rule.holiday_country;
+        } else {
+          if (nextScope === "all") { delete rule.day_scope; delete rule.holiday_country; }
+          else { rule.day_scope = nextScope; rule.holiday_country = rule.holiday_country || "CN"; }
+        }
+        return;
+      }
+      if (name === "holiday_country") {
+        const nextCountry = value === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+        if (rule.time_window && typeof rule.time_window === "object") {
+          rule.time_window.holiday_country = nextCountry;
+          rule.time_window.workdays_only = ruleDayScope(rule) === "workdays_only" && nextCountry === "CN";
+        } else {
+          rule.holiday_country = nextCountry;
+        }
+        return;
+      }
       if (name !== "window") { rulePatch(rule, { [name]: value }); return; }
       if (!rule.time_window || typeof rule.time_window !== "object") rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
       if (t.matches("[data-rule-start]")) rule.time_window.start = value;
@@ -4461,24 +4875,43 @@ window.CompanionModelsPage = (() => {
       s.peak.windows = formatWindows(cells); const first = peakSegments(s.peak.windows)[0];
       s.peak.start = first?.[0] || ""; s.peak.end = first?.[1] || "";
       render(); return; }
-    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; s.peak.workdaysOnly = true; render(); return; }
+    const peakScope = t.closest("[data-peak-day-scope]");
+    if (peakScope) {
+      const nextScope = DAY_SCOPE_SHORT[peakScope.dataset.peakDayScope] ? peakScope.dataset.peakDayScope : "all";
+      s.peak.day_scope = nextScope;
+      s.peak.workdaysOnly = nextScope === "workdays_only" && (s.peak.holiday_country || "CN") === "CN";
+      render(); return;
+    }
+    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; s.peak.workdaysOnly = true; s.peak.day_scope = "workdays_only"; s.peak.holiday_country = "CN"; render(); return; }
     const clear = t.closest("[data-peak-clear]"); if (clear) { s.peak.windows = ""; s.peak.start = ""; s.peak.end = ""; render(); return; }
     const pause = t.closest("[data-peak-pause]"); if (pause) { const task = policyTask(s); if (!task) return;
       editRules(s, task.kind, rules => {
         for (const rule of rules) {
-          if (!ruleKeywordText(rule) && rule.time_window) rule.enabled = false;
+          if (!ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all")) rule.enabled = false;
         }
       }); return; }
     const apply = t.closest("[data-peak-apply]"); if (apply) { const task = policyTask(s); if (!task) return;
       if (s.peak.on && !s.peak.provider) { s.bad = true; s.notice = "先选择时段替代的模型提供方。"; render(); return; }
       const segments = peakSegments(s.peak.windows);
-      if (s.peak.on && !segments.length) { s.bad = true; s.notice = "先设置至少一个有效时段。"; render(); return; }
+      const peakDayScope = DAY_SCOPE_SHORT[s.peak.day_scope] ? s.peak.day_scope : (s.peak.workdaysOnly ? "workdays_only" : "all");
+      const peakHolidayCountry = s.peak.holiday_country === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+      if (s.peak.on && !segments.length && peakDayScope === "all") { s.bad = true; s.notice = "先设置至少一个有效时段，或选择工作日/节假日范围。"; render(); return; }
       editRules(s, task.kind, rules => { for (let index = rules.length - 1; index >= 0; index--)
-        if (!ruleKeywordText(rules[index]) && rules[index].time_window) rules.splice(index, 1);
-        if (s.peak.on) segments.forEach(([start, end]) => rules.push({ ...RULE_SEED,
-          id: "peak-" + start.replace(":", "") + "-" + end.replace(":", ""), provider_id: s.peak.provider,
-          time_window: { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6],
-            workdays_only: s.peak.workdaysOnly } })); }); return; }
+        if (!ruleKeywordText(rules[index]) && (rules[index].time_window || ruleDayScope(rules[index]) !== "all")) rules.splice(index, 1);
+        if (s.peak.on) {
+          if (segments.length) {
+            segments.forEach(([start, end]) => {
+              const tw = { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6],
+                workdays_only: peakDayScope === "workdays_only" && peakHolidayCountry === "CN" };
+              if (peakDayScope !== "all") { tw.day_scope = peakDayScope; tw.holiday_country = peakHolidayCountry; }
+              rules.push({ ...RULE_SEED, id: "peak-" + start.replace(":", "") + "-" + end.replace(":", ""), provider_id: s.peak.provider, time_window: tw });
+            });
+          } else if (peakDayScope !== "all") {
+            rules.push({ ...RULE_SEED, id: "peak-" + peakDayScope, provider_id: s.peak.provider,
+              time_window: { timezone: "Asia/Shanghai", weekdays: [0, 1, 2, 3, 4, 5, 6], day_scope: peakDayScope, holiday_country: peakHolidayCountry,
+                workdays_only: peakDayScope === "workdays_only" && peakHolidayCountry === "CN" } });
+          }
+        } }); return; }
     const scope = t.closest("[data-model-scope]"); if (scope) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.replacement_scope = scope.dataset.modelScope; draft.inherited.replacement_scope = false; draft.touched = true;
@@ -4486,7 +4919,7 @@ window.CompanionModelsPage = (() => {
   function ruleChange(s, event) { const t = event.target;
     if (t.matches("[data-model-pol-task]")) { s.pol = t.value; render(); return; }
     if (t.matches("[data-peak-switch]")) { s.peak.on = t.checked; render(); return; }
-    if (t.matches("[data-peak-workdays]")) { s.peak.workdaysOnly = t.checked; render(); return; }
+    if (t.matches("[data-peak-workdays]")) { s.peak.workdaysOnly = t.checked; s.peak.day_scope = t.checked ? "workdays_only" : "all"; render(); return; }
     if (t.matches("[data-refusal-switch]")) { const task = policyTask(s); const draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading) return;
       draft.values.fallback_on_refusal = t.checked; draft.inherited.fallback_on_refusal = false; draft.touched = true;
@@ -4498,12 +4931,33 @@ window.CompanionModelsPage = (() => {
     if (workdays) { const { kind, index } = ruleTarget(workdays);
       editRules(s, kind, rules => {
         if (!rules[index]?.time_window) return false;
-        rules[index].time_window = { ...rules[index].time_window, workdays_only: t.checked };
+        rules[index].time_window = {
+          ...rules[index].time_window,
+          workdays_only: t.checked,
+          ...(t.checked ? { day_scope: "workdays_only", holiday_country: "CN" } : { day_scope: "all" }),
+        };
       }); return; }
     if (window) { const { kind, index } = ruleTarget(window);
       editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
-        if (t.checked) rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
-        else delete rule.time_window; }); return; }
+        if (t.checked) {
+          const nextTw = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
+          if (rule.day_scope && rule.day_scope !== "all") {
+            nextTw.day_scope = rule.day_scope;
+            nextTw.holiday_country = rule.holiday_country || "CN";
+            nextTw.workdays_only = rule.day_scope === "workdays_only" && nextTw.holiday_country === "CN";
+            delete rule.day_scope; delete rule.holiday_country;
+          }
+          rule.time_window = nextTw;
+        } else {
+          if (rule.time_window?.day_scope && rule.time_window.day_scope !== "all") {
+            rule.day_scope = rule.time_window.day_scope;
+            rule.holiday_country = rule.time_window.holiday_country || "CN";
+          } else if (rule.time_window?.workdays_only === true) {
+            rule.day_scope = "workdays_only";
+            rule.holiday_country = "CN";
+          }
+          delete rule.time_window;
+        } }); return; }
     ruleInput(s, event); }
   function fnPane(s) { const sub = s.sub === "pol" ? replacementPolicy(s) : cfgPane(s);
     return `${semanticBanner()}${topbar(s)}${subtabBar(s)}${sub}`; }
@@ -4977,6 +5431,54 @@ window.CompanionModelsPage = (() => {
       return;
     }
     if (s.tab !== "fn") return;
+    if (s.fbPop) {
+      if (event.key === "Escape") {
+        const prevKey = s.fbPop.key || "";
+        s.fbPop = null;
+        render();
+        if (prevKey) root.querySelector(`[data-fb-pop-open="${prevKey}"]`)?.focus();
+        event.preventDefault?.();
+        return;
+      }
+      if ((event.key === "ArrowDown" || event.key === "ArrowUp")
+          && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        const ctx = fbPopoverContext(s, s.fbPop.key);
+        if (ctx && !ctx.disabled) {
+          const { selectableIds } = fbPopoverSelectable(
+            ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+          );
+          if (selectableIds.length) {
+            const cur = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
+            const delta = event.key === "ArrowDown" ? 1 : -1;
+            s.fbPop.activeIndex = ((cur + delta) % selectableIds.length + selectableIds.length) % selectableIds.length;
+            render();
+            const searchEl = root.querySelector("[data-fb-pop-search]");
+            searchEl?.focus?.();
+            root.querySelector('[data-fb-pop-active="true"]')?.scrollIntoView?.({ block: "nearest" });
+          }
+          event.preventDefault?.();
+          return;
+        }
+      }
+      if (event.key === "Enter" && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        const isActionBtn = Boolean(event.target?.closest?.("[data-fb-pop-close], [data-fallback-chain-action], [data-fb-pop-source]"));
+        if (!isActionBtn) {
+          const ctx = fbPopoverContext(s, s.fbPop.key);
+          if (ctx && !ctx.disabled) {
+            const { selectableIds } = fbPopoverSelectable(
+              ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+            );
+            const idx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
+            const chosenId = selectableIds[idx];
+            if (chosenId) {
+              fallbackChainInput(s, null, "toggle", chosenId, s.fbPop.key);
+              event.preventDefault?.();
+              return;
+            }
+          }
+        }
+      }
+    }
     if (event.key === "Escape") {
       if (s.drawer) { s.drawer = null; render(); event.preventDefault?.(); return; }
       if (s.expanded) { s.expanded = null; render(); event.preventDefault?.(); return; }
@@ -5089,6 +5591,13 @@ window.CompanionModelsPage = (() => {
     if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state), field);
     return true;
   }
+  function handleDocumentClick(event) {
+    const s = state;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    if (root.contains?.(event.target)) return;
+    s.fbPop = null;
+    render();
+  }
   function handlePointerDown(event) {
     if (event.target?.closest?.("button, [data-inspector-close], [data-drawer-close], [data-adv-toggle], .model-mask")) {
       if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
@@ -5150,7 +5659,7 @@ window.CompanionModelsPage = (() => {
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false;
     if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
-    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.loading = false; state.busy = false; state.globalBusy = false; }
     pendingTaskFocus = null;
@@ -5182,9 +5691,9 @@ window.CompanionModelsPage = (() => {
         : "role";
     key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable, derivedLayer]);
     state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: derivedLayer, view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
-      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {},
+      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {}, fbPop: null,
       staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, clearStaleFallback: true,
-      drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00" },
+      drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
         editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
@@ -5206,6 +5715,9 @@ window.CompanionModelsPage = (() => {
     state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
+    state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
+    state.peak.holiday_country ||= "CN";
+    state.fbPop ??= null;
     if (requestedTab) {
       state.tab = requestedTab;
       pricingWorkbench()?.consumePendingTab?.();
@@ -5220,7 +5732,7 @@ window.CompanionModelsPage = (() => {
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
     root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); }
     render();
     loadTabData(state, state.tab); }

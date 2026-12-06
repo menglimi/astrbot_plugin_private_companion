@@ -20,6 +20,8 @@ from companion_v2.conversation.media.understanding import LIMITS as UNDERSTANDIN
 from companion_v2.conversation.media.video.narration import KIND, PROMPT
 from companion_v2.execution.models import TaskError
 
+from ..live_provider_catalog import get_live_provider, list_live_text_providers
+
 from .cache import VisionCache, VisionFlights, build_vision_cache_key
 from .container import inspect_container
 from .gemini_provider import _prepare_generation_config
@@ -53,8 +55,7 @@ def _is_eligible_video_route_provider(provider) -> bool:
 
 def select_native_video_routes(application, native_context, context, event, now):
     """Try V2 primary/fallback routes first, then host Gemini and OpenAI-compat vision routes."""
-    getter = getattr(native_context, "get_provider_by_id", None)
-    if not callable(getter):
+    if native_context is None:
         return ()
     routes = []
     seen = set()
@@ -76,7 +77,7 @@ def select_native_video_routes(application, native_context, context, event, now)
             for idx, item in enumerate(providers or ()):
                 cand_id = item.binding.provider
                 cand_model = model if idx == 0 else item.model
-                include(getter(cand_id), cand_model)
+                include(get_live_provider(native_context, cand_id, kind="text"), cand_model)
         except (TaskError, TypeError, ValueError, AttributeError):
             pass
 
@@ -99,19 +100,17 @@ def select_native_video_routes(application, native_context, context, event, now)
     for provider_id in ids:
         if not isinstance(provider_id, str) or not provider_id:
             continue
-        provider = getter(provider_id)
+        provider = get_live_provider(native_context, provider_id, kind="text")
         if _is_eligible_video_route_provider(provider):
             include(provider, extract_model_name(provider))
 
-    all_providers = getattr(native_context, "get_all_providers", None)
-    if callable(all_providers):
-        discovered = list(all_providers())
-        for provider in discovered:
-            if _is_native_gemini(provider) and not genai_lacks_video_modality(provider):
-                include(provider, extract_model_name(provider))
-        for provider in discovered:
-            if not _is_native_gemini(provider) and _is_eligible_video_route_provider(provider):
-                include(provider, extract_model_name(provider))
+    discovered = list(list_live_text_providers(native_context))
+    for provider in discovered:
+        if _is_native_gemini(provider) and not genai_lacks_video_modality(provider):
+            include(provider, extract_model_name(provider))
+    for provider in discovered:
+        if not _is_native_gemini(provider) and _is_eligible_video_route_provider(provider):
+            include(provider, extract_model_name(provider))
     return tuple(routes)
 
 

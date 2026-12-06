@@ -10,6 +10,7 @@ from companion_v2.agenda.weather_material import MAX_AGE, planning_weather_mater
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.proactive.external_materials import WeatherSnapshot
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
@@ -35,11 +36,13 @@ class WeatherContactEvents:
         self.contacts, self.role_state, self.port = contacts, role_state, port
         self.runtime = contacts.runtime
         self.retry_at = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def _max_age(self, context, at):
         """The window this window's planning settings currently allow."""
@@ -117,8 +120,16 @@ class WeatherContactEvents:
         opportunity, _, location = current
         try:
             snapshot = await asyncio.wait_for(self.port.fetch(location), timeout=6)
-        except Exception:
-            self.retry_at[context.key] = self.contacts.tasks.now() + RETRY
+        except Exception as error:
+            now = self.contacts.tasks.now()
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                now,
+                code=getattr(error, "code", type(error).__name__),
+                task_kind="proactive.weather_events",
+                signature=digest(location),
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         at = self.contacts.tasks.now()
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
@@ -128,12 +139,20 @@ class WeatherContactEvents:
         max_age = self._max_age(context, at)
         material = planning_weather_material(snapshot, location, at, max_age=max_age)
         if material is None:
-            self.retry_at[context.key] = at + RETRY
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                at,
+                code="weather_observation_invalid",
+                task_kind="proactive.weather_events",
+                signature=digest(location),
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         source = self._project(context, opportunity, slot, material, at, max_age)
         if source is None:
             return None
         self.retry_at.pop(context.key, None)
+        self._retry_backoff.record_success(context.key)
         marker = {"slot": slot, "source": json.loads(encode(source))}
         thought = Thought("weather-checkin-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
             "角色所在地有一条新鲜的当前天气观测。只有与原对话自然相关时才简短提及，也可以跳过。",

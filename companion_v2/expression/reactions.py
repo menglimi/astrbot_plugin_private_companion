@@ -745,6 +745,9 @@ class ReactionLibrary:
         provider_id = str(cfg.get("vision_review_provider") or cfg.get("analysis_provider") or "").strip()
         fallback_id = str(cfg.get("vision_review_fallback_provider") or "").strip()
         timeout_seconds = cfg.get("vision_review_timeout_seconds", cfg["timeout_seconds"])
+        circuit_key = provider_id or fallback_id or "<default>"
+        if hasattr(self.service, "provider_circuit_open") and self.service.provider_circuit_open("reaction_review", circuit_key):
+            return {"state": "unavailable", "code": "reaction_review_circuit_open"}
         try:
             urls = self.visual_urls(item)
             value = await self._call_analyze(
@@ -760,9 +763,13 @@ class ReactionLibrary:
             if not isinstance(value, dict) or type(value.get("fit")) is not bool:
                 raise ValueError("invalid visual review")
             self._vision_review_consecutive_timeouts = 0
+            if hasattr(self.service, "record_provider_success"):
+                self.service.record_provider_success("reaction_review", circuit_key)
             return {"state": "passed" if value["fit"] else "rejected",
                     "reason": str(value.get("reason", ""))[:300]}
         except Exception as exc:
+            if hasattr(self.service, "record_provider_failure"):
+                self.service.record_provider_failure("reaction_review", circuit_key, exc)
             if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
                 self._vision_review_consecutive_timeouts += 1
                 if self._vision_review_consecutive_timeouts >= VISION_REVIEW_TIMEOUT_WARN_THRESHOLD:

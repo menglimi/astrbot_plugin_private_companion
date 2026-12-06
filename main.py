@@ -2290,29 +2290,19 @@ class PrivateCompanionV2StagingPlugin(Star):
         native = getattr(self.staging, "context", None)
         if native is None:
             return
-        getter = getattr(native, "get_provider_by_id", None)
         all_providers = getattr(native, "get_all_providers", None)
         config_getter = getattr(native, "get_config", None)
-        if not all(callable(method) for method in (getter, all_providers, config_getter)):
+        if not all(callable(method) for method in (all_providers, config_getter)):
             return
-        try:
-            from astrbot.core.astr_main_agent import _provider_supports_modality
-        except ModuleNotFoundError as error:
-            if error.name != "astrbot.core.astr_main_agent":
-                raise
-
-            def _provider_supports_modality(provider, modality):
-                config = getattr(provider, "provider_config", None)
-                modalities = config.get("modalities") if isinstance(config, Mapping) else None
-                return not modalities or isinstance(modalities, list) and modality in modalities
+        from astrbot_host.live_provider_catalog import get_live_provider, provider_supports_modality
 
         selected = event.get_extra("selected_provider")
-        current = getter(selected) if isinstance(selected, str) and selected else None
+        current = get_live_provider(native, selected, kind="text") if isinstance(selected, str) and selected else None
         if current is None:
             resolver = getattr(native, "get_using_provider_async", None)
             if callable(resolver):
                 current = await resolver(umo=getattr(event, "unified_msg_origin", None))
-        if current is not None and _provider_supports_modality(current, "image"):
+        if current is not None and provider_supports_modality(current, "image"):
             return
         host_config = config_getter(umo=getattr(event, "unified_msg_origin", None))
         provider_settings = host_config.get("provider_settings", {})
@@ -2323,8 +2313,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         candidate_ids = (preferred, *(fallbacks if isinstance(fallbacks, (list, tuple)) else ()))
         loaded = all_providers()
         for provider_id in candidate_ids:
-            candidate = getter(provider_id) if isinstance(provider_id, str) and provider_id else None
-            if candidate is not None and candidate in loaded and _provider_supports_modality(candidate, "image"):
+            candidate = (get_live_provider(native, provider_id, kind="text")
+                         if isinstance(provider_id, str) and provider_id else None)
+            if candidate is not None and candidate in loaded and provider_supports_modality(candidate, "image"):
                 event.set_extra("selected_provider", provider_id)
                 logger.info("[CompanionV2] 本轮视频切换到视觉模型 event_ref=%s provider=%s",
                             prepared.get("event_ref"), provider_id)

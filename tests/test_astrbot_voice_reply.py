@@ -306,13 +306,14 @@ class NativeVoiceProviderTests(unittest.IsolatedAsyncioTestCase):
         with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=str(self.root)):
             result = await native.render(task_context, " hello ")
             explicit = await native.render(task_context, "world", provider_id="tts-a")
-            missing = await native.render(task_context, "no", provider_id="missing")
+            fallback_on_missing = await native.render(task_context, "fallback-ok", provider_id="missing")
         self.assertEqual(result, explicit)
+        self.assertEqual(result, fallback_on_missing)
         self.assertEqual(base64.b64decode(result["data"]["file"].removeprefix("base64://")), self.audio.read_bytes())
-        self.assertIsNone(missing)
         self.assertEqual(selected[0], "qq-main:FriendMessage:200")
-        self.assertEqual([call[0] for call in selected[1:]], ["hello", "world"])
-        self.assertTrue(all(call[1] != main_thread for call in selected[1:]))
+        text_calls = [call for call in selected if isinstance(call, tuple)]
+        self.assertEqual([call[0] for call in text_calls], ["hello", "world", "fallback-ok"])
+        self.assertTrue(all(call[1] != main_thread for call in text_calls))
 
     async def test_wrong_provider_type_timeout_and_outside_temp_fall_back(self):
         task_context = NS(scope=NS(kind=NS(value="private"), platform="qq-main", session_id="200"))
