@@ -62,32 +62,32 @@ _IMAGE_RULE_ENGLISH = re.compile(
 )
 _IMAGE_RULE_DIRECT = re.compile(
     r"(?:^|[，。！？!?；;\s])(?:我)?(?:给我|帮我|请|麻烦|可以|能不能|能|想|要)?\s*"
-    r"(?:画|绘制|拍|生成|做|来|发|整|搞)(?:一|个|张|只|幅|下|些|点)?"
-    r"|来(?:张|一张|幅)|生成(?:一|个|张|只|幅)"
+    r"(?:画|绘制)(?:一|个|张|只|幅|下)?"
+    rf"|来(?:张|一张|幅)\s*{_IMAGE_RULE_NOUNS}"
+    rf"|生成(?:一|个|张|只|幅)\s*{_IMAGE_RULE_NOUNS}"
     r"|(?:生图|画图|改图|修图|出图|做图|合照)"
     r"|(?:想看|看看|让我看|给我看|看下|看一下).{0,12}"
-    r"(?:自拍|照片|图片|头像|穿搭|样子|你)"
+    r"(?:自拍|照片|图片|头像|穿搭)"
     r"|(?:自拍|照片|头像|穿搭)(?:呢|吗|看看|发来|给我)",
     re.IGNORECASE,
 )
 _IMAGE_RULE_FOLLOWUP = re.compile(
     r"(?:再来一张|再画|继续画|重画|重新生成|再试试|再试一下|重试|"
     r"换个(?:姿势|背景|风格|衣服)|换一套衣服|"
-    r"刚才那张|上一张|改成|修一下|去掉|加上|"
-    r"(?:^|[，。！？!?；;\s])(?:继续|接着|再来|还要|想看|看看|当然|好啊|好呀|可以)"
-    r"(?:$|[，。！？!?；;\s]))",
+    r"刚才那张|上一张)",
     re.IGNORECASE,
 )
 
 
-def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None):
+def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None, explicit_only=False):
     """Return whether a rule-mode turn should get the direct-call hint.
 
     When a Laya ``TurnIntentBundle`` evaluated ``media_request``, trust it
-    authoritatively so bare confirmations ("继续", "好啊", "可以", "给我发一下")
+    authoritatively so bare confirmations ("继续", "好啊", "可以", "帮我做一下")
     never false-positive as image requests. When the bundle is absent (Laya
-    disabled / ``rules_only`` / failed), fall back seamlessly to the offline
-    bounded regex prefilter.
+    disabled / ``rules_only`` / failed), fall back to bounded offline rules;
+    when ``explicit_only`` is True (for example group silent-override checks),
+    require an explicit image/photo/drawing noun or attached image.
     """
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
@@ -99,7 +99,7 @@ def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None):
     if (_IMAGE_RULE_PATTERN.search(text) or _IMAGE_RULE_DIRECT.search(text)
             or _IMAGE_RULE_ENGLISH.search(text)):
         return True
-    if _IMAGE_RULE_FOLLOWUP.search(text):
+    if not explicit_only and _IMAGE_RULE_FOLLOWUP.search(text):
         return True
     return bool(has_images and re.search(r"(?:改|修|换|去掉|去除|添加|加上|调整)", text))
 

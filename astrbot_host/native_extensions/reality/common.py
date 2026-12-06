@@ -50,7 +50,7 @@ _CAMERA_CONFIG_DEFAULTS: dict[str, Any] = {'enabled': False, 'index': 0, 'min_in
 _CAMERA_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {'index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}
 _LEGACY_CAMERA_CONFIG_KEYS: dict[str, str] = {'enabled': 'camera_enabled', 'index': 'camera_index', 'min_interval_seconds': 'camera_min_interval_seconds', 'capture_timeout_seconds': 'camera_capture_timeout_seconds', 'analysis_timeout_seconds': 'camera_analysis_timeout_seconds', 'proactive_curiosity_enabled': 'camera_proactive_curiosity_enabled', 'proactive_min_tier': 'camera_proactive_min_tier', 'proactive_max_daily': 'camera_proactive_max_daily', 'proactive_cooldown_minutes': 'camera_proactive_cooldown_minutes'}
 _AUDIO_CONFIG_DEFAULTS: dict[str, Any] = {'default_playback_volume': 35}
-_V2_PERCEPTION_FIELDS: dict[str, dict[str, Any]] = {'global': {'enabled': bool, 'vision_provider_id': 160, 'timezone': 80}, 'camera': {'camera_enabled': bool, 'camera_index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_curiosity_enabled': bool, 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}, 'mobile': {'enabled': bool, 'host': 120, 'port': (1, 65535), 'public_base_url': 300, 'allowed_user_id': 120, 'session_ttl_hours': (1, 720), 'location_ttl_seconds': (60, 86400), 'amap_reverse_geocode_enabled': bool, 'amap_api_key': 240, 'amap_cache_ttl_seconds': (60, 604800), 'amap_request_timeout_seconds': (1, 20), 'telemetry_enabled': bool, 'telemetry_ttl_seconds': (60, 604800), 'activity_enabled': bool, 'activity_ttl_seconds': (60, 86400), 'screen_upload_enabled': bool, 'pairing_token': 240}, 'health': {'enabled': bool, 'ttl_seconds': (60, 604800)}}
+_V2_PERCEPTION_FIELDS: dict[str, dict[str, Any]] = {'global': {'enabled': bool, 'vision_provider_id': 160, 'timezone': 80}, 'camera': {'camera_enabled': bool, 'camera_index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_curiosity_enabled': bool, 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}, 'mobile': {'enabled': bool, 'host': 120, 'port': (1, 65535), 'public_base_url': 300, 'allowed_user_id': 120, 'session_ttl_hours': (1, 720), 'location_ttl_seconds': (60, 86400), 'allow_prompt_coordinates': bool, 'amap_reverse_geocode_enabled': bool, 'amap_api_key': 240, 'amap_cache_ttl_seconds': (60, 604800), 'amap_request_timeout_seconds': (1, 20), 'telemetry_enabled': bool, 'telemetry_ttl_seconds': (60, 604800), 'activity_enabled': bool, 'activity_ttl_seconds': (60, 86400), 'screen_upload_enabled': bool, 'pairing_token': 240}, 'health': {'enabled': bool, 'ttl_seconds': (60, 604800)}}
 
 def _reality_touch_tool_name(tool: Any) -> str:
     return _single_line(getattr(tool, 'name', ''), 80)
@@ -240,8 +240,8 @@ class RealityExtensionAPI:
         user = self._plugin._user(user_id)
         await self._plugin._test_wakeup_alarm(user)
 
-    def mobile_context(self, user_id: str='') -> dict[str, Any]:
-        return self._plugin.mobile_context(user_id)
+    def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
+        return self._plugin.mobile_context(user_id, precise_location=precise_location)
 
     def wakeup_snapshot(self, user_id: str='') -> dict[str, Any]:
         """Return only the wake session state; never message bodies or feedback text."""

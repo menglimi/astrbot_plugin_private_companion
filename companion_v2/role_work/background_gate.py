@@ -38,6 +38,7 @@ from companion_v2.conversation.foreground import (
     PromptRequest,
     SealedForegroundContext,
 )
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, encode
 from companion_v2.model_gateway.models import ModelEnvelope
 
@@ -62,31 +63,37 @@ JEV_STATE_DELTA_TIMEOUT_SECONDS = 3.0
 LLM_STATE_DELTA_TIMEOUT_SECONDS = 12.0
 LLM_STATE_DELTA_MAX_OUTPUT_TOKENS = 64
 
-# Explicit life-stage, physical, sleep, illness, schedule, location, and strong mood
-# transitions that MUST ALWAYS trigger state maintenance immediately (never blocked).
-STATE_TRANSITION_RE = re.compile(
-    r"(?:"
+# Concrete objective routine, location, sleep, physical, and schedule transitions
+# that MUST ALWAYS trigger state maintenance even in a playful tone.
+_CONCRETE_STATE_TRANSITION_PATTERN = (
     # Core activity / location / daily routine transitions
     r"起床|醒来|刚醒|刚起|出门|到家|回来|回屋|回家|吃完|吃好|喝完|洗完|洗好|"
-    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗澡|洗漱|"
+    r"晾完|晒完|做完|写完|忙完|下班|放学|下课|散完步|睡下|去睡|躺下|准备睡|去洗(?:个)?澡|洗漱|"
     r"出发|到了|上班|开会|加班|出差|去医院|在路上|搬家|"
     # Explicit sleep / fatigue transitions
     r"熬夜|通宵|失眠|睡着|睡醒|午睡|补觉|犯困|好困|困了|困死|累瘫|好累|累死了|精疲力竭|疲惫|"
     # Explicit illness / physical discomfort / hunger transitions
     r"发烧|感冒|头疼|头痛|肚子疼|胃疼|不舒服|生病|难受|痛经|好饿|饿了|饿死|吃饱|吃撑|吃药|看病|拉肚子|咳嗽|过敏|呕吐|发冷|发炎|"
     # Explicit schedule / busyness shifts
-    r"改期|取消|推迟|提前|计划有变|临时有事|没空|很忙|忙死了|闲下来|有空了|请假|"
-    # Explicit strong mood shifts
+    r"改期|取消|推迟|提前|计划有变|临时有事|没空|很忙|忙死了|闲下来|有空了|请假"
+)
+# Expressive mood shifts (suppressed when Laya identifies playful banter such as "笑死气死了").
+_MOOD_STATE_TRANSITION_PATTERN = (
     r"生气|难过|委屈|哭了|崩溃|崩了|焦虑|紧张|害怕|开心死了|气死了|烦死了|心情不好|心情很好|低落|吵架|受委屈"
-    r")"
+)
+CONCRETE_STATE_TRANSITION_RE = re.compile(r"(?:" + _CONCRETE_STATE_TRANSITION_PATTERN + r")")
+STATE_TRANSITION_RE = re.compile(
+    r"(?:" + _CONCRETE_STATE_TRANSITION_PATTERN + r"|" + _MOOD_STATE_TRANSITION_PATTERN + r")"
 )
 
-# Broader short state clues: any message containing these is NEVER treated as trivial phatic.
+# Multi-character physical, routine, location, and mood clues (no noisy single-character
+# tokens like 冷/热/烧/气/忙 that false-trigger on everyday nouns such as 热搜, 冷笑话, 烧烤).
 STATE_CLUE_RE = re.compile(
     r"(?:"
-    r"累|困|饿|饱|疼|痛|病|烧|冷|热|忙|闲|烦|气|哭|开心|高兴|难过|伤心|郁闷|焦虑|紧张|害怕|担心|感动|兴奋|无聊|委屈|生气|疲惫|清醒|"
+    r"好累|好困|好饿|好冷|好热|有点冷|有点热|很冷|很热|有点累|有点困|有点饿|生病|"
+    r"开心|高兴|难过|伤心|郁闷|焦虑|紧张|害怕|担心|感动|兴奋|无聊|委屈|生气|疲惫|清醒|"
     r"睡觉|睡了|晚安|早饭|午饭|晚饭|夜宵|吃饭|喝水|喝酒|喝茶|咖啡|洗澡|上班|下班|开会|加班|请假|约会|日程|计划|安排|行程|"
-    r"出门|回家|在家|公司|学校|医院|外面|下雨|下雪|晴天|天气|大姨妈|经期|姨妈|感冒|发烧|吃药|失眠|熬夜"
+    r"出门|回家|在家|公司|学校|医院|外面|下雨|下雪|大姨妈|经期|姨妈|感冒|发烧|吃药|失眠|熬夜"
     r")"
 )
 
@@ -607,32 +614,73 @@ async def evaluate_state_maintenance_gate(
     at: Any,
     dialogue_slice: Sequence[dict[str, Any]],
     previous: dict[str, Any] | None = None,
+    state_delta: Mapping[str, Any] | None = None,
+    turn_intent_bundle: Any = None,
 ) -> BackgroundGateDecision:
-    """Evaluate Tier 1 + optional Tier 2 pre-gate before a full `role.state.maintain` LLM round.
+    """Evaluate semantic-first pre-gate before a full `role.state.maintain` LLM round.
 
-    Safety invariants:
-    - Empty dialogue slice -> pass through (never blocks non-dialogue triggers).
-    - Explicit state transitions in any turn -> ALWAYS run immediately (never blocked).
-    - All-phatic dialogue slice -> skip at 0ms under every engine mode.
-    - Tier 2 (`auto_jev` / `llm`) fails open on unavailability, timeout, or parse errors.
+    Priority order:
+    1. Empty dialogue slice -> pass through (never blocks non-dialogue triggers).
+    2. Prepared `<pc_meta>` / lease `state_delta["needs_maintain"]` boolean ->
+       strictly authoritative before any regex scan.
+    3. Prepared Laya `turn_intent_bundle` emotional/distress signals -> run.
+    4. All-phatic dialogue slice (without explicit transitions) -> skip at 0ms.
+    5. Available async Laya JEV (`auto_jev`) or routed light LLM (`llm`)
+       `state_delta_present` verdict -> strictly precedes `STATE_TRANSITION_RE`.
+    6. Offline regex fallback (`STATE_TRANSITION_RE`) only when Laya / LLM is
+       unavailable, failed, or configured as `rules_only`.
     """
     resolved_engine = normalize_gate_engine(engine)
     if not dialogue_slice:
         return BackgroundGateDecision(True, resolved_engine, "tier1", "no_dialogue_slice")
-    if dialogue_slice_has_explicit_transition(dialogue_slice):
-        return BackgroundGateDecision(True, resolved_engine, "tier1", "explicit_state_transition")
-    if dialogue_slice_is_all_phatic(dialogue_slice):
+
+    if isinstance(state_delta, Mapping):
+        needs = state_delta.get("needs_maintain")
+        if type(needs) is bool:
+            if not needs:
+                return BackgroundGateDecision(
+                    False, resolved_engine, "trailing_meta", "state_delta_false", choice="no",
+                )
+            return BackgroundGateDecision(
+                True, resolved_engine, "trailing_meta", "state_delta_true", choice="yes",
+            )
+
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        if (bundle.has_head("turn_posture") and bundle.turn_posture in {"distressed", "hostile"}) or (
+            bundle.has_head("turn_tone") and bundle.turn_tone in {"stressed", "upset"}
+        ):
+            return BackgroundGateDecision(
+                True, resolved_engine, "laya_bundle", "laya_bundle_state_signal", choice="yes",
+            )
+
+    if dialogue_slice_is_all_phatic(dialogue_slice) and not dialogue_slice_has_explicit_transition(dialogue_slice):
         return BackgroundGateDecision(False, resolved_engine, "tier1", "background_gate_phatic_only", choice="no")
-    if resolved_engine == BACKGROUND_GATE_ENGINE_RULES_ONLY:
-        return BackgroundGateDecision(True, resolved_engine, "tier1", "rules_only_pass")
+
     if resolved_engine == BACKGROUND_GATE_ENGINE_AUTO_JEV:
-        return await _run_jev_state_delta_gate(
+        decision = await _run_jev_state_delta_gate(
             app, context, request_id=request_id, dialogue_slice=dialogue_slice, previous=previous,
         )
-    return await _run_routed_llm_state_delta_gate(
-        gateway, context, task_kind=task_kind, request_id=request_id, at=at,
-        dialogue_slice=dialogue_slice, previous=previous,
-    )
+        if decision.tier == "tier2_jev":
+            return decision
+        if dialogue_slice_has_explicit_transition(dialogue_slice):
+            return BackgroundGateDecision(True, resolved_engine, "tier1", "explicit_state_transition")
+        return decision
+
+    if resolved_engine == BACKGROUND_GATE_ENGINE_LLM:
+        decision = await _run_routed_llm_state_delta_gate(
+            gateway, context, task_kind=task_kind, request_id=request_id, at=at,
+            dialogue_slice=dialogue_slice, previous=previous,
+        )
+        if decision.tier == "tier2_llm":
+            return decision
+        if dialogue_slice_has_explicit_transition(dialogue_slice):
+            return BackgroundGateDecision(True, resolved_engine, "tier1", "explicit_state_transition")
+        return decision
+
+    if dialogue_slice_has_explicit_transition(dialogue_slice):
+        return BackgroundGateDecision(True, resolved_engine, "tier1", "explicit_state_transition")
+    return BackgroundGateDecision(True, resolved_engine, "tier1", "rules_only_pass")
 
 
 @dataclass(frozen=True)
@@ -654,6 +702,8 @@ def evaluate_state_maintain_gate(
     *,
     text: str = "",
     state_delta: Mapping[str, Any] | None = None,
+    laya_state_delta: str | None = None,
+    turn_intent_bundle: Any = None,
     force: bool = False,
     include_clues: bool = True,
 ) -> StateMaintainGateDecision:
@@ -663,8 +713,11 @@ def evaluate_state_maintain_gate(
     1. ``force=True`` -> run immediately.
     2. Authoritative ``state_delta["needs_maintain"]`` boolean from trailing
        ``<pc_meta>`` -> strictly trusted over any regex clue/transition match.
-    3. Fallback regex scan (``STATE_TRANSITION_RE``, then optional ``STATE_CLUE_RE``)
-       only when ``state_delta`` did not provide a boolean ``needs_maintain``.
+    3. Available Laya semantic signals (``laya_state_delta`` ``"yes"``/``"no"``
+       or ``turn_intent_bundle`` posture/tone) -> evaluated BEFORE
+       ``STATE_TRANSITION_RE``.
+    4. Fallback regex scan (``STATE_TRANSITION_RE``, then optional tightened
+       ``STATE_CLUE_RE``) only when semantic signals are absent.
     """
     if force:
         return StateMaintainGateDecision(True, "force", "force")
@@ -688,11 +741,37 @@ def evaluate_state_maintain_gate(
                 activity=activity,
             )
 
+    if isinstance(laya_state_delta, str):
+        normalized_delta = laya_state_delta.strip().lower()
+        if normalized_delta == "no":
+            return StateMaintainGateDecision(False, "laya_state_delta_no", "laya_state_delta")
+        if normalized_delta == "yes":
+            return StateMaintainGateDecision(True, "laya_state_delta_yes", "laya_state_delta")
+
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    is_playful = False
+    if bundle is not None and bundle.is_laya_bundle:
+        has_posture = bundle.has_head("turn_posture")
+        has_tone = bundle.has_head("turn_tone")
+        if (has_posture and bundle.turn_posture in {"distressed", "hostile"}) or (
+            has_tone and bundle.turn_tone in {"stressed", "upset"}
+        ):
+            return StateMaintainGateDecision(True, "laya_turn_posture_signal", "laya_bundle")
+        if has_posture and bundle.turn_posture == "playful":
+            is_playful = True
+
     if isinstance(text, str) and text.strip():
+        if CONCRETE_STATE_TRANSITION_RE.search(text):
+            return StateMaintainGateDecision(True, "state_transition_re", "heuristic")
+        if is_playful:
+            return StateMaintainGateDecision(False, "laya_turn_posture_playful", "laya_bundle")
         if has_explicit_state_transition(text):
             return StateMaintainGateDecision(True, "state_transition_re", "heuristic")
         if include_clues and has_state_clue(text):
             return StateMaintainGateDecision(True, "state_clue_re", "heuristic")
+
+    if is_playful:
+        return StateMaintainGateDecision(False, "laya_turn_posture_playful", "laya_bundle")
 
     return StateMaintainGateDecision(False, "no_signal", "heuristic")
 
@@ -701,6 +780,8 @@ def should_run_state_maintain(
     *,
     text: str = "",
     state_delta: Mapping[str, Any] | None = None,
+    laya_state_delta: str | None = None,
+    turn_intent_bundle: Any = None,
     force: bool = False,
     include_clues: bool = True,
 ) -> bool:
@@ -708,6 +789,8 @@ def should_run_state_maintain(
     return evaluate_state_maintain_gate(
         text=text,
         state_delta=state_delta,
+        laya_state_delta=laya_state_delta,
+        turn_intent_bundle=turn_intent_bundle,
         force=force,
         include_clues=include_clues,
     ).should_run

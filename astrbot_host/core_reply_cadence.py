@@ -41,10 +41,12 @@ from companion_v2.conversation.passive_cadence import (
     visible_text,
 )
 from companion_v2.conversation.reply_settings import GROUP as REPLY_SETTINGS_GROUP
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, digest, require, stamp
 from companion_v2.model_gateway.models import ModelEnvelope
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .turn_intent_router import get_event_turn_intent_bundle
 
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,37 @@ _ROUTED_LLM_TASK_LABELS = {
     "proactive.judge": "主动联系复核",
     "conversation.reply": "对话回复",
 }
+
+
+def _posture_from_turn_intent_bundle(event: Any, prepared: Any, *, signals: Any) -> str | None:
+    """Map an already-computed ``TurnIntentBundle.turn_posture`` with 0 extra LLM/JEV calls."""
+    raw_bundle = None
+    if isinstance(prepared, Mapping):
+        raw_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    bundle = coerce_turn_intent_bundle(raw_bundle)
+    if bundle is None or not bundle.is_laya_bundle:
+        bundle = get_event_turn_intent_bundle(event)
+    if bundle is None or not bundle.is_laya_bundle or not bundle.has_head("turn_posture"):
+        return None
+    turn_posture = bundle.turn_posture
+    help_request = bundle.has_head("group_mood") and bundle.group_mood == "help_request"
+    if turn_posture == "distressed":
+        return "emotional_comfort"
+    if turn_posture == "hostile":
+        return "emotional_comfort"
+    if turn_posture == "serious":
+        if help_request or getattr(signals, "looks_practical_by_rules", False):
+            return "practical_task"
+        if bundle.has_head("turn_tone") and bundle.turn_tone in {"stressed", "upset"}:
+            return "emotional_comfort"
+        return "practical_task"
+    if turn_posture in {"casual", "playful"}:
+        if help_request or getattr(signals, "looks_practical_by_rules", False):
+            return "practical_task"
+        if turn_posture == "casual" and getattr(signals, "current_user_chars", 999) <= 4:
+            return "brief_ack"
+        return "casual_banter"
+    return None
 
 
 def _elapsed_ms(started: float) -> int:
@@ -612,7 +645,12 @@ async def prepare_core_reply_passive_cadence(
     posture: str | None = None
     engine_used = "rules_only"
     routed_task_kind = ""
-    if settings.engine == "auto_jev":
+    if settings.engine in ("auto_jev", "llm"):
+        bundled_posture = _posture_from_turn_intent_bundle(event, prepared, signals=signals)
+        if bundled_posture is not None:
+            posture = bundled_posture
+            engine_used = "laya_bundle"
+    if posture is None and settings.engine == "auto_jev":
         posture = await _classify_posture_via_jev(
             application,
             context,
@@ -623,7 +661,7 @@ async def prepare_core_reply_passive_cadence(
             timeout_seconds=jev_timeout_seconds,
         )
         engine_used = "jev" if posture is not None else "rules_fallback"
-    elif settings.engine == "llm":
+    elif posture is None and settings.engine == "llm":
         posture, routed_task_kind = await _classify_posture_via_routed_llm(
             application,
             context,

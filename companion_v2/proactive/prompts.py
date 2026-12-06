@@ -715,25 +715,35 @@ def _recent_timing(dialogue, history, last_reply, now, *, timezone_name=None):
 def extract_proactive_media_hints(data):
     """Extract optional structured media-worthiness hints from proactive contact JSON."""
     if not isinstance(data, dict):
-        return {"visual_scene_worthy": None, "image_subject_mode": None, "voice_worthy": None}
-    visual = data.get("visual_scene_worthy") if type(data.get("visual_scene_worthy")) is bool else None
+        return {
+            "visual_worthy": None,
+            "visual_scene_worthy": None,
+            "image_subject_mode": None,
+            "voice_worthy": None,
+        }
+    raw_visual = data.get("visual_worthy") if type(data.get("visual_worthy")) is bool else None
+    raw_scene_visual = data.get("visual_scene_worthy") if type(data.get("visual_scene_worthy")) is bool else None
+    visual = raw_visual if raw_visual is not None else raw_scene_visual
     mode = data.get("image_subject_mode")
     subject_mode = mode if type(mode) is str and mode in PROACTIVE_IMAGE_SUBJECT_MODES else None
     voice = data.get("voice_worthy") if type(data.get("voice_worthy")) is bool else None
     return {
+        "visual_worthy": visual,
         "visual_scene_worthy": visual,
         "image_subject_mode": subject_mode,
         "voice_worthy": voice,
     }
 
 
-def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_scene_worthy=None):
+def is_proactive_visual_scene_worthy(body, image_prompt=None, *, visual_worthy=None, visual_scene_worthy=None):
     """Decide whether a proactive message merits an accompanying generated image.
 
-    Structured ``visual_scene_worthy`` authored in the proactive writer JSON is
-    strictly authoritative; heuristic scene regexes only run as a fallback when
-    the structured boolean is omitted.
+    Structured ``visual_worthy`` (or ``visual_scene_worthy``) authored in the
+    proactive writer JSON is strictly authoritative; heuristic scene regexes
+    only run as a compact safe fallback when the structured boolean is omitted.
     """
+    if type(visual_worthy) is bool:
+        return visual_worthy
     if type(visual_scene_worthy) is bool:
         return visual_scene_worthy
     if isinstance(image_prompt, str) and image_prompt.strip():
@@ -747,7 +757,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
     data = json.loads(text)
     allowed = {
         "decision", "text", "reaction_intent", "image_prompt", "voice_intent", "voice_text", "poke_intent",
-        "visual_scene_worthy", "image_subject_mode", "voice_worthy",
+        "visual_worthy", "visual_scene_worthy", "image_subject_mode", "voice_worthy",
     }
     allowed.update(("decision_confidence", "skip_reason"))
     if official_alert is not None:
@@ -762,7 +772,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
             or ("skip_reason" in data and (data["decision"] != "skip"
                 or type(data["skip_reason"]) is not str or data["skip_reason"] not in SKIP_REASONS))
             or any(type(data[name]) is not bool
-                   for name in ("voice_intent", "poke_intent", "visual_scene_worthy", "voice_worthy")
+                   for name in ("voice_intent", "poke_intent", "visual_worthy", "visual_scene_worthy", "voice_worthy")
                    if name in data)
             or ("image_subject_mode" in data and (
                 type(data["image_subject_mode"]) is not str
@@ -775,7 +785,7 @@ def contact_output(text, *, official_alert=None, require_confidence=False):
         raise ValueError("contact output must use its explicit decision and bounded text contract")
     if data["decision"] == "skip":
         if (data["text"] or data.get("reaction_intent") or "voice_intent" in data or "voice_text" in data
-                or "poke_intent" in data or "visual_scene_worthy" in data
+                or "poke_intent" in data or "visual_worthy" in data or "visual_scene_worthy" in data
                 or "image_subject_mode" in data or "voice_worthy" in data):
             raise ValueError("skipped contact must not contain a delivery body")
         return None, None

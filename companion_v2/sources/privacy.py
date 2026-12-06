@@ -45,6 +45,29 @@ _URL_QUERY_SECRET = re.compile(
 _ASSIGN = re.compile(
     r"""(?P<prefix>["']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key|token|密码|口令|验证码|令牌|密钥|秘钥)["']?\s*(?:[:：=]|是|为)\s*)"""
     r"""(?P<value>"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[^\s,;，。；&"'{}\[\]\r\n]+)""", re.I)
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CREDENTIAL_VALUE_RE = re.compile(r"^[A-Za-z0-9._~+/!@#$%^&*=-]{4,}$")
+_PLAIN_NUMBER_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_ASSIGN_STRICT = re.compile(
+    r"""(?P<prefix>(?:[\"'](?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)[\"']|(?<![A-Za-z0-9_])(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key)(?![A-Za-z0-9_]))\s*[:：=]\s*)"""
+    r"""(?P<value>\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[^\s,;，。；&\"'{}\[\]\r\n]+)""",
+    re.I,
+)
+_ASSIGN_TOKEN_KV = re.compile(
+    r"""(?P<prefix>(?:[\"']token[\"']|(?<![A-Za-z0-9_])token(?![A-Za-z0-9_]))\s*[:：=]\s*)"""
+    r"""(?P<value>\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[^\s,;，。；&\"'{}\[\]\r\n]+)""",
+    re.I,
+)
+_ASSIGN_NATURAL = re.compile(
+    r"""(?P<prefix>(?:[\"']?(?:password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|client[_-]?secret|private[_-]?key|密码|口令|验证码|令牌|密钥|秘钥)[\"']?)\s*(?:[:：=]|是|为)\s*)"""
+    r"""(?P<value>\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[A-Za-z0-9._~+/!@#$%^&*=-]+)""",
+    re.I,
+)
+_ASSIGN_TOKEN_NATURAL = re.compile(
+    r"""(?P<prefix>(?<![A-Za-z0-9_])token(?![A-Za-z0-9_])\s*(?:是|为)\s*)"""
+    r"""(?P<value>\"(?:[^\"\\\r\n]|\\.)*\"|'(?:[^'\\\r\n]|\\.)*'|\[REDACTED\]|[A-Za-z0-9._~+/=-]{12,})""",
+    re.I,
+)
 _PHONE_CN = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _ID_CARD = re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)")
@@ -60,6 +83,50 @@ _PRIVATE_ROLE_STATE_TOP_KEYS = frozenset(("cycle_timeline", "cycle_feeling", "cy
 _PRIVATE_CONDITION_KINDS = frozenset(("cycle", "health"))
 
 
+def _strip_credential_quotes(raw):
+    if len(raw) >= 2 and raw[0] in ('"', "'") and raw[-1] == raw[0]:
+        return raw[1:-1]
+    return raw
+
+
+def _looks_like_credential_value(raw):
+    if raw == REDACTED:
+        return True
+    inner = _strip_credential_quotes(raw).strip()
+    return bool(inner and not _CJK_RE.search(inner) and _CREDENTIAL_VALUE_RE.fullmatch(inner))
+
+
+def _looks_like_token_kv_value(raw):
+    if raw == REDACTED:
+        return True
+    inner = _strip_credential_quotes(raw).strip()
+    if len(inner) < 8 or _CJK_RE.search(inner) or _PLAIN_NUMBER_RE.fullmatch(inner):
+        return False
+    return bool(_CREDENTIAL_VALUE_RE.fullmatch(inner) and any(ch.isalpha() for ch in inner))
+
+
+def _looks_like_high_entropy_token_value(raw):
+    if raw == REDACTED:
+        return True
+    inner = _strip_credential_quotes(raw).strip()
+    return bool(
+        len(inner) >= 12 and not _CJK_RE.search(inner)
+        and _CREDENTIAL_VALUE_RE.fullmatch(inner)
+        and any(ch.isdigit() for ch in inner) and any(ch.isalpha() for ch in inner)
+    )
+
+
+def _format_redacted_assignment(match):
+    raw = match["value"]
+    if raw[:1] in ('"', "'") and raw[-1:] == raw[:1]:
+        replacement = raw[0] + REDACTED + raw[-1]
+    elif match["prefix"].startswith('"') and ":" in match["prefix"]:
+        replacement = '"' + REDACTED + '"'
+    else:
+        replacement = REDACTED
+    return match["prefix"] + replacement
+
+
 def redact_text(value):
     if not isinstance(value, str):
         raise ValueError("source text must be a string")
@@ -70,16 +137,23 @@ def redact_text(value):
     value = _BEARER.sub("Bearer " + REDACTED, value)
     value = _URL.sub(lambda m: m[1] + REDACTED + m[3], value)
     value = _URL_QUERY_SECRET.sub(lambda m: m[1] + REDACTED, value)
-    def assignment(match):
-        raw = match["value"]
-        if raw[:1] in ('"', "'") and raw[-1:] == raw[:1]:
-            replacement = raw[0] + REDACTED + raw[-1]
-        elif match["prefix"].startswith('"') and ":" in match["prefix"]:
-            replacement = '"' + REDACTED + '"'
-        else:
-            replacement = REDACTED
-        return match["prefix"] + replacement
-    return _ASSIGN.sub(assignment, value)
+    value = _ASSIGN_STRICT.sub(_format_redacted_assignment, value)
+
+    def redact_if_credential(match):
+        return (_format_redacted_assignment(match) if _looks_like_credential_value(match["value"])
+                else match.group(0))
+
+    def redact_if_token_kv(match):
+        return (_format_redacted_assignment(match) if _looks_like_token_kv_value(match["value"])
+                else match.group(0))
+
+    def redact_if_high_entropy_token(match):
+        return (_format_redacted_assignment(match) if _looks_like_high_entropy_token_value(match["value"])
+                else match.group(0))
+
+    value = _ASSIGN_TOKEN_KV.sub(redact_if_token_kv, value)
+    value = _ASSIGN_NATURAL.sub(redact_if_credential, value)
+    return _ASSIGN_TOKEN_NATURAL.sub(redact_if_high_entropy_token, value)
 
 
 def redact_secret_text(value, *, api_key: str = "", placeholder: str = "<hidden>",

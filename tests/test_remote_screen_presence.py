@@ -362,7 +362,8 @@ class ZeroScreenshotAndPrivacyPipelineTests(unittest.TestCase):
                 else:
                     self.assertIsNone(res["media"])
 
-        # 2. Privacy marker (including zero-width obfuscated) wipes app_name, window_title, and media.
+        # 2. Privacy marker (including zero-width obfuscated) wipes app_name and window_title,
+        # while keeping unrelated now-playing media independent from foreground window scrubbing.
         cat, red, name, title = collector_mod._apply_foreground_privacy(
             "chrome.exe", "无\u200b痕窗口 - Google Chrome", "Google Chrome",
             share_app_name=True, share_window_title=True,
@@ -390,7 +391,9 @@ class ZeroScreenshotAndPrivacyPipelineTests(unittest.TestCase):
         self.assertEqual(priv_res["app_category"], "private")
         self.assertIsNone(priv_res["app_name"])
         self.assertIsNone(priv_res["window_title"])
-        self.assertIsNone(priv_res["media"])
+        self.assertIsNotNone(priv_res["media"])
+        self.assertEqual(priv_res["media"]["title"], "Song")
+        self.assertEqual(priv_res["media"]["source_app"], "Spotify")
 
         # 3. Chat & email apps return app_name ONLY, never window_title.
         for proc, title_in, friendly, expected_cat in (

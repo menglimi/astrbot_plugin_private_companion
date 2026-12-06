@@ -733,7 +733,16 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
             (prepared.get("group_trigger") or {}).get("has_image")
             or getattr(native, "images", ())
         )
-        if is_rule_image_request(user_text, has_images=has_img):
+        turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+        if turn_bundle is None:
+            from .turn_intent_router import get_event_turn_intent_bundle
+            turn_bundle = get_event_turn_intent_bundle(event)
+        if is_rule_image_request(
+            user_text,
+            has_images=has_img,
+            turn_intent_bundle=turn_bundle,
+            explicit_only=True,
+        ):
             suppress_reply = False
             active = {**active, "action": "reply"}
             result = {**result, "reason": "explicit_image_request_protected"}
