@@ -5,6 +5,7 @@ current persona; interrupted model work is never silently replayed.
 """
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from datetime import date, datetime, time, timedelta, timezone
@@ -55,6 +56,12 @@ from companion_v2.storage.repositories import OperationRepository
 from companion_v2.conversation.native_turns import private_window_input_after
 
 from .configuration import GROUP, PURPOSES
+from .afterglow import (
+    PROACTIVE_SHARED_TASK_PROMPT,
+    analyze_persona_proactive_profile,
+    is_unanswered_afterglow,
+    should_decoupled_pre_poke,
+)
 from .budget import DIAGNOSTIC_TASK_PREFIX, ContactBudget, local_day_start
 from .cadence import (
     DEFAULT_CADENCE_ENGINE,
@@ -99,6 +106,12 @@ _CONTACT_SLOT_POLL_SECONDS = 0.2
 CONTACT_LANE_BUSY = "proactive_lane_busy"
 PRE_COMPOSE_SKIP_REPEAT_THRESHOLD = 2
 PRE_COMPOSE_SKIP_COOLDOWN_MINUTES = 120
+EVENT_SKIP_COOLDOWN_MINUTES = 20
+PROACTIVE_SELF_HISTORY_CAP = 4
+_PUSHED_CONTACT_CACHE_MAX = 2048
+AFTERGLOW_DANGLING_EXEMPT_MIN_SCORE = 50
+AFTERGLOW_DANGLING_EXEMPT_MARGIN = 15
+_COOLDOWN_EVENT_TRIGGERS = frozenset({"reality_location_event", "news_event"})
 _PRE_COMPOSE_VOLUNTARY_PURPOSES = frozenset({
     "chat", "care", "affection", "play", "invitation", "repair",
 })
@@ -206,7 +219,7 @@ def role_state_for_prompt(summary, purpose, *, injection_mode="full", intensity=
 def contact_profile(provider, *, max_output_tokens=1024,
                     timeout_seconds=CONTACT_PROVIDER_TIMEOUT_SECONDS):
     return ModelTaskProfile(CONTACT_KIND, Lane.BACKGROUND, provider,
-        "保持原人格；按本轮生成方式和真实来源组织主动联系。",
+        PROACTIVE_SHARED_TASK_PROMPT,
         max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
         prompt_sections=prompt_sections())
 
@@ -215,7 +228,7 @@ def plan_profile(provider, *, max_output_tokens=1024,
                  timeout_seconds=PLAN_PROVIDER_TIMEOUT_SECONDS,
                  reasoning_policy="off"):
     return ModelTaskProfile(PLAN_KIND, Lane.BACKGROUND, provider,
-        "只规划主动联系的时机与新回合切口，不写用户可见正文。",
+        PROACTIVE_SHARED_TASK_PROMPT,
         max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
         reasoning_policy=reasoning_policy)
 
@@ -241,7 +254,7 @@ def persona_judge_profile(provider, *, max_output_tokens=260,
     of sending it unjudged.
     """
     return ModelTaskProfile(JUDGE_KIND, Lane.BACKGROUND, provider,
-        "按当前人格与世界观点评一条已写好的主动消息，只决定放行或拦下。",
+        PROACTIVE_SHARED_TASK_PROMPT,
         max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
         reasoning_policy=reasoning_policy)
 
@@ -400,6 +413,7 @@ class ProactiveContacts:
         self.cadence_assistant = ProactiveCadenceAssistant()
         self.persona_judge = PersonaJudge(self.runtime)
         self._pending, self._plan_results, self._invocations = {}, {}, set()
+        self._pushed_contact_ids = OrderedDict()
         self._closed = False
         self.gateway = self.runner = self.plan_runner = self.generation = self.judge_runner = None
         self.registrations = (TaskRegistration(TaskDefinition(CONTACT_KIND, GROUP, GROUP, Lane.BACKGROUND,
@@ -1017,10 +1031,11 @@ class ProactiveContacts:
     def _dangling_after_own_reply(cls, job, segments):
         """True when a proactive turn unambiguously continues the role's own last reply.
 
-        Natural standalone openers such as "对了，刚看到一只橘猫" or "啊！外面下太阳雨了"
-        are left to proactive.judge (category="dangling"); this deterministic fallback
-        only blocks strictly unambiguous self-continuation phrases.
+        Persona-adaptive ``unanswered_afterglow`` follow-ups are explicitly
+        exempt so soft callbacks to an unanswered message are never dropped.
         """
+        if is_unanswered_afterglow(getattr(job, "automatic_origin", None)):
+            return False
         if not segments or not cls._awaiting_user_reply(job.last_reply, job.interaction):
             return False
         for part in segments[:2]:
@@ -1628,6 +1643,55 @@ class ProactiveContacts:
             isinstance(key, str) and key != "relationship_event" and key.endswith("_event") and value is not None
             for key, value in automatic_origin.items()
         )
+        if has_event_trigger:
+            event_window = timedelta(minutes=EVENT_SKIP_COOLDOWN_MINUTES)
+            event_cutoff = at_utc - event_window
+            # Bound the SQL scan by 2x window on the indexed ``created_at`` column so
+            # ``proactive_contacts_origin_recent_idx`` avoids full-history scans while
+            # still seeing both skips when newest >= event_cutoff and gap <= event_window.
+            event_scan_cutoff = at_utc - (event_window * 2)
+            for event_key in sorted(_COOLDOWN_EVENT_TRIGGERS):
+                if automatic_origin.get(event_key) is None:
+                    continue
+                event_rows = self.runtime.read_all(
+                    f"""SELECT record_json, created_at FROM proactive_contacts
+                        WHERE origin_key = ?
+                          AND created_at >= ?
+                          AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                          AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                          AND json_extract(record_json, '$.automatic_origin.{event_key}') IS NOT NULL
+                        ORDER BY created_at DESC LIMIT ?""",
+                    (context.key, stamp(event_scan_cutoff), PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+                )
+                if len(event_rows) < PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                    continue
+                event_stamps = []
+                for row in event_rows:
+                    try:
+                        doc = json.loads(row["record_json"])
+                    except (TypeError, ValueError):
+                        break
+                    if (isinstance(doc, dict)
+                            and doc.get("decision") == "skip"
+                            and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS):
+                        event_stamps.append(row["created_at"])
+                if len(event_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                    newest_at = normalize_utc(
+                        datetime.fromisoformat(event_stamps[0]),
+                        field="skip cooldown timestamp",
+                    )
+                    oldest_at = normalize_utc(
+                        datetime.fromisoformat(event_stamps[-1]),
+                        field="skip cooldown timestamp",
+                    )
+                    if (newest_at >= event_cutoff
+                            and (newest_at - oldest_at) <= event_window
+                            and not self._has_user_input_after(context, stamp(newest_at))):
+                        return {
+                            "gate": f"{event_key}_skip_cooldown",
+                            "skip_reason": "pre_compose_skip_cooldown",
+                            "cooldown_until": newest_at + event_window,
+                        }
         if not has_event_trigger and purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES:
             recent_rows = self.runtime.read_all(
                 """SELECT record_json, created_at FROM proactive_contacts
@@ -2004,38 +2068,61 @@ class ProactiveContacts:
             history = self.history.read(job.history, job.context, at, action=GROUP,
                                         round_metadata=True) if job.history is not None else ()
             cadence_history = history
-            # Recent dialogue is independent of deduplication: yesterday's
-            # answered exchange still closes a topic this afternoon. Dialogue
-            # and background sends share the configured item/character budget.
+            # Separate history budgets so bot proactive monologue NEVER crowds out
+            # real private dialogue: reserve up to ``generation_history_limit``
+            # (default 8, >= 6-8 real turns) for ``recent_private_dialogue`` first,
+            # and cap bot proactive history independently at ``PROACTIVE_SELF_HISTORY_CAP`` (4).
             dialogue, dialogue_snapshot = (), None
             if not job.administrator_test and self.history is not None:
+                history_limit = int(preferences.values["generation_history_limit"])
+                history_char_cap = int(preferences.values["history_max_chars"])
+                bg_round_cap = min(PROACTIVE_SELF_HISTORY_CAP, history_limit)
                 dialogue_snapshot = self.history.conversation.capture(job.context, at,
-                    limit=preferences.values["generation_history_limit"],
-                    max_chars=preferences.values["history_max_chars"],
+                    limit=history_limit,
+                    max_chars=history_char_cap,
                     exclude_reply_part_id=(last_reply["reference"].get("part_id", last_reply["reference"].get("observation_id"))
                                            if last_reply is not None else None))
                 dialogue = self.history.conversation.read(dialogue_snapshot, job.context, at,
                                                           round_metadata=True)
-                kept = tuple({**group, "kind": kind}
-                             for kind, items in (("dialogue", dialogue), ("background", history))
-                             for group in history_round_groups(items))
-                kept = sorted(kept, key=lambda group: (group["latest_at"], group["kind"]), reverse=True)
-                # Reserve the latest real user exchange within the same bounded
-                # budget. A run of our own proactive sends must not crowd out the
-                # user's last answer and turn an answered subject into unknown.
-                anchor = next((group for group in kept if group["kind"] == "dialogue"
-                    and any(dialogue[index].get("role") == "user" for index in group["indices"])), None)
+                dialogue_groups = sorted(
+                    history_round_groups(dialogue),
+                    key=lambda group: group["latest_at"],
+                    reverse=True,
+                )
+                bg_groups = sorted(
+                    history_round_groups(history),
+                    key=lambda group: group["latest_at"],
+                    reverse=True,
+                )
+                # Always anchor the newest real user turn first.
+                anchor = next((group for group in dialogue_groups
+                               if any(dialogue[index].get("role") == "user" for index in group["indices"])), None)
                 if anchor is not None:
-                    kept = [anchor, *(group for group in kept if group is not anchor)]
-                selected, used, rounds_used = {"dialogue": set(), "background": set()}, 0, 0
-                for group in kept:
-                    if rounds_used >= preferences.values["generation_history_limit"]:
+                    dialogue_groups = [anchor, *(group for group in dialogue_groups if group is not anchor)]
+                selected = {"dialogue": set(), "background": set()}
+                used_chars = 0
+                dialogue_rounds_used = 0
+                bg_char_reserve = min(history_char_cap // 3, sum(g["size"] for g in bg_groups[:bg_round_cap])) if bg_groups and bg_round_cap > 0 else 0
+                dialogue_char_cap = max(history_char_cap - bg_char_reserve, history_char_cap // 2)
+                for group in dialogue_groups:
+                    if dialogue_rounds_used >= history_limit:
                         break
-                    if used + group["size"] > preferences.values["history_max_chars"]:
+                    if used_chars + group["size"] > dialogue_char_cap and dialogue_rounds_used > 0:
                         continue
-                    selected[group["kind"]].update(group["indices"])
-                    used += group["size"]
-                    rounds_used += 1
+                    if used_chars + group["size"] > history_char_cap:
+                        continue
+                    selected["dialogue"].update(group["indices"])
+                    used_chars += group["size"]
+                    dialogue_rounds_used += 1
+                bg_rounds_used = 0
+                for group in bg_groups:
+                    if bg_rounds_used >= bg_round_cap:
+                        break
+                    if used_chars + group["size"] > history_char_cap:
+                        continue
+                    selected["background"].update(group["indices"])
+                    used_chars += group["size"]
+                    bg_rounds_used += 1
                 dialogue = tuple(item for index, item in enumerate(dialogue)
                                  if index in selected["dialogue"])
                 dialogue_snapshot["references"] = [ref for index, ref in enumerate(dialogue_snapshot["references"])
@@ -2157,11 +2244,10 @@ class ProactiveContacts:
                 at=at,
             )
             variable_extra = "\n".join(text for text in (news_extra, spill_extra) if text)
-            if stable_extra:
-                request = replace(request, instruction=request.instruction + "\n" + stable_extra)
-            if variable_extra:
+            if stable_extra or variable_extra:
+                extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                 request = replace(request, user_instruction=(
-                    (request.user_instruction + "\n" + variable_extra).strip()))
+                    (request.user_instruction + "\n" + extra_guidance).strip()))
             if job.plan is not None and job.plan["decision"] == "send":
                 request = write_request_for(request, job, records, preferences,
                     reactions_available=reactions_available, voice_available=voice_available,
@@ -2184,11 +2270,10 @@ class ProactiveContacts:
                     memory=(), expression=(), rhythm_snapshot=None,
                     role_state=None, recent_life=None, invitation_schedule=invitation_schedule,
                     prompt_overrides=prompt_overrides)
-                if stable_extra:
-                    compact = replace(compact, instruction=compact.instruction + "\n" + stable_extra)
-                if variable_extra:
+                if stable_extra or variable_extra:
+                    extra_guidance = "\n".join(part for part in (stable_extra, variable_extra) if part)
                     compact = replace(compact, user_instruction=(
-                        (compact.user_instruction + "\n" + variable_extra).strip()))
+                        (compact.user_instruction + "\n" + extra_guidance).strip()))
                 if job.plan is not None:
                     compact = write_request_for(compact, job, records, preferences,
                         reactions_available=reactions_available, voice_available=voice_available,
@@ -2598,6 +2683,12 @@ class ProactiveContacts:
                             job.context, preferences, body, decision_data, self.tasks.now(),
                             policy=job.voice_policy, voice_instructions=outfit_voice_cue,
                         )
+                        if (poke is None and body is not None and not job.administrator_test
+                                and is_unanswered_afterglow(source_origin)
+                                and self._poke_available(job.context, preferences, now_at)):
+                            profile = analyze_persona_proactive_profile(job.role_instruction)
+                            if should_decoupled_pre_poke(profile, contact_seed=contact_id, afterglow=True):
+                                poke = PokePlan(1)
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
                         if body is not None:
                             if deferred_reaction_intent is not None:
@@ -2671,11 +2762,9 @@ class ProactiveContacts:
 
             await asyncio.to_thread(_commit_generated_contact_sync)
             self.notify()
-            # ``body is not None and judge_task is None`` 恰好就是「事务里刚把这条消息
-            # 排进投递」：待判定的分支只提交草稿，而重复检查一旦命中就把 body 置空。
-            # 推送放在事务之外，不在 SQLite 写事务里 await 别家插件的写入。
-            if body is not None and judge_task is None:
-                await self._push_contact(job.context, contact_id, body, job.intent.purpose)
+            # Memory push happens AFTER platform delivery confirmation in
+            # ``push_delivered_contact`` (invoked from ``application._mark_contact_sent``),
+            # so failed, cancelled, or superseded proactives never pollute memory.
             return TaskResult("succeeded", effect="committed", result_ref=contact_id if body is not None else "contact-skipped:" + contact_id,
                               operation_id=operation.operation_id, receipt_ref=operation.operation_id)
         except BaseException:
@@ -2904,7 +2993,7 @@ class ProactiveContacts:
         submit. A judge that cannot run for a known reason withholds immediately;
         one that is merely outstanding leaves the draft sealed and undelivered.
         """
-        if reminder_voice_marker(job.automatic_origin) is not None:
+        if reminder_voice_marker(getattr(job, "automatic_origin", None)) is not None:
             return None, None
         values = preferences.values
         if not values["enable_llm_proactive_persona_judge"]:
@@ -3057,9 +3146,19 @@ class ProactiveContacts:
                 thought_summary=data.get("thought_summary") or "",
                 dialogue=dialogue,
             )
+        interaction_doc = data.get("interaction") if isinstance(data.get("interaction"), dict) else {}
+        unanswered_streak = int(interaction_doc.get("contacts_since_last_input") or 0)
+        afterglow_active = not data.get("administrator_test") and is_unanswered_afterglow(origin)
+        history_anchor_at = None
+        if isinstance(row["created_at"], str) and row["created_at"]:
+            try:
+                history_anchor_at = datetime.fromisoformat(row["created_at"])
+            except ValueError:
+                history_anchor_at = None
         entry = {"context": context, "purpose": data["purpose"], "body": row["body"], "at": stamp(at),
                  "note": preferences.values["note"], "confidence": data.get("decision_confidence", 1.0),
                  "role_instruction": batch["role_instruction"], "observed_at": at,
+                 "history_anchor_at": history_anchor_at or at,
                  # Same instant, same zone, same vocabulary as compose: the judge
                  # must not have to reconstruct local time from a UTC stamp.
                  "local": local_fields,
@@ -3068,6 +3167,8 @@ class ProactiveContacts:
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
                  "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
+                 "unanswered_streak": unanswered_streak,
+                 "unanswered_afterglow": afterglow_active,
                  "dedup_instruction": dedup_instruction, "dedup_cutoff": dedup_cutoff,
                  "role_state": role_state_for_prompt(
                      self._role_state_summary(context, at), data["purpose"],
@@ -3136,6 +3237,18 @@ class ProactiveContacts:
                 await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
                 raise
             model_call_id = completion.call_id
+        # Only waive a borderline ``dangling`` veto during unanswered_afterglow when the
+        # judge still rated the draft reasonably well; low-score/incoherent drafts stay dropped.
+        afterglow_exempt_floor = max(
+            AFTERGLOW_DANGLING_EXEMPT_MIN_SCORE,
+            int(threshold) - AFTERGLOW_DANGLING_EXEMPT_MARGIN,
+        )
+        if (afterglow_active and decision == "drop" and category == "dangling"
+                and score >= afterglow_exempt_floor):
+            decision = "send"
+            score = max(score, threshold)
+            reason = f"unanswered_afterglow 边界豁免 dangling：{reason}"
+            category = None
         judge_allowed = (
             decision in ("send", "rewrite")
             and score >= threshold
@@ -3187,6 +3300,7 @@ class ProactiveContacts:
             review_job = type("_ReviewedJob", (), {
                 "last_reply": data.get("last_reply"),
                 "interaction": data.get("interaction"),
+                "automatic_origin": origin,
             })()
             if self._dangling_after_own_reply(review_job, reviewed_segments):
                 allowed = False
@@ -3385,11 +3499,8 @@ class ProactiveContacts:
 
         await asyncio.to_thread(_commit_judged_contact_sync)
         self.notify()
-        if send:
-            # 判定放行与直接发送是同一件事的两条互斥分支：草稿在此之前一直压着不发，
-            # 现在它才真的排进投递，因此也在这里才写进记忆。反过来，把未获准的草稿
-            # 提前推过去，会让牢插件记得一句角色从没说过的话。
-            await self._push_contact(context, contact_id, final_body, data.get("purpose"))
+        # Memory push happens AFTER platform delivery confirmation in
+        # ``push_delivered_contact`` (invoked from ``application._mark_contact_sent``).
         return TaskResult("succeeded", effect="committed", result_ref=contact_id,
                           operation_id=operation.operation_id, receipt_ref=operation.operation_id)
 
@@ -3427,7 +3538,92 @@ class ProactiveContacts:
         except Exception:
             pass
 
-    async def _push_contact(self, context, contact_id, body, purpose):
+    def _remember_pushed_contact(self, contact_id: str) -> None:
+        self._pushed_contact_ids[contact_id] = None
+        self._pushed_contact_ids.move_to_end(contact_id)
+        while len(self._pushed_contact_ids) > _PUSHED_CONTACT_CACHE_MAX:
+            self._pushed_contact_ids.popitem(last=False)
+
+    def _forget_pushed_contact(self, contact_id: str) -> None:
+        self._pushed_contact_ids.pop(contact_id, None)
+
+    async def push_delivered_contact(self, delivery_id):
+        """Push a confirmed proactive contact to external memory once per ``contact_id``.
+
+        All SQLite reads and writes run on a worker thread via ``asyncio.to_thread`` so
+        post-delivery memory sync never blocks the main event loop.
+        """
+        def _load_contact_sync():
+            delivered = self.runtime.read_one(
+                "SELECT * FROM background_deliveries WHERE delivery_id = ?",
+                (delivery_id,),
+            )
+            if delivered is None or delivered["owner"] != GROUP or delivered["state"] != "delivered":
+                return None
+            original = DeliveryRequest.restore(delivered["request_json"])
+            contact_id = original.source_ref
+            row = self.runtime.read_one(
+                "SELECT * FROM proactive_contacts WHERE contact_id = ?",
+                (contact_id,),
+            )
+            if row is None or row["origin_key"] != original.context.key:
+                return None
+            data = json.loads(row["record_json"])
+            if data.get("decision") != "send":
+                return None
+            if data.get("memory_pushed_at"):
+                return ("already_pushed", contact_id)
+            body = (row["body"] or "").strip()
+            if not body:
+                voice = data.get("voice")
+                if isinstance(voice, dict) and isinstance(voice.get("speech"), str):
+                    body = voice["speech"].strip()
+            if not body:
+                return None
+            is_private = original.context.scope.kind is ScopeKind.PRIVATE
+            user_name = resolve_push_user_name(self.runtime, original.context, at=self.tasks.now()) if is_private else ""
+            return ("push", original.context, contact_id, body, data.get("purpose"), user_name)
+
+        def _mark_pushed_sync(contact_id: str, pushed_at: str) -> None:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    """UPDATE proactive_contacts
+                       SET record_json = json_set(record_json, '$.memory_pushed_at', ?)
+                       WHERE contact_id = ?""",
+                    (pushed_at, contact_id),
+                )
+
+        try:
+            loaded = await asyncio.to_thread(_load_contact_sync)
+            if loaded is None:
+                return False
+            if loaded[0] == "already_pushed":
+                self._remember_pushed_contact(loaded[1])
+                return False
+            _, context, contact_id, body, purpose, user_name = loaded
+            if contact_id in self._pushed_contact_ids:
+                self._remember_pushed_contact(contact_id)
+                return False
+            self._remember_pushed_contact(contact_id)
+            try:
+                await self._push_contact(context, contact_id, body, purpose, user_name=user_name)
+            except Exception as error:
+                self._forget_pushed_contact(contact_id)
+                logger.warning("V2 post-delivery proactive memory push failed contact=%s error_type=%s",
+                               contact_id, type(error).__name__)
+                return False
+            try:
+                pushed_at = stamp(self.tasks.now())
+                await asyncio.to_thread(_mark_pushed_sync, contact_id, pushed_at)
+            except Exception:
+                pass
+            return True
+        except Exception as error:
+            logger.warning("V2 post-delivery proactive memory push skipped delivery=%s error_type=%s",
+                           delivery_id, type(error).__name__)
+            return False
+
+    async def _push_contact(self, context, contact_id, body, purpose, *, user_name=None):
         """把刚排进投递的主动消息推给对外表达记忆的一方；失败不影响这次投递。
 
         身份取自 ``contact_id``（它本来就是 ``digest(task_id)`` 的持久身份）：同一条
@@ -3446,7 +3642,11 @@ class ProactiveContacts:
         role_id = sanitize_memory_push_id(getattr(getattr(context.role_binding, "role", None), "subject_id", None))
         user_id = sanitize_memory_push_id(scope.native_scope_id) if is_private else ""
         group_id = sanitize_memory_push_id(scope.native_scope_id) if is_group else ""
-        user_name = resolve_push_user_name(self.runtime, context, at=now) if is_private else ""
+        if user_name is None:
+            user_name = (
+                await asyncio.to_thread(resolve_push_user_name, self.runtime, context, at=now)
+                if is_private else ""
+            )
         metadata = [
             ("event_type", "proactive_message"),
             ("action_label", "主动群聊" if is_group else "主动私聊"),
@@ -3627,22 +3827,27 @@ class ProactiveContacts:
                     or operation.parameter_hash != digest([data.get("request_hash"), row["payload_hash"],
                                                            provenance, data["sources"], data["source_hashes"]])):
                 raise TaskError("contact_draft_unavailable", "original news provenance changed")
-        if historical and provenance is not None:
-            # Attribution is an archived account of what backed a confirmed
-            # share, not a renewed lease to assert or send current news. Current
-            # identity, original audience, content hashes and revocation apply.
-            authorize("conversation.reply")
-            if len(refs) != len(hashes) or sum(ref.owner == NEWS_SOURCE_OWNER for ref in refs) != 1:
-                raise TaskError("contact_draft_unavailable", "original news evidence changed")
+        if historical:
+            # Historical reads inspect already-confirmed receipts: validate every
+            # source via ``validate_archived_provenance`` (enforcing exact
+            # identity, scope, audience, content hash, and explicit revocation)
+            # instead of live TTL expiration or mutable owner guards so 5m/10m/45m
+            # source TTLs and calendar revisions never erase delivered messages.
+            if len(refs) != len(hashes):
+                raise TaskError("contact_draft_unavailable", "original contact evidence changed")
+            if provenance is not None:
+                authorize("conversation.reply")
+                if sum(ref.owner == NEWS_SOURCE_OWNER for ref in refs) != 1:
+                    raise TaskError("contact_draft_unavailable", "original news evidence changed")
             for ref, content_hash in zip(refs, hashes):
                 if ref.scope != request.context.scope:
-                    raise TaskError("contact_draft_unavailable", "news provenance belongs to another window")
-                if ref.owner == NEWS_SOURCE_OWNER:
-                    require(self.sources.validate_archived_provenance(ref,
-                        recipient=request.context.actor.subject, observed_at=at,
-                        expected_content_hash=content_hash))
-                else:
-                    self._records(request.context, (ref,), at, hashes=(content_hash,))
+                    raise TaskError("contact_source_scope", "contact evidence belongs to another window")
+                require(self.sources.validate_archived_provenance(
+                    ref,
+                    recipient=request.context.actor.subject,
+                    observed_at=at,
+                    expected_content_hash=content_hash,
+                ))
         else:
             self._records(request.context, refs, at, hashes=hashes)
         if data.get("last_reply") is not None:
@@ -3657,14 +3862,37 @@ class ProactiveContacts:
 
     @outcome
     def history_text(self, request, at):
-        _, data, _, _, parts = self._draft(request, at, historical=True)
+        _, data, voice, _, parts = self._draft(request, at, historical=True)
         # Pauses and expired opportunities govern future sends, not the truth of
-        # a past receipt. Revoked evidence and its historical ancestry still apply.
+        # a past receipt. Revoked evidence still applies via archived provenance.
         history = data.get("history")
         attachment = data.get("generated_image") or data.get("reaction")
         image_sequence = data.get("image_sequence", len(parts) - 1)
         manifests = (attachment["manifest"],) if attachment and request.sequence == image_sequence else ()
-        return HistoricalText(parts[request.sequence]["text"], tuple(history["references"]) if history else (), manifests)
+        image_caption = ""
+        if manifests:
+            raw_caption = (
+                (data.get("image_generation") or {}).get("prompt")
+                if isinstance(data.get("image_generation"), dict) else ""
+            ) or (attachment.get("description") if isinstance(attachment, dict) else "") or ""
+            if isinstance(raw_caption, str):
+                image_caption = " ".join(raw_caption.split())[:120]
+        last_text_sequence = len(parts) - 1
+        if last_text_sequence > 0 and not parts[last_text_sequence]["text"].strip():
+            last_text_sequence -= 1
+        voice_speech = ""
+        voice_mode = ""
+        if voice is not None and request.sequence == last_text_sequence:
+            voice_speech = voice.speech
+            voice_mode = voice.delivery_mode
+        return HistoricalText(
+            parts[request.sequence]["text"],
+            tuple(history["references"]) if history else (),
+            manifests,
+            voice_speech=voice_speech,
+            voice_delivery_mode=voice_mode,
+            image_caption=image_caption,
+        )
 
     @property
     def active_handles(self):

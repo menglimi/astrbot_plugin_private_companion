@@ -15,6 +15,7 @@ from companion_v2.conversation.context_budgets import (
 from companion_v2.conversation.foreground import PromptMaterial, SealedForegroundContext
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 
+from .afterglow import PROACTIVE_SHARED_SYSTEM_INSTRUCTION, UNANSWERED_AFTERGLOW_INSTRUCTION, is_unanswered_afterglow
 from .cadence import CADENCE_INSTRUCTION
 from .configuration import GROUP
 from . import rhythm
@@ -22,7 +23,8 @@ from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
 from .prompts import (DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
-                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance)
+                      SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, resolve_purpose_guidance,
+                      split_proactive_role_instruction)
 
 
 HISTORY_PURPOSES = frozenset({"recent_private_dialogue", "dedup_candidate",
@@ -97,22 +99,25 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
     _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
         getattr(preferences, "values", None), job.intent.purpose,
     )
-    stable_instruction = "\n".join(filter(None, (
+    plan_guidance = "\n".join(filter(None, (
         overrides.get("contact_plan", CONTACT_PLAN_GUIDANCE).strip(),
         CONTACT_EVIDENCE,
         CONTACT_PLAN_FORMAT,
         overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
-        "本轮具体的联系目的、来源边界与场景补充位于用户消息的 round_guidance 中，请一并遵循。",
     )))
+    _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
     variable_instruction = "\n".join(part for part in (
+        role_expression_suffix,
+        plan_guidance,
         purpose_instruction,
+        UNANSWERED_AFTERGLOW_INSTRUCTION if not job.administrator_test and is_unanswered_afterglow(job.automatic_origin) else "",
         _source_guidance(job, records),
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         _diagnostic_guidance(job, writing=False),
     ) if part)
     return replace(base, context=SealedForegroundContext(
         _compact_materials(base, history_count=history_count, hard_cap=HARD_CAP_PROACTIVE_PLAN_ITEMS), (), ()),
-                   instruction=stable_instruction, user_instruction=variable_instruction,
+                   instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
                    output_format="proactive_plan")
 
 
@@ -171,7 +176,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
     news_length_template = effective_template(preferences.values, "news_length_prompt") if news else ""
     news_length = (news_length_template.format(chars=length)
                    if length and news_length_template and news_length_template != base_length_template else "")
-    stable_instruction = "\n".join(part for part in (
+    write_guidance = "\n".join(part for part in (
         overrides.get("contact_write", CONTACT_WRITE_GUIDANCE).strip(),
         CONTACT_EVIDENCE,
         CONTACT_WRITE_FORMAT,
@@ -179,13 +184,16 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         base_length,
         preferences.values.get("style_prompt") or "",
         extra_instruction,
-        "本轮具体的联系目的、来源边界、可用互动能力与场景补充位于用户消息的 round_guidance 中，请一并严格遵循。",
     ) if part)
     _guidance_mode, purpose_instruction, _ = resolve_purpose_guidance(
         preferences.values, job.intent.purpose,
     )
+    _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
     variable_instruction = "\n".join(part for part in (
+        role_expression_suffix,
+        write_guidance,
         purpose_instruction,
+        UNANSWERED_AFTERGLOW_INSTRUCTION if not job.administrator_test and is_unanswered_afterglow(job.automatic_origin) else "",
         _source_guidance(job, records),
         effective_template(preferences.values, "news_sharing_prompt") if news else "",
         news_length,
@@ -207,7 +215,7 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
     ) if part)
     return replace(base, context=SealedForegroundContext(materials, (), ()),
-                   instruction=stable_instruction, user_instruction=variable_instruction,
+                   instruction=PROACTIVE_SHARED_SYSTEM_INSTRUCTION, user_instruction=variable_instruction,
                    output_format="proactive_contact")
 
 

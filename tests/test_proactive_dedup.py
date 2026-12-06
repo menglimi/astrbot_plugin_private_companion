@@ -51,9 +51,9 @@ class ProactiveDedupTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCa
             ("user", "不理我"), ("assistant", "怎么会不理你呢？昨晚已经回复你了。")])
         self.assertEqual(len(dialogue), 1)
         self.assertNotIn("last_confirmed_reply", {item.purpose for item in request.context.materials})
-        self.assertIn("不要把旧消息当成仍待回复的内容重新接续", request.instruction)
-        self.assertIn("不要为了补齐问候而重新接续昨晚已回复的消息", request.instruction)
-        self.assertIn("role=user 的旧发言不是本轮新请求", request.instruction)
+        self.assertIn("不把旧消息当成仍待回复的内容", request.user_instruction)
+        self.assertIn("已回答、已收尾或对方明确要求停止的事不再重问或强续", request.user_instruction)
+        self.assertIn("role=user 的旧发言不是本轮新请求", request.user_instruction)
 
         self.settings(app, {"generation_history_limit": 0, "dedup_enabled": False}).unwrap()
         await self.contact(app, self.opportunity("without-history"))
@@ -215,7 +215,7 @@ class ProactiveDedupTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCa
         self.assertIn("短话题最少共享锚点 3 个", request.user_instruction)
         self.assertIn("较长话题最低重叠比例 0.65", request.user_instruction)
         self.assertIn("即使更换比喻、句式、视角或细节修饰", request.user_instruction)
-        self.assertIn("真实的新事实、新观察、新观点", request.user_instruction)
+        self.assertIn("有真实新进展或对方重提再续", request.user_instruction)
         self.assertNotIn("短话题最少共享锚点 3 个", instruction)
         intent = json.loads(next(item.payload for item in request.context.materials
                                  if item.purpose == "contact_intent"))
@@ -226,8 +226,8 @@ class ProactiveDedupTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCa
         self.assertEqual(intent["weekday"], WEEKDAYS[local_now.weekday()])
         self.assertEqual(intent["is_weekend"], local_now.weekday() >= 5)
         self.assertEqual(intent["period"], period_label(local_now.hour))
-        self.assertIn("下午不要说“早安”或“早上好”", instruction)
-        self.assertIn("不要把旧消息当成仍待回复的内容重新接续", instruction)
+        self.assertIn("时间与星期只以 contact_intent.local_now", request.user_instruction)
+        self.assertIn("不把旧消息当成仍待回复的内容", request.user_instruction)
         for changes in ({"dedup_min_shared_tokens": 0}, {"dedup_min_shared_tokens": 5},
                         {"dedup_min_overlap_ratio": -0.1}, {"dedup_min_overlap_ratio": 1.1}):
             with self.subTest(changes=changes):

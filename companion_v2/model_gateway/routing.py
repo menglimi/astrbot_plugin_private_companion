@@ -21,6 +21,7 @@ from .replacement_rules import checked_rules, match_route, output_capabilities, 
 
 
 CONSUMER = "model_gateway"
+_PROACTIVE_SHARED_PREFIX_KINDS = frozenset({"proactive.plan", "proactive.compose", "proactive.judge"})
 
 
 def configuration_fields(profiles: tuple[ModelTaskProfile, ...]) -> tuple[FieldDefinition, ...]:
@@ -583,6 +584,23 @@ class ModelRouter:
                                          "provider_id": provider.binding.provider,
                                          "provider_max_output_tokens": provider.maximum_output_tokens})
         effective_reasoning_policy = self._effective_reasoning_policy(context, profile)
+        raw_prompt = values.get("prompt")
+        effective_prompt = (
+            raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip()
+            else profile.default_prompt
+        )
+        effective_request = request
+        if profile.kind in _PROACTIVE_SHARED_PREFIX_KINDS:
+            # Always keep ``envelope.task_prompt`` byte-identical across
+            # proactive.plan / proactive.compose / proactive.judge so KV prompt
+            # cache shares one system prefix; route any custom non-default
+            # operator prompt cleanly into ``user_instruction`` (round_guidance).
+            task_prompt = profile.default_prompt
+            if effective_prompt.strip() != profile.default_prompt.strip():
+                merged_user = "\n".join(part for part in (effective_prompt.strip(), request.user_instruction) if part)
+                effective_request = replace(request, user_instruction=merged_user)
+        else:
+            task_prompt = effective_prompt
         audit = {
             "profile": {"kind": profile.kind, "version": profile.version, "lane": profile.lane.value},
             "configuration_token": snapshot.resolution_token,
@@ -599,9 +617,9 @@ class ModelRouter:
             "providers": [asdict(p.binding) for p in selected],
             "provider_slot_stride": max(2, len(selected)),
             "role_revision": context.role_binding.revision,
-            "role_prompt_hash": digest(request.role_instruction),
-            "task_prompt_hash": digest(values["prompt"]),
-            "request_hash": digest(request),
+            "role_prompt_hash": digest(effective_request.role_instruction),
+            "task_prompt_hash": digest(task_prompt),
+            "request_hash": digest(effective_request),
             "max_output_tokens": values["max_output_tokens"],
             "max_output_tokens_basis": basis,
             "timeout_seconds": values["timeout_seconds"],
@@ -616,7 +634,7 @@ class ModelRouter:
                 "model": match.model, "matched_keyword_hash": digest(match.matched_keyword) if match.matched_keyword else None,
                 "evaluated_at": evaluated_at.isoformat(), "input_basis": "sealed_current_inputs"},
         }
-        return ResolvedModelPlan(ModelEnvelope(request, values["prompt"], values["max_output_tokens"],
+        return ResolvedModelPlan(ModelEnvelope(effective_request, task_prompt, values["max_output_tokens"],
                                               snapshot.resolution_token, model_override=match.model if match else "",
                                               refusal_terms=parse_refusal_terms(values["refusal_terms"]),
                                               reasoning_policy=effective_reasoning_policy),

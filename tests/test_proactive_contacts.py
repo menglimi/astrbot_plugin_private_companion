@@ -133,7 +133,7 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         task = (await self.contact(app)).unwrap().task
         await self.until(lambda: len(self.sent) == 2)
 
-        self.assertIn(marker, self.called[0].original.instruction)
+        self.assertIn(marker, self.called[0].original.user_instruction)
         self.assertEqual([message.text for message in self.sent], ["第一句。", "第二句。"])
         self.assertEqual([message.sequence for message in self.sent], [0, 1])
         rows = app.proactive._delivery_rows(task.task_id)

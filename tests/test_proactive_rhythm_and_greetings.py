@@ -332,7 +332,7 @@ class RhythmSchedulingTests(ContactScheduleFixture, unittest.IsolatedAsyncioTest
         self.settings(app, {"proactive_intensity_body_chars": 200}).unwrap()
         self.advance(app, 60)
         await self.automatic_delivery(app)
-        self.assertIn("200 字以内", self.contact_calls()[0].original.instruction)
+        self.assertIn("200 字以内", self.contact_calls()[0].original.user_instruction)
 
     async def test_morning_anchor_uses_local_time_and_never_repeats_in_one_day(self):
         host, _ = await self.scheduled()
