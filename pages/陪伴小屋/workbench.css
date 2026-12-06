@@ -35,7 +35,7 @@
   color:var(--t-warn-ink,var(--t-text));
 }
 .wb-sleep-mute-jump{
-  display:inline-flex;align-items:center;gap:4px;max-width:100%;flex:none;
+  display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;flex:none;
   padding:3px var(--sp-2);border-radius:var(--r-pill);
   border:1px solid color-mix(in srgb,currentColor 42%,transparent);
   background:color-mix(in srgb,var(--t-surface) 82%,transparent);
