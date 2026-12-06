@@ -324,11 +324,15 @@ def observe_core_tool_dispatch_begin(event, run_context, *, on_failure=None):
     original_fallback = getattr(runner, "_iter_llm_responses_with_fallback", None)
 
     async def observed_fallback(*args, **kwargs):
-        async with aclosing(original_fallback(*args, **kwargs)) as responses:
-            async for response in responses:
-                if getattr(response, "role", None) == "err" and not getattr(response, "is_chunk", False):
-                    observe_failure()
-                yield response
+        try:
+            async with aclosing(original_fallback(*args, **kwargs)) as responses:
+                async for response in responses:
+                    if getattr(response, "role", None) == "err" and not getattr(response, "is_chunk", False):
+                        observe_failure()
+                    yield response
+        except Exception:
+            observe_failure()
+            raise
 
     async def observed_step(*args, **kwargs):
         failed = False

@@ -50,6 +50,7 @@ window.CompanionWorkbench = (() => {
     configuration_window_selection_required: "此设置包含按窗口或用户关系生效的内容。请先在上方选择窗口，再查看和保存。",
     configuration_window_selection_mismatch: "此设置对应的私聊与所选窗口不同。请在上方选择需要配置的私聊窗口后编辑。",
     configuration_revision_conflict: "配置已经更新。草稿已保留，读取新版本后再核对。",
+    configuration_payload_too_large: "提交内容过大（角色头像上限 24 KB）。草稿已保留，请压缩图片或精简内容后再重试。",
     configuration_request_invalid: "配置请求未通过校验，已有草稿会保留。请重新读取后重试。",
     configuration_target_unavailable: "所选会话当前不可用，请在账号与会话中重新选择。",
     configuration_target_inactive: "所选私聊与当前配置上下文不一致，请重新选择账号与会话。",

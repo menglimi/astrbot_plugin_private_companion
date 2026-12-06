@@ -1669,6 +1669,49 @@ class ProactiveContacts:
                         }
         return None
 
+    def _note_foreground_busy(self, context, *, at):
+        streaks = getattr(self, "_foreground_busy_streaks", None)
+        if streaks is None:
+            streaks = {}
+            self._foreground_busy_streaks = streaks
+        key = getattr(context, "key", None) or ""
+        streak = streaks.get(key, 0) + 1
+        if len(streaks) >= 1024 and key not in streaks:
+            streaks.clear()
+        streaks[key] = streak
+        if streak == 3:
+            turn_id = "unknown"
+            stalled_seconds = 0.0
+            try:
+                from companion_v2.conversation.native_turns import latest as latest_turn, latest_scope
+                row = latest_turn(self.runtime, key) or latest_scope(self.runtime, context.scope)
+                if isinstance(row, dict):
+                    turn_id = str(row.get("turn_id") or "unknown")
+                    ts_raw = row.get("phase_at") or row.get("observed_at")
+                    if isinstance(ts_raw, str) and ts_raw:
+                        iso_raw = ts_raw[:-1] + "+00:00" if ts_raw.endswith(("Z", "z")) else ts_raw
+                        started = datetime.fromisoformat(iso_raw)
+                        if started.tzinfo is None:
+                            started = started.replace(tzinfo=timezone.utc)
+                        now_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
+                        if now_at.tzinfo is None:
+                            now_at = now_at.replace(tzinfo=timezone.utc)
+                        stalled_seconds = max(0.0, (now_at - started).total_seconds())
+            except Exception:
+                pass
+            logger.warning(
+                "[CompanionV2] 主动联系连续被 foreground_busy 阻塞 context_key=%s streak=%d turn_id=%s stalled_seconds=%.1f",
+                key,
+                streak,
+                turn_id,
+                stalled_seconds,
+            )
+
+    def _clear_foreground_busy_streak(self, context):
+        streaks = getattr(self, "_foreground_busy_streaks", None)
+        if streaks:
+            streaks.pop(getattr(context, "key", None) or "", None)
+
     def _pre_compose_skip_reason(self, job, preferences, at):
         """Cheap deterministic eligibility gate run BEFORE full ``proactive.compose`` generation.
 
@@ -1679,9 +1722,11 @@ class ProactiveContacts:
             return None
         reminder_marker = reminder_voice_marker(job.automatic_origin)
         from companion_v2.conversation.native_turns import foreground_busy
-        if ((reminder_marker is None or reminder_marker["kind"] != "reminder_due")
-                and foreground_busy(self.runtime, job.context, at=at)):
-            return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+        if reminder_marker is None or reminder_marker["kind"] != "reminder_due":
+            if foreground_busy(self.runtime, job.context, at=at):
+                self._note_foreground_busy(job.context, at=at)
+                return {"gate": "foreground_busy", "skip_reason": "foreground_busy"}
+            self._clear_foreground_busy_streak(job.context)
         deadline = job.deadline_at or job.intent.thought.opportunity.expires_at
         if deadline <= at:
             return {"gate": "opportunity_expired", "skip_reason": "opportunity_expired"}
@@ -3465,7 +3510,9 @@ class ProactiveContacts:
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
             if foreground_busy(self.runtime, request.context, at=at):
+                self._note_foreground_busy(request.context, at=at)
                 raise TaskError("contact_conversation_changed", "a foreground reply is currently in flight")
+            self._clear_foreground_busy_streak(request.context)
         preferences = self._policy(request.context, data["purpose"], at,
                                    token=data["preference_token"], contact_id=row["contact_id"],
                                    administrator_test=administrator_test,

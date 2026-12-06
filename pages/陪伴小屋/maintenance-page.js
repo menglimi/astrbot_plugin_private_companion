@@ -2136,6 +2136,16 @@ window.CompanionMaintenancePage = (() => {
     }).join("") + "</div>";
   }
 
+  function providerSupportsTask(task, provider) {
+    if (!provider) return false;
+    const caps = Array.isArray(provider.capabilities) ? provider.capabilities : [];
+    const required = Array.isArray(task?.capabilities) ? task.capabilities : [];
+    if (required.every(capability => caps.includes(capability))) return true;
+    return task?.kind === "conversation.video_narration"
+      && provider.supports_video_relay === true
+      && caps.includes("text");
+  }
+
   function diagnosticItems(data, stats) {
     const items = [];
     const add = (severity, category, title, detail, action) => items.push({severity, category, title, detail, action: action || ""});
@@ -2156,12 +2166,20 @@ window.CompanionMaintenancePage = (() => {
       for (const task of modelStatus.tasks) {
         const primary = task.fields?.provider?.value || "";
         const fallback = task.fields?.fallback?.value || "";
-        const required = Array.isArray(task.capabilities) ? task.capabilities : [];
         const primaryModel = byId.get(primary);
         const title = taskName(task.kind) + "路由";
-        if (!primary) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider", "请检查下方模型任务配置中的主路由。", "route");
+        const optionalVideo = task.kind === "conversation.video_narration";
+        const hasCapableProvider = providers.some(item => providerSupportsTask(task, item));
+        const compatible = providerSupportsTask(task, primaryModel);
+        if (optionalVideo && (!primary || !primaryModel || !compatible) && !hasCapableProvider) {
+          add("info", "tasks", taskName(task.kind) + "已自动跳过",
+            "当前未配置支持视频理解的模型；无视频模型时自动跳过该可选任务，不影响日常聊天与测试。", "route");
+          continue;
+        }
+        if (!primary) add(optionalVideo ? "info" : "warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider",
+          optionalVideo ? "可选任务：未配置视频模型时自动跳过，不影响日常聊天与测试。" : "请检查下方模型任务配置中的主路由。", "route");
         else if (!primaryModel) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "的 Provider 不可用", primary + " 未出现在当前 V2 模型路由中。", "route");
-        else if (!required.every(capability => (primaryModel.capabilities || []).includes(capability))) {
+        else if (!compatible) {
           add("error", task.kind === "conversation.reply" ? "model" : "tasks", title + "能力不匹配", primary + " 缺少此任务要求的能力。", "route");
         }
         const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
@@ -2576,15 +2594,18 @@ window.CompanionMaintenancePage = (() => {
       const fallback = String(task.fields?.fallback?.value || "");
       const route = providers.get(primary);
       const required = Array.isArray(task.capabilities) ? task.capabilities : [];
-      const compatible = route && required.every(capability => (route.capabilities || []).includes(capability));
+      const optionalVideo = task.kind === "conversation.video_narration";
+      const compatible = providerSupportsTask(task, route);
+      const hasCapableProvider = Array.from(providers.values()).some(item => providerSupportsTask(task, item));
       const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
       /* A registry default never fails the route: routing clamps it to the
          Provider at send time. Only an explicitly saved value can be too big. */
       const limitDefault = task.fields?.max_output_tokens?.source === "default";
       const outputFits = !route || !outputLimit || limitDefault
         || outputLimit <= Number(route.max_output_tokens || 0);
-      const result = !primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok";
-      const label = result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用";
+      const optionalVideoSkipped = optionalVideo && (!primary || !route || !compatible) && !hasCapableProvider;
+      const result = optionalVideoSkipped ? "info" : (!primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok");
+      const label = optionalVideoSkipped ? "可选 · 自动跳过" : (result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用");
       const routeText = primary ? primary + (fallback ? " · 备用 " + fallback : " · 无备用") : "未设置主 Provider";
       const meta = [required.join(" + ") || "无额外能力", task.application_state || "应用状态未知"].join(" · ");
       return fmt('<article data-state="{{0}}"><div><strong>{{1}}</strong><small>{{2}} · {{3}}</small></div><span>{{4}}</span></article>',

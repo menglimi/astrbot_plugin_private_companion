@@ -370,7 +370,8 @@ class ConfigurationWebAPI:
             if action == "configure":
                 raw = await request.body()
                 if len(raw) > 32768:
-                    raise ValueError("configuration request is too large")
+                    raise TaskError("configuration_payload_too_large",
+                                    "configuration request exceeds 32 KB limit")
                 data = _document(raw, expected={"section", "operation_key", "edit_token", "changes"},
                                  optional=("reset", "target_id", "role_id"))
                 if data["section"] not in self.sections:
@@ -481,7 +482,9 @@ class ConfigurationWebAPI:
             # 这时给一个可重试的明确结果，而不是让异常冒成 500。
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            logger.warning("[CompanionV2] 配置接口请求无效 action=%s error_type=%s",
+                           action, type(error).__name__)
             return outcome_response(Outcome.failed("configuration_request_invalid",
                                                    "invalid UTF-8 configuration request"))
 
@@ -733,7 +736,9 @@ class ConfigurationWebAPI:
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError) as error:
+            logger.warning("[CompanionV2] 配置接口请求无效 action=reset_window error_type=%s",
+                           type(error).__name__)
             return outcome_response(Outcome.failed("configuration_request_invalid",
                                                    "invalid UTF-8 window reset request"))
 
@@ -888,7 +893,9 @@ class ConfigurationWebAPI:
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
+            logger.warning("[CompanionV2] 配置接口请求无效 action=layers_delete error_type=%s",
+                           type(error).__name__)
             return outcome_response(Outcome.failed("configuration_request_invalid",
                                                    "invalid UTF-8 layer delete request"))
 
@@ -922,6 +929,8 @@ class ConfigurationWebAPI:
         except StorageOpenError:
             return outcome_response(Outcome.failed(
                 "configuration_storage_unavailable", "the configuration store is not available"))
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
+            logger.warning("[CompanionV2] 配置接口请求无效 action=layers_purge_ghosts error_type=%s",
+                           type(error).__name__)
             return outcome_response(Outcome.failed("configuration_request_invalid",
                                                    "invalid UTF-8 purge ghosts request"))

@@ -136,6 +136,13 @@ def _calendar_transition_crossed(calendar, *, since, now):
     return False
 
 
+def _parse_iso_moment(value: str) -> datetime:
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    return datetime.fromisoformat(raw)
+
+
 def _schedule_at(calendar, at, timezone_name):
     try:
         zone = ZoneInfo(timezone_name or "Asia/Shanghai")
@@ -145,8 +152,8 @@ def _schedule_at(calendar, at, timezone_name):
     for item in calendar.get("items", ()):
         if item["kind"] not in ("role_plan", "commitment") or item["state"] != "accepted":
             continue
-        start = datetime.fromisoformat(item["start"])
-        end = datetime.fromisoformat(item["end"])
+        start = _parse_iso_moment(item["start"])
+        end = _parse_iso_moment(item["end"])
         if end <= at:
             continue
         period = {"title": item["title"],
