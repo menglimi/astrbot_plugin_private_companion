@@ -206,6 +206,7 @@ from companion_v2.host.tick_offload import (
     stage_state_maintenance,
     uses_default_method,
 )
+from companion_v2.proactive.cache_sharing import ForegroundPrefixCache
 from companion_v2.proactive.configuration import ContactConfigurationOwner, GROUP as CONTACT_GROUP, with_contact_fields
 from companion_v2.proactive.rhythm_configuration import migrate_legacy_intensity
 from companion_v2.proactive.service import ProactiveContacts
@@ -384,6 +385,8 @@ class CompanionApplication:
         self.qzone = (QzoneService(runtime, self.qzone_settings, qzone_transport, now=self.now)
                       if qzone_transport is not None else None)
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
+        self.foreground_prefix_cache = ForegroundPrefixCache(runtime)
+        self.proactive.foreground_prefix_cache = self.foreground_prefix_cache
         self.memory_push = memory_push
         self.role_life = PersistentRoleLifeLedger(runtime, now=self.now)
         self.role_growth = PersistentRoleGrowthLedger(runtime, now=self.now)
@@ -943,6 +946,11 @@ class CompanionApplication:
         from companion_v2.conversation.reset import reset_window
 
         result = reset_window(self.runtime, window, reset_id=reset_id, at=self.now())
+        if getattr(self, "foreground_prefix_cache", None) is not None:
+            self.foreground_prefix_cache.invalidate_window(
+                window,
+                reset_at=str(result.get("reset_at") or ""),
+            )
         batches = set(result["batches"])
         for work, worker in tuple(self._workers.values()):
             if work.batch_id in batches:
@@ -2036,6 +2044,8 @@ class CompanionApplication:
             await self.memory_reflection.close()
             await self.proactive.close()
             await self.contact_schedule.close()
+            if getattr(self, "foreground_prefix_cache", None) is not None:
+                await self.foreground_prefix_cache.close()
             if self._image_migration_task is not None and not self._image_migration_task.done():
                 self._image_migration_task.cancel()
                 await asyncio.gather(self._image_migration_task, return_exceptions=True)

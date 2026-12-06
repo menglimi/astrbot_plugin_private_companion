@@ -210,12 +210,54 @@ def build_wire(envelope, *, model_name=""):
         trigger_mats = [m for m in materials if m["purpose"] in trigger_purposes]
         ordered_materials = [*static_mats, *dialogue_mats, *trigger_mats]
         user_document = {}
-        if request.user_instruction:
+        if request.shared_system_prefix:
+            # Opt-in cache-sharing proactive path: keep messages[0] byte-identical
+            # to the pure sanitized role prefix (shared across foreground / plan /
+            # compose / judge), carry ALL request.context.materials and task/output
+            # contracts in the trailing user payload (zero capability loss), and
+            # enforce strict user/assistant alternation (zero consecutive same-role
+            # messages / HTTP 400).
+            shared_guidance_parts = [
+                part for part in (
+                    request.instruction,
+                    envelope.task_prompt,
+                    contract,
+                    perception,
+                    request.user_instruction,
+                    composition.final_instruction,
+                )
+                if isinstance(part, str) and part.strip()
+            ]
+            if shared_guidance_parts:
+                user_document["round_guidance"] = "\n".join(shared_guidance_parts)
+        elif request.user_instruction:
             user_document["round_guidance"] = request.user_instruction
         user_document["materials"] = ordered_materials
         user_document["deferred"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred]
         user_document["unavailable"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]
         user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if request.shared_system_prefix:
+            from companion_v2.proactive.cache_sharing import (
+                PROACTIVE_SESSION_START_ANCHOR,
+                normalize_multi_turn_messages,
+            )
+
+            messages = [{"role": "system", "content": request.shared_system_prefix}]
+            normalized_turns = normalize_multi_turn_messages(request.multi_turn_history)
+            if normalized_turns and normalized_turns[0][0] == "assistant":
+                messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
+            for turn_role, turn_text in normalized_turns:
+                messages.append({"role": turn_role, "content": turn_text})
+            if messages[-1]["role"] == "user":
+                messages[-1] = {
+                    "role": "user",
+                    "content": messages[-1]["content"] + "\n\n" + user_content,
+                }
+            else:
+                messages.append({"role": "user", "content": user_content})
+        else:
+            messages = [*composition.system_messages,
+                        {"role": "user", "content": user_content}]
     else:
         user_document = {
             "materials": materials,
@@ -225,8 +267,8 @@ def build_wire(envelope, *, model_name=""):
         if request.user_instruction:
             user_document["round_guidance"] = request.user_instruction
         user_content = encode_prompt(user_document)
-    messages = [*composition.system_messages,
-                {"role": "user", "content": user_content}]
+        messages = [*composition.system_messages,
+                    {"role": "user", "content": user_content}]
     raw_policy = getattr(envelope, "image_history_budget", None)
     image_budget_policy = raw_policy if isinstance(raw_policy, ImageHistoryBudgetPolicy) else ImageHistoryBudgetPolicy()
     inline_image_count = 0

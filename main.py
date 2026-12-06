@@ -2800,6 +2800,9 @@ class PrivateCompanionV2StagingPlugin(Star):
             unregister_active_core_reply(event)
             return
         state["_active_provider_request"] = req
+        # Snapshot the pre-injection system prompt before V2 appends foreground-only
+        # perception policies, chat JSON prohibitions, voice markup, or tool catalogs.
+        pre_injection_system_prompt = getattr(req, "system_prompt", "") or ""
         with measure_core_preparation(event, "prompt_injection", now=self.staging.now):
             inject_core_reply_perception_policy(event, req)
             inject_core_reply_prompt(event, req)
@@ -2899,6 +2902,35 @@ class PrivateCompanionV2StagingPlugin(Star):
         inject_qq_emoji_react_tool(event, req)
         from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
         capture_core_reply_tool_names(event, req)
+        if application is not None:
+            try:
+                prefix_cache = getattr(application, "foreground_prefix_cache", None)
+                ctx = prepared.get("context") if isinstance(prepared, dict) else None
+                role_instruction = prepared.get("instruction") if isinstance(prepared, dict) else None
+                candidate_prefix = (
+                    pre_injection_system_prompt
+                    if isinstance(pre_injection_system_prompt, str) and pre_injection_system_prompt.strip()
+                    else (role_instruction if isinstance(role_instruction, str) else "")
+                )
+                if (prefix_cache is not None and ctx is not None
+                        and getattr(getattr(getattr(ctx, "scope", None), "kind", None), "value", None) == "private"
+                        and isinstance(candidate_prefix, str) and candidate_prefix.strip()):
+                    prev_snap = prefix_cache.get_cached(ctx, role_instruction=role_instruction)
+                    snap = prefix_cache.record(
+                        ctx,
+                        candidate_prefix,
+                        role_instruction=role_instruction,
+                        at=self.staging.now(),
+                        persist=False,
+                    )
+                    if snap is not None and (
+                        prev_snap is None
+                        or prev_snap.system_hash != snap.system_hash
+                        or prev_snap.persona_sha256 != snap.persona_sha256
+                    ):
+                        prefix_cache.schedule_persist(snap, submit=getattr(observer, "submit", None))
+            except Exception as error:
+                logger.debug("[CompanionV2] 前台缓存前缀记录跳过 error_type=%s", type(error).__name__)
 
     @staticmethod
     def _append_core_reply_video_frames(parts, videos, *, start_number=1):
