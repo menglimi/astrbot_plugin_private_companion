@@ -119,6 +119,43 @@ class PrivateReplyFollowUpTests(unittest.TestCase):
                 self.assertIsNone(manager.fold("target", followup, "修正后的第二条"))
                 self.assertIsNone(manager.active_for("target"))
 
+    def test_finish_from_aborted_turn1_never_destroys_turn2_window_or_folded_turn3(self):
+        manager = PrivateReplyFollowUps()
+        turn1 = event("第一句", 0)
+        extras1 = {}
+        turn1.get_extra = lambda key, default=None, e=extras1: e.get(key, default)
+        turn1.set_extra = lambda key, val, e=extras1: e.__setitem__(key, val)
+        w1 = manager.start("target", turn1, "ev-1", ((turn1, "第一句", turn1.created_at),))
+        self.assertEqual(w1.turn_token, 1)
+
+        # Turn 1 soft-barge-in aborted and closed by event identity.
+        extras1["_companion_v2_soft_barge_in_aborted"] = True
+        self.assertTrue(manager.finish_event(turn1, reason="soft_barge_in"))
+
+        # Turn 2 opens a new follow-up window on the same umo and folds Turn 3.
+        turn2 = event("第一句\n第二句", 1)
+        extras2 = {}
+        turn2.get_extra = lambda key, default=None, e=extras2: e.get(key, default)
+        turn2.set_extra = lambda key, val, e=extras2: e.__setitem__(key, val)
+        w2 = manager.start("target", turn2, "ev-2", ((turn2, "第一句\n第二句", turn2.created_at),))
+        self.assertEqual(w2.turn_token, 2)
+
+        turn3 = event("第三句追问", 2)
+        self.assertIs(manager.fold("target", turn3, "第三句追问"), w2)
+
+        # Turn 1 finishes later (both direct event and an untokened wrapper on the same umo).
+        self.assertFalse(manager.finish(turn1))
+        untokened_wrapper = event("", 3)
+        self.assertFalse(manager.finish(untokened_wrapper))
+
+        # Turn 2's window and Turn 3 remain intact!
+        self.assertIs(manager.active_for("target"), w2)
+        pending, entries, _pa, _aa = manager.drain_for_request(turn2, close_window=True)
+        self.assertEqual([item[1] for item in pending], ["第三句追问"])
+        self.assertEqual([item[1] for item in entries], ["第一句\n第二句", "第三句追问"])
+        self.assertTrue(manager.finish(turn2))
+        self.assertIsNone(manager.active_for("target"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,8 +21,12 @@ from .private_closing import LIMITS as PRIVATE_CLOSING_LIMITS
 from .private_closing import Settings as PrivateClosingSettings
 from .private_debounce import DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS
 from .private_debounce import LIMITS as PRIVATE_DEBOUNCE_LIMITS
+from .private_debounce import PRESET_CONFIGS as PRIVATE_DEBOUNCE_PRESET_CONFIGS
+from .private_debounce import PRESET_MODES as PRIVATE_DEBOUNCE_PRESET_MODES
 from .private_debounce import Policy as PrivateDebounceSettings
 from .private_debounce import SEMANTIC_MODES as PRIVATE_DEBOUNCE_SEMANTIC_MODES
+from .private_debounce import _UNSET as _PRIVATE_DEBOUNCE_UNSET
+from .private_debounce import infer_preset as infer_private_debounce_preset
 from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
 from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
 from .private_reply_decision import Settings as PrivateReplyDecisionSettings
@@ -301,10 +305,17 @@ def private_debounce_settings(values):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce semantic switch must be boolean")
     has_mode = "private_debounce_semantic_mode" in values
+    has_legacy = "private_debounce_semantic_enabled" in values
     semantic_mode = values["private_debounce_semantic_mode"] if has_mode else None
+    semantic_enabled = values["private_debounce_semantic_enabled"] if has_legacy else _PRIVATE_DEBOUNCE_UNSET
     if has_mode and (type(semantic_mode) is not str or semantic_mode not in PRIVATE_DEBOUNCE_SEMANTIC_MODES):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce semantic mode is invalid")
+    has_preset = "private_debounce_preset" in values
+    preset = values["private_debounce_preset"] if has_preset else None
+    if has_preset and (type(preset) is not str or preset not in PRIVATE_DEBOUNCE_PRESET_MODES):
+        raise ConfigurationError("reply_configuration_invalid",
+                                 "private debounce preset is invalid")
     for key, (minimum, maximum) in PRIVATE_DEBOUNCE_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid",
@@ -313,8 +324,9 @@ def private_debounce_settings(values):
         return PrivateDebounceSettings.from_milliseconds(
             settings["private_debounce_enabled"], settings["private_debounce_min_ms"],
             settings["private_debounce_max_ms"], settings["private_debounce_total_ms"],
-            semantic_enabled=settings["private_debounce_semantic_enabled"],
-            semantic_mode=semantic_mode)
+            semantic_enabled=semantic_enabled,
+            semantic_mode=semantic_mode,
+            preset=preset)
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce timing is invalid") from error
@@ -404,6 +416,7 @@ def validate(values):
     private_debounce = set(PRIVATE_DEBOUNCE_DEFAULTS)
     private_reply_decision = set(PRIVATE_REPLY_DECISION_DEFAULTS)
     private_debounce_timing = private_debounce - {
+        "private_debounce_preset",
         "private_debounce_semantic_enabled",
         "private_debounce_semantic_mode",
     }
@@ -723,6 +736,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                         source_revision=legacy.source_revision)})
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
         debounce_mode_key = GROUP + ".private_debounce_semantic_mode"
+        debounce_preset_key = GROUP + ".private_debounce_preset"
         debounce_legacy = snapshot.fields.get(debounce_legacy_key)
         debounce_mode = snapshot.fields.get(debounce_mode_key)
         if (debounce_legacy is not None and debounce_mode is not None
@@ -734,6 +748,33 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                 debounce_mode_key: replace(debounce_mode, value=derived_mode,
                     source=debounce_legacy.source, explicit=debounce_legacy.explicit,
                     source_revision=debounce_legacy.source_revision)})
+            debounce_mode = snapshot.fields[debounce_mode_key]
+        elif (debounce_legacy is not None and debounce_mode is not None
+                and debounce_mode.source is not None):
+            # ``private_debounce_semantic_mode`` is the single source of truth.
+            # Keep the read view of legacy ``semantic_enabled`` aligned so v7.5.3
+            # rows storing (mode="laya", enabled=False) at the same revision never
+            # silently downgrade Laya to "off".
+            aligned_legacy = debounce_mode.value != "off"
+            if debounce_legacy.value is not aligned_legacy:
+                snapshot = replace(snapshot, fields={**snapshot.fields,
+                    debounce_legacy_key: replace(debounce_legacy, value=aligned_legacy)})
+        debounce_preset = snapshot.fields.get(debounce_preset_key)
+        if debounce_preset is not None:
+            min_f = snapshot.fields.get(GROUP + ".private_debounce_min_ms")
+            max_f = snapshot.fields.get(GROUP + ".private_debounce_max_ms")
+            total_f = snapshot.fields.get(GROUP + ".private_debounce_total_ms")
+            if min_f is not None and max_f is not None and total_f is not None and debounce_mode is not None:
+                inferred = infer_private_debounce_preset(
+                    min_f.value, max_f.value, total_f.value, debounce_mode.value
+                )
+                if debounce_preset.source is None:
+                    if inferred != debounce_preset.value:
+                        snapshot = replace(snapshot, fields={**snapshot.fields,
+                            debounce_preset_key: replace(debounce_preset, value=inferred)})
+                elif debounce_preset.value != "custom" and inferred != debounce_preset.value:
+                    snapshot = replace(snapshot, fields={**snapshot.fields,
+                        debounce_preset_key: replace(debounce_preset, value="custom")})
         from companion_v2.relationships.account_link_settings import overlay_snapshot
         return overlay_snapshot(self.runtime, target, fields, snapshot)
 
@@ -741,11 +782,19 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
     def _normalize_semantic_debounce_changes(normalized):
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
         debounce_mode_key = GROUP + ".private_debounce_semantic_mode"
+        debounce_preset_key = GROUP + ".private_debounce_preset"
+        if debounce_preset_key in normalized:
+            preset_value = normalized[debounce_preset_key]
+            preset_cfg = PRIVATE_DEBOUNCE_PRESET_CONFIGS.get(preset_value)
+            if isinstance(preset_cfg, dict):
+                for short_key, preset_field_value in preset_cfg.items():
+                    full_key = GROUP + "." + short_key
+                    if full_key not in normalized:
+                        normalized[full_key] = preset_field_value
         if debounce_mode_key in normalized:
             mode_value = normalized[debounce_mode_key]
-            if (debounce_legacy_key not in normalized
-                    and type(mode_value) is str and mode_value in PRIVATE_DEBOUNCE_SEMANTIC_MODES):
-                normalized[debounce_legacy_key] = mode_value == "onnx"
+            if type(mode_value) is str and mode_value in PRIVATE_DEBOUNCE_SEMANTIC_MODES:
+                normalized[debounce_legacy_key] = mode_value != "off"
         elif debounce_legacy_key in normalized:
             legacy_value = normalized[debounce_legacy_key]
             if type(legacy_value) is bool:

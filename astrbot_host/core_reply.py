@@ -23,6 +23,30 @@ logger = logging.getLogger(__name__)
 
 CORE_REPLY_CONTEXT_EXTRA = "_companion_v2_core_reply_context"
 _COMPANION_PLUGIN_NAME = "astrbot_plugin_private_companion"
+SOFT_BARGE_IN_EXTRA = "_companion_v2_soft_barge_in_aborted"
+
+
+def is_core_reply_turn_discarded(event: Any) -> bool:
+    """Return True when ``event`` was soft-barge-in aborted, recalled, suppressed, or skipped."""
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return False
+    try:
+        if getter(SOFT_BARGE_IN_EXTRA) is True:
+            return True
+        state = getter(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return False
+    if not isinstance(state, dict):
+        return False
+    return bool(
+        state.get("recall_aborted")
+        or state.get("silent_suppressed")
+        or state.get("soft_barge_in_aborted")
+        or (state.get("group_participation") or {}).get("mode") == "skip"
+    )
 # Pre-send verification rejections that intentionally silence an outbound reply
 # rather than representing a transport or authorization fault. Suppressing them
 # cleanly at the send boundary avoids bubbling unhandled TaskError tracebacks
@@ -553,6 +577,9 @@ def _invoke_event_runner_abort(event: Any) -> bool:
             except Exception:
                 pass
     return invoked
+
+
+abort_core_reply_runner = _invoke_event_runner_abort
 
 
 def abort_active_core_reply(
@@ -1337,7 +1364,7 @@ def prepare_core_reply_event(
             # owner, and presentation bookkeeping written further down belongs
             # to that owner instead of being cleared by a late adoption.
             _adopt_reloaded_owner(event)
-            if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+            if is_core_reply_turn_discarded(event):
                 suppress_recalled_turn_history(event)
                 return None
             if private_reply_interrupted(state, has_media=_message_has_media(message)):
@@ -1414,8 +1441,11 @@ def prepare_core_reply_event(
                 except BaseException:
                     release_pending_voice_claim(event)
                     raise
-                if private_reply_interrupted(state, has_media=part_has_media or _message_has_media(wire)):
+                if state.get("soft_barge_in_aborted") or private_reply_interrupted(
+                        state, has_media=part_has_media or _message_has_media(wire)):
                     release_pending_voice_claim(event)
+                    if state.get("soft_barge_in_aborted"):
+                        suppress_recalled_turn_history(event)
                     break
                 arm_private_reply_interrupt()
                 state["send_attempts"] += 1
@@ -1538,7 +1568,7 @@ def prepare_core_reply_event(
                         ext_kwargs["generator"] = _gated_external_stream()
                     return await state["_original_send_streaming"](*ext_args, **ext_kwargs)
                 return await state["_original_send_streaming"](*args, **kwargs)
-            if state.get("silent_suppressed") or state.get("group_participation", {}).get("mode") == "skip":
+            if is_core_reply_turn_discarded(event):
                 suppress_recalled_turn_history(event)
                 notify_delivery("finished")
                 restore_core_reply_event(event)
@@ -1594,18 +1624,30 @@ def prepare_core_reply_event(
                         chain_has_potential_group_review_media,
                         enforce_group_image_review_gate,
                     )
+                    if is_core_reply_turn_discarded(event):
+                        suppress_recalled_turn_history(event)
+                        return
                     async for chunk in stream:
+                        if is_core_reply_turn_discarded(event):
+                            suppress_recalled_turn_history(event)
+                            return
                         assert_core_reply_connection(event)
                         chunk_chain = getattr(chunk, "chain", None)
                         if chain_has_potential_group_review_media(chunk_chain):
                             gate_outcome = await enforce_group_image_review_gate(
                                 event, chunk, source="core_reply_stream"
                             )
+                            if is_core_reply_turn_discarded(event):
+                                suppress_recalled_turn_history(event)
+                                return
                             if gate_outcome.blocked_count > 0:
                                 if gate_outcome.message is None:
                                     continue
                                 chunk = gate_outcome.message
                         if not accounted_by_parts and is_core_sendable_message(chunk):
+                            if is_core_reply_turn_discarded(event):
+                                suppress_recalled_turn_history(event)
+                                return
                             start_stream()
                         chunks.append(_plain_text(chunk))
                         yield chunk
@@ -1615,6 +1657,9 @@ def prepare_core_reply_event(
                     original_kwargs["generator"] = observed_stream()
             try:
                 await authorize_delivery()
+                if is_core_reply_turn_discarded(event):
+                    suppress_recalled_turn_history(event)
+                    return None
                 if not hasattr(stream, "__aiter__") and is_core_sendable_message(stream):
                     start_stream()
                 try:

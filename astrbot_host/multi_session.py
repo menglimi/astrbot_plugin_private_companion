@@ -482,6 +482,9 @@ class CoreReplyPlan:
     debounce: PrivateDebouncePolicy | None = None
     connection_lease: object = None
     private_reply_decision: PrivateReplyDecisionSettings | None = None
+    reply_settings_snapshot: object = None
+    recent_dialogue: tuple[dict[str, str], ...] = ()
+    prewarm: object = None
 
 
 class PrivateDialogueDenied(TaskError):
@@ -1376,21 +1379,36 @@ class MultiHostSession:
             self._validate_core_group_admission(group_admission, context, captured)
             debounce = None
             private_reply_decision = None
+            reply_snapshot = None
+            recent_dialogue: tuple[dict[str, str], ...] = ()
             try:
-                snapshot = self.application.reply_settings.snapshot(
+                reply_snapshot = self.application.reply_settings.snapshot(
                     context.actor, context, self.now())
-                values = {name: snapshot.values[GROUP + "." + name]
-                          for name in PRIVATE_DEBOUNCE_DEFAULTS}
+                values = {name: reply_snapshot.values[GROUP + "." + name]
+                          for name in PRIVATE_DEBOUNCE_DEFAULTS
+                          if (GROUP + "." + name) in reply_snapshot.values}
                 debounce = private_debounce_settings(values)
                 if context.scope.kind is ScopeKind.PRIVATE:
-                    decision_values = {name: snapshot.values.get(GROUP + "." + name, default)
+                    decision_values = {name: reply_snapshot.values.get(GROUP + "." + name, default)
                                        for name, default in PRIVATE_REPLY_DECISION_DEFAULTS.items()}
                     private_reply_decision = PrivateReplyDecisionSettings.from_values(decision_values)
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
+            if context.scope.kind is ScopeKind.PRIVATE and debounce is not None and debounce.semantic_mode == "laya":
+                try:
+                    from .private_debounce_prewarm import read_recent_private_dialogue
+                    recent_dialogue = await asyncio.to_thread(
+                        read_recent_private_dialogue, self.application, context, at=self.now(), limit=2,
+                    )
+                except Exception:
+                    recent_dialogue = ()
             return CoreReplyOutcome.success(CoreReplyPlan(
-                captured, context, debounce, connection_lease, private_reply_decision))
+                captured, context, debounce, connection_lease,
+                private_reply_decision=private_reply_decision,
+                reply_settings_snapshot=reply_snapshot,
+                recent_dialogue=recent_dialogue,
+            ))
         except TaskError as error:
             return CoreReplyOutcome.from_failure(error)
         except Exception as error:
@@ -1452,6 +1470,21 @@ class MultiHostSession:
                 silence = True
         return bool(silence)
 
+    async def prewarm_core_reply_static(self, plan):
+        """Speculatively pre-warm read-only, user-text-independent state during debounce."""
+        if plan is None:
+            return None
+        context = getattr(plan, "context", None)
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        from .private_debounce_prewarm import prewarm_private_turn_static
+        return await prewarm_private_turn_static(
+            self.application,
+            context,
+            at=self.now(),
+            reply_snapshot=getattr(plan, "reply_settings_snapshot", None),
+        )
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1510,6 +1543,13 @@ class MultiHostSession:
                         and isinstance(getattr(part, "text", None), str))
                     captured = replace(captured, text=raw_text,
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
+                prewarm = getattr(plan, "prewarm", None) if plan is not None else None
+                if not (
+                    prewarm is not None
+                    and callable(getattr(prewarm, "is_valid_for", None))
+                    and prewarm.is_valid_for(context.key)
+                ):
+                    prewarm = None
                 segmentation_settings, presentation_settings = None, None
                 group_tool_profile = "full"
                 private_tool_profile = "full"
@@ -1528,7 +1568,11 @@ class MultiHostSession:
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
                         from dataclasses import fields
-                        snapshot = self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        snapshot = (
+                            prewarm.reply_settings_snapshot
+                            if prewarm is not None and prewarm.reply_settings_snapshot is not None
+                            else self.application.reply_settings.snapshot(context.actor, context, self.now())
+                        )
                         presentation_settings = {name: snapshot.values[GROUP + "." + name]
                                                  for name in OUTPUT_TEXT_FIELDS}
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
@@ -1568,7 +1612,11 @@ class MultiHostSession:
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
-                                simulation = self.application.role_state.read(context, at=self.now(), injection=True)
+                                simulation = (
+                                    prewarm.role_state_simulation
+                                    if prewarm is not None and isinstance(prewarm.role_state_simulation, dict)
+                                    else self.application.role_state.read(context, at=self.now(), injection=True)
+                                )
                                 values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
                                 if isinstance(values.get("energy"), int):
                                     segmentation_settings.setdefault("role_energy", values["energy"])
@@ -1790,7 +1838,8 @@ class MultiHostSession:
                             group_trigger=group_trigger,
                             private_group_context=private_group_context,
                             official_knowledge_hits=official_knowledge_hits,
-                            laya_decision=presealed_laya_decision)
+                            laya_decision=presealed_laya_decision,
+                            prewarm=prewarm)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -2008,6 +2057,18 @@ class MultiHostSession:
                     **({"_laya_bundle_outcome": laya_bundle_outcome} if laya_bundle_outcome else {}),
                     **({"_laya_bundle_reason": laya_bundle_reason} if laya_bundle_reason else {}),
                     **({"_laya_bundle_included_group_decision": True} if laya_bundle_included_group else {}),
+                    **({
+                        "_prewarm_relationship_profile": {
+                            "context_key": prewarm.context_key,
+                            "live": prewarm.relationship_profile_live,
+                            "fields": prewarm.relationship_profile_fields,
+                        },
+                        "_prewarm_image_access_warmed": prewarm.image_access_warmed,
+                        "debounce_prewarm": {
+                            "reused": True,
+                            "elapsed_ms": prewarm.elapsed_ms,
+                        },
+                    } if prewarm is not None else {}),
                 })
             except TaskError as error:
                 return CoreReplyOutcome.from_failure(error)

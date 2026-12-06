@@ -8,14 +8,21 @@ from pathlib import Path
 import threading
 
 
+from companion_v2.conversation.private_debounce import (
+    content_characters,
+    ends_incomplete,
+    has_deferral_or_media_cue,
+)
+
+
 logger = logging.getLogger(__name__)
 
 FAST_PATH_LONG_TEXT_CHARS = 40
 FAST_PATH_MIN_REMAINING_SECONDS = 0.3
+FAST_PATH_MIN_VISIBLE_CHARS = 5
 DEFAULT_LAYA_MAX_TIMEOUT_SECONDS = 2.0
-_INCOMPLETE_SUFFIXES = (
-    "...", "……", "…", "，", ",", "、", "；", ";", "：", ":", "—", "--", "~", "～",
-)
+LAYA_UNFINISHED_EXTENSION_SECONDS = 2.5
+LAYA_UNCERTAIN_EXTENSION_SECONDS = 1.2
 _TERMINAL_PUNCTUATION = ("。", "！", "？", "!", "?")
 
 
@@ -23,7 +30,9 @@ def fast_path_complete_reason(text, remaining) -> str | None:
     """Return a non-empty skip reason when a burst can proceed without calling Laya.
 
     Any truthy return value means the burst is treated as complete in 0ms with
-    zero network/model overhead.
+    zero network/model overhead. Never fast-paths ultra-short fragments
+    (``visible_len <= 4``), bare punctuation (e.g. ``？`` / ``...``), trailing
+    incomplete markers, or explicit deferral/media-coming cues.
     """
     if remaining is not None:
         try:
@@ -35,11 +44,15 @@ def fast_path_complete_reason(text, remaining) -> str | None:
     stripped = str(text or "").strip()
     if not stripped:
         return "empty"
-    if stripped.endswith(_INCOMPLETE_SUFFIXES):
+    if has_deferral_or_media_cue(stripped):
+        return None
+    if ends_incomplete(stripped):
+        return None
+    visible_len = sum(1 for char in stripped if not char.isspace())
+    if visible_len < FAST_PATH_MIN_VISIBLE_CHARS or content_characters(stripped) == 0:
         return None
     if stripped.endswith(_TERMINAL_PUNCTUATION):
         return "terminal_punctuation"
-    visible_len = sum(1 for char in stripped if not char.isspace())
     if visible_len >= FAST_PATH_LONG_TEXT_CHARS:
         return "long_complete"
     return None
@@ -287,8 +300,16 @@ def classifier_from_config(config):
 class LayaTurnCompleteness:
     """Single-head turn_state completeness classifier backed by the configured Laya service."""
 
-    def __init__(self, service_resolver, *, options=None, wait_seconds=None,
-                 max_timeout=DEFAULT_LAYA_MAX_TIMEOUT_SECONDS):
+    def __init__(
+        self,
+        service_resolver,
+        *,
+        options=None,
+        wait_seconds=None,
+        max_timeout=DEFAULT_LAYA_MAX_TIMEOUT_SECONDS,
+        unfinished_extension_seconds=LAYA_UNFINISHED_EXTENSION_SECONDS,
+        uncertain_extension_seconds=LAYA_UNCERTAIN_EXTENSION_SECONDS,
+    ):
         self.service_resolver = service_resolver
         raw_options = options if isinstance(options, dict) else {}
         if wait_seconds is None:
@@ -301,17 +322,42 @@ class LayaTurnCompleteness:
         else:
             self.wait_seconds = min(120.0, max(0.01, float(wait_seconds)))
         self.max_timeout = max(0.1, float(max_timeout))
+        self.unfinished_extension_seconds = min(
+            self.wait_seconds, max(0.01, float(unfinished_extension_seconds))
+        )
+        self.uncertain_extension_seconds = min(
+            self.wait_seconds, max(0.01, float(uncertain_extension_seconds))
+        )
         self.closed = False
 
-    async def check_incomplete(self, text, remaining, *, context=None,
-                               input_parts=(), event_ref=None) -> bool | None:
-        """Return True if Laya says the burst is unfinished, False if complete, None on fail-open."""
+    async def classify_turn_state(
+        self,
+        text,
+        remaining,
+        *,
+        context=None,
+        input_parts=(),
+        event_ref=None,
+        recent_dialogue=(),
+        elapsed_ms=None,
+        input_count=None,
+        attachment_kinds=(),
+    ) -> dict | None:
+        """Return tri-state turn completeness dict or None on fail-open.
+
+        Returns ``{"turn_state": "complete" | "unfinished" | "uncertain",
+        "fast_path": bool, "reason": str}``.
+        """
         if self.closed:
             return None
         skip_reason = fast_path_complete_reason(text, remaining)
         if skip_reason is not None:
             logger.debug("[CompanionV2] 私聊 Laya 补话判断直通放行 reason=%s", skip_reason)
-            return False
+            return {"turn_state": "complete", "fast_path": True, "reason": skip_reason}
+        has_image = any(str(kind) == "Image" for kind in (attachment_kinds or ()))
+        if has_deferral_or_media_cue(text) and not has_image:
+            logger.debug("[CompanionV2] 私聊补话命中显式等待/发图提示，强制判定未说完")
+            return {"turn_state": "unfinished", "fast_path": True, "reason": "deferral_cue"}
         service = self.service_resolver(context) if callable(self.service_resolver) else None
         if service is None:
             return None
@@ -338,11 +384,37 @@ class LayaTurnCompleteness:
         set_trace = getattr(service, "set_trace", None)
         if callable(set_trace):
             set_trace(event_ref=event_ref, source="private_debounce")
-        facts = {
+        cleaned_parts = [str(item) for item in input_parts[-8:] if str(item).strip()]
+        resolved_count = (
+            input_count
+            if isinstance(input_count, int) and not isinstance(input_count, bool) and input_count > 0
+            else (len(cleaned_parts) if cleaned_parts else 1)
+        )
+        facts: dict = {
             "scope_kind": "private",
             "user_text": str(text or "")[-2000:],
-            "input_parts": [str(item) for item in input_parts[-8:] if str(item).strip()],
+            "input_parts": cleaned_parts,
+            "input_count": resolved_count,
         }
+        if recent_dialogue:
+            bounded_recent = []
+            for item in list(recent_dialogue)[-2:]:
+                if not isinstance(item, dict):
+                    continue
+                speaker = item.get("speaker") or item.get("role")
+                body = str(item.get("text") or "").strip()[:150]
+                if speaker in {"user", "assistant"} and body:
+                    bounded_recent.append({"speaker": speaker, "text": body})
+            if bounded_recent:
+                facts["recent_dialogue"] = bounded_recent
+        if type(elapsed_ms) in (int, float) and elapsed_ms >= 0:
+            facts["elapsed_ms"] = int(elapsed_ms)
+        if attachment_kinds:
+            kinds = [str(kind).strip()[:24] for kind in attachment_kinds if str(kind).strip()][:6]
+            if kinds:
+                facts["attachment_kinds"] = kinds
+        if has_deferral_or_media_cue(text):
+            facts["deferral_cue"] = True
         try:
             result = await asyncio.wait_for(
                 service.classify_turn_completeness(facts, timeout_seconds=budget),
@@ -356,7 +428,39 @@ class LayaTurnCompleteness:
             return None
         if not isinstance(result, dict) or result.get("status") != "ok":
             return None
-        return result.get("turn_state") == "unfinished"
+        turn_state = result.get("turn_state")
+        if turn_state not in {"complete", "unfinished", "uncertain"}:
+            return None
+        return {"turn_state": turn_state, "fast_path": False, "reason": "laya"}
+
+    async def check_incomplete(
+        self,
+        text,
+        remaining,
+        *,
+        context=None,
+        input_parts=(),
+        event_ref=None,
+        recent_dialogue=(),
+        elapsed_ms=None,
+        input_count=None,
+        attachment_kinds=(),
+    ) -> bool | None:
+        """Return True if Laya says the burst is unfinished, False if complete, None on fail-open."""
+        outcome = await self.classify_turn_state(
+            text,
+            remaining,
+            context=context,
+            input_parts=input_parts,
+            event_ref=event_ref,
+            recent_dialogue=recent_dialogue,
+            elapsed_ms=elapsed_ms,
+            input_count=input_count,
+            attachment_kinds=attachment_kinds,
+        )
+        if outcome is None:
+            return None
+        return outcome["turn_state"] == "unfinished"
 
     def close(self):
         self.closed = True
