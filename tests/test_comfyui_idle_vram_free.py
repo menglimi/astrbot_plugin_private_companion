@@ -114,6 +114,18 @@ class ComfyUIIdleConfigValidationTests(unittest.TestCase):
         self.assertEqual(normalize_comfyui_idle_unload_seconds(10, strict=False), 0)
         self.assertEqual(normalize_comfyui_idle_unload_seconds(9999, strict=False), 0)
 
+    def test_idle_unload_does_not_invalidate_a_saved_comfyui_task(self):
+        directory = Path(self.temp.name)
+        legacy = _minimal_comfy_config()
+        legacy.pop("idle_unload_seconds")
+        previous = NativeTransportBackend("comfyui", legacy, directory)
+        disabled = NativeTransportBackend("comfyui", _minimal_comfy_config(), directory)
+        enabled = NativeTransportBackend("comfyui", _minimal_comfy_config(idle_unload_seconds=120), directory)
+        relocated = NativeTransportBackend("comfyui", _minimal_comfy_config(base_url="http://127.0.0.1:8189"), directory)
+        self.assertEqual(previous.revision, disabled.revision)
+        self.assertEqual(previous.revision, enabled.revision)
+        self.assertNotEqual(previous.revision, relocated.revision)
+
     def test_conf_schema_declares_native_v2_comfyui_idle_unload_seconds(self):
         schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf-8"))

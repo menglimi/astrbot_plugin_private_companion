@@ -116,7 +116,11 @@ class NativeTransportBackend:
             raise NativeImageError("native_endpoint_invalid")
         self.config["base_url"] = raw
         self.directory = Path(directory)
-        self.revision = fingerprint({"backend": backend, "config": self.config})
+        recovery_config = self.config.copy()
+        if backend == "comfyui":
+            # Idle unload scheduling does not change which server owns a saved task.
+            recovery_config.pop("idle_unload_seconds", None)
+        self.revision = fingerprint({"backend": backend, "config": recovery_config})
         self._closed = False
         if backend == "comfyui":
             if idle_unloader is not None:
