@@ -23,8 +23,9 @@ from companion_v2.system_prompts.background_rules import (
 )
 
 from .configuration import GROUP, PURPOSES, judge_exempt_purposes
-from .prompts import (MEMORY_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
-                      _recent_timing, evidence_materials, history_materials)
+from .prompts import (MEMORY_INSTRUCTION, PROACTIVE_SHARED_SYSTEM_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION,
+                      TOPIC_CONTINUITY_INSTRUCTION, _recent_timing, evidence_materials, history_materials,
+                      split_proactive_role_instruction)
 
 
 KIND = "proactive.judge"
@@ -37,7 +38,7 @@ DECISIONS = ("send", "drop", "rewrite")
 PRESCREEN_CHOICES = ("send", "drop", "needs_rewrite")
 DEFAULT_PRESCREEN_MIN_CONFIDENCE = 0.78
 PRESCREEN_TIMEOUT_SECONDS = 1.5
-REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling"})
+REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling", "cringe_self_talk"})
 _logger = logging.getLogger(__name__)
 
 
@@ -183,7 +184,7 @@ def _slim_judge_dialogue(dialogue):
     return tuple(reversed(kept))
 
 
-def judge_request(job, *, prompt_overrides=None):
+def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
     local_fields = job.get("local") or {}
@@ -216,6 +217,10 @@ def judge_request(job, *, prompt_overrides=None):
         draft["thought"] = job["thought"]
     if job.get("awaiting_user_reply") is not None:
         draft["awaiting_user_reply"] = bool(job["awaiting_user_reply"])
+    if job.get("unanswered_afterglow"):
+        draft["unanswered_afterglow"] = True
+    if job.get("unanswered_streak") is not None:
+        draft["unanswered_streak"] = int(job["unanswered_streak"])
     expression_rules = tuple(str(item) for item in (job.get("expression_rules") or ())
                              if isinstance(item, str) and item)
     protected_statements = tuple(item for item in (job.get("protected_statements") or ())
@@ -234,17 +239,26 @@ def judge_request(job, *, prompt_overrides=None):
     raw_history = job.get("history", ())
     slim_history = tuple(raw_history)[-JUDGE_HISTORY_ITEM_LIMIT:] if isinstance(raw_history, (list, tuple)) else raw_history
     slim_dialogue = _slim_judge_dialogue(job.get("dialogue", ()))
+    timezone_name = local_fields.get("timezone") if isinstance(local_fields, dict) else None
+    history_anchor = job.get("history_anchor_at") or job.get("observed_at")
     materials.extend(history_materials(slim_history, dialogue=slim_dialogue,
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
-                                       sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction)))
+                                       sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction),
+                                       now=history_anchor, timezone_name=timezone_name))
     if expression_rules:
         materials.extend(PromptMaterial("role.expression", "expression_style_rule", payload)
                          for payload in expression_rules)
     trigger = BackgroundPromptTrigger(job["cause_id"], job["context"].actor.principal,
                                       job["context"].scope, job["observed_at"])
+    stable_role_instruction, role_expression_suffix = split_proactive_role_instruction(job["role_instruction"])
     judge_guidance = overrides.get("proactive_judge", PROACTIVE_JUDGE_GUIDANCE).strip()
     continuity = overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION).strip()
-    instruction = "\n".join(filter(None, (
+    # Keep system prompt (`instruction`) byte-identical to `proactive.plan` and
+    # `proactive.compose` so `proactive.judge` reuses 100% of the cached persona
+    # + stable-profile prefix; all judge-specific and per-turn conditional rules
+    # ride in `user_instruction` (`round_guidance`).
+    round_guidance = "\n".join(filter(None, (
+        role_expression_suffix,
         judge_guidance,
         PROACTIVE_JUDGE_FORMAT,
         continuity,
@@ -255,10 +269,15 @@ def judge_request(job, *, prompt_overrides=None):
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))
-    return PromptRequest(trigger, job["role_instruction"],
-                         SealedForegroundContext(tuple(materials), (), ()),
-                         instruction,
-                         job["context"].role_binding, output_format=OUTPUT_FORMAT)
+    request = PromptRequest(trigger, stable_role_instruction,
+                            SealedForegroundContext(tuple(materials), (), ()),
+                            PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
+                            job["context"].role_binding, output_format=OUTPUT_FORMAT,
+                            user_instruction=round_guidance)
+    if shared_system_prefix:
+        from .cache_sharing import apply_cache_sharing
+        request = apply_cache_sharing(request, shared_system_prefix=shared_system_prefix)
+    return request
 
 
 def judge_output(text):

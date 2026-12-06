@@ -951,9 +951,9 @@ PROACTIVE_JUDGE_PRESCREEN_QUESTION = {
             "方向可行但措辞略生硬、可能需微调润色或无法确定时选 needs_rewrite 交由完整复核模型处理。"
         ),
         "criteria": {
-            "send": "草稿自然真诚、符合角色口吻与当前时段、不重复已有历史，可以直接发送。",
-            "drop": "草稿明显打扰、重复此前说过的话、与事实/时段冲突或越界，应直接放弃发送。",
-            "needs_rewrite": "话题可行但措辞生硬、略显机械、涉及敏感边界或把握不足，需要完整人格复核模型进一步审改。",
+            "send": "草稿自然真诚、符合角色口吻与当前时段、不重复已有历史；熟人间的自然关心或打趣问句（如「又熬夜啦？」「吃午饭没？」）与 unanswered_afterglow 轻追问也可直接放行。",
+            "drop": "草稿明显打扰、重复此前说过的话、与事实/时段冲突、越界，或属于脱离语境自言自语编冷笑话/和自己玩无聊小游戏（cringe_self_talk），应直接放弃发送。",
+            "needs_rewrite": "话题可行但措辞生硬、略显机械、句尾带免责套话或把握不足，需要完整人格复核模型进一步审改。",
         },
     }
 }
@@ -967,17 +967,30 @@ def render_proactive_judge_prescreen_state(entry: dict) -> str:
     draft_body = str(entry.get("body") or "")[:1200]
     local_info = entry.get("local") if isinstance(entry.get("local"), dict) else {}
     recent_dialogue = []
-    for item in (entry.get("dialogue") or ())[-4:]:
+    for item in (entry.get("dialogue") or ())[-6:]:
         if isinstance(item, dict) and str(item.get("text") or "").strip():
             recent_dialogue.append({
                 "role": str(item.get("role") or item.get("speaker") or ""),
                 "text": str(item.get("text") or "")[:240],
             })
+    recent_history = []
+    for item in (entry.get("history") or ())[-4:]:
+        if isinstance(item, dict) and str(item.get("text") or "").strip():
+            recent_history.append({
+                "delivered_at": str(item.get("delivered_at") or item.get("at") or "")[:40],
+                "text": str(item.get("text") or "")[:200],
+            })
+    unanswered_raw = entry.get("unanswered_streak")
+    if unanswered_raw is None and isinstance(entry.get("interaction"), dict):
+        unanswered_raw = entry["interaction"].get("contacts_since_last_input")
+    unanswered_streak = int(unanswered_raw) if isinstance(unanswered_raw, int) and not isinstance(unanswered_raw, bool) else 0
     facts: dict[str, Any] = {
         "purpose": str(entry.get("purpose") or ""),
         "draft_body": draft_body,
         "local_time": str(local_info.get("local_time") or local_info.get("part_of_day") or "")[:80],
         "awaiting_user_reply": bool(entry.get("awaiting_user_reply")),
+        "unanswered_streak": max(0, unanswered_streak),
+        "unanswered_afterglow": bool(entry.get("unanswered_afterglow")),
         "has_expression_rules": bool(entry.get("expression_rules")),
         "has_dedup_warning": bool(entry.get("dedup_instruction")),
     }
@@ -985,6 +998,16 @@ def render_proactive_judge_prescreen_state(entry: dict) -> str:
         facts["thought"] = str(entry["thought"])[:300]
     if recent_dialogue:
         facts["recent_dialogue"] = recent_dialogue
+    if recent_history:
+        facts["recent_proactive_history"] = recent_history
+    role_state = entry.get("role_state")
+    if isinstance(role_state, dict) and role_state:
+        compact_state = {
+            key: value for key, value in role_state.items()
+            if key in ("mood", "energy", "busy", "sleep", "location") and value not in (None, "")
+        }
+        if compact_state:
+            facts["role_state"] = compact_state
     return json.dumps({"facts": facts, "decision_fields": ["proactive_judge_triage"]},
                       ensure_ascii=False, separators=(",", ":"))
 

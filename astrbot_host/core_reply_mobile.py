@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 
 from companion_v2.capabilities.models import CapabilityDesiredState
+from companion_v2.capabilities.privacy import is_core
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.conversation.desktop_presence import (
     presence_staleness_thresholds,
@@ -25,7 +27,7 @@ from companion_v2.screen.configuration import (
 )
 from companion_v2.screen.models import SCREEN_EXTENSION
 
-from .core_reply_health import authorized_mobile_snapshot
+from .core_reply_health import REALITY_EXTENSION, _reality_registry, authorized_mobile_snapshot
 from .native_extensions.screen_observer import screen_window_consented
 
 
@@ -49,17 +51,86 @@ def phone_scene_snapshot(application, context, at):
         return None
 
 
+def _read_allow_prompt_coordinates_flag(source) -> bool:
+    if isinstance(source, Mapping):
+        if source.get("mobile.allow_prompt_coordinates") is True:
+            return True
+        mobile = source.get("mobile")
+        if isinstance(mobile, Mapping) and mobile.get("allow_prompt_coordinates") is True:
+            return True
+    return False
+
+
+def _is_private_owner_context(application, context) -> bool:
+    """Strictly verify private-owner scope; group and non-owner windows fail closed."""
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return False
+    actor = getattr(context, "actor", None)
+    principal = getattr(actor, "principal", None)
+    account_text = str(getattr(principal, "native_account_id", "") or "").strip() if principal is not None else ""
+    scope_text = str(getattr(scope, "native_scope_id", "") or "").strip()
+    if not account_text or not scope_text or scope_text == "*" or account_text != scope_text:
+        return False
+    subject = getattr(actor, "subject", None)
+    runtime = getattr(application, "runtime", None)
+    if runtime is None or subject is None:
+        return False
+    try:
+        return bool(is_core(runtime, subject))
+    except Exception:
+        return False
+
+
+def allow_prompt_coordinates_for(application, context, *, snapshot=None) -> bool:
+    """Return True only for an opted-in private owner chat; strictly False in groups."""
+    if not _is_private_owner_context(application, context):
+        return False
+    if _read_allow_prompt_coordinates_flag(getattr(application, "config", None)):
+        return True
+    if _read_allow_prompt_coordinates_flag(getattr(application, "host_config", None)):
+        return True
+    registry = _reality_registry(application)
+    service = registry.active_service(REALITY_EXTENSION) if registry is not None else None
+    if service is not None:
+        cfg_bool = getattr(service, "_cfg_bool", None)
+        if callable(cfg_bool):
+            try:
+                if cfg_bool("mobile.allow_prompt_coordinates", False) is True:
+                    return True
+            except Exception:
+                pass
+        if _read_allow_prompt_coordinates_flag(getattr(service, "config", None)):
+            return True
+    if isinstance(snapshot, Mapping):
+        privacy = snapshot.get("privacy")
+        if isinstance(privacy, Mapping) and privacy.get("allow_prompt_coordinates") is True:
+            return True
+    return False
+
+
 def location_scene_snapshot(application, context, at):
-    """Return a bounded, desensitized mobile location summary for private chat only.
+    """Return a bounded mobile location summary for private chat only.
 
     Shares the exact private-window, role-enablement and capability-consent gate
     used by health and foreground phone activity; group chats always get None.
+    Coordinates and trajectory are stripped by default and passed through ONLY
+    when the private owner opts into ``mobile.allow_prompt_coordinates``.
     """
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
     snapshot = authorized_mobile_snapshot(application, context)
     if snapshot is None:
         return None
+    allow_coords = allow_prompt_coordinates_for(application, context, snapshot=snapshot)
     try:
-        return project_location_context(snapshot, observed_at=at)
+        return project_location_context(
+            snapshot,
+            observed_at=at,
+            allow_prompt_coordinates=allow_coords,
+            scope_kind=getattr(scope, "kind", None),
+        )
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机位置降级 error_type=%s", type(error).__name__)
         return None
@@ -277,6 +348,7 @@ def desktop_presence_snapshot(application, context, at):
 
 
 __all__ = [
+    "allow_prompt_coordinates_for",
     "desktop_live_capture_window_capable",
     "desktop_live_capture_window_settings",
     "desktop_presence_snapshot",

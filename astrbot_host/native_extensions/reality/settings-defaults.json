@@ -54,6 +54,7 @@
     "allowed_user_id": "",
     "session_ttl_hours": 168,
     "location_ttl_seconds": 900,
+    "allow_prompt_coordinates": false,
     "amap_reverse_geocode_enabled": false,
     "amap_api_key": "",
     "amap_cache_ttl_seconds": 1800,

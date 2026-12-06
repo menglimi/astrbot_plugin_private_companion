@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -71,16 +72,24 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         self.settings(app, {"dedup_enabled": False}).unwrap()
         source, _ = await self.contact_with_evidence(app)
         self.advance(app, 1)
+        self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
+            json.dumps({"decision": "send", "text": "第二条独立确认的主动消息。"}, ensure_ascii=False)
+        ))
         second = (await self.contact(app, self.opportunity("derived"))).unwrap().task
         await self.delivery_state(app, second.task_id, "delivered")
         record = json.loads(app.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE task_id = ?", (second.task_id,))[0])
         self.assertEqual(record["sources"], [])
         self.assertEqual(len(record["history"]["references"]), 1)
         app.proactive.sources.revoke(source, expected_governance_revision=1, observed_at=self.clock.now()).unwrap()
-        self.assertEqual(app.background_history.recent(self.contact_context()).unwrap(), ())
+        # Revoking Contact #1's source hides Contact #1, without cascading to wipe independent Contact #2!
+        surviving = app.background_history.recent(self.contact_context()).unwrap()
+        self.assertEqual([item["text"] for item in surviving], ["第二条独立确认的主动消息。"])
+        self.model_behavior = None
         third = (await self.contact(app, self.opportunity("after-revocation"))).unwrap().task
         await self.delivery_state(app, third.task_id, "delivered")
-        self.assertFalse(any(m.owner == "delivery.history" for m in self.called[-1].original.context.materials))
+        hist_materials = [m for m in self.called[-1].original.context.materials if m.owner == "delivery.history"]
+        self.assertEqual(len(hist_materials), 1)
+        self.assertEqual(json.loads(hist_materials[0].payload)["text"], "第二条独立确认的主动消息。")
 
     async def test_history_withdrawal_during_foreground_generation_discards_derived_reply(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))

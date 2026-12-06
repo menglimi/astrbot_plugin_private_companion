@@ -440,7 +440,8 @@ class ConversationStateContext:
                 blocks.append(reply_instruction(simulation, guidance=""))
             blocks.append(mood.prompts.reply(simulation.get("values", {}).get("mood"), dynamics,
                                              neutral=dynamics.get("neutral", True)))
-        blocks.extend(schedule_instruction(item) for item in schedules)
+        # The role_schedule material already carries the JSON items once; emit rules only here.
+        blocks.extend(schedule_instruction(item, include_items=False) for item in schedules)
         if intensity:
             # Zero injects nothing at all; a positive dial adds one bounded block.
             blocks.extend(humanized.instruction(projection["simulation"], intensity=intensity)

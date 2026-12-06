@@ -26,6 +26,7 @@ from companion_v2.model_gateway.media_budget import (
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall
 from companion_v2.model_gateway.perception import capability_instruction
 from companion_v2.model_gateway.prompt_composer import compose_prompt
+from companion_v2.role_work.background_prefix import BACKGROUND_ROLE_WORK_OUTPUT_NOTE
 from companion_v2.conversation.media.animation import PromptAnimation
 from companion_v2.conversation.media.generated import OWNER as GENERATED_IMAGE_OWNER, _GeneratedPromptImage
 from companion_v2.conversation.media.reply import ImageReplyDraft, INSTRUCTION as REPLY_IMAGE_INSTRUCTION
@@ -57,8 +58,8 @@ REPLY_CONTRACT = (
 )
 
 BACKGROUND_OUTPUT_NOTES = {
-    "role_state": "本轮是后台状态维护。只输出包含 energy、hunger、health、sleep、busy、mood、location、cycle、presence、online_mode、conditions 的完整 JSON 对象。可以选填 review_after_minutes（整数或 null）。字段类型遵循本轮状态协议，不写聊天回复。",
-    "calendar_planning": "本轮是后台日程规划。仅输出本轮模式要求的 JSON 对象：daily/horizon 使用 items，refine 使用 detail，intervention 使用 changes；不写聊天回复或额外说明。",
+    "role_state": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
+    "calendar_planning": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
     "role_self_review": (
         "本轮是后台自我复盘。只输出一个 JSON 对象，顶层只允许 summary 和 guidance 两个字段："
         "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条必须且只能包含 "
@@ -193,15 +194,81 @@ def build_wire(envelope, *, model_name=""):
             "statement 必须是 text 的逐字连续原文，observed 使用提供的 evidence 句柄，"
             "subjective/question 的 evidence 为 null。" + stream_contract
             if request.output_format == "conversation" else BACKGROUND_OUTPUT_NOTES.get(request.output_format, "")))
-    user_document = {
-        "materials": materials,
-        "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
-        "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
-    }
-    if request.user_instruction:
-        user_document["round_guidance"] = request.user_instruction
-    messages = [*composition.system_messages,
-                {"role": "user", "content": encode_prompt(user_document)}]
+    if request.output_format in ("proactive_contact", "proactive_plan"):
+        # Cache-friendly ordering: place static/semi-static contact profile,
+        # expression rules, memory, and slim round_guidance BEFORE volatile
+        # dynamic dialogue/trigger materials so KV-cache prefix hits stay high.
+        static_purposes = frozenset({
+            "relationship_profile", "person_card", "expression_style_rule", "learned_style",
+            "pinned_memory", "current_memory", "external_memory",
+        })
+        trigger_purposes = frozenset({
+            "contact_evidence", "communication_state", "contact_intent", "proactive_draft", "contact_brief",
+        })
+        static_mats = [m for m in materials if m["purpose"] in static_purposes]
+        dialogue_mats = [m for m in materials if m["purpose"] not in static_purposes and m["purpose"] not in trigger_purposes]
+        trigger_mats = [m for m in materials if m["purpose"] in trigger_purposes]
+        ordered_materials = [*static_mats, *dialogue_mats, *trigger_mats]
+        user_document = {}
+        if request.shared_system_prefix:
+            # Opt-in cache-sharing proactive path: keep messages[0] byte-identical
+            # to the pure sanitized role prefix (shared across foreground / plan /
+            # compose / judge), carry ALL request.context.materials and task/output
+            # contracts in the trailing user payload (zero capability loss), and
+            # enforce strict user/assistant alternation (zero consecutive same-role
+            # messages / HTTP 400).
+            shared_guidance_parts = [
+                part for part in (
+                    request.instruction,
+                    envelope.task_prompt,
+                    contract,
+                    perception,
+                    request.user_instruction,
+                    composition.final_instruction,
+                )
+                if isinstance(part, str) and part.strip()
+            ]
+            if shared_guidance_parts:
+                user_document["round_guidance"] = "\n".join(shared_guidance_parts)
+        elif request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_document["materials"] = ordered_materials
+        user_document["deferred"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred]
+        user_document["unavailable"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]
+        user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if request.shared_system_prefix:
+            from companion_v2.proactive.cache_sharing import (
+                PROACTIVE_SESSION_START_ANCHOR,
+                normalize_multi_turn_messages,
+            )
+
+            messages = [{"role": "system", "content": request.shared_system_prefix}]
+            normalized_turns = normalize_multi_turn_messages(request.multi_turn_history)
+            if normalized_turns and normalized_turns[0][0] == "assistant":
+                messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
+            for turn_role, turn_text in normalized_turns:
+                messages.append({"role": turn_role, "content": turn_text})
+            if messages[-1]["role"] == "user":
+                messages[-1] = {
+                    "role": "user",
+                    "content": messages[-1]["content"] + "\n\n" + user_content,
+                }
+            else:
+                messages.append({"role": "user", "content": user_content})
+        else:
+            messages = [*composition.system_messages,
+                        {"role": "user", "content": user_content}]
+    else:
+        user_document = {
+            "materials": materials,
+            "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
+            "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
+        }
+        if request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_content = encode_prompt(user_document)
+        messages = [*composition.system_messages,
+                    {"role": "user", "content": user_content}]
     raw_policy = getattr(envelope, "image_history_budget", None)
     image_budget_policy = raw_policy if isinstance(raw_policy, ImageHistoryBudgetPolicy) else ImageHistoryBudgetPolicy()
     inline_image_count = 0

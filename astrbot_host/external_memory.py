@@ -137,16 +137,84 @@ async def prepare_external_memory(native_context, application, context, native_i
     )
 
 
+async def _read_memory_owner_fallback(native_context, application, context, *, query="", purpose="recall",
+                                      limit=8, max_chars=2400):
+    """Fallback to active ``read_memory_owner`` bridge when no registry ``read`` provider is registered."""
+    if native_context is None or context.scope.kind is not ScopeKind.PRIVATE:
+        return None
+    try:
+        from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
+        owner_handle = read_memory_owner(native_context)
+    except Exception:
+        return None
+    if not owner_handle.ownership.delegated or owner_handle.handle is None:
+        return None
+    handle = owner_handle.handle
+    reader = None
+    for method_name in ("recall_for_private_companion", "read_memories", "recall_memories", "query_memories"):
+        candidate = getattr(handle, method_name, None)
+        if callable(candidate):
+            reader = candidate
+            break
+    if reader is None:
+        return None
+    try:
+        access = application.memory.writer.access
+        access.check(context)
+        policy = access.policy_for(context)
+        effective_limit = policy.context_items if limit is None else int(limit)
+        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
+        if effective_limit <= 0 or effective_chars <= 0:
+            return None
+        bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
+        request = memory_read_request(
+            context, purpose=purpose, query=bounded_query,
+            limit=effective_limit, max_chars=effective_chars,
+        )
+        raw = reader(request)
+        if hasattr(raw, "__await__"):
+            raw = await raw
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("items"), (list, tuple)):
+            return None
+        items, remaining = [], effective_chars
+        for value in raw["items"][:effective_limit]:
+            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
+                continue
+            item = {key: value[key] for key in ("id", "content", "occurred_at", "source",
+                    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id")
+                    if isinstance(value.get(key), str)}
+            if not item["content"].strip():
+                continue
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            if size > remaining:
+                continue
+            items.append(item)
+            remaining -= size
+        if not items:
+            return None
+        provider_id = str(owner_handle.ownership.plugin_id or "memory_companion")
+        return {"provider_id": provider_id, "items": items}
+    except Exception as error:
+        logger.warning("[CompanionV2] 外部记忆桥回退召回未注入 error_type=%s", type(error).__name__)
+        return None
+
+
 async def prepare_background_external_memory(native_context, application, context, *,
                                              query="", purpose="recall", limit=8, max_chars=2400):
     """Background task (proactive/diary/reflect) read bridge, kept intact even when handles_model_memory=True."""
-    return await _read_external_memory(
+    material = await _read_external_memory(
         native_context, application, context,
         query=query,
         purpose=purpose,
         respect_model_memory_owner=False,
         limit=limit,
         max_chars=max_chars,
+    )
+    if material is not None:
+        return material
+    return await _read_memory_owner_fallback(
+        native_context, application, context,
+        query=query, purpose=purpose, limit=limit, max_chars=max_chars,
     )
 
 

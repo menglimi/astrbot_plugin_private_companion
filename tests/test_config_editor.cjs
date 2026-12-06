@@ -497,8 +497,12 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 209);
-  assert.equal(new Set(contact.map(item => item.field)).size, 209);
+  assert.equal(contact.length, 211);
+  assert.equal(new Set(contact.map(item => item.field)).size, 211);
+  assert.ok(contact.some(item => item.field === 'cache_sharing_proactive'
+    && item.sectionTitle === '开口判定、人格复核与缓存共享'));
+  assert.ok(contact.some(item => item.field === 'cache_sharing_history_turns'
+    && item.sectionTitle === '开口判定、人格复核与缓存共享'));
   assert.ok(contact.some(item => item.field === 'morning_chain_enabled'
     && item.sectionTitle === '起床与晨间确认'));
   assert.ok(contact.some(item => item.field === 'balance_awareness_enabled'
@@ -1975,7 +1979,7 @@ test('a group participation refusal is translated instead of shown raw', async (
 const CONTACT_KINDS = {
   boolean: [
     "affection.enabled", "allow_insomnia_night_message", "automatic_enabled",
-    "balance_awareness_enabled", "balance_include_amount_in_message", "care.enabled", "chat.enabled",
+    "balance_awareness_enabled", "balance_include_amount_in_message", "cache_sharing_proactive", "care.enabled", "chat.enabled",
     "creation.enabled", "date_checkin_enabled", "dedup_enabled", "dedup_last_message_enabled",
     "enable_daily_greetings", "enable_llm_proactive_persona_judge", "enable_proactive_burst", "enabled",
     "environment.enabled", "external_event_self_link_enabled", "followup.enabled", "greeting.enabled",
@@ -1994,6 +1998,7 @@ const CONTACT_KINDS = {
     "appointment_lag_minutes", "appointment_lead_minutes", "appointment_pre_silence_minutes",
     "balance_check_interval_minutes", "balance_critical_percent_threshold", "balance_critical_threshold",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
+    "cache_sharing_history_turns",
     "contact_followup_after_minutes", "contact_followup_cooldown_minutes",
     "dedup_last_message_window_minutes", "dedup_min_shared_tokens", "dedup_sent_window_minutes",
     "dedup_weather_window_minutes", "event_max_age_seconds", "external_event_self_link_cooldown_hours",
@@ -2055,6 +2060,7 @@ const CONTACT_DEFAULTS = {
   wake_morning_start: '05:00', wake_morning_end: '11:30', morning_wake_confidence_floor: 0.25,
   dedup_policies: 'semantic,content_fingerprint,life_event,event_revision',
   contact_followup_after_minutes: 45, contact_followup_cooldown_minutes: 180,
+  cache_sharing_history_turns: 8,
   reminder_followup_interval_minutes: 10, reminder_followup_max_count: 2,
   news_source_kind: 'host', news_hot_sources: 'weibo,hackernews', official_alert_min_severity: '',
   proactive_intensity_preset: 'off', balance_currency_label: '元',
@@ -2066,6 +2072,7 @@ const CONTACT_DEFAULTS = {
     .map(name => [`${name}.guidance_mode`, 'default'])),
 };
 const CONTACT_BOUNDS = {
+  cache_sharing_history_turns: [0, 24],
   contact_followup_after_minutes: [10, 1440],
   contact_followup_cooldown_minutes: [30, 2880],
   reminder_followup_interval_minutes: [3, 120],
@@ -2210,15 +2217,15 @@ test('a legacy pending revision conflict restores its draft without replaying th
   await drains();
 });
 
-test('the contact section renders all 209 editable fields exactly once', async () => {
+test('the contact section renders all 211 editable fields exactly once', async () => {
   const harnessed = await contactLoaded();
   const painted = harnessed.painted['proactive.contact'];
   assert.ok(painted, '主动联系偏好必须画进自己的挂载点');
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   const expected = plain(Object.keys(CONTACT_FIELDS));
-  assert.equal(rendered.length, 209, '209 个可编辑字段一个都不能少');
-  assert.equal(new Set(rendered).size, 209, '同一个字段不能出现在两段里');
+  assert.equal(rendered.length, 211, '211 个可编辑字段一个都不能少');
+  assert.equal(new Set(rendered).size, 211, '同一个字段不能出现在两段里');
   assert.deepEqual(rendered.slice().sort(), expected.slice().sort());
   assert.deepEqual(plain(container.order).slice().sort(), expected.slice().sort());
   /* 24 段全部画出来，段落 id 是测试能定位依赖说明的锚点。 */
@@ -2320,7 +2327,7 @@ test('the role dossier maps profile fields onto the purpose-built controls', () 
   assert.deepEqual(plain(profile.chipOptions.species.options),
     ['人类', '精灵', '仿生人', 'AI', '兽人']);
   assert.deepEqual(plain(profile.segmentedChoices), [
-    'expression_private_source_mode', 'expression_private_application_mode']);
+    'worldview_adaptation', 'expression_private_source_mode', 'expression_private_application_mode']);
   assert.deepEqual(plain(profile.choices.expression_private_source_mode),
     {owner: '主要陪伴对象', selected: '指定对象', all: '所有获准私聊'});
   assert.equal(profile.sections.at(-1).id, 'expression_learning');

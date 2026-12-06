@@ -1,7 +1,7 @@
 """Scheduled relationship contacts, with private text used only when a route asks for it."""
 
-import re
 from datetime import datetime, timedelta
+import re
 
 from companion_v2.conversation.reset import boundary
 from companion_v2.execution.models import TaskError, digest, require, stamp
@@ -22,20 +22,24 @@ INVITATION_SPACING = timedelta(hours=4)
 SLOT_PURPOSE_BRIEFS = {
     "affection": "关系窗口：可以表达一点具体的想念、亲近或撒娇；不把对方的沉默、旧情绪或未发生的事写成事实。",
     "care": "关系窗口：从角色自己注意到的小事或对方已知近况表达关心；不推断对方没吃饭、没睡好、生病或正在忙。",
-    "play": "关系窗口：可以发起一个具体的轻松玩法、玩笑或小挑战；不假装已经一起做过，也不催促对方接梗。",
-    "repair": "关系窗口：只有近期确有摩擦、误解或未收尾的话时才接住并修复；没有具体摩擦就换个独立切口或跳过。",
+    "play": "关系窗口：仅当近期对话、记忆或生活里有具体可接的梗或趣事时，轻松打趣一句；不要编造自言自语的冷笑话或无聊小游戏，找不到真实切口就跳过。",
+    "repair": "关系窗口：只有近期对话确有具体摩擦、误解或对方明确表达不适时才温和承接并修复；没有具体摩擦直接跳过。",
     "invitation": "关系窗口：先从此刻的角色日程、近况或真实对话里找一个顺口邀约的由头；有理由才提一个具体活动，找不到就留白。",
 }
 SLOT_FALLBACK_BRIEF = ("关系窗口：由角色带来一个具体的小念头、观察或轻问题；不要求重大事件，"
                        "不把沉默、旧情绪或推测写成事实，没有合适内容就跳过。")
 
-# Only needed to finish validating short-lived candidates written by older versions.
-_LEGACY_PURPOSE_CUES = {
-    "affection": re.compile(r"想你|喜欢你|爱你|在乎你|抱抱|miss you|love you|care about you", re.I),
-    "care": re.compile(r"累了|疲惫|难过|伤心|焦虑|压力大|撑不住|tired|exhausted|sad|anxious", re.I),
-    "play": re.compile(r"开个玩笑|讲个笑话|玩游戏|一起玩|好玩的|joke|play a game|let's play", re.I),
-    "repair": re.compile(r"你刚才|你之前|刚刚那句|你说错|让我不舒服|别这样|stop doing|that hurt", re.I),
-    "invitation": re.compile(r"一起.{0,12}(看|玩|去|做|吃|听)|我们.{0,12}(一起|下次)|let's (watch|play|go|try)", re.I),
+# Grounded slot-anchor cues: prevent unanchored random ``play`` / ``repair`` roulette
+# when recent private text carries no playful or friction signal.
+_SLOT_ANCHOR_CUES = {
+    "play": re.compile(
+        r"开个玩笑|讲个笑话|玩游戏|一起玩|好玩的|搞笑|笑死|哈哈|整活|玩梗|joke|play a game|let's play",
+        re.IGNORECASE,
+    ),
+    "repair": re.compile(
+        r"你刚才|你之前|刚刚那句|你说错|让我不舒服|别这样|不开心|生气|误会|委屈|sorry|stop doing|that hurt",
+        re.IGNORECASE,
+    ),
 }
 
 
@@ -77,17 +81,34 @@ class RelationshipContactEvents:
         return row["delivered_at"] if row is not None else None
 
     def prompt_candidates(self, context, preferences, event, at, *, opportunity=None,
-                          last_input_at=None, chat_available=False):
-        """Use the slot as the cause; one slot rotates through one enabled purpose.
+                          last_input_at=None, chat_available=False, unanswered=0):
+        """Use the slot as the cause; one slot rotates through one grounded enabled purpose.
 
-        Opening five relationship purposes for one otherwise generic slot produced
-        five near-identical model calls and five near-identical skipped records.
-        The slot is one conversational opening, so choose one purpose by a stable
-        seed and let the next slot rotate to another.
+        Retires unanchored random ``play`` cold-joke roulette and zero-friction
+        ``repair`` roulette:
+        - Whenever ``unanswered >= 1``, random ``play`` is hard-blocked.
+        - In multi-purpose slots, ``repair`` only enters on verified friction cues
+          and ``play`` only enters when recent private text carries an explicit
+          playful cue (explicit single-purpose configs still work for targeted tests).
         """
         if opportunity is None:
             return None
         purposes = [purpose for purpose in RELATIONSHIP_PURPOSES if not preferences.reason(purpose)]
+        if unanswered >= 1 and "play" in purposes:
+            purposes.remove("play")
+        recent_text = ""
+        if "repair" in purposes or "play" in purposes:
+            try:
+                recent_text = self._text(context, event, at)
+            except TaskError:
+                recent_text = ""
+        has_friction = bool(recent_text and _SLOT_ANCHOR_CUES["repair"].search(recent_text))
+        has_play_cue = bool(recent_text and _SLOT_ANCHOR_CUES["play"].search(recent_text))
+        sole_purpose = len(purposes) == 1 and not chat_available
+        if "repair" in purposes and not has_friction and not (sole_purpose and unanswered == 0):
+            purposes.remove("repair")
+        if "play" in purposes and not has_play_cue and not (sole_purpose and unanswered == 0):
+            purposes.remove("play")
         if "invitation" in purposes:
             last_input = last_input_at or stamp(event.received_at)
             recent_cutoff = stamp(at - INVITATION_SPACING)
@@ -131,11 +152,9 @@ class RelationshipContactEvents:
         if type(marker) is not dict:
             raise TaskError("contact_relationship_invalid", "relationship candidate marker is invalid")
 
-        if set(marker) == {"purpose", "event_key", "event_hash", "expires_at"}:
-            mode, purposes = "cue", (marker["purpose"],)
-        elif set(marker) == {"mode", "purposes", "event_key", "event_hash", "expires_at"}:
+        if set(marker) == {"mode", "purposes", "event_key", "event_hash", "expires_at"}:
             mode, purposes = marker["mode"], marker["purposes"]
-            if (mode not in ("cue", "prompt", "slot", "source") or type(purposes) is not list
+            if (mode not in ("prompt", "slot", "source") or type(purposes) is not list
                     or not purposes or any(type(purpose) is not str for purpose in purposes)
                     or len(set(purposes)) != len(purposes)):
                 raise TaskError("contact_relationship_invalid", "relationship candidate marker is invalid")
@@ -146,10 +165,9 @@ class RelationshipContactEvents:
             raise TaskError("contact_relationship_changed", "relationship candidate no longer matches its turn")
         if marker["event_hash"] != event.input_hash or event.received_at > at:
             raise TaskError("contact_relationship_changed", "relationship opportunity lost its original private turn")
-        if mode in ("cue", "prompt"):
+        if mode == "prompt":
             text = self._text(context, event, at)
-            if (digest(text) != marker["event_hash"]
-                    or mode == "cue" and not any(_LEGACY_PURPOSE_CUES[purpose].search(text) for purpose in purposes)):
+            if digest(text) != marker["event_hash"]:
                 raise TaskError("contact_relationship_changed", "legacy relationship evidence changed")
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             expires = event.received_at + timedelta(
@@ -164,7 +182,5 @@ class RelationshipContactEvents:
             if stamp(expires) != marker["expires_at"] or at >= expires:
                 raise TaskError("contact_relationship_expired", "relationship opportunity is no longer current")
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
-        if mode == "cue":
-            preferences.require_contact(purposes[0])
-        elif not any(preferences.reason(purpose) is None for purpose in purposes):
+        if not any(preferences.reason(purpose) is None for purpose in purposes):
             raise TaskError("contact_relationship_expired", "no relationship purpose remains enabled")

@@ -260,7 +260,7 @@ class StateBoardAndOffloadTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(basis["cycle_phase_hint"])
             self.assertFalse(basis["cycle_unknown_phase"])
             if guidance:
-                self.assertIn(guidance, envelope.instruction)
+                self.assertIn(guidance, envelope.instruction + "\n" + envelope.user_instruction)
 
     async def test_offloaded_state_maintenance_reaps_failure_with_5min_retry_backoff(self):
         _, app, context, _ = await self._ready_state()
