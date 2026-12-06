@@ -7,6 +7,7 @@ import json
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 from .news_sources import news_failure
@@ -68,6 +69,7 @@ class NewsContactEvents:
         self._maintenance_workers = {}
         self._closing_workers = []
         self._feed_locks = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self._closed = False
 
     def _port(self, preferences, context=None):
@@ -762,7 +764,14 @@ class NewsContactEvents:
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             if self._settings(context, preferences) == settings_hash:
                 seen = json.loads(row["seen_json"]) if row is not None else ()
-                self._save(context, settings_hash, at, checked=False, retry_after=at + RETRY, seen=seen)
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code=getattr(error, "code", type(error).__name__),
+                    task_kind="proactive.news_events",
+                    signature=settings_hash,
+                )
+                self._save(context, settings_hash, at, checked=False, retry_after=retry_dt, seen=seen)
                 self._save_diagnostic(context, {"last_attempt_at": stamp(at), "last_checked_at": None,
                     "failure": news_failure(error), "item_count": 0, "candidate": False}, port=port)
             return None
@@ -771,8 +780,16 @@ class NewsContactEvents:
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             if self._settings(context, preferences) == settings_hash:
                 seen = json.loads(row["seen_json"]) if row is not None else ()
-                self._save(context, settings_hash, at, checked=False, retry_after=at + RETRY, seen=seen)
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code="news_feed_empty",
+                    task_kind="proactive.news_events",
+                    signature=settings_hash,
+                )
+                self._save(context, settings_hash, at, checked=False, retry_after=retry_dt, seen=seen)
             return None
+        self._retry_backoff.record_success(context.key)
         at = self.contacts.tasks.now()
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         if self._settings(context, preferences) != settings_hash:

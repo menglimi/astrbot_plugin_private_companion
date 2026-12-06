@@ -8,6 +8,7 @@ import os
 import re
 
 from companion_v2.execution.models import TaskError, digest
+from .live_provider_catalog import get_live_provider, provider_supports_modality
 
 logger = logging.getLogger(__name__)
 
@@ -122,9 +123,24 @@ class NativeSlangSearch:
 
 class NativeSemanticModels:
     def __init__(self, context, default_analysis="", slang_search=None):
-        self.context, self.default_analysis = context, default_analysis
+        self.context = context
+        self._default_analysis = default_analysis
         self.slang_search = slang_search
         self._embedding_batch_limits = {}
+
+    @property
+    def default_analysis(self) -> str:
+        raw = self._default_analysis
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                return ""
+        return str(raw or "").strip()
+
+    @default_analysis.setter
+    def default_analysis(self, value) -> None:
+        self._default_analysis = value
 
     def providers(self, kind):
         getter = getattr(self.context, "get_all_providers" if kind == "analysis" else "get_all_" + kind + "_providers", None)
@@ -140,12 +156,8 @@ class NativeSemanticModels:
             identifier = identifier or self.default_analysis
         provider = None
         if identifier:
-            for name in ("get_" + kind + "_provider_by_id", "get_provider_by_id"):
-                getter = getattr(self.context, name, None)
-                if callable(getter):
-                    provider = getter(identifier)
-                    if provider is not None:
-                        break
+            live_kind = "text" if kind == "analysis" else kind
+            provider = get_live_provider(self.context, identifier, kind=live_kind)
         else:
             provider = next(iter(self.providers(kind)), None)
         methods = {"embedding": ("get_embedding", "get_embeddings", "get_embeddings_batch"),
@@ -215,16 +227,16 @@ class NativeSemanticModels:
     def _resolve_analysis_provider(self, identifier, images):
         provider = self.resolve(identifier, "analysis")
         if images:
-            config = getattr(provider, "provider_config", {})
-            if "image" not in (config.get("modalities") or ()):
+            if not provider_supports_modality(provider, "image"):
                 candidates = list(self.providers("analysis"))
-                if self.default_analysis:
+                default_id = self.default_analysis
+                if default_id:
                     try:
-                        candidates.insert(0, self.resolve(self.default_analysis, "analysis"))
+                        candidates.insert(0, self.resolve(default_id, "analysis"))
                     except TaskError:
                         pass
                 provider = next((candidate for candidate in candidates
-                    if "image" in (getattr(candidate, "provider_config", {}).get("modalities") or ())
+                    if provider_supports_modality(candidate, "image")
                     and callable(getattr(candidate, "text_chat", None))), None)
                 if provider is None:
                     raise TaskError("semantic_vision_provider_unavailable",

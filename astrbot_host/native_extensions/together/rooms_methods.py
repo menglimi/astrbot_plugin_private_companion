@@ -519,10 +519,13 @@ class TogetherRoomsMethods:
         provider_id = str(getattr(self, 'vision_provider_id', '') or '').strip()
         if provider_id:
             provider = self._get_provider_by_id(provider_id)
-            return provider if (callable(getattr(provider, 'text_chat', None))
-                and self._provider_image_capability(provider) is not False) else None
+            if (provider is not None and callable(getattr(provider, 'text_chat', None))
+                    and self._provider_image_capability(provider) is not False):
+                return provider
         provider = self._room_chat_provider(room)
-        return provider if provider is not None and self._provider_image_capability(provider) is not False else None
+        if provider is not None and self._provider_image_capability(provider) is not False:
+            return provider
+        return self._get_vision_provider()
 
     async def handle_room_payload(self, room: RoomSession, payload: dict[str, Any], *, member: RoomMember | None=None) -> None:
         member = member or self._ensure_room_members(room).get(room.user_id)

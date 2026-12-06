@@ -3147,18 +3147,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         native = getattr(self.staging, "context", None)
         if native is None:
             return
-        getter = getattr(native, "get_provider_by_id", None)
         all_providers = getattr(native, "get_all_providers", None)
         config_getter = getattr(native, "get_config", None)
-        if not all(callable(method) for method in (getter, all_providers, config_getter)):
+        if not all(callable(method) for method in (all_providers, config_getter)):
             return
-        from .astrbot_host.astrbot_compat import (
-            fallback_chat_provider_ids,
-            provider_supports_modality,
-        )
+        from .astrbot_host.astrbot_compat import fallback_chat_provider_ids
+        from .astrbot_host.live_provider_catalog import get_live_provider, provider_supports_modality
 
         selected = event.get_extra("selected_provider")
-        current = getter(selected) if isinstance(selected, str) and selected else None
+        current = get_live_provider(native, selected, kind="text") if isinstance(selected, str) and selected else None
         if current is None:
             resolver = getattr(native, "get_using_provider_async", None)
             if callable(resolver):
@@ -3173,7 +3170,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         candidate_ids = (preferred, *(fallbacks if isinstance(fallbacks, (list, tuple)) else ()))
         loaded = all_providers()
         for provider_id in candidate_ids:
-            candidate = getter(provider_id) if isinstance(provider_id, str) and provider_id else None
+            candidate = (get_live_provider(native, provider_id, kind="text")
+                         if isinstance(provider_id, str) and provider_id else None)
             if candidate is not None and candidate in loaded and provider_supports_modality(candidate, "image"):
                 event.set_extra("selected_provider", provider_id)
                 logger.info("[CompanionV2] 本轮视频切换到视觉模型 event_ref=%s provider=%s",

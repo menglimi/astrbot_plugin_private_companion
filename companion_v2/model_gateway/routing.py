@@ -242,7 +242,7 @@ class ModelRouter:
             selected.append(provider)
         return tuple(selected)
 
-    def resolve_effective_route(self, context, kind, *, at=None) -> dict[str, str]:
+    def resolve_effective_route(self, context, kind, *, at=None) -> dict[str, str | tuple[str, ...]]:
         """Resolve effective provider/fallback for ``kind`` with INSTALLATION self-heal and live checks."""
         profile = self.profiles.get(kind)
         if profile is None:
@@ -260,8 +260,12 @@ class ModelRouter:
             default_id = None
         effective = self.apply_provider_default(profile, current, default_id)
         primary = str(effective.fields[profile.group + ".provider"].value or "").strip()
+        live_primary = primary if (primary and self.provider_for(primary) is not None) else ""
         fallback_raw = str(effective.fields[profile.group + ".fallback"].value or "").strip()
-        live_fallbacks = [pid for pid in fallback_ids(fallback_raw) if self.provider_for(pid) is not None]
+        live_fallbacks = [
+            pid for pid in fallback_ids(fallback_raw)
+            if pid != live_primary and self.provider_for(pid) is not None
+        ]
         if primary and self.provider_for(primary) is not None:
             values = {name.rsplit(".", 1)[1]: item.value for name, item in effective.fields.items()}
             if self._can_inherit_host_fallback(profile, effective, values, primary):
@@ -269,8 +273,9 @@ class ModelRouter:
                 if inherited:
                     live_fallbacks = [provider.binding.provider for provider in inherited]
         return {
-            "provider": primary if (primary and self.provider_for(primary) is not None) else "",
-            "fallback": "\n".join(live_fallbacks),
+            "provider": live_primary,
+            "fallback": live_fallbacks[0] if live_fallbacks else "",
+            "fallbacks": tuple(live_fallbacks),
         }
 
     def _stale(self, field, profile, *, blank_is_stale=True):
@@ -442,11 +447,12 @@ class ModelRouter:
     def _validate_route_targets(self, profile, values, *, max_output_tokens=None):
         try:
             rules = checked_rules(values["replacement_rules"])
+            live_ids = self._current_live_ids()
             for rule in rules:
                 self.provider_for(rule.provider_id)
             validate_targets(rules, self.providers,
                              capabilities=profile.capabilities, max_output_tokens=max_output_tokens,
-                             task_kind=profile.kind)
+                             task_kind=profile.kind, live_provider_ids=live_ids)
         except TaskError:
             raise
         except ValueError as error:

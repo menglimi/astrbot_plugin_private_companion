@@ -1200,7 +1200,9 @@ class AstrBotMultiController:
         except Exception as error:
             logger.warning("[CompanionV2] 启动知识导入失败 error_type=%s", type(error).__name__)
         from .semantic_models import NativeSemanticModels, configured_slang_search_port
-        self.session.application.attach_semantics(NativeSemanticModels(self.context, self.settings.common.provider_id,
+        self.session.application.attach_semantics(NativeSemanticModels(
+            self.context,
+            lambda: getattr(getattr(self.settings, "common", None), "provider_id", ""),
             configured_slang_search_port(self.context, deepseek_provider_resolver=search_provider_resolver)),
             reaction_role_count=len({(item.bot_id, item.role_id) for item in self.settings.personas}))
         from companion_v2.decision import (

@@ -15,26 +15,24 @@ from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+from astrbot_host.live_provider_catalog import (
+    get_live_provider,
+    list_live_text_providers,
+    provider_id_of,
+    provider_supports_modality,
+)
 from companion_v2.execution.models import TaskError
 
 from .helpers import _now_ts, _safe_float, _safe_int, _single_line
 
 
 _CV2_IMPORT_LOCK = threading.RLock()
-# The selected vision endpoint can be closed or retired independently of this
-# plugin (InvalidEndpoint.ClosedEndpoint). Keep the configured provider first,
-# then try other explicitly-image-capable providers before returning "看不清".
-_CAMERA_VISION_FALLBACK_IDS = (
-    "deepseek/deepseek-v4-flash-vision-exp",
-    "qhaigc/gemini-3-flash-preview",
-    "google_gemini/gemini-3.7-flash",
-)
 
 
 class RealityTouchCameraMixin:
     """Provide a privacy-bounded, single-frame camera capability."""
 
-    reality_touch_camera_vision_fallback_ids = _CAMERA_VISION_FALLBACK_IDS
+    reality_touch_camera_vision_fallback_ids: tuple[str, ...] = ()
 
     _REALITY_TOUCH_CAMERA_CONSENT_VERSION = 1
     _REALITY_TOUCH_CAMERA_CAPABILITY = "camera_single_frame"
@@ -802,21 +800,51 @@ class RealityTouchCameraMixin:
         jpeg_bytes = frame.get("jpeg_bytes")
         if not isinstance(jpeg_bytes, (bytes, bytearray)) or not jpeg_bytes:
             return fallback
-        getter = getattr(getattr(self, "context", None), "get_provider_by_id", None)
-        if not callable(getter):
+        context = getattr(self, "context", None)
+        if context is None:
             return fallback
         configured = _single_line(getattr(self, "plugin_vision_provider_id", ""), 160)
-        route = {}
+        route_ids: list[str] = []
         integration = getattr(getattr(self, "controller", None), "integration", None)
         resolver = getattr(integration, "reality_model_route", None)
-        if user_id and callable(resolver):
-            route = resolver(user_id, "screen.interpretation") or {}
+        task_resolver = getattr(integration, "task_model_route", None)
+        def _extend_route_ids(route_obj: Any) -> None:
+            if not isinstance(route_obj, dict):
+                return
+            primary_pid = _single_line(route_obj.get("provider"), 160)
+            if primary_pid:
+                route_ids.append(primary_pid)
+            fb_seq = route_obj.get("fallbacks")
+            if isinstance(fb_seq, (list, tuple)):
+                for item in fb_seq:
+                    pid = _single_line(item, 160)
+                    if pid:
+                        route_ids.append(pid)
+            fb_raw = str(route_obj.get("fallback") or "").strip()
+            if fb_raw:
+                for part in fb_raw.replace("，", ",").replace(";", ",").replace("；", ",").replace("\n", ",").split(","):
+                    pid = _single_line(part, 160)
+                    if pid:
+                        route_ids.append(pid)
+
+        if user_id:
+            if callable(resolver):
+                for kind in ("screen.interpretation", "conversation.image_narration", "conversation.context_image_caption"):
+                    _extend_route_ids(resolver(user_id, kind) or {})
+            elif callable(task_resolver):
+                for kind in ("screen.interpretation", "conversation.image_narration", "conversation.context_image_caption"):
+                    _extend_route_ids(task_resolver(user_id, kind) or {})
         fallbacks = getattr(self, "reality_touch_camera_vision_fallback_ids", ()) or ()
+        live_image_ids = [
+            provider_id_of(item)
+            for item in list_live_text_providers(context)
+            if callable(getattr(item, "text_chat", None)) and provider_supports_modality(item, "image")
+        ]
         preferred = (
-            _single_line(route.get("provider"), 160),
-            _single_line(route.get("fallback"), 160),
+            *route_ids,
             configured,
             *fallbacks,
+            *live_image_ids,
         )
         candidates = tuple(dict.fromkeys(item for item in preferred if _single_line(item, 160)))
         if not candidates:
@@ -849,8 +877,13 @@ class RealityTouchCameraMixin:
         data_url = "data:image/jpeg;base64," + base64.b64encode(bytes(jpeg_bytes)).decode("ascii")
         supports_image = getattr(self, "_provider_supports_image", None)
         for provider_id in candidates:
-            provider = getter(provider_id)
-            if provider is None or (callable(supports_image) and not supports_image(provider)):
+            provider = get_live_provider(context, provider_id, kind="text")
+            if provider is None or not callable(getattr(provider, "text_chat", None)):
+                continue
+            if callable(supports_image):
+                if not supports_image(provider):
+                    continue
+            elif not provider_supports_modality(provider, "image"):
                 continue
             started = time.time()
             try:

@@ -9,6 +9,7 @@ import json
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef, normalize_utc
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 
@@ -98,15 +99,18 @@ class BalanceContactEvents:
         self.contacts, self.port = contacts, port
         self.runtime = contacts.runtime
         self.retry_at = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def update_port(self, port):
         self.port = port
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def _settings(self, context, preferences):
         values = preferences.values
@@ -241,9 +245,17 @@ class BalanceContactEvents:
             port = self.port
             try:
                 observation = await asyncio.wait_for(port.fetch(), timeout=12)
-            except Exception:
+            except Exception as error:
                 if self.port is port:
-                    self.retry_at[context.key] = self.contacts.tasks.now() + RETRY
+                    now = self.contacts.tasks.now()
+                    retry_dt, _ = self._retry_backoff.record_failure(
+                        context.key,
+                        now,
+                        code=getattr(error, "code", type(error).__name__),
+                        task_kind="proactive.balance_events",
+                        signature=settings_hash,
+                    )
+                    self.retry_at[context.key] = retry_dt
                 return None
             at = self.contacts.tasks.now()
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
@@ -251,10 +263,18 @@ class BalanceContactEvents:
                 return None
             if (type(observation) is not BalanceObservation
                     or not timedelta(0) <= at - observation.observed_at <= MAX_OBSERVATION_AGE):
-                self.retry_at[context.key] = at + RETRY
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code="balance_observation_invalid",
+                    task_kind="proactive.balance_events",
+                    signature=settings_hash,
+                )
+                self.retry_at[context.key] = retry_dt
                 return None
             self._save(context, settings_hash, observation, preferences, at)
             self.retry_at.pop(context.key, None)
+            self._retry_backoff.record_success(context.key)
             candidate = self._candidate(context, self._row(context), settings_hash, at)
             if candidate is None:
                 return None

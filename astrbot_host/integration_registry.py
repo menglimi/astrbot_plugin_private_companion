@@ -287,6 +287,11 @@ class UnifiedCompanionExtensionAPI:
         return await self._reality_context.generate(prompt, **kwargs)
 
     def _task_model_route(self, application, context, kind):
+        router = getattr(application, "router", None)
+        if router is not None and callable(getattr(router, "resolve_effective_route", None)):
+            route = router.resolve_effective_route(context, str(kind or "").strip(), at=application.now())
+            if route:
+                return route
         group = "model." + str(kind or "").strip()
         target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
                               context.role_binding.role, context.scope, subject=context.actor.subject)
@@ -295,9 +300,18 @@ class UnifiedCompanionExtensionAPI:
         if not snapshot.is_success:
             return {}
         values = snapshot.unwrap().values
+        raw_fallback = str(values.get(group + ".fallback") or "").strip()
+        fallback_items = tuple(
+            dict.fromkeys(
+                part.strip()
+                for part in raw_fallback.replace("，", ",").replace(";", ",").replace("；", ",").replace("\n", ",").split(",")
+                if part.strip()
+            )
+        )
         return {
             "provider": str(values.get(group + ".provider") or "").strip(),
-            "fallback": str(values.get(group + ".fallback") or "").strip(),
+            "fallback": fallback_items[0] if fallback_items else "",
+            "fallbacks": fallback_items,
         }
 
     def task_model_route(self, user_id, kind):
