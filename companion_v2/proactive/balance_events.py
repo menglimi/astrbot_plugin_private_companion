@@ -19,8 +19,29 @@ DISPLAY_AMOUNT_QUANTUM = Decimal("0.01")
 RETRY = timedelta(minutes=5)
 MAX_OBSERVATION_AGE = timedelta(minutes=5)
 EVENT_WINDOW = timedelta(minutes=30)
-MEANING = ("这是 Bot 所用服务在观测时间的经费状态，不是用户的欠款、付款义务或用户账户余额。"
-           "可以自然地略过；不要催促充值、索取付款或凭状态推断服务即将中断。")
+DEFAULT_ALLOWANCE_METAPHOR = "零花钱"
+
+
+def allowance_meaning(metaphor: str | None = None) -> str:
+    """Natural lifestyle metaphor for low balance (defaults to 零花钱 and accepts role-level override)."""
+    label = str(metaphor or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
+    return (
+        f"角色的「{label}」快见底啦，可以按性格顺口撒个娇、轻轻嘀咕一句或自然带过"
+        f"（用「{label}」这类生活化说法，不提接口、服务或运维术语）；"
+        "这不是向对方催款或索取充值，没有自然话头也可以跳过。"
+    )
+
+
+def allowance_thought_summary(metaphor: str | None = None, level: str = "low") -> str:
+    label = str(metaphor or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
+    urgency = "快空啦" if level == "critical" else "有点告急"
+    return (
+        f"角色的{label}{urgency}；适合当前性格与关系时可以像日常聊天一样随口提一句或轻轻撒娇，"
+        "不催款也不提运维术语，不合适就跳过。"
+    )
+
+
+MEANING = allowance_meaning(DEFAULT_ALLOWANCE_METAPHOR)
 
 
 def display_amount(value):
@@ -139,6 +160,18 @@ class BalanceContactEvents:
                                   context.scope, at, at + EVENT_WINDOW)
         return opportunity, {"settings_hash": settings_hash}
 
+    def _metaphor(self, context) -> str:
+        resolver = getattr(self.contacts, "soul_profile_for", None)
+        if callable(resolver):
+            try:
+                profile = resolver(context)
+                metaphor = getattr(profile, "allowance_metaphor", "")
+                if isinstance(metaphor, str) and metaphor.strip():
+                    return metaphor.strip()
+            except Exception:
+                pass
+        return DEFAULT_ALLOWANCE_METAPHOR
+
     def _save(self, context, settings_hash, observation, preferences, at):
         level = balance_level(observation, preferences.values)
         previous = self._row(context)
@@ -155,7 +188,8 @@ class BalanceContactEvents:
             if last_notice is None or at >= datetime.fromisoformat(last_notice) + cooldown or escalated:
                 event = {"id": "balance-" + digest([context.key, settings_hash, stamp(at)]),
                          "opened_at": stamp(at), "expires_at": stamp(at + EVENT_WINDOW),
-                         "level": level, "settings_hash": settings_hash}
+                         "level": level, "settings_hash": settings_hash,
+                         "metaphor": self._metaphor(context)}
                 if preferences.values["balance_include_amount_in_message"]:
                     event["amount"] = str(observation.balance)
                     event["currency"] = observation.unit or preferences.values["balance_currency_label"]
@@ -181,8 +215,10 @@ class BalanceContactEvents:
 
     def _record(self, context, event):
         opportunity = self._opportunity(context, event)
+        metaphor = str(event.get("metaphor") or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
         body = {"event": "bot_service_balance_low", "level": event["level"],
-                "observed_at": event["opened_at"], "meaning": MEANING}
+                "observed_at": event["opened_at"], "metaphor": metaphor,
+                "meaning": allowance_meaning(metaphor)}
         if "amount" in event:
             body.update(amount=display_amount(event["amount"]), currency=event["currency"])
         payload = encode({**body, "_receipt": {"context": json.loads(encode(context)),
@@ -229,8 +265,9 @@ class BalanceContactEvents:
             record.reference, recipient=context.actor.subject, observed_at=at))
         marker = {"event_id": event["id"], "settings_hash": settings_hash,
                   "source": json.loads(encode(record.reference))}
+        metaphor = str(event.get("metaphor") or DEFAULT_ALLOWANCE_METAPHOR).strip() or DEFAULT_ALLOWANCE_METAPHOR
         thought = Thought("balance-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-            "Bot 服务经费偏低；只有适合当前人格与关系时才自然提及，也可以跳过。",
+            allowance_thought_summary(metaphor, event["level"]),
             EvidenceSnapshot(context.scope, at, (record.reference,)), 1.0)
         return opportunity, (ContactIntent("environment", thought),), marker
 

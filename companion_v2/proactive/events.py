@@ -243,7 +243,7 @@ class ActivityContactEvents:
                 summary = ("角色完成了一段真实阅读，像合上书随手跟熟人念叨一句最触动或好玩的点，"
                            "自然带出自己的感受或碎片观察即可，不写读书报告，也不必强行追问；不合适就跳过。")
             else:
-                summary = ("角色的一段睡眠已结束，可以按醒后的自然神态带一句此刻的感受或近况；不要凭空补出梦或醒后经历。")
+                summary = ("刚睡醒不久，可以按刚醒来时的自然神态随口聊一句此刻的感受或近况，不硬编没做过的梦。")
             thought = Thought("activity-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION, summary,
                               EvidenceSnapshot(context.scope, at, (source,)), 1.0)
             return (opportunity, (ContactIntent(candidate_purpose, thought),), marker), True
