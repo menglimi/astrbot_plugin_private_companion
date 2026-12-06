@@ -82,10 +82,19 @@ def count_input(document, scope, received_at, day):
     return entry
 
 
-def aggregate(document):
-    entries = tuple(document["contexts"].values())
-    legacy = document.get("legacy_private_contact") or {}
-    return {"msg_count": sum(entry["msg_count"] for entry in entries) + legacy.get("message_count", 0),
+def aggregate(document, *, scope=None):
+    is_group = getattr(scope, "kind", None) is ScopeKind.GROUP
+    if is_group:
+        entries = tuple(
+            entry for key, entry in document["contexts"].items()
+            if key != "private"
+        )
+        legacy_count = 0
+    else:
+        entries = tuple(document["contexts"].values())
+        legacy = document.get("legacy_private_contact") or {}
+        legacy_count = legacy.get("message_count", 0)
+    return {"msg_count": sum(entry["msg_count"] for entry in entries) + legacy_count,
             "active_days": sum(entry["active_days"] for entry in entries),
             "first_seen": min((entry["first_seen"] for entry in entries), default=None),
             "last_seen": max((entry["last_seen"] for entry in entries), default=None)}
@@ -108,19 +117,25 @@ def known_names(document, scope, *, limit=8):
 
     The current group card leads; other group cards are only historical
     display clues. Group identifiers and membership details are never
-    included, and the caller still decides whether sharing a name is useful.
+    included, and private legacy contact nicknames stay strictly out of group
+    projections.
     """
+    is_group = scope.kind is ScopeKind.GROUP
     names = []
-    current = document["group_cards"].get(scope.native_scope_id) if scope.kind is ScopeKind.GROUP else None
+    current = document["group_cards"].get(scope.native_scope_id) if is_group else None
     ordered = sorted(document["group_cards"].items(),
-                     key=lambda item: (item[0] == (scope.native_scope_id if scope.kind is ScopeKind.GROUP else None),
+                     key=lambda item: (item[0] == (scope.native_scope_id if is_group else None),
                                        item[1].get("updated_at") or "", item[0]), reverse=True)
     for _, entry in ordered:
         value = clean_name(entry.get("card"))
         if value and value not in names:
             names.append(value)
-    for value in (document.get("platform_nickname"), document.get("admin_nickname"),
-                  legacy_nickname(document)):
+    extra_sources = (
+        (document.get("platform_nickname"), document.get("admin_nickname"))
+        if is_group
+        else (document.get("platform_nickname"), document.get("admin_nickname"), legacy_nickname(document))
+    )
+    for value in extra_sources:
         value = clean_name(value)
         if value and value not in names:
             names.append(value)

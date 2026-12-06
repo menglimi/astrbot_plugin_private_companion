@@ -274,12 +274,11 @@ class DecoupledPokeHostIntegrationTests(GroupFixture, unittest.IsolatedAsyncioTe
         app = self.controller.session.application
         api = self.native.platform.client._api._wsr_api
 
-        # Provide live companion role state so mood/energy/busy are passed to Laya.
-        app.role_state = NS(
-            read=lambda _ctx, at=None, injection=True: {
-                "values": {"energy": 42, "busy": "写代码中", "mood": {"description": "有点困"}}
-            }
-        )
+        # Provide live companion role state so mood/energy/busy are passed to Laya
+        # without clobbering the real RoleStateService used by concurrent background ticks.
+        app.role_state.read = lambda _ctx, at=None, injection=True: {
+            "values": {"energy": 42, "busy": "写代码中", "mood": {"description": "有点困"}}
+        }
 
         seen_facts: list[dict] = []
         scripted = ["poke_back_only", "reply_only", "reply_and_poke_back", "ignore"]

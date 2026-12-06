@@ -133,8 +133,10 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     context, native = prepared["context"], prepared["native_input"]
     session = controller.session
     participation = session.application.tools.group_participation
-    settings = group_participation_settings(participation.runtime, context)
-    visible, used_today = _other_speech_count(participation, context, native, settings, native.at)
+    settings = await asyncio.to_thread(group_participation_settings, participation.runtime, context)
+    visible, used_today = await asyncio.to_thread(
+        _other_speech_count, participation, context, native, settings, native.at,
+    )
     text = clean_group_text(native.text)
     current = {"kind": "member", "speaker_id": context.actor.principal.native_account_id,
                "received_at": stamp(native.at), "text": text, "event_id": native.event_id}
@@ -142,8 +144,10 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     burst = repeat_burst(repeat_signature(text), visible, at=native.at,
                          window_seconds=settings["group_repeat_window_seconds"])
     actions = GroupRepeatActions(participation.runtime)
-    operation = actions.plan(context, native.event_id, text, at=native.at, burst=burst, settings=settings,
-                             used_today=used_today, timezone_name=participation.messages.timezone_name)
+    operation = await asyncio.to_thread(
+        actions.plan, context, native.event_id, text, at=native.at, burst=burst, settings=settings,
+        used_today=used_today, timezone_name=participation.messages.timezone_name,
+    )
     if operation["state"] != "planned":
         return {"action": operation["action"], "state": operation["state"], "reason": operation["reason"]}
     laya_resolver = getattr(session.application, "laya_decision_resolver", None)
@@ -160,6 +164,9 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
                 laya_service=laya_service,
             )
             if not worthiness.get("allow", True):
+                await asyncio.to_thread(
+                    _observe, actions.skip, context, native.event_id, reason="laya_repeat_skip_serious",
+                )
                 logger.info(
                     "[CompanionV2] 群复读经 Laya 语义过滤跳过 event_ref=%s action=%s verdict=%s",
                     native.event_id, operation["action"], worthiness.get("verdict"),
@@ -175,30 +182,52 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
         logger.info("[CompanionV2] 群复读打断图不可用，采用配置的打断语 event_ref=%s", native.event_id)
     message = MessageEventResult(chain=[image] if image is not None else [Plain(operation["text"])])
     ledger = participation.admission
-    _observe(ledger.record_core_reply, context, native.event_id, instruction=native.instruction,
-             reason="repeat", mentioned=False, at=native.at)
-    _observe(ledger.mark_core_participation, context, native.event_id, mode="reply", reason=operation["reason"],
-        act=REPEAT_FOLLOW if operation["action"] == "follow" else REPEAT_INTERRUPT, signature=operation["signature"])
+    await asyncio.to_thread(
+        _observe, ledger.record_core_reply, context, native.event_id,
+        instruction=native.instruction, reason="repeat", mentioned=False, at=native.at,
+    )
+    await asyncio.to_thread(
+        _observe, ledger.mark_core_participation, context, native.event_id, mode="reply",
+        reason=operation["reason"],
+        act=REPEAT_FOLLOW if operation["action"] == "follow" else REPEAT_INTERRUPT,
+        signature=operation["signature"],
+    )
     require(await controller.authorize_core_reply(event, target, prepared))
-    _, used_today = _other_speech_count(participation, context, native, settings, controller.now())
-    if not actions.begin(context, native.event_id, used_today=used_today, limit=settings["group_interject_max_daily"]):
-        saved = actions.read(context, native.event_id)
+    _, used_today = await asyncio.to_thread(
+        _other_speech_count, participation, context, native, settings, controller.now(),
+    )
+    if not await asyncio.to_thread(
+        actions.begin, context, native.event_id,
+        used_today=used_today, limit=settings["group_interject_max_daily"],
+    ):
+        saved = await asyncio.to_thread(actions.read, context, native.event_id)
         return {"action": saved["action"], "state": saved["state"], "reason": saved["reason"]}
-    _observe(ledger.mark_core_reply, context, native.event_id, stage="send_started", at=controller.now())
+    await asyncio.to_thread(
+        _observe, ledger.mark_core_reply, context, native.event_id, stage="send_started", at=controller.now(),
+    )
     try:
         await event.send(message)
     except BaseException as error:
-        _observe(actions.finish, context, native.event_id, state="unknown")
-        _observe(ledger.mark_core_reply, context, native.event_id, stage="send_unknown", at=controller.now())
-        _observe(ledger.mark_core_reply, context, native.event_id, stage="completed", at=controller.now())
+        await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="unknown")
+        await asyncio.to_thread(
+            _observe, ledger.mark_core_reply, context, native.event_id, stage="send_unknown", at=controller.now(),
+        )
+        await asyncio.to_thread(
+            _observe, ledger.mark_core_reply, context, native.event_id, stage="completed", at=controller.now(),
+        )
         if isinstance(error, Exception):
             raise TaskError("group_repeat_send_unknown", "repeat send outcome is unknown; it will not be replayed") from error
         raise
-    _observe(actions.finish, context, native.event_id, state="returned")
-    _observe(ledger.mark_core_reply, context, native.event_id, stage="send_returned", at=controller.now())
-    _observe(ledger.mark_core_reply, context, native.event_id, stage="completed", at=controller.now())
+    await asyncio.to_thread(_observe, actions.finish, context, native.event_id, state="returned")
+    await asyncio.to_thread(
+        _observe, ledger.mark_core_reply, context, native.event_id, stage="send_returned", at=controller.now(),
+    )
+    await asyncio.to_thread(
+        _observe, ledger.mark_core_reply, context, native.event_id, stage="completed", at=controller.now(),
+    )
     observer = session.core_reply_observations
     if observer is not None:
+        # observer.output schedules an asyncio task on the running loop; keep it on the loop thread.
         _observe(observer.output, prepared, "" if image is not None else operation["text"], state="send_returned")
     logger.info("[CompanionV2] 群复读动作 event_ref=%s action=%s media=%s send_state=returned platform_confirmed=false",
                 native.event_id, operation["action"], "image" if image is not None else "text")

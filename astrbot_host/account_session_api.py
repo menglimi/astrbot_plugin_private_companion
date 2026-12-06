@@ -247,7 +247,8 @@ class AccountSessionWebAPI:
             aliases = sorted({str(item).strip() for item in aliases if type(item) is str and item.strip()})
             if not aliases:
                 raise TaskError("account_config_invalid", "choose at least one alias window")
-            candidate = deepcopy(dict(self.controller.config))
+            expected = deepcopy(dict(self.controller.config))
+            candidate = deepcopy(expected)
             section = candidate.setdefault("multi_host", {})
             if mode == "role":
                 await self._share_window_roles(section, primary, aliases)
@@ -257,7 +258,7 @@ class AccountSessionWebAPI:
             links.append({"primary_target_id": primary, "alias_target_ids": aliases, "mode": mode})
             section["window_links"] = links
             await asyncio.to_thread(MultiHostSettings.parse, candidate)
-            result = await self.controller.apply_bindings(candidate)
+            result = await self.controller.apply_bindings(candidate, expected_config=expected)
             return {"status": "ok", "data": {**result, "window_links": links}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
@@ -303,16 +304,17 @@ class AccountSessionWebAPI:
                 raise TaskError("account_config_invalid", "choose the primary window to unmerge")
 
             def build_candidate():
-                candidate = deepcopy(dict(self.controller.config))
+                expected = deepcopy(dict(self.controller.config))
+                candidate = deepcopy(expected)
                 section = candidate.setdefault("multi_host", {})
                 links = [row for row in section.get("window_links", []) if isinstance(row, dict)
                          and row.get("primary_target_id") != primary]
                 section["window_links"] = links
                 MultiHostSettings.parse(candidate)
-                return candidate, links
+                return expected, candidate, links
 
-            candidate, links = await asyncio.to_thread(build_candidate)
-            result = await self.controller.apply_bindings(candidate)
+            expected, candidate, links = await asyncio.to_thread(build_candidate)
+            result = await self.controller.apply_bindings(candidate, expected_config=expected)
             return {"status": "ok", "data": {**result, "window_links": links}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))

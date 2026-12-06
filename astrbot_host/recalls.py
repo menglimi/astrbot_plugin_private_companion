@@ -21,8 +21,13 @@ from companion_v2.foundation.refs import ScopeKind
 
 logger = logging.getLogger(__name__)
 
-
+ONEBOT_RECALL_TIMEOUT_SECONDS = 8.0
 _NOTICE_ONLY_COMPONENT_TYPES = frozenset({"poke"})
+
+
+async def call_onebot_action(api, action: str, *, timeout: float = ONEBOT_RECALL_TIMEOUT_SECONDS, **params):
+    """Run a OneBot ``call_action`` with a bounded timeout so hung sockets never stall workers."""
+    return await asyncio.wait_for(api.call_action(action, **params), timeout=float(timeout))
 
 
 def _component_kind(component) -> str:

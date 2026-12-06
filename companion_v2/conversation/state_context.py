@@ -31,10 +31,14 @@ FEELING_ONLY_STATE_INSTRUCTION = (
 _FEELING_ONLY_SLEEP_STATES = frozenset({"awake", "sleeping", "interrupted"})
 
 
-def project_feeling_only_simulation(simulation):
+def project_feeling_only_simulation(simulation, *, scope_kind=None):
     """Project existing maintained state to subjective feeling text only, with zero LLM calls."""
+    from companion_v2.foundation.refs import ScopeKind
+    from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
     if not isinstance(simulation, Mapping):
         return {"state": "unknown", "mode": "feeling_only"}
+    is_group = scope_kind is ScopeKind.GROUP
     raw_values = simulation.get("values")
     raw_values = raw_values if isinstance(raw_values, Mapping) else {}
     values = {}
@@ -45,7 +49,8 @@ def project_feeling_only_simulation(simulation):
         desc = mood_val.get("description")
         if isinstance(desc, str) and desc.strip():
             values["mood"] = " ".join(desc.split())[:120]
-    for key in ("sleep", "health", "hunger", "busy", "cycle"):
+    allowed_keys = ("sleep", "hunger", "busy") if is_group else ("sleep", "health", "hunger", "busy", "cycle")
+    for key in allowed_keys:
         val = raw_values.get(key)
         if isinstance(val, str) and val.strip():
             values[key] = " ".join(val.split())[:120]
@@ -53,11 +58,13 @@ def project_feeling_only_simulation(simulation):
     for item in (raw_values.get("conditions") or ()):
         if not isinstance(item, Mapping):
             continue
+        kind = item.get("kind")
+        if is_group and kind in ("cycle", "health"):
+            continue
         text = " ".join(str(item.get("text") or "").split())[:120]
         if not text:
             continue
         entry = {"text": text}
-        kind = item.get("kind")
         if isinstance(kind, str) and kind:
             entry["kind"] = kind
         conditions.append(entry)
@@ -74,6 +81,8 @@ def project_feeling_only_simulation(simulation):
         exec_state = sleep_exec.get("state")
         if isinstance(exec_state, str) and exec_state in _FEELING_ONLY_SLEEP_STATES:
             projected["sleep_execution"] = {"state": exec_state}
+    if is_group:
+        projected = PrivacyBoundaryEnforcer.strip_private_role_state(projected, scope_kind=ScopeKind.GROUP)
     return projected
 
 
@@ -264,9 +273,13 @@ class ConversationStateContext:
         calendar_items = self._calendar_items(calendar)
         if calendar_items:
             self._authorize_calendar_items(calendar_items, context, at)
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
+        scope_kind = getattr(getattr(context, "scope", None), "kind", None)
         feeling_only = injection_mode == "feeling_only" or intensity == 0
         if feeling_only:
-            projected_simulation = project_feeling_only_simulation(state)
+            projected_simulation = project_feeling_only_simulation(state, scope_kind=scope_kind)
             role_state_payload = {
                 "simulation": projected_simulation,
                 **({"activities": activities} if activities.get("items") else {}),
@@ -279,6 +292,10 @@ class ConversationStateContext:
                 if cycle_hint_mode == "off"
                 else state
             )
+            if scope_kind is ScopeKind.GROUP:
+                projected_simulation = PrivacyBoundaryEnforcer.strip_private_role_state(
+                    projected_simulation, scope_kind=ScopeKind.GROUP,
+                )
             role_state_payload = {
                 "simulation": projected_simulation,
                 "activities": activities,

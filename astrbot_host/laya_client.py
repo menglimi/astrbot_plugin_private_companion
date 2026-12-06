@@ -260,11 +260,13 @@ def _breaker_failure_classification(error: LayaClientError) -> tuple[bool, bool]
     if code in {"laya_inference_timeout", "laya_transport_failed", "laya_astrbot_provider_error"}:
         return True, False
     if code == "laya_http_error":
-        match = _BREAKER_HTTP_TRANSIENT_RE.search(str(getattr(error, "reason", "") or ""))
-        if match is None:
-            return True, False
-        status = int(match.group(1))
-        return (status >= 500 or status == 429), False
+        status = error_http_status(error)
+        if status is None:
+            match = _BREAKER_HTTP_TRANSIENT_RE.search(str(getattr(error, "reason", "") or ""))
+            if match is None:
+                return True, False
+            status = int(match.group(1))
+        return (status >= 500 or status in {408, 429}), False
     return False, False
 
 
@@ -407,7 +409,9 @@ from .astrbot_decision_compat import (
     mark_system_one_compat_cached,
     resolve_astrbot_decision_provider,
 )
-from companion_v2.decision.client import LayaClientError
+from companion_v2.decision.client import LayaClientError, error_http_status
+from companion_v2.decision.schemas import validate_probability_distribution
+from companion_v2.sources.privacy import redact_secret_text
 
 
 def _endpoint(value: str, target: str = SYSTEMONE_PATH) -> str:
@@ -524,27 +528,13 @@ def _validate_probabilities_float32_safe(
     abs_tol: float = _FLOAT32_PROB_ABS_TOL,
 ) -> dict[str, float]:
     """Validate a probability distribution with float32 softmax sum tolerance."""
-    if raw_probs is None:
-        return {}
-    if not isinstance(raw_probs, dict) and not hasattr(raw_probs, "items"):
-        raise LayaClientError("laya_response_invalid", f"Laya 概率分布格式无效：{head or 'answer'}")
-    probs: dict[str, float] = {}
-    for key, val in raw_probs.items():
-        num = _finite_unit_float(val)
-        if num is None:
-            raise LayaClientError(
-                "laya_response_invalid",
-                f"Laya 概率值超出 [0, 1] 或非有限数：{head or 'answer'}.{key}",
-            )
-        probs[str(key)] = num
-    if probs:
-        total = sum(probs.values())
-        if not math.isclose(total, 1.0, rel_tol=rel_tol, abs_tol=abs_tol):
-            raise LayaClientError(
-                "laya_response_invalid",
-                f"Laya 概率之和偏离 1.0（{total:.6f}）：{head or 'answer'}",
-            )
-    return probs
+    return validate_probability_distribution(
+        raw_probs,
+        head=head,
+        rel_tol=rel_tol,
+        abs_tol=abs_tol,
+        error_code="laya_response_invalid",
+    )
 
 
 def _validate_choice_answer_float32_safe(
@@ -728,14 +718,7 @@ def _normalize_multimodal_images(images) -> list[dict]:
 
 
 def _redact_astrbot_error(error: object) -> str:
-    text = " ".join(str(error or "").replace("\r", " ").replace("\n", " ").split())
-    if not text:
-        return ""
-    text = re.sub(r"https?://\S+", "[URL]", text, flags=re.I)
-    text = re.sub(r"(?i)\bBearer\s+\S+", "Bearer <hidden>", text)
-    text = re.sub(r"(?i)\b(api[_-]?key|token|secret|password|authorization)\b\s*([:=])\s*\S+", r"\1\2<hidden>", text)
-    text = re.sub(r"(?<![A-Za-z0-9])(?:sk|pk|rk|ak|AIza)[A-Za-z0-9._-]{6,}", "<hidden>", text)
-    return text[:400]
+    return redact_secret_text(error, placeholder="<hidden>", redact_urls=True)[:400]
 
 
 def _answers_document(value):
@@ -1121,7 +1104,7 @@ def _cloudflare_result(document: dict) -> dict:
     if document.get("success") is False:
         errors = document.get("errors") or document.get("messages") or "Workers AI request failed"
         raise LayaClientError("laya_http_error", "Laya HTTP 200："
-                              + _diagnostic_response_text(errors)[:1000])
+                              + _diagnostic_response_text(errors)[:1000], http_status=200)
     result = document.get("result")
     if isinstance(result, dict):
         if "answers" not in result:
@@ -1253,9 +1236,7 @@ def _safe_error_text(raw: bytes, secret: str) -> str:
                 text = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False)
     except (TypeError, ValueError):
         text = raw.decode("utf-8", errors="replace")
-    if secret:
-        text = text.replace(secret, "<hidden>")
-    return " ".join(text.replace("\r", " ").replace("\n", " ").split())[:1000]
+    return redact_secret_text(text, api_key=secret, placeholder="<hidden>")[:1000]
 
 
 class _SystemOneTransport:
@@ -1708,6 +1689,7 @@ class LayaDecisionClient:
                 questions,
                 model_state,
                 timeout_seconds=effective_timeout,
+                allow_partial=allow_partial,
             )
         try:
             raw_answers = await asyncio.wait_for(
@@ -1736,6 +1718,7 @@ class LayaDecisionClient:
                     questions,
                     model_state,
                     timeout_seconds=effective_timeout,
+                    allow_partial=allow_partial,
                 )
                 mark_system_one_compat_cached(
                     resolved_provider,
@@ -2493,14 +2476,17 @@ class LayaDecisionClient:
             raise LayaClientError("laya_inference_timeout",
                                   f"Laya 请求超时：{type(error).__name__}") from error
         except _httpx.HTTPError as error:
-            raise LayaClientError("laya_transport_failed",
-                                  f"Laya 连接失败：{type(error).__name__}: {error}") from error
+            raise LayaClientError(
+                "laya_transport_failed",
+                f"Laya 连接失败：{type(error).__name__}: {redact_secret_text(error, api_key=self.api_key, placeholder='<hidden>')}",
+            ) from error
         if status_code >= 400:
             detail = _safe_error_text(bytes(chunks[:4096]), self.api_key)
             code = "laya_auth_failed" if status_code in {401, 403} else "laya_http_error"
             raise LayaClientError(
                 code,
                 f"Laya HTTP {status_code}" + (f"：{detail}" if detail else ""),
+                http_status=int(status_code),
             )
         if len(chunks) > MAX_RESPONSE_BYTES:
             raise LayaClientError("laya_response_too_large", "Laya 响应超过 1 MiB")
@@ -2527,11 +2513,16 @@ class LayaDecisionClient:
                 # A rejected credential is the operator's to fix, so it keeps its
                 # own code instead of the generic HTTP status.
                 code = "laya_auth_failed" if error.code in {401, 403} else "laya_http_error"
-                raise LayaClientError(code,
-                    f"Laya HTTP {error.code}" + (f"：{detail}" if detail else "")) from error
+                raise LayaClientError(
+                    code,
+                    f"Laya HTTP {error.code}" + (f"：{detail}" if detail else ""),
+                    http_status=int(error.code),
+                ) from error
             except (URLError, TimeoutError, OSError) as error:
-                raise LayaClientError("laya_transport_failed",
-                    f"Laya 连接失败：{type(error).__name__}: {error}") from error
+                raise LayaClientError(
+                    "laya_transport_failed",
+                    f"Laya 连接失败：{type(error).__name__}: {redact_secret_text(error, api_key=self.api_key, placeholder='<hidden>')}",
+                ) from error
             if len(content) > MAX_RESPONSE_BYTES:
                 raise LayaClientError("laya_response_too_large", "Laya 响应超过 1 MiB")
             try:

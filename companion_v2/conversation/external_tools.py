@@ -22,7 +22,13 @@ from companion_v2.capabilities.models import (
     CapabilityDesiredState,
     CapabilityPackageDescriptor,
 )
-from companion_v2.capabilities.privacy import CORE_GROUP_ACTIONS, PRIVACY_ACTIONS, is_core
+from companion_v2.capabilities.privacy import (
+    CORE_GROUP_ACTIONS,
+    GROUP_SENSITIVE_ACTIONS,
+    PRIVACY_ACTIONS,
+    group_sensitive_tools_allowed,
+    is_core,
+)
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.execution.models import (
     Lane, ProviderBinding, SideEffect, TaskClaim, TaskContext, TaskDefinition, TaskError,
@@ -351,12 +357,20 @@ class ExternalToolExecutor:
         actor = getattr(context, "actor", None)
         core_admin = actor is not None and is_core(self.runtime, actor.subject)
         core_group = action in CORE_GROUP_ACTIONS
+        if context.scope.kind is ScopeKind.GROUP and action in GROUP_SENSITIVE_ACTIONS:
+            if not group_sensitive_tools_allowed(self.runtime, context):
+                if not for_catalog:
+                    self._require_group_admin(action, context)
+                raise TaskError(
+                    "group_sensitive_tool_disabled",
+                    "公开群聊默认禁用高敏外设与隐私读取工具，需按群显式开启后方可使用",
+                )
         if not for_catalog:
             self._require_group_admin(action, context)
         core = core_admin if privacy else False
-        # 隐私能力与现实设备工具在群聊目录中按窗口/角色配置常驻挂载，不随当前
-        # 发言人身份切换增删工具（避免 Provider 工具前缀缓存 tools_hash 反复失效）；
-        # 真正执行时由 for_catalog=False 与 _require_group_admin 严格只放行核心管理员。
+        # 已按群显式开启高敏外设工具后，按窗口/角色配置常驻挂载，不随当前发言人切换增删
+        # 工具（避免 Provider 工具前缀缓存 tools_hash 反复失效）；真正执行时由
+        # for_catalog=False 与 _require_group_admin 严格只放行核心管理员。
         if context.scope.kind is ScopeKind.GROUP and (core_group or (for_catalog and privacy)):
             core = True
         # The core administrator's own group turn keeps the same image tools as
@@ -437,6 +451,11 @@ class ExternalToolExecutor:
             return
         actor = getattr(context, "actor", None)
         if actor is not None and is_core(self.runtime, actor.subject):
+            if action in GROUP_SENSITIVE_ACTIONS and not group_sensitive_tools_allowed(self.runtime, context):
+                raise TaskError(
+                    "group_sensitive_tool_disabled",
+                    "公开群聊默认禁用高敏外设与隐私读取工具，需按群显式开启后方可使用",
+                )
             return
         if action == "screen.capture":
             raise TaskError("screen_scope_denied", "桌面截屏在群聊中只允许核心管理员使用")
