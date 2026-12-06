@@ -48,7 +48,7 @@ from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .works_api import WorksWebAPI
 from .display_names import display_names
-from .identity_derivation import role_display_name
+from .identity_derivation import resolve_role_profile_name, role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
 from .performance_mode import performance_enabled, performance_status
 from .huawei_health.api import HuaweiHealthWebAPI
@@ -182,8 +182,11 @@ class MultiHostWebAPI:
         inventory = [{**vars(target), "scope_kind": "group" if isinstance(target, GroupTarget) else "private",
             "delivery_mode": settings.delivery_mode_for(target), "roles": [
             {"role_id": role, "persona_ids": [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
-             "role_name": role_display_name(role, [p.persona_id for p in settings.personas
-                                                    if p.bot_id == target.bot_id and p.role_id == role]),
+             "role_name": role_display_name(
+                 role,
+                 [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
+                 profile_name=resolve_role_profile_name(self.controller.runtime, target.bot_id, role),
+             ),
              "memory_api": (None if isinstance(target, GroupTarget) else
                             PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/memory"),
              "group_memory_api": (PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/group-memory"

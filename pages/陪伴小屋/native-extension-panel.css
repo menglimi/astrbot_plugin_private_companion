@@ -1,6 +1,154 @@
 .detail-dialog.detail-dialog-native-extension {
   width: min(860px, calc(100vw - 40px));
 }
+.detail-dialog.detail-dialog-native-extension .dialog-body {
+  display: grid;
+  gap: var(--sp-4);
+}
+/* 「共同游玩」私聊游戏权限卡：对齐 Botanical Warm Paper 分层卡片语言 */
+.game-access-card {
+  display: grid;
+  gap: var(--sp-3);
+  padding: var(--sp-4);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-md);
+  background: var(--t-surface-raised);
+  box-shadow: var(--t-shadow);
+}
+.game-access-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+}
+.game-access-kicker {
+  display: block;
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+  letter-spacing: .04em;
+}
+.game-access-head h3 {
+  margin: var(--sp-1) 0 0;
+  color: var(--t-text-strong);
+  font-size: var(--fs-lead);
+  font-weight: 600;
+  line-height: 1.35;
+}
+.game-access-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-pill);
+  background: var(--t-surface-soft);
+  color: var(--t-text-soft);
+  font-size: var(--fs-micro);
+  line-height: 1.4;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.game-access-target {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+  color: var(--t-text-strong);
+  font-size: var(--fs-tiny);
+  font-weight: 500;
+}
+.game-access-target select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--t-line-firm);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-raised);
+  color: var(--t-text-strong);
+  font: inherit;
+  font-size: var(--fs-tiny);
+  cursor: pointer;
+}
+.game-access-target select:focus-visible {
+  outline: 2px solid var(--t-focus);
+  outline-offset: 2px;
+}
+.game-access-desc {
+  margin: 0;
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  line-height: 1.65;
+}
+.game-access-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(15.5rem, 100%), 1fr));
+  gap: var(--sp-2);
+}
+.game-access-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+}
+.game-access-row-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  min-width: 0;
+}
+.game-access-row-main strong {
+  color: var(--t-text-strong);
+  font-size: var(--fs-tiny);
+  font-weight: 600;
+}
+.game-access-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-pill);
+  background: var(--t-surface-raised);
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.game-access-pill.is-ready {
+  border-color: color-mix(in srgb, var(--t-ok) 36%, var(--t-line));
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
+.game-access-pill.is-warn {
+  border-color: color-mix(in srgb, var(--t-warn) 38%, var(--t-line));
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
+.game-access-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--t-line);
+}
+.game-access-notice {
+  margin: 0;
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+  line-height: 1.5;
+  min-height: 1em;
+}
 .native-extension-panel {
   color: var(--ink);
   min-width: 0;
@@ -11,28 +159,37 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: var(--sp-4);
+  padding: var(--sp-4);
+  border: 1px solid var(--t-line);
+  border-bottom: 0;
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  background: var(--t-surface-raised);
 }
 .native-extension-kicker {
   font-size: var(--fs-micro);
-  color: var(--muted);
+  color: var(--t-text-faint);
+  letter-spacing: .04em;
 }
 .native-extension-head h3 {
-  margin: var(--sp-2) 0;
+  margin: var(--sp-1) 0;
+  color: var(--t-text-strong);
   font-size: var(--fs-title);
 }
 .native-extension-head p, .native-extension-lifecycle p {
   margin: 0;
-  color: var(--secondary);
+  color: var(--t-text-soft);
   font-size: var(--fs-tiny);
-  line-height: 1.8;
+  line-height: 1.65;
 }
 .native-extension-status {
   display: inline-flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
-  border: 1px solid var(--line);
-  border-radius: var(--r-sm);
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-pill);
+  background: var(--t-surface-soft);
+  color: var(--t-text-soft);
   font-size: var(--fs-micro);
   white-space: nowrap;
 }
@@ -43,17 +200,34 @@
   border-radius: 50%;
   background: var(--muted);
 }
+.native-extension-status.ready {
+  border-color: color-mix(in srgb, var(--t-ok) 36%, var(--t-line));
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
 .native-extension-status.ready::before { background: var(--t-status-success); }
+.native-extension-status.pending {
+  border-color: color-mix(in srgb, var(--t-warn) 36%, var(--t-line));
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
 .native-extension-status.pending::before { background: var(--t-status-warning); }
+.native-extension-status.error {
+  border-color: color-mix(in srgb, var(--t-risk) 36%, var(--t-line));
+  background: var(--t-risk-quiet);
+  color: var(--t-risk-ink);
+}
 .native-extension-status.error::before { background: var(--t-status-error); }
 .native-extension-lifecycle {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-4) 0;
-  margin-bottom: var(--sp-3);
-  border-bottom: 1px solid var(--line);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-4);
+  border: 1px solid var(--t-line);
+  border-radius: 0 0 var(--r-md) var(--r-md);
+  background: var(--t-surface-soft);
 }
 .native-extension-lifecycle > div {
   display: flex;
@@ -686,6 +860,124 @@
 .native-management-bottom { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); }
 .native-management-bottom > p { color: var(--secondary); font-size: var(--fs-micro); line-height: 1.8; margin: 0; }
 .native-management-bottom > p.is-error { color: var(--t-status-error); }
+/* 游戏棋桌管理卡片（Pikafish / cloudflared）：温润分组白卡 */
+.native-management.native-management-game {
+  display: grid;
+  gap: var(--sp-3);
+  margin: 0 0 var(--sp-4);
+  padding: 0;
+  border-bottom: 0;
+}
+.native-management.native-management-game details {
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-md);
+  background: var(--t-surface-raised);
+  box-shadow: var(--t-shadow);
+  overflow: hidden;
+}
+.native-management.native-management-game details + details { margin-top: 0; }
+.native-management.native-management-game summary {
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--t-surface-soft);
+  color: var(--t-text-strong);
+  gap: var(--sp-2) var(--sp-3);
+}
+.native-management.native-management-game details[open] > summary {
+  border-bottom: 1px solid var(--t-line);
+}
+.native-management-summary-title { flex: 1; min-width: 0; }
+.native-management-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--sp-2);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-pill);
+  background: var(--t-surface-raised);
+  color: var(--t-text-faint);
+  font-size: var(--fs-micro);
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.native-management-badge.is-ready {
+  border-color: color-mix(in srgb, var(--t-ok) 36%, var(--t-line));
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+}
+.native-management-badge.is-warn {
+  border-color: color-mix(in srgb, var(--t-warn) 38%, var(--t-line));
+  background: var(--t-warn-quiet);
+  color: var(--t-warn-ink);
+}
+.native-management.native-management-game .native-management-body {
+  display: grid;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4) var(--sp-4);
+}
+.native-management-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-3);
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+  line-height: 1.5;
+}
+.native-management-meta-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--sp-2);
+  border-radius: var(--r-pill);
+  background: var(--t-ok-quiet);
+  color: var(--t-ok-ink);
+  font-size: var(--fs-micro);
+}
+.native-management-path {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-xs);
+  background: var(--t-surface-soft);
+  font-size: var(--fs-micro);
+}
+.native-management-path > span {
+  color: var(--t-text-faint);
+  white-space: nowrap;
+}
+.native-management-path > code {
+  color: var(--t-text-strong);
+  font-family: var(--numeric-font);
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.native-management.native-management-game .native-management-muted { margin: 0; }
+.native-management.native-management-game .native-management-actions { margin: var(--sp-1) 0 0; }
+.native-management-game-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+  background: var(--t-surface-soft);
+}
+.native-management-game-foot .native-management-bottom { margin-top: 0; }
+.native-management-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--t-text-soft);
+  font-size: var(--fs-tiny);
+}
+.native-management-stat-pill strong {
+  color: var(--t-text-strong);
+  font-variant-numeric: tabular-nums;
+}
 @media (max-width: 680px) {
   :root:has(.detail-dialog.detail-dialog-native-extension[open]) { scrollbar-gutter: auto; }
   .detail-dialog.detail-dialog-native-extension {
@@ -757,7 +1049,8 @@
   .native-extension-lifecycle .button,
   .native-extension-savebar .button,
   .native-extension-template-actions .button,
-  .native-management-actions .button { min-height: 44px; }
+  .native-management-actions .button,
+  .game-access-card .button { min-height: 44px; }
   .native-extension-search { margin-bottom: var(--sp-3); }
   .native-extension-search input,
   .native-extension-field input:not([type="checkbox"]),
@@ -765,7 +1058,8 @@
   .native-extension-field select,
   .native-extension-template-actions select,
   .native-management-field input,
-  .native-management-field select { min-height: 44px; font-size: max(1rem, calc(var(--fs-body) + 2px)); }
+  .native-management-field select,
+  .game-access-target select { min-height: 44px; font-size: max(1rem, calc(var(--fs-body) + 2px)); }
   .native-extension-switch { width: 44px; height: 28px; }
   .native-extension-switch-track { height: 28px; }
   .native-extension-switch-track::after { width: 20px; height: 20px; margin: 3px; }
@@ -821,6 +1115,9 @@
   .native-extension-status { align-self: flex-start; }
   .native-extension-savebar > div { flex-direction: column; }
   .mobile-pairing-token { align-items: stretch; flex-direction: column; }
+  .game-access-card { padding: var(--sp-3); }
+  .game-access-target { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
+  .native-management-path { grid-template-columns: minmax(0, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .mobile-config-chevron,
