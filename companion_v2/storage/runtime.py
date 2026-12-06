@@ -2571,7 +2571,11 @@ class StorageRuntime:
         for table_name, name, statement in StorageRuntime._PERFORMANCE_INDEX_STATEMENTS:
             if table_name in tables and name not in existing:
                 connection.execute(statement)
+                existing.add(name)
                 changed = True
+        from .hot_indexes import ensure_hot_table_indexes
+        if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
+            changed = True
         if "conversation_native_turns" in tables or "conversation_native_observations" in tables:
             from .native_conversation_schema import ensure_native_conversation_migrations
             if ensure_native_conversation_migrations(connection):

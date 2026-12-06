@@ -338,6 +338,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._qzone_life_publisher = None
             self._qzone_credential_watch = None
             self._dsh_tasks = None
+            self._kv_prefix_drift_guard = None
             self.config = config if config is not None else {}
             default_data_root = resolve_data_root(Path(StarTools.get_data_dir(PLUGIN_NAME)).resolve())
             data_root = prepare_storage_root(default_data_root, self.config)
@@ -383,6 +384,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         global _ACTIVE_EXTENSION_API
         if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):
             _ACTIVE_EXTENSION_API = None
+        kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
+        self._kv_prefix_drift_guard = None
+        if kv_guard is not None:
+            try:
+                kv_guard.clear()
+            except Exception:
+                pass
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
         if callable(retire_reset_marker):
             try:
@@ -3115,6 +3123,29 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.telegram_request import protect_telegram_request
         protect_telegram_request(event, req)
 
+    def _kv_prefix_guard(self):
+        guard = getattr(self, "_kv_prefix_drift_guard", None)
+        if guard is None:
+            from .astrbot_host.kv_prefix_drift_guard import KVPrefixDriftGuard
+            guard = KVPrefixDriftGuard()
+            self._kv_prefix_drift_guard = guard
+        return guard
+
+    # Purely read-only observation after every request hook (including third-party
+    # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
+    @filter.on_llm_request(priority=-1000002)
+    async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
+        try:
+            from .astrbot_host.dsh.provenance import is_internal
+            if is_internal(event):
+                return
+            from .astrbot_host.kv_prefix_drift_guard import observe_core_request_kv_prefix_drift
+            staging_now = getattr(getattr(self, "staging", None), "now", None)
+            clock = (lambda: staging_now().astimezone()) if callable(staging_now) else None
+            observe_core_request_kv_prefix_drift(self._kv_prefix_guard(), event, req, now=clock)
+        except Exception:
+            pass
+
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
     @filter.on_agent_begin(priority=-1000001)
     async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
@@ -3560,6 +3591,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await automatic_backup.close()
             except Exception as error:
                 logger.warning("[CompanionV2] 自动滚动备份停机清理失败 error_type=%s", type(error).__name__)
+        kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
+        self._kv_prefix_drift_guard = None
+        if kv_guard is not None:
+            try:
+                kv_guard.clear()
+            except Exception:
+                pass
         retire_reset_marker = getattr(self, "_retire_context_reset_marker", None)
         if retire_reset_marker is not None:
             retire_reset_marker()
