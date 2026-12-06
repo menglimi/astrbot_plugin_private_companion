@@ -114,3 +114,12 @@ class ImageExtensionAPI:
         provider._closed = True
         provider.owner._closed = True
         provider.owner.backend._closed = True
+        canceller = getattr(provider.owner.backend, "cancel_idle_unload", None)
+        if callable(canceller):
+            canceller()
+
+    async def terminate(self):
+        provider = self._native_v2_provider
+        if provider is None:
+            return
+        await provider.close()

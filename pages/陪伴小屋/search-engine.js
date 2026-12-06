@@ -1400,6 +1400,17 @@
       {
         group: "models.tab",
         groupTitle: "模型与连接",
+        section: "image",
+        sectionTitle: "生图模型",
+        field: "comfyui_idle_unload_seconds",
+        label: "ComfyUI 空闲自动释放显存等待秒数",
+        help: "默认 0（关闭）；开启填 60–3600 秒。出图后空闲且队列为空时通过官方 POST /free 安全释放显存，不中断队列、不杀进程。",
+        aliases: ["ComfyUI 释放显存", "自动释放显存", "显存释放", "显存清理", "VRAM", "idle_unload_seconds", "POST /free"],
+        location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: '[data-img-config-field="comfyui.idle_unload_seconds"], [data-img-route-card="comfyui"], #modelWorkspace' },
+      },
+      {
+        group: "models.tab",
+        groupTitle: "模型与连接",
         section: "search",
         sectionTitle: "联网搜索",
         field: "web_search_provider",

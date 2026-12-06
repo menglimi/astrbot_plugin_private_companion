@@ -1286,5 +1286,31 @@
       }
     },
     "hint": "仅在陪伴小屋「私聊节奏 · 连续输入 → 语义补话判断」选择「本地 ONNX 小模型」时需要配置：在 AstrBot 的 Python 环境安装 onnxruntime 和 tokenizers，填写模型目录并重载插件。若选择「复用 Laya 决策模型」，则无需配置此处。"
+  },
+  "native_v2": {
+    "description": "原生扩展配置（由陪伴小屋管理）",
+    "hint": "由「陪伴小屋 → 模型与连接 → 生图模型」及「产出 → 本地与工具后端」统一维护。",
+    "invisible": true,
+    "type": "object",
+    "items": {
+      "output": {
+        "description": "原生生图后端设置",
+        "type": "object",
+        "items": {
+          "comfyui": {
+            "description": "ComfyUI 本地连接设置",
+            "type": "object",
+            "items": {
+              "idle_unload_seconds": {
+                "description": "ComfyUI 空闲自动释放显存等待秒数",
+                "hint": "默认 0（关闭）；开启时填写 60–3600 秒。出图完成后空闲满该时长且队列为空时，自动通过 ComfyUI 官方 POST /free 安全卸载模型并释放显存，不中断队列任务、不终止进程。",
+                "type": "int",
+                "default": 0
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
