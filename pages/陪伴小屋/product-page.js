@@ -385,6 +385,24 @@ window.CompanionProduct = (() => {
   /* 「跟随时段」默认关。开了之后界面主题跟着小屋当前光照走，
      但只在时段真的变了才切——每次渲染都切会把用户手选的主题冲掉。 */
   let followLight = readWebStorage("local", themeLightKey) === "on";
+  const viewModeKey = "companion-v2-view-mode";
+  let viewMode = readWebStorage("local", viewModeKey) === "simple_private" ? "simple_private" : "full";
+  let viewModeSelected = viewMode === "simple_private";
+  function applyViewMode(mode) {
+    const next = mode === "simple_private" ? "simple_private" : "full";
+    viewModeSelected = true;
+    if (viewMode === next) return false;
+    viewMode = next;
+    writeWebStorage("local", viewModeKey, next);
+    if (typeof window.CustomEvent === "function") {
+      window.dispatchEvent?.(new window.CustomEvent("companion:view-mode-changed"));
+    }
+    return true;
+  }
+  function setViewMode(mode) {
+    if (applyViewMode(mode)) displayPreferencesChanged();
+    return viewMode;
+  }
   let lastSceneLight = "";
   /* AstrBot 把插件页放在 sandbox="allow-scripts" 的 iframe 里，没有
      allow-same-origin。这个 iframe 是 opaque origin，localStorage 会直接抛
@@ -402,11 +420,12 @@ window.CompanionProduct = (() => {
     if (typeof window.CompanionDisplayPreferences?.liteRoom3D === "function") {
       snapshot.liteRoom3D = Boolean(window.CompanionDisplayPreferences.liteRoom3D());
     }
+    if (viewModeSelected) snapshot.simplePrivate = viewMode === "simple_private";
     return snapshot;
   };
   const preferencesAreDefault = () => Object.entries(dimensions).every(([name, spec]) => appearance[name] === spec.fallback)
     && !followLight && !window.CompanionDisplayPreferences?.largeText?.()
-    && !window.CompanionDisplayPreferences?.liteRoom3D?.();
+    && !window.CompanionDisplayPreferences?.liteRoom3D?.() && viewMode === "full";
   function scheduleDisplayPreferencesSave() {
     if (preferencesApplying || !bridgeReady) return;
     if (preferenceSaveTimer) clearTimeout(preferenceSaveTimer);
@@ -439,6 +458,9 @@ window.CompanionProduct = (() => {
       }
       if (typeof saved.liteRoom3D === "boolean") {
         window.CompanionDisplayPreferences?.setLiteRoom3D?.(saved.liteRoom3D);
+      }
+      if (typeof saved.simplePrivate === "boolean") {
+        applyViewMode(saved.simplePrivate ? "simple_private" : "full");
       }
     } finally { preferencesApplying = false; }
     return true;
@@ -1983,6 +2005,7 @@ window.CompanionProduct = (() => {
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,
+    viewMode:()=>viewMode,setViewMode,
     themeLight,lightOf:id=>themeLight[id]||"day",followLight:()=>followLight,setFollowLight,syncLight,
     targets:()=>catalog?.targets||[],
     directory:()=>catalog,

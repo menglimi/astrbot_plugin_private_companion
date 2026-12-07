@@ -106,7 +106,7 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             liteRoom3D: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
+             liteRoom3D: false, simplePrivate: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
   /* 读当前外观。product 还没就绪时（宿主注入比页面脚本晚）用默认值，
@@ -120,6 +120,7 @@ window.CompanionAppearancePage = (() => {
       radius: current.radius || next.radius, typeScale: current.typeScale || next.typeScale,
       motion: current.motion || next.motion });
     if (api && typeof api.followLight === "function") next.followLight = !!api.followLight();
+    next.simplePrivate = api?.viewMode?.() === "simple_private";
     next.largeText = !!window.CompanionDisplayPreferences?.largeText?.();
     next.liteRoom3D = !!(
       typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
@@ -201,6 +202,11 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>可读性</h2>
         <p>辅助说明文字；系统状态只读取，不在这里修改。</p></div></header>
       <div class="ap-assist-grid">
+      <div class="ap-switch-row">
+        <span><b>精简私聊视图</b><small>收起群聊、手机和高阶设置入口。可在这里切回完整视图。</small></span>
+        <button type="button" class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch"
+          aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
+      </div>
       <label class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
         <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
@@ -438,6 +444,12 @@ window.CompanionAppearancePage = (() => {
       setSwitch(follow, state.followLight);
       return;
     }
+    const privateView = target.closest("[data-ap-simple-private]");
+    if (privateView) {
+      product()?.setViewMode?.(state.simplePrivate ? "full" : "simple_private");
+      syncViewMode();
+      return;
+    }
     if (target.closest("[data-ap-large]")) {
       /* 外壳持有该偏好，页面只同步它的值与开关状态。 */
       toggleLargeText();
@@ -523,6 +535,13 @@ window.CompanionAppearancePage = (() => {
     }).catch(() => {});
   }
 
+  function syncViewMode() {
+    if (!state || !root) return;
+    state.simplePrivate = product()?.viewMode?.() === "simple_private";
+    const node = root.querySelector("[data-ap-simple-private]");
+    if (node) setSwitch(node, state.simplePrivate);
+  }
+
   function mount(node) {
     if (!node) return;
     unmount();
@@ -532,6 +551,7 @@ window.CompanionAppearancePage = (() => {
     render();
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeydown);
+    window.addEventListener?.("companion:view-mode-changed", syncViewMode);
     syncHintPreference(ticket);
     if (typeof window.CompanionBrandIcon?.subscribe === "function") {
       let initial = true;
@@ -554,11 +574,21 @@ window.CompanionAppearancePage = (() => {
   function unmount() {
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
     if (root) { root.removeEventListener("click", onClick); root.removeEventListener("keydown", onKeydown); }
+    window.removeEventListener?.("companion:view-mode-changed", syncViewMode);
     root = null; state = null;
     ++version;
   }
 
   window.CompanionSearchRegistry?.register?.("module.appearance", () => [
+    {
+      group: "appearance.surface", groupTitle: "外观与设置 · 可读性",
+      section: "readability", sectionTitle: "精简私聊视图",
+      field: "appearance_simple_private", label: "精简私聊视图",
+      help: "收起群聊、手机和高阶设置入口。",
+      aliases: ["精简私聊", "最小配置", "完整视图"],
+      inlineAction: "simple_private",
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-simple-private]" },
+    },
     {
       group: "appearance.surface",
       groupTitle: "外观与设置 · 可读性",

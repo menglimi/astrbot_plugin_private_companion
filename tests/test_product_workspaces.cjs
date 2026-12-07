@@ -800,6 +800,7 @@ test("account display preferences restore after a sandboxed iframe reload and la
     appearance: {theme: "walnut", density: "roomy", radius: "round", typeScale: "l", motion: "low"},
     followLight: true,
     largeText: true,
+    simplePrivate: true,
   };
   const h = await harness(null, [], {displayPreferences: {preferences: saved}});
   await new Promise(resolve => setImmediate(resolve));
@@ -809,9 +810,11 @@ test("account display preferences restore after a sandboxed iframe reload and la
   }
   assert.equal(h.product.followLight(), true);
   assert.equal(h.largeText(), true, "large text restores with the same account preference document");
+  assert.equal(h.product.viewMode(), "simple_private");
 
   h.product.setAppearance("theme", "night");
   h.product.setFollowLight(false);
+  h.product.setViewMode("full");
   await new Promise(resolve => setTimeout(resolve, 160));
   const saves = h.calls.filter(call => call.method === "POST"
     && call.endpoint === "page/display-preferences");
@@ -819,6 +822,7 @@ test("account display preferences restore after a sandboxed iframe reload and la
   assert.equal(saves[0].body.appearance.theme, "night");
   assert.equal(saves[0].body.followLight, false);
   assert.equal(saves[0].body.largeText, true);
+  assert.equal(saves[0].body.simplePrivate, false);
 });
 
 test("each workspace sends requests only to its own API and response channel", async () => {

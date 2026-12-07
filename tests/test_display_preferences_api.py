@@ -54,6 +54,15 @@ class DisplayPreferencesApiTests(unittest.IsolatedAsyncioTestCase):
         other = await self.call(self.api.display_preferences, username="another-admin")
         self.assertIsNone(other["data"]["preferences"])
 
+    async def test_older_preference_updates_keep_simple_private_view(self):
+        saved = await self.call(self.api.save_display_preferences, {**PREFERENCES, "simplePrivate": True})
+        self.assertEqual(saved["data"]["preferences"]["simplePrivate"], True)
+        saved = await self.call(self.api.save_display_preferences, {**PREFERENCES, "largeText": False})
+        self.assertEqual(saved["data"]["preferences"]["simplePrivate"], True)
+        restored = await self.call(PageWebAPI(self.controller).display_preferences)
+        self.assertEqual(restored["data"]["preferences"]["simplePrivate"], True)
+        self.assertEqual(restored["data"]["preferences"]["largeText"], False)
+
     async def test_requires_dashboard_identity_and_this_plugins_page_context(self):
         for username, plugin_name, query in (
             ("api_key:synthetic", PLUGIN_NAME, {}),
