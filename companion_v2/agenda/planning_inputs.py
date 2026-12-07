@@ -278,10 +278,10 @@ def _content_authoring_summary(app, context, at):
     return summary
 
 
-def calendar_inventory(app, context, *, role_global=False, daily_at=None):
+def calendar_inventory(app, context, *, role_global=False, daily_at=None, active_since=None):
     # A one-off can last up to 24 hours. Keep enough lookback for ongoing plans.
-    active_since = (daily_at.astimezone(timezone.utc) - timedelta(days=1)
-                    if daily_at is not None else None)
+    if active_since is None and daily_at is not None:
+        active_since = daily_at.astimezone(timezone.utc) - timedelta(days=1)
     if role_global:
         app.calendar.access.check(context, "calendar.read")
         records, partial = app.calendar.records.shared_role_plans(context, limit=100, active_since=active_since)
@@ -290,20 +290,80 @@ def calendar_inventory(app, context, *, role_global=False, daily_at=None):
     else:
         inventory = app.calendar.inventory(context, limit=100, active_since=active_since)
     if daily_at is not None:
+        midnight = datetime.combine(daily_at.date(), time.min, daily_at.tzinfo)
         upcoming = []
         for item in inventory["items"]:
             schedule = item["schedule"]
             if schedule["frequency"] == "once":
                 start = item["exceptions"].get("0", schedule["anchor"])
-                if start is None or datetime.fromisoformat(start) + timedelta(minutes=item["duration_minutes"]) <= daily_at:
+                if start is None:
+                    continue
+                start_dt = datetime.fromisoformat(start)
+                if start_dt < midnight and start_dt + timedelta(minutes=item["duration_minutes"]) <= daily_at:
                     continue
             upcoming.append(item)
-        midnight = datetime.combine(daily_at.date(), time.min, daily_at.tzinfo)
         recent, partial = app.calendar.records.recent_daily_plans(
             context, start=midnight - timedelta(days=7), end=midnight,
         )
         inventory.update(items=tuple(upcoming), recent_daily_plans=recent, recent_daily_plans_partial=partial)
     return inventory, digest(inventory)
+
+
+def _prioritize_calendar_items(items, *, local_day_start, local_day_end):
+    """Order today's chronological items first, then upcoming items, then older history."""
+    day_start_utc = local_day_start.astimezone(timezone.utc)
+    day_end_utc = local_day_end.astimezone(timezone.utc)
+
+    def sort_key(item):
+        anchor_raw = (item.get("schedule") or {}).get("anchor")
+        try:
+            anchor = datetime.fromisoformat(anchor_raw).astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            return (3, 0.0, str(item.get("id") or ""))
+        duration = timedelta(minutes=int(item.get("duration_minutes") or 0))
+        end_dt = anchor + duration
+        ts = anchor.timestamp()
+        if anchor < day_end_utc and end_dt > day_start_utc:
+            return (0, ts, str(item.get("id") or ""))
+        if anchor >= day_end_utc:
+            return (1, ts, str(item.get("id") or ""))
+        return (2, -ts, str(item.get("id") or ""))
+
+    return tuple(sorted(items, key=sort_key))
+
+
+def _occupied_role_plan_occurrences(app, context, *, start, end, refresh_ids, role_global):
+    """Query non-truncated accepted role_plan intervals overlapping [start, end)."""
+    window_end = min(end, start + timedelta(days=31))
+    if not start < window_end:
+        return (), ()
+    page = app.calendar.occurrences(context, start=start, end=window_end, kinds=("role_plan",))
+    intervals = []
+    summaries = []
+    for occ in page.get("items", ()):
+        if occ.get("kind") != "role_plan" or occ.get("state") != "accepted":
+            continue
+        if occ.get("id") in refresh_ids:
+            continue
+        if role_global and occ.get("sources"):
+            continue
+        try:
+            occ_start = datetime.fromisoformat(occ["start"]).astimezone(timezone.utc)
+            occ_end = datetime.fromisoformat(occ["end"]).astimezone(timezone.utc)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if occ_end <= occ_start:
+            continue
+        intervals.append((occ_start, occ_end))
+        summaries.append({
+            "id": occ["id"],
+            "title": occ.get("title", ""),
+            "start": occ_start,
+            "end": occ_end,
+        })
+    intervals.sort(key=lambda pair: (pair[0], pair[1]))
+    summaries.sort(key=lambda row: (row["start"], row["end"], row["id"]))
+    return tuple(intervals), tuple(summaries)
 
 
 def _daily_replacements(app, context, start, end, *, at):
@@ -329,12 +389,18 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         raise TaskError("planning_disabled", "enable automatic planning in schedule and planning settings")
     if mode != "intervention" and settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
         raise TaskError("planning_mode_inactive", "automatic planning is inactive in continuous schedule mode")
-    effective_tz = resolve_planning_timezone(settings)
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    effective_tz = effective_planning_timezone(
+        app.runtime, resolve_planning_timezone(settings), context=context,
+    )
+    settings = {**settings, "planning_timezone": effective_tz}
     zone = ZoneInfo(effective_tz)
     daily_at = at.astimezone(zone) if mode == "daily" else None
+    local_day_start = datetime.combine(at.astimezone(zone).date(), time.min, zone)
+    local_day_end = datetime.combine(at.astimezone(zone).date() + timedelta(days=1), time.min, zone)
     window_days = min(31, settings["planning_horizon_days"]) if mode == "intervention" else settings["planning_horizon_days"]
-    end = (datetime.combine(daily_at.date() + timedelta(days=1), time.min, zone)
-           if daily_at is not None else at + timedelta(days=window_days))
+    end = (local_day_end
+           if mode == "daily" else at + timedelta(days=window_days))
     from companion_v2.conversation.perception_settings import read_perception_values
     perception = read_perception_values(app, context, at, role_only=role_global)
     solar_term_port = getattr(getattr(app, "messages", None), "solar_term_port", None)
@@ -347,10 +413,42 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         automatic_solar_terms_enabled=perception["automatic_solar_terms_enabled"],
         solar_term_port=solar_term_port,
     )
-    inventory, calendar_snapshot = calendar_inventory(app, context, role_global=role_global, daily_at=daily_at)
+    active_since = (local_day_start - timedelta(days=1)) if mode in ("daily", "horizon", "intervention") else None
+    inventory, calendar_snapshot = calendar_inventory(
+        app, context, role_global=role_global, daily_at=daily_at, active_since=active_since,
+    )
     replace_daily = mode == "daily" and (role_global or (manual and refresh))
     refresh_plans = _daily_replacements(app, context, at, end, at=at) if replace_daily else []
     refresh_ids = {item["id"] for item in refresh_plans}
+    occupied_intervals, occupied_summaries = _occupied_role_plan_occurrences(
+        app, context, start=local_day_start, end=end, refresh_ids=refresh_ids, role_global=role_global,
+    )
+    at_utc = at.astimezone(timezone.utc)
+    in_progress_end = max(
+        (occ_end for occ_start, occ_end in occupied_intervals if occ_start < at_utc < occ_end),
+        default=at_utc,
+    )
+    day_start_utc = local_day_start.astimezone(timezone.utc)
+    day_end_utc = local_day_end.astimezone(timezone.utc)
+    today_scheduled = [
+        {
+            "title": str(row["title"] or "")[:80],
+            "start": row["start"].astimezone(zone).isoformat(),
+            "end": row["end"].astimezone(zone).isoformat(),
+            "status": (
+                "in_progress" if row["start"] <= at_utc < row["end"]
+                else "elapsed" if row["end"] <= at_utc
+                else "upcoming"
+            ),
+        }
+        for row in occupied_summaries
+        if row["start"] < day_end_utc and row["end"] > day_start_utc
+    ][:24]
+    free_from_iso = in_progress_end.astimezone(zone).isoformat()
+    today_scheduled_budget = (
+        len(json.dumps({"today_already_scheduled": today_scheduled, "free_from": free_from_iso}, ensure_ascii=False))
+        if (today_scheduled or in_progress_end > at_utc) else 0
+    )
     sources, calendar, goals, memories, inputs = [], [], [], [], []
     intervention_dialogue = (_intervention_dialogue(app, context, at)
                              if mode == "intervention" else ())
@@ -358,7 +456,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     goal_refs, calendar_refs, memory_refs, growth_refs, experience_refs = {}, {}, [], [], []
     coverage = {"calendar_partial": bool(inventory.get("partial", False)
                                            or inventory["next_cursor"] or inventory["skipped"])}
-    used_chars = len(settings["planning_prompt"]) + 2048 + len(json.dumps(calendar_context, ensure_ascii=False))
+    used_chars = (len(settings["planning_prompt"]) + 2048
+                  + len(json.dumps(calendar_context, ensure_ascii=False))
+                  + today_scheduled_budget)
     current_weather = None
     if settings["planning_weather_enabled"]:
         location = configured_weather_location(settings["planning_weather_location"])
@@ -445,7 +545,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 coverage["intervention_dialogue_partial"] = True
                 break
 
-    calendar_items = inventory["items"]
+    calendar_items = _prioritize_calendar_items(
+        inventory["items"], local_day_start=local_day_start, local_day_end=local_day_end,
+    )
     if mode == "intervention":
         calendar_items = tuple(item for item in calendar_items
                                if item["kind"] == "role_plan" and item["state"] == "accepted")
@@ -522,6 +624,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             ("id", "revision", "sequence", "kind", "state", "title", "start", "end")} if occurrence else None)}
     if current_weather is not None:
         material["current_weather"] = current_weather
+    if today_scheduled or in_progress_end > at_utc:
+        material["today_already_scheduled"] = today_scheduled
+        material["free_from"] = free_from_iso
     sleep_schedule = _sleep_schedule_summary(app, context)
     if sleep_schedule is not None:
         size = len(json.dumps(sleep_schedule, ensure_ascii=False, separators=(",", ":")))
@@ -651,6 +756,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
          "replace_daily": replace_daily, "fixed_weekly_items": tuple(fixed_weekly_items),
          "fixed_weekly_windows": tuple(fixed_weekly_windows),
          "active_sleep_window": active_sleep_window,
+         "occupied_intervals": occupied_intervals, "free_from": in_progress_end,
+         "calendar_active_since": active_since,
         "occurrence": occurrence, "role_global": role_global, "material": material,
         "intervention_dialogue": intervention_dialogue,
         "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
@@ -662,7 +769,15 @@ def validate(planner, job, at, *, committed=False):
     app.calendar.access.check(context, "calendar.write", at=at)
     if job.get("intervention"):
         planner._check_intervention(context, at)
-    if planning_values(app.role_state.settings(context)[0]) != job["settings"]:
+    current_settings = planning_values(app.role_state.settings(context)[0])
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    current_settings = {
+        **current_settings,
+        "planning_timezone": effective_planning_timezone(
+            app.runtime, current_settings["planning_timezone"], context=context,
+        ),
+    }
+    if current_settings != job["settings"]:
         raise TaskError("planning_settings_changed", "planning preferences changed")
     binding = app.state_maintenance.bindings.get(context.key)
     if binding is None or binding[:2] != (context, job["instruction"]):
@@ -679,7 +794,8 @@ def validate(planner, job, at, *, committed=False):
             raise TaskError("planning_inputs_changed", "the intervention dialogue changed")
     daily_at = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))) if job["mode"] == "daily" else None
     _, current_calendar_snapshot = calendar_inventory(
-        app, context, role_global=job.get("role_global", False), daily_at=daily_at,
+        app, context, role_global=job.get("role_global", False),
+        daily_at=daily_at, active_since=job.get("calendar_active_since"),
     )
     if current_calendar_snapshot != job["calendar_snapshot"]:
         raise TaskError("planning_calendar_changed", "calendar changed while planning")

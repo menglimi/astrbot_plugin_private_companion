@@ -1051,8 +1051,10 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
             )
         return
     if routine.next_reading_at is None and not page["scan_truncated"] and not page["occurrences_truncated"]:
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(routine.app.runtime, settings["planning_timezone"], context=context)
         routine.next_reading_at = life_reserve_routine_slot(
-            calendar, context, routine="reading", timezone=settings["planning_timezone"],
+            calendar, context, routine="reading", timezone=effective_tz,
             now=now, items=page["items"], sleep_plan=(routine._next_sleep, routine._next_wake),
         )
 

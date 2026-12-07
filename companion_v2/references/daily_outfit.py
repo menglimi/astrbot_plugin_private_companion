@@ -255,8 +255,10 @@ class DailyOutfitPhotos:
 
     def _day(self, context, at):
         settings, _ = self.app.role_state.settings(context)
-        zone = ZoneInfo(settings["planning_timezone"])
-        return at.astimezone(zone).date(), zone, settings
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(self.runtime, settings["planning_timezone"], context=context)
+        zone = ZoneInfo(effective_tz)
+        return at.astimezone(zone).date(), zone, {**settings, "planning_timezone": effective_tz}
 
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()

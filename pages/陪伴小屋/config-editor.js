@@ -1049,6 +1049,7 @@ window.CompanionConfigEditors = (() => {
         diary_enabled: "每天自动写日记",
         diary_time: "写日记的时刻（HH:MM）",
         timezone: "生活例程时区",
+        timezone_mode: "角色时区策略",
         sleep_enabled: "按角色作息自动入睡",
         sleep_time: "入睡时刻（HH:MM）",
         sleep_timezone: "作息时区",
@@ -1077,6 +1078,7 @@ window.CompanionConfigEditors = (() => {
         diary_enabled: "只登记一个每日写作日程；写成什么、写不写由角色按实际情况决定。",
         diary_time: "按下面的时区解释，24 小时制，形如 23:50。",
         timezone: "日记日程使用的 IANA 时区，如 Asia/Shanghai。",
+        timezone_mode: "决定角色作息、睡眠醒来、饭点、早安问候与状态维护遵循的时区：选「同频陪伴」将统一跟随用户本地时区，避免跨时区作息自相矛盾；选「真实异地时区」则按角色所在城市时区运行，并严格区分用户早上与角色当地深夜。",
         sleep_enabled: "角色共享的作息开关。自动入睡还需要生活日程总开关开启，并有已授权的私聊执行窗口；这与角色状态页的睡眠状态模拟是两件事。",
         sleep_time: "这是入睡时间的中心点；实际时间会在浮动上限内缓慢提前或延后，连续几天变化不会突然跳动。按作息时区解释，24 小时制。",
         sleep_timezone: "作息可以独立于日记时区，例如角色作息按另一个城市算。",
@@ -1098,7 +1100,8 @@ window.CompanionConfigEditors = (() => {
         enable_rest_backlog_reply: "开启后会记录休息期间收到的消息，醒来时作为补看材料；不会逐条补发。",
         rest_backlog_max_messages: "补看材料的条数上限，超出只保留最近的几条。",
       },
-      choices: {rest_reply_mode: {probability: "概率判定", llm: "模型判定"},
+      choices: {timezone_mode: {follow_user: "同频陪伴 · 跟随我的时区（推荐）", role_city: "真实异地时区 · 按角色所在城市时区"},
+                rest_reply_mode: {probability: "概率判定", llm: "模型判定"},
                 dream_afterglow_mode: {auto: "自动", "轻": "轻", "标准": "标准", "明显": "明显"}},
       /* 旧版曾把 llm 写成 model / 模型 / llm_judge；后端写入仍接受这些别名，
          但下拉只保留规范值。先归一草稿，才能通过 valid() 并把规范值写回。 */
@@ -1109,7 +1112,7 @@ window.CompanionConfigEditors = (() => {
       inputs: {diary_time: "time", sleep_time: "time", timezone: "line", sleep_timezone: "line"},
       audit: lifeAudit,
       order: ["enabled", "diary_enabled", "diary_time", "timezone",
-              "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+              "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
               "reading_enabled", "reading_share_in_group", "derive_enabled",
               "diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
@@ -1122,8 +1125,8 @@ window.CompanionConfigEditors = (() => {
       sections: [
         {id: "routine", title: "生活例程", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记，下面各项都不起作用。",
          fields: ["enabled", "diary_enabled", "diary_time", "timezone", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
-        {id: "sleep", title: "睡眠作息", help: "角色共享作息；自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
-         fields: ["sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"]},
+        {id: "sleep", title: "睡眠作息", help: "角色共享作息与时区策略；自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
+         fields: ["timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"]},
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
          fields: ["diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
                   "dream_intimate_theme_enabled", "dream_afterglow_mode"]},
@@ -1912,6 +1915,8 @@ window.CompanionConfigEditors = (() => {
       if (typeof values[name]==="string" && !CLOCK.test(values[name])) return "life_clock_invalid";
     for (const name of ["timezone","sleep_timezone"])
       if (typeof values[name]==="string" && !isZone(values[name])) return "life_timezone_invalid";
+    if (values.timezone_mode != null && values.timezone_mode !== "follow_user" && values.timezone_mode !== "role_city")
+      return "life_timezone_mode_invalid";
     if (!Number.isInteger(values.sleep_variation_minutes) || values.sleep_variation_minutes < 0 || values.sleep_variation_minutes > 120)
       return "life_sleep_variation_invalid";
     if (values.sleep_window_minutes != null && (!Number.isInteger(values.sleep_window_minutes)
