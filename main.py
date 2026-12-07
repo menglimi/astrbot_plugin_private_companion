@@ -3203,7 +3203,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if not hasattr(context, "scope") or not hasattr(context, "actor"):
             return
         from companion_v2.configuration.models import ConfigLayer, ConfigTarget
-        from companion_v2.model_gateway.replacement_rules import checked_rules, match_route
+        from companion_v2.model_gateway.replacement_rules import checked_rules, match_route, replacement_applies_to_task
         at = application.tasks.now()
         target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
                               context.role_binding.role, context.scope)
@@ -3213,8 +3213,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             return
         snapshot = snapshot.unwrap()
         values = {name.rsplit(".", 1)[1]: item.value for name, item in snapshot.fields.items()}
-        if values.get("replacement_scope") == "plugin":
-            # The saved scope says these rules belong to plugin tasks only.
+        if not replacement_applies_to_task(values.get("replacement_scope", "all"), "conversation.reply"):
             return
         try:
             rules = checked_rules(values.get("replacement_rules", "[]"))

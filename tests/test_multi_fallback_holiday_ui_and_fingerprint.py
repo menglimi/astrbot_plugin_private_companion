@@ -71,6 +71,22 @@ class FingerprintFallbackIdsExclusionTests(unittest.TestCase):
 
 
 class ActiveRuleAndCalendarContextTests(unittest.TestCase):
+    def test_active_rule_respects_the_selected_tasks_replacement_scope(self):
+        at = datetime(2026, 12, 7, 2, 0, tzinfo=timezone.utc)
+        fields = {
+            "replacement_rules": {"value": json.dumps([{
+                "id": "morning", "provider_id": "alternate",
+                "time_window": {"timezone": "Asia/Shanghai", "start": "09:00", "end": "12:00"},
+            }])},
+            "replacement_scope": {"value": "plugin"},
+        }
+        self.assertIsNone(ModelManagement._evaluate_active_rule(fields, at, kind="conversation.reply"))
+        self.assertEqual(ModelManagement._evaluate_active_rule(fields, at, kind="memory.reflect")["rule_id"], "morning")
+
+        fields["replacement_scope"]["value"] = "conversation"
+        self.assertIsNone(ModelManagement._evaluate_active_rule(fields, at, kind="memory.reflect"))
+        self.assertEqual(ModelManagement._evaluate_active_rule(fields, at, kind="conversation.reply")["rule_id"], "morning")
+
     def test_evaluate_active_rule_matches_holiday_and_makeup_workday_scopes(self):
         rules = json.dumps([
             {

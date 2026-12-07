@@ -4632,10 +4632,21 @@ window.CompanionModelsPage = (() => {
     const isWeekend = weekday >= 5;
     return dayScope === "workdays_only" ? !isWeekend : isWeekend;
   }
+  function replacementApplies(scope, kind) {
+    return scope === "all" || scope === (kind === "conversation.reply" ? "conversation" : "plugin");
+  }
+  function hasRoutingDraft(task, draft) {
+    if (!draft) return false;
+    const patch = patchFor(task, draft);
+    return ["replacement_rules", "replacement_scope"].some(
+      field => Object.hasOwn(patch.changes, field) || patch.reset.includes(field));
+  }
   function evaluateActiveRule(s, task) {
     if (!task) return null;
     const draft = s.drafts.get(task.kind);
-    if (draft && !dirty(task, draft) && Object.hasOwn(task, "active_rule")) {
+    const scope = draft ? effective(task, draft, "replacement_scope") : task.fields.replacement_scope?.value;
+    if (!replacementApplies(scope || "all", task.kind)) return null;
+    if (!hasRoutingDraft(task, draft) && Object.hasOwn(task, "active_rule")) {
       return task.active_rule || null;
     }
     const rules = ruleOf(s, task.kind);
@@ -4877,10 +4888,19 @@ window.CompanionModelsPage = (() => {
     const activeHit = task ? evaluateActiveRule(s, task) : null;
     const cal = s.status?.calendar_context || null;
     const mainRoute = task && draft ? (coreReply(task) ? "AstrBot 当前会话模型" : (providerFor(task, draft) || "未设置")) : "";
+    const rulesField = task?.fields.replacement_rules;
+    const routeDraft = task && hasRoutingDraft(task, draft);
+    const previewLabel = routeDraft ? "草稿试算" : "已保存规则";
+    const sourceLabel = rulesField ? configSource(rulesField.source) : "";
+    const activeLabel = routeDraft ? "草稿命中规则" : "当前命中规则";
+    const defaultLabel = !replacementApplies(scope || "all", task?.kind)
+      ? "作用范围未包含此任务"
+      : routeDraft ? "草稿未命中时段规则" : "当前未命中时段规则";
     const liveStatusBar = task ? `<div class="model-policy-live" role="status" aria-live="polite">
       ${activeHit
-        ? `<span class="model-tag g model-hit-pill" data-active-rule-badge="${esc(task.kind)}">● 当前命中规则：${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}${activeHit.model ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span>`
-        : `<span class="model-tag n model-hit-pill" data-active-rule-badge="${esc(task.kind)}">当前未命中时段规则 · 走默认路由（${esc(mainRoute)}）</span>`}
+        ? `<span class="model-tag g model-hit-pill" data-active-rule-badge="${esc(task.kind)}">${activeLabel}：${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}${activeHit.model && !coreReply(task) ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span>`
+        : `<span class="model-tag n model-hit-pill" data-active-rule-badge="${esc(task.kind)}">${defaultLabel} · 默认路由（${esc(mainRoute)}）</span>`}
+      <span class="model-policy-cal">${previewLabel} · ${s.layer === "window" ? "当前会话" : "角色视图"} · 已保存来源 ${esc(sourceLabel)}</span>
       ${cal ? `<span class="model-policy-cal">今日日历：${esc(cal.local_date)} · ${esc(cal.holiday_label)}</span>` : ""}
     </div>` : "";
     return `<div class="model-subpane model-policy">

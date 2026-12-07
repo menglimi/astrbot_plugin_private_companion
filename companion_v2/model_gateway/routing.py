@@ -17,7 +17,9 @@ from .fallbacks import fallback_ids
 from .models import (LocalProvider, MAX_MODEL_OUTPUT_TOKENS, ModelEnvelope, ModelTaskProfile,
                      REASONING_POLICIES, provider_supports_task)
 from .refusal import parse_refusal_terms
-from .replacement_rules import checked_rules, match_route, output_capabilities, validate_targets
+from .replacement_rules import (
+    checked_rules, match_route, output_capabilities, replacement_applies_to_task, validate_targets,
+)
 
 
 CONSUMER = "model_gateway"
@@ -464,9 +466,7 @@ class ModelRouter:
                  if material.source is not None and material.source.scope == context.scope
                  and (material.purpose == "current_source" and material.source == request.event.source
                       or material.purpose.startswith("merged_input:"))] if hasattr(request.event, "source") else []
-        in_scope = (values["replacement_scope"] == "all" or
-                    values["replacement_scope"] == "conversation" and profile.kind == "conversation.reply" or
-                    values["replacement_scope"] == "plugin" and profile.kind != "conversation.reply")
+        in_scope = replacement_applies_to_task(values["replacement_scope"], profile.kind)
         match = match_route(rules, "\n".join(texts), at) if in_scope else None
         primary = match.provider_id if match else values["provider"]
         provider_ids = (primary, *(item for item in fallback_ids(values["fallback"]) if item != primary))
