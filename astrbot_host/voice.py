@@ -389,9 +389,18 @@ _FIXED_MODEL_TTS_TYPES = frozenset({
     "vits_fast_finetune",
 })
 _MODEL_HINT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-_VOICE_OVERRIDE_ACTION_RE = re.compile(
-    r"(?:用|使用|换成|切换|指定|来|说|回复|朗读|念|use|switch|speak|read)", re.I
-)
+_VOICE_OVERRIDE_ACTION_RE = re.compile(r"(?:用|换成|切换|use|switch)", re.I)
+
+VOICE_OVERRIDE_TOOL_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "provider_id": {"type": "string", "maxLength": 128},
+        "model": {"type": "string", "maxLength": 128},
+        "voice": {"type": "string", "maxLength": 80},
+        "language": {"type": "string", "enum": ["auto", "zh", "ja", "en"]},
+    },
+}
 
 
 def _tts_provider_allows_model_override(config, model):
@@ -545,13 +554,89 @@ def _voice_aliases(value):
     return {alias for alias in aliases if len(alias) >= 3}
 
 
-def admin_voice_override(policy, text, catalog):
-    """Apply an explicit core-admin TTS model/voice/provider request to one turn."""
+def apply_declarative_voice_override(
+    policy,
+    *,
+    catalog=None,
+    provider_id: str = "",
+    model: str = "",
+    voice: str = "",
+    language: str = "",
+):
+    """Apply a strongly-typed declarative TTS override (zero natural-language regexes)."""
+    base = policy if isinstance(policy, VoiceReplyPolicy) else VoiceReplyPolicy()
+    pid = str(provider_id or "").strip()
+    model_hint = str(model or "").strip()
+    voice_hint = str(voice or "").strip()[:80]
+    lang = str(language or "").strip().lower()
+    if lang not in {"zh", "ja", "en"}:
+        lang = ""
+
+    providers = catalog.get("providers") if isinstance(catalog, dict) else ()
+    selected = None
+    if pid:
+        selected = next(
+            (item for item in (providers or ()) if isinstance(item, dict) and item.get("id") == pid),
+            None,
+        )
+    if selected is None and model_hint:
+        if _MODEL_HINT_PATTERN.fullmatch(model_hint) is None:
+            model_hint = ""
+        else:
+            saved_id = base.provider_chain_for_language()[0] if base.provider_chain_for_language() else ""
+            saved_entry = next(
+                (item for item in (providers or ()) if isinstance(item, dict) and item.get("id") == saved_id),
+                None,
+            )
+            if saved_entry is not None:
+                entry_type = str(saved_entry.get("provider_type") or "").strip().casefold()
+                if (saved_entry.get("allow_model_override") is False
+                        or (entry_type in _FIXED_MODEL_TTS_TYPES
+                            and saved_entry.get("allow_model_override") is not True)):
+                    model_hint = ""
+    if selected is None and not pid and not model_hint and not voice_hint and not lang:
+        return None
+    forced = replace(
+        base,
+        language=lang or base.language,
+        trigger_mode="always",
+        probability=1.0,
+        private_probability=-1.0,
+        group_probability=-1.0,
+        cooldown_seconds=0,
+        private_cooldown_seconds=-1,
+        group_cooldown_seconds=-1,
+    )
+    resolved_pid = selected.get("id", "") if selected else pid
+    return with_voice_override(
+        forced,
+        provider_id=resolved_pid,
+        model=model_hint if not resolved_pid else "",
+        voice=voice_hint if not resolved_pid else "",
+    )
+
+
+def admin_voice_override(policy, text, catalog, *, override_params=None, turn_intent_bundle=None):
+    """Apply an explicit core-admin TTS override (declarative params first, minimal structured fallback)."""
+    if isinstance(override_params, dict) and override_params:
+        return apply_declarative_voice_override(
+            policy,
+            catalog=catalog,
+            provider_id=str(override_params.get("provider_id") or ""),
+            model=str(override_params.get("model") or ""),
+            voice=str(override_params.get("voice") or ""),
+            language=str(override_params.get("language") or ""),
+        )
+    from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        if bundle.media_request == "text_only":
+            return None
     if not isinstance(text, str) or not isinstance(catalog, dict):
         return None
-    if not re.search(r"(?:语音|朗读|念|音色|声音|模型|tts|voice|model|speak|read)", text, re.I):
+    if not re.search(r"(?:语音|音色|模型|tts|voice|model)", text, re.I):
         return None
-    if re.search(r"(?:不要|别|取消|停止|不用|avoid|don't|do not).{0,18}(?:语音|朗读|音色|声音|tts|voice|speak|read)", text, re.I):
+    if re.search(r"(?:不要|别|no|don't).{0,12}(?:语音|tts|voice)", text, re.I):
         return None
     compact_text = _voice_alias_compact(text)
     selected = None
@@ -572,51 +657,31 @@ def admin_voice_override(policy, text, catalog):
                    or re.search(r"([A-Za-z0-9._:-]+)\s*(?:模型|model)", text, re.I))
     if model_match:
         model_hint = model_match.group(1).strip()
-    voice_match = re.search(r"(?:音色|声音|角色|voice)\s*[:：=]?\s*([^\s，。；;]{1,80})", text, re.I)
+    voice_match = re.search(r"(?:音色|voice)\s*[:：=]?\s*([^\s，。；;]{1,80})", text, re.I)
     if voice_match:
         voice_hint = voice_match.group(1).strip()
     if selected is None and not model_hint and not voice_hint:
         return None
     if not _VOICE_OVERRIDE_ACTION_RE.search(text):
         return None
-    base = policy if isinstance(policy, VoiceReplyPolicy) else VoiceReplyPolicy()
-    if selected is None and model_hint:
-        if _MODEL_HINT_PATTERN.fullmatch(model_hint) is None:
-            model_hint = ""
-        else:
-            saved_id = base.provider_chain_for_language()[0] if base.provider_chain_for_language() else ""
-            saved_entry = next(
-                (item for item in (catalog.get("providers") or [])
-                 if isinstance(item, dict) and item.get("id") == saved_id),
-                None,
-            )
-            if saved_entry is not None:
-                entry_type = str(saved_entry.get("provider_type") or "").strip().casefold()
-                if (saved_entry.get("allow_model_override") is False
-                        or (entry_type in _FIXED_MODEL_TTS_TYPES
-                            and saved_entry.get("allow_model_override") is not True)):
-                    model_hint = ""
-            if not model_hint and not voice_hint:
-                return None
-    language = requested_voice_language(text)
-    if not language:
-        language_names = {
-            "ja": r"(?:日语|日語|日文|日本语|日本語|japanese)",
-            "en": r"(?:英语|英語|英文|english)",
-            "zh": r"(?:中文|汉语|漢語|普通话|国语|國語|chinese)",
-        }
-        for code, names in language_names.items():
-            if re.search(rf"(?:用|以|换成|切换(?:到|成)?)\s*(?:{names})", text, re.I):
-                language = code
-                break
-    forced = replace(base, language=language or base.language,
-        trigger_mode="always", probability=1.0, private_probability=-1.0,
-        group_probability=-1.0, cooldown_seconds=0,
-        private_cooldown_seconds=-1, group_cooldown_seconds=-1)
-    return with_voice_override(forced,
+    language = ""
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("voice_lang") and bundle.voice_lang in {"zh", "ja", "en"}:
+        language = bundle.voice_lang
+    else:
+        language = requested_voice_language(text)
+        if not language:
+            for code, pat in (("ja", r"(?:日语|japanese)"), ("en", r"(?:英语|english)"), ("zh", r"(?:中文|chinese)")):
+                if re.search(rf"(?:用|换成|切换)\s*{pat}", text, re.I):
+                    language = code
+                    break
+    return apply_declarative_voice_override(
+        policy,
+        catalog=catalog,
         provider_id=selected.get("id", "") if selected else "",
         model=model_hint if selected is None else "",
-        voice=voice_hint if selected is None else "")
+        voice=voice_hint if selected is None else "",
+        language=language,
+    )
 
 
 def _finalize_streamed_wav(audio):

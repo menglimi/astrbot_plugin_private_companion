@@ -4,6 +4,81 @@ from .common import *
 from ..usage import tracked_text_chat
 from .native_context import current_room_context, resolve_room_context, room_background
 
+GAME_ROOM_ACTIONS = frozenset({
+    "close",
+    "switch_game",
+    "switch_soup_mode",
+    "rematch",
+    "undo",
+    "pause",
+    "resume",
+    "resign",
+    "soup_hint",
+    "soup_correct",
+    "soup_answer",
+    "soup_question",
+    "soup_respond",
+    "chat",
+})
+
+GAME_ROOM_ACTION_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["action"],
+    "additionalProperties": False,
+    "properties": {
+        "action": {"type": "string", "enum": sorted(GAME_ROOM_ACTIONS)},
+        "game_type": {
+            "type": "string",
+            "enum": ["turtle_soup", "tictactoe", "xiangqi", "gomoku", "pig_dice", "draw_guess", "blackjack"],
+        },
+        "turtle_soup_mode": {"type": "string", "enum": ["bot_host", "player_host"]},
+    },
+}
+
+_SLASH_ROOM_ACTIONS: dict[str, str] = {
+    "/close": "close",
+    "/rematch": "rematch",
+    "/undo": "undo",
+    "/pause": "pause",
+    "/resume": "resume",
+    "/resign": "resign",
+    "/hint": "soup_hint",
+}
+
+
+def apply_declarative_game_room_action(
+    room: GameRoom,
+    *,
+    action: str,
+    game_type: str = "",
+    turtle_soup_mode: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Validate strongly-typed declarative game room tool parameters."""
+    act = str(action or "").strip().lower()
+    if act not in GAME_ROOM_ACTIONS or act == "chat":
+        return ("", {})
+    if act == "switch_game":
+        target = str(game_type or "").strip().lower()
+        if target not in {"turtle_soup", "tictactoe", "xiangqi", "gomoku", "pig_dice", "draw_guess", "blackjack"}:
+            raise ValueError("switch_game requires a valid game_type enum")
+        opts: dict[str, Any] = {"game_type": target}
+        mode = str(turtle_soup_mode or "").strip().lower()
+        if target == "turtle_soup" and mode in {"bot_host", "player_host"}:
+            opts["turtle_soup_mode"] = mode
+        return ("switch_game", opts)
+    if act == "switch_soup_mode":
+        if room.game_type != "turtle_soup":
+            return ("", {})
+        mode = str(turtle_soup_mode or "").strip().lower()
+        if mode not in {"bot_host", "player_host"}:
+            raise ValueError("switch_soup_mode requires bot_host or player_host")
+        return ("switch_soup_mode", {"turtle_soup_mode": mode})
+    if act in {"soup_hint", "soup_correct", "soup_answer", "soup_question", "soup_respond"}:
+        if room.game_type != "turtle_soup" or not isinstance(room.game, TurtleSoupGame):
+            return ("", {})
+    return (act, {})
+
+
 class GameRoomsMethods:
 
     @staticmethod
@@ -485,11 +560,18 @@ class GameRoomsMethods:
             logger.debug('[GameCompanion] 对局日记种子写入跳过', exc_info=True)
             return None
 
-    async def submit_room_chat(self, room: GameRoom, text: str, *, visitor_token: str) -> dict[str, Any]:
+    async def submit_room_chat(
+        self,
+        room: GameRoom,
+        text: str,
+        *,
+        visitor_token: str,
+        declarative_action: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Handle one isolated WebUI conversation turn without sending to QQ."""
         async with room.chat_lock:
             visitor, cleaned, is_player, is_current_player = await self.manager.begin_room_chat(room, visitor_token, text)
-            action, options = self._room_chat_action(room, cleaned)
+            action, options = self._room_chat_action(room, cleaned, declarative_action=declarative_action)
             if action in {'soup_question', 'soup_answer', 'soup_respond'}:
                 action = await self._refine_turtle_chat_action(room, cleaned, proposed_action=action)
             if action and (not is_player):
@@ -560,54 +642,44 @@ class GameRoomsMethods:
             return {'action': action or 'chat', 'reply': reply}
 
     @staticmethod
-    def _room_chat_action(room: GameRoom, text: str) -> tuple[str, dict[str, Any]]:
-        """Recognize authoritative game intents; ordinary conversation stays chat."""
-        normalized = re.sub('[\\s，。！!？?、]', '', str(text or '').lower())
-        if any((phrase in normalized for phrase in ('关闭房间', '结束房间', '销毁房间'))):
-            return ('close', {})
-        aliases: tuple[tuple[GameType, tuple[str, ...]], ...] = (('turtle_soup', ('海龟汤',)), ('tictactoe', ('井字棋', '圈叉棋')), ('xiangqi', ('中国象棋', '象棋')), ('gomoku', ('五子棋',)), ('pig_dice', ('贪心骰子', '小猪骰子', '骰子')), ('draw_guess', ('你画我猜', '画画猜词', '画图猜词')), ('blackjack', ('二十一点', '21点', '黑杰克')))
-        switch_words = ('切换', '换成', '换个游戏', '换游戏', '改成', '改玩', '想玩', '玩一局', '来一局', '来一盘')
-        for game_type, names in aliases:
-            mentions_game = any((name in normalized for name in names))
-            starts_game_request = normalized.startswith(('玩', '来玩', '我们玩', '下', '来下', '开一局', '来一盘'))
-            if mentions_game and (any((word in normalized for word in switch_words)) or starts_game_request):
-                if game_type == room.game_type and any((word in normalized for word in ('再来一局', '再玩一局', '下一局'))):
-                    return ('rematch', {})
-                options: dict[str, Any] = {'game_type': game_type}
-                if game_type == 'turtle_soup':
-                    if any((word in normalized for word in ('我出题', '你来猜', 'bot猜'))):
-                        options['turtle_soup_mode'] = 'player_host'
-                    elif any((word in normalized for word in ('你出题', '我来猜', 'bot出题'))):
-                        options['turtle_soup_mode'] = 'bot_host'
-                return ('switch_game', options)
-        if room.game_type == 'turtle_soup' and any((word in normalized for word in ('切换玩法', '换玩法', '我出题', '你出题'))):
-            mode: TurtleSoupMode = 'player_host' if any((word in normalized for word in ('我出题', '你来猜', 'bot猜'))) else 'bot_host'
-            return ('switch_soup_mode', {'turtle_soup_mode': mode})
-        if any((word in normalized for word in ('再来一局', '再来一题', '再玩一局', '重新开一局', '下一局'))):
-            return ('rematch', {})
-        if any((word in normalized for word in ('悔棋', '撤回上一步', '撤销上一步'))):
-            return ('undo', {})
-        if normalized in {'暂停', '先暂停', '暂停一下', '暂停游戏'}:
-            return ('pause', {})
-        if normalized in {'继续', '继续游戏', '恢复游戏', '接着玩'}:
-            return ('resume', {})
-        if any((word in normalized for word in ('投降', '认输', '揭晓答案', '公布答案', '看汤底', '放弃本局', '放弃这题'))):
-            return ('resign', {})
-        if room.game_type != 'turtle_soup' or not isinstance(room.game, TurtleSoupGame):
-            return ('', {})
-        if any((word in normalized for word in ('给个提示', '来个提示', '申请提示', '提示一下'))):
-            return ('soup_hint', {})
-        if room.game.mode == 'player_host':
-            if any((word in normalized for word in ('你猜对了', 'bot猜对了', '猜中了', '答案正确'))):
-                return ('soup_correct', {})
-            if room.status == 'active':
-                return ('soup_respond', {})
-            return ('', {})
-        if any((word in normalized for word in ('我猜答案', '完整答案', '完整推理', '真相是', '答案是'))):
-            return ('soup_answer', {})
-        if room.status == 'active' and any((marker in str(text) for marker in ('?', '？', '吗', '是否', '是不是', '有没有', '为什么', '会不会', '能否'))):
-            return ('soup_question', {})
-        return ('', {})
+    def _room_chat_action(
+        room: GameRoom,
+        text: str,
+        *,
+        declarative_action: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Recognize declarative tool actions or explicit slash/UI commands; free chat never resigns."""
+        if isinstance(declarative_action, dict) and declarative_action.get("action"):
+            return apply_declarative_game_room_action(
+                room,
+                action=str(declarative_action.get("action") or ""),
+                game_type=str(declarative_action.get("game_type") or ""),
+                turtle_soup_mode=str(declarative_action.get("turtle_soup_mode") or ""),
+            )
+        raw = str(text or "").strip()
+        if not raw:
+            return ("", {})
+        low = raw.lower()
+        first_token = low.split(maxsplit=1)[0]
+        if first_token in _SLASH_ROOM_ACTIONS:
+            mapped = _SLASH_ROOM_ACTIONS[first_token]
+            if mapped == "soup_hint" and (room.game_type != "turtle_soup" or not isinstance(room.game, TurtleSoupGame)):
+                return ("", {})
+            return (mapped, {})
+        compact = re.sub(r"[\s，。！!？?、]", "", low)
+        if compact == "暂停":
+            return ("pause", {})
+        if compact == "继续":
+            return ("resume", {})
+        if room.game_type != "turtle_soup" or not isinstance(room.game, TurtleSoupGame):
+            return ("", {})
+        if room.game.mode == "player_host":
+            if room.status == "active":
+                return ("soup_respond", {})
+            return ("", {})
+        if room.status == "active" and ("?" in raw or "？" in raw):
+            return ("soup_question", {})
+        return ("", {})
 
     async def _generate_room_chat_reply(self, room: GameRoom, visitor: Visitor, text: str, *, is_player: bool, is_current_player: bool) -> str:
         resolved = await resolve_room_context(self, room, visitor.qq)

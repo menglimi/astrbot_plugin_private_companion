@@ -138,14 +138,36 @@ async def _ask_permission(controller, event, target, task):
     return result.get("state") == "delivered"
 
 
-def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tuple[bool, bool]:
+RELAY_DECISION_TOOL_SCHEMA = {
+    "type": "object",
+    "required": ["decision"],
+    "additionalProperties": False,
+    "properties": {
+        "decision": {"type": "string", "enum": ["confirm", "reject"]},
+        "task_id": {"type": "string"},
+    },
+}
+
+
+def resolve_relay_permission_intent(
+    text: str,
+    *,
+    turn_intent_bundle=None,
+    decision: str | None = None,
+) -> tuple[bool, bool]:
     """Return mutually-exclusive ``(confirmed, rejected)`` for a pending relay prompt.
 
-    When a Laya ``TurnIntentBundle`` evaluated ``host_tool_hint``, trust
-    ``relay_confirm`` / ``relay_reject`` authoritatively (preventing
-    concessive rejections like "可以啊但不要转告他" from matching both).
-    Offline fallback also enforces mutual exclusion with rejection precedence.
+    Priority:
+    1. Strongly-typed declarative ``decision`` (``"confirm"`` / ``"reject"``).
+    2. Laya ``TurnIntentBundle`` ``host_tool_hint`` (``relay_confirm`` / ``relay_reject``).
+    3. Offline exact button reply (``"可以"`` vs ``"不要"`` / ``"别转"``), enforcing
+       rejection precedence so concessive rejections never falsely confirm.
     """
+    explicit = str(decision or "").strip().lower()
+    if explicit == "confirm":
+        return True, False
+    if explicit == "reject":
+        return False, True
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if (bundle is not None and bundle.is_laya_bundle
             and (bundle.evaluated_host_tool("relay_confirm") or bundle.evaluated_host_tool("relay_reject"))):
@@ -154,14 +176,26 @@ def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tu
         if bundle.host_tool_hint == "relay_reject":
             return False, True
         return False, False
-    rejected = any(token in text for token in ("不要", "不用", "不行", "不可以", "拒绝", "别转", "算了"))
-    if rejected:
+    raw = str(text or "").strip()
+    if not raw:
+        return False, False
+    if "不要" in raw or "别转" in raw:
         return False, True
-    confirmed = any(token in text for token in ("可以", "同意", "好", "行", "转告", "带回去", "转发"))
-    return confirmed, False
+    compact = raw.rstrip("。！？!?；;").strip()
+    if compact == "可以":
+        return True, False
+    return False, False
 
 
-async def process_private_receipts(controller, event, target, *, turn_intent_bundle=None):
+async def apply_relay_decision(controller, event, target, *, decision: str):
+    """Apply a declarative ``confirm``/``reject`` tool call to pending permission tasks."""
+    normalized = str(decision or "").strip().lower()
+    if normalized not in {"confirm", "reject"}:
+        raise ValueError("relay decision must be 'confirm' or 'reject'")
+    await process_private_receipts(controller, event, target, decision=normalized)
+
+
+async def process_private_receipts(controller, event, target, *, turn_intent_bundle=None, decision=None):
     """Handle a target member's reply and optionally ask before reporting it."""
     if telegram_forward_origin(event) is not None:
         # Someone else's words neither answer the question nor grant permission.
@@ -169,7 +203,7 @@ async def process_private_receipts(controller, event, target, *, turn_intent_bun
     target_user_id = str(target.participant_id)
     text = _text(getattr(event, "message_str", ""), 800)
     bundle = turn_intent_bundle if turn_intent_bundle is not None else get_event_turn_intent_bundle(event)
-    confirmed, rejected = resolve_relay_permission_intent(text, turn_intent_bundle=bundle)
+    confirmed, rejected = resolve_relay_permission_intent(text, turn_intent_bundle=bundle, decision=decision)
 
     permission_tasks = await asyncio.to_thread(claim_private_receipts, controller.runtime,
                                                target_user_id, permission=True)
@@ -256,4 +290,10 @@ async def process_private_receipts(controller, event, target, *, turn_intent_bun
                 pass
 
 
-__all__ = ["process_group_presence", "process_private_receipts", "resolve_relay_permission_intent"]
+__all__ = [
+    "RELAY_DECISION_TOOL_SCHEMA",
+    "apply_relay_decision",
+    "process_group_presence",
+    "process_private_receipts",
+    "resolve_relay_permission_intent",
+]

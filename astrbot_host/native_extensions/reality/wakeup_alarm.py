@@ -18,6 +18,22 @@ from .reality_touch_audio import RealityTouchAudioMixin
 from .reality_touch_camera import RealityTouchCameraMixin
 
 
+WAKEUP_ALARM_CONTROL_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["action"],
+    "additionalProperties": False,
+    "properties": {
+        "action": {"type": "string", "enum": ["set", "cancel", "snooze", "awake", "status"]},
+        "time_hhmm": {"type": "string", "pattern": r"^\d{2}:\d{2}$"},
+        "days": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+        "snooze_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
+        "mode": {"type": "string", "enum": ["gentle", "normal", "persistent"]},
+        "message": {"type": "string", "maxLength": 240},
+        "delivery_mode": {"type": "string", "enum": ["audio_only", "audio_and_chat", "chat_on_failure"]},
+    },
+}
+
+
 class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
     """Schedule local TTS contact without coupling to a Bluetooth vendor API."""
 
@@ -107,6 +123,7 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             raw = value
         else:
             raw = re.split(r"[,，、\s]+", str(value or ""))
+        # lexicon-guard: allow(A_CALENDAR, reason="Chinese weekday alias parser for wakeup alarm schedule")
         aliases = {
             "一": 0, "周一": 0, "星期一": 0, "1": 0,
             "二": 1, "周二": 1, "星期二": 1, "2": 1,
@@ -950,6 +967,63 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
         if not enabled:
             self._stop_wakeup_contact_session(user)
         return alarm
+
+    def apply_declarative_wakeup_control(
+        self,
+        user: dict[str, Any],
+        *,
+        action: str,
+        time_hhmm: str = "",
+        days: list[int] | None = None,
+        snooze_minutes: int = 10,
+        mode: str = "",
+        message: str = "",
+        delivery_mode: str = "",
+    ) -> dict[str, Any]:
+        """Execute a strongly-typed declarative alarm action (set/cancel/snooze/awake/status)."""
+        act = str(action or "").strip().lower()
+        alarm = self._wakeup_alarm_for_user(user)
+        if act == "status":
+            return {"ok": True, "action": "status", "text": self._wakeup_alarm_status_text(user)}
+        if act == "cancel":
+            alarm["enabled"] = False
+            self._stop_wakeup_contact_session(user)
+            self._save_data_sync()
+            return {"ok": True, "action": "cancel", "text": "已关闭现实触及的起床语音。"}
+        if act == "awake":
+            self._stop_wakeup_contact_session(user, status="acknowledged")
+            self._save_data_sync()
+            return {"ok": True, "action": "awake", "text": "已确认起床，停止后续叫醒。"}
+        if act == "snooze":
+            mins = max(1, min(60, _safe_int(snooze_minutes, 10, 1)))
+            session = self._wakeup_contact_session(alarm)
+            session["status"] = "snoozed"
+            session["next_attempt_at"] = _now_ts() + mins * 60
+            alarm["contact_session"] = session
+            self._save_data_sync()
+            return {"ok": True, "action": "snooze", "snooze_minutes": mins, "text": f"已延后 {mins} 分钟再叫醒。"}
+        if act == "set":
+            if not self._reality_touch_audio_consented(user):
+                return {"ok": False, "action": "set", "confirmation_required": True, "text": self._reality_touch_confirmation_prompt()}
+            parsed_time = self._wakeup_parse_time(time_hhmm)
+            if not parsed_time:
+                raise ValueError("wakeup_alarm_control(action='set') requires HH:MM time_hhmm")
+            alarm["time"] = parsed_time
+            alarm["enabled"] = True
+            if isinstance(days, list) and all(isinstance(d, int) and 0 <= d <= 6 for d in days):
+                alarm["days"] = sorted(set(days))
+            else:
+                alarm.setdefault("days", list(range(7)))
+            if mode in self._WAKEUP_MODES:
+                alarm.update(self._WAKEUP_MODES[mode])
+            if message:
+                alarm["message"] = _single_line(message, 240)
+            if delivery_mode in self._WAKEUP_DELIVERY_MODES:
+                alarm["delivery_mode"] = delivery_mode
+            alarm.pop("last_trigger_key", None)
+            self._save_data_sync()
+            return {"ok": True, "action": "set", "time": parsed_time, "text": self._wakeup_alarm_status_text(user)}
+        raise ValueError(f"unsupported wakeup_alarm_control action: {action!r}")
 
     def _wakeup_alarm_command(self, user: dict[str, Any], value: str) -> tuple[str, Any]:
         """Apply a chat command. Returns (reply, play_test_now)."""

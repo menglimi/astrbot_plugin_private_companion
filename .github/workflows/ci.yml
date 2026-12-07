@@ -31,6 +31,8 @@ jobs:
           python-version: '3.11'
       - name: Check tracked privacy boundary
         run: python -X utf8 -m tools.check_tracked_privacy
+      - name: Check lexicon hygiene AST ratchet
+        run: python -X utf8 tools/audit_lexicon_hygiene.py
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

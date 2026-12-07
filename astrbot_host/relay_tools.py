@@ -31,7 +31,7 @@ from .relay_pending import add_task
 OWNER = "conversation.relay"
 _PRIVATE_DESTINATION = re.compile(r"[0-9]{1,20}\Z")
 _GROUP_DESTINATION = re.compile(r"[^\s]{1,128}\Z")
-_CONFIRMATIONS = frozenset(("确认", "确认发送", "确认递话", "发吧", "就按这段发"))
+_EXACT_CONFIRMATION_PHRASES = frozenset(("确认", "确认发送"))
 
 
 class RelayToolPort:
@@ -514,9 +514,13 @@ class RelayToolPort:
         })
 
     @staticmethod
-    def _confirmation_matches(text):
-        normalized = text.strip().rstrip("。！？!?；;").strip()
-        return normalized in _CONFIRMATIONS
+    def _confirmation_matches(text, *, confirmed=None):
+        if confirmed is True:
+            return True
+        if confirmed is False:
+            return False
+        normalized = str(text or "").strip().rstrip("。！？!?；;").strip()
+        return normalized in _EXACT_CONFIRMATION_PHRASES
 
     def _load_pending(self, invocation, operation_id, plan):
         application = self._app()

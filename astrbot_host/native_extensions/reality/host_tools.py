@@ -23,8 +23,12 @@ def private_command(event):
 
 
 def private_management_requested(event):
+    from ...turn_intent_router import get_event_turn_intent_bundle
+    bundle = get_event_turn_intent_bundle(event)
+    if bundle is not None and bundle.is_laya_bundle and bundle.evaluated_host_tool("alarm_control"):
+        return bundle.host_tool_hint == "alarm_control"
     text = str(getattr(event, "message_str", "") or "")
-    return bool(re.search(r"(?:起床|叫醒|现实触及|本机语音|音箱|音响|蓝牙)", text))
+    return bool(re.search(r"(?:现实触及|叫醒|音箱|闹钟)", text))
 
 
 async def bound(owner, event, wrapper):
@@ -78,9 +82,10 @@ class RealityPrivateManagerTool(FunctionTool):
                         "仅在用户明确要求现实设备触达时创建现实提醒；普通聊天提醒使用原有提醒工具。",
             parameters={"type": "object", "properties": {
                 "operation": {"type": "string", "enum": ["status", "request_audio_consent", "revoke_audio_consent",
-                    "wakeup", "reminder", "cancel_reminder"]},
+                    "wakeup", "snooze", "awake", "reminder", "cancel_reminder"]},
                 "enabled": {"type": "boolean"}, "time": {"type": "string", "description": "每天叫醒时间 HH:MM"},
                 "days": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 6}},
+                "snooze_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
                 "topic": {"type": "string"}, "delay_minutes": {"type": "integer", "minimum": 1},
                 "scheduled_at": {"type": "string", "description": "一次提醒的 ISO 日期时间"},
                 "reminder_id": {"type": "string"},
@@ -104,6 +109,13 @@ class RealityPrivateManagerTool(FunctionTool):
             result = await runtime._cancel_reality_touch_official_reminder(user_id,
                 reminder_id=str(kwargs.get("reminder_id") or ""), topic=str(kwargs.get("topic") or ""))
             return encode({"cancelled": result})
+        if operation in {"snooze", "awake"}:
+            result = runtime.apply_declarative_wakeup_control(
+                user,
+                action=operation,
+                snooze_minutes=int(kwargs.get("snooze_minutes") or 10),
+            )
+            return encode(result)
         if operation == "wakeup" and kwargs.get("enabled") is False:
             reply, _ = runtime.extension_api.audio_command(user_id, "关闭", umo=str(self.event.unified_msg_origin))
             return encode({"saved": True, "text": reply})
