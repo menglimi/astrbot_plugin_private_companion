@@ -9,6 +9,7 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from companion_v2.product import CORE_COMPONENTS, PRODUCT_DISPLAY_NAME, PRODUCT_ID, PRODUCT_VERSION
 from companion_v2.capabilities.models import CapabilityDesiredState
@@ -27,6 +28,7 @@ from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_bus import (
     CEP_PROTOCOL_VERSION,
     desensitize_for_group,
+    extension_bus_for,
     shared_extension_bus,
 )
 from .memory_page_api import MemoryPageAPI
@@ -60,6 +62,12 @@ class IntegrationRegistry:
                       for spec in BUNDLED_EXTENSIONS]
         providers = [self._provider(spec, installed.get(spec["plugin_id"], []), discovery, terminated)
                      for spec in OPTIONAL_PROVIDERS]
+        bus = None if terminated else extension_bus_for(self.context)
+        world_providers = (
+            self._enrich_world_providers(bus, stars, installed)
+            if bus is not None
+            else []
+        )
         conflicts = {plugin_id for plugin_id, code in native_issues if code == "capability_descriptor_conflict"}
         for item in (*extensions, *providers):
             identity = {item.get("plugin_id"), item.get("package_id"), item.get("extension_id")}
@@ -76,9 +84,11 @@ class IntegrationRegistry:
                         "release_channel": "integrated", "direct_replacement": False,
                         "data_policy": "V2 独立运行库；旧版资料尚未迁移。"},
             "host": host, "core": core, "extensions": extensions, "providers": providers,
+            "world_providers": world_providers,
             "discovery": discovery,
             "summary": {"core_count": len(core), "extension_count": len(extensions),
                         "provider_count": len(providers),
+                        "world_provider_count": len(world_providers),
                         "connected_count": sum(p["status_connected"] for p in providers),
                         "extension_ready_count": sum(p["runtime_ready"] is True for p in extensions),
                         "installed_count": sum(p["installed"] for p in providers),
@@ -86,6 +96,95 @@ class IntegrationRegistry:
                         "unassembled_extension_count": sum(
                             p["integration_state"] == "unassembled" for p in extensions)},
         }
+
+    @staticmethod
+    def _discover_star_pages(star: Any, plugin_id: str, *, plugins_root: Path | None = None) -> list[str]:
+        """Discover packaged standalone page directories without touching provider data roots.
+
+        Supports both Star metadata ``pages`` and direct ``pages/*/index.html``
+        directory scanning so plugins that omit non-ASCII metadata page entries
+        for AstrBot 4.30 ViewSpec compatibility remain automatically discoverable.
+        """
+        pages: list[str] = []
+        for page in (getattr(star, "pages", None) or []):
+            name = page.get("name") if isinstance(page, dict) else getattr(page, "name", None)
+            if isinstance(name, str) and name and len(name) <= 128 and name not in pages:
+                pages.append(name)
+        clean_id = str(plugin_id or "").strip()
+        if not clean_id or "/" in clean_id or "\\" in clean_id or ".." in clean_id:
+            return pages
+        base_root = plugins_root if plugins_root is not None else Path(__file__).resolve().parents[2]
+        pages_root = base_root / clean_id / "pages"
+        try:
+            if pages_root.is_dir():
+                resolved_root = pages_root.resolve()
+                for page in sorted(pages_root.iterdir()):
+                    if (
+                        page.name != "framework-preview-v1"
+                        and page.is_dir()
+                        and page.resolve().is_relative_to(resolved_root)
+                        and (page / "index.html").is_file()
+                        and page.name not in pages
+                    ):
+                        pages.append(page.name)
+        except OSError:
+            pass
+        return pages
+
+    @classmethod
+    def _enrich_world_providers(cls, bus: Any, stars: Any, installed: dict[str, list[Any]]) -> list[dict[str, Any]]:
+        """Enrich neutral CEP v1 world providers with installed Star metadata and discovered pages."""
+        entries = bus.ui_cards.active_world_entries() if hasattr(bus, "ui_cards") else []
+        if not entries:
+            return []
+        enriched: list[dict[str, Any]] = []
+        for entry in entries:
+            furniture = dict(entry.furniture or {})
+            matched_star = None
+            plugin_id = str(entry.plugin_id or "").strip()
+            if entry.plugin is not None:
+                for star in stars:
+                    if getattr(star, "star_cls", None) is entry.plugin:
+                        matched_star = star
+                        break
+            if matched_star is None and plugin_id and installed.get(plugin_id):
+                matched_star = installed[plugin_id][0]
+            if matched_star is None and installed.get(entry.card_id):
+                matched_star = installed[entry.card_id][0]
+            if matched_star is not None:
+                resolved_id = (
+                    getattr(matched_star, "root_dir_name", None)
+                    or getattr(matched_star, "name", None)
+                    or plugin_id
+                )
+                if isinstance(resolved_id, str) and resolved_id.strip():
+                    plugin_id = resolved_id.strip()
+            pages = cls._discover_star_pages(matched_star, plugin_id) if plugin_id else []
+            route = entry.route
+            if not route and plugin_id and pages:
+                route = f"/#/plugin-view/{quote(plugin_id, safe='')}/{quote(pages[0], safe='')}"
+            version = (
+                str(getattr(matched_star, "version", "") or "")[:80]
+                if matched_star is not None
+                else ""
+            )
+            enriched.append({
+                "provider_id": entry.card_id,
+                "plugin_id": plugin_id,
+                "display_name": entry.title,
+                "subtitle": entry.subtitle,
+                "route": route,
+                "icon": entry.icon,
+                "pages": pages,
+                "version": version,
+                "supports_theme_sync": bool(furniture.get("supports_theme_sync", entry.supports_theme_sync)),
+                "action_label": str(furniture.get("action_label") or ""),
+                "priority": entry.priority,
+                "active": True,
+                "has_telemetry": entry.get_telemetry is not None,
+                "furniture": furniture,
+            })
+        return enriched
 
     @staticmethod
     def _bundled_extension(spec, application, native_extensions, terminated):
@@ -197,23 +296,7 @@ class IntegrationRegistry:
         if not item["activated"]:
             item.update(integration_state="disabled", reason="插件已停用")
             return item
-        for page in (getattr(star, "pages", None) or []):
-            name = page.get("name") if isinstance(page, dict) else getattr(page, "name", None)
-            if isinstance(name, str) and name and len(name) <= 128:
-                item["pages"].append(name)
-        # Read only packaged page entry names. Never inspect provider data roots.
-        pages_root = Path(__file__).resolve().parents[2] / spec["plugin_id"] / "pages"
-        try:
-            if pages_root.is_dir():
-                for page in sorted(pages_root.iterdir()):
-                    if (page.name != "framework-preview-v1" and page.is_dir()
-                            and page.resolve().is_relative_to(pages_root.resolve())
-                            and (page / "index.html").is_file() and page.name not in item["pages"]):
-                        item["pages"].append(page.name)
-        except OSError:
-            # A page directory may disappear during a provider update. Metadata
-            # discovery remains useful even when its optional page list fails.
-            pass
+        item["pages"] = IntegrationRegistry._discover_star_pages(star, spec["plugin_id"])
         # An inactive Star must not be invoked even when a stale instance remains.
         api = getattr(getattr(star, "star_cls", None), "extension_api", None)
         method = getattr(api, "companion_v2_status", None)
@@ -395,6 +478,19 @@ class UnifiedCompanionExtensionAPI:
 
     def list_ui_extension_cards(self):
         return self._extension_bus.list_ui_extension_cards()
+
+    def list_world_providers(self):
+        return self._extension_bus.list_world_providers()
+
+    async def collect_world_globe(self, *, scope="private", role_id=""):
+        if getattr(self.controller, "_terminated", False):
+            return {
+                "schema": "companion.globe-telemetry.v1",
+                "connected": False,
+                "provider": None,
+                "telemetry": None,
+            }
+        return await self._extension_bus.collect_world_globe(scope=scope, role_id=role_id)
 
     def register_mobile_game_provider(self, provider_id, provider, *, priority=50, is_active=None):
         if getattr(self.controller, "_terminated", False):
@@ -1390,4 +1486,21 @@ class UnifiedCompanionExtensionAPI:
                   "integration_state": item["integration_state"],
                   "owner": "companion_v2"}
                  for item in manifest.get("extensions", [])]
+        world_providers = manifest.get("world_providers") or ()
+        if world_providers:
+            primary = world_providers[0] if isinstance(world_providers[0], dict) else {}
+            furniture = primary.get("furniture") if isinstance(primary.get("furniture"), dict) else {}
+            items.append({
+                "id": "globe",
+                "name": furniture.get("label") or primary.get("display_name") or "世界地球仪",
+                "panel_id": "world-globe",
+                "model": furniture.get("model") or "globe",
+                "station_id": furniture.get("station_id") or "",
+                "plugin_id": primary.get("plugin_id") or primary.get("provider_id", ""),
+                "capability_id": "world_globe",
+                "integration_state": "connected",
+                "pages": list(primary.get("pages") or ()),
+                "route": str(primary.get("route") or ""),
+                "owner": "external",
+            })
         return {"items": items}

@@ -348,6 +348,7 @@ window.CompanionProduct = (() => {
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
   let extensionCards = [];
+  let worldGlobe = null;
   const pendingGrowth = new Map();
   function readWebStorage(kind, key) {
     try {
@@ -1060,10 +1061,13 @@ window.CompanionProduct = (() => {
       const manifestResult = await manifestTask;
       if (ticket !== generation) return;
       manifest = manifestResult.status === "fulfilled" ? manifestResult.value : null;
+      if (manifest) changed({kind:"integration-refresh"});
       const cardsResult = await extensionCardsTask;
       if (ticket !== generation) return;
       extensionCards = cardsResult.status === "fulfilled" && Array.isArray(cardsResult.value?.cards)
         ? cardsResult.value.cards : [];
+      if (extensionCards.length) changed({kind:"extension-cards-refresh"});
+      if (primaryWorldProvider()) void refreshWorldGlobe();
       if (summaryTask) await summaryTask;
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
@@ -1146,11 +1150,29 @@ window.CompanionProduct = (() => {
       extensionCards = [];
     }
     changed({kind:"extension-cards-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
+    else if (worldGlobe?.connected) { worldGlobe = null; changed({kind:"world-globe-refresh"}); }
     return extensionCards.map(item => ({...item}));
+  }
+  async function refreshWorldGlobe({quiet = false} = {}) {
+    if (!bridgeReady || !bridge) return worldGlobe;
+    const roleId = selected?.role_id || role()?.role_id || "";
+    const scopeKind = target()?.scope_kind === "group" ? "group" : "private";
+    const params = {scope: scopeKind};
+    if (typeof roleId === "string" && roleId.trim()) params.role_id = roleId.trim().slice(0, 160);
+    try {
+      const result = await api("GET", "page/world-globe", params);
+      worldGlobe = result && typeof result === "object" ? result : null;
+    } catch (_) {
+      worldGlobe = null;
+    }
+    if (!quiet) changed({kind:"world-globe-refresh"});
+    return worldGlobe;
   }
   async function refreshIntegrations() {
     manifest = await api("GET", "integration/manifest");
     changed({kind:"integration-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
     return manifest;
   }
   function acquaintanceDirectory() {
@@ -1174,6 +1196,7 @@ window.CompanionProduct = (() => {
     notifyScope();
     if (!quiet) changed();
     await Promise.all([loadSummary(ticket), preferencesSave]);
+    if (ticket === generation && primaryWorldProvider()) void refreshWorldGlobe();
     if(ticket === generation) {if(!quiet) changed(); else renderScope();}
     return ticket === generation;
   }
@@ -1644,6 +1667,20 @@ window.CompanionProduct = (() => {
   }
   window.addEventListener("message",async event=>{
     const message=event.data;
+    if(message && typeof message==="object" && message.type==="companion:navigate-cottage"){
+      const sameOrigin = !event.origin || event.origin==="null" || event.origin===window.location.origin;
+      if(!sameOrigin) return;
+      try{
+        document.dispatchEvent(new CustomEvent("companion:cottage-return",{detail:{
+          space_id:typeof message.space_id==="string"?message.space_id.slice(0,120):"",
+        }}));
+      }catch(_){}
+      try{
+        const ackOrigin = event.origin && event.origin!=="null" ? event.origin : (window.location.origin!=="null" ? window.location.origin : "*");
+        event.source?.postMessage?.({type:"companion:navigate-cottage-ack",channel:"companion-extension",ok:true},ackOrigin);
+      }catch(_){}
+      return;
+    }
     if(message?.channel!=="companion-workspace")return;
     const owner=[...workspaceFrames.keys()].find(frame=>event.source===frame.contentWindow);
     if(!owner)return;
@@ -1925,6 +1962,102 @@ window.CompanionProduct = (() => {
     const external = providersMarkup();
     return `<div class="settings-heading"><div><h2>能力目录</h2></div></div><div class="product-domain-grid">${(manifest?.core||[]).map(item=>`<article><strong>${e(item.label)}</strong><p>${e(item.description)}</p><span>已包含</span></article>`).join("")}</div><h3 class="product-section-title">V2 内置拓展</h3>${extensionsMarkup()}${external?`<h3 class="product-section-title">外部兼容状态</h3>${external}`:""}`;
   }
+  function appendExtensionQueryParams(rawUrl, pairs) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const entries = Object.entries(pairs || {}).filter(([, v]) => typeof v === "string" && v.trim());
+    if (!entries.length) return rawUrl;
+    try {
+      const parsed = new URL(rawUrl, typeof window !== "undefined" ? window.location.href : "http://127.0.0.1/");
+      if (parsed.hash && parsed.hash.startsWith("#/")) {
+        const hashBody = parsed.hash.slice(1);
+        const qIndex = hashBody.indexOf("?");
+        const hashPath = qIndex >= 0 ? hashBody.slice(0, qIndex) : hashBody;
+        const params = new URLSearchParams(qIndex >= 0 ? hashBody.slice(qIndex + 1) : "");
+        for (const [key, value] of entries) params.set(key, value.trim());
+        const qs = params.toString();
+        const rebuiltHash = `#${hashPath}${qs ? `?${qs}` : ""}`;
+        if (rawUrl.startsWith("/#/") || rawUrl.startsWith("#/")) {
+          return `${rawUrl.startsWith("/#/") ? "/" : ""}${rebuiltHash}`;
+        }
+        parsed.hash = rebuiltHash;
+        return parsed.href;
+      }
+      for (const [key, value] of entries) parsed.searchParams.set(key, value.trim());
+      return parsed.href;
+    } catch (_) {
+      const params = new URLSearchParams();
+      for (const [key, value] of entries) params.set(key, value.trim());
+      const qs = params.toString();
+      return qs ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}${qs}` : rawUrl;
+    }
+  }
+  function buildExtensionQuery(extraQuery = null, {supportsThemeSync = true} = {}) {
+    const pairs = {};
+    if (extraQuery && typeof extraQuery === "object") {
+      for (const [key, value] of Object.entries(extraQuery)) {
+        const cleanKey = String(key || "").trim();
+        const cleanVal = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+        if (/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(cleanKey) && /^[A-Za-z0-9_.-]{1,48}$/.test(cleanVal)) {
+          pairs[cleanKey] = cleanVal;
+        }
+      }
+    }
+    if (supportsThemeSync) {
+      const theme = typeof appearance?.theme === "string" && dimensions.theme.values.includes(appearance.theme)
+        ? appearance.theme
+        : dimensions.theme.fallback;
+      const rawRole = selected?.role_id || (typeof role === "function" ? role()?.role_id : "") || "";
+      const cleanRole = typeof rawRole === "string" ? rawRole.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120) : "";
+      pairs.theme = theme;
+      if (cleanRole) pairs.role_id = cleanRole;
+    }
+    return pairs;
+  }
+  function decorateExtensionRoute(rawRoute, {supportsThemeSync = true, extraQuery = null} = {}) {
+    const clean = typeof rawRoute === "string" ? rawRoute.trim() : "";
+    if (!clean) return "";
+    const pairs = buildExtensionQuery(extraQuery, {supportsThemeSync});
+    return Object.keys(pairs).length ? appendExtensionQueryParams(clean, pairs) : clean;
+  }
+  function worldProviders() {
+    const byId = new Map();
+    const manifestWorlds = Array.isArray(manifest?.world_providers) ? manifest.world_providers : [];
+    for (const item of manifestWorlds) {
+      if (!item || typeof item !== "object" || item.active === false) continue;
+      const key = String(item.provider_id || item.id || item.plugin_id || "").trim();
+      if (!key) continue;
+      byId.set(key, {...item, id: key, provider_id: key});
+    }
+    for (const card of extensionCards) {
+      if (!card || typeof card !== "object") continue;
+      const furn = card.furniture && typeof card.furniture === "object" ? card.furniture : null;
+      const isGlobe = Boolean(furn && (furn.kind === "world_globe" || furn.model === "globe"));
+      if (!isGlobe) continue;
+      const key = String(card.id || card.plugin_id || "").trim();
+      if (!key) continue;
+      const existing = byId.get(key) || {};
+      byId.set(key, {
+        ...existing,
+        id: key,
+        provider_id: key,
+        plugin_id: card.plugin_id || existing.plugin_id || "",
+        display_name: card.title || existing.display_name || "世界地球仪",
+        title: card.title || existing.display_name || "世界地球仪",
+        subtitle: card.subtitle || existing.subtitle || "",
+        route: card.route || existing.route || "",
+        icon: card.icon || existing.icon || "globe",
+        supports_theme_sync: furn.supports_theme_sync ?? card.supports_theme_sync ?? existing.supports_theme_sync ?? true,
+        action_label: furn.action_label || existing.action_label || "",
+        furniture: {...(existing.furniture || {}), ...furn},
+        active: true,
+      });
+    }
+    return [...byId.values()];
+  }
+  function primaryWorldProvider() {
+    const list = worldProviders();
+    return list.length ? list[0] : null;
+  }
   function providerAddress(id, preferredPage="") {
     if (bundledExtensions[id]) return "";
     const item=manifest?.providers?.find(p=>p.capability_id===id);
@@ -2043,7 +2176,7 @@ window.CompanionProduct = (() => {
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
-  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,extensionCards:()=>extensionCards.map(item=>({...item})),manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
+  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,refreshWorldGlobe,extensionCards:()=>extensionCards.map(item=>({...item})),worldProviders,primaryWorldProvider,worldGlobe:()=>worldGlobe,appendExtensionQueryParams,buildExtensionQuery,decorateExtensionRoute,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,

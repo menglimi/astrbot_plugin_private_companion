@@ -14,13 +14,16 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+import hashlib
 import inspect
 import json
 import logging
 import math
 import re
 import threading
+import time
 from typing import Any
+from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 
 
@@ -31,6 +34,38 @@ EXTENSION_BUS_ATTRIBUTE = "_private_companion_extension_bus"
 DEFAULT_CONTEXT_MAX_CHARS = 480
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 3.0
 DEFAULT_DEFERRED_EVENT_LIMIT = 64
+WORLD_GLOBE_TELEMETRY_SCHEMA = "companion.globe-telemetry.v1"
+DEFAULT_WORLD_GLOBE_STATION_ID = "ext-000000000000000000000003"
+WORLD_GLOBE_TIMEOUT_SECONDS = 1.5
+WORLD_GLOBE_CACHE_TTL_SECONDS = 10.0
+ALLOWED_FURNITURE_MODELS = frozenset({
+    "globe",
+    "pedestal",
+    "camera",
+    "telephone",
+    "chess",
+    "gallery",
+    "monitor",
+})
+ALLOWED_WORLD_SPACE_CATEGORIES = frozenset({
+    "bedroom",
+    "living_room",
+    "kitchen",
+    "study",
+    "balcony",
+    "bathroom",
+    "music",
+    "yard",
+    "cafe",
+    "outing",
+    "commute",
+    "other",
+})
+_ACTION_ROUTE_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+_ACTION_ROUTE_VAL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
+_FURNITURE_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_STATION_ID_RE = re.compile(r"^ext-[0-9a-f]{24}$")
 
 STANDARD_EVENT_TOPICS = frozenset({
     "device.context_updated",
@@ -1145,6 +1180,239 @@ class GatewayExtensionRegistry:
             self._entries.clear()
 
 
+def _clean_finite_float(value: Any, *, lo: float, hi: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < lo or val > hi:
+        return None
+    return round(val, 5)
+
+
+def _normalize_furniture_spec(
+    raw: Any,
+    *,
+    card_id: str,
+    title: str,
+    default_theme_sync: bool,
+) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("card_spec['furniture'] must be a mapping or None")
+    raw_model = _clean_text(raw.get("model"), 32).lower()
+    raw_kind = _clean_text(raw.get("kind"), 48).lower()
+    if not raw_model and raw_kind == "world_globe":
+        raw_model = "globe"
+    model = raw_model if raw_model in ALLOWED_FURNITURE_MODELS else ("globe" if raw_kind == "world_globe" else "pedestal")
+    if raw_kind and _FURNITURE_KIND_RE.fullmatch(raw_kind):
+        kind = raw_kind
+    else:
+        kind = "world_globe" if model == "globe" else "generic"
+    label = _clean_text(raw.get("label"), 80) or title
+    raw_accent = _clean_text(raw.get("accent"), 16)
+    default_accent = "#4e8da8" if model == "globe" else "#507e7a"
+    accent = raw_accent if _HEX_COLOR_RE.fullmatch(raw_accent) else default_accent
+    action_label = _clean_text(raw.get("action_label"), 48)
+    supports_theme_sync = bool(raw.get("supports_theme_sync", default_theme_sync))
+    raw_station = _clean_text(raw.get("station_id"), 32).lower()
+    if raw_station and _STATION_ID_RE.fullmatch(raw_station):
+        station_id = raw_station
+    elif kind == "world_globe" or model == "globe":
+        station_id = DEFAULT_WORLD_GLOBE_STATION_ID
+    else:
+        seed = _clean_text(raw.get("station_seed"), 80) or f"{kind}:{card_id}"
+        station_id = "ext-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+    return {
+        "kind": kind,
+        "model": model,
+        "label": label,
+        "accent": accent,
+        "action_label": action_label,
+        "supports_theme_sync": supports_theme_sync,
+        "station_id": station_id,
+    }
+
+
+def _sanitize_weather_field(raw: Any, *, is_group: bool) -> Any:
+    if isinstance(raw, str):
+        text = _clean_text(raw, 48)
+        return desensitize_for_group(text) if is_group else text
+    if isinstance(raw, Mapping):
+        out: dict[str, Any] = {}
+        code = _clean_text(raw.get("code"), 32).lower()
+        if code:
+            out["code"] = code
+        label = _clean_text(raw.get("label") or raw.get("condition"), 48)
+        if label:
+            out["label"] = desensitize_for_group(label) if is_group else label
+        temp = _clean_finite_float(raw.get("temp_c", raw.get("temperature_c")), lo=-90.0, hi=70.0)
+        if temp is not None:
+            out["temp_c"] = round(temp, 1)
+        return out or None
+    return None
+
+
+def _sanitize_action_route(raw: Any) -> str:
+    """Validate and normalize a safe relative query fragment (e.g. ``k=v``) without XSS/path hazards."""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if text.startswith("?"):
+        text = text[1:].strip()
+    if not text or len(text) > 96:
+        return ""
+    if any(ch in text for ch in ("<", ">", '"', "'", "\\", "#", " ", "\r", "\n", "\t", ":")):
+        return ""
+    if ".." in text or "//" in text:
+        return ""
+    pairs: list[tuple[str, str]] = []
+    for key, value in parse_qsl(text, keep_blank_values=False, strict_parsing=False):
+        clean_k = str(key).strip()
+        clean_v = str(value).strip()
+        if not _ACTION_ROUTE_KEY_RE.match(clean_k) or not _ACTION_ROUTE_VAL_RE.match(clean_v):
+            return ""
+        pairs.append((clean_k, clean_v))
+        if len(pairs) > 4:
+            return ""
+    return urlencode(pairs) if pairs else ""
+
+
+def _sanitize_geo_point(raw: Any, *, is_group: bool, include_peer_metrics: bool = False) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    label = _clean_text(raw.get("label") or raw.get("city"), 48)
+    region = _clean_text(raw.get("region"), 48)
+    sub_label = "" if is_group else _clean_text(raw.get("sub_label"), 32)
+    raw_cat = "" if is_group else _clean_text(raw.get("space_category"), 24).lower()
+    space_category = raw_cat if raw_cat in ALLOWED_WORLD_SPACE_CATEGORIES else ""
+    action_route = "" if is_group else _sanitize_action_route(raw.get("action_route"))
+    if is_group:
+        label = desensitize_for_group(label) if label else ""
+        region = desensitize_for_group(region) if region else ""
+    lat = _clean_finite_float(raw.get("lat", raw.get("latitude")), lo=-90.0, hi=90.0)
+    lon = _clean_finite_float(raw.get("lon", raw.get("lng", raw.get("longitude"))), lo=-180.0, hi=180.0)
+    tz = _clean_text(raw.get("tz") or raw.get("timezone"), 64)
+    local_time = _clean_text(raw.get("local_time"), 32)
+    solar_phase = _clean_text(raw.get("solar_phase"), 16).lower()
+    if solar_phase not in ("day", "dawn", "dusk", "night"):
+        solar_phase = ""
+    weather = _sanitize_weather_field(raw.get("weather"), is_group=is_group)
+    status_label = _clean_text(raw.get("status_label") or raw.get("status"), 48)
+    if is_group and status_label:
+        status_label = desensitize_for_group(status_label)
+    if not label and not region and (lat is None or lon is None):
+        return None
+    point: dict[str, Any] = {
+        "label": label or region,
+        "lat": lat,
+        "lon": lon,
+        "tz": tz,
+        "local_time": local_time,
+        "weather": weather,
+    }
+    if region:
+        point["region"] = region
+    if sub_label:
+        point["sub_label"] = sub_label
+    if space_category:
+        point["space_category"] = space_category
+    if action_route:
+        point["action_route"] = action_route
+    if solar_phase:
+        point["solar_phase"] = solar_phase
+    if status_label:
+        point["status_label"] = status_label
+    if include_peer_metrics and not is_group:
+        if raw.get("co_present") is not None:
+            point["co_present"] = bool(raw.get("co_present"))
+        dist = _clean_finite_float(raw.get("distance_km"), lo=0.0, hi=45000.0)
+        if dist is not None:
+            point["distance_km"] = round(dist, 1)
+        tz_diff = _clean_finite_float(raw.get("tz_diff_hours", raw.get("timezone_diff_hours")), lo=-24.0, hi=24.0)
+        if tz_diff is not None:
+            point["tz_diff_hours"] = round(tz_diff, 1)
+    return point
+
+
+def sanitize_world_globe_telemetry(
+    raw: Any,
+    *,
+    scope: str = "private",
+    fallback_provider_id: str = "",
+) -> dict[str, Any] | None:
+    """Validate and sanitize neutral globe telemetry with strict group-scope privacy stripping."""
+    if not isinstance(raw, Mapping):
+        return None
+    is_group = str(scope or "private").strip().casefold() != "private"
+    provider_id = _clean_text(raw.get("provider_id"), 80) or _clean_text(fallback_provider_id, 80)
+    updated_at = _clean_text(raw.get("updated_at"), 64)
+    primary = _sanitize_geo_point(raw.get("primary"), is_group=is_group)
+    if is_group and primary is not None:
+        # Never expose exact coordinates in group scope.
+        primary["lat"] = None
+        primary["lon"] = None
+    companion_peer = (
+        None
+        if is_group
+        else _sanitize_geo_point(raw.get("companion_peer"), is_group=False, include_peer_metrics=True)
+    )
+    arc: dict[str, Any] | None = None
+    if not is_group and isinstance(raw.get("arc"), Mapping):
+        raw_arc = raw["arc"]
+        dist = _clean_finite_float(raw_arc.get("distance_km"), lo=0.0, hi=45000.0)
+        progress = _clean_finite_float(raw_arc.get("progress"), lo=0.0, hi=1.0)
+        same_city = bool(raw_arc.get("same_city", False))
+        active = bool(raw_arc.get("active", bool(primary and companion_peer and not same_city)))
+        mode_label = _clean_text(raw_arc.get("mode_label"), 32)
+        arc = {
+            "active": active,
+            "distance_km": round(dist, 1) if dist is not None else None,
+            "same_city": same_city,
+            "progress": round(progress, 3) if progress is not None else None,
+            "mode_label": mode_label,
+        }
+    elif not is_group and primary is not None and companion_peer is not None:
+        same_city = bool(companion_peer.get("co_present")) or (
+            companion_peer.get("distance_km") is not None and companion_peer["distance_km"] <= 25.0
+        )
+        arc = {
+            "active": not same_city,
+            "distance_km": companion_peer.get("distance_km"),
+            "same_city": same_city,
+            "progress": None,
+            "mode_label": "",
+        }
+    waypoints: list[dict[str, Any]] = []
+    raw_waypoints = raw.get("waypoints")
+    if not is_group and isinstance(raw_waypoints, (list, tuple)):
+        for wp in raw_waypoints:
+            if len(waypoints) >= 6:
+                break
+            if not isinstance(wp, Mapping):
+                continue
+            lat = _clean_finite_float(wp.get("lat", wp.get("latitude")), lo=-90.0, hi=90.0)
+            lon = _clean_finite_float(wp.get("lon", wp.get("lng", wp.get("longitude"))), lo=-180.0, hi=180.0)
+            if lat is None or lon is None:
+                continue
+            label = _clean_text(wp.get("label") or wp.get("name"), 40)
+            waypoints.append({"lat": lat, "lon": lon, "label": label})
+    top_action_route = "" if is_group else _sanitize_action_route(raw.get("action_route"))
+    if primary is None and companion_peer is None and not waypoints:
+        return None
+    result: dict[str, Any] = {
+        "provider_id": provider_id,
+        "updated_at": updated_at,
+        "primary": primary,
+        "companion_peer": companion_peer,
+        "arc": arc,
+        "waypoints": waypoints,
+    }
+    if top_action_route:
+        result["action_route"] = top_action_route
+    return result
+
+
 @dataclass(frozen=True)
 class UIExtensionCardEntry:
     card_id: str
@@ -1156,15 +1424,20 @@ class UIExtensionCardEntry:
     supports_theme_sync: bool
     priority: int
     is_active: Callable[[], Any] | None = None
+    plugin_id: str = ""
+    plugin: Any = None
+    furniture: dict[str, Any] | None = None
+    get_telemetry: Callable[..., Any] | None = None
 
 
 class UIExtensionCardRegistry:
-    """Thread-safe registry for optional companion cottage UI cards."""
+    """Thread-safe registry for optional companion cottage UI cards and room furniture extensions."""
 
     def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
         self._lock = threading.RLock()
         self._host_active = host_active
         self._entries: dict[str, UIExtensionCardEntry] = {}
+        self._telemetry_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = {}
         self._closed = False
 
     def register(self, card_spec: Mapping[str, Any]) -> str:
@@ -1189,6 +1462,19 @@ class UIExtensionCardRegistry:
         is_active = card_spec.get("is_active")
         if is_active is not None and not callable(is_active):
             raise ValueError("card_spec['is_active'] must be callable or None")
+        plugin_id = _clean_text(card_spec.get("plugin_id"), 120)
+        plugin_obj = card_spec.get("plugin")
+        furniture = _normalize_furniture_spec(
+            card_spec.get("furniture"),
+            card_id=card_id,
+            title=title,
+            default_theme_sync=supports_theme_sync,
+        )
+        get_telemetry = card_spec.get("get_telemetry")
+        if get_telemetry is None and "telemetry_fn" in card_spec:
+            get_telemetry = card_spec.get("telemetry_fn")
+        if get_telemetry is not None and not callable(get_telemetry):
+            raise ValueError("card_spec['get_telemetry'] must be callable or None")
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("UI extension card registry is closed")
@@ -1203,7 +1489,12 @@ class UIExtensionCardRegistry:
                 supports_theme_sync=supports_theme_sync,
                 priority=priority,
                 is_active=is_active,
+                plugin_id=plugin_id,
+                plugin=plugin_obj,
+                furniture=furniture,
+                get_telemetry=get_telemetry,
             )
+            self._telemetry_cache.clear()
             return token
 
     def unregister(self, token_or_id: str) -> bool:
@@ -1212,22 +1503,28 @@ class UIExtensionCardRegistry:
         with self._lock:
             if token_or_id in self._entries:
                 del self._entries[token_or_id]
+                self._telemetry_cache.clear()
                 return True
             for card_id, entry in tuple(self._entries.items()):
                 if entry.token == token_or_id:
                     del self._entries[card_id]
+                    self._telemetry_cache.clear()
                     return True
             return False
 
-    def list_cards(self) -> list[dict[str, Any]]:
+    def _active_ordered_entries(self) -> list[UIExtensionCardEntry]:
         if self._closed or not self._entries:
             return []
         with self._lock:
             if self._closed or not self._entries or not self._host_active():
                 return []
             ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.card_id))
-        return [
-            {
+        return [entry for entry in ordered if _check_is_active(entry.is_active)]
+
+    def list_cards(self) -> list[dict[str, Any]]:
+        cards: list[dict[str, Any]] = []
+        for entry in self._active_ordered_entries():
+            card: dict[str, Any] = {
                 "id": entry.card_id,
                 "title": entry.title,
                 "subtitle": entry.subtitle,
@@ -1235,14 +1532,141 @@ class UIExtensionCardRegistry:
                 "icon": entry.icon,
                 "supports_theme_sync": entry.supports_theme_sync,
             }
-            for entry in ordered
-            if _check_is_active(entry.is_active)
+            if entry.plugin_id:
+                card["plugin_id"] = entry.plugin_id
+            if entry.furniture is not None:
+                card["furniture"] = deepcopy(entry.furniture)
+            if entry.get_telemetry is not None:
+                card["has_telemetry"] = True
+            cards.append(card)
+        return cards
+
+    def active_world_entries(self) -> list[UIExtensionCardEntry]:
+        return [
+            entry
+            for entry in self._active_ordered_entries()
+            if isinstance(entry.furniture, dict)
+            and (entry.furniture.get("kind") == "world_globe" or entry.furniture.get("model") == "globe")
         ]
+
+    def list_world_providers(self) -> list[dict[str, Any]]:
+        providers: list[dict[str, Any]] = []
+        for entry in self.active_world_entries():
+            furniture = deepcopy(entry.furniture) if entry.furniture else {}
+            providers.append({
+                "provider_id": entry.card_id,
+                "plugin_id": entry.plugin_id,
+                "display_name": entry.title,
+                "subtitle": entry.subtitle,
+                "route": entry.route,
+                "icon": entry.icon,
+                "supports_theme_sync": bool(furniture.get("supports_theme_sync", entry.supports_theme_sync)),
+                "action_label": str(furniture.get("action_label") or ""),
+                "priority": entry.priority,
+                "active": True,
+                "has_telemetry": entry.get_telemetry is not None,
+                "furniture": furniture,
+            })
+        return providers
+
+    async def collect_world_globe(
+        self,
+        *,
+        scope: str = "private",
+        role_id: str = "",
+        timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
+        cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
+    ) -> dict[str, Any]:
+        """Collect sanitized read-only globe telemetry with bounded timeout and TTL cache."""
+        world_entries = self.active_world_entries()
+        if not world_entries:
+            return {
+                "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                "connected": False,
+                "provider": None,
+                "telemetry": None,
+            }
+        entry = world_entries[0]
+        furniture = deepcopy(entry.furniture) if entry.furniture else {}
+        provider_meta = {
+            "id": entry.card_id,
+            "provider_id": entry.card_id,
+            "plugin_id": entry.plugin_id,
+            "title": entry.title,
+            "display_name": entry.title,
+            "subtitle": entry.subtitle,
+            "route": entry.route,
+            "icon": entry.icon,
+            "supports_theme_sync": bool(furniture.get("supports_theme_sync", entry.supports_theme_sync)),
+            "action_label": str(furniture.get("action_label") or ""),
+            "furniture": furniture,
+        }
+        if entry.get_telemetry is None:
+            return {
+                "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                "connected": True,
+                "provider": provider_meta,
+                "telemetry": None,
+            }
+        normalized_scope = "group" if str(scope or "private").strip().casefold() != "private" else "private"
+        clean_role = _clean_text(role_id, 160)
+        cache_key = (entry.token, normalized_scope, clean_role)
+        now_mono = time.monotonic()
+        with self._lock:
+            cached = self._telemetry_cache.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) <= max(0.0, float(cache_ttl_seconds)):
+                return {
+                    "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                    "connected": True,
+                    "provider": provider_meta,
+                    "telemetry": deepcopy(cached[1]),
+                }
+
+        timeout = _validate_timeout(timeout_seconds)
+        req_ctx = {"scope": normalized_scope, "role_id": clean_role}
+        raw_result: Any = None
+        try:
+            cb = entry.get_telemetry
+            scope_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(cb, "scope"):
+                scope_kwargs["scope"] = normalized_scope
+            if _accepts_kwarg(cb, "role_id"):
+                scope_kwargs["role_id"] = clean_role
+            arity = _positional_arity(cb)
+            if arity == 0:
+                raw_result = await _invoke_with_timeout(cb, timeout_seconds=timeout, **scope_kwargs)
+            else:
+                raw_result = await _invoke_with_timeout(cb, req_ctx, timeout_seconds=timeout, **scope_kwargs)
+        except Exception as exc:
+            logger.warning(
+                "[ExtensionBus] world globe telemetry provider '%s' degraded safely: %s",
+                entry.card_id,
+                type(exc).__name__,
+            )
+            raw_result = None
+
+        sanitized = sanitize_world_globe_telemetry(
+            raw_result,
+            scope=normalized_scope,
+            fallback_provider_id=entry.card_id,
+        )
+        with self._lock:
+            if not self._closed:
+                if len(self._telemetry_cache) >= 32:
+                    self._telemetry_cache.clear()
+                self._telemetry_cache[cache_key] = (time.monotonic(), deepcopy(sanitized))
+        return {
+            "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+            "connected": True,
+            "provider": provider_meta,
+            "telemetry": sanitized,
+        }
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._entries.clear()
+            self._telemetry_cache.clear()
 
 
 @dataclass(frozen=True)
@@ -1462,6 +1886,24 @@ class CompanionExtensionBus:
     def list_ui_extension_cards(self) -> list[dict[str, Any]]:
         return self.ui_cards.list_cards()
 
+    def list_world_providers(self) -> list[dict[str, Any]]:
+        return self.ui_cards.list_world_providers()
+
+    async def collect_world_globe(
+        self,
+        *,
+        scope: str = "private",
+        role_id: str = "",
+        timeout_seconds: float = WORLD_GLOBE_TIMEOUT_SECONDS,
+        cache_ttl_seconds: float = WORLD_GLOBE_CACHE_TTL_SECONDS,
+    ) -> dict[str, Any]:
+        return await self.ui_cards.collect_world_globe(
+            scope=scope,
+            role_id=role_id,
+            timeout_seconds=timeout_seconds,
+            cache_ttl_seconds=cache_ttl_seconds,
+        )
+
     # External Mobile Game Provider Hook
     def register_mobile_game_provider(
         self,
@@ -1530,6 +1972,7 @@ def shared_extension_bus(
 
 
 __all__ = [
+    "ALLOWED_FURNITURE_MODELS",
     "CEP_PROTOCOL_VERSION",
     "CompanionExtensionBus",
     "ContextProviderEntry",
@@ -1537,6 +1980,7 @@ __all__ = [
     "DEFAULT_CONTEXT_MAX_CHARS",
     "DEFAULT_DEFERRED_EVENT_LIMIT",
     "DEFAULT_PROVIDER_TIMEOUT_SECONDS",
+    "DEFAULT_WORLD_GLOBE_STATION_ID",
     "EXTENSION_BUS_ATTRIBUTE",
     "EventSubscription",
     "ExtensionEventBus",
@@ -1549,7 +1993,11 @@ __all__ = [
     "STANDARD_EVENT_TOPICS",
     "UIExtensionCardEntry",
     "UIExtensionCardRegistry",
+    "WORLD_GLOBE_CACHE_TTL_SECONDS",
+    "WORLD_GLOBE_TELEMETRY_SCHEMA",
+    "WORLD_GLOBE_TIMEOUT_SECONDS",
     "desensitize_for_group",
     "extension_bus_for",
+    "sanitize_world_globe_telemetry",
     "shared_extension_bus",
 ]

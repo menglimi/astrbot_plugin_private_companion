@@ -11528,6 +11528,126 @@ body.reduce-motion .action-qzone :is(.action-qzone-switch-item,.action-qzone-pol
 .home-agenda-card.is-entering .home-agenda-progress{animation:home-agenda-fade .32s ease both .05s}
 .home-agenda-card.is-entering .home-agenda-status{animation:home-agenda-rise .42s cubic-bezier(.22,1,.36,1) both .08s}
 .home-agenda-card.is-entering .home-agenda-list-head{animation:home-agenda-fade .3s ease both .14s}
+
+/* 3D 体素地球仪交互式悬停卡与离线天光卡片（100% 语义令牌，0 硬编码色值） */
+.voxel-room .home-room-hover-title.is-rich-globe{
+  z-index:4;
+  max-width:min(264px,calc(100% - 20px));
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-sm);
+  background:color-mix(in srgb,var(--t-surface-raised) 92%,transparent);
+  color:var(--t-text-strong);
+  box-shadow:var(--t-shadow);
+  backdrop-filter:blur(10px);
+  display:grid;
+  gap:4px;
+  line-height:1.45;
+}
+.voxel-room .home-room-hover-title.is-rich-globe.is-interactive{
+  pointer-events:auto;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-head{
+  display:flex;
+  align-items:center;
+  gap:var(--sp-2);
+  font-size:var(--fs-tiny);
+  color:var(--t-text-strong);
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-dot{
+  width:7px;
+  height:7px;
+  border-radius:var(--r-pill);
+  background:var(--t-ok);
+  flex:none;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-line{
+  font-size:var(--fs-micro);
+  color:var(--t-text);
+  overflow-wrap:anywhere;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-meta{
+  font-size:var(--fs-micro);
+  color:var(--t-accent-ink);
+  font-weight:500;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-foot{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  margin-top:2px;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-weather{
+  font-size:var(--fs-micro);
+  color:var(--t-text-soft);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  min-width:0;
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-action{
+  display:inline-flex;
+  align-items:center;
+  gap:3px;
+  flex:none;
+  padding:2px var(--sp-2);
+  border:1px solid color-mix(in srgb,var(--t-accent) 42%,var(--t-line));
+  border-radius:var(--r-pill);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  font:inherit;
+  font-size:var(--fs-micro);
+  font-weight:600;
+  line-height:1.4;
+  cursor:pointer;
+  transition:background var(--dur-fast,.16s ease),border-color var(--dur-fast,.16s ease),transform var(--dur-fast,.16s ease);
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-action:hover{
+  background:var(--t-accent-soft);
+  border-color:var(--t-accent);
+  transform:translateY(-1px);
+}
+.voxel-room .home-room-hover-title.is-rich-globe .globe-tip-action:focus-visible{
+  outline:2px solid var(--t-focus);
+  outline-offset:2px;
+}
+.world-globe-card{
+  display:grid;
+  gap:var(--sp-3);
+}
+.world-globe-kpis{
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:var(--sp-2);
+}
+.world-globe-kpi{
+  display:grid;
+  gap:2px;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.world-globe-kpi span{
+  font-size:var(--fs-micro);
+  color:var(--t-text-soft);
+}
+.world-globe-kpi strong{
+  font-size:var(--fs-body);
+  color:var(--t-text-strong);
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+}
+.world-globe-hint{
+  margin:0;
+  font-size:var(--fs-micro);
+  color:var(--t-text-faint);
+  line-height:1.55;
+}
+@media(max-width:560px){
+  .world-globe-kpis{grid-template-columns:minmax(0,1fr)}
+}
 .home-agenda-card.is-entering .home-agenda-row{animation:home-agenda-rise .44s cubic-bezier(.22,1,.36,1) both;animation-delay:calc(.18s + var(--agenda-index,0) * .055s)}
 .home-agenda-card.is-entering .home-side-caption{animation:home-agenda-fade .3s ease both .42s}
 :root[data-motion="low"] .home-agenda-card.is-entering :is(.home-agenda-progress,.home-agenda-status,.home-agenda-list-head,.home-agenda-row,.home-side-caption),
