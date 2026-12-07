@@ -10,6 +10,7 @@ and the guarantee that a deferred unit is served on a later pass.
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import sqlite3
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -216,12 +217,24 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         host = self.host()
         app = host.application
         app.DRIVER_RESTART_DELAYS_SECONDS = (0,)
-        drive_once = AsyncMock(side_effect=[RuntimeError("temporary driver error"), None])
-        with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "WARNING"):
+        advance_foreground = app._advance_foreground
+        retrying = []
+
+        async def fail_once():
+            retrying.append(app.driver_health(now=app.now())["retrying"])
+            if len(retrying) == 1:
+                raise RuntimeError("temporary driver error")
+            await advance_foreground()
+
+        with patch.object(app, "_advance_foreground", fail_once), self.assertLogs("companion_v2.host.application", "WARNING"):
             await self.start(host)
-            await asyncio.wait_for(app._driver, timeout=3)
-        self.assertEqual(drive_once.await_count, 2)
+            await self.until(lambda: app.driver_health(now=app.now())["recovered_count_24h"] == 1)
         self.assertEqual(app.state, "running")
+        self.assertEqual(retrying[:2], [False, True])
+        health = app.driver_health(now=app.now())
+        self.assertFalse(health["retrying"])
+        self.assertIsNotNone(health["last_recovered_at"])
+        self.assertEqual(app.driver_health(now=app.now() + timedelta(hours=24))["recovered_count_24h"], 0)
 
     async def test_fenced_driver_stops_without_restarting(self):
         host = self.host()
@@ -233,6 +246,7 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drive_once.await_count, 1)
         self.assertEqual(app.state, "faulted")
         self.assertEqual(app.failure_code, "supervisor_fenced")
+        self.assertEqual(app.driver_health(now=app.now())["failure_reason"], "fenced")
 
     async def test_driver_closes_intake_after_repeated_failures(self):
         host = self.host()
@@ -245,6 +259,10 @@ class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drive_once.await_count, 2)
         self.assertEqual(app.state, "faulted")
         self.assertEqual(app.failure_code, "host_dispatch_failed")
+        health = app.driver_health(now=app.now())
+        self.assertFalse(health["retrying"])
+        self.assertEqual(health["recovered_count_24h"], 0)
+        self.assertEqual(health["failure_reason"], "retry_exhausted")
 
     async def test_a_transient_sqlite_lock_is_deferred_instead_of_killing_the_host(self):
         attempts = []

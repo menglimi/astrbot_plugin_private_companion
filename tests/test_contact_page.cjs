@@ -49,6 +49,33 @@ const baseSettings = () => ({
   allow_insomnia_night_message: false,
 });
 
+test('state contact summary reports driver recovery and escapes fault codes', () => {
+  const context = {window: {}};
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/state-contact.js'), 'utf8'), context);
+  const status = {
+    edit_token: 'fixture', host_state: 'running', effective: {model_registered: true},
+    purposes: {chat: {label: '日常话题'}},
+    settings: {...baseSettings(), event_max_age_seconds: 3600, pause_until: '', note: '',
+      silence_min_confidence: .66, silence_feedback_penalty: .2, 'chat.pause_until': '',
+      weather_checkin_enabled: false, weather_checkin_time: '08:30', weather_sample_minutes: 60,
+      weather_change_enabled: false, dedup_weather_window_minutes: 1080, official_weather_alert_enabled: false,
+      official_alert_poll_minutes: 5, official_alert_min_severity: ''},
+  };
+  const escape = value => String(value).replace(/[&"<>]/g, char => ({
+    '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;',
+  })[char]);
+  const summary = () => context.window.CompanionStateContact.summary(status, escape);
+  assert.match(summary(), /运行中.*联系模型已登记/);
+  status.driver_health = {retrying: true, recovered_count_24h: 1};
+  assert.match(summary(), /后台循环正在重试/);
+  status.driver_health = {retrying: false, recovered_count_24h: 2, last_recovered_at: '2026-10-12T10:00:00+00:00'};
+  assert.match(summary(), /最近恢复于[^"]*">运行中 · 近 24 小时自动恢复 2 次/);
+  status.host_state = 'faulted';
+  status.driver_health = {failure_reason: 'retry_exhausted', failure_code: 'fixture"><b>'};
+  assert.match(summary(), /运行异常 · 自动恢复次数已达上限/);
+  assert.match(summary(), /错误码 fixture&quot;&gt;&lt;b&gt;/);
+});
+
 /* 上界：只保留后面两条通用断言用得到的字段。 */
 function harness({nativeApi = NATIVE, configApi = CONFIG, sessionStore = new Map(), localStorageStore = new Map(),
   sessionStorageBlocked = false, localStorageBlocked = false, historyBlocked = false,

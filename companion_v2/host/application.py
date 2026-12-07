@@ -242,6 +242,7 @@ class CompanionApplication:
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
     DRIVER_RESTART_DELAYS_SECONDS = (2.0, 5.0, 15.0, 60.0, 300.0)
     DRIVER_RESTART_WINDOW_SECONDS = 600.0
+    _DRIVER_RECOVERY_LOOKBACK = timedelta(hours=24)
     _RECONCILE_CONTACT_WINDOW = timedelta(hours=24)
     _RECONCILE_WATERMARK_KEY = "reconcile.contact_reactions.watermark.v1"
     _LIVE_DELIVERY_MAX_AGE = timedelta(hours=2)
@@ -666,6 +667,9 @@ class CompanionApplication:
         self.failure_detail = None
         self._wake = asyncio.Event()
         self._driver = None
+        self._driver_retrying = False
+        self._driver_failure_reason = None
+        self._driver_recoveries: tuple[datetime, ...] = ()
         self._wal_checkpoint_worker = None
         self._telemetry_retention_worker = None
         self._thread_futures = set()
@@ -689,6 +693,20 @@ class CompanionApplication:
         if self.state != "running":
             raise TaskError("host_not_running", "host intake is not active")
         require(self.tasks.check_generation())
+
+    def driver_health(self, *, now):
+        recoveries = self._recent_driver_recoveries(now)
+        return {
+            "retrying": self.state == "running" and self._driver_retrying,
+            "recovered_count_24h": len(recoveries),
+            "last_recovered_at": stamp(recoveries[-1]) if recoveries else None,
+            "failure_code": self.failure_code if self.state == "faulted" else None,
+            "failure_reason": self._driver_failure_reason if self.state == "faulted" else None,
+        }
+
+    def _recent_driver_recoveries(self, now):
+        cutoff = now - self._DRIVER_RECOVERY_LOOKBACK
+        return tuple(at for at in self._driver_recoveries if at > cutoff)
 
     def clear_caches(self):
         """Drop regenerable in-process caches; stored data is never touched.
@@ -1862,11 +1880,13 @@ class CompanionApplication:
                     return
                 now = loop.time()
                 restarts = [at for at in restarts if now - at < self.DRIVER_RESTART_WINDOW_SECONDS]
-                if is_supervisor_fencing_error(error) or len(restarts) >= len(self.DRIVER_RESTART_DELAYS_SECONDS):
-                    self._fault_driver(error)
+                fenced = is_supervisor_fencing_error(error)
+                if fenced or len(restarts) >= len(self.DRIVER_RESTART_DELAYS_SECONDS):
+                    self._fault_driver(error, reason="fenced" if fenced else "retry_exhausted")
                     return
                 delay = self.DRIVER_RESTART_DELAYS_SECONDS[len(restarts)]
                 restarts.append(now)
+                self._driver_retrying = True
                 logger.warning(
                     "[CompanionV2] 后台循环异常，准备恢复 error_type=%s attempt=%d retry_seconds=%.1f",
                     type(error).__name__, len(restarts), delay,
@@ -1938,13 +1958,17 @@ class CompanionApplication:
                 delivery_deadline = await self._run_in_thread(self.background.next_wake)
                 if delivery_deadline is not None:
                     deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
+                now = self.now()
                 timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
                     maintenance=maintenance,
                     deadline=deadline,
-                    now=self.now(),
+                    now=now,
                     overflow_streak=overflow_streak,
                     spin_streak=spin_streak,
                 )
+                if self._driver_retrying:
+                    self._driver_recoveries = (*self._recent_driver_recoveries(now), now)
+                    self._driver_retrying = False
                 if timeout == 0:
                     await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
                     continue
@@ -1960,7 +1984,8 @@ class CompanionApplication:
             except StorageReaderBusyError:
                 await asyncio.sleep(0.25)
 
-    def _fault_driver(self, error):
+    def _fault_driver(self, error, *, reason):
+        self._driver_failure_reason = reason
         self.state = "faulted"
         self._record_failure(error, "host_dispatch_failed")
         # A failed coordinator closes intake and fences its live wrappers. It never retries effects.

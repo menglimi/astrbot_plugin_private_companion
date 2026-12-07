@@ -138,7 +138,7 @@ class StateManagement:
                 "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None} if schedule else None,
             "presentation": self.app.presence.results_for(self.context) if self.app.presence else {"state": "preview"},
             "presentation_diagnostics": describe_presentation(self.app, self.context, settings=settings, effective=effective),
-            "host_state": self.app.state}
+            "host_state": self.app.state, "driver_health": self.app.driver_health(now=now)}
 
     def _configure(self, operator, data):
         changes = data["changes"]

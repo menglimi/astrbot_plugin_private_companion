@@ -56,7 +56,8 @@ class ContactManagement:
             "effective": {"allowed": allowed, "reason": reason,
                 "automatic_allowed": automatic_reason is None, "automatic_reason": automatic_reason,
                 "model_registered": registered, "readonly_fields": []},
-            "purposes": purposes, "host_state": self.app.state}
+            "purposes": purposes, "host_state": self.app.state,
+            "driver_health": self.app.driver_health(now=now)}
 
     @outcome
     def status(self, operator):
