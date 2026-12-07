@@ -99,12 +99,23 @@ class WardrobeActiveWithdrawnSplitTests(unittest.TestCase):
 
 class AuthoringScheduleAndParserTests(unittest.TestCase):
     def test_writing_calendar_regex_recognizes_common_chinese_verbs(self):
-        for title in ("午后写作", "今晚写文", "深夜写稿", "安静码字", "文学创作"):
-            with self.subTest(title=title):
+        # Structured schedule enums (activity_kind / routine) drive background authoring without title regexes.
+        for planning in ({"activity_kind": "writing"}, {"routine": "writing"}):
+            with self.subTest(planning=planning):
                 self.assertEqual(
-                    routine_for({"kind": "role_plan", "state": "accepted", "title": title, "detail": ""}),
+                    routine_for({"kind": "role_plan", "state": "accepted", "title": "自由创作时段", "detail": "", "planning": planning}),
                     "writing",
                 )
+        for planning in ({"activity_kind": "reading"}, {"routine": "reading"}):
+            with self.subTest(planning=planning):
+                self.assertEqual(
+                    routine_for({"kind": "role_plan", "state": "accepted", "title": "准备晚饭后的阅读", "detail": "", "planning": planning}),
+                    "reading",
+                )
+        # Titles lacking structured routine/activity_kind never guess via regex.
+        self.assertIsNone(
+            routine_for({"kind": "role_plan", "state": "accepted", "title": "取消写小说计划", "detail": ""}),
+        )
 
     def test_decode_json_object_tolerates_markdown_fences_and_surrounding_prose(self):
         fenced = '好的，这是草稿：\n```json\n{"title": "雨夜钢琴", "work_type": "短篇小说", "body": "雨滴敲在窗台。"}\n```\n希望喜欢。'

@@ -2,33 +2,23 @@
 
 from datetime import datetime, time, timedelta
 import json
-import re
 from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 
 
-# Older plans predate the planner's structured routine field.
-_READING = re.compile(r"阅读|读书|读小说|读原文|读一(?:页|段|章)|翻.{0,6}[页书]|书架")
-_WRITING = re.compile(
-    r"续写|创作|写作|写文|写稿|码字|写小说|写故事|写短篇|写散文|写诗|动笔"
-)
-
-
 def routine_for(occurrence):
+    """Identify reading/writing background routine from structured schedule enums."""
     if occurrence["kind"] != "role_plan" or occurrence["state"] != "accepted":
         return None
-    routine = (occurrence.get("planning") or {}).get("routine")
+    planning = occurrence.get("planning") if isinstance(occurrence.get("planning"), dict) else {}
+    routine = planning.get("routine")
     if routine in ("reading", "writing"):
         return routine
-    title = occurrence["title"]
-    if title.startswith(("取消", "暂停", "停止", "暂不", "不再")):
-        return None
-    if _WRITING.search(title):
-        return "writing"
-    if _READING.search(title):
-        return "reading"
+    activity_kind = str(planning.get("activity_kind") or "").strip().lower()
+    if activity_kind in ("reading", "writing"):
+        return activity_kind
     return None
 
 
@@ -102,7 +92,7 @@ def reserve_routine_slot(
                     action="create",
                     expected_revision=0,
                     operation_key=identifier,
-                    planning={"mode": "routine", "routine": routine},
+                    planning={"mode": "routine", "routine": routine, "activity_kind": routine},
                     data={
                         "kind": "role_plan",
                         "title": default_title if title is None else title,

@@ -323,7 +323,13 @@ class BusyGateInterruptibilityTests(unittest.TestCase):
         self.assertEqual(changes[0]["interruptibility"], "busy")
 
     def test_busy_gate_prefers_structured_interruptibility_and_preserves_bypasses(self):
-        settings = busy_gate.Settings.from_values({**busy_gate.DEFAULTS, "busy_reply_gate_enabled": True})
+        settings = busy_gate.Settings.from_values({
+            **busy_gate.DEFAULTS,
+            "busy_reply_gate_enabled": True,
+            "busy_activity_keywords": '["开会", "会议"]',
+            "busy_exclude_keywords": '["吃饭"]',
+            "busy_urgent_keywords": '["救命"]',
+        })
         # 1. No busy keyword ("去图书馆整理画册" / "看牙医" / "毕业答辩"), structured busy -> busy!
         for title in ("去图书馆整理画册", "看牙医", "毕业答辩"):
             ctx = busy_gate.busy_context(
@@ -343,9 +349,18 @@ class BusyGateInterruptibilityTests(unittest.TestCase):
             now=NOW, settings=settings,
         )
         self.assertFalse(ctx_free["busy"])
-        # 4. Legacy/manual plan without interruptibility falls back to keywords.
+        # 4. Operator custom keywords still act as fallback when structured enums are absent.
         ctx_legacy = busy_gate.busy_context(self._plan(title="项目会议"), now=NOW, settings=settings)
         self.assertTrue(ctx_legacy["busy"])
+        # 4b. With empty default keywords, structured activity_kind drives busy status without hardcoded lexicons.
+        default_settings = busy_gate.Settings.from_values({**busy_gate.DEFAULTS, "busy_reply_gate_enabled": True})
+        self.assertTrue(busy_gate.busy_context(
+            self._plan(title="项目会议", planning={"mode": "daily", "activity_kind": "focus"}),
+            now=NOW, settings=default_settings,
+        )["busy"])
+        self.assertFalse(busy_gate.busy_context(
+            self._plan(title="项目会议"), now=NOW, settings=default_settings,
+        )["busy"])
         # 5. Deterministic urgent/command/management bypasses ALWAYS remain 0.0!
         for text in ("救命，我受伤了", "/状态", "陪伴设置"):
             self.assertEqual(

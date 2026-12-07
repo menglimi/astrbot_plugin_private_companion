@@ -4,7 +4,6 @@ import asyncio
 from datetime import datetime, timedelta
 import json
 import logging
-import re
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import encode_prompt
@@ -71,17 +70,24 @@ PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SE
 
 
 AUTO_REFINE_DETAILED_MIN_CHARS = 24
-_MEAL_BLOCK_TITLE_RE = re.compile(r"早饭|早餐|午饭|午餐|晚饭|晚餐|食堂|用餐|吃饭")
-_POST_MEAL_TITLE_RE = re.compile(r"饭后|餐后|吃完|用完餐")
 _SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
 
 
 def _is_meal_block(item, series) -> bool:
-    presence = str(item.get("presence") or series.get("presence") or "").strip()
-    if presence == "用餐中":
-        return True
-    title = str(item.get("title") or series.get("title") or "").strip()
-    return bool(_MEAL_BLOCK_TITLE_RE.search(title)) and not bool(_POST_MEAL_TITLE_RE.search(title))
+    """Return True when a calendar item represents an actual meal block.
+
+    Authoritative source is structured ``planning.activity_kind`` (``meal`` vs
+    ``post_meal`` / ``reading`` / etc.). Legacy records lacking ``activity_kind``
+    fall back solely to the explicit ``presence == "用餐中"`` field instead of
+    substring-guessing free-text titles.
+    """
+    item_planning = item.get("planning") if isinstance(item, dict) and isinstance(item.get("planning"), dict) else {}
+    series_planning = series.get("planning") if isinstance(series, dict) and isinstance(series.get("planning"), dict) else {}
+    activity_kind = str(item_planning.get("activity_kind") or series_planning.get("activity_kind") or "").strip().lower()
+    if activity_kind:
+        return activity_kind == "meal"
+    presence = str((item.get("presence") if isinstance(item, dict) else "") or (series.get("presence") if isinstance(series, dict) else "") or "").strip()
+    return presence == "用餐中"
 
 
 def planning_profile(provider, *, max_output_tokens=4096,
@@ -553,8 +559,9 @@ class CalendarPlanning:
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
                             planning_meta = {"mode": "intervention", "slot": job["slot"]}
-                            if change.get("interruptibility"):
-                                planning_meta["interruptibility"] = change["interruptibility"]
+                            for enum_key in ("activity_kind", "interruptibility", "room_category", "outing_kind"):
+                                if change.get(enum_key):
+                                    planning_meta[enum_key] = change[enum_key]
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
                                 data=change["data"], sources=job["sources"],

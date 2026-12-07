@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from datetime import timedelta
-import re
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind
@@ -26,26 +25,33 @@ _WORKLOAD_TABLES = frozenset({
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 
-_WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
-_NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|入睡|睡觉")
-
-
 def classify_calendar_alarm(item, *, series=None) -> str | None:
-    """Return the alarm type for an accepted, explicitly scheduled event."""
+    """Return the alarm type for an accepted, explicitly scheduled event.
+
+    Prefers structured ``planning.activity_kind`` (``wake`` -> ``"wake"``,
+    ``sleep`` -> ``None``) instead of guessing from Chinese title regexes.
+    """
     if item.get("state") != "accepted":
         return None
     if item.get("kind") == "commitment":
         return "fixed"
     if item.get("kind") != "role_plan":
         return None
-    planning = item.get("planning") or {}
+    planning = item.get("planning") if isinstance(item.get("planning"), dict) else {}
     if planning.get("fixed") is True or planning.get("source") == "weekly_schedule":
         return "fixed"
-    editor = (series or {}).get("changed_by") or {}
-    title = item.get("title", "").strip()
-    if (editor.get("kind") == "human" and _WAKE_ALARM_TITLE_RE.search(title)
-            and not _NATURAL_SLEEP_OR_WAKE_RE.search(title)):
+    activity_kind = str(planning.get("activity_kind") or "").strip().lower()
+    if activity_kind == "wake":
         return "wake"
+    if activity_kind == "sleep":
+        return None
+    editor = (series or {}).get("changed_by") or {}
+    if editor.get("kind") == "human":
+        if planning.get("alarm") is True:
+            return "wake"
+        title = str(item.get("title") or "").strip()
+        if title.startswith(("闹钟", "起床")):
+            return "wake"
     return None
 
 

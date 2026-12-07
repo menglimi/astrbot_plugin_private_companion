@@ -61,23 +61,14 @@ MAX_TURN_DEADLINE_EXTENSION_SECONDS = 900
 # A batch must keep room for one further quiet window before its own deadline.
 DEADLINE_MARGIN_SECONDS = 1.0
 
-# V1 ``BusyReplyGateMixin._BUSY_ACTIVITY_PATTERN`` as literal keywords.
-DEFAULT_ACTIVITY_KEYWORDS = (
-    "上课", "课堂", "听课", "自习", "学习", "复习", "预习", "写作业", "做作业", "赶作业", "做题",
-    "考试", "测验", "开会", "会议", "工作", "办公", "值班", "实习", "训练", "排练", "实验", "赶稿",
-    "写稿", "编程", "写代码", "处理事情", "处理任务", "处理工作", "专注", "集中精神", "忙着", "忙碌",
-    "忙工作", "忙学习", "通勤", "赶路",
-)
-# V1 ``BusyReplyGateMixin._BUSY_ACTIVITY_EXCLUSION_PATTERN`` as literal keywords.
-DEFAULT_EXCLUDE_KEYWORDS = (
-    "睡觉", "睡眠", "午睡", "午休", "补觉", "休息", "发呆", "摸鱼", "放松", "吃饭", "用餐", "散步",
-    "刷视频", "看番", "打游戏", "玩游戏", "聊天", "自由时间", "准备睡", "洗漱", "刚醒", "起床",
-)
-# V1 ``BusyReplyGateMixin._BUSY_URGENT_PATTERN`` as literal keywords.
-DEFAULT_URGENT_KEYWORDS = (
-    "救命", "出事", "紧急", "急事", "报警", "医院", "受伤", "流血", "疼得", "不舒服", "呼吸困难",
-    "害怕", "崩溃", "自杀", "不想活", "马上回", "立刻回", "快回", "现在就回", "十万火急",
-)
+# Structured schedule enums (``interruptibility`` / ``activity_kind``) and Laya
+# ``wake_urgency`` + A-class ``has_hard_crisis_signal`` replace legacy Chinese
+# keyword defaults. Operators may still supply custom keyword lists via settings.
+DEFAULT_ACTIVITY_KEYWORDS: tuple[str, ...] = ()
+DEFAULT_EXCLUDE_KEYWORDS: tuple[str, ...] = ()
+DEFAULT_URGENT_KEYWORDS: tuple[str, ...] = ()
+_BUSY_ACTIVITY_KINDS = frozenset({"focus"})
+_FREE_ACTIVITY_KINDS = frozenset({"sleep", "wake", "meal", "post_meal", "leisure", "reading"})
 # V1 bypassed the platform command shape and the "陪伴…" management shape.
 COMMAND_PREFIX_PATTERN = re.compile(r"^[!！/／]")
 MANAGEMENT_PATTERN = re.compile(
@@ -337,8 +328,12 @@ def _busy_interval(item, now, settings):
     interruptibility = str(planning.get("interruptibility") or "").strip().lower()
     if interruptibility == "free":
         return None
-    if interruptibility != "busy" and not is_busy_text(f"{title} {detail} {presence}", settings):
-        return None
+    if interruptibility != "busy":
+        activity_kind = str(planning.get("activity_kind") or "").strip().lower()
+        if activity_kind in _FREE_ACTIVITY_KINDS:
+            return None
+        if activity_kind not in _BUSY_ACTIVITY_KINDS and not is_busy_text(f"{title} {detail} {presence}", settings):
+            return None
     label = " ".join(part for part in (title, presence) if part) or detail
     return matched_start + duration, _single_line(label, 220) or "role_plan"
 
