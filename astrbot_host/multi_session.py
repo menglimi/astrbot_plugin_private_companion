@@ -1792,6 +1792,15 @@ class MultiHostSession:
                         multimodal_gate_engine = normalize_gate_engine(
                             snapshot.values.get(GROUP + ".multimodal_gate_engine", "auto_jev")
                         )
+                        voice_gate_engine = normalize_gate_engine(
+                            snapshot.values.get(GROUP + ".voice_gate_engine", multimodal_gate_engine)
+                        )
+                        sticker_gate_engine = normalize_gate_engine(
+                            snapshot.values.get(GROUP + ".sticker_gate_engine", multimodal_gate_engine)
+                        )
+                        visual_gate_engine = normalize_gate_engine(
+                            snapshot.values.get(GROUP + ".visual_gate_engine", multimodal_gate_engine)
+                        )
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -2066,6 +2075,18 @@ class MultiHostSession:
                     multimodal_gate_engine
                 except NameError:
                     multimodal_gate_engine = "auto_jev"
+                try:
+                    voice_gate_engine
+                except NameError:
+                    voice_gate_engine = "auto_jev"
+                try:
+                    sticker_gate_engine
+                except NameError:
+                    sticker_gate_engine = "auto_jev"
+                try:
+                    visual_gate_engine
+                except NameError:
+                    visual_gate_engine = "auto_jev"
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
                     from companion_v2.conversation.multimodal_gate import (
@@ -2127,7 +2148,7 @@ class MultiHostSession:
                                 policy=candidate,
                                 primary_mention=primary_mention,
                                 turn_intent_bundle=laya_turn_bundle,
-                                engine=multimodal_gate_engine,
+                                engine=voice_gate_engine,
                                 random_flip=voice_random_flip,
                             )
                             voice_multimodal_gate = gate.to_dict()
@@ -2235,6 +2256,9 @@ class MultiHostSession:
                     "voice_random_flip": voice_random_flip,
                     "voice_multimodal_gate": voice_multimodal_gate,
                     "multimodal_gate_engine": multimodal_gate_engine,
+                    "voice_gate_engine": voice_gate_engine,
+                    "sticker_gate_engine": sticker_gate_engine,
+                    "visual_gate_engine": visual_gate_engine,
                     "voice_provider_instruction": voice_direction,
                     "voice_provider_is_breeze": voice_provider_is_breeze,
                     "reaction_reply_enabled": reaction_reply_enabled,

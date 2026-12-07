@@ -43,7 +43,12 @@ logger = logging.getLogger(__name__)
 
 MULTIMODAL_GATE_ENGINES = frozenset({"auto_jev", "llm", "rules_only"})
 DEFAULT_MULTIMODAL_GATE_ENGINE = "auto_jev"
-MULTIMODAL_GATE_DEFAULTS = {"multimodal_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE}
+MULTIMODAL_GATE_DEFAULTS = {
+    "multimodal_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE,
+    "voice_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE,
+    "sticker_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE,
+    "visual_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE,
+}
 MULTIMODAL_GATE_LABELS = {
     "auto_jev": "自动优先 Laya JEV",
     "llm": "轻量 LLM 辅助",
@@ -266,19 +271,20 @@ def normalize_gate_engine(value: Any) -> str:
     return DEFAULT_MULTIMODAL_GATE_ENGINE
 
 
-def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=None) -> str:
+def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=None,
+                        field: str | None = None) -> str:
     """Resolve ``multimodal_gate_engine`` safely with silent fallback to ``auto_jev``."""
     if type(override) is str and override.strip().lower() in MULTIMODAL_GATE_ENGINES:
         return override.strip().lower()
+    names = tuple(name for name in (field, "multimodal_gate_engine") if name)
     if isinstance(prepared, Mapping):
-        direct = prepared.get("multimodal_gate_engine")
-        if type(direct) is str and direct.strip().lower() in MULTIMODAL_GATE_ENGINES:
-            return direct.strip().lower()
-        pres = prepared.get("presentation_settings")
-        if isinstance(pres, Mapping):
-            nested = pres.get("multimodal_gate_engine")
-            if type(nested) is str and nested.strip().lower() in MULTIMODAL_GATE_ENGINES:
-                return nested.strip().lower()
+        for source in (prepared, prepared.get("presentation_settings")):
+            if not isinstance(source, Mapping):
+                continue
+            for name in names:
+                direct = source.get(name)
+                if type(direct) is str and direct.strip().lower() in MULTIMODAL_GATE_ENGINES:
+                    return direct.strip().lower()
     if runtime is not None and context is not None:
         try:
             from companion_v2.configuration.registry import FieldDefinition, ValueKind
@@ -290,19 +296,24 @@ def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=N
                 target_for,
             )
 
-            field = FieldDefinition(
-                GROUP + ".multimodal_gate_engine",
-                GROUP,
-                GROUP,
-                ValueKind.TEXT,
-                DEFAULT_MULTIMODAL_GATE_ENGINE,
-                layers=CONFIGURATION_LAYERS,
-                owner_id=OWNER,
+            fields = tuple(
+                FieldDefinition(
+                    GROUP + "." + name,
+                    GROUP,
+                    GROUP,
+                    ValueKind.TEXT,
+                    DEFAULT_MULTIMODAL_GATE_ENGINE,
+                    layers=CONFIGURATION_LAYERS,
+                    owner_id=OWNER,
+                )
+                for name in names
             )
-            snapshot = ReplyConfigurationOwner(runtime).read(target_for(context), (field,))
-            effective = snapshot.fields.get(field.field_id)
-            if effective is not None:
-                return normalize_gate_engine(effective.value)
+            snapshot = ReplyConfigurationOwner(runtime).read(target_for(context), fields)
+            for name in names:
+                effective = snapshot.fields.get(GROUP + "." + name)
+                if effective is not None:
+                    if type(effective.value) is str and effective.value.strip().lower() in MULTIMODAL_GATE_ENGINES:
+                        return effective.value.strip().lower()
         except Exception:
             pass
     return DEFAULT_MULTIMODAL_GATE_ENGINE

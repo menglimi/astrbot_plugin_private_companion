@@ -715,6 +715,35 @@ class LayaJevMultimodalTransportAndConfigTests(unittest.IsolatedAsyncioTestCase)
             finally:
                 runtime.close()
 
+    def test_resolve_gate_engine_honors_per_media_fields(self):
+        for field in ("voice_gate_engine", "sticker_gate_engine", "visual_gate_engine"):
+            self.assertEqual(resolve_gate_engine(prepared={field: "rules_only"}, field=field), "rules_only")
+        self.assertEqual(
+            resolve_gate_engine(prepared={"voice_gate_engine": "rules_only"}, field="sticker_gate_engine"),
+            MULTIMODAL_GATE_DEFAULTS["sticker_gate_engine"],
+        )
+
+    def test_resolve_gate_engine_keeps_legacy_engine_for_media_fields(self):
+        prepared = {"multimodal_gate_engine": "llm"}
+        for field in ("voice_gate_engine", "sticker_gate_engine", "visual_gate_engine"):
+            self.assertEqual(resolve_gate_engine(prepared=prepared, field=field), "llm")
+        for field in ("voice_gate_engine", "sticker_gate_engine", "visual_gate_engine"):
+            prepared = {"multimodal_gate_engine": "llm", field: "bogus"}
+            self.assertEqual(resolve_gate_engine(prepared=prepared, field=field), "llm")
+
+    def test_reply_settings_validates_per_media_gate_engines(self):
+        validate_reply_settings(_base_reply_values(
+            voice_gate_engine="rules_only",
+            sticker_gate_engine="llm",
+            visual_gate_engine="auto_jev",
+        ))
+        with self.assertRaises(ConfigurationError):
+            validate_reply_settings(_base_reply_values(
+                voice_gate_engine="rules_only",
+                sticker_gate_engine="llm",
+                visual_gate_engine="bogus",
+            ))
+
     async def test_llm_mode_reuses_task_model_router_primary_and_fallback_providers(self):
         analyze_calls = []
 

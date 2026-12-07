@@ -647,7 +647,7 @@ class ReactionLibrary:
         if not gate_checked:
             app = getattr(self.service, "app", None)
             runtime = getattr(app, "runtime", None)
-            engine = resolve_gate_engine(runtime, context, override=gate_engine)
+            engine = resolve_gate_engine(runtime, context, override=gate_engine, field="sticker_gate_engine")
             gate = await evaluate_sticker_gate(
                 user_text=user_text,
                 reply_text=reply_text,
