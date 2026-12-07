@@ -40,6 +40,20 @@ NATIVE_EXTENSION_META: dict[str, dict[str, str]] = {
     },
 }
 
+# Common phrases that do not already appear in the prompt slot labels.
+SYSTEM_PROMPT_ALIASES = {
+    "voice_rules": ("pc_tts", "朗读标签", "语音格式"),
+    "voice_drama": ("Drama 3", "表演指令", "方括号语气"),
+    "voice_s3_pro": ("Fish Audio S3 Pro", "局部语气标签"),
+    "reply_style": ("去 AI 味", "去AI味", "聊天风格", "防重复"),
+    "reply_time_style": ("隔夜接话", "问候时间"),
+    "contact_night_greeting": ("晚安问候", "晚安提示词"),
+    "proactive_judge": ("发前复核", "人格自检"),
+    "state_mood": ("情绪表达提示词",),
+    "journal_dream": ("写梦境",),
+}
+
+
 # Canonical Chinese metadata for V2 model tasks (kept synchronized with model routing).
 CANONICAL_MODEL_TASKS: tuple[dict[str, Any], ...] = (
     {"kind": "conversation.reply", "group": "对话", "label": "对话回复",
@@ -423,7 +437,8 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),
         "system_prompts": [
-            {"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
+            {"key": entry.key, "label": entry.label, "group": entry.group,
+             "description": entry.description, "aliases": list(SYSTEM_PROMPT_ALIASES.get(entry.key, ()))}
             for entry in SYSTEM_PROMPT_ENTRIES
         ],
     }

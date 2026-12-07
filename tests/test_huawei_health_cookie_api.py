@@ -1,8 +1,13 @@
 """A missing required cookie keeps its specific reason in the panel response."""
 
+from threading import get_ident
+from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
+from astrbot_host.huawei_health import api as huawei_api
 from astrbot_host.huawei_health.api import HuaweiHealthWebAPI
+from companion_v2.execution.models import TaskError
 from astrbot_host.huawei_health.vendor.hw_auth import HuaweiAuthError
 
 
@@ -30,6 +35,32 @@ class HuaweiCookieImportResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["message"], "huawei_health_cookie_invalid")
         self.assertIn("CASTGC", response["reason"])
         self.assertEqual(response["data"]["code"], "huawei_health_cookie_invalid")
+
+
+    async def test_dashboard_permission_lookup_runs_on_worker_and_precedes_service(self):
+        loop_thread = get_ident()
+        runtime = object()
+        api = HuaweiHealthWebAPI(
+            controller=SimpleNamespace(_terminated=False, runtime=runtime, now=lambda: "test-time"),
+        )
+
+        def denied(actual_runtime, username, observed_at):
+            self.assertIs(actual_runtime, runtime)
+            self.assertEqual(username, "test-operator")
+            self.assertEqual(observed_at, "test-time")
+            self.assertNotEqual(get_ident(), loop_thread)
+            raise TaskError("denied", "Access denied")
+
+        service = AsyncMock()
+        request = SimpleNamespace(username="test-operator")
+        with patch.object(huawei_api, "request", request), \
+                patch.object(api, "_authorize", side_effect=denied) as authorize, \
+                patch.object(huawei_api, "ensure_huawei_health_service", service):
+            with self.assertRaises(TaskError) as rejected:
+                await api._service()
+        self.assertEqual(rejected.exception.code, "denied")
+        authorize.assert_called_once()
+        service.assert_not_awaited()
 
 
 if __name__ == "__main__":

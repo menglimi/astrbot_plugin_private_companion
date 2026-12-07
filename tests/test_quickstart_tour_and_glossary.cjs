@@ -165,6 +165,10 @@ test("极速开箱向导 4 步全流程：模型与多级备用链保护、称�
   // Switch back to Step 3, choose gentle_daily, apply -> writes proactive.contact without touching model
   host.fire("click", { target: { closest: s => (s === "[data-qs-step]" ? { dataset: { qsStep: "3" } } : null) } });
   host.fire("click", { target: { closest: s => (s === "[data-qs-preset]" ? { dataset: { qsPreset: "gentle_daily" } } : null) } });
+  assert.match(host.innerHTML, /data-qs-preset-changes/);
+  assert.match(host.innerHTML, /每日联系上限：11 次\/天 → 4 次\/天/);
+  assert.doesNotMatch(host.innerHTML, /max_contacts_24h/);
+  assert.equal(calls.filter(c => c.route.endsWith("/configure")).length, 0);
   host.fire("click", { target: { closest: s => (s === "[data-qs-action]" ? { dataset: { qsAction: "apply-preset" } } : null) } });
   await new Promise(r => setImmediate(r));
   const presetWrite = calls.find(c => c.route.endsWith("/configure"));

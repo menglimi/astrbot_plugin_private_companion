@@ -45,10 +45,13 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
         self.assertEqual(
-            catalog["system_prompts"],
+            [{key: value for key, value in item.items() if key != "aliases"}
+             for item in catalog["system_prompts"]],
             [{"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
              for entry in SYSTEM_PROMPT_ENTRIES],
         )
+        aliases = {item["key"]: item["aliases"] for item in catalog["system_prompts"]}
+        self.assertIn("隔夜接话", aliases["reply_time_style"])
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertEqual(len(by_path), len(catalog["plugin_config"]))
         self.assertNotIn("performance.enabled", by_path)

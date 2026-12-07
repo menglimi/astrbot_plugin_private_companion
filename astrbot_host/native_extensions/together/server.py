@@ -507,13 +507,13 @@ class TogetherRoomServer:
         room = self._authorized_room(request)
         if room is None:
             raise web.HTTPUnauthorized(text="房间身份无效")
-        library_async = getattr(self.plugin, "_novel_library_for_async", None)
-        library = await library_async(room) if callable(library_async) else self.plugin._novel_library_for(room)
         if not bool(getattr(self.plugin, "novel_library_enabled", True)):
             raise web.HTTPForbidden(text="小说书库已关闭")
         checker = getattr(self.plugin, "novel_import_allowed", None)
-        if callable(checker) and not bool(checker(room)):
+        if callable(checker) and not await asyncio.to_thread(checker, room):
             raise web.HTTPForbidden(text="当前用户没有导入小说的权限")
+        library_async = getattr(self.plugin, "_novel_library_for_async", None)
+        library = await library_async(room) if callable(library_async) else self.plugin._novel_library_for(room)
         from ...subprocess_kit import SafeTemporaryDirectory
 
         try:

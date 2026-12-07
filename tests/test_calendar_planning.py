@@ -109,6 +109,9 @@ class PlanningOutputTests(unittest.TestCase):
         self.assertIn("模型过去生成的日程只是计划", INSTRUCTION)
         self.assertIn("不排在规划时区的 23:00 至次日 07:00", INSTRUCTION)
         self.assertIn("宁可留空", INSTRUCTION)
+        self.assertIn("Compare the start and end times", INSTRUCTION)
+        self.assertIn("Keep fixed arrangements provided by the system", INSTRUCTION)
+        self.assertIn("Compare the start and end times of all fixed commitments", INSTRUCTION)
 
     def test_fence_and_optional_fields_do_not_lose_valid_siblings(self):
         text = "```json\n" + json.dumps({"items": [output(), output(title="错误时长", minutes=-1),

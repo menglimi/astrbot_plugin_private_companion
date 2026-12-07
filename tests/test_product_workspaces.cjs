@@ -157,6 +157,10 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
     head: {appendChild(script) {
       loadedScripts.push(script);
       if (options.lazyBundles) {
+        if (options.stallWorkspaceLoads > 0) {
+          options.stallWorkspaceLoads -= 1;
+          return;
+        }
         if (options.failWorkspaceLoads > 0) {
           options.failWorkspaceLoads -= 1;
           script.onerror?.();
@@ -175,7 +179,10 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
     },
     getElementById: id => id === "stageRole" ? stageRole : null,
     querySelectorAll: selector => selector === ".product-workspace-frame" ? frames : [],
-    createElement: () => ({addEventListener() {}, setAttribute() {}}), addEventListener() {},
+    createElement: () => ({addEventListener() {}, setAttribute() {}, remove() { this.removed = true; }}),
+    addEventListener(name, handler) {
+      if (name === "click") { events.documentClicks ||= []; events.documentClicks.push(handler); events.documentClick = handler; }
+    },
   };
   vm.runInNewContext(sidebarSource, {window, document});
   const pageSetTimeout = options.captureTimers
@@ -349,6 +356,32 @@ test("workspace bundles load only when that workspace is mounted", async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(host.srcdoc, "<p>host lazy</p>");
   assert.equal(h.loadedScripts.length, 1, "unvisited workspace bundles stay unloaded");
+  await h.events.message({source: host.contentWindow, data: {channel: "companion-workspace", kind: "ready"}});
+});
+
+test("a stalled workspace script releases its pending load so the next attempt can finish", async () => {
+  const h = await harness(null, [], {lazyBundles: true, captureTimers: true, stallWorkspaceLoads: 1});
+  h.frames.splice(0);
+  const host = h.addFrame("host");
+  h.product.mountWorkspace();
+  assert.equal(h.loadedScripts.length, 1);
+  const deadline = h.timers.find(timer => timer.ms === 8000 && !timer.cleared);
+  assert.ok(deadline, "bundle download has a deadline");
+  deadline.callback();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.parentElement.dataset.loadState, "error");
+  assert.match(host.parentElement.workspaceStatus.textContent, /资源下载超时/);
+  assert.equal(h.loadedScripts[0].removed, true);
+
+  const wrapper = {querySelector: () => host};
+  const retryButton = {closest: () => wrapper, hasAttribute: () => false, dataset: {}};
+  const clickEvent = {target: {closest: selector => selector === "[data-workspace]" ? wrapper : retryButton}};
+  const retryHandler = h.events.documentClicks.find(handler => handler.toString().includes("[data-workspace-load-retry]"));
+  assert.ok(retryHandler, "workspace load retry handler is registered");
+  retryHandler(clickEvent);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.loadedScripts.length, 2);
+  assert.equal(host.srcdoc, "<p>host lazy</p>");
   await h.events.message({source: host.contentWindow, data: {channel: "companion-workspace", kind: "ready"}});
 });
 

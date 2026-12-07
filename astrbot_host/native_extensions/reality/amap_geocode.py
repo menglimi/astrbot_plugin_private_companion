@@ -7,6 +7,7 @@ short-lived reality plugin memory when explicitly requested by the user.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
@@ -17,6 +18,7 @@ except Exception:  # pragma: no cover - runtime dependency is supplied by AstrBo
 
 
 AMAP_REVERSE_GEOCODE_URL = "https://restapi.amap.com/v3/geocode/regeo"
+AMAP_COORDINATE_CONVERT_URL = "https://restapi.amap.com/v3/assistant/coordinate/convert"
 
 
 def _text(value: Any, limit: int = 120) -> str:
@@ -83,6 +85,32 @@ def normalize_amap_response(payload: Any) -> dict[str, Any] | None:
     return result if result["area_label"] or result["formatted_address"] else None
 
 
+async def _amap_location(session, location: str, key: str, timeout_seconds: float) -> str:
+    """Convert a phone GPS sample to the coordinate system used by Amap's geocoder."""
+    try:
+        async with session.get(
+            AMAP_COORDINATE_CONVERT_URL,
+            params={"key": key, "locations": location, "coordsys": "gps", "output": "JSON"},
+            timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+        ) as response:
+            if response.status != 200:
+                return location
+            payload = await response.json(content_type=None)
+    except (TimeoutError, aiohttp.ClientError, ValueError):
+        return location
+
+    if not isinstance(payload, dict) or str(payload.get("status")) != "1":
+        return location
+    converted = payload.get("locations")
+    parts = converted.split(",") if isinstance(converted, str) else ()
+    if len(parts) != 2:
+        return location
+    lon, lat = map(_finite_number, parts)
+    if lon is None or lat is None or not (-180 <= lon <= 180 and -90 <= lat <= 90):
+        return location
+    return f"{lon:.6f},{lat:.6f}"
+
+
 async def reverse_geocode(
     latitude: Any,
     longitude: Any,
@@ -96,23 +124,21 @@ async def reverse_geocode(
     lon = _finite_number(longitude)
     if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None
-    timeout = aiohttp.ClientTimeout(total=max(1.0, min(20.0, float(timeout_seconds or 5.0))))
-    params = {
-        "key": _text(api_key, 160),
-        "location": f"{lon:.6f},{lat:.6f}",
-        # Android location is normally WGS-84; let AMap perform the standard
-        # conversion before reverse-geocoding instead of shifting the result
-        # in the client or persisting another coordinate representation.
-        "coordsys": "gps",
-        "extensions": "base",
-        "output": "JSON",
-    }
+    request_budget = max(1.0, min(20.0, float(timeout_seconds or 5.0)))
+    key = _text(api_key, 160)
     try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(AMAP_REVERSE_GEOCODE_URL, params=params) as response:
-                if response.status != 200:
-                    return None
-                payload = await response.json(content_type=None)
+        async with asyncio.timeout(request_budget):
+            async with aiohttp.ClientSession() as session:
+                # Some keys cannot use coordinate conversion. Leave time for a
+                # best-effort geocode with the original coordinates in that case.
+                location = await _amap_location(
+                    session, f"{lon:.6f},{lat:.6f}", key, request_budget / 2,
+                )
+                params = {"key": key, "location": location, "extensions": "base", "output": "JSON"}
+                async with session.get(AMAP_REVERSE_GEOCODE_URL, params=params) as response:
+                    if response.status != 200:
+                        return None
+                    payload = await response.json(content_type=None)
     except Exception:
         return None
     return normalize_amap_response(payload)
