@@ -7,6 +7,8 @@ window.CompanionStateEditor = (() => {
   const windowFields=new Set(["typing_enabled","typing_refresh_seconds"]);
   const maintenance=window.CompanionStateMaintenance;
   const contact=window.CompanionStateContact;
+  const weekly=window.CompanionWeeklySchedule;
+  const weeklyField="planning_weekly_schedule";
   const configKinds=new Set(["settings","home","intensity","maintenance","health","hunger","cycle","planning","weather","datetime","mood","patrol"]);
   const configFields=kind=>kind==="settings"?fields:maintenance?.fields(kind)||[];
   const categoryOf=kind=>kind==="home"?"home":kind==="contact"?"contact":kind==="planning"||kind==="wording"?"planning":kind==="weather"?"weather":kind==="datetime"?"datetime":kind==="settings"?"presentation":"maintenance";
@@ -41,6 +43,7 @@ window.CompanionStateEditor = (() => {
     state_view_stale:"角色或权限已变化，请读取当前版本后核对。",calendar_closed:"日程已取消或不存在。",
     planning_weather_location_required:"请先在本页填写角色天气地点，再启用天气感知。",
     planning_annual_calendars_invalid:"请核对年度日历的数据格式、日期范围与年份。",
+    planning_weekly_schedule_invalid:"请核对固定课表的安排名称、起止时间和周次。同一天生效的固定安排不能重叠，使用单双周或周次时请填起始日期。",
     calendar_presence_target_invalid:"只有角色计划可以设置公开短状态。",calendar_presence_invalid:"请只填写日程公开文案。",
     calendar_text_invalid:"公开文案最多 8 个字，可留空。",core_access_required:"当前账号没有修改权限。",
     authorization_denied:"当前授权不足，请刷新核对。",dashboard_identity_required:"请重新登录 AstrBot 管理界面。",
@@ -160,6 +163,7 @@ window.CompanionStateEditor = (() => {
         }
         const defaultFor=key=>key==="presence_priority"?"custom_first"
           :key==="planning_density"?"sparse"
+          :key===weeklyField?""
           :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
           :key==="reply_cycle_hint_mode"?"default"
           :key==="background_gate_engine"?"auto_jev"
@@ -211,6 +215,33 @@ window.CompanionStateEditor = (() => {
     }
     function input(event) {
       if(!draft||busy)return;
+      if(weekly&&draft.kind==="planning"&&!pending) {
+        const control=event.target;
+        if(control.dataset?.weeklyImport!==undefined) {
+          if(event.type==="input")return;
+          const file=control.files?.[0],source=draft,previous=source.values[weeklyField];
+          source.weeklyImport=file;
+          const isCurrent=()=>draft===source&&source.weeklyImport===file&&source.values[weeklyField]===previous&&!pending&&!busy;
+          if(file)void weekly.importFile(file).then(value=>{
+            if(!isCurrent())return;
+            source.values[weeklyField]=value;
+            source.weeklyRaw=false;
+            say("已导入课表，保存后生效。");
+            emit();
+          }).catch(problem=>{
+            if(!isCurrent())return;
+            say(problem.message,true);
+            emit();
+          });
+          return;
+        }
+        if(control.dataset?.weeklyInput) {
+          if(weekly.input(draft,control))emit();
+          else syncDraftControls(control.closest?.("form"));
+          return;
+        }
+        if(control.dataset?.stateField===weeklyField)draft.weeklyRaw=true;
+      }
       const weatherPart=event.target.dataset?.stateWeatherLocation;
       if(draft.kind==="weather"&&weatherPart&&Object.hasOwn(draft.weatherLocationParts,weatherPart)) {
         draft.weatherLocationParts[weatherPart]=event.target.value;
@@ -285,7 +316,8 @@ window.CompanionStateEditor = (() => {
         ||Object.keys(body.changes||{}).some(name=>windowFields.has(name)))){
         say("请先明确选择当前角色的私聊窗口，再保存窗口设置。",true);emit();return;
       }
-      if(!recover)body={...body,operation_key:crypto.randomUUID()};
+      if(!recover)body={...body,operation_key:crypto.randomUUID?.()??
+        Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("")};
       const original={...scope},request=structuredClone(body);
       pendingKind=recover?pendingKind:draft?.kind;
       pending=request;remember(original.storage,request,pendingKind);busy=true;say("正在保存…");emit();
@@ -323,7 +355,8 @@ window.CompanionStateEditor = (() => {
           values:{...base,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},stale:false};
       } else if(configKinds.has(previous.kind)) {
         const names=editableFields(previous.kind),touched=names.filter(key=>String(previous.values[key])!==String(previous.base[key]));
-        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first"):fresh.settings[key]]));
+        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first")
+          :key===weeklyField?(fresh.settings?.[key]??""):fresh.settings[key]]));
         const weatherLocationChanged=previous.kind==="weather"&&JSON.stringify(previous.weatherLocationParts)
           !==JSON.stringify(maintenance.weatherLocationParts(previous.base.planning_weather_location));
         draft={kind:previous.kind,base,token:previous.kind==="settings"&&windowSelected()?fresh.edit_token:fresh.role_edit_token,
@@ -352,6 +385,20 @@ window.CompanionStateEditor = (() => {
             control.value=String(Math.max(Number(control.min),Math.min(Number(control.max),value+step)));
             input({target:control});
           }
+        }
+        return true;
+      }
+      const weeklyButton=event.target.closest("[data-weekly-action]");
+      if(weeklyButton&&weekly) {
+        if(!draft||draft.kind!=="planning"||busy||pending)return true;
+        try {
+          if(weekly.action(draft,weeklyButton)) {
+            say("");
+            emit();
+          }
+        } catch(problem) {
+          say(problem.message,true);
+          emit();
         }
         return true;
       }

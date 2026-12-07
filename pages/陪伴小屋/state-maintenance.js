@@ -68,6 +68,8 @@ window.CompanionStateMaintenance = (() => {
        这里只在「高级」折叠里作为原始数据出口。placeholder 因此不再是 JSON。*/
     planning_annual_calendars:{label:"年度日历与调休",type:"textarea",maxLength:16384,
       placeholder:"留空即使用默认日历。"},
+    planning_weekly_schedule:{label:"固定课表与排班",type:"textarea",maxLength:32768,
+      help:"按星期添加课程、班次和其他固定安排。"},
     planning_weather_enabled:{label:"启用角色天气感知",type:"boolean"},
     planning_weather_location:{label:"角色天气地点",type:"weather-location",maxLength:512},
     planning_weather_max_age_minutes:{label:"天气信息最长沿用（分钟）",type:"number",min:5,max:120},
@@ -128,7 +130,7 @@ window.CompanionStateMaintenance = (() => {
     hunger:["hunger_enabled","hunger_expression_prompt"],
     weather:["planning_weather_enabled","planning_weather_location","planning_weather_max_age_minutes"],
     datetime:["planning_timezone"],
-    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
+    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_weekly_schedule","planning_prompt"],
     cycle:["cycle_enabled","cycle_mode","cycle_timezone","cycle_initialization","cycle_variation_enabled","cycle_discomfort_enabled",
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"]),
@@ -371,6 +373,7 @@ window.CompanionStateMaintenance = (() => {
   function validField(name,value) {
     const field=definitions[name];if(!field)return false;
     if(name==="planning_annual_calendars")return validAnnualCalendars(value);
+    if(name==="planning_weekly_schedule")return value===undefined||typeof value==="string";
     if(name==="planning_weather_location")return validWeatherLocation(value);
     if(field.type==="boolean")return typeof value==="boolean";
     if(field.type==="number"||field.type==="range")return Number.isInteger(value)&&value>=minimumOf(field)&&value<=field.max;
@@ -411,6 +414,15 @@ window.CompanionStateMaintenance = (() => {
         const problem=annualCalendarsProblem(value);
         if(problem)throw new Error(problem);
         result[name]=value.trim()?annualCalendarsValue(annualCalendars(value).calendars,false):"";
+        continue;
+      }
+      if(name==="planning_weekly_schedule") {
+        value??="";
+        if(value&&window.CompanionWeeklySchedule) {
+          const problem=window.CompanionWeeklySchedule.problem(value);
+          if(problem)throw new Error(problem);
+        }
+        result[name]=value;
         continue;
       }
       if(!validField(name,value))throw new Error(field.type==="number"?`${field.label}请填写 ${rangeText(field)}的整数。`
@@ -599,7 +611,8 @@ window.CompanionStateMaintenance = (() => {
           ${configField("planning_outfit_prompt_enabled",values,e,{help:"结合日程与天气，为本窗的聊天和自拍生成可复用的当天穿搭。"})}`)}
         ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度、日程密度与细化节奏。",`<div class="state-config-grid">${["planning_density","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true,help:name==="planning_density"?"控制每日自动规划的充实程度；简约留白沿用原有节奏，均衡与充实全天会生成更完整的日间时段。":""})).join("")}</div>`)}
         ${configGroup(3,"年度日历","按年份填写节假日、调休与节气；不填写时沿用默认日历。",annualCalendarFields(values,e))}
-        ${configGroup(4,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
+        ${window.CompanionWeeklySchedule?configGroup(4,"固定课表与排班","自动编排会先排入当天的课程和班次，再安排空余时间。",window.CompanionWeeklySchedule.markup(draft,e)):""}
+        ${configGroup(5,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
       </div>`;
     }
     if(draft.kind==="weather")return `<div class="state-weather-settings-form">
