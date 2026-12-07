@@ -79,10 +79,10 @@ class TogetherSettingsMethods:
         request_host = request.headers.get('host', '')
         browser_launch_available = _is_local_dashboard_request(client_host, request_host)
         browser_opened = False
-        resolved_user = self._resolve_primary_user_id()
+        resolved_user = await asyncio.to_thread(self._resolve_primary_user_id)
         native_v2 = await self._resolve_native_v2_binding(resolved_user) if resolved_user else None
         if browser_requested and browser_launch_available:
-            browser_ticket = self.issue_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
+            browser_ticket = self._issue_resolved_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
             browser_url = self._ticket_url(browser_ticket)
             try:
                 browser_opened = bool(await asyncio.to_thread(webbrowser.open, browser_url, new=2, autoraise=True))
@@ -90,7 +90,7 @@ class TogetherSettingsMethods:
                 logger.warning('[TogetherCompanion] 唤起系统浏览器失败: mode=%s error=%s', browser_ticket.mode, _single_line(exc))
         elif browser_requested:
             logger.info('[TogetherCompanion] 当前拓展页不是本机访问，跳过服务器浏览器唤起: remote=%s', _single_line(client_host) or '未知')
-        ticket = self.issue_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
+        ticket = self._issue_resolved_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
         room_url = self._ticket_url(ticket)
         logger.info('[TogetherCompanion] 拓展页已创建房间凭据: mode=%s user=%s expires_in=%ss browser_opened=%s', ticket.mode, ticket.user_id or '未指定', max(0, int(ticket.expires_at - time.time())), browser_opened)
         return {'status': 'ok', 'data': {'url': room_url, 'mode': ticket.mode, 'expires_at': ticket.expires_at, 'browser_opened': browser_opened, 'browser_launch_available': browser_launch_available}}
