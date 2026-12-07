@@ -344,6 +344,24 @@ def _revision_source(value):
     return source
 
 
+def _mask_api_key(value):
+    """Return a non-reversible masked key hint (never plaintext)."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) < 4:
+        return "••••"
+    if len(raw) < 8:
+        return f"••••{raw[-2:]}"
+    tail = raw[-4:]
+    if len(raw) >= 12:
+        for sep in ("-", "_"):
+            idx = raw.find(sep)
+            if 2 <= idx <= 4 and raw[:idx].isalpha():
+                return f"{raw[:idx + 1]}••••{tail}"
+    return f"••••{tail}"
+
+
 def public_configuration(plugin):
     source = settings(plugin)
     result = copy.deepcopy(source)
@@ -351,12 +369,16 @@ def public_configuration(plugin):
         headers = item.pop("custom_headers", None)
         item["custom_headers_set"] = bool(headers)
         item["custom_header_names"] = sorted(headers) if isinstance(headers, dict) else []
-        item["api_key_set"] = bool(item.pop("api_key", ""))
+        raw_key = item.pop("api_key", "")
+        item["api_key_set"] = bool(raw_key)
+        item["api_key_hint"] = _mask_api_key(raw_key)
     # Local backends do not have endpoint-level custom headers.  Projecting
     # those display-only endpoint fields here makes an unmodified public
     # configuration fail its own save validation when the page sends it back.
     for item in (result.get("sd_webui", {}), result.get("comfyui", {})):
-        item["api_key_set"] = bool(item.pop("api_key", ""))
+        raw_key = item.pop("api_key", "")
+        item["api_key_set"] = bool(raw_key)
+        item["api_key_hint"] = _mask_api_key(raw_key)
     network = result.setdefault("network", {})
     network["download_proxy_set"] = bool(network.pop("download_proxy", ""))
     provider = getattr(plugin, "_native_v2_provider", None)
@@ -410,7 +432,7 @@ def _legacy_options(value, previous):
 
 
 def _connection(value, previous, *, allow_idle_unload: bool = False):
-    allowed = {"base_url", "api_key", "api_key_set", "clear_api_key",
+    allowed = {"base_url", "api_key", "api_key_set", "api_key_hint", "clear_api_key",
                "timeout_seconds", "parameters", "workflows", "custom_headers_set", "custom_header_names"}
     if allow_idle_unload:
         allowed.add("idle_unload_seconds")
@@ -418,6 +440,7 @@ def _connection(value, previous, *, allow_idle_unload: bool = False):
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
     result.pop("api_key_set", None)
+    result.pop("api_key_hint", None)
     # Accept the endpoint projection fields for compatibility with older page
     # builds, but never persist them on a local backend.
     result.pop("custom_headers_set", None)
@@ -495,7 +518,7 @@ def save_configuration(plugin, revision, changes):
     for item in endpoints:
         if not isinstance(item, dict) or item.keys() - {"id", "name", "enabled", "platform", "model",
                 "width", "height", "size_label", "quality", "response_format", "max_reference_images",
-                "base_url", "api_key", "api_key_set", "legacy_protocol_defaults",
+                "base_url", "api_key", "api_key_set", "api_key_hint", "legacy_protocol_defaults",
                 "clear_api_key", "clear_custom_headers", "timeout_seconds", "poll_interval_seconds", "custom_headers", "custom_headers_set",
                 "custom_header_names", "ratio", "supports_mask_edit"}:
             raise NativeImageError("invalid_configuration")
@@ -546,13 +569,14 @@ def save_configuration(plugin, revision, changes):
         if not isinstance(ratio, str) or len(ratio) > 20:
             raise NativeImageError("invalid_configuration")
         connection = _connection({key:value for key,value in item.items() if key in
-            {"base_url", "api_key", "api_key_set", "clear_api_key", "timeout_seconds"}}, previous.get(identifier, {}))
+            {"base_url", "api_key", "api_key_set", "api_key_hint", "clear_api_key", "timeout_seconds"}}, previous.get(identifier, {}))
         normalized.append({**item, "name": item["name"].strip(),
                            "size_label": item.get("size_label", f"{item.get('width')}x{item.get('height')}"),
                            **connection, "custom_headers": headers, "ratio": ratio, "quality": quality,
                            "response_format": response_format,
                            "max_reference_images": max_reference_images})
         normalized[-1].pop("api_key_set", None)
+        normalized[-1].pop("api_key_hint", None)
         normalized[-1].pop("legacy_protocol_defaults", None)
         normalized[-1].pop("clear_api_key", None)
         normalized[-1].pop("clear_custom_headers", None)

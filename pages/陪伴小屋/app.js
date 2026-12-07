@@ -160,10 +160,12 @@ function setProfileAvatar(dataUrl){
 }
 /* 24 KiB JPEG 的 base64 长度 + "data:image/jpeg;base64," 前缀。
    必须与 companion_v2/role_profile/configuration.py 的
-   MAX_AVATAR_DATA_URL_CHARS 一致；两边任一变化都要同步。 */
+   MAX_AVATAR_DATA_URL_CHARS 一致；两边任一变化都要同步。
+   自适应压缩优先收敛到 ~22 KiB（30055 字符）以内，确保 4K 高细节图也能稳定通过。 */
 const MAX_ROLE_AVATAR_DATA_URL_CHARS=32791;
+const TARGET_ROLE_AVATAR_DATA_URL_CHARS=30055;
 async function compressRoleAvatar(file){
-  if(file.size>12*1024*1024)throw new Error('图片不能超过 12 MB');
+  if(file.size>20*1024*1024)throw new Error('图片不能超过 20 MB');
   let source=null,release=()=>{};
   if(typeof createImageBitmap==='function')source=await createImageBitmap(file);
   else{
@@ -180,16 +182,19 @@ async function compressRoleAvatar(file){
     if(!crop||source.width*source.height>80000000)throw new Error('图片尺寸无效或过大');
     const canvas=document.createElement('canvas'),context=canvas.getContext('2d');
     if(!context)throw new Error('当前浏览器无法处理图片');
-    for(const size of [256,192,144]){
+    let fallbackWithinLimit='';
+    for(const size of [256,192,144,128,96]){
       canvas.width=size;canvas.height=size;
       context.fillStyle='#fff';context.fillRect(0,0,size,size);
       context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';
       context.drawImage(source,left,top,crop,crop,0,0,size,size);
-      for(const quality of [.82,.72,.62,.52]){
+      for(const quality of [.84,.72,.60,.48,.36,.28]){
         const value=canvas.toDataURL('image/jpeg',quality);
-        if(value.length<=MAX_ROLE_AVATAR_DATA_URL_CHARS)return value;
+        if(value.length<=TARGET_ROLE_AVATAR_DATA_URL_CHARS)return value;
+        if(!fallbackWithinLimit&&value.length<=MAX_ROLE_AVATAR_DATA_URL_CHARS)fallbackWithinLimit=value;
       }
     }
+    if(fallbackWithinLimit)return fallbackWithinLimit;
     throw new Error('压缩后仍超过头像大小限制，请选择更简单的图片');
   }finally{source.close?.();release();}
 }

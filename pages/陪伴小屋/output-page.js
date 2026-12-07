@@ -2,7 +2,7 @@
 "use strict";
 window.CompanionOutputPage=(()=>{
   const BACKENDS={auto:"自动",online_api:"在线 API",comfyui:"ComfyUI",sd_webui:"SD WebUI"};
-  const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",minimax:"MiniMax"};
+  const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",openrouter:"OpenRouter",xai:"xAI Grok Imagine",agnes:"Agnes",sensenova:"商汤日日新",minimax:"MiniMax",doubao:"火山引擎 / 豆包",bailian:"阿里云百炼",modelscope:"魔搭社区",gemini:"Google Gemini"};
   const ALBUM_PAGE_SIZES=[24,48,60];
   const ALBUM_FILTERS=[["all","全部"],["image.generate","文生图"],["edit","改图"],["wardrobe.outfit","每日穿搭"]];
   const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["qzone","QQ空间"]];
@@ -126,7 +126,8 @@ window.CompanionOutputPage=(()=>{
     node.outputMarkup=html;node.innerHTML=html;
   }
   const field=(label,path,value,type="text",attrs="",help="")=>`<label class="output-native-field"><span>${label}</span><input type="${type}" data-output-native-field="${esc(path)}" value="${esc(value)}" ${attrs}${busy?" disabled":""}>${help?`<small class="output-native-help">${esc(help)}</small>`:""}</label>`;
-  const keyField=(path,item)=>`<div class="output-key-field">${field("API Key",path+".api_key","","password",`autocomplete="new-password" placeholder="${item.api_key_set?"已保存 · 留空保留":"粘贴服务商密钥"}"`,item.api_key_set?"输入新密钥会替换；留空会保留已保存密钥。":"如果服务商不要求鉴权，可留空。")}${item.api_key_set?`<label class="output-native-check"><input type="checkbox" data-output-native-field="${esc(path)}.clear_api_key"${item.clear_api_key?" checked":""}${busy?" disabled":""}>清除已保存密钥</label>`:""}</div>`;
+  const keyStatus=item=>item.clear_api_key?"待清除已保存密钥 · 保存后生效":String(item.api_key||"").trim()?"待保存新密钥 · 点击保存后生效":item.api_key_set?(item.api_key_hint?`已保存 · ${item.api_key_hint}`:"已保存 · 留空保留"):"未设置密钥";
+  const keyField=(path,item)=>`<div class="output-key-field">${field("API Key",path+".api_key",item.api_key||"","password",`autocomplete="new-password" placeholder="${esc(item.api_key_set?(item.api_key_hint?`已保存（${item.api_key_hint}）· 留空保留`:"已保存 · 留空保留"):"粘贴服务商密钥")}"`,item.api_key_set?`${keyStatus(item)}；输入新密钥会替换，留空会保留已保存密钥。`:`${keyStatus(item)}；如果服务商不要求鉴权，可留空。`)}${item.api_key_set?`<label class="output-native-check"><input type="checkbox" data-output-native-field="${esc(path)}.clear_api_key"${item.clear_api_key?" checked":""}${busy?" disabled":""}>清除已保存密钥</label>`:""}</div>`;
   const platformGuide=platform=>platform==="minimax"?"MiniMax 使用 /image_generation，仅支持文生图。":platform==="auto"?"自动仅按域名中的 minimax 字样识别；自建代理请手动选择协议。":"OpenAI 兼容接口使用 /images/generations；改图使用 /images/edits。";
   const actions=()=>`<div class="output-native-actions"><button type="button" class="button small primary" data-output-native-action="save"${busy||!dirty()?" disabled":""}>${busy==="save"?"保存中…":"保存图片模型配置"}</button><button type="button" class="button small" data-output-native-action="refresh"${busy?" disabled":""}>重新读取</button><span>${dirty()?"有未保存的改动":"已保存"}</span></div>`;
   function formatTime(value){
@@ -1173,7 +1174,7 @@ window.CompanionOutputPage=(()=>{
   function selector(){
     const host=root?.querySelector("[data-output-native-selector]");
     if(!host)return;
-    host.innerHTML=draft?`<div class="output-native-route-summary"><strong>文生图与改图独立路由</strong><span>每个功能的模型与优先级在「模型与连接 → 生图模型」分别设置。</span></div><label class="output-backend-enable"><input type="checkbox" data-output-native-field="enabled"${draft.enabled?" checked":""}${busy?" disabled":""}>启用 V2 生图后端</label>${!hostRegistered&&draft.enabled?`<div class="output-config-unavailable" role="status">当前 V2 工具目录尚未接入此图片提供方。<button type="button" class="button small" data-output-native-action="reconnect"${busy?" disabled":""}>重连 V2 执行器</button></div>`:""}`:`<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图模型配置…")}</span>${!product()?.role()?.model_api?`<button type="button" class="output-inline-link" data-go="manage" data-manage="host">账号与会话 ${icon("arrow-up-right")}</button>`:""}</div>`;
+    host.innerHTML=draft?`<div class="output-native-route-summary"><div><strong>文生图与改图独立路由 · 统一在「模型与连接 → 生图模型」管理</strong><span>在线模型协议、密钥、队列优先级与连通性测试集中在「模型与连接 → 生图模型」维护；此处保留总开关、NAI 联动与本地后处理。</span></div><button type="button" class="button small primary" data-go="manage" data-manage="models" data-model-tab-target="image">管理生图模型与队列 ${icon("arrow-up-right")}</button></div><label class="output-backend-enable"><input type="checkbox" data-output-native-field="enabled"${draft.enabled?" checked":""}${busy?" disabled":""}>启用 V2 生图后端<span class="output-status-chip${draft.enabled?" is-ready":""}">${draft.enabled?"已开启":"未开启"}</span></label>${!hostRegistered&&draft.enabled?`<div class="output-config-unavailable" role="status">当前 V2 工具目录尚未接入此图片提供方。<button type="button" class="button small" data-output-native-action="reconnect"${busy?" disabled":""}>重连 V2 执行器</button></div>`:""}`:`<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图模型配置…")}</span>${!product()?.role()?.model_api?`<button type="button" class="output-inline-link" data-go="manage" data-manage="host">账号与会话 ${icon("arrow-up-right")}</button>`:""}</div>`;
   }
   function naiBackend(){
     const status=naiStatus||{},labels={generate:"文生图",edit:"参考图改图"};
@@ -1188,17 +1189,31 @@ window.CompanionOutputPage=(()=>{
       return `<label class="output-native-check"><input type="checkbox" data-output-nai-operation="${operation}"${selected?" checked":""}${!draft||busy||(!supported&&!selected)?" disabled":""}>${label}${operation==="edit"&&status.available&&!supported?"（当前接入方式不支持）":""}</label>`;
     }).join("")}${multiCharChip}</div>${draft?actions():""}</section>`;
   }
+  function routeDisplayName(ref){
+    if(ref==="nai")return "NAI 生图插件";
+    if(ref==="comfyui")return "ComfyUI";
+    if(ref==="sd_webui")return "SD WebUI";
+    if(ref?.startsWith?.("online:")){
+      const ep=(draft?.endpoints||[]).find(item=>item.id===ref.slice(7));
+      return ep?endpointLabel(ep):"已删除模型";
+    }
+    return String(ref||"");
+  }
   function queue(){
     if(!draft)return `<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图后端…")}</span><button type="button" class="button small" data-output-native-action="refresh">重新读取</button></div>`;
-    return `<section class="output-capability-queue"><header class="output-capability-heading"><h2>在线图片模型</h2><span>${draft.endpoints.length} 个模型</span><div><button type="button" class="button small" data-output-native-action="add"${busy||draft.endpoints.length>=24?" disabled":""}>${icon("plus")}添加模型</button></div></header>
-      <div class="output-endpoint-guidance"><p>此处管理模型连接；实际优先级分别由模型页的文生图与改图队列控制。</p><p>「生成测试图」会真实提交一张图片生成请求，可能产生费用；图片不会发送到聊天。</p></div>
-      <div class="output-endpoint-list">${draft.endpoints.map((item,index)=>{
-        const open=expanded.has(item.id),path=`endpoints.${index}`;
-        const test=tests.get(item.id);
-        return `<article class="output-endpoint-card"><header><button type="button" class="output-endpoint-toggle" data-output-native-action="expand" data-output-endpoint="${esc(item.id)}" aria-expanded="${open}">${icon("chevron-right")}<strong>${esc(endpointLabel(item))}</strong></button><div class="output-endpoint-tools"><label class="output-native-check"><input type="checkbox" data-output-native-field="${path}.enabled"${item.enabled?" checked":""}${busy?" disabled":""}>${item.enabled?"已启用":"已停用"}</label><button type="button" class="button small" title="${test?.status==="unknown"?"核对同一次测试，不会再次提交生成请求":"真实生成一张图片，可能产生费用"}" data-output-native-action="test" data-output-endpoint="${esc(item.id)}"${busy||dirty()||!item.enabled?" disabled":""}>${busy===`test:${item.id}`?"生成中…":test?.status==="unknown"?"核对测试结果":"生成测试图"}</button><button type="button" class="output-icon-button" aria-label="删除图片模型" title="删除图片模型" data-output-native-action="remove" data-output-endpoint="${esc(item.id)}"${busy?" disabled":""}>${icon("x")}</button></div></header>
-        <div class="output-endpoint-collapse${open?" is-open":""}" data-output-endpoint-collapse><div class="output-endpoint-edit"${open?"":" inert"}><div class="output-endpoint-grid"><label class="output-native-field"><span>平台协议</span><select data-output-native-field="${path}.platform"${busy?" disabled":""}>${options(PLATFORMS,item.platform)}</select><small class="output-native-help">${platformGuide(item.platform)}</small></label>${field("图片模型 ID",path+".model",item.model,"text",'placeholder="如 image-01"',"填写服务商提供的模型标识。")}${field("宽度（像素）",path+".width",item.width,"number",'min="64" max="8192" step="64"')}${field("高度（像素）",path+".height",item.height,"number",'min="64" max="8192" step="64"')}</div><div class="output-endpoint-address">${field("API 根地址",path+".base_url",item.base_url,"url",'placeholder="https://api.example.com/v1"',"可填写服务根地址或完整生图地址；查询参数会保留，路径按所选协议补全。")}${keyField(path,item)}</div><div class="output-endpoint-extra">${field("自定义名称",path+".name",item.name,"text",'placeholder="例如：主力生图"',"留空则显示模型 ID。")}${field("超时秒数",path+".timeout_seconds",item.timeout_seconds,"number",'min="1" max="1800" step="1"',"保存后下一次生图任务生效；正在执行的任务保持原时限。")}</div></div></div>
-        ${test?`<div class="output-endpoint-result${test.status==="succeeded"?" is-ready":""}" role="status">${test.status==="succeeded"?"最近测试通过":test.status==="unknown"?"测试结果尚未确认":"测试未通过"} · ${Math.round(test.elapsed_ms||0)/1000} 秒${test.status!=="succeeded"?` · ${esc(test.error||"请核对接口配置")}`:""}</div>`:""}</article>`;
-      }).join("")||'<div class="output-endpoint-empty">尚未添加在线生图端点</div>'}</div>${actions()}</section>`;
+    const endpoints=Array.isArray(draft.endpoints)?draft.endpoints:[];
+    const genRoutes=(draft.operation_routes?.generate||[]).map(routeDisplayName);
+    const editRoutes=(draft.operation_routes?.edit||[]).map(routeDisplayName);
+    const items=endpoints.map(item=>{
+      const keyBadge=item.api_key_set?(item.api_key_hint?`密钥已保存 · ${item.api_key_hint}`:"密钥已保存"):"未设置密钥";
+      const platform=PLATFORMS[item.platform]||item.platform||"自动识别";
+      return `<li class="output-backend-overview-item"><div class="output-backend-overview-copy"><strong>${esc(endpointLabel(item))}</strong><span>${esc(platform)}${item.model?` · ${esc(item.model)}`:""} · ${esc(keyBadge)}</span></div><span class="output-status-chip${item.enabled&&draft.enabled?" is-ready":""}">${!draft.enabled?"总开关未开":item.enabled?"已启用":"已停用"}</span></li>`;
+    }).join("");
+    return `<section class="output-capability-queue output-backend-overview" data-output-backend-overview><header class="output-capability-heading"><div><h2>在线图片模型总览</h2><span>共 ${endpoints.length} 个在线端点 · 统一在「模型与连接 → 生图模型」编辑</span></div><div class="output-backend-overview-actions"><button type="button" class="button small" data-output-native-action="refresh"${busy?" disabled":""}>重新读取</button><button type="button" class="button small primary" data-go="manage" data-manage="models" data-model-tab-target="image">前往「模型与连接 → 生图模型」${icon("arrow-up-right")}</button></div></header>
+      <div class="output-endpoint-guidance"><p>为避免双入口配置冲突，在线模型的协议选择、API 地址、脱敏密钥、队列顺序与「生成测试图」已统一收口到「模型与连接 → 生图模型」。</p></div>
+      <dl class="output-backend-route-facts"><div><dt>文生图队列</dt><dd>${esc(genRoutes.length?genRoutes.join(" → "):"尚未加入模型")}</dd></div><div><dt>改图队列</dt><dd>${esc(editRoutes.length?editRoutes.join(" → "):"尚未加入模型")}</dd></div></dl>
+      ${items?`<ul class="output-backend-overview-list">${items}</ul>`:'<div class="output-endpoint-empty">尚未添加在线生图模型，点击上方按钮前往「模型与连接 → 生图模型」添加并测试。</div>'}
+      ${dirty()?actions():""}</section>`;
   }
   function upscale(){
     if(!draft)return "";

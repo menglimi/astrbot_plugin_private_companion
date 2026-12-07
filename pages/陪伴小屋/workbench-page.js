@@ -129,7 +129,7 @@ window.CompanionWorkbench = (() => {
     configuration_window_selection_required: "此设置包含按窗口或用户关系生效的内容。请先在上方选择窗口，再查看和保存。",
     configuration_window_selection_mismatch: "此设置对应的私聊与所选窗口不同。请在上方选择需要配置的私聊窗口后编辑。",
     configuration_revision_conflict: "配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_payload_too_large: "提交内容过大（角色头像上限 24 KB）。草稿已保留，请压缩图片或精简内容后再重试。",
+    configuration_payload_too_large: "提交内容过大（角色档案上限 96 KB、头像上限 24 KB，其他分区上限 32 KB）。草稿已保留，请精简内容或重新选择头像后再重试。",
     configuration_request_invalid: "配置请求未通过校验，已有草稿会保留。请重新读取后重试。",
     configuration_target_unavailable: "所选会话当前不可用，请在账号与会话中重新选择。",
     configuration_target_inactive: "所选私聊与当前配置上下文不一致，请重新选择账号与会话。",
@@ -319,7 +319,9 @@ window.CompanionWorkbench = (() => {
     code, confirmed, reason: typeof reason === "string" ? reason : "",
   });
   const REQUEST_INVALID_REASONS = {
-    "configuration request is too large": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简长文本（角色头像上限 24 KB）后再重试。",
+    "configuration request is too large": "单次提交的配置内容超出上限（角色档案 96 KB，其他分区 32 KB）。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 96 KB limit": "角色档案单次提交超过 96 KB 上限。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 32 KB limit": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简内容后再重试。",
     "unexpected configuration query": "配置查询参数格式有误，请刷新页面后重试。",
     "unknown configuration section": "当前接口不支持该配置分组，请刷新页面后重试。",
     "setup uses the confirmed administrator window": "引导向导固定编辑已确认的核心管理员窗口，请刷新向导后重试。",
@@ -1601,7 +1603,7 @@ window.CompanionWorkbench = (() => {
       + (extraAction?.label
         ? `<button type="button" class="button small" data-wb-action="restriction-secondary">${e(extraAction.label)}</button>` : "")
       + (state.stale ? `<button type="button" class="button small" data-wb-action="reconcile"${state.busy || state.loading || state.pending ? " disabled" : ""}>核对最新配置</button>` : "")
-      + (!state.status && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
+      + ((!state.status || state.bad) && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
       + `</div>`;
   }
 
@@ -1878,10 +1880,15 @@ window.CompanionWorkbench = (() => {
           throw error("plugin_route_missing");
         }
         /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
-           code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
-           confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
+           code 与 confirmed 都没有。非不确定域内码或明确 HTTP 4xx（如 413 过大、
+           400/422 校验失败）均说明服务端已明确拒绝且未写入，绝不能锁死待核对状态。 */
+        const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+        const isClient4xx = httpStatus >= 400 && httpStatus < 500;
         const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
+        if (routed && !isUncertainCode(routed)) throw error(routed, true);
+        if (isClient4xx && !isUncertainCode(problem?.code || routed)) {
+          throw error(problem?.code || (httpStatus === 413 ? "configuration_payload_too_large" : "configuration_request_invalid"), true, typeof problem?.reason === "string" ? problem.reason : "");
+        }
         throw problem;
       } finally { clearTimeout(timer); }
     }
@@ -3375,7 +3382,9 @@ window.CompanionWorkbench = (() => {
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
-        const refused = problem.confirmed || conflict
+        const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+        const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+        const refused = problem.confirmed || conflict || isClient4xx
           || (!!problemCode && !isUncertainCode(problemCode));
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
