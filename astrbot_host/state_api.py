@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from datetime import timedelta
 
@@ -22,6 +23,7 @@ PREFIX = "/astrbot_plugin_private_companion/state"
 # one snapshot. A tiny cache plus single-flight keeps concurrent page tabs and
 # background refreshes from stacking that work and holding reader connections.
 STATE_STATUS_CACHE_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 
 
 class StateWebAPI:
@@ -97,7 +99,15 @@ class StateWebAPI:
                 def execute():
                     operator = dashboard_operator(runtime, resolved_username, at=observed_at)
                     manager = StateManagement(session.application, session.profile.target)
-                    return manager.status(operator, **query)
+                    status = manager.status(operator, **query)
+                    if isinstance(status, dict) and not query.get("after_id"):
+                        try:
+                            from .capability_health import read_capability_health
+
+                            status["capability_health"] = read_capability_health(controller, session, operator)
+                        except Exception as error:
+                            logger.debug("State capability overview unavailable error_type=%s", type(error).__name__)
+                    return status
 
                 # Single-flight: a second tab waits for this computation instead
                 # of opening another minutes-long read snapshot.

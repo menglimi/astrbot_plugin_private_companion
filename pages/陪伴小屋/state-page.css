@@ -663,3 +663,48 @@ body.state-connected{min-width:320px}
   .state-board-point.tone-mood,.state-board-point.tone-busy{grid-column:auto}
   .state-extra-nav{grid-template-columns:minmax(0,1fr)}
 }
+.state-capability-panel {
+  margin-block: var(--sp-4);
+  padding: var(--sp-4);
+}
+.state-capability-panel h3 {
+  margin: 0 0 var(--sp-3);
+  font-size: var(--fs-lead);
+}
+.state-capability-panel ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: var(--sp-2);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.state-capability-item {
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+}
+.state-capability-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.state-capability-heading span {
+  color: var(--t-text-soft);
+  font-size: var(--fs-small);
+}
+.state-capability-heading [data-capability-state="ready"] {
+  color: var(--t-ok-ink);
+}
+.state-capability-heading [data-capability-state="degraded"],
+.state-capability-heading [data-capability-state="unconfigured"] {
+  color: var(--t-warn-ink);
+}
+.state-capability-item p {
+  color: var(--t-text-soft);
+  margin: var(--sp-2) 0;
+  overflow-wrap: anywhere;
+}

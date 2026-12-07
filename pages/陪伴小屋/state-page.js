@@ -767,6 +767,28 @@ window.CompanionStatePage = (() => {
     }
     finalize();
   }
+  const capabilityLinks = {
+    platform: {label:"消息平台", page:"host", action:"账号与会话"},
+    voice: {label:"语音回复", page:"models", action:"模型与连接"},
+    image: {label:"生图", page:"models", action:"模型与连接"},
+    laya: {label:"Laya 决策", page:"decision", subtab:"laya", action:"Laya 控制中心"},
+  };
+  const capabilityStates = {ready:"正常", degraded:"降级", disabled:"未启用", unconfigured:"待配置"};
+
+  function capabilityHealthMarkup(rows) {
+    if (!Array.isArray(rows)) return "";
+    const items = rows.flatMap(row => {
+      if (!row || !Object.hasOwn(capabilityLinks, row.id) || !Object.hasOwn(capabilityStates, row.state)) return [];
+      const {label, page, subtab, action} = capabilityLinks[row.id];
+      const link = row.state === "ready" ? "" : `<button type="button" class="button small" data-go="manage" data-manage="${page}" ${subtab ? `data-manage-subtab="${subtab}"` : ""} aria-label="${e(label + "设置")}">${action}</button>`;
+      return `<li data-capability="${row.id}" class="state-capability-item">
+        <div class="state-capability-heading"><strong>${label}</strong><span data-capability-state="${row.state}">${capabilityStates[row.state]}</span></div>
+        <p>${e(row.detail || "")}</p>${link}</li>`;
+    });
+    return items.length ? `<section class="state-capability-panel panel" aria-label="能力状态">
+      <h3>能力状态</h3><ul>${items.join("")}</ul></section>` : "";
+  }
+
   function render() {
     if (!root?.isConnected || !data) return;
     const status=data.status,roleTarget=target(),contactView=section==="contact",weatherView=section==="weather",patrolView=section==="patrol";
@@ -805,6 +827,7 @@ window.CompanionStatePage = (() => {
       const temporary=Array.isArray(values.conditions)&&values.conditions.length
         ?`<section class="state-conditions-inline"><h3>当前临时状态</h3><ul>${values.conditions.map(item=>`<li><strong>${e(item.kind)}</strong><span>${e(item.text)}</span><small>${item.expires_at?`记录至 ${when(item.expires_at)}`:"未设结束时间"}</small></li>`).join("")}</ul></section>`:"";
       content=`${dashboardMarkup(status)}${extraButtons(status)}
+        ${capabilityHealthMarkup(status.capability_health)}
         ${activeFeature?featurePanelMarkup(status,activeFeature,{entering:featureEntering}):""}${temporary}`;
     }
     const selectedScope=window.CompanionProduct?.selection?.();
