@@ -91,6 +91,39 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["status"], "ok", status)
         self.assertNotIn("mode", status["data"])
 
+    async def test_profile_steps_complete_only_after_saving_content_or_skipping(self):
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        self.assertEqual((await self.call("complete", {"step": "model", "skipped": False}))["status"], "ok")
+
+        self.api.progress.complete("knowledge", skipped=False)
+        state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "knowledge")
+        self.assertNotIn("knowledge", state["completed"])
+
+        sections = (
+            ("knowledge", "role_profile", "setup_profile_empty", {"name": "小伴"}),
+            ("relationships", "relationship_profile", "setup_relationship_empty", {"default_nickname": "阿晴"}),
+        )
+        for step, target, code, changes in sections:
+            with self.subTest(step=step):
+                request = {"step": step, "skipped": False}
+                empty = await self.call("complete", request)
+                self.assertEqual(empty["data"]["code"], code, empty)
+                self.assertEqual(empty["data"]["target"], target)
+                skipped = await self.call("complete", {**request, "skipped": True})
+                self.assertIn(step, skipped["data"]["skipped"])
+
+                profiles = (await self.call("profile"))["data"]
+                saved = await self.call("save_profile", {
+                    "target": target, "operation_key": "save-" + step, "changes": changes,
+                    "edit_token": profiles[target]["edit_token"],
+                })
+                self.assertEqual(saved["status"], "ok", saved)
+                completed = await self.call("complete", request)
+                self.assertIn(step, completed["data"]["completed"], completed)
+                self.assertNotIn(step, completed["data"]["skipped"])
+
     async def test_invalid_progress_diagnosis_and_confirmed_backup_reset(self):
         path = self.api.progress.path
         path.parent.mkdir(parents=True)

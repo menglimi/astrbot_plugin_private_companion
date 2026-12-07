@@ -193,6 +193,8 @@ window.CompanionSetup = (() => {
       setup_model_invalid: "请选择当前已加载的文本模型后再试。",
       setup_model_apply_failed: "模型已通过校验，但保存或初始化没有完成。请查看 AstrBot 日志并重新读取状态。",
       setup_model_required: "请先选择一个可用的插件通用模型。",
+      setup_profile_empty: "请在「角色档案」填写并保存至少一项资料，或选择「暂时跳过」。",
+      setup_relationship_empty: "请在「熟人卡」填写并保存至少一项资料，或选择「暂时跳过」。",
       setup_binding_confirmation_required: "请先确认核心管理员私聊窗口。",
       setup_steps_incomplete: "请完成或跳过前面的配置步骤，再运行主动联系测试。",
       setup_finish_failed: "完成引导检查未通过，请核对上方缺项后重试。",
