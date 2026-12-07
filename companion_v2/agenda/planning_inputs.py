@@ -6,16 +6,18 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.messages import event_from_document
 from companion_v2.conversation.date_context import FIXED_HOLIDAYS, project_local_date
-from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
+from .calendar import event_data
+from .models import Schedule
 from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
                               configured_annual_calendars, configured_weather_location,
-                              configured_weather_max_age, planning_values,
-                              resolve_planning_timezone)
+                              configured_weather_max_age, configured_weekly_schedule,
+                              planning_values, resolve_planning_timezone)
 from .weather_material import planning_weather_material
 
 
@@ -269,9 +271,10 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     from companion_v2.conversation.perception_settings import read_perception_values
     perception = read_perception_values(app, context, at, role_only=role_global)
     solar_term_port = getattr(getattr(app, "messages", None), "solar_term_port", None)
+    annual_calendars = configured_annual_calendars(settings["planning_annual_calendars"])
     calendar_context = planning_calendar_context(
         at, end, zone,
-        configured_annual_calendars(settings["planning_annual_calendars"]),
+        annual_calendars,
         holiday_enabled=perception["holiday_enabled"],
         holiday_country=perception["holiday_country"],
         automatic_solar_terms_enabled=perception["automatic_solar_terms_enabled"],
@@ -477,7 +480,68 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             if used_chars + size <= MATERIAL_CHARS:
                 material["content_authoring"] = content_authoring
                 used_chars += size
+    fixed_weekly_items = []
     if daily_at is not None:
+        weekly_schedule = configured_weekly_schedule(settings.get("planning_weekly_schedule", ""))
+        if weekly_schedule is not None:
+            resolved_day = weekly_schedule.resolve_day(
+                daily_at.date(),
+                annual_calendars=annual_calendars,
+                holiday_enabled=perception["holiday_enabled"],
+                holiday_country=perception["holiday_country"],
+            )
+            fixed_summary_items = []
+            for item in resolved_day.items:
+                start_dt = datetime.combine(daily_at.date(), item.start, zone)
+                end_dt = start_dt + timedelta(minutes=item.minutes)
+                if start_dt < at or start_dt >= end or end_dt > end:
+                    continue
+                detail = (
+                    f"地点：{item.location}；{item.detail}"
+                    if item.location and item.detail
+                    else f"地点：{item.location}" if item.location else item.detail
+                )
+                event = event_data({
+                    "kind": "role_plan",
+                    "title": item.title,
+                    "detail": detail,
+                    "schedule": json.loads(encode(Schedule(start_dt, effective_tz))),
+                    "duration_minutes": item.minutes,
+                    "presence": item.presence,
+                })
+                signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
+                if signature not in existing:
+                    fixed_weekly_items.append((event, {
+                        "mode": mode,
+                        "slot": slot,
+                        "source": "weekly_schedule",
+                        "fixed": True,
+                        "interruptibility": item.interruptibility,
+                    }))
+                fixed_summary_items.append({
+                    "title": item.title,
+                    "start": start_dt.isoformat(),
+                    "end": end_dt.isoformat(),
+                    "minutes": item.minutes,
+                    "interruptibility": item.interruptibility,
+                    **({"location": item.location} if item.location else {}),
+                })
+            fixed_material = {
+                "basis": "operator_configured_weekly_schedule",
+                "local_date": resolved_day.local_date.isoformat(),
+                "weekday": resolved_day.weekday,
+                "status": resolved_day.status,
+                "items": fixed_summary_items,
+            }
+            if resolved_day.week_number is not None:
+                fixed_material["week_number"] = resolved_day.week_number
+            if resolved_day.holiday_label is not None:
+                fixed_material["holiday_label"] = resolved_day.holiday_label
+            if resolved_day.override_reason is not None:
+                fixed_material["override_reason"] = resolved_day.override_reason
+            material["fixed_weekly_schedule"] = fixed_material
+            used_chars += len(json.dumps(fixed_material, ensure_ascii=False, separators=(",", ":")))
+
         recent_daily_plans = []
         coverage["recent_daily_plans_partial"] = inventory["recent_daily_plans_partial"]
         for start, record in inventory["recent_daily_plans"]:
@@ -492,7 +556,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         "settings": settings, "sources": tuple(sources),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
          "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
-         "replace_daily": replace_daily,
+         "replace_daily": replace_daily, "fixed_weekly_items": tuple(fixed_weekly_items),
         "occurrence": occurrence, "role_global": role_global, "material": material,
         "intervention_dialogue": intervention_dialogue,
         "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
