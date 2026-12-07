@@ -295,6 +295,38 @@ async function loaded(harnessed, view = 'expression') {
 
 const live = harnessed => harnessed.page.state.instance;
 
+test('debounce timing repair uses registered bounds and saves only through the workbench', async () => {
+  for (const scope of ['group', 'private']) {
+    const h = harness();
+    const field = name => `${scope}_debounce_${name}`;
+    const original = {[field('min_ms')]: scope === 'group' ? 18000 : 900, [field('max_ms')]: 200, [field('total_ms')]: 500};
+    const expected = {
+      [field('min_ms')]: 200, [field('max_ms')]: 500, [field('total_ms')]: scope === 'group' ? 15000 : 900,
+    };
+    h.page.mount(h.root, {view: 'decision'});
+    await drains();
+    h.requests[0].resolve(status({...original, [field('preset')]: 'custom'}));
+    await drains();
+    h.page.selectSection(scope + '_debounce');
+    assert.match(h.slots.settings.innerHTML, /最短等待（\d+ 毫秒）不能大于最长等待（200 毫秒）/);
+    assert.ok(h.slots.settings.innerHTML.includes(`data-reply-debounce-fix="${scope}"`));
+    const instance = live(h);
+    h.listeners['root:click']({target: {closest: selector => selector === '[data-reply-debounce-fix]'
+      ? {dataset: {replyDebounceFix: scope}} : null}});
+    assert.deepEqual(Object.fromEntries(Object.keys(expected).map(name => [name, instance.state.draft[name]])), expected);
+    assert.doesNotMatch(h.slots.settings.innerHTML, /按顺序修正草稿/);
+    assert.equal(instance.dirty(), true);
+    assert.equal(h.requests.length, 1);
+    const saving = instance.save(false);
+    await drains();
+    assert.deepEqual(plain(h.requests[1].body.changes), expected);
+    h.requests[1].resolve({result: {operation_id: 'debounce-fix', replayed: false},
+      status: status({...expected, [field('preset')]: 'custom'}, 'c'.repeat(64))});
+    await saving;
+    h.page.unmount();
+  }
+});
+
 test('the settings section reads and saves through the reply route family', async () => {
   const harnessed = harness();
   await loaded(harnessed);

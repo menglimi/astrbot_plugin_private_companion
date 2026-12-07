@@ -1812,6 +1812,33 @@ window.CompanionMaintenancePage = (() => {
     return Boolean(state?.systemPrompts && state.systemPromptDraft !== state.systemPromptInitial);
   }
 
+  function selectSystemPrompt(key, {focus = false} = {}) {
+    if (!state || state.systemPromptSaving || !systemPromptEntries().some(entry => entry.key === key)) return false;
+    if (key !== state.systemPromptKey) {
+      if (systemPromptDirty()) {
+        state.systemPromptMessage = "当前提示词有未保存更改，请先保存或恢复默认。";
+        state.systemPromptMessageKind = "warn";
+        render();
+        if (focus) root?.querySelector?.("[data-system-prompt-draft]")?.focus?.();
+        return false;
+      }
+      loadSystemPromptDraft(key);
+      render();
+    }
+    if (focus) {
+      const draft = root?.querySelector?.("[data-system-prompt-draft]");
+      const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
+      const reduced = motion === "off" || motion === "low"
+        || Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      root?.querySelector?.(".maint-prompt-editor")?.scrollIntoView?.({
+        behavior: reduced ? "instant" : "smooth",
+        block: "start",
+      });
+      draft?.focus?.();
+    }
+    return true;
+  }
+
   function systemPromptOperationKey() {
     const target = state?.systemPromptKey || "";
     if (!state.systemPromptOperationKey || state.systemPromptOperationKind !== target) {
@@ -5585,31 +5612,7 @@ window.CompanionMaintenancePage = (() => {
     }
     const systemPromptItem = target.closest("[data-system-prompt]");
     if (systemPromptItem && state) {
-      if (state.systemPromptSaving) return;
-      const next = systemPromptItem.dataset.systemPrompt || "";
-      const jump = Boolean(systemPromptItem.dataset.systemPreviewJump);
-      if (!next) return;
-      if (next !== state.systemPromptKey) {
-        if (systemPromptDirty()) {
-          state.systemPromptMessage = "当前提示词有未保存更改，请先保存或恢复默认。";
-          state.systemPromptMessageKind = "warn";
-          render();
-          return;
-        }
-        loadSystemPromptDraft(next);
-        render();
-      }
-      if (jump) {
-        const draft = root?.querySelector?.("[data-system-prompt-draft]");
-        const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
-        const reduced = motion === "off" || motion === "low"
-          || Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-        root?.querySelector?.(".maint-prompt-editor")?.scrollIntoView?.({
-          behavior: reduced ? "instant" : "smooth",
-          block: "start",
-        });
-        draft?.focus?.();
-      }
+      selectSystemPrompt(systemPromptItem.dataset.systemPrompt, {focus: Boolean(systemPromptItem.dataset.systemPreviewJump)});
       return;
     }
     if (target.closest("[data-system-prompt-reload]") && state) {
@@ -6105,7 +6108,7 @@ window.CompanionMaintenancePage = (() => {
     },
   ]);
 
-  return {mount, unmount, formatCurrencyAmount, setMaintenanceView};
+  return {mount, unmount, formatCurrencyAmount, setMaintenanceView, selectSystemPrompt};
 })();
 
 

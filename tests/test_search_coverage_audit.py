@@ -19,6 +19,7 @@ from starlette.requests import Request
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
 from astrbot_host.search_catalog import build_search_catalog
+from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
 from tools.audit_search_coverage import (
     run_audit,
     verify_index_html_search_script_order,
@@ -43,6 +44,11 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
+        self.assertEqual(
+            catalog["system_prompts"],
+            [{"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
+             for entry in SYSTEM_PROMPT_ENTRIES],
+        )
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertEqual(len(by_path), len(catalog["plugin_config"]))
         self.assertNotIn("performance.enabled", by_path)
@@ -180,6 +186,7 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(data["native_extensions"]), 4)
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
+        self.assertIn("reply_policy", {entry["key"] for entry in data["system_prompts"]})
 
 
 class FallbackProviderSaveTests(unittest.IsolatedAsyncioTestCase):

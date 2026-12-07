@@ -2336,6 +2336,28 @@
       }
     }
 
+    if (Array.isArray(catalog.system_prompts)) {
+      for (const prompt of catalog.system_prompts) {
+        const key = prompt?.key;
+        if (typeof key !== "string" || !/^[a-z][a-z0-9_]*$/.test(key) || !prompt.label) continue;
+        entries.push({
+          group: "system.prompts",
+          groupTitle: "系统提示词",
+          section: prompt.group || "系统提示词",
+          sectionTitle: prompt.group || "系统提示词",
+          field: key,
+          label: prompt.label,
+          help: prompt.description || "",
+          aliases: [key, `system.prompts.${key}`, `系统提示词 ${prompt.label}`],
+          location: {
+            next: "manage", tab: "maintenance", subtab: "system-prompts", root: "#maintenanceWorkspace",
+            selector: `[data-maint-view="system-prompts"]:not([hidden]) .maint-prompt-task[data-system-prompt="${key}"]`,
+            systemPromptKey: key,
+          },
+        });
+      }
+    }
+
     /* 2. _conf_schema.json visible global plugin settings (all visible keys;
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */

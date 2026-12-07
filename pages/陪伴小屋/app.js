@@ -8000,6 +8000,7 @@ function ensureWeatherAuthPanelVisible(host,weatherAuthMode){
 }
 function waitAndFocusTarget(spec,jump,attempt=0){
   if(jump!==tokenTaskSettingsJump||!spec)return;
+  if(spec.navigationTicket!==undefined&&spec.navigationTicket!==navigationIntent)return;
   const maxAttempts=spec.maxAttempts||50;
   const host=spec.root?document.querySelector(spec.root):null;
   if(!host){
@@ -8034,6 +8035,10 @@ function waitAndFocusTarget(spec,jump,attempt=0){
     try{directNode=scopeHost.querySelector(spec.selector);}catch(_){directNode=null;}
     if(!directNode&&scopeHost.matches?.(spec.selector))directNode=scopeHost;
     if(directNode){
+      if(typeof spec.selectTarget==='function'){
+        spec.selectTarget();
+        return;
+      }
       const focusResult=directNode.closest?.('[hidden]')
         ?CompanionSearchPenetrator.revealElement(directNode,{scopeHost,fieldName:spec.targetField||spec.field||'',highlight:Boolean(spec.highlight)})
         :{redirectedToParent:false};
@@ -8167,6 +8172,7 @@ async function openSearchSetting(result){
   const jump=++tokenTaskSettingsJump;
   const targetSubtab=location.modelsTab||location.subtab||(location.memoryRoute||'');
   const nav=navigate(location.next,location.tab,targetSubtab);
+  const navigationTicket=navigationIntent;
   const allowed=nav&&typeof nav.then==='function'?await nav:nav;
   if(allowed===false||jump!==tokenTaskSettingsJump)return false;
   if(location.memoryRoute&&memoryWorkspaceRoute!==location.memoryRoute){
@@ -8275,20 +8281,24 @@ async function openSearchSetting(result){
       finishModelJump();
       return;
     }
-    if(location.maintenancePreviewTab){
+    if(location.maintenancePreviewTab||location.systemPromptKey){
       const applyMaintPreview=()=>{
         if(jump!==tokenTaskSettingsJump)return;
-        window.CompanionMaintenancePage?.setSystemPromptPreviewTab?.(location.maintenancePreviewTab);
+        if(location.maintenancePreviewTab)window.CompanionMaintenancePage?.setSystemPromptPreviewTab?.(location.maintenancePreviewTab);
         waitAndFocusTarget({
           root:location.root||'#maintenanceWorkspace',
           selector:location.selector||'#maintenanceWorkspace',
           hostConfigHint:location.hostConfigHint||'',
           highlight:true,
+          ...(location.systemPromptKey?{
+            navigationTicket,
+            selectTarget:()=>window.CompanionMaintenancePage?.selectSystemPrompt?.(location.systemPromptKey,{focus:true}),
+          }:{}),
         },jump);
       };
       if(!window.CompanionMaintenancePage&&window.CompanionPanelKit?.assets?.ensureLazyGroup){
         void window.CompanionPanelKit.assets.ensureLazyGroup('maintenance').then(()=>{
-          if(jump!==tokenTaskSettingsJump)return;
+          if(jump!==tokenTaskSettingsJump||(location.systemPromptKey&&navigationTicket!==navigationIntent))return;
           mountPanelWorkspaces();
           requestAnimationFrame(applyMaintPreview);
         }).catch(()=>{});
