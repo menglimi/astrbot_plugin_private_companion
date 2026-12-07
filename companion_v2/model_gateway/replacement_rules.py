@@ -289,6 +289,12 @@ def _time_match(rule: RouteRule, at: datetime) -> bool:
     return _day_scope_match(rule, day)
 
 
+def replacement_applies_to_task(scope: str, kind: str) -> bool:
+    if scope == "all":
+        return True
+    return scope == ("conversation" if kind == "conversation.reply" else "plugin")
+
+
 def match_route(rules: tuple[RouteRule, ...] | list[RouteRule], message: str, at: datetime) -> RouteMatch | None:
     if type(message) is not str:
         raise ValueError("message must be text")

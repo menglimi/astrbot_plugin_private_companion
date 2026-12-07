@@ -28,7 +28,9 @@ from .pricing_catalog import PriceCatalogStore
 from .reply_efficiency import reply_efficiency_report
 from .refusal import canonical_refusal_terms
 from .fallbacks import fallback_ids
-from .replacement_rules import checked_rules, match_route, output_capabilities, validate_targets
+from .replacement_rules import (
+    checked_rules, match_route, output_capabilities, replacement_applies_to_task, validate_targets,
+)
 from .usage import MAIN_CHAIN_KIND, ModelUsageReport, usage_source
 from .maintenance_cache import (
     CORE_USAGE_KEYS,
@@ -521,7 +523,7 @@ class ModelManagement:
         layers = [dict(layer) for layer in PROMPT_LAYERS]
         if any(section["editable"] for section in sections):
             layers[1].update(editable=True, description="完整业务模板在下方按场景查看；表达模板可编辑，事实与协议规则固定保留。")
-        active_rule = self._evaluate_active_rule(fields, observed_at)
+        active_rule = self._evaluate_active_rule(fields, observed_at, kind=profile.kind)
         return {"kind": profile.kind, "configuration_layer": layer.value,
                 "lane": profile.lane.value, "capabilities": list(profile.capabilities),
                 "default_prompt": profile.default_prompt, "prompt_version": profile.version,
@@ -531,8 +533,11 @@ class ModelManagement:
                 "apply_mode": current.apply_mode.value, "revision": current.revision}
 
     @staticmethod
-    def _evaluate_active_rule(fields, observed_at):
+    def _evaluate_active_rule(fields, observed_at, *, kind="conversation.reply"):
         """Evaluate whether a time-window or day-scope replacement rule hits right now."""
+        scope = fields.get("replacement_scope", {}).get("value", "all")
+        if not replacement_applies_to_task(scope, kind):
+            return None
         raw_rules = fields.get("replacement_rules", {}).get("value", "[]")
         if not isinstance(raw_rules, str) or not raw_rules.strip() or raw_rules.strip() == "[]":
             return None

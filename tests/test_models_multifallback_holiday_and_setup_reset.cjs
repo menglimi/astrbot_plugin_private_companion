@@ -367,6 +367,12 @@ test('peak policy day_scope selector supports holidays_only all-day rules and li
   assert.match(root.innerHTML, /2026-10-01 · 国庆节/);
   assert.match(root.innerHTML, /data-rule-active-badge="memory\.reflect:0"/);
   assert.match(root.innerHTML, /data-rule-day-scope="memory\.reflect:0"/);
+  assert.match(root.innerHTML, /已保存来源 角色默认/);
+  root.click('[data-model-scope]', { modelScope: 'conversation' });
+  assert.match(root.innerHTML, /作用范围未包含此任务/);
+  assert.match(root.innerHTML, /草稿试算/);
+  assert.doesNotMatch(root.innerHTML, /data-rule-active-badge="memory\.reflect:0"/);
+  root.click('[data-model-scope]', { modelScope: 'all' });
 
   // Switch to peak mode, pick holidays_only + clear windows -> applies all-day holiday rule cleanly.
   root.click('[data-model-pm]', { modelPm: 'peak' });
