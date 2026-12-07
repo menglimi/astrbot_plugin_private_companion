@@ -334,6 +334,46 @@ class CoreReplyObservations:
             if isinstance(outcome, BaseException):
                 logger.info("[CompanionV2] 获授权的角色内容更新未完成 error_type=%s",
                             type(outcome).__name__)
+        if "state" in selected or "calendar" in selected:
+            from .extension_bus import extension_bus_for
+            bus = (
+                extension_bus_for(getattr(self.session, "native_context", None))
+                or extension_bus_for(getattr(getattr(self.session, "bridge", None), "context", None))
+                or extension_bus_for(app)
+            )
+            if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                role_id = str(
+                    getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+                ).strip()
+                scope_kind = (
+                    "group"
+                    if getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+                    else "private"
+                )
+                if "state" in selected:
+                    bus.emit_event_nowait("role.state_changed", {
+                        "kind": "mood",
+                        "action": "state.maintain",
+                        "source": "core_reply_observations",
+                        "mood_changed": True,
+                        "role_id": role_id,
+                        "scope_kind": scope_kind,
+                        "context_key": getattr(context, "key", ""),
+                    })
+                if "calendar" in selected:
+                    from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                    schedule_payload = await asyncio.to_thread(
+                        build_schedule_changed_payload,
+                        app,
+                        getattr(app, "runtime", None),
+                        context,
+                        now=self.session.now(),
+                        action="calendar.maintain",
+                        source="core_reply_observations",
+                        extra={"scope_kind": scope_kind},
+                    )
+                    bus.emit_event_nowait("role.state_changed", schedule_payload)
         app.notify()
 
     def _apply_deferred_feedback_sync(self, prepared, *, trailing_meta=None):

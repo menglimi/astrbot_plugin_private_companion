@@ -19,6 +19,7 @@ from companion_v2.foundation.refs import OperationRef, SourceRef, VersionRef
 from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
+from .travel_fusion import check_departure_gate, resolve_travel_cadence
 
 LOCATION_FALLBACK_DWELL_SECONDS = 180.0
 LOCATION_FALLBACK_MIN_DISPLACEMENT_M = 500.0
@@ -344,6 +345,38 @@ class RealityHostDelivery:
         if not observed.get("available") or not location.get("available"):
             return {"accepted": False, "reason": "reality_location_unavailable"}
         observed_at = application.now()
+        if not diagnostic:
+            raw_travel = observed.get("travel") if isinstance(observed.get("travel"), Mapping) else None
+            if (
+                "travel_reaction_mode" in observed
+                or "proactive_travel_mode" in observed
+                or (raw_travel is not None and ("reaction_mode" in raw_travel or "proactive_travel_mode" in raw_travel))
+            ):
+                cadence = resolve_travel_cadence(
+                    reaction_mode=(
+                        observed.get("travel_reaction_mode")
+                        if "travel_reaction_mode" in observed
+                        else (raw_travel.get("reaction_mode") if raw_travel is not None else None)
+                    ),
+                    proactive_travel_mode=(
+                        observed.get("proactive_travel_mode")
+                        if "proactive_travel_mode" in observed
+                        else (raw_travel.get("proactive_travel_mode") if raw_travel is not None else None)
+                    ),
+                )
+                if cadence == "silent":
+                    return {"accepted": False, "reason": "travel_cadence_silent"}
+            trip_plan = observed.get("trip_plan") if isinstance(observed.get("trip_plan"), Mapping) else None
+            if trip_plan is not None and trip_plan.get("departure_at") is not None:
+                dep_distance = (
+                    (raw_travel or {}).get("distance_km")
+                    if raw_travel is not None and raw_travel.get("distance_km") is not None
+                    else trip_plan.get("distance_km")
+                )
+                if dep_distance is not None:
+                    gate = check_departure_gate(observed_at, trip_plan.get("departure_at"), dep_distance)
+                    if not gate["allowed"]:
+                        return {"accepted": False, "reason": "travel_departure_gate_blocked"}
         preferences = require(application.proactive.preferences.read(context, observed_at=observed_at))
         if diagnostic:
             preferences = application.contact_schedule._diagnostic_preferences(preferences)

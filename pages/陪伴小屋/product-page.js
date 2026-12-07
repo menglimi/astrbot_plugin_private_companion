@@ -347,6 +347,7 @@ window.CompanionProduct = (() => {
   }
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
+  let extensionCards = [];
   const pendingGrowth = new Map();
   function readWebStorage(kind, key) {
     try {
@@ -539,6 +540,26 @@ window.CompanionProduct = (() => {
     // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
     setTimeout(() => veil.remove(), 1000);
   }
+  function broadcastThemeChanged(themeValue) {
+    const scheme = (themeValue === "night" || themeValue === "walnut") ? "dark" : "light";
+    const detail = {theme: themeValue, scheme};
+    try {
+      if (typeof CustomEvent === "function") {
+        window.dispatchEvent?.(new CustomEvent("companion:theme-changed", {detail}));
+      }
+    } catch (_) {}
+    const payload = {type: "companion:theme-changed", channel: "companion-extension", theme: themeValue, scheme};
+    for (const owner of workspaceFrames.keys()) {
+      try {
+        if (owner.isConnected) owner.contentWindow?.postMessage(payload, "*");
+      } catch (_) {}
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(payload, "*");
+      }
+    } catch (_) {}
+  }
   function setAppearance(name, value) {
     const spec = dimensions[name];
     if (!spec || !spec.values.includes(value) || appearance[name] === value) return appearance[name];
@@ -547,8 +568,12 @@ window.CompanionProduct = (() => {
     if (name !== "theme") applyAppearance();
     writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
-    if (name === "theme") sendWorkspace({kind:"theme",theme:value});
-    else sendWorkspace({kind:"appearance",name,value});
+    if (name === "theme") {
+      sendWorkspace({kind:"theme",theme:value});
+      broadcastThemeChanged(value);
+    } else {
+      sendWorkspace({kind:"appearance",name,value});
+    }
     return appearance[name];
   }
   function setFollowLight(on) {
@@ -1011,6 +1036,7 @@ window.CompanionProduct = (() => {
       const preferencesTask = settle(api("GET","page/display-preferences"));
       const browserPreferencesTask = settle(api("GET","page/browser-preferences"));
       const manifestTask = settle(api("GET","integration/manifest"));
+      const extensionCardsTask = settle(api("GET","page/extension-cards"));
       const directoryTask = settle(api("GET","page/targets"));
       preferencesTask.then(result => {
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
@@ -1034,6 +1060,10 @@ window.CompanionProduct = (() => {
       const manifestResult = await manifestTask;
       if (ticket !== generation) return;
       manifest = manifestResult.status === "fulfilled" ? manifestResult.value : null;
+      const cardsResult = await extensionCardsTask;
+      if (ticket !== generation) return;
+      extensionCards = cardsResult.status === "fulfilled" && Array.isArray(cardsResult.value?.cards)
+        ? cardsResult.value.cards : [];
       if (summaryTask) await summaryTask;
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
@@ -1107,6 +1137,16 @@ window.CompanionProduct = (() => {
     });
     await refreshIntegrations();
     return result;
+  }
+  async function refreshExtensionCards() {
+    try {
+      const result = await api("GET", "page/extension-cards");
+      extensionCards = Array.isArray(result?.cards) ? result.cards : [];
+    } catch (_) {
+      extensionCards = [];
+    }
+    changed({kind:"extension-cards-refresh"});
+    return extensionCards.map(item => ({...item}));
   }
   async function refreshIntegrations() {
     manifest = await api("GET", "integration/manifest");
@@ -1995,7 +2035,7 @@ window.CompanionProduct = (() => {
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
-  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
+  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,extensionCards:()=>extensionCards.map(item=>({...item})),manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,

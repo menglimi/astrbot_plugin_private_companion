@@ -542,6 +542,7 @@ class MultiHostSession:
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
                  search_port_factory=None, connection_manager=None, config_reader=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
+        self.native_context = native_context
         self.native_tool_port = native_tool_port
         self.search_port_factory = search_port_factory
         self.huawei_health = get_huawei_health_service_for_root(runtime.data_root, logger=logger)
@@ -738,6 +739,38 @@ class MultiHostSession:
             self.application, self._linked_private_context, available=self._linked_private_available)
         if hasattr(self.application, "contact_schedule"):
             self.application.contact_schedule.bind_health_source(self.huawei_health)
+            def _has_extension_proactive_providers():
+                from .extension_bus import extension_bus_for
+                bus = extension_bus_for(native_context)
+                return bool(bus is not None and bus.context_providers.has_providers())
+
+            async def _poll_extension_proactive(req_ctx, *, scope="private"):
+                from .extension_bus import extension_bus_for
+                bus = extension_bus_for(native_context)
+                if bus is None or not bus.context_providers.has_providers():
+                    return []
+                return await bus.context_providers.poll_proactive(req_ctx, scope=scope)
+
+            self.application.contact_schedule.bind_extension_proactive_poller(
+                _poll_extension_proactive,
+                has_providers=_has_extension_proactive_providers,
+            )
+
+        def _has_extension_subscribers(topic):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            return bool(bus is not None and bus.events.has_subscribers(topic))
+
+        def _emit_extension_event(topic, payload=None):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is not None and bus.events.has_subscribers(topic):
+                bus.emit_event_nowait(topic, payload)
+
+        self.application.has_extension_subscribers = _has_extension_subscribers
+        self.runtime.has_extension_subscribers = _has_extension_subscribers
+        self.application.emit_extension_event = _emit_extension_event
+        self.runtime.emit_extension_event = _emit_extension_event
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -2408,14 +2441,37 @@ class MultiHostSession:
             raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
         return captured, context
 
+    async def _emit_schedule_state_changed(self, context, *, action, extra=None):
+        emitter = getattr(self.application, "emit_extension_event", None)
+        if not callable(emitter):
+            return
+        has_subs = getattr(self.application, "has_extension_subscribers", None)
+        if callable(has_subs) and not has_subs("role.state_changed"):
+            return
+        from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+        payload = await asyncio.to_thread(
+            build_schedule_changed_payload,
+            self.application,
+            self.runtime,
+            context,
+            now=self.now(),
+            action=action,
+            source="multi_session",
+            extra=extra,
+        )
+        emitter("role.state_changed", payload)
+
     async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
             captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
             if binding is None:
                 raise TaskError("planning_role_changed", "original role binding is unavailable")
-            return await self.application.calendar_planning.run(context, binding[1], mode=mode,
+            result = await self.application.calendar_planning.run(context, binding[1], mode=mode,
                 slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            await self._emit_schedule_state_changed(context, action="calendar.plan")
+            return result
 
     async def accept_calendar_commitment(self, event, target, *, identifier, expected_revision):
         async with self._intake[target.target_id]:
@@ -2423,6 +2479,11 @@ class MultiHostSession:
             result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, context,
                 identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
             self.application.notify()
+            await self._emit_schedule_state_changed(
+                context,
+                action="calendar.commit",
+                extra={"commitment_id": str(identifier or "")},
+            )
             return result
 
     def _record_platform_names(self, event, context):
