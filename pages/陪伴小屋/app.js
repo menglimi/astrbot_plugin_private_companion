@@ -2821,7 +2821,7 @@ function renderDecisionOriginal(){
   const role=product.role?.();
   if(typeof role?.reply_api!=='string')return pageNeedsTarget('群聊参与');
   const roleSettings=configEditors('groupParticipationConfigWorkspace',['group_participation'],'群聊参与');
-  const gateSettings=configEditors('decisionGateWorkspace',['busy_gate','life'],'沉默策略 · 忙碌与休息');
+  const gateSettings=configEditors('decisionGateWorkspace',['busy_gate','group_participation','life'],'沉默策略 · 忙碌与休息');
   const target=product.target?.();
   if(target?.scope_kind!=='group'||!role.reply_api.startsWith('/astrbot_plugin_private_companion/')
     ||!role.reply_api.endsWith('/reply'))return roleSettings+gateSettings;
@@ -5186,14 +5186,60 @@ function renderConfigEditors(){
       的缺口——它连编辑器与声明都没有。主动联系页保留完整直接配置；感知页按来源
       筛选同一合同的相关分段，两个入口共用编辑器与令牌。 */
   if($('#contactPreferencesWorkspace'))configEditorMounts.push(mountConfigEditor('contactPreferencesWorkspace',['proactive.contact']));
-  if($('#replyGateConfigWorkspace'))configEditorMounts.push(mountConfigEditor('replyGateConfigWorkspace',['busy_gate','life'],{
-    busy_gate:{sectionIds:['reply','contact'],title:'忙碌时的回复与主动联系',note:'先设置私聊回复是否顺延，再设置忙碌结束后主动联系的恢复缓冲。'},
-    life:{sectionIds:['rest','backlog'],title:'休息时的回复与补看',note:'休息时段的回复判定与醒后补看集中在这里；睡眠作息仍在日记与生活页维护。'},
-  }));
-  if($('#decisionGateWorkspace'))configEditorMounts.push(mountConfigEditor('decisionGateWorkspace',['busy_gate','life'],{
-    busy_gate:{sectionIds:['reply','contact'],title:'忙碌时的回复与联系',note:'忙碌命中时只顺延回复与主动联系，不会像撤回或收尾那样直接取消。'},
-    life:{sectionIds:['rest','backlog'],title:'休息时的回复与补看',note:'休息时段按判定延后或醒来回复，并保留醒后补看。'},
-  }));
+  function mountReplyGateWorkspace(workspaceId,busyTitle){
+    const host=document.getElementById(workspaceId);
+    if(!host)return null;
+    let autoSleepEnabled=null;
+    let gateMount=null;
+    const role=product.role?.();
+    const target=product.target?.();
+    const groupParticipationEndpoint=(target?.scope_kind==='group'
+      &&typeof role?.reply_api==='string'
+      &&role.reply_api.startsWith('/astrbot_plugin_private_companion/')
+      &&role.reply_api.endsWith('/reply'))
+      ?role.reply_api+'/participation':'';
+    const busyNote='管理忙碌时的私聊回复与主动联系。群聊静默可在下方单独设置。';
+    gateMount=mountConfigEditor(workspaceId,['busy_gate','group_participation','life'],{
+      busy_gate:{
+        sectionIds:['reply','contact'],
+        title:busyTitle,
+        note:busyNote,
+        restrictionAction:{
+          code:'configuration_window_selection_mismatch',
+          label:'前往群聊睡眠静默',
+          onClick:()=>window.CompanionConfigEditors?.focusSleepMuteCard?.(document.getElementById(workspaceId)),
+        },
+      },
+      group_participation:{
+        sectionIds:['sleep_mute'],
+        title:'群聊睡眠静默',
+        note:'入睡后暂停群聊互动，醒来后自动恢复。',
+        scopeBadge:'仅作用于群聊 · 层级 安装 · 角色 · 窗口',
+        navigationLimit:0,
+        ...(groupParticipationEndpoint
+          ?{endpoint:groupParticipationEndpoint,query:null,requestSection:null,resetKey:'reset_to_inherit'}
+          :{}),
+        fieldNotes:{
+          sleep_mute_group_enabled:value=>window.CompanionConfigEditors?.sleepMuteBannerMarkup?.(value,autoSleepEnabled)||'',
+        },
+      },
+      life:{
+        sectionIds:['rest','backlog'],
+        title:'休息时的回复与补看',
+        note:'下方为私聊休息时段判定与醒后补看；睡眠作息仍在日记与生活页维护。',
+        onStatus:status=>{
+          const enabled=status?.settings?.sleep_enabled;
+          autoSleepEnabled=typeof enabled==='boolean'?enabled:null;
+          gateMount?.refreshFieldNotes?.('group_participation');
+        },
+      },
+    });
+    return gateMount;
+  }
+  const replyGateMount=mountReplyGateWorkspace('replyGateConfigWorkspace','忙碌时的回复与主动联系');
+  if(replyGateMount)configEditorMounts.push(replyGateMount);
+  const decisionGateMount=mountReplyGateWorkspace('decisionGateWorkspace','忙碌时的回复与联系');
+  if(decisionGateMount)configEditorMounts.push(decisionGateMount);
   /* QQ 空间的开关与节流（qzone 组）只挂在行动页的 QQ 空间区块里。
      挂不上时不留一个永远转圈的「正在读取设置…」——换成一句实话，
      见 qzoneConfigUnavailable。 */
@@ -6315,8 +6361,8 @@ window.CompanionIdentitySettings = {open: openIdentitySettings};
    套进配置控制台的分区卡片会把钟面压成一张卡里的图，所以它自带页头与轨道。
    挂载点在 render() 的 manage 分支里，与事实与经历同一套处理。 */
 function renderContactPage(){return `<section id="contactWorkspace" class="contact-workspace" aria-label="主动与联系工作区"></section>`
-  +`<div id="contact-gate-settings-area" hidden>${consoleSections([['开口闸门设置','先看此刻哪些条件挡住了主动联系，再集中调整忙碌与休息时的回复方式。联系节奏、契机与额度仍在上方工作台维护。',
-    configEditors('replyGateConfigWorkspace',['busy_gate','life'],'开口闸门设置'),'contact-gate-settings']])}</div>`;}
+  +`<div id="contact-gate-settings-area" hidden>${consoleSections([['开口闸门设置','先看此刻哪些条件挡住了主动联系，再集中调整忙碌、群聊睡眠静默与私聊休息时的回复方式。联系节奏、契机与额度仍在上方工作台维护。',
+    configEditors('replyGateConfigWorkspace',['busy_gate','group_participation','life'],'开口闸门设置'),'contact-gate-settings']])}</div>`;}
 /* 事实与经历。与主动与联系同一套处理：整页交给 memory-page.js
    （左侧视图轨道 + 右侧档案库，自带页头，套进配置控制台的分区卡片
    会把它压成卡里的一张图），这里只渲染挂载容器，
@@ -6948,6 +6994,7 @@ function configSearchLocation(entry){
     :{next:'life',tab:'diary',subtab:'archive',root:'#lifeConfigWorkspace',
       scopeRequirement:'private',scopeHint:'日记、梦境与生活作息为私聊专属设置；请切换到私聊窗口后编辑。'};
   if(entry.group==='group_participation'&&entry.section==='behavior')return {next:'manage',tab:'learning',subtab:'behavior',root:'#behaviorLearningConfigWorkspace'};
+  if(entry.group==='group_participation'&&entry.section==='sleep_mute')return {next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace',focusSection:'sleep_mute'};
   if(entry.group==='group_participation')return entry.section==='denoise'
     ?{next:'manage',tab:'expression',expressionModule:'expression-group',root:'#groupDenoiseWorkspace',focusSection:''}
     :entry.section==='interjection'
@@ -7816,13 +7863,14 @@ function clearSimplePrivateSearchBanner(){
 }
 function resolveHiddenFieldDependency(element,scopeHost,explicitField=''){
   const fieldName=explicitField||element?.dataset?.wbField||element?.getAttribute?.('name')||'';
-  if(!fieldName||typeof window.CompanionReplyPage?.dependencyOf!=='function')return null;
+  const lookupDep=name=>window.CompanionReplyPage?.dependencyOf?.(name)||window.CompanionConfigEditors?.dependencyOf?.(name)||null;
+  if(!fieldName||(typeof window.CompanionReplyPage?.dependencyOf!=='function'&&typeof window.CompanionConfigEditors?.dependencyOf!=='function'))return null;
   const root=scopeHost||element?.closest?.('[data-config-host], #replyWorkspace, #decisionReplyWorkspace, #contextImageWorkspace, #shellPanel')||document;
   let cursor=fieldName;
   let targetLabel='';
   let lastBlocker=null;
   for(let depth=0;depth<5;depth+=1){
-    const dep=window.CompanionReplyPage.dependencyOf(cursor);
+    const dep=lookupDep(cursor);
     if(!dep||!Array.isArray(dep.conditions)||!dep.conditions.length)break;
     if(!targetLabel)targetLabel=dep.label||fieldName;
     let foundVisible=null;
@@ -8586,6 +8634,15 @@ document.addEventListener('click',event=>{
       });
       return;
     }
+  }
+  if(el.hasAttribute('data-sleep-schedule-jump')){
+    event.preventDefault();
+    if(typeof window.CompanionSettingJump==='function'){
+      window.CompanionSettingJump({group:'life',section:'sleep',field:'sleep_enabled'});
+    }else{
+      navigate('life','diary');
+    }
+    return;
   }
   if(el.hasAttribute('data-profile-avatar-remove')){
     event.preventDefault();setProfileAvatar('');toast('头像已移除，保存角色档案后生效');return;

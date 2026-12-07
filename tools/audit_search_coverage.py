@@ -838,6 +838,8 @@ const probes = [
   { q: "群聊防抖", expectAnyField: ["group_debounce_enabled", "group_debounce_preset"] },
   { q: "群防抖", expectAnyField: ["group_debounce_enabled", "group_debounce_preset"] },
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
+  { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
+  { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);

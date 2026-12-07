@@ -134,6 +134,27 @@ async def receive_group_repeat(controller, event, target, admission, *, prepared
     session = controller.session
     participation = session.application.tools.group_participation
     settings = await asyncio.to_thread(group_participation_settings, participation.runtime, context)
+    from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
+    sleep_mute = await asyncio.to_thread(
+        group_sleep_mute_decision,
+        participation.runtime,
+        context,
+        now=controller.now(),
+        mute_enabled=settings["sleep_mute_group_enabled"],
+        allow_wake=settings["sleep_mute_group_allow_wake"],
+        mentioned=False,
+        text=clean_group_text(native.text),
+    )
+    if sleep_mute["muted"]:
+        logger.info(
+            "[CompanionV2] 角色睡眠中，群复读静默跳过 event_ref=%s source=%s",
+            native.event_id, sleep_mute.get("sleep_source") or "sleep",
+        )
+        return {
+            "action": "skip",
+            "state": "skipped",
+            "reason": sleep_mute["reason"],
+        }
     visible, used_today = await asyncio.to_thread(
         _other_speech_count, participation, context, native, settings, native.at,
     )
