@@ -318,6 +318,8 @@ class MemoryWriter:
         action = {"correct": "memory.correct", "retract": "memory.retract"}.get(item.operation, "memory.propose")
         self._validate_proposal(context, item, action)
         now, owner = self.tasks.now(), owner_key(context)
+        if item.valid_to is not None and item.valid_to <= now:
+            raise TaskError("memory_expired", "proposal is no longer current")
         target = self._head(context, item.target) if item.target else None
         if target:
             previous = codec.proposal(json.loads(target["record_json"])["proposal"])

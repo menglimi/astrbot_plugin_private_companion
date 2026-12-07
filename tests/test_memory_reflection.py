@@ -86,6 +86,32 @@ class MemoryReflectionTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             end=self.clock.now(), role_instruction="原角色人格提示").unwrap()
         self.assertEqual(next_batch["state"], "empty")
 
+    async def test_expired_short_proposal_does_not_stop_reflection_batch(self):
+        host, context, prepared = await self.setup_reflection()
+        reflection = host.application.memory_reflection
+
+        async def respond(envelope):
+            source = json.loads(next(m.payload for m in envelope.original.context.materials
+                                     if m.purpose == "reflection_source"))
+            return answered(encode({"summary": "记录短期愿望和长期偏好。", "proposals": [
+                {"item_id": "expired", "proposal": {
+                    "operation": "add", "predicate": "午饭想吃", "object": "面条",
+                    "representation": "午饭想吃面条。", "retention": "short",
+                    "valid_to": self.clock.now().isoformat(), "evidence_handles": [source["handle"]],
+                }},
+                {"item_id": "durable", "proposal": {
+                    "operation": "add", "predicate": "饮用偏好", "object": "不喝咖啡",
+                    "representation": "用户自述不喝咖啡。", "retention": "durable",
+                    "evidence_handles": [source["handle"]],
+                }},
+            ]}))
+
+        self.model_behavior = respond
+        result = (await reflection.run(context, prepared["batch_id"])).unwrap()
+        self.assertEqual(result["state"], "partial", result)
+        self.assertEqual(result["receipts"]["expired"], {"state": "rejected", "code": "memory_expired"})
+        self.assertEqual(result["receipts"]["durable"]["state"], "persisted")
+
     async def test_reflection_creates_an_anniversary_only_from_user_evidence(self):
         host, context, prepared = await self.setup_reflection()
 
