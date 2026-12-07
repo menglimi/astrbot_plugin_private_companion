@@ -373,9 +373,10 @@ def apply_prompts(arguments, action, values, *, reference_roles=(), fixed_prompt
         "selfie" if re.search(r"自拍|selfie|self.portrait", original, re.I) else "text2img")
     intent = resolve_image_subject_intent(arguments, action, values, reference_roles=reference_roles)
     fixed_mode = str(values.get("fixed_prompt_mode") or "prepend").strip()
+    partitioned = action == "image.generate" and bool(arguments.get("characters"))
     fixed_block = (
         values[kind + "_fixed_prompt"]
-        if intent["inject_fixed_prompt"] and not (fixed_prompt_guided and fixed_mode == "guide")
+        if intent["inject_fixed_prompt"] and not partitioned and not (fixed_prompt_guided and fixed_mode == "guide")
         else ""
     )
     if intent["preserve_source_style"]:

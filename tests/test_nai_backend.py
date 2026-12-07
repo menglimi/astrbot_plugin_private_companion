@@ -1,5 +1,6 @@
 """Installed NAI discovery, configuration, dispatch and artifact ownership."""
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
@@ -22,6 +23,7 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
         self.available = True
         self.api = NS(
             status=lambda: {"call_mode": self.mode, "reference_supported": self.mode in ("openai", "novelai"),
+                            "characters_supported": getattr(self, "characters_supported", False),
                             "api_profile": "starbridge", "default_model": "nai-diffusion-5-full",
                             "default_style": "custom", "default_size": "竖图",
                             "prompt_format": "nai tag模式", "reference_mode": "director",
@@ -377,3 +379,90 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
             image_values={"negative_mode": "replace", "prompt_format": "natural"},
         )
         self.assertIn("完全替换模式", replaced["properties"]["negative_prompt"]["description"])
+
+    async def test_multi_character_partitions_forward_to_nai_and_manifest_validates_bounds(self):
+        from astrbot_host.core_reply_image_prompt import (
+            core_image_tool_contract,
+            resolve_identity_reference_call,
+        )
+        from astrbot_host.native_extensions.image_native.adapter import PLUGIN_ID
+        from companion_v2.capabilities.native import parse_manifest
+        from companion_v2.conversation.media.output_settings import DEFAULTS, apply_prompts
+
+        api = ImageExtensionAPI(data_root=self.root / "ext", config_path=self.root / "ext-image.json",
+                                version="test", context=self.context)
+        self.addCleanup(api.close)
+        provider = api.companion_v2_native()
+        manifest = provider.manifest()
+        parse_manifest(manifest, plugin_id=PLUGIN_ID, version="test")
+        gen_tool = next(t for t in manifest["tools"] if t["action"] == "image.generate")
+        self.assertIn("characters", gen_tool["parameters"]["properties"])
+
+        _, non_nai = core_image_tool_contract(
+            "image.generate", "", json.loads(json.dumps(gen_tool["parameters"]))
+        )
+        self.assertNotIn("characters", non_nai["properties"])
+
+        _, nai_supported = core_image_tool_contract(
+            "image.generate",
+            "",
+            json.loads(json.dumps(gen_tool["parameters"])),
+            image_values={"nai_backend": True, "nai_characters_supported": True},
+        )
+        self.assertIn("characters", nai_supported["properties"])
+        self.assertIn("characters 数组分区描述", nai_supported["properties"]["prompt"]["description"])
+
+        applied = apply_prompts(
+            {"prompt": "1girl, 1boy, cafe", "characters": [{"prompt": "1girl, silver hair"}, {"prompt": "1boy"}]},
+            "image.generate",
+            {**DEFAULTS, "text2img_fixed_prompt": "single_role_fixed_tags"},
+        )
+        self.assertNotIn("single_role_fixed_tags", applied["prompt"])
+
+        fake_session = NS(
+            state={"_image_reference_material": {
+                "references": [{"id": "role-face", "roles": ["identity"], "usage": {"base_identity": True}}],
+            }},
+            catalog=lambda: (NS(spec=NS(action="image.generate")), NS(spec=NS(action="image.edit"))),
+        )
+        resolved_action, _ = resolve_identity_reference_call(
+            fake_session,
+            "image.generate",
+            {"prompt": "1girl, 1boy", "characters": [{"prompt": "1girl"}, {"prompt": "1boy"}]},
+        )
+        self.assertEqual(resolved_action, "image.generate")
+
+        self.assertFalse(self.backend.status()["characters_supported"])
+        unsupported = self.invocation("generate", envelope={"arguments": {
+            "characters": [{"prompt": "first character"}, {"prompt": "second character"}],
+        }})
+        with self.assertRaisesRegex(NativeImageError, "unsupported_image_characters"):
+            await self.backend.execute(unsupported, (), self.dispatch)
+        self.api.generate_for_companion.assert_not_awaited()
+        self.assertEqual(self.fences, 0)
+
+        self.characters_supported = True
+        self.assertTrue(self.backend.status()["characters_supported"])
+        await self.backend.execute(
+            self.invocation(
+                "generate",
+                envelope={
+                    "arguments": {
+                        "prompt": "1girl, 1boy, evening street",
+                        "characters": [
+                            {"prompt": "1girl, silver hair", "x": 0.3, "y": 0.5},
+                            {"prompt": "1boy, dark coat", "x": 0.7},
+                        ],
+                    }
+                },
+            ),
+            (),
+            self.dispatch,
+        )
+        self.assertEqual(
+            self.requests[-1]["characters"],
+            [
+                {"prompt": "1girl, silver hair", "x": 0.3, "y": 0.5},
+                {"prompt": "1boy, dark coat", "x": 0.7},
+            ],
+        )

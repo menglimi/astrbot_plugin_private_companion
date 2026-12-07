@@ -370,6 +370,7 @@ class CoreReplyFunctionTool(FunctionTool):
                     getattr(session.application, "native_tool_port", None))
             except Exception:
                 reference_limit = None
+        image_values = getattr(session, "_image_tool_values", None)
         description, parameters = core_image_tool_contract(offered.spec.action, offered.spec.description,
                                                           json.loads(offered.spec.parameters_json),
                                                           reference_limit=reference_limit,
@@ -1331,6 +1332,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         offered, image_values = core_image_tools(session, session.catalog())
     else:
         offered, image_values = session.catalog(), None
+    session._image_tool_values = image_values
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
             not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)):

@@ -151,7 +151,13 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     prompt_format = route.get("prompt_format", "traditional")
     is_nai = bool(route.get("nai_backend"))
     is_nai5_tag = bool(is_nai and prompt_format == "nai" and _NAI5_MODEL_RE.match(nai_model))
-    if is_nai5_tag and isinstance(properties.get("characters"), dict):
+    supports_characters = (
+        action == "image.generate" and is_nai and route.get("nai_characters_supported") is True
+        and isinstance(properties.get("characters"), dict)
+    )
+    if not supports_characters:
+        properties.pop("characters", None)
+    if is_nai5_tag and supports_characters:
         items_props = (properties["characters"].get("items") or {}).get("properties")
         if isinstance(items_props, dict) and isinstance(items_props.get("prompt"), dict):
             items_props["prompt"]["description"] = (
@@ -179,6 +185,11 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
             )
         else:
             prompt_desc = "画面描述。"
+        if supports_characters:
+            prompt_desc += (
+                "\n多人同框可用 characters 数组分区描述角色和站位。全局提示词写人数、构图、环境和光影，"
+                "角色外貌、穿搭与动作写在各自的分区。"
+            )
         if settings.get("fixed_prompt_mode") == "guide":
             fixed = fixed_prompt_guidance(action, settings)
             if fixed:
@@ -302,7 +313,11 @@ def core_image_tools(session, offered):
                 current = {"prompt_format": values["prompt_format"]}
                 if (routes and routes[0] == "nai" and nai.get("available")
                         and operation in (nai.get("operations") or ("generate", "edit"))):
-                    current.update(nai_backend=True, nai_model=str(nai.get("default_model") or "").strip())
+                    current.update(
+                        nai_backend=True,
+                        nai_model=str(nai.get("default_model") or "").strip(),
+                        nai_characters_supported=nai.get("characters_supported") is True,
+                    )
                     mode = nai.get("prompt_format")
                     if mode in {"nai", "natural"}:
                         current["prompt_format"] = mode
@@ -697,6 +712,8 @@ def resolve_identity_reference_call(session, action, arguments):
         if not identifiers or not roles:
             return action, arguments
     if action == "image.generate":
+        if working_args.get("characters"):
+            return action, working_args
         if not any(item.spec.action == "image.edit" for item in session.catalog()):
             return action, working_args
         return "image.edit", {**working_args, "reference_ids": [base],
