@@ -544,6 +544,7 @@
   }
 
   function onKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     if (!state) return;
     if (event.key === "Enter" && event.target && event.target.matches && event.target.matches("[data-ctx-search]")) {
       if (typeof event.preventDefault === "function") event.preventDefault();

@@ -5589,6 +5589,7 @@ window.CompanionModelsPage = (() => {
     }
     window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     const s = state; if (!s || !root?.isConnected) return;
     if (s.tab === "quota") {
       if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) event.preventDefault?.();

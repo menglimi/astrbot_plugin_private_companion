@@ -30,13 +30,21 @@ _PROTOCOL_GT = VOICE_PROTOCOL_GT
 REACTION_EXPRESSION_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reaction[\s._-]*expression"
 TRAILING_META_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*meta"
 CLOSING_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*closing"
+TURN_DONE_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*(?:turn[\s._-]*done|no[\s._-]*reply)"
 BOUNDARY_FLAG_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*(?:boundary|harassment)[\s._-]*flag"
 _TRAILING_META_SELF_CLOSING = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^<>]*?/\s*{_PROTOCOL_GT}"
 )
+_TRAILING_META_DONE_TRUE = re.compile(
+    rf"""(?is){_PROTOCOL_LT}\s*{TRAILING_META_TAG_NAME}\b[^<>]*\bdone\s*=\s*(?:"true"|'true'|true\b)[^<>]*?/?\s*{_PROTOCOL_GT}"""
+)
 _CLOSING_PROTOCOL_TAG = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*/?\s*{CLOSING_TAG_NAME}\b[^>]*?/?\s*{_PROTOCOL_GT}"
     rf"(?:\s*{_PROTOCOL_LT}\s*/\s*{CLOSING_TAG_NAME}\s*{_PROTOCOL_GT})?"
+)
+_TURN_DONE_PROTOCOL_TAG = re.compile(
+    rf"(?is){_PROTOCOL_LT}\s*/?\s*{TURN_DONE_TAG_NAME}\b[^>]*?/?\s*{_PROTOCOL_GT}"
+    rf"(?:\s*{_PROTOCOL_LT}\s*/\s*{TURN_DONE_TAG_NAME}\s*{_PROTOCOL_GT})?"
 )
 _BOUNDARY_FLAG_BLOCK = re.compile(
     rf"(?is){_PROTOCOL_LT}\s*{BOUNDARY_FLAG_TAG_NAME}\b(?P<attrs>[^>]*?)(?P<self_close>/?)\s*{_PROTOCOL_GT}"
@@ -717,9 +725,37 @@ def has_internal_trailing_protocol(text):
         "meta" in folded
         or ("reaction" in folded and "expression" in folded)
         or "closing" in folded
+        or "done" in folded
+        or "no_reply" in folded
+        or "noreply" in folded
         or "boundary" in folded
         or "harassment" in folded
     )
+
+
+def has_turn_done_sentinel(text):
+    """Return True when *text* carries an explicit <pc_turn_done/> / <pc_meta done="true"/> sentinel outside code spans."""
+    if type(text) is not str or not text:
+        return False
+    folded = text.casefold()
+    if "pc" not in folded:
+        return False
+    masked, _ = _mask_control_code_spans(text)
+    return (
+        _TURN_DONE_PROTOCOL_TAG.search(masked) is not None
+        or _TRAILING_META_DONE_TRUE.search(masked) is not None
+    )
+
+
+def strip_turn_done_protocol(text):
+    """Strip invisible <pc_turn_done/> / <pc_no_reply/> tags outside markdown code spans."""
+    if type(text) is not str or not text:
+        return text
+    masked, restore = _mask_control_code_spans(text)
+    if _TURN_DONE_PROTOCOL_TAG.search(masked) is None:
+        return text
+    cleaned = _TURN_DONE_PROTOCOL_TAG.sub("", masked)
+    return _restore_control_code_spans(cleaned, restore)
 
 
 def strip_closing_protocol(text):
@@ -783,6 +819,7 @@ def strip_internal_expression_protocol(text):
                                         for start, end in literals) else "", text)
     cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
     cleaned = strip_trailing_meta_protocol(cleaned)
+    cleaned = strip_turn_done_protocol(cleaned)
     return strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
 
 
@@ -799,6 +836,7 @@ _STREAM_PERSONALITY_SYNC_TAG_NAME = r"personality[\s._-]*sync"
 _STREAM_CONTROL_TAG_NAME = (
     rf"(?:{REACTION_EXPRESSION_TAG_NAME}"
     rf"|{CLOSING_TAG_NAME}"
+    rf"|{TURN_DONE_TAG_NAME}"
     rf"|{BOUNDARY_FLAG_TAG_NAME}"
     rf"|{VOICE_TAG_NAME_PATTERN}"
     rf"|{_STREAM_META_TAG_NAME}"
@@ -847,6 +885,8 @@ def _classify_stream_tag(raw_name):
         return "voice", "pc_tts", VOICE_TAG_NAME_PATTERN
     if normalized in {"pcclosing", "pccclosing"}:
         return "closing", "pc_closing", CLOSING_TAG_NAME
+    if normalized in {"pcturndone", "pccturndone", "pcnoreply", "pccnoreply"}:
+        return "closing", "pc_turn_done", TURN_DONE_TAG_NAME
     if normalized in {"pcboundaryflag", "pccboundaryflag", "pcharassmentflag", "pccharassmentflag"}:
         return "boundary_flag", "pc_boundary_flag", BOUNDARY_FLAG_TAG_NAME
     if normalized in {"pcreactionexpression", "pccreactionexpression"}:

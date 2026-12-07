@@ -548,6 +548,262 @@ class UnifiedCompanionExtensionAPI:
         snap = self.get_companion_snapshot(context=context, now=now)
         return snap.get("life_lease") is not None
 
+    @staticmethod
+    def _context_role_id(cand: Any) -> str:
+        return str(
+            getattr(getattr(getattr(cand, "role_binding", None), "role", None), "subject_id", "") or ""
+        ).strip()
+
+    def _active_private_application_context(self, user_id: str = "", role_id: str = ""):
+        cleaned_user = str(user_id or "").strip()
+        raw_role = str(role_id or "").strip()
+        cleaned_role = "" if raw_role.casefold() in ("", "default", "companion", "primary", "main") else raw_role
+        if cleaned_user:
+            try:
+                resolved = self.mobile_target_context(cleaned_user)
+            except Exception:
+                resolved = None
+            if isinstance(resolved, tuple) and len(resolved) == 3:
+                _session, application, context = resolved
+                return application, getattr(application, "runtime", None), context
+        controller = self.controller
+        session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+        application = getattr(session, "application", None) if session is not None else None
+        runtime = getattr(application, "runtime", None) or getattr(controller, "runtime", None)
+        candidates: list[Any] = []
+        if application is not None:
+            life_runtime = getattr(application, "life_runtime", None)
+            routines = getattr(life_runtime, "routines", None)
+            if isinstance(routines, dict):
+                for routine in routines.values():
+                    ctx = getattr(routine, "context", None)
+                    if (ctx is not None and not getattr(routine, "_retired", False)
+                            and not getattr(routine, "_closed", False)):
+                        candidates.append(ctx)
+            bindings = getattr(getattr(application, "state_maintenance", None), "bindings", None)
+            if isinstance(bindings, dict):
+                for entry in bindings.values():
+                    if isinstance(entry, tuple) and entry and entry[0] is not None:
+                        candidates.append(entry[0])
+        if cleaned_role:
+            matched = next((ctx for ctx in candidates if self._context_role_id(ctx) == cleaned_role), None)
+            if matched is not None:
+                return application, runtime, matched
+        context = candidates[0] if candidates else None
+        if context is None and session is not None:
+            context = getattr(getattr(session, "profile", None), "target", None)
+        return application, runtime, context
+
+    def _active_private_context(self, user_id: str = "", role_id: str = ""):
+        _application, runtime, context = self._active_private_application_context(user_id=user_id, role_id=role_id)
+        return runtime, context
+
+    @staticmethod
+    def _project_live_mood(state_doc: Any) -> dict[str, Any] | None:
+        if not isinstance(state_doc, dict):
+            return None
+        values = state_doc.get("values")
+        if not isinstance(values, dict):
+            return None
+        raw_mood = values.get("mood")
+        if raw_mood is None:
+            return None
+        updated_at = str(state_doc.get("updated_at") or "").strip() or None
+        if isinstance(raw_mood, str):
+            summary = " ".join(raw_mood.split())[:256]
+            if not summary:
+                return None
+            return {
+                "mood": "calm",
+                "mood_label": "平静",
+                "mood_summary": summary,
+                "mood_axes": None,
+                "baseline": None,
+                "intensity": None,
+                "updated_at": updated_at,
+            }
+        if not isinstance(raw_mood, dict):
+            return None
+        dynamics = state_doc.get("mood_dynamics") if isinstance(state_doc.get("mood_dynamics"), dict) else {}
+        effective = dynamics.get("effective") if isinstance(dynamics.get("effective"), dict) else {}
+
+        def _axis_val(key: str, default: int = 1) -> int:
+            raw = effective.get(key, raw_mood.get(key, default))
+            try:
+                return max(1, min(10, int(round(float(raw)))))
+            except (TypeError, ValueError):
+                return default
+
+        baseline = _axis_val("baseline", 6)
+        joy = _axis_val("joy", baseline)
+        anger = _axis_val("anger", 1)
+        sorrow = _axis_val("sorrow", 1)
+        fear = _axis_val("fear", 1)
+        summary = " ".join(str(raw_mood.get("description") or "").split())[:256]
+        intensity_raw = raw_mood.get("intensity")
+        intensity = intensity_raw if intensity_raw in ("mild", "moderate", "strong") else None
+
+        if anger >= 6 and anger >= max(sorrow, fear):
+            mood_key, mood_label, dominant_axis = ("annoyed", "烦躁", "anger")
+        elif sorrow >= 6 and sorrow >= fear:
+            mood_key, mood_label, dominant_axis = ("sad", "低落", "sadness")
+        elif fear >= 6:
+            mood_key, mood_label, dominant_axis = ("anxious", "不安", "fear")
+        elif joy >= max(7, baseline + 1):
+            mood_key, mood_label, dominant_axis = ("happy", "开心", "joy")
+        elif joy >= 5:
+            mood_key, mood_label, dominant_axis = ("warm", "舒心", "joy")
+        else:
+            mood_key, mood_label, dominant_axis = ("calm", "平静", "joy")
+
+        return {
+            "mood": mood_key,
+            "mood_label": mood_label,
+            "mood_summary": summary,
+            "mood_axes": {
+                "joy": joy,
+                "anger": anger,
+                "sadness": sorrow,
+                "sorrow": sorrow,
+                "fear": fear,
+            },
+            "dominant_axis": dominant_axis,
+            "baseline": baseline,
+            "intensity": intensity,
+            "updated_at": updated_at,
+        }
+
+    def get_companion_mood(self, user_id: str = "", role_id: str = "") -> dict[str, Any] | None:
+        """Read-only live companion mood snapshot for companion extensions."""
+        if getattr(self.controller, "_terminated", False):
+            return None
+        application, _runtime, context = self._active_private_application_context(
+            user_id=user_id, role_id=role_id,
+        )
+        role_state = getattr(application, "role_state", None) if application is not None else None
+        if role_state is None or context is None:
+            return None
+        now_fn = getattr(application, "now", None) or getattr(self.controller, "now", None)
+        at = now_fn() if callable(now_fn) else None
+        state_doc = None
+        try:
+            state_doc = role_state.read(context, at=at, injection=True)
+        except Exception:
+            try:
+                state_doc = role_state.read(context, at=at)
+            except Exception:
+                return None
+        return self._project_live_mood(state_doc)
+
+    def get_live_mood(self, user_id: str = "", role_id: str = "") -> dict[str, Any] | None:
+        return self.get_companion_mood(user_id=user_id, role_id=role_id)
+
+    @staticmethod
+    def _fallback_timezone_policy_document(runtime: Any, context: Any) -> dict[str, Any]:
+        """Derive a compatible timezone policy document when ``timezone_policy`` is absent."""
+        from zoneinfo import ZoneInfo
+
+        default_tz = "Asia/Shanghai"
+
+        def _valid_tz(value: Any) -> str | None:
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > 128:
+                return None
+            cleaned = value.strip()
+            try:
+                ZoneInfo(cleaned)
+            except Exception:
+                return None
+            return cleaned
+
+        user_tz: str | None = None
+        explicit_role_tz: str | None = None
+        if runtime is not None and context is not None:
+            try:
+                from companion_v2.proactive.configuration import (
+                    GROUP as CONTACT_GROUP,
+                    ContactConfigurationOwner,
+                    configuration_fields as contact_fields,
+                    target_for as contact_target_for,
+                )
+                c_snap = ContactConfigurationOwner(runtime).read(contact_target_for(context), contact_fields())
+                c_field = c_snap.fields.get(CONTACT_GROUP + ".quiet_timezone")
+                user_tz = _valid_tz(c_field.value if c_field is not None else None)
+            except Exception:
+                user_tz = None
+            try:
+                from companion_v2.role_work.life.configuration import (
+                    GROUP as LIFE_GROUP,
+                    LifeConfigurationOwner,
+                    configuration_fields as life_fields,
+                    target_for as life_target_for,
+                )
+                l_snap = LifeConfigurationOwner(runtime).read(life_target_for(context), life_fields())
+                for suffix in (".timezone", ".sleep_timezone"):
+                    field = l_snap.fields.get(LIFE_GROUP + suffix)
+                    cand = _valid_tz(field.value if field is not None else None)
+                    if cand and getattr(field, "source", None) is not None:
+                        explicit_role_tz = cand
+                        break
+            except Exception:
+                explicit_role_tz = None
+            if explicit_role_tz is None:
+                try:
+                    from companion_v2.role_work.state.configuration import (
+                        GROUP as STATE_GROUP,
+                        StateConfigurationOwner,
+                        configuration_fields as state_fields,
+                        target_for as state_target_for,
+                    )
+                    s_snap = StateConfigurationOwner(runtime).read(state_target_for(context), state_fields())
+                    s_field = s_snap.fields.get(STATE_GROUP + ".planning_timezone")
+                    cand = _valid_tz(s_field.value if s_field is not None else None)
+                    if cand and getattr(s_field, "source", None) is not None:
+                        explicit_role_tz = cand
+                except Exception:
+                    pass
+
+        resolved_user_tz = user_tz or default_tz
+        configured_role_tz = explicit_role_tz or resolved_user_tz
+        effective_mode = "role_city" if (explicit_role_tz and explicit_role_tz != resolved_user_tz) else "follow_user"
+        effective_role_tz = configured_role_tz if effective_mode == "role_city" else resolved_user_tz
+        return {
+            "timezone_mode": effective_mode,
+            "configured_mode": "follow_user",
+            "mode_explicit": False,
+            "user_timezone": resolved_user_tz,
+            "configured_role_timezone": configured_role_tz,
+            "effective_role_timezone": effective_role_tz,
+            "role_timezone": effective_role_tz,
+            "is_cross_timezone": effective_role_tz != resolved_user_tz,
+            "effective_timezone": effective_role_tz,
+            "planning_timezone": effective_role_tz,
+        }
+
+    def get_timezone_policy(self, user_id: str = "", role_id: str = "") -> dict[str, Any]:
+        """Expose the single-source role timezone policy to companion extensions."""
+        runtime, context = (
+            (None, None)
+            if getattr(self.controller, "_terminated", False)
+            else self._active_private_context(user_id=user_id, role_id=role_id)
+        )
+        try:
+            from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        except (ImportError, ModuleNotFoundError):
+            resolve_role_timezone_policy = None
+        if callable(resolve_role_timezone_policy):
+            try:
+                policy = resolve_role_timezone_policy(runtime, context)
+                return {"schema": "companion.timezone-policy.v1", **policy.document()}
+            except Exception:
+                pass
+        return {
+            "schema": "companion.timezone-policy.v1",
+            **self._fallback_timezone_policy_document(runtime, context),
+        }
+
+    def get_role_timezone_policy(self, user_id: str = "", role_id: str = "") -> dict[str, Any]:
+        return self.get_timezone_policy(user_id=user_id, role_id=role_id)
+
     def room_furniture_catalog(self):
         manifest = self.manifest()
         items = [{**item["furniture"],
