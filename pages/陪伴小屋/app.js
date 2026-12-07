@@ -1346,6 +1346,18 @@ function mountPanelWorkspaces(){
      <section id="contactWorkspace">，钟面永远不出现；「学习与反思」同理。
      卸的那一路同样不能少：面板是整块 innerHTML 替换的，切走时不卸载的话
      联系页那条 80ms 的涟漪推进链会继续往已经丢弃的节点上写。 */
+  const soulPresetsHost=$('#soulPresetsWorkspace');
+  guarded('灵魂预设',()=>soulPresetsHost
+    ?window.CompanionSoulPage?.mountPresets(soulPresetsHost,{onApplied:()=>{
+      void product.refreshSummary?.();
+      const host=$('#contactWorkspace');
+      if(host)window.CompanionContactPage?.mount(host);
+    }})
+    :window.CompanionSoulPage?.unmountPresets());
+  const soulProfileHost=$('#soulProfileWorkspace');
+  guarded('角色灵魂画像',()=>soulProfileHost
+    ?window.CompanionSoulPage?.mountProfile(soulProfileHost)
+    :window.CompanionSoulPage?.unmountProfile());
   const contactHost=$('#contactWorkspace');
   guarded('主动与联系',()=>contactHost
     ?window.CompanionContactPage?.mount(contactHost)
@@ -1775,6 +1787,7 @@ function registerPageGuards(){
   });
   page('core-user','核心用户关系','CompanionSelfRelationship');
   page('role-profile-draft','角色档案草稿','CompanionRoleProfileDraft');
+  page('soul-profile','角色灵魂画像','CompanionSoulPage');
   page('perception','感知配置','CompanionNativePerceptionPage');
   page('models','模型与连接','CompanionModelsPage');
   page('semantic','语义校验','CompanionSemanticPage');
@@ -4715,6 +4728,7 @@ function renderGovernanceOriginal(){
         <nav class="section-chips" aria-label="档案章节">${canonNav}<button type="button" class="section-chip" data-role-profile-organize-jump><span class="section-chip-no">✦</span>通过已有人格整理</button></nav>
         <section class="self-chapter-intro" id="selfChapterIntro" aria-live="polite">${selfChapterIntroMarkup(selfProfileSection)}</section>
         ${configEditors('roleProfileConfigWorkspace',['role_profile'],'角色稳定档案')}
+        <section id="soulProfileWorkspace" class="soul-profile-workspace" aria-label="角色灵魂画像"></section>
         <section class="self-organizer" id="selfProfileOrganizer" aria-label="通过已有人格整理">
           <div class="self-organizer-head"><h3>通过已有人格整理</h3></div>
           <div class="self-organizer-actions">${button(I('sparkles')+'<span>从当前人格整理角色档案</span>','data-role-profile-draft-open="role_profile"','small primary')}${button(I('file-input')+'<span>迁入已有设定</span>','data-role-profile-migrate-open','small')}</div>
@@ -6360,7 +6374,8 @@ window.CompanionIdentitySettings = {open: openIdentitySettings};
 /* 主动与联系。整页交给 contact-page.js：它的主体是一个钟面（一天 24 格的节律），
    套进配置控制台的分区卡片会把钟面压成一张卡里的图，所以它自带页头与轨道。
    挂载点在 render() 的 manage 分支里，与事实与经历同一套处理。 */
-function renderContactPage(){return `<section id="contactWorkspace" class="contact-workspace" aria-label="主动与联系工作区"></section>`
+function renderContactPage(){return `<section id="soulPresetsWorkspace" class="soul-presets-workspace" aria-label="开箱即活灵魂预设"></section>`
+  +`<section id="contactWorkspace" class="contact-workspace" aria-label="主动与联系工作区"></section>`
   +`<div id="contact-gate-settings-area" hidden>${consoleSections([['开口闸门设置','先看此刻哪些条件挡住了主动联系，再集中调整忙碌、群聊睡眠静默与私聊休息时的回复方式。联系节奏、契机与额度仍在上方工作台维护。',
     configEditors('replyGateConfigWorkspace',['busy_gate','group_participation','life'],'开口闸门设置'),'contact-gate-settings']])}</div>`;}
 /* 事实与经历。与主动与联系同一套处理：整页交给 memory-page.js
@@ -6824,6 +6839,7 @@ const searchIndex=[
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
   ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
   ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
+  ['角色灵魂画像','白盒调节粘人度、傲娇度、夜猫子、吐槽锋芒、语音/戳戳亲和、时代标签与零花钱称呼','sliders-horizontal','manage','governance',{subtab:'profile',aliases:['灵魂画像','白盒灵魂','粘人度','黏人度','傲娇度','吐槽锋芒','语音亲和','戳戳亲和','零花钱称呼','手动锁定']}],
   ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
   ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
   ['世界知识','世界设定、导入来源与注入上限','book-open-text','manage','governance',{subtab:'knowledge',aliases:['世界观','知识库']}],
@@ -6852,6 +6868,7 @@ const searchIndex=[
   ['Laya 决策控制中心','统一管理全部 Laya / JEV 模块开关、一键预设与内置联动门控','cpu','manage','decision',{subtab:'laya',decisionView:'laya',aliases:['Laya 控制中心','决策控制中心','控制中心','决策中心','统一配置','Laya 统一配置','Laya','JEV','laya','jev']}],
   ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
+  ['灵魂预设','一键预览并切换安静轻伴、自然日常、热恋高黏三档主动联系与生活感预设','sparkles','manage','contact',{aliases:['开箱即活','三档预设','安静轻伴','自然日常','热恋高黏','灵魂预设']}],
   ['主动检视','查看主动联系素材池、外部素材、历史主动记录与触发诊断','sparkles','manage','contact',{contactView:'materials',aliases:['素材与主动检视','外部素材','主动记录','主动素材池','内部记录']}],
   ['表达','文字风格与分段、语音朗读、表情配图、群聊降噪与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
   ['群聊降噪','控制群聊高频刷屏与无效噪音触发的去噪策略','volume-x','manage','expression',{expressionModule:'expression-group',aliases:['群消息降噪','群聊表达去噪','群聊表达']}],

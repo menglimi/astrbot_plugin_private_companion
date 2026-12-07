@@ -46,6 +46,13 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
 from companion_v2.model_gateway.models import ModelCompletion, ModelEnvelope, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
+from companion_v2.role_work.soul_profile import (
+    PersonaSoulProfile,
+    extract_soul_profile_heuristic,
+    should_decoupled_auto_voice,
+    should_decoupled_pre_poke as should_soul_profile_pre_poke,
+    soul_owner_key,
+)
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.sources.dependencies import validation_batch
@@ -414,6 +421,7 @@ class ProactiveContacts:
         self.external_memory_reader = None
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
+        self.soul_profiles = None
         self.foreground_prefix_cache = None
         self.laya_decision_resolver = None
         self.decision_provider_resolver = None
@@ -472,6 +480,23 @@ class ProactiveContacts:
         if reader is not None and not callable(reader):
             raise ValueError("external memory reader must be callable or None")
         self.external_memory_reader = reader
+
+    def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
+        """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
+        at = self.tasks.now() if self.tasks is not None else None
+        if self.soul_profiles is not None and context is not None:
+            owner_key = soul_owner_key(context=context)
+            role_ref = getattr(getattr(context, "role_binding", None), "role", None)
+            role_id = str(getattr(role_ref, "subject_id", "") or "")
+            if role_instruction is not None and str(role_instruction).strip():
+                return self.soul_profiles.resolve(
+                    owner_key, role_instruction, role_id=role_id, observed_at=at,
+                )
+            existing = self.soul_profiles.get(owner_key)
+            if existing is not None:
+                return existing
+            return extract_soul_profile_heuristic("", role_id=role_id, observed_at=at)
+        return extract_soul_profile_heuristic(role_instruction, observed_at=at)
 
     @staticmethod
     def _cache_sharing_eligible(preferences, *, purpose: str, administrator_test: bool, is_official_alert: bool) -> bool:
@@ -2861,6 +2886,15 @@ class ProactiveContacts:
                 document["emotional_spill_used"] = True
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
+                # Resolve persona soul profile before opening any read-only
+                # validation_batch snapshot or write transaction: soul_profiles.resolve()
+                # may persist a newly derived profile in its own write transaction, and
+                # read snapshots cannot promote to write transactions.
+                soul_profile = (
+                    self.soul_profile_for(job.context, job.role_instruction)
+                    if (body is not None and not job.administrator_test)
+                    else None
+                )
                 with self.runtime.transaction() as connection:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
@@ -2924,6 +2958,63 @@ class ProactiveContacts:
                             profile = analyze_persona_proactive_profile(job.role_instruction)
                             if should_decoupled_pre_poke(profile, contact_seed=contact_id, afterglow=True):
                                 poke = PokePlan(1)
+                        now_at = self.tasks.now()
+                        is_alert_origin = bool(source_origin and "official_alert_event" in source_origin)
+                        if (voice is None and body is not None and soul_profile is not None
+                                and decision_data.get("voice_intent") is not False
+                                and decision_data.get("voice_worthy") is not False
+                                and self._voice_available(job.context, preferences, now_at)
+                                and should_decoupled_auto_voice(
+                                    soul_profile,
+                                    body=body,
+                                    contact_seed=contact_id,
+                                    max_chars=preferences.values["voice_action_max_chars"],
+                                    purpose=job.intent.purpose,
+                                    is_official_alert=is_alert_origin,
+                                )):
+                            policy = job.voice_policy or VoiceReplyPolicy(position="after_text")
+                            raw_script = decision_data.get("voice_text")
+                            script_text = raw_script if isinstance(raw_script, str) else ""
+                            cleaned_body = re.sub(
+                                r"\s+", " ",
+                                strip_voice_markup(strip_internal_expression_protocol(body)),
+                            ).strip()
+                            cleaned_script = re.sub(
+                                r"\s+", " ",
+                                strip_voice_markup(strip_internal_expression_protocol(script_text)),
+                            ).strip()
+                            if policy.language in ("", "zh", "auto"):
+                                speech = cleaned_body
+                            elif cleaned_script:
+                                speech = cleaned_script
+                            elif detected_speech_language(cleaned_body) == policy.language:
+                                speech = cleaned_body
+                            else:
+                                speech = ""
+                            if speech and len(speech) <= 2000:
+                                voice = VoicePlan(
+                                    speech,
+                                    provider_id=policy.provider_for_language(
+                                        job.context.scope.kind.value,
+                                        language=detected_speech_language(speech) or None,
+                                    ),
+                                    timeout_seconds=policy.timeout_seconds,
+                                    position=policy.position,
+                                    instructions=(outfit_voice_cue.strip()[:500]
+                                                  if isinstance(outfit_voice_cue, str) else ""),
+                                )
+                        unanswered_count = int((job.interaction or {}).get("contacts_since_last_input", 0) or 0)
+                        if (poke is None and body is not None and soul_profile is not None
+                                and decision_data.get("poke_intent") is not False
+                                and self._poke_available(job.context, preferences, now_at)
+                                and should_soul_profile_pre_poke(
+                                    soul_profile,
+                                    contact_seed=contact_id,
+                                    unanswered_count=unanswered_count,
+                                    purpose=job.intent.purpose,
+                                    is_official_alert=is_alert_origin,
+                                )):
+                            poke = PokePlan(1)
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
                         if body is not None:
                             if deferred_reaction_intent is not None:

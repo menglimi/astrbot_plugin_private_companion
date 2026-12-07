@@ -46,6 +46,7 @@ from .qzone_api import QzoneWebAPI
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
+from .soul_api import SoulWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
 from .soul_sandbox_api import SoulSandboxWebAPI
 from .context_editor_api import ContextEditorWebAPI
@@ -204,6 +205,7 @@ class StagingWebAPI:
             all_routes += HostOptionsWebAPI(self.controller).routes()
             all_routes += StorageWebAPI(self.controller).routes()
             all_routes += TuningWebAPI(self.controller).routes()
+            all_routes += SoulWebAPI(self.controller).routes()
             all_routes += DeliveryAuditWebAPI(self.controller).routes()
             all_routes += SoulSandboxWebAPI(self.controller).routes()
             all_routes += ContextEditorWebAPI(self.controller).routes()

@@ -270,6 +270,7 @@ function makeSandbox() {
     "maintenance-page.js",
     "decision-page.js",
     "role-profile-transfer.js",
+    "soul-panel.js",
   ];
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
   const lazyFiles = moduleFiles.filter(f => lazyScriptSet.has(f));
@@ -840,6 +841,10 @@ const probes = [
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
   { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
   { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
+  /* White-box PersonaSoulProfile & 3-tier Soul Presets */
+  { q: "灵魂预设", expectField: "soul_presets" },
+  { q: "角色灵魂画像", expectPage: "角色灵魂画像" },
+  { q: "黏人度", expectField: "soul_profile.clinginess" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);

@@ -112,6 +112,20 @@ window.CompanionProduct = (() => {
     /* 投递状态审计账本错误码中文化。 */
     delivery_audit_request_invalid:"投递审计筛选参数无效，请重置条件后再试。",
     delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。",
+    /* 灵魂预设与角色灵魂画像错误码中文化。 */
+    soul_context_unavailable:"请先选择已初始化的私聊角色后再配置灵魂画像与预设。",
+    soul_scope_unsupported:"当前选中的是群聊专属角色，灵魂画像与主动联系预设仅对私聊角色生效。",
+    soul_target_changed:"当前角色路由已切换，为避免误写其他角色已拦截本次操作，请刷新核对。",
+    soul_profile_unavailable:"暂时读不到角色灵魂画像，请确认角色已就绪后刷新重试。",
+    soul_profile_request_invalid:"灵魂画像读取请求无效，请刷新页面后重试。",
+    soul_profile_update_invalid:"灵魂画像参数未通过校验，请核对滑块与称呼内容后再保存。",
+    soul_profile_refresh_invalid:"灵魂画像重新识别请求无效，请刷新页面后重试。",
+    soul_preset_not_found:"找不到所选的灵魂预设档位，请刷新页面后重试。",
+    soul_preset_invalid:"所选灵魂预设参数无效，原有设置未被修改。",
+    soul_preset_request_invalid:"灵魂预设读取请求无效，请刷新页面后重试。",
+    soul_preset_preview_invalid:"灵魂预设差异预览请求无效，请刷新页面后重试。",
+    soul_preset_apply_invalid:"灵魂预设应用请求无效，原有设置未被修改。",
+    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。",
     /* 灵性提示词对比沙盒错误码中文化。 */
     soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
     soul_sandbox_history_unavailable:"请从插件已管理的窗口里选择一条对话。",
