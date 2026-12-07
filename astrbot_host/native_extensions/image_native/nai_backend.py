@@ -7,9 +7,10 @@ import logging
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Mapping
 
 from .owner import checked
-from .types import BackendResult, NativeImageError, inspect_image
+from .types import BackendResult, NativeImageError, inspect_image, normalize_characters
 
 logger = logging.getLogger(__name__)
 PLUGIN_NAME = "astrbot_plugin_nai_image"
@@ -49,7 +50,7 @@ class NAIImageBackend:
                   "call_mode": "", "api_profile": "", "default_model": "",
                   "default_style": "", "default_size": "", "prompt_format": "",
                   "artist_slot_name": "", "reference_mode": "",
-                  "characters_supported": False, "operations": []}
+                  "characters_supported": False, "supports_multi_char": False, "operations": []}
         try:
             metadata = self._metadata()
             if metadata is None:
@@ -80,6 +81,16 @@ class NAIImageBackend:
                 if (available and call_mode in ("openai", "novelai")
                         and status.get("reference_supported") is True):
                     operations.append("edit")
+            supports_multi_char = bool(
+                available
+                and "generate" in operations
+                and (
+                    capability.get("supports_multi_char") is True
+                    or capability.get("characters_supported") is True
+                    or status.get("supports_multi_char") is True
+                    or status.get("characters_supported") is True
+                )
+            )
             result.update(available=available, reason=str(capability.get("reason", ""))[:80],
                           call_mode=call_mode,
                           api_profile=str(status.get("api_profile", ""))[:40],
@@ -90,10 +101,12 @@ class NAIImageBackend:
                                          else "natural" if status.get("prompt_format") else ""),
                           artist_slot_name=str(status.get("artist_slot_name", ""))[:80],
                           reference_mode=str(status.get("reference_mode", ""))[:40],
-                          characters_supported=("generate" in operations and status.get("characters_supported") is True),
+                          characters_supported=supports_multi_char,
+                          supports_multi_char=supports_multi_char,
                           operations=operations)
         except Exception:
-            result.update(available=False, reason="nai_status_unavailable", operations=[])
+            result.update(available=False, reason="nai_status_unavailable",
+                          characters_supported=False, supports_multi_char=False, operations=[])
         return result
 
     @property
@@ -111,7 +124,9 @@ class NAIImageBackend:
         status = self.status()
         if api is None or invocation.operation not in status["operations"]:
             raise NativeImageError("nai_plugin_unavailable", unconfirmed=False)
-        if invocation.parameters.keys() - {"width", "height", "aspect_ratio", "denoising_strength"}:
+        if invocation.parameters.keys() - {"width", "height", "aspect_ratio", "denoising_strength", "characters"}:
+            raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
+        if "characters" in invocation.parameters and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
         prepared = invocation.envelope.get("nai_prompt") or {}
         prompt = self._sanitize_nai_prompt(prepared.get("positive", invocation.prompt))
@@ -140,22 +155,24 @@ class NAIImageBackend:
         if type(allow_fallback_references) is not bool:
             allow_fallback_references = subject_mode == "character"
         characters_payload = []
-        raw_characters = arguments.get("characters") if (
-            invocation.operation == "generate" and isinstance(arguments, dict)
-        ) else None
-        if isinstance(raw_characters, list) and raw_characters:
-            if not status["characters_supported"]:
-                raise NativeImageError("unsupported_image_characters", unconfirmed=False)
-            for entry in raw_characters:
-                char_prompt = self._sanitize_nai_prompt(str(entry.get("prompt") or "").strip())
-                if not char_prompt:
-                    raise NativeImageError("invalid_image_arguments", unconfirmed=False)
-                item = {"prompt": char_prompt}
-                for axis in ("x", "y"):
-                    val = entry.get(axis)
-                    if type(val) in (int, float):
-                        item[axis] = float(val)
-                characters_payload.append(item)
+        raw_characters = invocation.parameters.get("characters")
+        if raw_characters is None and invocation.operation == "generate" and isinstance(arguments, Mapping):
+            raw_characters = arguments.get("characters")
+        if raw_characters is not None:
+            normalized_characters = normalize_characters(raw_characters, allow_tuple=True)
+            if normalized_characters:
+                if not status["characters_supported"]:
+                    raise NativeImageError("unsupported_image_characters", unconfirmed=False)
+                for entry in normalized_characters:
+                    clean_cap = self._sanitize_nai_prompt(entry["prompt"])
+                    clean_cap = clean_cap.strip() if isinstance(clean_cap, str) else ""
+                    if not clean_cap:
+                        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+                    characters_payload.append({
+                        "prompt": clean_cap,
+                        "x": entry["x"],
+                        "y": entry["y"],
+                    })
         request = {"prompt_text": prompt, "negative": negative,
                    "negative_mode": negative_mode,
                    "workflow_kind": invocation.operation,

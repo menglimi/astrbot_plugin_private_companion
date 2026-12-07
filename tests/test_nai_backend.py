@@ -433,6 +433,7 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolved_action, "image.generate")
 
         self.assertFalse(self.backend.status()["characters_supported"])
+        self.assertFalse(self.backend.status()["supports_multi_char"])
         unsupported = self.invocation("generate", envelope={"arguments": {
             "characters": [{"prompt": "first character"}, {"prompt": "second character"}],
         }})
@@ -443,6 +444,7 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
 
         self.characters_supported = True
         self.assertTrue(self.backend.status()["characters_supported"])
+        self.assertTrue(self.backend.status()["supports_multi_char"])
         await self.backend.execute(
             self.invocation(
                 "generate",
@@ -463,6 +465,6 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
             self.requests[-1]["characters"],
             [
                 {"prompt": "1girl, silver hair", "x": 0.3, "y": 0.5},
-                {"prompt": "1boy, dark coat", "x": 0.7},
+                {"prompt": "1boy, dark coat", "x": 0.7, "y": 0.5},
             ],
         )

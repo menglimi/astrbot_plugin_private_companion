@@ -316,7 +316,10 @@ def core_image_tools(session, offered):
                     current.update(
                         nai_backend=True,
                         nai_model=str(nai.get("default_model") or "").strip(),
-                        nai_characters_supported=nai.get("characters_supported") is True,
+                        nai_characters_supported=(
+                            nai.get("characters_supported") is True
+                            or nai.get("supports_multi_char") is True
+                        ),
                     )
                     mode = nai.get("prompt_format")
                     if mode in {"nai", "natural"}:
@@ -712,8 +715,12 @@ def resolve_identity_reference_call(session, action, arguments):
         if not identifiers or not roles:
             return action, arguments
     if action == "image.generate":
-        if working_args.get("characters"):
-            return action, working_args
+        if "characters" in working_args:
+            raw_characters = working_args["characters"]
+            if type(raw_characters) is list and not raw_characters:
+                working_args = {k: v for k, v in working_args.items() if k != "characters"}
+            else:
+                return action, working_args
         if not any(item.spec.action == "image.edit" for item in session.catalog()):
             return action, working_args
         return "image.edit", {**working_args, "reference_ids": [base],

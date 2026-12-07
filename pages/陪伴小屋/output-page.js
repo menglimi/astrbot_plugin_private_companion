@@ -1180,11 +1180,13 @@ window.CompanionOutputPage=(()=>{
     const service=status.call_mode==="openai"?(status.api_profile==="starbridge"?"星桥（Almoon）":"OpenAI 兼容接口"):"nai.sta1n.cn 直连";
     const reason=!naiStatus?(busy?"正在检测 NAI 插件…":"NAI 状态暂不可读，请重新检测"):!status.installed?"未安装 NAI 生图插件":!status.available?({nai_plugin_disabled:"NAI 插件已停用，请先在插件管理中启用",nai_plugin_incompatible:"NAI 插件版本不支持陪伴联动，请先更新"})[status.reason]||"NAI 尚未就绪，请检查插件的陪伴联动开关与接口配置":"已就绪";
     const format=status.prompt_format==="nai"?"NAI 英文标签":status.prompt_format==="natural"?"英文自然语言":"跟随 NAI 插件";
+    const multiCharReady=Boolean(status.available&&(status.supports_multi_char===true||status.characters_supported===true));
+    const multiCharChip=status.installed?`<span class="output-status-chip${multiCharReady?" is-ready":""}" data-output-nai-multi-char="${multiCharReady?"ready":"unavailable"}">${multiCharReady?"多角色分槽：已就绪（V4.5/V5 官方协议）":"多角色分槽：未就绪（仅官方协议 V4.5/V5 可用）"}</span>`:"";
     const fields=[["接入服务",service],["生图模型",status.default_model||"跟随 NAI 插件"],["画风",status.artist_slot_name||"跟随 NAI 插件当前画风"],["默认尺寸",status.default_size||"跟随 NAI 插件"],["提示词格式",format],["参考图模式",status.call_mode==="direct"?"当前接入方式不支持":({vibe:"氛围参考（不固定人物身份）",img2img:"图生图",director:"精准参考"})[status.reference_mode]||"跟随 NAI 插件"]];
     return `<section class="output-capability-card output-nai-backend" data-output-nai><header class="output-capability-heading"><h2>NAI 后端</h2><span role="status">${esc(reason)}</span><button type="button" class="output-icon-button${busy==="read"?" is-refreshing":""}" data-output-native-action="refresh" title="重新检测 NAI 插件" aria-label="重新检测 NAI 插件" aria-busy="${busy==="read"?"true":"false"}"${busy?" disabled":""}>${icon("refresh-cw")}</button></header><div class="output-endpoint-guidance"><p>模型、画师串（画风槽位）、尺寸、采样参数和默认负面提示词均沿用「NAI 生图插件」的配置；地址与密钥也由 NAI 插件管理。</p><p>人物和服装按陪伴当前角色与本次要求绘制，不套用 NAI 的固定角色模板；不叠加下方的画面风格。提示词格式跟随 NAI 的「陪伴直连提示词模式」。</p></div>${status.installed?`<dl class="output-nai-defaults">${fields.map(([label,value])=>`<div class="output-native-field"><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>`:""}<div class="output-nai-operations">${Object.entries(labels).map(([operation,label])=>{
       const selected=draft?.operation_routes?.[operation]?.includes("nai"),supported=status.operations?.includes(operation);
       return `<label class="output-native-check"><input type="checkbox" data-output-nai-operation="${operation}"${selected?" checked":""}${!draft||busy||(!supported&&!selected)?" disabled":""}>${label}${operation==="edit"&&status.available&&!supported?"（当前接入方式不支持）":""}</label>`;
-    }).join("")}</div>${draft?actions():""}</section>`;
+    }).join("")}${multiCharChip}</div>${draft?actions():""}</section>`;
   }
   function queue(){
     if(!draft)return `<div class="output-config-unavailable" role="status"><span>${esc(notice||"正在读取生图后端…")}</span><button type="button" class="button small" data-output-native-action="refresh">重新读取</button></div>`;
@@ -1304,6 +1306,57 @@ window.CompanionOutputPage=(()=>{
     for(const sub of (item?.submissions||[]))collect(sub?.warnings);
     return messages;
   }
+  const NAI_PREVIEW_MAX_CHARS=6,NAI_PREVIEW_TIP_MAX=140,NAI_PREVIEW_LEGEND_MAX=96;
+  function clampUnitCoord(value){
+    if(typeof value==="boolean"||value===""||value==null)return 0.5;
+    const num=Number(value);
+    return Number.isFinite(num)?Math.min(1,Math.max(0,num)):0.5;
+  }
+  function truncatePreviewText(text,limit){
+    const clean=String(text||"").replace(/\s+/g," ").trim();
+    return clean.length>limit?clean.slice(0,limit-1)+"…":clean;
+  }
+  function captureCharacters(item){
+    if(!item||typeof item!=="object")return [];
+    const candidates=[];
+    if(Array.isArray(item.submissions)){
+      for(let i=item.submissions.length-1;i>=0;i--){
+        const sub=item.submissions[i];
+        candidates.push(sub?.prompts?.characters,sub?.request?.characters,sub?.parameters?.characters,sub?.characters);
+      }
+    }
+    candidates.push(item.characters,item.request?.characters,item.parameters?.characters);
+    const raw=candidates.find(list=>Array.isArray(list)&&list.length>0);
+    if(!raw)return [];
+    const slots=[];
+    for(const entry of raw){
+      if(!entry||typeof entry!=="object"||Array.isArray(entry))continue;
+      const center=Array.isArray(entry.centers)?entry.centers[0]:entry.center;
+      const caption=(typeof entry.prompt==="string"&&entry.prompt.trim())
+        ||(typeof entry.char_caption==="string"&&entry.char_caption.trim())
+        ||(typeof entry.caption==="string"&&entry.caption.trim())||"";
+      slots.push({index:slots.length+1,x:clampUnitCoord(entry.x??center?.x),y:clampUnitCoord(entry.y??center?.y),caption});
+      if(slots.length>=NAI_PREVIEW_MAX_CHARS)break;
+    }
+    return slots;
+  }
+  function renderNaiCharacterStage(item){
+    const chars=captureCharacters(item);
+    if(!chars.length)return "";
+    const pins=chars.map(c=>{
+      const xPct=String(Number((c.x*100).toFixed(2))),yPct=String(Number((c.y*100).toFixed(2)));
+      const xStr=c.x.toFixed(2),yStr=c.y.toFixed(2);
+      const tip=truncatePreviewText(c.caption,NAI_PREVIEW_TIP_MAX)||"未填写角色描述";
+      const title=`角色 #${c.index} (${xStr}, ${yStr})：${tip}`;
+      const edge=`${c.x<=0.24?" is-left":c.x>=0.76?" is-right":""}${c.y<=0.26?" is-top":""}`;
+      return `<span class="output-nai-stage-pin${edge}" tabindex="0" data-nai-char-index="${c.index}" data-nai-char-x="${xStr}" data-nai-char-y="${yStr}" style="left:${xPct}%;top:${yPct}%" title="${esc(title)}" aria-label="${esc(title)}"><span class="output-nai-stage-dot" aria-hidden="true">${c.index}</span><span class="output-nai-stage-tip" role="tooltip"><strong>#${c.index} (${xStr}, ${yStr})</strong><span>${esc(tip)}</span></span></span>`;
+    }).join("");
+    const legend=chars.map(c=>{
+      const summary=truncatePreviewText(c.caption,NAI_PREVIEW_LEGEND_MAX)||"未填写角色描述";
+      return `<li><span class="output-nai-stage-badge" aria-hidden="true">${c.index}</span><span class="output-nai-stage-coord">(${c.x.toFixed(2)}, ${c.y.toFixed(2)})</span><span class="output-nai-stage-caption">${esc(summary)}</span></li>`;
+    }).join("");
+    return `<section class="output-nai-stage-card" data-output-nai-character-stage aria-label="NAI 多角色 5×5 站位微预览"><header class="output-nai-stage-head"><strong>多角色站位微预览（5×5）</strong><span>${chars.length} 位角色 · 悬停或聚焦编号查看描述</span></header><div class="output-nai-stage-body"><div class="output-nai-stage-canvas" role="group" aria-label="5×5 归一化构图画布"><svg class="output-nai-stage-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path d="M20 0V100M40 0V100M60 0V100M80 0V100M0 20H100M0 40H100M0 60H100M0 80H100"/></svg>${pins}</div><ol class="output-nai-stage-legend">${legend}</ol></div></section>`;
+  }
   function renderPromptCaptures(){
     const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
     const items=promptCaptures?.items||[];
@@ -1315,7 +1368,7 @@ window.CompanionOutputPage=(()=>{
       ${previewWarnings.length?`<div class="output-config-unavailable" data-output-nai-weight-preview-warnings role="status">${previewWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
       <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
       <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交${item.warning_count?` · ${item.warning_count} 条诊断提示`:""}</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
-      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
+      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${renderNaiCharacterStage(promptCaptureDetail)}${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
   }
   async function loadPromptCaptures(){
     if(promptCaptureBusy||!product()?.role()?.model_api)return;
