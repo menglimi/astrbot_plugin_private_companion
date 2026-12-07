@@ -12,8 +12,11 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import unittest
+from unittest.mock import AsyncMock, patch
 
-from companion_v2.host.tick_budget import TickScheduler, TickUnit
+from companion_v2.execution.models import TaskError
+from companion_v2.host.tick_budget import StagedOffload, TickScheduler, TickUnit
+from companion_v2.storage.runtime import StorageWriterBusyError
 from tests.test_host_application import HostFixture
 
 
@@ -111,19 +114,92 @@ class TickSchedulerTests(unittest.IsolatedAsyncioTestCase):
             await scheduler.advance()
         self.assertEqual(ran, list(names))
 
-    async def test_a_failing_unit_stops_the_slice_and_propagates(self):
+    async def test_a_failing_unit_cools_down_while_other_units_keep_running(self):
         ran = []
+        clock = SteppingClock(0)
+        attempts = 0
 
         def explode():
-            raise RuntimeError("unit failed")
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("unit failed")
+            return "recovered"
 
         scheduler = TickScheduler((TickUnit("first", recorder(ran)("first")),
                                    TickUnit("boom", explode),
-                                   TickUnit("never", recorder(ran)("never"))),
-                                  budget_seconds=10.0)
-        with self.assertRaises(RuntimeError):
+                                   TickUnit("last", recorder(ran)("last"))),
+                                  budget_seconds=10.0, clock=clock)
+        with self.assertLogs("companion_v2.host.tick_budget", "ERROR"):
+            first = await scheduler.advance()
+        self.assertTrue(first.completed)
+        self.assertEqual(first.results["boom"]["isolated_error"], "RuntimeError")
+        self.assertEqual(ran, ["first", "last"])
+        second = await scheduler.advance()
+        self.assertEqual(second.ran, ("first", "last"))
+        self.assertEqual(attempts, 1)
+        clock.now += 5.0
+        self.assertEqual((await scheduler.advance()).results["boom"], "recovered")
+
+    async def test_startup_isolates_a_failed_stage_scan_or_apply(self):
+        for phase in ("stage", "scan", "apply"):
+            with self.subTest(phase=phase):
+                ran, cleaned = [], []
+
+                def fail_if(target):
+                    if phase == target:
+                        raise ValueError("invalid unit")
+
+                def broken_stage():
+                    fail_if("stage")
+                    return StagedOffload(
+                        "offload", scan=lambda: fail_if("scan"),
+                        apply=lambda _: fail_if("apply"), cleanup=lambda: cleaned.append("broken"),
+                    )
+
+                units = (
+                    TickUnit("first", lambda: None, stage=lambda: StagedOffload(
+                        "offload", scan=lambda: "first", apply=ran.append)),
+                    TickUnit("broken", lambda: None, stage=broken_stage),
+                    TickUnit("last", recorder(ran)("last")),
+                )
+                scheduler = TickScheduler(units, budget_seconds=10.0)
+                with self.assertLogs("companion_v2.host.tick_budget", "ERROR"):
+                    report = await scheduler.advance()
+                self.assertTrue(report.completed)
+                self.assertEqual(ran, ["first", "last"])
+                self.assertEqual(report.results["broken"]["isolated_error"], "ValueError")
+                self.assertEqual(cleaned, [] if phase == "stage" else ["broken"])
+
+    async def test_startup_scan_fencing_discards_scanned_work_and_propagates(self):
+        applied, cleaned = [], []
+
+        def fenced():
+            raise TaskError("supervisor_fenced", "new host took ownership")
+
+        scheduler = TickScheduler((
+            TickUnit("first", lambda: None, stage=lambda: StagedOffload(
+                "offload", scan=lambda: 1, apply=applied.append, cleanup=lambda: cleaned.append("first"))),
+            TickUnit("fenced", lambda: None, stage=lambda: StagedOffload(
+                "offload", scan=fenced, cleanup=lambda: cleaned.append("fenced"))),
+        ), budget_seconds=10.0)
+        with self.assertRaisesRegex(TaskError, "new host took ownership"):
             await scheduler.advance()
-        self.assertEqual(ran, ["first"])
+        self.assertEqual(applied, [])
+        self.assertEqual(cleaned, ["first", "fenced"])
+
+    async def test_startup_write_contention_retries_the_failed_unit(self):
+        def busy(_):
+            raise StorageWriterBusyError("database writer is busy")
+
+        scheduler = TickScheduler((
+            TickUnit("writer", lambda: None, stage=lambda: StagedOffload("offload", scan=lambda: 1, apply=busy)),
+            TickUnit("last", lambda: "last"),
+        ), budget_seconds=10.0)
+        result = await scheduler.advance()
+        self.assertFalse(result.completed)
+        self.assertEqual(scheduler.cursor, 0)
+        self.assertEqual(result.results["writer"]["deferred"], "sqlite_operational_error")
 
     def test_a_rotation_needs_named_unique_units_and_a_positive_budget(self):
         with self.assertRaises(ValueError):
@@ -136,6 +212,40 @@ class TickSchedulerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DrivePassBudgetTests(HostFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_driver_recovers_without_closing_intake(self):
+        host = self.host()
+        app = host.application
+        app.DRIVER_RESTART_DELAYS_SECONDS = (0,)
+        drive_once = AsyncMock(side_effect=[RuntimeError("temporary driver error"), None])
+        with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "WARNING"):
+            await self.start(host)
+            await asyncio.wait_for(app._driver, timeout=3)
+        self.assertEqual(drive_once.await_count, 2)
+        self.assertEqual(app.state, "running")
+
+    async def test_fenced_driver_stops_without_restarting(self):
+        host = self.host()
+        app = host.application
+        drive_once = AsyncMock(side_effect=TaskError("supervisor_fenced", "another host took over"))
+        with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "ERROR"):
+            await self.start(host)
+            await asyncio.wait_for(app._driver, timeout=3)
+        self.assertEqual(drive_once.await_count, 1)
+        self.assertEqual(app.state, "faulted")
+        self.assertEqual(app.failure_code, "supervisor_fenced")
+
+    async def test_driver_closes_intake_after_repeated_failures(self):
+        host = self.host()
+        app = host.application
+        app.DRIVER_RESTART_DELAYS_SECONDS = (0,)
+        drive_once = AsyncMock(side_effect=RuntimeError("persistent driver error"))
+        with patch.object(app, "_drive_once", drive_once), self.assertLogs("companion_v2.host.application", "WARNING"):
+            await self.start(host)
+            await asyncio.wait_for(app._driver, timeout=3)
+        self.assertEqual(drive_once.await_count, 2)
+        self.assertEqual(app.state, "faulted")
+        self.assertEqual(app.failure_code, "host_dispatch_failed")
+
     async def test_a_transient_sqlite_lock_is_deferred_instead_of_killing_the_host(self):
         attempts = []
 

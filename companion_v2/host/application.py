@@ -74,7 +74,7 @@ from companion_v2.execution.waiting import BackgroundTaskQueue
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
-from companion_v2.foundation.worker_reaping import reap_done_workers
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
 from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.model_gateway.budget import BudgetLedger, configuration_fields as budget_configuration_fields
@@ -240,6 +240,8 @@ class CompanionApplication:
     TELEMETRY_RETENTION_VACUUM_PAGES = 512
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
+    DRIVER_RESTART_DELAYS_SECONDS = (2.0, 5.0, 15.0, 60.0, 300.0)
+    DRIVER_RESTART_WINDOW_SECONDS = 600.0
     _RECONCILE_CONTACT_WINDOW = timedelta(hours=24)
     _RECONCILE_WATERMARK_KEY = "reconcile.contact_reactions.watermark.v1"
     _LIVE_DELIVERY_MAX_AGE = timedelta(hours=2)
@@ -1847,124 +1849,147 @@ class CompanionApplication:
         return wait_seconds, 0, 0, False
 
     async def _drive(self):
-        try:
-            loop = asyncio.get_running_loop()
-            self._next_contact_delivery_check = 0.0
+        loop = asyncio.get_running_loop()
+        restarts = []
+        while self.state == "running":
+            try:
+                if restarts:
+                    require(await self._run_in_thread(self.tasks.check_generation))
+                await self._drive_once()
+                return
+            except Exception as error:
+                if self.state != "running":
+                    return
+                now = loop.time()
+                restarts = [at for at in restarts if now - at < self.DRIVER_RESTART_WINDOW_SECONDS]
+                if is_supervisor_fencing_error(error) or len(restarts) >= len(self.DRIVER_RESTART_DELAYS_SECONDS):
+                    self._fault_driver(error)
+                    return
+                delay = self.DRIVER_RESTART_DELAYS_SECONDS[len(restarts)]
+                restarts.append(now)
+                logger.warning(
+                    "[CompanionV2] 后台循环异常，准备恢复 error_type=%s attempt=%d retry_seconds=%.1f",
+                    type(error).__name__, len(restarts), delay,
+                )
+                await asyncio.sleep(delay)
+
+    async def _drive_once(self):
+        loop = asyncio.get_running_loop()
+        if self._maintenance is None:
             self._maintenance = self._maintenance_rotation(loop)
-            next_contact_schedule_check = 0.0
-            next_wal_checkpoint = loop.time()
-            next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
-            next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-            overflow_streak = 0
-            spin_streak = 0
-            while self.state == "running":
-                self._wake.clear()
-                try:
-                    await self._advance_foreground()
-                    # Receipt notifications first release completed delivery workers
-                    # and admit due parts. Planners run below, after send work starts.
-                    # The whole maintenance rotation is one bounded slice: the units and
-                    # their order are unchanged, but a pass that runs long leaves the
-                    # rest for the next one instead of holding the loop (see
-                    # ``companion_v2.host.tick_budget``). Every deadline below is read
-                    # from durable state, so it can be computed even when the unit that
-                    # would refresh that state was deferred.
-                    maintenance = await self._maintenance.advance()
-                    excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                    deadline = await self._run_in_thread(
-                        self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
+        next_contact_schedule_check = 0.0
+        next_wal_checkpoint = loop.time()
+        next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
+        next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+        overflow_streak = 0
+        spin_streak = 0
+        while self.state == "running":
+            self._wake.clear()
+            try:
+                await self._advance_foreground()
+                # Receipt notifications first release completed delivery workers
+                # and admit due parts. Planners run below, after send work starts.
+                # The whole maintenance rotation is one bounded slice: the units and
+                # their order are unchanged, but a pass that runs long leaves the
+                # rest for the next one instead of holding the loop (see
+                # ``companion_v2.host.tick_budget``). Every deadline below is read
+                # from durable state, so it can be computed even when the unit that
+                # would refresh that state was deferred.
+                maintenance = await self._maintenance.advance()
+                excluded = tuple(work.batch_id for work, _ in self._workers.values())
+                deadline = await self._run_in_thread(
+                    self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
+                )
+                await asyncio.sleep(0)
+                if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
+                    await self.contact_schedule.advance_async()
+                    next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
+                await asyncio.sleep(0)
+                if loop.time() >= next_wal_checkpoint:
+                    checkpoint = getattr(self.runtime, "checkpoint_passive", None)
+                    config_store = getattr(self.runtime, "configuration_store", None)
+                    has_config_checkpoint = (
+                        config_store is not None
+                        and config_store is not self.runtime
+                        and callable(getattr(config_store, "checkpoint_passive", None))
                     )
-                    await asyncio.sleep(0)
-                    if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
-                        await self.contact_schedule.advance_async()
-                        next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
-                    await asyncio.sleep(0)
-                    if loop.time() >= next_wal_checkpoint:
-                        checkpoint = getattr(self.runtime, "checkpoint_passive", None)
-                        config_store = getattr(self.runtime, "configuration_store", None)
-                        has_config_checkpoint = (
-                            config_store is not None
-                            and config_store is not self.runtime
-                            and callable(getattr(config_store, "checkpoint_passive", None))
+                    worker = self._wal_checkpoint_worker
+                    if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
+                        worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
+                                                     name="companion:sqlite-wal-checkpoint")
+                        worker.add_done_callback(self._report_wal_checkpoint)
+                        self._wal_checkpoint_worker = worker
+                    next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
+                if loop.time() >= next_telemetry_retention:
+                    retention_worker = self._telemetry_retention_worker
+                    if retention_worker is None or retention_worker.done():
+                        retention_worker = asyncio.create_task(
+                            asyncio.to_thread(self._run_periodic_telemetry_retention),
+                            name="companion:sqlite-telemetry-retention",
                         )
-                        worker = self._wal_checkpoint_worker
-                        if (callable(checkpoint) or has_config_checkpoint) and (worker is None or worker.done()):
-                            worker = asyncio.create_task(asyncio.to_thread(self._checkpoint_wal_stores),
-                                                         name="companion:sqlite-wal-checkpoint")
-                            worker.add_done_callback(self._report_wal_checkpoint)
-                            self._wal_checkpoint_worker = worker
-                        next_wal_checkpoint = loop.time() + self.WAL_CHECKPOINT_INTERVAL_SECONDS
-                    if loop.time() >= next_telemetry_retention:
-                        retention_worker = self._telemetry_retention_worker
-                        if retention_worker is None or retention_worker.done():
-                            retention_worker = asyncio.create_task(
-                                asyncio.to_thread(self._run_periodic_telemetry_retention),
-                                name="companion:sqlite-telemetry-retention",
-                            )
-                            retention_worker.add_done_callback(self._report_telemetry_retention)
-                            self._telemetry_retention_worker = retention_worker
-                        next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
-                    if loop.time() >= next_budget_reclaim:
-                        # Maintenance, not a request path: a superseded or shutting-down
-                        # controller simply leaves reclamation to the next startup.
-                        await self._reclaim_expired_reservations()
-                        next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-                    delivery_deadline = await self._run_in_thread(self.background.next_wake)
-                    if delivery_deadline is not None:
-                        deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
-                    timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
-                        maintenance=maintenance,
-                        deadline=deadline,
-                        now=self.now(),
-                        overflow_streak=overflow_streak,
-                        spin_streak=spin_streak,
-                    )
-                    if timeout == 0:
-                        await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
-                        continue
-                    if force_yield and self._wake.is_set():
-                        # Even if workers keep calling notify() during sustained budget
-                        # overflow, yield a real timer slice so HTTP/WebUI handlers run.
-                        await asyncio.sleep(min(timeout, float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)))
-                        continue
-                    try:
-                        await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-                    except asyncio.TimeoutError:
-                        pass
-                except StorageReaderBusyError:
-                    await asyncio.sleep(0.25)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            self.state = "faulted"
-            self._record_failure(error, "host_dispatch_failed")
-            # A failed coordinator closes intake and fences its live wrappers. It never retries effects.
-            for _, worker in self._workers.values():
-                worker.cancel()
-            self.journal_schedule.cancel_running()
-            self.memory_schedule.cancel_running()
-            self.journal_triggers.cancel_running()
-            self.life_runtime.cancel_running()
-            self.state_maintenance.cancel_running()
-            self.calendar_planning.cancel_running()
-            self.daily_outfit.cancel_running()
-            self.qzone_life_images.cancel_running()
-            self.growth_progress.cancel_running()
-            self.self_review.cancel_running()
-            self.expression_style.cancel_running()
-            self.image_review_service.cancel_running()
-            self.screen_interpretation.cancel_running()
-            self.screen_peek.cancel_running()
-            self.phone_actions.cancel_running()
-            self.memory.activity.close()
-            if self.memory.game is not None:
-                self.memory.game.close()
-            if self.presence is not None:
-                self.presence.cancel_running()
-            self.background.cancel()
-            self.proactive.cancel_running()
-            self.contact_schedule.cancel_running()
-            self.provider_registry.close()
+                        retention_worker.add_done_callback(self._report_telemetry_retention)
+                        self._telemetry_retention_worker = retention_worker
+                    next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INTERVAL_SECONDS
+                if loop.time() >= next_budget_reclaim:
+                    # Maintenance, not a request path: a superseded or shutting-down
+                    # controller simply leaves reclamation to the next startup.
+                    await self._reclaim_expired_reservations()
+                    next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+                delivery_deadline = await self._run_in_thread(self.background.next_wake)
+                if delivery_deadline is not None:
+                    deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
+                timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
+                    maintenance=maintenance,
+                    deadline=deadline,
+                    now=self.now(),
+                    overflow_streak=overflow_streak,
+                    spin_streak=spin_streak,
+                )
+                if timeout == 0:
+                    await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
+                    continue
+                if force_yield and self._wake.is_set():
+                    # Even if workers keep calling notify() during sustained budget
+                    # overflow, yield a real timer slice so HTTP/WebUI handlers run.
+                    await asyncio.sleep(min(timeout, float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)))
+                    continue
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    pass
+            except StorageReaderBusyError:
+                await asyncio.sleep(0.25)
+
+    def _fault_driver(self, error):
+        self.state = "faulted"
+        self._record_failure(error, "host_dispatch_failed")
+        # A failed coordinator closes intake and fences its live wrappers. It never retries effects.
+        for _, worker in self._workers.values():
+            worker.cancel()
+        self.journal_schedule.cancel_running()
+        self.memory_schedule.cancel_running()
+        self.journal_triggers.cancel_running()
+        self.life_runtime.cancel_running()
+        self.state_maintenance.cancel_running()
+        self.calendar_planning.cancel_running()
+        self.daily_outfit.cancel_running()
+        self.qzone_life_images.cancel_running()
+        self.growth_progress.cancel_running()
+        self.self_review.cancel_running()
+        self.expression_style.cancel_running()
+        self.image_review_service.cancel_running()
+        self.screen_interpretation.cancel_running()
+        self.screen_peek.cancel_running()
+        self.phone_actions.cancel_running()
+        self.memory.activity.close()
+        if self.memory.game is not None:
+            self.memory.game.close()
+        if self.presence is not None:
+            self.presence.cancel_running()
+        self.background.cancel()
+        self.proactive.cancel_running()
+        self.contact_schedule.cancel_running()
+        self.provider_registry.close()
 
     @property
     def active_handles(self):

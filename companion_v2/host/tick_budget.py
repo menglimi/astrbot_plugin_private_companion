@@ -24,12 +24,14 @@ import sqlite3
 import time
 from typing import Callable
 
-from companion_v2.storage.runtime import StorageReaderBusyError
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error
+from companion_v2.storage.runtime import StorageReaderBusyError, StorageWriterBusyError
 
 
 logger = logging.getLogger(__name__)
 SLOW_UNIT_WARNING_SECONDS = 0.5
 SLOW_UNIT_LOG_INTERVAL_SECONDS = 300.0
+_STORAGE_BUSY_ERRORS = (sqlite3.OperationalError, StorageReaderBusyError, StorageWriterBusyError)
 
 
 @dataclass(frozen=True)
@@ -96,6 +98,7 @@ class TickScheduler:
         self._rotated = False
         self._slow_log_at: dict[str, float] = {}
         self._slow_suppressed: dict[str, int] = {}
+        self._failures: dict[str, tuple[int, float]] = {}
 
     @property
     def cursor(self) -> int:
@@ -107,6 +110,115 @@ class TickScheduler:
     def names(self) -> tuple[str, ...]:
         return tuple(unit.name for unit in self._units)
 
+    def _cooling_down(self, unit: TickUnit) -> bool:
+        failure = self._failures.get(unit.name)
+        return failure is not None and self._clock() < failure[1]
+
+    def _record_failure(self, unit, error, results) -> bool:
+        if is_supervisor_fencing_error(error):
+            raise error
+        if isinstance(error, _STORAGE_BUSY_ERRORS):
+            # Retry the same position on the next slice.
+            results[unit.name] = {"deferred": "sqlite_operational_error", "message": str(error)[:200]}
+            return False
+        count = self._failures.get(unit.name, (0, 0.0))[0] + 1
+        backoff = min(300.0, 5.0 * 3 ** min(count - 1, 4))
+        self._failures[unit.name] = (count, self._clock() + backoff)
+        results[unit.name] = {"isolated_error": type(error).__name__, "consecutive_failures": count}
+        logger.error(
+            "[CompanionV2] 维护单元异常已隔离 unit=%s error_type=%s consecutive_failures=%d retry_seconds=%.0f",
+            unit.name, type(error).__name__, count, backoff,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+        return True
+
+    @staticmethod
+    def _cleanup_batch(batch, *, interrupted_by=None):
+        failure = None
+        for _, plan in batch:
+            if plan.cleanup is None:
+                continue
+            try:
+                plan.cleanup()
+            except Exception as error:
+                if failure is None or is_supervisor_fencing_error(error):
+                    failure = error
+        if failure is not None:
+            if interrupted_by is not None:
+                logger.error(
+                    "[CompanionV2] 维护单元清理失败 error_type=%s", type(failure).__name__,
+                    exc_info=(type(failure), failure, failure.__traceback__),
+                )
+                if (not isinstance(interrupted_by, Exception)
+                        or is_supervisor_fencing_error(interrupted_by)):
+                    return
+            raise failure
+
+    def _stage_startup_batch(self):
+        batch: list[tuple[TickUnit, StagedOffload]] = []
+        try:
+            for candidate in self._units[self._cursor:]:
+                if candidate.stage is None or self._cooling_down(candidate):
+                    break
+                try:
+                    plan = candidate.stage()
+                except Exception as error:
+                    if is_supervisor_fencing_error(error):
+                        raise
+                    return batch, error
+                if plan is None:
+                    break
+                if plan.barrier_before and batch:
+                    self._cleanup_batch(((candidate, plan),))
+                    break
+                batch.append((candidate, plan))
+                if plan.barrier_after:
+                    break
+        except BaseException as error:
+            self._cleanup_batch(batch, interrupted_by=error)
+            raise
+        return batch, None
+
+    async def _run_startup_batch(self, batch, ran, results):
+        def scan():
+            values = []
+            for _, plan in batch:
+                try:
+                    values.append(plan.value if plan.kind == "skip" else plan.scan())
+                except Exception as error:
+                    if is_supervisor_fencing_error(error):
+                        raise
+                    return values, error
+            return values, None
+
+        completed = 0
+        try:
+            if any(plan.kind == "offload" for _, plan in batch):
+                values, failure = await asyncio.to_thread(scan)
+            else:
+                values, failure = scan()
+            for (unit, plan), value in zip(batch, values):
+                try:
+                    if plan.kind != "skip" and plan.apply is not None:
+                        value = plan.apply(value)
+                        if inspect.isawaitable(value):
+                            value = await value
+                except Exception as error:
+                    if is_supervisor_fencing_error(error):
+                        raise
+                    failure = error
+                    break
+                self._failures.pop(unit.name, None)
+                results[unit.name] = value
+                ran.append(unit.name)
+                self._cursor += 1
+                completed += 1
+        except BaseException as error:
+            self._cleanup_batch(batch[completed:], interrupted_by=error)
+            raise
+        self._cleanup_batch(batch[completed:])
+        return failure
+
     async def advance(self) -> TickReport:
         """Run units from the cursor until the slice is spent, then report.
 
@@ -117,87 +229,24 @@ class TickScheduler:
         started = self._clock()
         ran: list[str] = []
         results: dict[str, object] = {}
-        while True:
+        while self._cursor < len(self._units):
             if ran and self._rotated and self._clock() - started >= self._budget_seconds:
                 return TickReport(False, tuple(ran), results)
             unit = self._units[self._cursor]
+            if self._cooling_down(unit):
+                self._cursor += 1
+                continue
             if not self._rotated and unit.stage is not None:
-                batch: list[tuple[TickUnit, StagedOffload]] = []
-                probe = self._cursor
-                try:
-                    while probe < len(self._units):
-                        candidate = self._units[probe]
-                        if candidate.stage is None:
-                            break
-                        plan = candidate.stage()
-                        if plan is None:
-                            break
-                        if plan.barrier_before and batch:
-                            if plan.cleanup is not None:
-                                plan.cleanup()
-                            break
-                        batch.append((candidate, plan))
-                        probe += 1
-                        if plan.barrier_after:
-                            break
-                except BaseException:
-                    for _, b_plan in batch:
-                        if b_plan.cleanup is not None:
-                            b_plan.cleanup()
-                    raise
-                if batch:
-                    applied: set[int] = set()
-                    try:
-                        if any(plan.kind == "offload" for _, plan in batch):
-                            def _run_staged_batch():
-                                done_items = []
-                                op_err = None
-                                for idx, (b_unit, b_plan) in enumerate(batch):
-                                    if b_plan.kind == "skip":
-                                        done_items.append((idx, b_unit, b_plan, b_plan.value))
-                                        continue
-                                    try:
-                                        scanned = b_plan.scan()
-                                    except (sqlite3.OperationalError, StorageReaderBusyError) as error:
-                                        op_err = (idx, b_unit, error)
-                                        break
-                                    done_items.append((idx, b_unit, b_plan, scanned))
-                                return done_items, op_err
-
-                            done_items, op_err = await asyncio.to_thread(_run_staged_batch)
-                        else:
-                            done_items = [
-                                (idx, b_unit, b_plan, b_plan.value)
-                                for idx, (b_unit, b_plan) in enumerate(batch)
-                            ]
-                            op_err = None
-
-                        for idx, b_unit, b_plan, scanned in done_items:
-                            if b_plan.kind == "skip":
-                                value = scanned
-                            else:
-                                value = b_plan.apply(scanned) if b_plan.apply is not None else scanned
-                                if inspect.isawaitable(value):
-                                    value = await value
-                            applied.add(idx)
-                            results[b_unit.name] = value
-                            ran.append(b_unit.name)
-                            self._cursor += 1
-                    finally:
-                        for idx, (_, b_plan) in enumerate(batch):
-                            if idx not in applied and b_plan.cleanup is not None:
-                                b_plan.cleanup()
-                    if op_err is not None:
-                        _idx, fail_unit, error = op_err
-                        results[fail_unit.name] = {
-                            "deferred": "sqlite_operational_error",
-                            "message": str(error)[:200],
-                        }
-                        return TickReport(False, tuple(ran), results)
-                    if self._cursor >= len(self._units):
-                        self._cursor = 0
-                        self._rotated = True
-                        return TickReport(True, tuple(ran), results)
+                batch, stage_error = self._stage_startup_batch()
+                if batch or stage_error is not None:
+                    failure = await self._run_startup_batch(batch, ran, results) if batch else None
+                    failure = failure if failure is not None else stage_error
+                    if failure is not None:
+                        failed_unit = self._units[self._cursor]
+                        if not self._record_failure(failed_unit, failure, results):
+                            return TickReport(False, tuple(ran), results)
+                        ran.append(failed_unit.name)
+                        self._cursor += 1
                     continue
             unit_started = time.monotonic()
             awaited = False
@@ -211,15 +260,10 @@ class TickScheduler:
                         results[unit.name] = await result
                     else:
                         results[unit.name] = result
-            except (sqlite3.OperationalError, StorageReaderBusyError) as error:
-                # A transient SQLite lock must not terminate the whole host
-                # loop. Keep the cursor on this unit so the next slice retries
-                # it; the rest of the rotation is deferred, not lost.
-                results[unit.name] = {
-                    "deferred": "sqlite_operational_error",
-                    "message": str(error)[:200],
-                }
-                return TickReport(False, tuple(ran), results)
+                self._failures.pop(unit.name, None)
+            except Exception as error:
+                if not self._record_failure(unit, error, results):
+                    return TickReport(False, tuple(ran), results)
             finally:
                 unit_finished = time.monotonic()
                 elapsed = unit_finished - unit_started
@@ -245,14 +289,13 @@ class TickScheduler:
                         self._slow_suppressed[unit.name] = self._slow_suppressed.get(unit.name, 0) + 1
             ran.append(unit.name)
             self._cursor += 1
-            if self._cursor >= len(self._units):
-                self._cursor = 0
-                self._rotated = True
-                return TickReport(True, tuple(ran), results)
             # The same yield the drive loop already made between components: it
             # lets intake, cancellation and other routes run inside one slice.
             # On the unbounded first rotation, offloaded batches already yield
             # via ``asyncio.to_thread``; skipping extra yields between fast
             # synchronous units keeps paired startup observations atomic.
-            if self._rotated:
+            if self._rotated and self._cursor < len(self._units):
                 await asyncio.sleep(0)
+        self._cursor = 0
+        self._rotated = True
+        return TickReport(True, tuple(ran), results)

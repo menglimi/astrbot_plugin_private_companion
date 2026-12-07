@@ -112,6 +112,58 @@ class StateBoardAndOffloadTests(StateFixture, unittest.IsolatedAsyncioTestCase):
                 await self.start(host)
         return host, app, context, manager
 
+    async def test_corrupt_schedule_context_does_not_abort_the_rest_of_the_scan(self):
+        _, app, context, _ = await self._ready_state(automatic=False)
+        maintenance = app.state_maintenance
+        schedule_key = role_schedule_key(context)
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO role_state_schedules
+                   (context_key, context_json, settings_json, next_at, revision, enabled, result_json)
+                   SELECT ?, ?, settings_json, ?, revision, enabled, NULL
+                   FROM role_state_schedules WHERE context_key = ?""",
+                ("broken-context", "{broken", stamp(NOW - timedelta(days=1)), schedule_key),
+            )
+        with patch.object(maintenance, "_current_role_binding", wraps=maintenance._current_role_binding) as binding:
+            for offloaded in (False, True):
+                with self.subTest(offloaded=offloaded):
+                    maintenance._preflight_checks.pop("broken-context", None)
+                    if offloaded:
+                        await advance_state_maintenance_async(maintenance)
+                    else:
+                        maintenance.advance()
+                    self.assertTrue(any(call.args[0].key == context.key for call in binding.call_args_list))
+                    binding.reset_mock()
+                    row = self.runtime.read_one(
+                        "SELECT result_json FROM role_state_schedules WHERE context_key = ?", ("broken-context",),
+                    )
+                    self.assertEqual(json.loads(row["result_json"])["code"], "state_schedule_context_invalid")
+
+    async def test_state_worker_deadline_cancels_and_records_a_retry(self):
+        _, app, context, _ = await self._ready_state(automatic=False)
+        maintenance = app.state_maintenance
+        row = self.runtime.read_one(
+            "SELECT * FROM role_state_schedules WHERE context_key = ?", (role_schedule_key(context),),
+        )
+        stopped = asyncio.Event()
+
+        async def stalled(*_args, **_kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        with (patch.object(maintenance, "run", new=stalled),
+              patch("companion_v2.role_work.state.maintenance.STATE_WORKER_TIMEOUT_SECONDS", 0.02)):
+            maintenance._launch_cycle(context, "原角色人格提示", row, (row["next_at"], None), None)
+            await asyncio.wait_for(stopped.wait(), timeout=2)
+            await asyncio.gather(maintenance.workers[context.key], return_exceptions=True)
+        with self.assertLogs("companion_v2.role_work.state.maintenance", "ERROR"):
+            updates = maintenance.collect_reaped_workers()
+        self.assertFalse(maintenance.workers)
+        self.assertEqual(maintenance.results[context.key]["code"], "state_worker_timeout")
+        self.assertTrue(updates[0][2])
+
     async def test_early_periodic_round_preserves_review_and_near_round_coalesces(self):
         _, app, context, manager = await self._ready_state(automatic=False, maintenance_minutes=59)
         service = app.state_maintenance
