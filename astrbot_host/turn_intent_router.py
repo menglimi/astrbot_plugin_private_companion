@@ -385,21 +385,112 @@ async def prepare_turn_intent_bundle(
             _mark_outcome("ok")
             return existing
 
-    if service is None and client is None and application is not None and context is not None:
-        resolver = getattr(application, "laya_decision_resolver", None)
-        if callable(resolver):
-            try:
-                service = resolver(context)
-            except Exception as error:
-                logger.debug("[CompanionV2] Laya 意图路由解析降级 error_type=%s", type(error).__name__)
-                _mark_outcome("bundle_failed", type(error).__name__)
-                return None
+    def _collect_turn_bundle_inputs_sync():
+        nonlocal service
+        runtime = getattr(application, "runtime", None) if application is not None else None
+        read_snapshot = getattr(runtime, "read_snapshot", None)
 
-    allowed, store_values, skip_reason = _should_run_bundle(service, client, enabled=enabled)
-    if not allowed:
-        logger.debug("[CompanionV2] Laya 单次意图包跳过 reason=%s", skip_reason)
-        _mark_outcome(skip_reason, skip_reason)
-        return None
+        def _collect():
+            local_service = service
+            if local_service is None and client is None and application is not None and context is not None:
+                resolver = getattr(application, "laya_decision_resolver", None)
+                if callable(resolver):
+                    try:
+                        local_service = resolver(context)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] Laya 意图路由解析降级 error_type=%s", type(error).__name__)
+                        return (
+                            None, False, None, "resolver_error", type(error).__name__,
+                            None, None, False, False, False, False, (),
+                        )
+            allowed_val, store_vals, reason_val = _should_run_bundle(local_service, client, enabled=enabled)
+            if not allowed_val:
+                return (
+                    local_service, False, store_vals, reason_val, reason_val,
+                    None, None, False, False, False, False, (),
+                )
+
+            if event is not None and application is not None and (captured is not None or isinstance(prepared, Mapping)):
+                synth_prepared = dict(prepared) if isinstance(prepared, Mapping) else {}
+                synth_prepared.setdefault("channel", scope_kind)
+                synth_prepared.setdefault("context", context)
+                if captured is not None:
+                    synth_prepared.setdefault("native_input", captured)
+                synth_prepared.setdefault("text", user_text)
+                if group_admission is not None:
+                    synth_prepared.setdefault("group_admission", dict(group_admission))
+                if group_trigger is not None:
+                    synth_prepared.setdefault("group_trigger", dict(group_trigger))
+                try:
+                    facts_val = core_decision_facts(event, synth_prepared, application, at=now)
+                except Exception:
+                    facts_val = {"scope_kind": scope_kind, "message_kind": "text", "user_text": user_text[:4000]}
+            else:
+                facts_val = {
+                    "scope_kind": scope_kind,
+                    "message_kind": "text",
+                    "user_text": user_text[:4000],
+                    "has_image": bool(getattr(captured, "images", ())),
+                    "has_audio": bool(getattr(captured, "audios", ())),
+                    "has_video": bool(getattr(captured, "videos", ())),
+                }
+            if _bundle_skip_reason(facts_val) is not None:
+                return (
+                    local_service, False, store_vals, "rule_skipped", "rule_skipped",
+                    facts_val, None, False, False, False, False, (),
+                )
+
+            caps_val = (
+                active_capabilities
+                if active_capabilities is not None
+                else _detect_active_capabilities(
+                    application=application, context=context, voice_policy=voice_policy, event=event
+                )
+            )
+            rest_busy_val = (
+                bool(rest_or_busy_active)
+                if rest_or_busy_active is not None
+                else _detect_rest_or_busy_active(application, context, at=now)
+            )
+            prior_closing_val = (
+                bool(prior_closing_active)
+                if prior_closing_active is not None
+                else _detect_prior_closing_active(application, context, at=now)
+            )
+            recent_sticker_val = (
+                bool(has_recent_sticker)
+                if has_recent_sticker is not None
+                else _detect_has_recent_sticker(application, context, at=now)
+            )
+            narrow_style_val = (
+                bool(narrow_style_rules_present)
+                if narrow_style_rules_present is not None
+                else _detect_narrow_style_rules_present(application, context, at=now)
+            )
+            host_signals_val = (
+                pending_host_signals
+                if pending_host_signals is not None
+                else _detect_pending_host_signals(application, context, event=event)
+            )
+            return (
+                local_service,
+                True,
+                store_vals,
+                "ready",
+                "",
+                facts_val,
+                caps_val,
+                rest_busy_val,
+                prior_closing_val,
+                recent_sticker_val,
+                narrow_style_val,
+                host_signals_val,
+            )
+
+        if callable(read_snapshot):
+            with read_snapshot():
+                return _collect()
+        return _collect()
 
     now = at if isinstance(at, datetime) else getattr(captured, "at", None) or datetime.now(timezone.utc)
     if scope_kind is None:
@@ -417,68 +508,30 @@ async def prepare_turn_intent_bundle(
             or ""
         )
 
-    facts: dict[str, Any]
-    if event is not None and application is not None and (captured is not None or isinstance(prepared, Mapping)):
-        synth_prepared = dict(prepared) if isinstance(prepared, Mapping) else {}
-        synth_prepared.setdefault("channel", scope_kind)
-        synth_prepared.setdefault("context", context)
-        if captured is not None:
-            synth_prepared.setdefault("native_input", captured)
-        synth_prepared.setdefault("text", user_text)
-        if group_admission is not None:
-            synth_prepared.setdefault("group_admission", dict(group_admission))
-        if group_trigger is not None:
-            synth_prepared.setdefault("group_trigger", dict(group_trigger))
-        try:
-            facts = core_decision_facts(event, synth_prepared, application, at=now)
-        except Exception:
-            facts = {"scope_kind": scope_kind, "message_kind": "text", "user_text": user_text[:4000]}
-    else:
-        facts = {
-            "scope_kind": scope_kind,
-            "message_kind": "text",
-            "user_text": user_text[:4000],
-            "has_image": bool(getattr(captured, "images", ())),
-            "has_audio": bool(getattr(captured, "audios", ())),
-            "has_video": bool(getattr(captured, "videos", ())),
-        }
+    (
+        service,
+        allowed,
+        store_values,
+        skip_reason,
+        skip_detail,
+        facts,
+        caps,
+        rest_busy,
+        prior_closing,
+        recent_sticker,
+        narrow_style,
+        host_signals,
+    ) = await asyncio.to_thread(_collect_turn_bundle_inputs_sync)
 
-    if _bundle_skip_reason(facts) is not None:
-        _mark_outcome("rule_skipped", "rule_skipped")
+    if not allowed or facts is None:
+        if skip_reason == "resolver_error":
+            _mark_outcome("bundle_failed", skip_detail or "resolver_error")
+        elif skip_reason == "rule_skipped":
+            _mark_outcome("rule_skipped", "rule_skipped")
+        else:
+            logger.debug("[CompanionV2] Laya 单次意图包跳过 reason=%s", skip_reason)
+            _mark_outcome(skip_reason, skip_detail or skip_reason)
         return None
-
-    caps = (
-        active_capabilities
-        if active_capabilities is not None
-        else _detect_active_capabilities(
-            application=application, context=context, voice_policy=voice_policy, event=event
-        )
-    )
-    rest_busy = (
-        bool(rest_or_busy_active)
-        if rest_or_busy_active is not None
-        else _detect_rest_or_busy_active(application, context, at=now)
-    )
-    prior_closing = (
-        bool(prior_closing_active)
-        if prior_closing_active is not None
-        else _detect_prior_closing_active(application, context, at=now)
-    )
-    recent_sticker = (
-        bool(has_recent_sticker)
-        if has_recent_sticker is not None
-        else _detect_has_recent_sticker(application, context, at=now)
-    )
-    narrow_style = (
-        bool(narrow_style_rules_present)
-        if narrow_style_rules_present is not None
-        else _detect_narrow_style_rules_present(application, context, at=now)
-    )
-    host_signals = (
-        pending_host_signals
-        if pending_host_signals is not None
-        else _detect_pending_host_signals(application, context, event=event)
-    )
 
     questions = compose_turn_intent_questions(
         scope_kind=scope_kind,

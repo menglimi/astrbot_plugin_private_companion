@@ -706,6 +706,75 @@ class StorageRuntime:
             "CREATE INDEX IF NOT EXISTS laya_decision_events_observed_idx "
             "ON laya_decision_events(observed_at DESC, status)",
         ),
+        (
+            "runtime_metadata",
+            "idx_runtime_metadata_account_link_delivery",
+            "CREATE INDEX IF NOT EXISTS idx_runtime_metadata_account_link_delivery "
+            "ON runtime_metadata("
+            "json_extract(value, '$.target_key'), "
+            "json_extract(value, '$.at') DESC, "
+            "json_extract(value, '$.state')) "
+            "WHERE key >= 'account-link-delivery:' AND key < 'account-link-delivery;' AND json_valid(value)",
+        ),
+        (
+            "background_deliveries",
+            "idx_background_deliveries_origin_unresolved",
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_origin_unresolved "
+            "ON background_deliveries(origin_key, owner, dispatched_at) "
+            "WHERE state IN ('dispatched', 'accepted', 'unknown')",
+        ),
+        (
+            "background_deliveries",
+            "idx_background_deliveries_owner_source_seq",
+            "CREATE INDEX IF NOT EXISTS idx_background_deliveries_owner_source_seq "
+            "ON background_deliveries("
+            "owner, json_extract(request_json, '$.source_ref'), "
+            "COALESCE(json_extract(request_json, '$.sequence'), 0))",
+        ),
+        (
+            "conversation_batches",
+            "idx_conversation_batches_private_role_created",
+            "CREATE INDEX IF NOT EXISTS idx_conversation_batches_private_role_created "
+            "ON conversation_batches("
+            "json_extract(context_json, '$.role_binding.role.subject_id'), "
+            "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+            "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+            "created_at DESC) "
+            "WHERE json_extract(context_json, '$.role_binding.scope.kind') = 'private'",
+        ),
+        (
+            "role_activities",
+            "idx_role_activities_owner_state_updated",
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_state_updated "
+            "ON role_activities(owner_key, state, updated_at DESC, activity_id DESC)",
+        ),
+        (
+            "role_activity_revisions",
+            "idx_role_activity_revisions_owner_scope",
+            "CREATE INDEX IF NOT EXISTS idx_role_activity_revisions_owner_scope "
+            "ON role_activity_revisions(owner_key, json_extract(record_json, '$.scope'))",
+        ),
+        (
+            "role_growth_revisions",
+            "idx_role_growth_revisions_owner_scope",
+            "CREATE INDEX IF NOT EXISTS idx_role_growth_revisions_owner_scope "
+            "ON role_growth_revisions(owner_key, json_extract(record_json, '$.scope'))",
+        ),
+        (
+            "role_journals",
+            "idx_role_journals_owner_scope_key",
+            "CREATE INDEX IF NOT EXISTS idx_role_journals_owner_scope_key "
+            "ON role_journals(owner_key, json_extract(context_json, '$.scope'), kind, local_date)",
+        ),
+        (
+            "role_journal_operations",
+            "idx_role_journal_ops_owner_key_action",
+            "CREATE INDEX IF NOT EXISTS idx_role_journal_ops_owner_key_action "
+            "ON role_journal_operations("
+            "owner_key, json_extract(result_json, '$.head.key.kind'), "
+            "json_extract(result_json, '$.head.key.local_date')) "
+            "WHERE json_extract(result_json, '$.action') IN ('save', 'delete', 'restore')",
+        ),
     )
 
     _STARTUP_WAL_TRUNCATE_MIN_BYTES = 8 * 1024 * 1024

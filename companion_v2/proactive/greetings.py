@@ -14,10 +14,11 @@ particular does **not** exempt a message from quiet hours -- a night message is
 only possible where the relationship's quiet hours leave room for it.
 """
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.role_work.state.humanized import energy_phrase
 
 from .configuration import anchor_window, local_time
 from .contact_models import ContactIntent
@@ -114,7 +115,9 @@ class GreetingContactEvents:
             return ""
         parts = []
         if isinstance(values.get("energy"), int):
-            parts.append(f"精力={values['energy']}")
+            phrase = energy_phrase(values["energy"])
+            if phrase:
+                parts.append(phrase)
         for key in ("sleep", "busy"):
             if isinstance(values.get(key), str) and values[key].strip():
                 parts.append(values[key].strip()[:60])
@@ -135,13 +138,16 @@ class GreetingContactEvents:
         zone = self._zone(preferences)
         local = at.astimezone(zone)
         day, minute = local.date(), local.hour * 60 + local.minute
-        midnight = datetime.combine(day, datetime.min.time(), tzinfo=zone)
         for name in DAY_ANCHORS:
             start, end = window_bounds(preferences.values["greeting_" + name.split("_")[0] + "_window"])
             if not _minutes(start) <= minute < _minutes(end):
                 continue
-            opened = midnight + timedelta(minutes=_minutes(start))
-            expires = midnight + timedelta(minutes=_minutes(end))
+            opened = datetime.combine(day, start, tzinfo=zone)
+            expires = (
+                datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
+                if _minutes(end) >= 24 * 60
+                else datetime.combine(day, end, tzinfo=zone)
+            )
             opportunity = Opportunity("greeting-" + digest([context.key, name, day.isoformat()]),
                 context.scope, opened.astimezone(timezone.utc), expires.astimezone(timezone.utc))
             marker = {"kind": "day_anchor", "anchor": name, "local_date": day.isoformat(),
@@ -173,14 +179,18 @@ class GreetingContactEvents:
             night = local.date() - timedelta(days=1)
         else:
             return None
-        midnight = datetime.combine(night, datetime.min.time(), tzinfo=zone)
-        opened = midnight + timedelta(hours=start.hour, minutes=start.minute)
-        closed = midnight + timedelta(days=0 if start < end else 1, hours=end.hour, minutes=end.minute)
-        width = (closed - opened) / limit
-        index = min(limit - 1, max(0, int((local.astimezone(zone) - opened) / width)))
+        opened_utc = datetime.combine(night, start, tzinfo=zone).astimezone(timezone.utc)
+        closed_utc = datetime.combine(
+            night + timedelta(days=0 if start < end else 1), end, tzinfo=zone
+        ).astimezone(timezone.utc)
+        if closed_utc <= opened_utc:
+            return None
+        width = (closed_utc - opened_utc) / limit
+        now_utc = at.astimezone(timezone.utc)
+        index = min(limit - 1, max(0, int((now_utc - opened_utc) / width)))
         return {"night_key": night.isoformat(), "slot": index, "limit": limit, "zone": zone.key,
-                "opened": (opened + width * index).astimezone(timezone.utc),
-                "expires": (opened + width * (index + 1)).astimezone(timezone.utc)}
+                "opened": opened_utc + width * index,
+                "expires": opened_utc + width * (index + 1)}
 
     def _insomnia_slot(self, context, preferences, at):
         if not preferences.values["allow_insomnia_night_message"] or preferences.reason(INSOMNIA_PURPOSE):

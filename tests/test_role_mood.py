@@ -99,7 +99,11 @@ class MoodModelTests(unittest.TestCase):
         mixed = mood_data(joy=8, sorrow=5, intensity="moderate", description="开心但又有点舍不得")
         dynamics = {"reference": {"joy": 6.5, "anger": 1.0, "sorrow": 2.8, "fear": 1.0}, "cross_window": False}
         text = mood.prompts.reply(mixed, dynamics, neutral=False)
-        self.assertIn("随时间缓和后的当前参考：joy→6.5、sorrow→2.8", text)
+        self.assertIn("随时间缓和后的当前余韵", text)
+        self.assertIn("兴致", text)
+        self.assertIn("失落感", text)
+        self.assertNotIn("joy=", text)
+        self.assertNotIn("→", text)
         self.assertIn("当前喜悦与顾虑/低落并存", text)
         self.assertIn("开心但又有点舍不得", text)
 
@@ -215,7 +219,7 @@ class MoodMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             state_data(mood={**mood_data(joy=9), "description": "仍开心"}))))
         result = await app.state_maintenance.run(context, "原角色人格提示", "held")
         self.assertEqual(result["state"], "succeeded", result)
-        instruction = self.called[0].original.instruction
+        instruction = self.called[0].original.user_instruction
         self.assertIn("本轮不做情绪数值更新", instruction)
         stored = app.role_state.read(context)["values"]["mood"]
         self.assertEqual((stored["joy"], stored["description"]), (9, "仍开心"))
@@ -232,7 +236,7 @@ class MoodMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             state_data(mood={**mood_data(joy=10, intensity="moderate"), "description": "还在高兴"}))))
         result = await app.state_maintenance.run(context, "原角色人格提示", "open")
         self.assertEqual(result["state"], "succeeded", result)
-        instruction = self.called[0].original.instruction
+        instruction = self.called[0].original.user_instruction
         self.assertIn("回落参考", instruction)
         self.assertIn("JSON 整数，禁止小数", instruction)
         self.assertIn("区间内选择整数", instruction)
@@ -248,7 +252,7 @@ class MoodMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             state_data(mood=mood_data(joy=2, fear=8, intensity="moderate", description="有点不安")))))
         result = await app.state_maintenance.run(context, "原角色人格提示", "first")
         self.assertEqual(result["state"], "succeeded", result)
-        self.assertIn("首次给出结构对象", self.called[0].original.instruction)
+        self.assertIn("首次给出结构对象", self.called[0].original.user_instruction)
         self.assertEqual(app.role_state.read(context)["values"]["mood"]["fear"], 8)
         # A later round cannot jump past the bounded window even though the gate is open.
         self.clock.advance(timedelta(minutes=10))
@@ -272,9 +276,10 @@ class MoodMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         batch = host.receive(self.event()).unwrap()
         self.advance(app)
         self.assertEqual((await self.done(app, batch))["state"], "complete")
-        instruction = self.called[0].original.instruction
+        instruction = self.called[0].original.user_instruction
         self.assertIn("情绪数值只影响角色的用词、节奏与情绪浓度", instruction)
-        self.assertIn("joy=9", instruction)
+        self.assertIn("当前心绪：很开心", instruction)
+        self.assertNotIn("joy=9", instruction)
         self.assertIn("被夸得有点慌", instruction)
         self.assertIn("四轴允许并存", instruction)
         self.assertNotIn("当前情绪处于中性带", instruction)
@@ -288,7 +293,7 @@ class MoodMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         batch = host.receive(self.event()).unwrap()
         self.advance(app)
         self.assertEqual((await self.done(app, batch))["state"], "complete")
-        instruction = self.called[0].original.instruction
+        instruction = self.called[0].original.user_instruction
         self.assertIn("当前情绪处于中性带", instruction)
         self.assertNotIn("语气滤镜", instruction)
         # A trusted operator can drop back to a plain text mood; no tone block is added at all.
