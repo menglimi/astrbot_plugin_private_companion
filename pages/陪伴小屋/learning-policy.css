@@ -37,19 +37,19 @@
 }
 .learning-policy-workspaces .wb-policy-scope{
   display:inline-flex;align-items:center;min-height:26px;padding:2px var(--sp-3);
-  border:1px solid color-mix(in srgb,var(--t-accent) 26%,var(--t-line));border-radius:var(--r-pill);
+  border:1px solid color-mix(in srgb,var(--t-accent) 26%,var(--t-line));border-radius:var(--r-xs);
   background:var(--t-accent-quiet);color:var(--t-accent-ink);
   font-size:var(--fs-micro);font-weight:600;line-height:1.35;white-space:nowrap;
 }
 .learning-policy-workspaces .wb-policy-apply{
   display:inline-flex;align-items:center;min-height:26px;padding:2px var(--sp-2);
-  border:1px solid var(--t-line);border-radius:var(--r-pill);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
   background:var(--t-surface-soft);color:var(--t-text-soft);
   font-size:var(--fs-micro);line-height:1.35;white-space:nowrap;
 }
 .learning-policy-workspaces .wb-policy-inherit-all{
   display:inline-flex;align-items:center;gap:var(--sp-1);min-height:28px;padding:2px var(--sp-2);
-  border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);
   color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;cursor:pointer;
   white-space:nowrap;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,color var(--dur-fast) ease;
 }
@@ -136,7 +136,7 @@
 /* 单字段轻量「恢复继承」文字按钮：内嵌于标题行右侧，零多余占位 */
 .learning-policy-workspaces .wb-policy .wb-policy-reset{
   flex:none;display:inline-flex;align-items:center;gap:var(--sp-1);margin-left:auto;
-  padding:2px var(--sp-2);border:1px solid transparent;border-radius:var(--r-pill);
+  padding:2px var(--sp-2);border:1px solid transparent;border-radius:var(--r-xs);
   background:transparent;color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);
   font-weight:550;line-height:1.4;opacity:.86;cursor:pointer;white-space:nowrap;
   transition:opacity var(--dur-fast) ease,background var(--dur-fast) ease,border-color var(--dur-fast) ease;
@@ -181,7 +181,7 @@
 .learning-policy-dock-inner{
   pointer-events:auto;display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);
   padding:var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
-  border:1px solid color-mix(in srgb,var(--t-accent) 36%,var(--t-line-firm));border-radius:var(--r-pill);
+  border:1px solid color-mix(in srgb,var(--t-accent) 36%,var(--t-line-firm));border-radius:var(--r-md);
   background:color-mix(in srgb,var(--t-surface-raised) 95%,var(--t-surface));
   box-shadow:var(--t-shadow-lift);backdrop-filter:blur(10px);
   animation:lp-dock-in var(--dur) cubic-bezier(.2,.8,.2,1) both;
@@ -198,7 +198,7 @@
 }
 .learning-policy-dock-actions{display:flex;align-items:center;gap:var(--sp-2);flex:none}
 .learning-policy-dock-actions .button{
-  border-radius:var(--r-pill);min-height:34px;padding:var(--sp-1) var(--sp-3);white-space:nowrap;
+  border-radius:var(--r-sm);min-height:34px;padding:var(--sp-1) var(--sp-3);white-space:nowrap;
 }
 
 /* 桌面端：完整左栏（220px）与右下角画中画（176px + 外壳边距）安全区双向避让，全宽零碰撞 */

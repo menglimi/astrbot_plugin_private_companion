@@ -436,7 +436,7 @@
 .setup-migration-role-topology-roles li small.is-ready { color:var(--accent); }
 .setup-migration-role-topology-empty { margin:var(--sp-2) 0 0; padding-left:var(--sp-3); color:var(--muted); font-size:var(--fs-micro); }
 .setup-migration-role-actions { margin-top:var(--sp-4); }
-.setup-migration-role-editor { max-width:620px; margin:var(--sp-3) 0 0; padding:var(--sp-3); border:1px solid var(--line-strong); border-radius:var(--r-xs); background:var(--surface-soft); }
+.setup-migration-role-editor { max-width:620px; margin:var(--sp-3) 0 0; padding:var(--sp-3); border:1px solid var(--line-strong); border-radius:var(--r-md); background:var(--surface-soft); }
 .setup-migration-role-editor h4 { margin:0; color:var(--ink); font-size:var(--fs-body); }
 .setup-migration-role-editor p { margin:var(--sp-1) 0 0; color:var(--muted); font-size:var(--fs-tiny); line-height:1.5; }
 .setup-migration-role-editor .setup-legacy-scope { grid-template-columns:minmax(0,1fr); margin:var(--sp-3) 0; }
@@ -670,7 +670,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);
@@ -921,7 +921,7 @@
 .setup-migration-tag {
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-faint);
   font-size: var(--fs-micro);
@@ -1390,7 +1390,7 @@
 .setup-oneclick-head { display:flex; align-items:flex-start; justify-content:space-between; gap:var(--sp-3); }
 .setup-oneclick-head h5 { margin:0 0 var(--sp-1); font-size:var(--fs-title); color:var(--ink); }
 .setup-oneclick-head p { margin:0; max-width:60ch; color:var(--muted); font-size:var(--fs-body); line-height:1.6; }
-.setup-oneclick-state { flex:0 0 auto; padding:var(--sp-1) var(--sp-2); border-radius:var(--r-pill); border:1px solid var(--line);
+.setup-oneclick-state { flex:0 0 auto; padding:var(--sp-1) var(--sp-2); border-radius:var(--r-xs); border:1px solid var(--line);
   font-size:var(--fs-micro); color:var(--muted); background:var(--surface); transition:background .2s ease, color .2s ease; }
 .setup-oneclick-state.is-ready { color:var(--accent); border-color:color-mix(in srgb, var(--accent) 35%, var(--line)); }
 .setup-oneclick-state.is-running { color:var(--accent); background:color-mix(in srgb, var(--accent) 10%, var(--surface)); }
@@ -1659,7 +1659,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);
@@ -2135,7 +2135,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text);
   font-size: var(--fs-micro);
@@ -2205,7 +2205,7 @@
   align-items: center;
   margin-right: var(--sp-1);
   padding: 0 var(--sp-2);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   font-size: var(--fs-micro);
   font-weight: 600;
   white-space: nowrap;
@@ -2511,7 +2511,7 @@
   appearance: none;
   padding: var(--sp-1) var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font: inherit;
@@ -2712,7 +2712,7 @@
   position: relative;
   padding: calc(var(--sp-1) * .5) var(--sp-2) calc(var(--sp-1) * .5) var(--sp-4);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text);
   font-size: var(--fs-micro);
@@ -2775,7 +2775,7 @@
     min-height: 36px;
     padding: var(--sp-1) var(--sp-3);
     border: 1px solid var(--t-line);
-    border-radius: var(--r-pill);
+    border-radius:var(--r-sm);
     background: var(--t-surface);
     font-size: var(--fs-tiny);
     white-space: nowrap;

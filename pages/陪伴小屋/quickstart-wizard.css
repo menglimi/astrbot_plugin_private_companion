@@ -24,7 +24,7 @@
   display:inline-flex;
   align-items:center;
   padding:var(--sp-1) var(--sp-3);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   border:1px solid color-mix(in srgb,var(--t-accent) 26%,transparent);
   background:var(--t-accent-quiet);
   color:var(--t-accent-ink);
@@ -227,7 +227,7 @@
   display:inline-flex;
   align-items:center;
   padding:var(--sp-1) var(--sp-2);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   border:1px solid var(--t-line);
   background:var(--t-surface-soft);
   color:var(--t-text);
@@ -238,7 +238,7 @@
   align-items:center;
   padding:var(--sp-1) var(--sp-2);
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:var(--t-surface-soft);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);

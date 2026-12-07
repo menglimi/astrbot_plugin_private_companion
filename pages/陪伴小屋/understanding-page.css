@@ -5,7 +5,7 @@
 .understanding-tabs button:hover:not([aria-selected=true]){background:var(--t-tab-hover-bg);color:var(--t-text-strong)}
 .understanding-tabs button[aria-selected=true]{border-color:var(--t-tab-active-border);background:var(--t-tab-active-bg);color:var(--t-tab-active-fg);font-weight:650;box-shadow:var(--t-tab-active-shadow)}
 .understanding-tabs button:focus-visible,.understanding-shortcut:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
-.understanding-tabs-scope{margin-left:auto;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 24%,var(--t-line));border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:500;white-space:nowrap}
+.understanding-tabs-scope{margin-left:auto;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-accent) 24%,var(--t-line));border-radius:var(--r-xs);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:500;white-space:nowrap}
 .understanding-panel{display:grid;gap:var(--sp-4);min-width:0}
 .understanding-panel[hidden]{display:none}
 /* 总览 / 图片 / 视频 / 文件 / 网页均为 4 张指标卡（排满 4 列，消除视频页签 3+1 孤儿卡）；
@@ -41,7 +41,7 @@
 .understanding-panel-heading>div{display:grid;gap:2px;min-width:0}
 .understanding-panel-heading>div>span{color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600}
 .understanding-panel-heading h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
-.understanding-scope-badge{flex:none;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);white-space:nowrap}
+.understanding-scope-badge{flex:none;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);white-space:nowrap}
 .understanding-editor-workspace{min-width:0}
 .understanding-editor-workspace .reply-scope-note{position:relative;margin:0 0 var(--sp-4);padding:var(--sp-3) var(--sp-4) var(--sp-3) calc(var(--sp-4) + 6px);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft)}
 .understanding-editor-workspace .reply-scope-note::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--t-accent);pointer-events:none}

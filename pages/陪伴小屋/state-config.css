@@ -26,7 +26,7 @@
 .state-config-page .state-feature-subtitle{margin:var(--sp-1) 0 0;font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft);max-width:none}
 .state-config-page .state-feature-head-aside{display:flex;align-items:center;gap:var(--sp-2);flex:none;max-width:44%}
 .state-config-page .state-feature-scope-pill{
-  border-radius:var(--r-pill);white-space:nowrap;font-size:var(--fs-micro);font-weight:500;
+  border-radius:var(--r-xs);white-space:nowrap;font-size:var(--fs-micro);font-weight:500;
   padding:var(--sp-1) var(--sp-3);background:var(--t-surface);border:1px solid var(--t-line-firm);color:var(--t-text-soft);
 }
 .state-config-page .state-feature-back,.state-config-page .state-feature-close{
@@ -214,7 +214,7 @@
 .state-config-page .state-config-discomfort:disabled{opacity:1}
 .state-config-page .state-config-checklist{display:block}
 .state-config-page .state-checklist{gap:var(--sp-2);margin-top:var(--sp-2)}
-.state-config-page .state-checklist label{position:relative;border-radius:var(--r-pill);font-size:var(--fs-body)!important;padding:var(--sp-1) var(--sp-2);min-height:34px;gap:0!important}
+.state-config-page .state-checklist label{position:relative;border-radius:var(--r-sm);font-size:var(--fs-body)!important;padding:var(--sp-1) var(--sp-2);min-height:34px;gap:0!important}
 .state-config-page .state-checklist input{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 .state-config-page .state-checklist label:has(input:checked){background:var(--t-ok-quiet)}
 .state-config-page .state-checklist label:focus-within{outline:2px solid var(--t-accent);outline-offset:2px}
@@ -301,7 +301,7 @@
 .state-config-page .state-presentation .state-receipts li{display:flex;justify-content:space-between;align-items:flex-start;gap:var(--sp-4);padding:var(--sp-3) var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-body)}
 .state-config-page .state-presentation .state-receipts li>div{min-width:0}
 .state-config-page .state-presentation .state-receipt-detail{font-size:var(--fs-tiny);line-height:1.7}
-.state-config-page .state-receipt-result{display:inline-block;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-sunken);color:var(--t-text-soft);font-size:var(--fs-tiny)}
+.state-config-page .state-receipt-result{display:inline-block;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);background:var(--t-surface-sunken);color:var(--t-text-soft);font-size:var(--fs-tiny)}
 .state-config-page .state-receipt-result.accepted{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .state-config-page .state-receipt-result.unknown,.state-config-page .state-receipt-result.failed{background:var(--t-warn-quiet);color:var(--t-warn-ink)}
 .state-config-page .state-calendar-section{margin-top:var(--sp-5)}

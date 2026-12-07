@@ -110,7 +110,7 @@
 .lh-command{min-height:36px;padding:var(--sp-2) var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-text-soft);font:inherit;cursor:pointer}
 .lh-command.is-primary{border-color:var(--t-accent-solid);background:var(--t-accent-solid);color:var(--t-on-solid)}
 .lh-command:disabled{opacity:.5;cursor:default}
-.lh-review-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-warn);border-radius:var(--r-sm);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny)}
+.lh-review-confirm{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-warn);border-radius:var(--r-md);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny)}
 .lh-review-confirm span{flex:1;min-width:0}
 .lh-review-confirm button{min-height:30px;padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-text);font:inherit;cursor:pointer}
 .lh-review-confirm button:disabled{opacity:.5;cursor:default}
@@ -260,7 +260,7 @@
 .lh-signal-evidence li{color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.5;overflow-wrap:anywhere}
 .lh-signal-unavailable{margin:0;padding:var(--sp-2) var(--sp-3);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny)}
 .lh-signal-evidence-note{margin:0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
-.lh-signal-confirm{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-warn);border-radius:var(--r-sm);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny)}
+.lh-signal-confirm{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-warn);border-radius:var(--r-md);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny)}
 .lh-signal-confirm span{flex:1;min-width:0}
 .lh-signal-confirm button{min-height:30px;padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-text);font:inherit;font-size:var(--fs-tiny);cursor:pointer}
 .lh-signal-empty{padding:var(--sp-5) var(--sp-3);border:1px dashed var(--t-line);border-radius:var(--r-sm);color:var(--t-text-faint);text-align:center}
@@ -446,7 +446,7 @@ body:has(.learning-hub.is-review) #homeShell[data-away="true"] .stage-region{vis
 .learning-review-workspace .lh-review-chip.is-metric{background:var(--t-surface-soft);color:var(--t-text-soft);font-variant-numeric:tabular-nums}
 .learning-review-workspace .lh-review-detail-head-meta{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
 .learning-review-workspace .lh-review-position{color:var(--t-text-faint);font-size:var(--fs-micro);font-variant-numeric:tabular-nums;white-space:nowrap}
-.learning-review-workspace .lh-review-back-queue{display:none;align-items:center;gap:var(--sp-1);min-height:32px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;white-space:nowrap;cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.learning-review-workspace .lh-review-back-queue{display:none;align-items:center;gap:var(--sp-1);min-height:32px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-accent-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;white-space:nowrap;cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .learning-review-workspace .lh-review-back-queue:hover{border-color:var(--t-accent);background:var(--t-accent-quiet)}
 .learning-review-workspace .lh-review-meta-grid{display:grid;grid-template-columns:minmax(0,1.8fr) minmax(0,0.9fr) minmax(0,0.9fr);gap:var(--sp-3);margin:0}
 .learning-review-workspace .lh-review-meta-grid div{display:grid;gap:2px;min-width:0}

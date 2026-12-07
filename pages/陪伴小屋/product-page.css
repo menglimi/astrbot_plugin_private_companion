@@ -70,7 +70,7 @@
 .product-growth{container-type:inline-size;container-name:product-growth;display:grid;gap:var(--sp-3);min-width:0}
 .product-growth-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3);padding-bottom:var(--sp-3);border-bottom:1px solid var(--t-line)}
 .product-growth-summary{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-1);min-width:0}
-.product-growth-chip{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:600;line-height:1.35;white-space:nowrap}
+.product-growth-chip{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:600;line-height:1.35;white-space:nowrap}
 .product-growth-chip.is-active{border-color:color-mix(in srgb,var(--t-ok) 30%,var(--t-line));background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .product-growth-toolbar-actions{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2)}
 .product-growth-notice{position:relative;margin:0;padding:var(--sp-2) var(--sp-3) var(--sp-2) calc(var(--sp-3) + 6px);border:1px solid color-mix(in srgb,var(--t-warn) 28%,var(--t-line));border-radius:var(--r-sm);background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-tiny);line-height:1.55}

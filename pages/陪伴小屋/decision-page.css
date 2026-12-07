@@ -10,7 +10,7 @@
 .decision-tab.is-active{border-color:var(--t-tab-active-border);background:var(--t-tab-active-bg);color:var(--t-tab-active-fg);font-weight:650;box-shadow:var(--t-tab-active-shadow)}
 .decision-tab:focus-visible,.decision-chain-step:focus-visible,.decision-shortcuts button:focus-visible,.decision-domain-link:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 .decision-tab svg{width:16px;height:16px;flex:none}
-.decision-current{margin-inline-start:auto;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-ok) 24%,var(--t-line));border-radius:var(--r-pill);background:var(--t-ok-quiet);color:var(--t-ok-ink);font-size:var(--fs-micro);white-space:nowrap}
+.decision-current{margin-inline-start:auto;padding:var(--sp-1) var(--sp-2);border:1px solid color-mix(in srgb,var(--t-ok) 24%,var(--t-line));border-radius:var(--r-xs);background:var(--t-ok-quiet);color:var(--t-ok-ink);font-size:var(--fs-micro);white-space:nowrap}
 .decision-panels,.decision-panel,.decision-editors{display:grid;gap:var(--sp-4);min-width:0}
 .decision-panel{align-content:start}
 .decision-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--sp-3);min-width:0}
@@ -25,7 +25,7 @@
 .decision-block-heading{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);margin-bottom:var(--sp-3)}
 .decision-block-heading h2{margin:0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
 .decision-block-heading p{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.55}
-.decision-chain-rule,.decision-state{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-ok-quiet);color:var(--t-ok-ink);font-size:var(--fs-micro)}
+.decision-chain-rule,.decision-state{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);background:var(--t-ok-quiet);color:var(--t-ok-ink);font-size:var(--fs-micro)}
 .decision-chain-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-3)}
 .decision-chain-step{display:grid;grid-template-columns:26px minmax(0,1fr) 14px;align-items:start;gap:var(--sp-2);min-width:0;min-height:116px;padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text);text-align:left;font:inherit;cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .decision-chain-step:hover{border-color:color-mix(in srgb,var(--t-accent) 36%,var(--t-line-firm));background:var(--t-surface)}

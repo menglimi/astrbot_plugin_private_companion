@@ -239,7 +239,7 @@
 .voice-global-title{display:grid;gap:2px;min-width:0}
 .voice-global-title strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}
 .voice-global-title small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
-.voice-global-state{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);
+.voice-global-state{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);
   font-size:var(--fs-micro);font-weight:600;white-space:nowrap}
 .voice-global-state.is-on{color:var(--t-ok-ink);background:var(--t-ok-quiet)}
 .voice-global-state.is-off{color:var(--t-warn-ink);background:var(--t-warn-quiet)}

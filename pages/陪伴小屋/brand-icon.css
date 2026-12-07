@@ -366,7 +366,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   min-height: 30px;
   padding: 0 var(--sp-2);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font: inherit;

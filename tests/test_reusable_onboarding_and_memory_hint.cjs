@@ -431,7 +431,7 @@ test("setup wizard and memory companion dialog provide mobile capsule rail, auto
   assert.match(setupCssSource, /@media\s*\(max-width:\s*900px\)[\s\S]*\.setup-content\s*\{[^}]*grid-row\s*:\s*3/);
   assert.match(setupCssSource, /@media\s*\(max-width:\s*900px\)[\s\S]*\.setup-progress\s*\{[\s\S]*display:\s*flex;[\s\S]*overflow-x:\s*auto;/);
   assert.match(setupCssSource, /@media\s*\(max-width:\s*900px\)[\s\S]*\.setup-progress\s+li\.setup-progress-step\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*display:\s*flex;/);
-  assert.match(setupCssSource, /@media\s*\(max-width:\s*900px\)[\s\S]*\.setup-progress-btn\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*border-radius:\s*var\(--r-pill\);[\s\S]*white-space:\s*nowrap;/);
+  assert.match(setupCssSource, /@media\s*\(max-width:\s*900px\)[\s\S]*\.setup-progress-btn\s*\{[\s\S]*flex:\s*0 0 auto;[\s\S]*border-radius:\s*var\(--r-sm\);[\s\S]*white-space:\s*nowrap;/);
 
   // 2. <=600px stacks model select row, wraps header, tightens stage padding, and keeps manual source disclosure static.
   assert.match(setupCssSource, /@media\s*\(max-width:\s*600px\)[\s\S]*\.setup-header\s*\{[^}]*flex-wrap:\s*wrap;/);

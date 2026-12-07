@@ -102,7 +102,7 @@
 .layers-filter-btn{
   padding:var(--sp-1) var(--sp-3);
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background:var(--t-surface-raised);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);
@@ -357,7 +357,7 @@
   margin-left:auto;
   padding:var(--sp-1) var(--sp-2);
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background:var(--t-surface-raised);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);

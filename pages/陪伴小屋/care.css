@@ -80,7 +80,7 @@
 .care-cue span { flex: none; padding: 1px var(--sp-2); border-radius: var(--r-pill); background: var(--t-surface-soft);
   color: var(--t-text-faint); font-size: var(--fs-micro); letter-spacing: .08em; }
 .care-feedback-actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
-.care-chip { padding: 2px var(--sp-2); border: 1px solid var(--t-line); border-radius: var(--r-pill);
+.care-chip { padding: 2px var(--sp-2); border: 1px solid var(--t-line); border-radius:var(--r-xs);
   background: var(--t-surface); color: var(--t-text-soft); font: inherit; font-size: var(--fs-micro);
   cursor: pointer; }
 .care-chip:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }

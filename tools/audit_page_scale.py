@@ -462,6 +462,64 @@ def audit_corner_stripes(path):
     return hits
 
 
+PILL_EXACT_ALLOW = {
+    ".model-switch i",
+    ".model-switch i::after",
+    ".switch",
+    ".switch::after",
+    ".wb-switch-track",
+    ".wb-switch-thumb",
+    ".all-feature-toggle-visual",
+    ".model-tabs .c",
+    ".self-page .wb-journal .wb-identity-picker .wb-source-count",
+}
+
+
+def audit_pill_whitelist(path):
+    """检查 var(--r-pill) 是否严格限于正圆、开关轨、细进度条/竖条与 <=22px 纯只读微标。"""
+    if path.name in ("tokens.css", "tokens-bridge.css"):
+        return []
+    raw = path.read_text(encoding="utf-8")
+    no_cmt = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), raw, flags=re.S)
+    hits = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", no_cmt):
+        sel = " ".join(m.group(1).split())
+        body = m.group(2)
+        if "var(--r-pill)" not in body or sel in PILL_EXACT_ALLOW:
+            continue
+        sl = sel.lower()
+        nb = body.replace(" ", "")
+        if any(k in sl for k in ("scrollbar", "slider-runnable-track", "slider-thumb", "range-track", "range-thumb", "meter", "progress")):
+            continue
+        if ("::before" in sel or "::after" in sel) and re.search(r"(?:width|height)\s*:\s*[1-6]px", body):
+            continue
+        wm = re.search(r"(?<![-\w])width\s*:\s*([0-9.]+(?:px|rem|em))", body)
+        hm = re.search(r"(?<![-\w])height\s*:\s*([0-9.]+(?:px|rem|em))", body)
+        if wm and hm and wm.group(1) == hm.group(1):
+            continue
+        if hm and re.match(r"^([1-9]|1[0-2])px$", hm.group(1)):
+            continue
+        if wm and hm and any(k in sl for k in ("switch", "toggle-visual", "toggle-track", "care-track", "config-toggle>span", "model-switch")):
+            continue
+        lineno = no_cmt.count("\n", 0, m.start()) + 1
+        is_inter = (
+            "cursor:pointer" in nb
+            or bool(re.search(r"(?:^|[\s>,+~])(?:button|a|input|select|summary)(?:$|[\s.:#\[>+~])", sl))
+            or any(k in sl for k in ("-btn", "button", "-tab", "-filter", "-action", "-link", "-picker", "-close", "-reset", "-clear", "-manage", "-apply", "-allow", "-open", "-refresh", "-copy", "-jump", "-opt", "stage-role", "stage-overlay", "voxel-hint", "room-stage::after", "furniture", "dock", "segment", "unit-switch", "stepper"))
+        )
+        mhm = re.search(r"min-height\s*:\s*(\d+)px", body)
+        hm_px = re.search(r"(?<![-\w])height\s*:\s*(\d+)px", body)
+        mh = int(mhm.group(1)) if mhm else (int(hm_px.group(1)) if hm_px else 0)
+        pm = re.search(r"(?<![-\w])padding\s*:\s*([^;]+)", body)
+        p0 = pm.group(1).strip().split()[0] if pm else ""
+        tall_pad = p0 in ("var(--sp-1)", "var(--sp-2)", "var(--sp-3)", "var(--sp-4)") or bool(re.match(r"^(?:[3-9]|[1-9]\d)px$", p0))
+        if is_inter:
+            hits.append(f"{path.name}:{lineno} {sel}（交互控件/HUD 禁用 --r-pill，请按同心公式使用 --r-sm/--r-xs）")
+        elif mh > 22 or tall_pad:
+            hits.append(f"{path.name}:{lineno} {sel}（超 22px 非正圆标签/容器禁用 --r-pill，请改用 --r-xs/--r-md）")
+    return hits
+
+
 def audit_radius_decoupling():
     """检查色板与圆角几何彻底解耦：6 个 data-theme 不得覆写 --r-* / --skin-r-*，全站零 --skin-r-*。"""
     issues = []
@@ -684,14 +742,20 @@ def main():
     else:
         print("  ✓ 全站零圆角裁切竖条反模式")
 
-    print("\n【八】色板与圆角几何解耦（6 色板不得覆写圆角，全站零 --skin-r-*）")
+    print("\n【八】色板与圆角几何解耦及胶囊白名单（6 色板不得覆写圆角，全站零 --skin-r-*，非白名单禁用 --r-pill）")
     decouple_issues = audit_radius_decoupling()
-    if decouple_issues:
+    pill_issues = []
+    for path in page_sources():
+        judged.add(path.name)
+        pill_issues.extend(audit_pill_whitelist(path))
+    if decouple_issues or pill_issues:
         failures.extend(decouple_issues)
-        for item in decouple_issues:
+        if pill_issues:
+            failures.append("发现 %d 处超出白名单的 --r-pill 用法" % len(pill_issues))
+        for item in (decouple_issues + pill_issues)[:25]:
             print("  ✗ " + item)
     else:
-        print("  ✓ 6 个色板主题仅控制色彩/纸纹/标题字体，圆角完全由 :root 与 data-radius 统一掌控")
+        print("  ✓ 6 个色板主题仅控制色彩/纸纹/标题字体，圆角完全由 :root 与 data-radius 统一掌控，且全站 --r-pill 严格符合白名单")
 
     print()
     if failures:

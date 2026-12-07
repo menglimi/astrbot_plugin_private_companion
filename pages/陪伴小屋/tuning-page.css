@@ -425,7 +425,7 @@
 }
 .tuning-apply-tag{
   padding:1px var(--sp-2);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:var(--t-surface-sunken);
   color:var(--t-text-faint);
   font-size:var(--fs-micro);
@@ -434,7 +434,7 @@
   appearance:none;
   padding:1px var(--sp-2);
   border:1px solid var(--t-line-firm);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:var(--t-surface);
   color:var(--t-accent-ink);
   font:inherit;
