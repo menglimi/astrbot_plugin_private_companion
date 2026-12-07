@@ -1361,7 +1361,11 @@ class OutputRoutingBackend:
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
+        arguments = invocation.envelope.get("arguments", {})
+        partitioned = invocation.operation == "generate" and bool(arguments.get("characters"))
         for backend in self._routes(invocation.operation):
+            if partitioned and not isinstance(backend, NAIImageBackend):
+                continue
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -1403,6 +1407,8 @@ class OutputRoutingBackend:
                 rejected = True
                 continue
             except Exception as exc:
+                if isinstance(exc, NativeImageError) and exc.code == "unsupported_image_characters":
+                    raise
                 if getattr(exc, "code", "") in ABORTING_CODES:
                     raise NativeImageError(exc.code, unconfirmed=dispatched, diagnostics=(
                         _diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT),)) from None
@@ -1443,7 +1449,8 @@ class OutputRoutingBackend:
             raise NativeImageError("native_endpoints_rejected", diagnostics=diagnostics,
                                    unconfirmed=False)
         if not routed:
-            raise NativeImageError("native_backend_unconfigured", unconfirmed=False)
+            code = "unsupported_image_characters" if partitioned else "native_backend_unconfigured"
+            raise NativeImageError(code, unconfirmed=False)
         raise NativeImageError("unsupported_image_operation", unconfirmed=False)
 
     async def recover(self, locator, authorize):

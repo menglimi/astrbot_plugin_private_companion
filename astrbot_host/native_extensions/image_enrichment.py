@@ -44,13 +44,18 @@ scene_only 无人物请求不得引入角色。输出从属于原请求，无需
 
 
 @contextmanager
-def image_enrichment_context(prepared, context):
+def image_enrichment_context(prepared, context, *, guided_action=None):
     """Bind only this foreground execution; nested calls restore their prior turn."""
-    token = _TURN.set((context.key, prepared))
+    token = _TURN.set((context.key, prepared, guided_action))
     try:
         yield
     finally:
         _TURN.reset(token)
+
+
+def fixed_prompt_is_guided(context, action):
+    turn = _TURN.get()
+    return turn is not None and turn[0] == context.key and turn[2] == action
 
 
 def _prepared(context):
