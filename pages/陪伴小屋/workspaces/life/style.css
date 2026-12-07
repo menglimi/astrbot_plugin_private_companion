@@ -210,7 +210,7 @@ header.life-toolbar {
   align-items: center;
   gap: 7px;
   padding: 4px 11px;
-  border-radius: 999px;
+  border-radius: var(--r-pill, 999px);
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
   color: var(--accent-strong);
@@ -314,7 +314,7 @@ button:disabled { opacity: .48; cursor: default; }
   min-width: 0;
   padding: 10px 12px;
   border: 1px solid var(--line);
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-md, 12px);
   background: var(--surface);
   box-shadow: 0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent);
 }
@@ -363,17 +363,28 @@ button:disabled { opacity: .48; cursor: default; }
 
 /* === 轻巧说明提示条 === */
 .scope-banner {
+  position: relative;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px 14px;
-  padding: 9px 13px;
+  padding: 9px 13px 9px 20px;
   margin-bottom: 14px;
   border: 1px solid var(--line);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-md, 12px);
   background: var(--surface-muted);
+}
+.scope-banner::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--accent);
+  pointer-events: none;
 }
 .scope-banner-main {
   display: flex;
@@ -413,7 +424,7 @@ details.settings-card {
   margin: 0 0 14px;
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: var(--r-lg, 12px);
+  border-radius: var(--r-lg, 16px);
   box-shadow: var(--shadow);
   overflow: hidden;
 }
@@ -480,7 +491,7 @@ details.settings-card > summary:hover {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
-  border-radius: 999px;
+  border-radius: var(--r-pill, 999px);
   background: var(--surface);
   border: 1px solid var(--line);
   color: var(--muted);
@@ -585,7 +596,7 @@ details.settings-card > summary:hover {
 .metric-bar {
   width: 100%;
   height: 6px;
-  border-radius: 999px;
+  border-radius: var(--r-pill, 999px);
   background: color-mix(in srgb, var(--line-strong) 55%, var(--surface));
   overflow: hidden;
 }
@@ -651,20 +662,44 @@ details.settings-card > summary:hover {
 .plan-card[data-tone="active"] strong { color: var(--accent-strong); }
 
 #notice {
+  position: relative;
   margin: 12px 0;
-  padding: 10px 14px;
-  border-radius: var(--r-sm, 8px);
-  border-left: 3px solid var(--success);
+  padding: 10px 14px 10px 21px;
+  border: 1px solid color-mix(in srgb, var(--success) 26%, var(--line));
+  border-radius: var(--r-md, 12px);
   background: var(--success-soft);
   color: var(--success);
   font-size: 13px;
 }
+#notice::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--success);
+  pointer-events: none;
+}
 #notice.error, #dialog-error {
-  border-left: 3px solid var(--danger);
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--line));
   background: var(--danger-soft);
   color: var(--danger);
-  padding: 10px 14px;
-  border-radius: var(--r-sm, 8px);
+  padding: 10px 14px 10px 21px;
+  border-radius: var(--r-md, 12px);
+}
+#notice.error::before, #dialog-error::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--danger);
+  pointer-events: none;
 }
 
 #config-form { padding: 14px 16px 16px; }
@@ -683,7 +718,7 @@ input:not([type=checkbox]), textarea, select {
   color: var(--ink);
   background: var(--surface);
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm, 6px);
+  border-radius: var(--r-sm, 8px);
 }
 textarea { resize: vertical; line-height: 1.85; }
 input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--accent); flex: none; }
@@ -705,7 +740,7 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
   padding: 4px;
   margin: 0 0 16px;
   border: 1px solid var(--line);
-  border-radius: var(--r-sm, 9px);
+  border-radius: var(--r-md, 12px);
   background: var(--surface-muted);
   overflow-x: auto;
 }
@@ -715,7 +750,7 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
   color: var(--muted);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: calc(var(--r-sm, 8px) - 2px);
+  border-radius: var(--r-sm, 8px);
   font-weight: 500;
 }
 .tabs button:hover {
@@ -739,7 +774,7 @@ label.check { display: flex; align-items: center; gap: 9px; color: var(--ink); }
   grid-template-columns: minmax(210px, 260px) minmax(0, 1fr);
   border: 1px solid var(--line);
   background: var(--surface);
-  border-radius: var(--r-lg, 12px);
+  border-radius: var(--r-lg, 16px);
   min-height: 380px;
   overflow: hidden;
   box-shadow: var(--shadow);
@@ -783,20 +818,32 @@ aside {
 #journal-detail h2 { margin-top: 2px; }
 .prose { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.95; font-size: 14.5px; margin-top: 16px; }
 .afterglow {
-  border-left: 3px solid var(--accent);
-  padding: 8px 14px;
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  padding: 8px 14px 8px 21px;
   margin-top: 16px;
-  border-radius: 0 var(--r-sm, 6px) var(--r-sm, 6px) 0;
+  border-radius: var(--r-md, 12px);
   background: var(--surface-muted);
   white-space: pre-wrap;
   color: var(--muted);
+}
+.afterglow::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: var(--r-pill, 999px);
+  background: var(--accent);
+  pointer-events: none;
 }
 .journal-summary {
   background: var(--surface-muted);
   border: 1px solid var(--line);
   padding: 14px 16px;
   margin-top: 20px;
-  border-radius: var(--r-sm, 8px);
+  border-radius: var(--r-md, 12px);
 }
 .journal-summary h3 { margin-bottom: 6px; font-size: 13.5px; color: var(--accent-strong); }
 
@@ -807,14 +854,14 @@ aside {
   color: var(--success);
   background: var(--success-soft);
   padding: 2px 9px;
-  border-radius: 999px;
+  border-radius: var(--r-pill, 999px);
   font-size: 12px;
   font-weight: 600;
 }
 .activity {
   padding: 16px 18px;
   border: 1px solid var(--line);
-  border-radius: var(--r-lg, 10px);
+  border-radius: var(--r-lg, 16px);
   background: var(--surface);
   margin-bottom: 12px;
   min-width: 0;
@@ -830,7 +877,7 @@ aside {
   max-width: 640px;
   padding: 18px 20px;
   border: 1px solid var(--line);
-  border-radius: var(--r-lg, 10px);
+  border-radius: var(--r-lg, 16px);
   background: var(--surface);
   box-shadow: var(--shadow);
 }
@@ -840,7 +887,7 @@ dialog {
   max-height: 90dvh;
   padding: 22px 24px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-lg, 12px);
+  border-radius: var(--r-xl, 20px);
   color: var(--ink);
   background: var(--surface);
   overflow-y: auto;
@@ -892,17 +939,15 @@ dialog::backdrop { background: var(--backdrop); }
    由 embedded-bridge.js 写入 <html data-*>，与主页面同名同值。
    工作区在 srcdoc 中加载，没有 base URL，所以这里必须是本文件的一部分，
    不能拆成外部 <link>；主题色板见本文件上方的 :root[data-theme=...]。 */
-:root { --r-sm: 8px; --r-lg: 12px; --gap: 12px; --pad: 20px; --type-scale: 1; }
-:root[data-radius="sharp"] { --r-sm: 4px; --r-lg: 5px; }
-:root[data-radius="round"] { --r-sm: 12px; --r-lg: 18px; }
+:root { --gap: 12px; --pad: 20px; --type-scale: 1; }
+:root[data-radius="sharp"] { --r-micro: 2px; --r-xs: 4px; --r-sm: 6px; --r-md: 8px; --r-lg: 12px; --r-xl: 16px; }
+:root[data-radius="round"] { --r-micro: 6px; --r-xs: 8px; --r-sm: 10px; --r-md: 14px; --r-lg: 20px; --r-xl: 24px; }
 :root[data-density="compact"] { --gap: 8px; --pad: 14px; }
 :root[data-density="roomy"] { --gap: 16px; --pad: 26px; }
 :root[data-type-scale="s"] { --type-scale: .94; }
 :root[data-type-scale="l"] { --type-scale: 1.08; }
 :root[data-type-scale="xl"] { --type-scale: 1.18; }
 :root[data-type-scale] body { font-size: calc(14px * var(--type-scale)); }
-:root[data-radius] :is(details, .archive-layout, .activity, .retry-form, dialog, #notice, .journal-summary) { border-radius: var(--r-lg); }
-:root[data-radius] :is(button, input:not([type=checkbox]), textarea, select, .kpi-card, .metric-card, .plan-card, .scope-banner, .tabs) { border-radius: var(--r-sm); }
 :root[data-density] main { padding: var(--pad); }
 :root[data-embedded="true"][data-density="compact"] main { padding: 10px 12px 16px; }
 :root[data-embedded="true"][data-density="standard"] main { padding: 12px 16px 20px; }
