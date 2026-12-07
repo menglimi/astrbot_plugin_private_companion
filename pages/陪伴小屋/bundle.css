@@ -32334,6 +32334,8 @@ body.reduce-motion .role-profile-draft-dialog *::after{transition:none}
 }
 .role-profile-transfer-body{min-height:0;overflow:auto;padding:var(--sp-4) var(--sp-5)}
 .role-profile-transfer-note{margin:0 0 var(--sp-3);color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.6}
+.role-profile-transfer-alert{flex-basis:100%;margin:0 0 var(--sp-2);color:var(--t-risk-ink);font-size:var(--fs-tiny);overflow-wrap:anywhere}
+.role-profile-transfer-alert:empty{display:none}
 .role-profile-transfer-list{display:grid;gap:1px;border:1px solid var(--t-line);border-radius:var(--r-sm);overflow:hidden}
 .role-profile-transfer-row{display:grid;grid-template-columns:28px minmax(110px,180px) minmax(0,1fr) minmax(0,1fr);gap:var(--sp-2);align-items:start;padding:var(--sp-2) var(--sp-3);background:var(--t-surface);border-bottom:1px solid var(--t-line)}
 .role-profile-transfer-row:last-child{border-bottom:0}

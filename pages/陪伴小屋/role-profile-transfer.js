@@ -47,8 +47,15 @@
   document.head.appendChild(style);
   let dialog = null;
   let fileInput = null;
-  let importDocument = null;
-  let apiBase = "";
+  let importPreview = null;
+  let previewRequest = 0;
+
+  function showError(message, inDialog = false) {
+    const status = inDialog
+      ? dialog?.querySelector("[data-transfer-alert]")
+      : document.querySelector("[data-role-profile-transfer-alert]");
+    if (status) status.textContent = message;
+  }
 
   function button(label, attribute, icon) {
     const element = document.createElement("button");
@@ -76,6 +83,11 @@
     importButton.dataset.roleProfileTransfer = "import";
     actions.insertBefore(exportButton, actions.firstChild);
     actions.insertBefore(importButton, exportButton.nextSibling);
+    const status = document.createElement("span");
+    status.className = "role-profile-transfer-alert";
+    status.setAttribute("data-role-profile-transfer-alert", "");
+    status.setAttribute("role", "alert");
+    actions.appendChild(status);
     if (window.lucide?.createIcons) window.lucide.createIcons({ attrs: { "aria-hidden": "true" } });
   }
 
@@ -90,18 +102,15 @@
     return fileInput;
   }
 
-  function endpoint(suffix) {
+  function endpoint() {
     const role = product?.role?.();
-    if (!role?.persona_api) throw new Error("当前角色还没有可用的档案接口");
-    apiBase = String(product.relative(role.persona_api)).replace(/\/$/, "");
-    return apiBase + suffix;
+    return role?.persona_api ? String(product.relative(role.persona_api)).replace(/\/$/, "") : "";
   }
 
-  function download(documentValue) {
+  function download(documentValue, role) {
     const blob = new Blob([JSON.stringify(documentValue, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
-    const role = product?.role?.() || {};
     anchor.href = url;
     anchor.download = "companion-role-profile-" + String(role.role_name || role.role_id || "role").replace(/[^\w\u4e00-\u9fa5-]+/g, "-") + ".json";
     document.body.appendChild(anchor);
@@ -111,11 +120,15 @@
   }
 
   async function onExport() {
+    showError("");
     try {
-      const documentValue = await product.request("GET", endpoint("/profile-export"));
-      download(documentValue);
+      const role = product?.role?.() || {};
+      const base = endpoint();
+      if (!base) throw new Error("当前角色还没有可用的档案接口。");
+      const documentValue = await product.request("GET", base + "/profile-export");
+      download(documentValue, role);
     } catch (error) {
-      alert(error?.message || "导出失败，请刷新页面后重试。");
+      showError(error?.message || "导出失败，请刷新页面后重试。");
     }
   }
 
@@ -131,6 +144,7 @@
         </div>
         <div class="role-profile-transfer-body">
           <p class="role-profile-transfer-note">只应用勾选的字段；未勾选的字段保留当前档案。导入文件不会直接覆盖任何内容。</p>
+          <p class="role-profile-transfer-alert" data-transfer-alert role="alert"></p>
           <div class="role-profile-transfer-list" data-transfer-list></div>
         </div>
         <div class="role-profile-draft-actions role-profile-transfer-actions">
@@ -143,13 +157,14 @@
         </div>
       </div>`;
     dialog.addEventListener("click", onDialogClick);
+    dialog.addEventListener("close", () => { if (!dialog.open) importPreview = null; });
     document.body.appendChild(dialog);
     return dialog;
   }
 
   function closeDialog() {
     if (dialog?.open) dialog.close();
-    importDocument = null;
+    importPreview = null;
   }
 
   function row(field) {
@@ -172,8 +187,9 @@
     return wrapper;
   }
 
-  function renderPreview(preview, documentValue) {
-    importDocument = documentValue;
+  function renderPreview(preview, documentValue, base) {
+    importPreview = {document: documentValue, base};
+    showError("", true);
     const list = dialog.querySelector("[data-transfer-list]");
     list.textContent = "";
     if (!preview.fields?.length) {
@@ -189,7 +205,7 @@
       for (const field of preview.fields) list.appendChild(row(field));
     }
     updateCount();
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
   }
 
   function updateCount() {
@@ -203,34 +219,52 @@
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
+    const ticket = ++previewRequest;
+    showError("");
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text);
-      const preview = await product.request("POST", endpoint("/profile-import/preview"), { document: parsed });
+      const base = endpoint();
+      if (!base) throw new Error("请先选择要导入的角色。");
+      const parsed = JSON.parse(await file.text());
+      if (ticket !== previewRequest) return;
+      if (endpoint() !== base) throw new Error("角色已切换，请重新选择导入文件。");
+      const preview = await product.request("POST", base + "/profile-import/preview", { document: parsed });
+      if (ticket !== previewRequest) return;
+      if (endpoint() !== base) throw new Error("角色已切换，请重新选择导入文件。");
       ensureDialog();
-      renderPreview(preview, parsed);
+      renderPreview(preview, parsed, base);
     } catch (error) {
-      alert(error?.message || "这个文件不是可识别的角色档案导出。");
+      if (ticket === previewRequest) showError(error instanceof SyntaxError
+        ? "文件不是有效的 JSON。" : error?.message || "无法读取这份角色档案。");
     }
   }
 
   async function applyImport() {
-    if (!importDocument) return;
+    if (!importPreview) return;
+    const preview = importPreview;
+    if (endpoint() !== preview.base) {
+      showError("角色已切换，请重新导入并预览当前角色的档案。", true);
+      return;
+    }
     const fields = [...dialog.querySelectorAll("[data-transfer-field]")]
       .filter(item => item.checked).map(item => item.dataset.transferField);
     if (!fields.length) {
-      alert("至少勾选一个字段。");
+      showError("请选择要应用的字段。", true);
       return;
     }
     const apply = dialog.querySelector("[data-transfer-apply]");
+    if (apply.disabled) return;
+    showError("", true);
     apply.disabled = true;
     try {
-      await product.request("POST", endpoint("/profile-import/apply"), { document: importDocument, fields });
-      closeDialog();
-      window.location.reload();
+      await product.request("POST", preview.base + "/profile-import/apply", { document: preview.document, fields });
+      if (importPreview === preview) {
+        closeDialog();
+        if (endpoint() === preview.base) window.location.reload();
+      }
     } catch (error) {
+      if (importPreview === preview) showError(error?.message || "导入失败，请重试。", true);
+    } finally {
       apply.disabled = false;
-      alert(error?.message || "导入没有完成，请刷新后重试。");
     }
   }
 

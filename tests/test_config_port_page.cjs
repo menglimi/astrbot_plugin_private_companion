@@ -112,6 +112,16 @@ test("changing Bot while confirming import does not write to either selection", 
   assert.equal(calls.length, 0);
 });
 
+test("a missing page confirmation leaves the import pending without writing", async () => {
+  const {window, root, handlers, calls} = setup();
+  delete window.CompanionConfirm;
+  handlers.change({target: {matches: () => true, value: "x", files: [{size: 100,
+    async text() { return JSON.stringify({schema: "companion.config-export.v1", sections: {}}); }}]}});
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(calls.length, 0);
+  assert.match(root.innerHTML, /导入确认框尚未就绪/);
+});
+
 test("unselected role cannot export or import configuration", () => {
   const {window, root, setSelection} = setup();
   setSelection({target_id: null, role_id: null, bot_id: null});
