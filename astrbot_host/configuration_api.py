@@ -463,11 +463,17 @@ class ConfigurationWebAPI:
             data = None
             if action == "configure":
                 raw = await request.body()
-                if len(raw) > 32768:
+                # role_profile carries an optional 24 KiB JPEG avatar data URL
+                # (~32.8 KB base64) alongside persona fields; allow up to 96 KB
+                # for role_profile while keeping the 32 KB ceiling elsewhere.
+                if len(raw) > 98304:
                     raise TaskError("configuration_payload_too_large",
-                                    "configuration request exceeds 32 KB limit")
+                                    "configuration request exceeds 96 KB limit")
                 data = _document(raw, expected={"section", "operation_key", "edit_token", "changes"},
                                  optional=("reset", "target_id", "role_id"))
+                if data["section"] != "role_profile" and len(raw) > 32768:
+                    raise TaskError("configuration_payload_too_large",
+                                    "configuration request exceeds 32 KB limit")
                 if data["section"] not in self.sections:
                     raise TaskError("configuration_request_invalid", "unknown configuration section")
                 reset = data.get("reset", [])

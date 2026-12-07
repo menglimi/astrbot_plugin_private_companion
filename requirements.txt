@@ -2,7 +2,8 @@
 # (4.28 pins 12.3, 4.29 pins 13). Accept the host's pin instead of forcing a
 # downgrade/upgrade that AstrBot's dependency guard blocks: 12 through 14 are
 # the versions this plugin has been exercised against.
-Pillow>=12,<15
+# Pillow 11.2+ 兼容 AstrBot 4.27–4.30 运行环境，同时允许升级到 Pillow 12–14
+Pillow>=11.2,<15
 # Windows does not ship an IANA timezone database for zoneinfo.
 tzdata>=2025.2; sys_platform == "win32"
 # QWeather official-alert JWT signing (AstrBot's bundled runtime already includes it).

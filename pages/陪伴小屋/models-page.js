@@ -3837,7 +3837,21 @@ window.CompanionModelsPage = (() => {
     try {
       const data = await api("POST", path + "/image/output/save", {revision: i.config.revision, changes}, 45000);
       if (!current(ticket, s)) return;
-      imageConfigSet(s, data); i.configNotice = "生图模型与优先级已保存，后续任务将按各自队列尝试。";
+      imageConfigSet(s, data);
+      i.configNotice = data.auto_reconnected && data.host_registered
+        ? "生图模型与优先级已保存，并已自动接入当前 V2 执行器。"
+        : data.settings?.enabled && data.host_registered === false
+          ? "生图模型配置已保存，但尚未接入当前 V2 执行器；可点击上方「重连 V2 执行器」刷新。"
+          : "生图模型与优先级已保存，后续任务将按各自队列尝试。";
+      if (data.auto_reconnected) {
+        // Refresh native action registration status silently so "可调用" updates immediately after auto-reconnect.
+        void api("GET", path + "/image").then(imgData => {
+          if (!current(ticket, s) || !Array.isArray(imgData?.actions) || !imgData?.enabled) return;
+          if (!imageDirty(i)) i.draft = {...imgData.enabled};
+          i.data = imgData;
+          render();
+        }).catch(() => {});
+      }
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "生图模型配置保存结果未确认，请重新读取核对。"); }
     finally { i.configSaving = false; if (current(ticket, s)) render(); }
   }
@@ -3875,15 +3889,32 @@ window.CompanionModelsPage = (() => {
     const disable = disabled ? " disabled" : "";
     return `<label class="model-img-field"><span>${label}</span><input type="${type}" data-img-config-field="${esc(field)}" value="${esc(value ?? "")}" ${attrs}${disable}>${help ? `<small>${help}</small>` : ""}</label>`;
   }
+  function imageApiKeyStatus(item) {
+    if (item?.clear_api_key) {
+      return '<span class="model-img-key-status is-warn">待清除已保存密钥 · 点击下方「保存模型配置」生效</span>';
+    }
+    if (String(item?.api_key || "").trim()) {
+      return '<span class="model-img-key-status is-pending">待保存新密钥 · 点击下方「保存模型配置」生效</span>';
+    }
+    if (item?.api_key_set) {
+      const masked = item.api_key_hint ? ` · ${esc(item.api_key_hint)}` : "";
+      return `<span class="model-img-key-status is-saved">已保存${masked}</span>`;
+    }
+    return '<span class="model-img-key-status is-empty">未设置密钥</span>';
+  }
+  function imageApiKeyPlaceholder(item, emptyText) {
+    if (!item?.api_key_set) return emptyText;
+    return item.api_key_hint ? `已保存（${item.api_key_hint}）· 留空保留` : "已保存 · 留空保留";
+  }
   function imageEndpointConnectionFields(i, item, base, disabled) {
     const option = value => `<option value="${value}"${item.platform === value ? " selected" : ""}>${IMAGE_PLATFORMS[value]}</option>`;
     const options = `<optgroup label="已接入协议">${["auto", "openai", "openrouter", "xai", "agnes", "sensenova", "minimax", "doubao"].map(option).join("")}</optgroup><optgroup label="待适配 · 可保留原配置">${["bailian", "modelscope", "gemini"].map(option).join("")}</optgroup>`;
     const headerKey = `headers.${item.id}`;
     const headerCount = item.custom_header_names?.length || 0;
     const headerPlaceholder = item.custom_headers_set ? `已保存 ${headerCount} 个请求头 · 留空保留` : "可选：填写服务商要求的自定义请求头";
-    const keyField = `${imageConfigField("API Key", `${base}.api_key`, "", "password",
-      `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "按服务商要求填写"}"`,
-      item.api_key_set ? "输入新密钥会替换当前密钥。" : "不要求鉴权时可留空。", disabled)}${item.api_key_set ?
+    const keyField = `${imageConfigField("API Key", `${base}.api_key`, item.api_key || "", "password",
+      `autocomplete="new-password" placeholder="${esc(imageApiKeyPlaceholder(item, "按服务商要求填写"))}"`,
+      `${imageApiKeyStatus(item)} ${item.api_key_set ? "输入新密钥会替换当前密钥，留空保留原密钥。" : "不要求鉴权时可留空。"}`, disabled)}${item.api_key_set ?
       `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${base}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
     const headersField = `<label class="model-img-field model-img-json"><span>自定义请求头（JSON）</span><textarea rows="3" spellcheck="false" data-img-config-json="${esc(headerKey)}" placeholder="${esc(headerPlaceholder)}"${disabled ? " disabled" : ""}>${esc(i.configText?.[headerKey] || "")}</textarea><small>${item.custom_headers_set ? `已保存：${esc((item.custom_header_names || []).join("、"))}。` : "可留空。"}填写新对象会替换现有自定义请求头。</small></label>${item.custom_headers_set ?
       `<label class="model-img-field model-img-inline"><span>请求头</span><span><input type="checkbox" data-img-config-field="${base}.clear_custom_headers"${item.clear_custom_headers ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存请求头</span></label>` : ""}`;
@@ -3964,7 +3995,7 @@ window.CompanionModelsPage = (() => {
     const idleUnloadField = ref === "comfyui"
       ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
       : "";
-    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, item.api_key || "", "password", `autocomplete="new-password" placeholder="${esc(imageApiKeyPlaceholder(item, "可选"))}"`, `${imageApiKeyStatus(item)} ${item.api_key_set ? "输入新密钥会替换当前密钥，留空保留原密钥。" : ""}`, disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
     const workflowSection = ref === "comfyui"
       ? `<fieldset class="model-schema-group"><legend>工作流</legend><div class="model-img-route-grid">${flowFields}</div></fieldset>`
       : flowFields;
@@ -4004,7 +4035,7 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
-        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="${esc(config.network?.download_proxy || "")}" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>${String(config.network?.download_proxy || "").trim() ? "待保存新代理 · 点击下方保存生效" : "留空保留已保存代理"}</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -4174,7 +4205,7 @@ window.CompanionModelsPage = (() => {
       const choice = root?.querySelector("[data-img-route-choice]")?.value, queue = i.configDraft.operation_routes[imageCurrentOperation(i)];
       if (choice && !queue.includes(choice)) {
         queue.push(choice);
-        if (choice === "nai") i.configDraft.enabled = true;
+        i.configDraft.enabled = true;
       }
       render(); return;
     }
@@ -4190,9 +4221,12 @@ window.CompanionModelsPage = (() => {
       const max = i.config.limits?.max_endpoints || 24;
       if (i.configDraft.endpoints.length >= max) return;
       const id = `image-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      i.configDraft.endpoints.push({id, name: "", enabled: false,
-        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false,
+      i.configDraft.endpoints.push({id, name: "", enabled: true,
+        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false, api_key_hint: "",
         timeout_seconds: 180, quality: "", response_format: ""});
+      i.configDraft.enabled = true;
+      i.configBad = false;
+      i.configNotice = "已新增在线生图模型并开启生图后端总开关；填写 API 地址、模型 ID 与密钥后点击「保存模型配置」即可生效。";
       i.expandedImageRoutes ||= {};
       i.expandedImageRoutes["online:" + id] = true;
       i.configDraft.operation_routes[imageCurrentOperation(i)].push(`online:${id}`); render(); return;
@@ -5928,7 +5962,7 @@ window.CompanionModelsPage = (() => {
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
       for (const name of new Set([...Object.keys(base || {}), ...Object.keys(draft || {})])) {
-        if (same(base?.[name], draft?.[name])) continue;
+        if (name === 'api_key_hint' || same(base?.[name], draft?.[name])) continue;
         const label = `${prefix} · ${labels[name] || imageSchema?.sd_webui?.fields?.[name]?.label || name}`;
         if (['network','comfyui','sd_webui','parameters','operation_routes','generate','edit'].includes(name)
             && !Array.isArray(base?.[name]) && !Array.isArray(draft?.[name])) compare(base?.[name], draft?.[name], label);

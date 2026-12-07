@@ -9515,6 +9515,18 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .output-nai-stage-badge{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 var(--sp-1);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-family:var(--numeric-font);font-weight:650}
 .output-nai-stage-coord{color:var(--t-text-faint);font-family:var(--numeric-font);font-variant-numeric:tabular-nums;white-space:nowrap}
 .output-nai-stage-caption{color:var(--t-text);overflow-wrap:anywhere;min-width:0}
+.output-native-route-summary{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2) var(--sp-3)}
+.output-native-route-summary>div{display:grid;gap:var(--sp-1);min-width:0;flex:1 1 240px}
+.output-backend-overview-actions{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2)}
+.output-backend-route-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:var(--sp-2);margin:0 0 var(--sp-3)}
+.output-backend-route-facts>div{display:grid;gap:2px;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft)}
+.output-backend-route-facts dt{font-size:var(--fs-micro);color:var(--t-text-faint)}
+.output-backend-route-facts dd{margin:0;font-size:var(--fs-tiny);color:var(--t-text-strong);overflow-wrap:anywhere}
+.output-backend-overview-list{list-style:none;margin:0;padding:0;display:grid;gap:var(--sp-2)}
+.output-backend-overview-item{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft)}
+.output-backend-overview-copy{display:grid;gap:2px;min-width:0}
+.output-backend-overview-copy strong{font-size:var(--fs-tiny);color:var(--t-text-strong);overflow-wrap:anywhere}
+.output-backend-overview-copy span{font-size:var(--fs-micro);color:var(--t-text-soft);overflow-wrap:anywhere}
 @media(max-width:620px){.output-works [data-output-works-list]{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:520px){.output-nai-stage-body{grid-template-columns:minmax(0,1fr)}.output-nai-stage-canvas{max-width:168px;justify-self:center}}
 
@@ -12748,6 +12760,16 @@ body.reduce-motion :is(.model-fb-trigger,.model-fb-trigger-cta,.model-fb-chev,.m
   display:inline-flex;align-items:center;gap:var(--sp-1);
   font-size:var(--fs-micro);color:var(--t-text-soft);white-space:nowrap;cursor:pointer;
 }
+.model-img-key-status{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  margin-right:var(--sp-1);padding:1px var(--sp-2);
+  border-radius:var(--r-pill);font-size:var(--fs-micro);font-weight:550;
+  font-family:var(--numeric-font),monospace;vertical-align:baseline;
+}
+.model-img-key-status.is-saved{background:var(--m-green-bg);color:var(--m-green)}
+.model-img-key-status.is-pending{background:var(--m-sel);color:var(--m-accent)}
+.model-img-key-status.is-warn{background:var(--m-amber-bg);color:var(--m-amber)}
+.model-img-key-status.is-empty{background:var(--m-card2);color:var(--m-ink3)}
 
 /* pricing-workbench.css */
 /* 陪伴小屋 · 计价与汇率工作台（Pricing v2 暖纸青绿语义样式）

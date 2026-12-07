@@ -150,6 +150,18 @@ class IntegrationRegistry:
                         )
                         item.update(integration_state="waiting", reason=reason)
                         return item
+                if extension_id == "image" and runtime_status["state"] != "starting":
+                    image_state = IntegrationRegistry._image_output_readiness(
+                        native_extensions, application, declarations
+                    )
+                    if image_state is not None:
+                        item["output_readiness"] = image_state["output_readiness"]
+                        if not image_state["ready"]:
+                            item.update(
+                                integration_state=image_state["integration_state"],
+                                reason=image_state["reason"],
+                            )
+                            return item
                 if runtime_status["state"] == "starting":
                     item.update(integration_state="connected", reason="模块正在后台启动")
                 else:
@@ -159,6 +171,64 @@ class IntegrationRegistry:
         else:
             item.update(integration_state="degraded", reason="拓展正在移除")
         return item
+
+    @staticmethod
+    def _image_output_readiness(native_extensions, application, declarations):
+        """Align the overview badge with real image backend & host registration readiness."""
+        api_getter = getattr(native_extensions, "image_extension_api", None)
+        api = api_getter() if callable(api_getter) else None
+        reader = getattr(api, "output_configuration", None) if api is not None else None
+        if not callable(reader):
+            return None
+        try:
+            payload = reader()
+        except Exception:
+            return None
+        settings_doc = payload.get("settings") if isinstance(payload, dict) else None
+        if not isinstance(settings_doc, dict):
+            return None
+        output_enabled = bool(settings_doc.get("enabled"))
+        readiness_fn = getattr(native_extensions, "declaration_readiness", None)
+        external = getattr(application, "external", None)
+        providers = getattr(external, "providers", None) if external is not None else None
+        ready_actions = []
+        registered_actions = []
+        for declaration in declarations:
+            action = declaration.descriptor.tool.action
+            state = readiness_fn(declaration.host_tool_id) if callable(readiness_fn) else "ready"
+            if state == "ready":
+                ready_actions.append(action)
+                provider = providers.get(action) if isinstance(providers, dict) else None
+                if provider is not None and provider.descriptor == declaration.descriptor:
+                    registered_actions.append(action)
+        summary = {
+            "output_enabled": output_enabled,
+            "ready_actions": sorted(ready_actions),
+            "registered_actions": sorted(registered_actions),
+            "host_registered": bool(ready_actions and len(registered_actions) == len(ready_actions)),
+        }
+        if not output_enabled:
+            return {
+                "ready": False,
+                "integration_state": "disabled",
+                "reason": "生图后端总开关未开启，请在「模型与连接 → 生图模型」开启「启用 V2 生图后端」并保存",
+                "output_readiness": summary,
+            }
+        if not ready_actions:
+            return {
+                "ready": False,
+                "integration_state": "waiting",
+                "reason": "已开启生图总开关，但尚未配置可用的生图模型或本地后端",
+                "output_readiness": summary,
+            }
+        if isinstance(providers, dict) and not registered_actions:
+            return {
+                "ready": False,
+                "integration_state": "waiting",
+                "reason": "生图后端已配置，但尚未接入当前 V2 执行器，请点击「重连 V2 执行器」或重新保存配置",
+                "output_readiness": summary,
+            }
+        return {"ready": True, "integration_state": "connected", "reason": "生图后端已就绪", "output_readiness": summary}
 
     # Compatibility for code that called the old private helper directly.
     _bundled_provider = _bundled_extension
