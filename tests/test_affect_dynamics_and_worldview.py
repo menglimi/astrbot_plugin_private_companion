@@ -336,9 +336,10 @@ class WorldviewAndInnerVoicePureTests(unittest.TestCase):
         self.assertEqual(blank.resolved_mode, "modern")
         self.assertEqual(blank.note, "")
 
-        # auto detects ancient/xianxia canon cleanly.
+        # auto reads compiled SoulCompiledCard / worldview_era for ancient canon cleanly.
         ancient_auto = resolve_worldview({
             "worldview_adaptation": "auto",
+            "worldview_era": "ancient",
             "era": "大唐盛世",
             "world_name": "长安城",
             "scenes": "曲江茶肆与书院",
@@ -348,14 +349,23 @@ class WorldviewAndInnerVoicePureTests(unittest.TestCase):
         self.assertIn("古风", ancient_auto.note)
         self.assertIn("手机", ancient_auto.note)
 
-        # auto detects fantasy canon cleanly.
+        # auto reads compiled SoulCompiledCard / worldview_era for fantasy canon cleanly.
         fantasy_auto = resolve_worldview({
             "worldview_adaptation": "auto",
+            "worldview_era": "fantasy",
             "world_name": "星辉王国",
             "rules": "元素魔法与魔导学院",
         }, scene="weather")
         self.assertEqual(fantasy_auto.resolved_mode, "fantasy")
         self.assertIn("奇幻", fantasy_auto.note)
+
+        # Hobby mention ("现代女孩喜欢看古风汉服展") without compiled ancient card stays modern!
+        modern_hanfu = resolve_worldview({
+            "worldview_adaptation": "auto",
+            "scenes": "现代女孩喜欢周末去看古风汉服展",
+        })
+        self.assertEqual(modern_hanfu.resolved_mode, "modern")
+        self.assertEqual(modern_hanfu.note, "")
 
         # explicit modern/ancient/fantasy/custom all produce crisp static notes.
         self.assertIn("现代日常", worldview_grounding_note({"worldview_adaptation": "modern"}, scene="diary"))
@@ -396,8 +406,8 @@ class WorldviewAndInnerVoicePureTests(unittest.TestCase):
         self.assertEqual(adaptation_for_worldview_era("unknown"), "auto")
 
         self.assertEqual(worldview_era_for_profile({"worldview_adaptation": "ancient"}), "ancient")
-        self.assertEqual(worldview_era_for_profile({"worldview_adaptation": "modern", "scenes": "高中教室和图书馆"}), "campus")
-        self.assertEqual(worldview_era_for_profile({"worldview_adaptation": "auto", "world_name": "近未来空间站"}), "scifi")
+        self.assertEqual(worldview_era_for_profile({"worldview_adaptation": "modern", "worldview_era": "campus"}), "campus")
+        self.assertEqual(worldview_era_for_profile({"worldview_adaptation": "auto", "worldview_era": "scifi"}), "scifi")
         # Auto mode with campus era still produces 0 extra tokens; scifi era maps to fantasy grounding.
         self.assertEqual(resolve_worldview({"worldview_adaptation": "auto", "worldview_era": "campus"}).note, "")
         scifi_auto = resolve_worldview({"worldview_adaptation": "auto", "worldview_era": "scifi"}, scene="schedule")

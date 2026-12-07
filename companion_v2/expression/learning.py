@@ -49,93 +49,6 @@ INTENTS = frozenset({
 })
 _INTENT_SPLIT_RE = re.compile(r"[,，/|、;；]+")
 _INTENT_SPACE_RE = re.compile(r"[\s\-]+")
-_INTENT_SYNONYMS: dict[str, str] = {
-    # any
-    "all": "any", "general": "any", "default": "any", "none": "any",
-    "unspecified": "any", "unlimited": "any", "通用": "any", "不限": "any",
-    "全部": "any", "任意": "any", "无限制": "any", "默认": "any",
-    # acknowledgement
-    "ack": "acknowledgement", "acknowledge": "acknowledgement", "agree": "acknowledgement",
-    "agreement": "acknowledgement", "confirm": "acknowledgement", "confirmation": "acknowledgement",
-    "affirm": "acknowledgement", "affirmation": "acknowledgement", "response": "acknowledgement",
-    "reply": "acknowledgement", "echo": "acknowledgement",
-    "回应": "acknowledgement", "确认": "acknowledgement", "附和": "acknowledgement",
-    "赞同": "acknowledgement", "认同": "acknowledgement", "应答": "acknowledgement",
-    "接话": "acknowledgement", "认可": "acknowledgement",
-    # question
-    "ask": "question", "asking": "question", "query": "question", "inquiry": "question",
-    "inquire": "question", "curious": "question", "curiosity": "question", "qa": "question",
-    "提问": "question", "询问": "question", "发问": "question", "疑问": "question",
-    "追问": "question", "问答": "question", "好奇": "question",
-    # request
-    "ask_for": "request", "favor": "request", "favour": "request", "demand": "request",
-    "order": "request", "command": "request",
-    "请求": "request", "要求": "request", "拜托": "request", "请托": "request",
-    # help
-    "assist": "help", "assistance": "help", "advice": "help", "advise": "help",
-    "explain": "help", "explanation": "help", "guide": "help", "guidance": "help",
-    "suggest": "help", "suggestion": "help", "solve": "help", "troubleshoot": "help",
-    "answer": "help",
-    "帮助": "help", "协助": "help", "求助": "help", "解答": "help",
-    "解释": "help", "建议": "help", "指导": "help", "帮忙": "help",
-    # comfort
-    "console": "comfort", "consolation": "comfort", "soothe": "comfort",
-    "reassure": "comfort", "reassurance": "comfort", "support": "comfort",
-    "empathy": "comfort", "empathetic": "comfort", "care": "comfort", "caring": "comfort",
-    "encourage": "comfort", "encouragement": "comfort",
-    "安慰": "comfort", "安抚": "comfort", "宽慰": "comfort", "鼓励": "comfort",
-    "共情": "comfort", "体贴": "comfort", "关心": "comfort", "陪伴": "comfort",
-    # play
-    "playful": "play", "joke": "play", "joking": "play", "humor": "play",
-    "humour": "play", "humorous": "play", "fun": "play", "funny": "play",
-    "meme": "play", "wit": "play", "witty": "play",
-    "玩梗": "play", "开玩笑": "play", "玩笑": "play", "搞笑": "play",
-    "幽默": "play", "玩闹": "play", "打趣": "play", "逗乐": "play", "整活": "play",
-    # tease
-    "teasing": "tease", "banter": "tease", "roast": "tease", "roasting": "tease",
-    "mock": "tease", "mocking": "tease", "sarcasm": "tease", "sarcastic": "tease",
-    "tsukkomi": "tease", "kidding": "tease",
-    "吐槽": "tease", "调侃": "tease", "揶揄": "tease", "损友": "tease",
-    "反讽": "tease", "毒舌": "tease", "互怼": "tease",
-    # intimacy
-    "intimate": "intimacy", "affection": "intimacy", "affectionate": "intimacy",
-    "flirt": "intimacy", "flirting": "intimacy", "coquetry": "intimacy",
-    "sweet": "intimacy", "romantic": "intimacy", "clingy": "intimacy",
-    "tender": "intimacy", "warm": "intimacy",
-    "亲密": "intimacy", "亲昵": "intimacy", "撒娇": "intimacy", "暧昧": "intimacy",
-    "示好": "intimacy", "贴贴": "intimacy", "温柔": "intimacy", "甜蜜": "intimacy", "宠溺": "intimacy",
-    # boundary
-    "refuse": "boundary", "refusal": "boundary", "decline": "boundary",
-    "reject": "boundary", "rejection": "boundary", "limit": "boundary",
-    "serious": "boundary", "warning": "boundary", "warn": "boundary", "stop": "boundary",
-    "拒绝": "boundary", "婉拒": "boundary", "边界": "boundary", "底线": "boundary",
-    "严肃": "boundary", "制止": "boundary", "提醒": "boundary",
-    # emotion
-    "emotional": "emotion", "express": "emotion", "expression": "emotion",
-    "vent": "emotion", "venting": "emotion", "complain": "emotion",
-    "complaint": "emotion", "complaining": "emotion", "rant": "emotion",
-    "mood": "emotion", "feeling": "emotion", "feelings": "emotion",
-    "emoting": "emotion", "share_feeling": "emotion",
-    "情绪": "emotion", "抒情": "emotion", "情感": "emotion", "抱怨": "emotion",
-    "倾诉": "emotion", "宣泄": "emotion", "感叹": "emotion", "感慨": "emotion",
-    "表达情绪": "emotion",
-    # casual
-    "chat": "casual", "chitchat": "casual", "chit_chat": "casual",
-    "smalltalk": "casual", "small_talk": "casual", "daily": "casual",
-    "everyday": "casual", "relaxed": "casual", "informal": "casual",
-    "greeting": "casual", "greet": "casual", "farewell": "casual",
-    "goodbye": "casual", "hangout": "casual", "sharing": "casual",
-    "share": "casual", "narrative": "casual", "comment": "casual", "commentary": "casual",
-    "闲聊": "casual", "日常": "casual", "随便聊聊": "casual", "寒暄": "casual",
-    "问候": "casual", "打招呼": "casual", "道别": "casual", "晚安": "casual",
-    "早安": "casual", "分享": "casual", "聊天": "casual", "随口": "casual",
-    # proactive
-    "initiate": "proactive", "initiation": "proactive", "check_in": "proactive",
-    "checkin": "proactive", "follow_up": "proactive", "followup": "proactive",
-    "outreach": "proactive", "nudge": "proactive",
-    "主动": "proactive", "主动联系": "proactive", "开场": "proactive",
-    "找话题": "proactive", "破冰": "proactive", "回访": "proactive",
-}
 APPLICABILITY_FIELDS = frozenset({
     "channels", "relationship_stages", "emotion_gates", "intent", "keywords",
 })
@@ -324,28 +237,25 @@ def forms_match_duplicate(left_form, right_form, *, left_handles=(), right_handl
 
 
 def _normalize_intent_token(raw_token: str) -> str | None:
-    """Map one trimmed string token to a canonical ``INTENTS`` value if recognized."""
+    """Match one trimmed string token strictly against the 13-item canonical ``INTENTS`` enum."""
     cleaned = unicodedata.normalize("NFKC", raw_token).strip().casefold()
     if not cleaned:
         return None
     if cleaned in INTENTS:
         return cleaned
-    if cleaned in _INTENT_SYNONYMS:
-        return _INTENT_SYNONYMS[cleaned]
     underscored = _INTENT_SPACE_RE.sub("_", cleaned).strip("_")
     if underscored in INTENTS:
         return underscored
-    return _INTENT_SYNONYMS.get(underscored)
+    return None
 
 
 def _normalize_intent(raw_intent: object) -> str:
     """Defensively normalize LLM-produced ``applicability.intent`` into ``INTENTS``.
 
-    Handles ``None`` / blank strings / empty lists -> ``"any"``, lists (unwrapping
-    ``"any"`` or picking the first recognized canonical/synonym value), common
-    Chinese/English synonyms, delimited multi-intent strings, and safe fallback
-    to ``"any"`` for unrecognized string labels. Non-string/non-list types (such
-    as numbers, booleans, or dicts) still raise ``invalid_applicability``.
+    Accepts exact 13-item canonical enum strings (case-insensitive), ``None`` /
+    blank strings / empty lists -> ``"any"``, lists / delimited multi-intent
+    strings containing canonical values, and safely falls back to ``"any"`` for
+    unrecognized labels. Non-string/non-list types raise ``invalid_applicability``.
     """
     if raw_intent is None:
         return "any"
@@ -498,7 +408,7 @@ def laya_intent_matches(applicability, decision):
 
 INSTRUCTION = """只观察可借鉴的表达形式：句长、节奏、标点、措辞、直接程度和排版，捕捉长期相处中自然耳濡目染的呼吸节拍、软化语气的小助词或熟稔接话方式。区分明确反馈与偶然写法，不从少量样本推断身份、性格、情绪、健康、关系或稳定偏好；证据不足就不提候选，一次说法不概括为长期习惯。
 每项引用输入中的真实 evidence_handle，写清可复用形式及使用条件；proposal 写成角色能以自身性格底色自然化用的表达习惯，而非机械复读；这里只提出待审核候选，不宣称已学习或保存。
-填写 applicability：channels 选 private/group/proactive/qzone/tts，必须包含来源频道；relationship_stages 选 stranger/familiar/close/any，emotion_gates 选 normal/positive/low/guarded/any，intent 选 acknowledgement/question/request/help/comfort/play/tease/intimacy/boundary/emotion/casual/proactive/any，keywords 最多 8 个简短情境词。any 表示“不限”，只能单独使用，不能与具体值并列。其他条件依据不足时用 any 或空关键词，不猜身份、关系或心情。条件是建议的使用范围，不是事实声明，应用时缺失不等于匹配。
+填写 applicability：channels 选 private/group/proactive/qzone/tts，必须包含来源频道；relationship_stages 选 stranger/familiar/close/any，emotion_gates 选 normal/positive/low/guarded/any，intent 严格从以下 13 个英文枚举值中选一个（勿填中文或近义词）：acknowledgement/question/request/help/comfort/play/tease/intimacy/boundary/emotion/casual/proactive/any，keywords 最多 8 个简短情境词。any 表示“不限”，只能单独使用，不能与具体值并列。其他条件依据不足时用 any 或空关键词，不猜身份、关系或心情。条件是建议的使用范围，不是事实声明，应用时缺失不等于匹配。
 每条候选都必须填写 expression：kind=style 时 pattern 是能被自然改写的具体说法；kind=grammar 时 pattern 是可复用的句法结构。observation 和 expression.situation 说明证据发生的情境，不要用“口语化、自然、简短”代替实际模板；语法习惯不要伪装成口头禅。实在没有具体形式时返回空 signals，不要省略 expression 字段凑候选。
 仅输出符合给定 JSON Schema 的 JSON，不附推理过程。"""
 

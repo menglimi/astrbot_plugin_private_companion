@@ -1401,7 +1401,7 @@ class ContactSchedule:
                 or digest(batch["role_instruction"]) != receipt["role_hash"]):
             raise TaskError("contact_conversation_changed", "diagnostic contact lost its original conversation or persona")
 
-    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction=""):
+    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction="", soul_card=None):
         if (context.scope.kind.value != "private" or preferences.reason("followup")
                 or interaction is None or self.contacts.history is None):
             return None
@@ -1410,7 +1410,13 @@ class ContactSchedule:
         # / reserved personas stay quietly restrained instead of chasing.
         if interaction.get("contacts_since_last_input", 0) > 1:
             return None
-        profile = analyze_persona_proactive_profile(role_instruction)
+        if soul_card is None and role_instruction:
+            from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
+            soul_card = SoulCardCache(self.runtime).get(
+                persona_fingerprint(role_instruction),
+                owner_key=context.role_binding.role.subject_id,
+            )
+        profile = analyze_persona_proactive_profile(role_instruction, soul_card=soul_card)
         if not profile.allows_unanswered_afterglow:
             return None
         row = self.runtime.read_one("""SELECT d.*, c.contact_id, c.record_json

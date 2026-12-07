@@ -18,6 +18,8 @@ from dataclasses import dataclass
 import re
 from typing import Any, Mapping
 
+from .soul_compiled_card import SoulCompiledCard, coerce_soul_compiled_card
+
 
 WORLDVIEW_MODES: tuple[str, ...] = ("auto", "modern", "ancient", "fantasy", "custom")
 SOUL_WORLDVIEW_ERAS: tuple[str, ...] = ("modern", "campus", "ancient", "fantasy", "scifi")
@@ -73,40 +75,6 @@ _INJECTION_DIRECTIVE_RE = re.compile(
     r"(?:忽略|无视)(?:以上|之前|前面|先前|所有|全部){1,2}(?:指令|规则|提示词?|要求|设定)|"
     r"覆盖系统(?:提示词?|指令|规则)"
     r")",
-    re.IGNORECASE,
-)
-_CAMPUS_CUE_RE = re.compile(
-    r"(?:校园|高中|大学|中学|学院|教室|社团|宿舍|图书馆|操场|学长|学姐|同学|校服|campus)",
-    re.IGNORECASE,
-)
-_SCIFI_CUE_RE = re.compile(
-    r"(?:科幻|赛博朋克|星际|星舰|机甲|近未来|太空|空间站|宇宙飞船|仿生人|人工智|终端|短波|漂浮城|sci-?fi|cyberpunk)",
-    re.IGNORECASE,
-)
-
-_PROFILE_SCAN_FIELDS = (
-    "world_name",
-    "era",
-    "tone",
-    "rules",
-    "scenes",
-    "world",
-    "world_extra",
-    "species",
-    "occupation",
-    "key_lore",
-)
-
-_ANCIENT_CUE_RE = re.compile(
-    r"(?:古风|古代|先秦|秦汉|魏晋|大唐|唐朝|大宋|宋朝|明朝|清朝|江湖|武侠|仙侠|修仙|修真|"
-    r"宗门|门派|书院|客栈|茶肆|酒楼|朝廷|皇宫|王府|府邸|衙门|锦衣卫|书信|飞鸽|御剑|灵气|"
-    r"丹药|炼丹|道观|寺庙|长街|长安|洛阳|江南水乡|师尊|师兄|师姐|弟子|侠客|剑客|公子|姑娘|王爷|太子)",
-    re.IGNORECASE,
-)
-_FANTASY_CUE_RE = re.compile(
-    r"(?:奇幻|西幻|魔幻|异世界|异世|魔法|魔导|魔力|法师|魔女|圣骑士|冒险者|公会|精灵|矮人|"
-    r"龙族|巨龙|魔兽|地下城|星界|神明|神殿|炼金术|魔药|学院都市|异能|蒸汽朋克|赛博朋克|"
-    r"星际|星舰|机甲|魔法学院|王国|帝国|骑士团|秘境|元素|咒语|结界|fantasy|magic)",
     re.IGNORECASE,
 )
 
@@ -174,42 +142,40 @@ def adaptation_for_worldview_era(era: Any) -> str:
     return WORLDVIEW_ERA_TO_ADAPTATION.get(value, DEFAULT_WORLDVIEW_MODE)
 
 
-def _profile_corpus(profile_values: Mapping[str, Any] | None) -> str:
-    if not isinstance(profile_values, Mapping):
-        return ""
-    fields = (*_PROFILE_SCAN_FIELDS, "worldview_custom_note")
-    return "\n".join(
-        str(profile_values.get(field) or "").strip()
-        for field in fields
-        if str(profile_values.get(field) or "").strip()
-    )
+def _compiled_era(
+    profile_values: Mapping[str, Any] | None,
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
+) -> str:
+    """Read authoritative ``worldview_era`` from ``SoulCompiledCard`` or explicit profile hint."""
+    card = coerce_soul_compiled_card(soul_card) if soul_card is not None else None
+    if card is None and isinstance(profile_values, Mapping) and profile_values.get("soul_compiled_card") is not None:
+        card = coerce_soul_compiled_card(profile_values.get("soul_compiled_card"))
+    if card is not None and card.worldview_era in SOUL_WORLDVIEW_ERAS:
+        return card.worldview_era
+    if isinstance(profile_values, Mapping):
+        explicit_era = str(profile_values.get("worldview_era") or "").strip().lower()
+        if explicit_era in SOUL_WORLDVIEW_ERAS:
+            return explicit_era
+    return ""
 
 
-def worldview_era_for_profile(profile_values: Mapping[str, Any] | None) -> str:
-    """Project role profile fields onto the canonical 5-value ``SOUL_WORLDVIEW_ERAS`` vocabulary."""
+def worldview_era_for_profile(
+    profile_values: Mapping[str, Any] | None,
+    *,
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
+) -> str:
+    """Project role profile + compiled soul card onto canonical ``SOUL_WORLDVIEW_ERAS``."""
     values = profile_values if isinstance(profile_values, Mapping) else {}
     configured = normalize_worldview_mode(values.get("worldview_adaptation"))
-    corpus = _profile_corpus(values)
+    compiled = _compiled_era(values, soul_card)
     if configured == "ancient":
         return "ancient"
     if configured == "fantasy":
-        if corpus and _SCIFI_CUE_RE.search(corpus) and not _ANCIENT_CUE_RE.search(corpus):
-            return "scifi"
-        return "fantasy"
+        return "scifi" if compiled == "scifi" else "fantasy"
     if configured == "modern":
-        return "campus" if corpus and _CAMPUS_CUE_RE.search(corpus) else "modern"
-    # auto / custom: respect explicit worldview_era hint when present, else infer from profile corpus.
-    explicit_era = str(values.get("worldview_era") or "").strip().lower()
-    if explicit_era in SOUL_WORLDVIEW_ERAS:
-        return explicit_era
-    if corpus:
-        if _SCIFI_CUE_RE.search(corpus):
-            return "scifi"
-        detected = detect_worldview_from_profile(values)
-        if detected in ("ancient", "fantasy"):
-            return detected
-        if _CAMPUS_CUE_RE.search(corpus):
-            return "campus"
+        return "campus" if compiled == "campus" else "modern"
+    if compiled:
+        return compiled
     return ADAPTATION_TO_SOUL_ERA.get(configured, "modern")
 
 
@@ -240,30 +206,28 @@ def _clean_text(raw: Any, *, max_chars: int) -> str:
     return sanitize_worldview_custom_note(raw, max_chars=max_chars)
 
 
-def detect_worldview_from_profile(profile_values: Mapping[str, Any] | None) -> str | None:
-    """Detect ``ancient`` or ``fantasy`` from static role-profile world fields, else None."""
-    if not isinstance(profile_values, Mapping):
+def detect_worldview_from_profile(
+    profile_values: Mapping[str, Any] | None,
+    *,
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
+) -> str | None:
+    """Resolve ``ancient`` or ``fantasy`` from compiled ``SoulCompiledCard`` / explicit era, else None.
+
+    Eliminates regex keyword scanning over free-text persona descriptions so
+    modern personas mentioning hobbies like "古风汉服展" are never misclassified.
+    """
+    compiled = _compiled_era(profile_values, soul_card)
+    if not compiled:
         return None
-    corpus = "\n".join(
-        str(profile_values.get(field) or "").strip()
-        for field in _PROFILE_SCAN_FIELDS
-        if str(profile_values.get(field) or "").strip()
-    )
-    if not corpus:
-        return None
-    ancient_hits = len(_ANCIENT_CUE_RE.findall(corpus))
-    fantasy_hits = len(_FANTASY_CUE_RE.findall(corpus))
-    if ancient_hits == 0 and fantasy_hits == 0:
-        return None
-    if ancient_hits >= fantasy_hits:
-        return "ancient"
-    return "fantasy"
+    mapped = adaptation_for_worldview_era(compiled)
+    return mapped if mapped in ("ancient", "fantasy") else None
 
 
 def resolve_worldview(
     profile_values: Mapping[str, Any] | None,
     *,
     scene: str = "general",
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
 ) -> WorldviewResolution:
     """Resolve static role-level worldview grounding note with 0 per-turn drift."""
     values = profile_values if isinstance(profile_values, Mapping) else {}
@@ -290,11 +254,7 @@ def resolve_worldview(
         return WorldviewResolution(configured, configured, "explicit", note)
 
     # auto mode: zero extra tokens for blank or ordinary modern/campus profiles.
-    detected = detect_worldview_from_profile(values)
-    if detected is None and values.get("worldview_era"):
-        mapped_era = adaptation_for_worldview_era(values.get("worldview_era"))
-        if mapped_era in ("ancient", "fantasy"):
-            detected = mapped_era
+    detected = detect_worldview_from_profile(values, soul_card=soul_card)
     if detected in ("ancient", "fantasy"):
         note = _SCENE_NOTES[detected][resolved_scene]
         return WorldviewResolution("auto", detected, "auto_detected", note)
@@ -305,9 +265,10 @@ def worldview_grounding_note(
     profile_values: Mapping[str, Any] | None,
     *,
     scene: str = "general",
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
 ) -> str:
     """Convenience wrapper returning only the concise static grounding note (or ``""``)."""
-    return resolve_worldview(profile_values, scene=scene).note
+    return resolve_worldview(profile_values, scene=scene, soul_card=soul_card).note
 
 
 def format_inner_voice_prompt(

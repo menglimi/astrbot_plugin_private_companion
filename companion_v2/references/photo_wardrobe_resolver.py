@@ -20,39 +20,29 @@ import re
 from .models import WardrobeItem, WardrobeOutfit, WardrobeSlot
 
 
-_RAIN_TOKENS = ("雨", "阵雨", "雷雨", "小雨", "中雨", "大雨", "暴雨", "毛毛雨", "rain", "drizzle", "shower", "storm")
-_SNOW_TOKENS = ("雪", "雨夹雪", "暴雪", "小雪", "中雪", "大雪", "snow", "sleet", "blizzard")
-_SUN_TOKENS = ("晴", "阳", "clear", "sun", "sunny")
-_WARM_KEYWORDS = ("大衣", "羽绒", "毛衣", "针织", "羊毛", "羊绒", "围巾", "保暖", "厚", "棉服", "短靴", "马丁靴",
-                  "coat", "wool", "sweater", "knit", "down", "puffer", "scarf", "boot", "warm", "fleece")
-_RAIN_KEYWORDS = ("风衣", "冲锋衣", "防风", "防泼水", "防水", "连帽", "雨", "短靴", "马丁靴",
-                  "trench", "windbreaker", "waterproof", "rain", "hooded", "boot")
-_LIGHT_KEYWORDS = ("短袖", "无袖", "背心", "吊带", "短裙", "碎花", "棉麻", "雪纺", "凉鞋", "夏", "清爽", "薄",
-                   "short sleeve", "sleeveless", "sundress", "linen", "chiffon", "sandal", "summer", "light")
-_COZY_KEYWORDS = ("居家", "家居", "软糯", "宽松", "舒适", "毛衣", "针织", "开衫", "卫衣", "睡衣",
-                  "lounge", "cozy", "soft", "home", "cardigan", "hoodie", "knit")
+# Structured English garment tags (sourced from WardrobeItem structured fields
+# or English tags) replace brittle Chinese clothing keyword lists.
+_WARM_EN_TAGS = frozenset({"coat", "wool", "sweater", "knit", "down", "puffer", "scarf", "boot", "warm", "fleece", "winter", "cold", "freezing"})
+_RAIN_EN_TAGS = frozenset({"trench", "windbreaker", "waterproof", "rain", "rainy", "hooded", "boot"})
+_LIGHT_EN_TAGS = frozenset({"short sleeve", "sleeveless", "sundress", "linen", "chiffon", "sandal", "summer", "light", "hot"})
+_COZY_EN_TAGS = frozenset({"lounge", "cozy", "soft", "home", "cardigan", "hoodie", "knit", "pajamas"})
 
 _MIRROR_SELFIE_RE = re.compile(
-    r"对镜(?:自拍|拍|照)|镜子(?:自拍|前|里)|全身镜|试衣镜|镜面自拍|照镜子"
-    r"|\bmirror[\s_-]*selfie\b|\bfull[\s_-]*length\s+mirror\b|\bin\s+front\s+of\s+(?:a|the)\s+mirror\b",
+    r"对镜|全身镜|\bmirror[\s_-]*selfie\b|\bfull[\s_-]*length\s+mirror\b",
     re.IGNORECASE,
 )
 
-# Conflict phrase groups used when stripping residual contradictory garments from text prompts.
-_DRESS_KEYWORDS = ("连衣裙", "长裙", "洋装", "旗袍", "和服", "汉服", "套裙", "dress", "sundress", "one-piece", "jumpsuit")
+# English garment phrase patterns used only when stripping residual conflicting English nouns.
 _PANTS_PHRASES_RE = re.compile(
-    r"(?:浅蓝|深蓝|黑色|白色|灰色|水洗|高腰|直筒|修身|宽松)?(?:牛仔裤|长裤|西裤|运动裤|阔腿裤|短裤)"
-    r"|\b(?:blue\s+|denim\s+|black\s+|straight\s+|wide[\s-]leg\s+)?(?:jeans|trousers|pants|shorts)\b",
+    r"\b(?:blue\s+|denim\s+|black\s+|straight\s+|wide[\s-]leg\s+)?(?:jeans|trousers|pants|shorts)\b",
     re.IGNORECASE,
 )
 _SKIRT_PHRASES_RE = re.compile(
-    r"(?:格纹|百褶|高腰|A字|半身|牛仔)?(?:短裙|半身裙|百褶裙|长裙)"
-    r"|\b(?:pleated\s+|mini\s+|midi\s+|denim\s+)?skirt\b",
+    r"\b(?:pleated\s+|mini\s+|midi\s+|denim\s+)?skirt\b",
     re.IGNORECASE,
 )
 _DRESS_PHRASES_RE = re.compile(
-    r"(?:碎花|白色|黑色|奶黄|收腰|蕾丝)?(?:连衣裙|洋装|礼服裙)"
-    r"|\b(?:floral\s+|summer\s+|midi\s+|maxi\s+)?(?:sundress|dress|jumpsuit)\b",
+    r"\b(?:floral\s+|summer\s+|midi\s+|maxi\s+)?(?:sundress|dress|jumpsuit)\b",
     re.IGNORECASE,
 )
 
@@ -209,10 +199,31 @@ def classify_weather_profile(weather: Mapping | None, local_date: str | date | N
     wind = _parse_float(weather.get("wind_kph"))
     condition = str(weather.get("condition") or "").strip()
     folded = condition.casefold()
-    rainy = any(token in folded for token in _RAIN_TOKENS)
-    snowy = any(token in folded for token in _SNOW_TOKENS)
-    sunny = (not rainy and not snowy) and any(token in folded for token in _SUN_TOKENS)
-    windy = (wind is not None and wind >= 24.0) or ("风" in condition and "微风" not in condition) or ("wind" in folded)
+    precip = str(weather.get("precip_kind") or "").strip().lower()
+    rainy = (
+        bool(weather.get("rainy"))
+        or precip == "rain"
+        or "雨" in condition
+        or any(tok in folded for tok in ("rain", "drizzle", "shower", "storm"))
+    )
+    snowy = (
+        bool(weather.get("snowy"))
+        or precip == "snow"
+        or "雪" in condition
+        or any(tok in folded for tok in ("snow", "sleet", "blizzard"))
+    )
+    sunny = (not rainy and not snowy) and (
+        bool(weather.get("sunny"))
+        or precip == "clear"
+        or "晴" in condition
+        or any(tok in folded for tok in ("clear", "sun"))
+    )
+    windy = (
+        bool(weather.get("windy"))
+        or (wind is not None and wind >= 24.0)
+        or ("风" in condition and "微风" not in condition)
+        or ("wind" in folded)
+    )
     if temp is None:
         temp_band = "cold" if snowy else "cool" if rainy else "unknown"
     elif temp <= 5.0:
@@ -352,23 +363,43 @@ def _garment_blob(entry) -> str:
     return ""
 
 
+def _bottom_kind_for(entry) -> str:
+    if isinstance(entry, WardrobeItem):
+        if entry.bottom_kind:
+            return entry.bottom_kind
+        blob = " ".join((*entry.garment_tags_en, *entry.tags, entry.name)).casefold()
+    elif isinstance(entry, Mapping):
+        explicit = str(entry.get("bottom_kind") or "").strip().lower()
+        if explicit:
+            return explicit
+        blob = _garment_blob(entry)
+    else:
+        return ""
+    if any(tok in blob for tok in ("dress", "sundress", "one-piece", "jumpsuit")):
+        return "dress"
+    if "skirt" in blob:
+        return "skirt"
+    if any(tok in blob for tok in ("jeans", "pants", "trousers", "shorts")):
+        return "pants"
+    return ""
+
+
 def strip_conflicting_garment_phrases(text: str, selected_slots: Mapping[str, WardrobeItem | Mapping]) -> str:
-    """Strip contradictory garment nouns from fallback text when selected slots already define them."""
+    """Strip contradictory garment nouns from fallback text using structured ``bottom_kind`` / slots."""
     if not isinstance(text, str) or not text.strip() or not selected_slots:
         return text or ""
     result = text
     whole_item = selected_slots.get(WardrobeSlot.WHOLE.value)
     lower_item = selected_slots.get(WardrobeSlot.LOWER.value)
     if whole_item is not None:
-        whole_blob = _garment_blob(whole_item)
-        if any(token in whole_blob for token in _DRESS_KEYWORDS):
+        if _bottom_kind_for(whole_item) == "dress":
             result = _PANTS_PHRASES_RE.sub("", result)
     elif lower_item is not None:
-        lower_blob = _garment_blob(lower_item)
-        if any(tok in lower_blob for tok in ("裙", "skirt")):
+        lower_kind = _bottom_kind_for(lower_item)
+        if lower_kind == "skirt":
             result = _PANTS_PHRASES_RE.sub("", result)
             result = _DRESS_PHRASES_RE.sub("", result)
-        elif any(tok in lower_blob for tok in ("裤", "jeans", "pants", "trousers", "shorts")):
+        elif lower_kind in ("pants", "shorts"):
             result = _SKIRT_PHRASES_RE.sub("", result)
             result = _DRESS_PHRASES_RE.sub("", result)
     # Clean dangling separators left behind after stripping.
@@ -412,10 +443,27 @@ def _item_blob(item: WardrobeItem) -> str:
     return " ".join((
         item.name,
         item.description,
+        " ".join(item.garment_tags_en),
         " ".join(item.tags),
         " ".join(item.style_tags),
         " ".join(item.season_tags),
     )).casefold()
+
+
+def _item_is_warm(item: WardrobeItem, blob: str) -> bool:
+    return item.thermal_tier in {"freezing", "cold"} or any(k in blob for k in _WARM_EN_TAGS)
+
+
+def _item_is_light(item: WardrobeItem, blob: str) -> bool:
+    return item.thermal_tier in {"warm", "hot"} or any(k in blob for k in _LIGHT_EN_TAGS)
+
+
+def _item_is_rain_friendly(item: WardrobeItem, blob: str) -> bool:
+    return item.rain_friendly or any(k in blob for k in _RAIN_EN_TAGS)
+
+
+def _item_is_cozy(item: WardrobeItem, blob: str) -> bool:
+    return item.cozy or any(k in blob for k in _COZY_EN_TAGS)
 
 
 def _score_item(
@@ -434,20 +482,20 @@ def _score_item(
     elif item.season_tags:
         score -= 1.5
     if weather.is_chilly:
-        if any(k in blob for k in _WARM_KEYWORDS):
+        if _item_is_warm(item, blob):
             score += 4.0
-        if any(k in blob for k in _LIGHT_KEYWORDS):
+        if _item_is_light(item, blob):
             score -= 4.5
     elif weather.temp_band in {"warm", "hot"}:
-        if any(k in blob for k in _LIGHT_KEYWORDS):
+        if _item_is_light(item, blob):
             score += 3.5
-        if any(k in blob for k in _WARM_KEYWORDS):
+        if _item_is_warm(item, blob):
             score -= 4.0
     if weather.rainy or weather.windy:
-        if any(k in blob for k in _RAIN_KEYWORDS):
+        if _item_is_rain_friendly(item, blob):
             score += 3.5
     if sleep.short_sleep or sleep.late_sleep:
-        if any(k in blob for k in _COZY_KEYWORDS):
+        if _item_is_cozy(item, blob):
             score += 2.2
     if item.item_id in recent_worn_ids or _on_cooldown(
         item.last_worn_at, item.rotation_cooldown_days, local_date, default_rotation_days=default_rotation_days
@@ -680,7 +728,7 @@ def resolve_outfit_for_context(
     elif weather_profile.temp_band in {"warm", "hot"} and not weather_profile.rainy:
         # Don't force heavy outerwear on hot/warm sunny days.
         outer_item = raw_slots.get(WardrobeSlot.OUTER.value)
-        if outer_item is not None and any(k in _item_blob(outer_item) for k in _WARM_KEYWORDS):
+        if outer_item is not None and _item_is_warm(outer_item, _item_blob(outer_item)):
             raw_slots.pop(WardrobeSlot.OUTER.value, None)
 
     clean_slots, stripped = strip_conflicting_garments(
