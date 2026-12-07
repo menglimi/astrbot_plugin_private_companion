@@ -98,7 +98,7 @@ window.CompanionAppearancePage = (() => {
     </div>
   `;
 
-  let root = null, state = null, version = 0, unsubBrandIcon = null;
+  let root = null, state = null, version = 0, unsubBrandIcon = null, onConfigTierEvent = null;
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g,
     ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -225,6 +225,70 @@ window.CompanionAppearancePage = (() => {
     </section>`;
   }
 
+  function countHiddenRailSections() {
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return 0;
+    const nav = document.getElementById("shellNav");
+    if (!nav || typeof nav.querySelectorAll !== "function") return 0;
+    return nav.querySelectorAll("[data-shell-section][hidden]").length;
+  }
+
+  function configTierBarMarkup() {
+    const tiers = window.CompanionConfigTiers;
+    if (!tiers || typeof tiers.renderTierBar !== "function") return "";
+    const dirtyCount = typeof tiers.collectDirtyCount === "function" ? tiers.collectDirtyCount() : 0;
+    return tiers.renderTierBar({
+      activeSection: "appearance",
+      dirtyCount,
+      hiddenNavCount: countHiddenRailSections(),
+      showCoreHub: true,
+    });
+  }
+
+  function configTierSection() {
+    const markup = configTierBarMarkup();
+    return `<section class="ap-surface ap-config-tier-panel" aria-label="配置视图"${markup ? "" : " hidden"}>
+      <header class="ap-panel-head"><div class="ap-panel-title"><h2>配置视图层级</h2>
+        <p>按使用深度控制左侧导航与各配置页的参数展示密度；你修改过的设置始终自动保留可见。</p></div>
+        <span class="ap-count-badge">全站即时生效</span></header>
+      <div class="ap-config-tier-slot" data-ap-config-tier-slot>${markup}</div>
+    </section>`;
+  }
+
+  function hydrateConfigTierIcons(scope) {
+    if (!scope || typeof scope.querySelectorAll !== "function") return;
+    const nodes = scope.querySelectorAll("[data-lucide]");
+    if (nodes && nodes.length && typeof window.lucide?.createIcons === "function") {
+      window.lucide.createIcons({ nodes: [...nodes], attrs: { "aria-hidden": "true" } });
+    }
+  }
+
+  function captureConfigTierFocus(slot) {
+    if (typeof document === "undefined" || !slot || typeof slot.contains !== "function") return "";
+    const active = document.activeElement;
+    if (!active || !slot.contains(active)) return "";
+    if (active.dataset?.cfgTier) return `[data-cfg-tier="${active.dataset.cfgTier}"]`;
+    if (active.hasAttribute?.("data-cfg-core-hub-toggle")) return "[data-cfg-core-hub-toggle]";
+    if (active.hasAttribute?.("data-cfg-tier-clear-penetration")) return "[data-cfg-tier-clear-penetration]";
+    if (active.dataset?.cfgCoreJump) return `[data-cfg-core-jump="${active.dataset.cfgCoreJump}"]`;
+    return "";
+  }
+
+  function syncConfigTierSlot() {
+    if (!root) return;
+    const slot = root.querySelector?.("[data-ap-config-tier-slot]");
+    if (!slot) return;
+    const focusSelector = captureConfigTierFocus(slot);
+    const markup = configTierBarMarkup();
+    const panel = slot.closest?.(".ap-config-tier-panel");
+    if (panel) panel.hidden = !markup;
+    /* 原地覆盖独立槽位 innerHTML，确保外观与设置页内 [data-cfg-tier-shell] 严格恒为 1 份。 */
+    slot.innerHTML = markup;
+    hydrateConfigTierIcons(slot);
+    if (focusSelector && typeof slot.querySelector === "function") {
+      slot.querySelector(focusSelector)?.focus?.({ preventScroll: true });
+    }
+  }
+
   function hintsSection() {
     const showHint = !state.memoryCompanionHintDismissed;
     return `<div class="ap-surface ap-guidance-panel" aria-label="导览与提醒">
@@ -325,11 +389,12 @@ window.CompanionAppearancePage = (() => {
         <header class="ap-section-head">
           <span class="ap-section-number amber">02</span>
           <span class="ap-section-copy"><h2 id="ap-section-dimensions-title">显示维度与可读性</h2>
-            <small>四个显示维度共同决定排版；可读性辅助项让说明文字更易阅读。</small></span>
+            <small>四个显示维度共同决定排版；可读性辅助项与配置视图层级让你自由掌控界面简洁度。</small></span>
           <span class="ap-section-badge amber">全部即时生效</span>
         </header>
         ${dimensionSection()}
         ${assistSection()}
+        ${configTierSection()}
       </section>
       <section class="ap-section" aria-labelledby="ap-section-hints-title">
         <header class="ap-section-head">
@@ -344,6 +409,7 @@ window.CompanionAppearancePage = (() => {
     </div>${state.notice ? `<div class="ap-notice" role="status">${esc(state.notice)}</div>` : ""}`;
     if (!ticket || ticket !== version) return;
     window.CompanionBrandIcon?.applyToDom?.();
+    hydrateConfigTierIcons(root.querySelector?.("[data-ap-config-tier-slot]"));
   }
 
   /* 改一项：交给 product 落盘与广播，然后只更新受影响的部分。
@@ -421,6 +487,12 @@ window.CompanionAppearancePage = (() => {
 
   function onClick(event) {
     const target = event.target;
+    if (target && typeof target.closest === "function" && target.closest("[data-ap-config-tier-slot]")
+        && window.CompanionConfigTiers?.handleTierInteraction?.(target)) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      return;
+    }
     const brandBtn = target.closest("[data-ap-brand-icon]");
     if (brandBtn) { window.CompanionBrandIcon?.openModal?.(brandBtn); return; }
     if (target.closest("[data-ap-brand-icon-reset]")) { void window.CompanionBrandIcon?.resetToDefault?.(); return; }
@@ -532,6 +604,7 @@ window.CompanionAppearancePage = (() => {
     state.simplePrivate = product()?.viewMode?.() === "simple_private";
     const node = root.querySelector("[data-ap-simple-private]");
     if (node) setSwitch(node, state.simplePrivate);
+    syncConfigTierSlot();
   }
 
   function mount(node) {
@@ -543,6 +616,14 @@ window.CompanionAppearancePage = (() => {
     render();
     root.addEventListener("click", onClick);
     window.addEventListener?.("companion:view-mode-changed", syncViewMode);
+    onConfigTierEvent = () => {
+      if (ticket !== version || !root) return;
+      syncConfigTierSlot();
+    };
+    window.addEventListener?.("companion:config-tier-changed", onConfigTierEvent);
+    window.addEventListener?.("companion:workbench-state", onConfigTierEvent);
+    window.addEventListener?.("companion:scope-changed", onConfigTierEvent);
+    window.addEventListener?.("companion:modules-ready", onConfigTierEvent);
     syncHintPreference(ticket);
     if (typeof window.CompanionBrandIcon?.subscribe === "function") {
       let initial = true;
@@ -563,6 +644,13 @@ window.CompanionAppearancePage = (() => {
   }
 
   function unmount() {
+    if (onConfigTierEvent) {
+      window.removeEventListener?.("companion:config-tier-changed", onConfigTierEvent);
+      window.removeEventListener?.("companion:workbench-state", onConfigTierEvent);
+      window.removeEventListener?.("companion:scope-changed", onConfigTierEvent);
+      window.removeEventListener?.("companion:modules-ready", onConfigTierEvent);
+      onConfigTierEvent = null;
+    }
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
     root?.removeEventListener("click", onClick);
     window.removeEventListener?.("companion:view-mode-changed", syncViewMode);
@@ -625,6 +713,20 @@ window.CompanionAppearancePage = (() => {
       help: "控制是否在记忆与管理面板中展示记忆搭档扩展的引导提示条。",
       aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+    },
+  ]);
+
+  window.CompanionSearchRegistry?.register?.("module.appearance.config_tier", () => [
+    {
+      group: "appearance.page",
+      groupTitle: "外观与设置",
+      section: "config_tier",
+      sectionTitle: "配置视图层级",
+      field: "appearance_config_tier",
+      label: "配置视图（新手核心 6 项 / 常用进阶 / 专家实验室）",
+      help: "在外观与设置切换三层渐进配置视图，控制左侧导航与各配置页的参数展示密度；修改过的项始终自动保留可见。",
+      aliases: ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "分层配置", "分级配置", "配置层级", "config_tier"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-cfg-tier-shell]" },
     },
   ]);
 

@@ -1887,6 +1887,42 @@ window.CompanionLayaControlCenter = (() => {
     return false;
   }
 
+  function layaFieldSpecs() {
+    const specs = {};
+    for (const spec of ALL_SWITCHES) {
+      const choices = {};
+      for (const opt of spec.options || []) {
+        choices[String(opt.value)] = opt.label;
+      }
+      specs[spec.id] = { label: spec.title, choices };
+    }
+    return specs;
+  }
+
+  function resolveBucketKeyForSwitch(switchId, ctx) {
+    const spec = SWITCH_BY_ID[switchId];
+    if (!spec) return "";
+    if (spec.source === "reply") {
+      const layerInfo = resolveSwitchLayer(spec, ctx);
+      return layerInfo.id === "window" ? "reply_window" : "reply_role";
+    }
+    return spec.source;
+  }
+
+  function captureBucketLockTokens() {
+    const snaps = state.snapshots || {};
+    return {
+      laya: snaps.laya?.data?.revision ?? "",
+      reply_role: (snaps.replyRole || snaps.reply)?.editToken || "",
+      reply_window: snaps.replyWindow?.editToken || "",
+      qq_reaction: snaps.hostOptions?.editTokens?.qq_pre_reply_reaction || "",
+      poke: snaps.hostOptions?.editTokens?.poke || "",
+      proactive: snaps.proactive?.editToken || "",
+      qzone: snaps.qzone?.editToken || "",
+      state: snaps.state?.roleEditToken || "",
+    };
+  }
+
   function requestPresetApply(presetId) {
     if (state.busy || state.loading) return;
     const preset = PRESETS.find(item => item.id === presetId);
@@ -1940,6 +1976,71 @@ window.CompanionLayaControlCenter = (() => {
     const changeMap = Object.fromEntries(diff.map(item => [item.id, item.to]));
     modalReturnSelector = "";
     state.pendingPreset = null;
+    const presetApi = window.CompanionPresetDiffUndo;
+    if (presetApi?.applyPresetWithDiff) {
+      const currentValues = Object.fromEntries(diff.map(item => [item.id, item.from]));
+      const applyGeneration = mountGeneration;
+      const applyCtx = currentContext();
+      let postApplyLocks = null;
+      await presetApi.applyPresetWithDiff({
+        scope: "laya",
+        presetId: preset.id,
+        presetLabel: preset.label,
+        presetDesc: preset.description,
+        currentValues,
+        targetValues: changeMap,
+        fieldSpecs: layaFieldSpecs(),
+        skipConfirm: true,
+        notify: msg => {
+          state.notice = msg;
+          notifyToast(msg);
+          paint();
+        },
+        onApply: async patch => {
+          const ok = await saveChangesMap(patch, `已应用「${preset.label}」`);
+          if (ok && applyGeneration === mountGeneration && root) {
+            postApplyLocks = captureBucketLockTokens();
+          }
+          return ok;
+        },
+        onRestore: async restorePatch => {
+          if (applyGeneration !== mountGeneration || !root || state.busy || state.loading) {
+            return false;
+          }
+          const currentLocks = captureBucketLockTokens();
+          const safePatch = {};
+          const skippedBuckets = new Set();
+          for (const [switchId, val] of Object.entries(restorePatch || {})) {
+            if (Object.prototype.hasOwnProperty.call(state.draft || {}, switchId)) {
+              skippedBuckets.add(resolveBucketKeyForSwitch(switchId, applyCtx) || switchId);
+              continue;
+            }
+            const bucketKey = resolveBucketKeyForSwitch(switchId, applyCtx);
+            if (postApplyLocks && bucketKey && Object.prototype.hasOwnProperty.call(postApplyLocks, bucketKey)) {
+              const expected = postApplyLocks[bucketKey];
+              const actual = currentLocks[bucketKey];
+              if (expected && actual !== expected) {
+                skippedBuckets.add(bucketKey);
+                continue;
+              }
+            }
+            safePatch[switchId] = val;
+          }
+          if (!Object.keys(safePatch).length) {
+            state.bad = true;
+            state.notice = "相关配置组在应用预设后已被单独修改（版本令牌已变化），为防止跨层覆盖已跳过自动撤销。";
+            notifyToast(state.notice);
+            paint();
+            return false;
+          }
+          const label = skippedBuckets.size
+            ? `已按组撤销「${preset.label}」预设（已跳过 ${skippedBuckets.size} 个后续修改过的配置组）`
+            : `已撤销「${preset.label}」预设`;
+          return saveChangesMap(safePatch, label);
+        },
+      });
+      return;
+    }
     await saveChangesMap(changeMap, `已应用「${preset.label}」`);
   }
 
@@ -2501,6 +2602,7 @@ window.CompanionLayaControlCenter = (() => {
         </div>
         ${state.busy && state.busyLabel ? `<p class="laya-hub-notice" role="status" aria-busy="true">${esc(state.busyLabel)}</p>` : ""}
         ${noticeMarkup}
+        ${!state.busy ? (window.CompanionPresetDiffUndo?.renderUndoBanner?.("laya") || "") : ""}
       </section>
 
       <div class="laya-hub-matrix" aria-label="全部模块决策矩阵">${groupsHtml}</div>
@@ -2525,6 +2627,10 @@ window.CompanionLayaControlCenter = (() => {
   }
 
   function onClick(event) {
+    if (event.target?.closest?.('[data-preset-undo="laya"]')) {
+      void window.CompanionPresetDiffUndo?.undoLast?.("laya");
+      return;
+    }
     if (event.target?.closest?.("[data-laya-hub-preset-confirm]")) {
       void confirmPendingPreset();
       return;
@@ -2696,6 +2802,11 @@ window.CompanionLayaControlCenter = (() => {
     }
   }
 
+  function onLayaUndoChanged(event) {
+    if (!root) return;
+    if (!event?.detail?.scope || event.detail.scope === "laya") paint();
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
@@ -2713,6 +2824,7 @@ window.CompanionLayaControlCenter = (() => {
       } else {
         root.addEventListener?.("keydown", onKeydown);
       }
+      window.addEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
       guardUnregister = window.CompanionPageGuards?.register?.(
         "laya-control-center",
         "Laya 决策控制中心",
@@ -2756,6 +2868,8 @@ window.CompanionLayaControlCenter = (() => {
       root.removeEventListener?.("change", onChange);
       root.removeEventListener?.("keydown", onKeydown);
     }
+    window.removeEventListener?.("companion:preset-undo-changed", onLayaUndoChanged);
+    window.CompanionPresetDiffUndo?.clearUndo?.("laya");
     root = null;
     state = createInitialState();
   }
