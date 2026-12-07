@@ -185,37 +185,31 @@ class _GatewayHarness(MobileGatewayMixin):
 
 class AmapCoordinateConversionTests(unittest.IsolatedAsyncioTestCase):
     async def test_reverse_geocoder_uses_converted_gps_coordinates(self):
-        cases = (
-            ({"status": "1", "locations": "116.397900,39.908100"}, "116.397900,39.908100"),
-            ({"status": "0", "info": "SERVICE_NOT_AVAILABLE"}, "116.391000,39.907000"),
-            ({"status": "1", "locations": "nan,100"}, "116.391000,39.907000"),
-            (asyncio.TimeoutError(), "116.391000,39.907000"),
-        )
-        for conversion, expected_location in cases:
-            with self.subTest(conversion=conversion):
-                def http_response(payload):
-                    response = MagicMock(status=200, json=AsyncMock(return_value=payload))
-                    context = MagicMock()
-                    context.__aenter__.return_value = response
-                    return context
+        """Mainland China WGS-84 GPS samples convert locally to GCJ-02 (1 HTTP hop, zero QPS waste)."""
+        def http_response(payload):
+            response = MagicMock(status=200, json=AsyncMock(return_value=payload))
+            context = MagicMock()
+            context.__aenter__.return_value = response
+            return context
 
-                geocode = {"status": "1", "regeocode": {"addressComponent": {"district": "东城区"}}}
-                session = MagicMock()
-                conversion_result = conversion if isinstance(conversion, Exception) else http_response(conversion)
-                session.get.side_effect = [conversion_result, http_response(geocode)]
-                session_scope = MagicMock()
-                session_scope.__aenter__.return_value = session
-                with patch.object(amap_geocode.aiohttp, "ClientSession", return_value=session_scope):
-                    result = await amap_geocode.reverse_geocode(39.907, 116.391, api_key="test-key")
+        geocode = {"status": "1", "regeocode": {"addressComponent": {"district": "东城区"}}}
+        session = MagicMock()
+        session.get.return_value = http_response(geocode)
+        session_scope = MagicMock()
+        session_scope.__aenter__.return_value = session
+        with patch.object(amap_geocode.aiohttp, "ClientSession", return_value=session_scope):
+            result = await amap_geocode.reverse_geocode(39.907, 116.391, api_key="test-key")
 
-                self.assertEqual(result["district"], "东城区")
-                convert_call, geocode_call = session.get.call_args_list
-                self.assertEqual(convert_call.args, (amap_geocode.AMAP_COORDINATE_CONVERT_URL,))
-                self.assertEqual(convert_call.kwargs["params"]["locations"], "116.391000,39.907000")
-                self.assertEqual(convert_call.kwargs["params"]["coordsys"], "gps")
-                self.assertEqual(geocode_call.args, (amap_geocode.AMAP_REVERSE_GEOCODE_URL,))
-                self.assertEqual(geocode_call.kwargs["params"]["location"], expected_location)
-                self.assertNotIn("coordsys", geocode_call.kwargs["params"])
+        self.assertEqual(result["district"], "东城区")
+        # Local 65-vertex GCJ-02 conversion makes strictly ONE HTTP call directly to /v3/geocode/regeo.
+        self.assertEqual(session.get.call_count, 1)
+        geocode_call = session.get.call_args_list[0]
+        self.assertEqual(geocode_call.args, (amap_geocode.AMAP_REVERSE_GEOCODE_URL,))
+        exp_lat, exp_lon = amap_geocode.wgs84_to_gcj02(39.907, 116.391)
+        self.assertEqual(geocode_call.kwargs["params"]["location"], f"{exp_lon:.6f},{exp_lat:.6f}")
+        self.assertNotIn("coordsys", geocode_call.kwargs["params"])
+        # Converted Beijing coordinate shifted from raw WGS-84 by ~300-600m (NOT untouched raw GPS).
+        self.assertNotEqual(geocode_call.kwargs["params"]["location"], "116.391000,39.907000")
 
 
 class MobileLocationEnrichmentConcurrencyTests(unittest.IsolatedAsyncioTestCase):

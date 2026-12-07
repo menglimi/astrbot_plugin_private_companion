@@ -45,7 +45,11 @@ def phone_scene_snapshot(application, context, at):
     if snapshot is None:
         return None
     try:
-        return project_phone_context(snapshot, observed_at=at)
+        return project_phone_context(
+            snapshot,
+            observed_at=at,
+            scope_kind=getattr(getattr(context, "scope", None), "kind", None),
+        )
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机场景降级 error_type=%s", type(error).__name__)
         return None

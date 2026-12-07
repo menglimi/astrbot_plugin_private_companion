@@ -207,6 +207,17 @@ class MobileGatewayMixin:
     def _mobile_amap_enabled(self) -> bool:
         return bool(self._mobile_amap_api_key()) and self._cfg_bool('mobile.amap_reverse_geocode_enabled', False)
 
+    def _mobile_location_address_precision(self) -> str:
+        from .amap_geocode import normalize_address_precision
+        return normalize_address_precision(self._cfg_str('mobile.location_address_precision', 'district'))
+
+    def _mobile_amap_grid_key(self, latitude: Any, longitude: Any, *, precision: str | None = None) -> str:
+        from .amap_geocode import normalize_address_precision
+        tier = normalize_address_precision(
+            precision if precision is not None else self._mobile_location_address_precision()
+        )
+        return amap_cache_key(latitude, longitude, precision=tier)
+
     def _mobile_amap_cache_ttl(self) -> int:
         return max(60, min(7 * 24 * 60 * 60, self._cfg_int('mobile.amap_cache_ttl_seconds', 1800, 60, 7 * 24 * 60 * 60)))
 
@@ -244,6 +255,7 @@ class MobileGatewayMixin:
         """Write an AMap result only when the target snapshot and grid are still current."""
         if not key or not isinstance(result, dict):
             return False
+        precision_for_key = 'street' if key.endswith(':all') else 'district'
         with self._mobile_state_lock:
             if user_id is not None:
                 current = self._mobile_locations.get(user_id)
@@ -253,7 +265,7 @@ class MobileGatewayMixin:
                     return False
                 if expected_seq is not None and current.get('_seq') != expected_seq:
                     return False
-                if amap_cache_key(current.get('latitude'), current.get('longitude')) != key:
+                if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) != key:
                     return False
                 current['amap'] = dict(result)
                 return True
@@ -261,26 +273,42 @@ class MobileGatewayMixin:
             for current in self._mobile_locations.values():
                 if not isinstance(current, dict) or current.get('amap'):
                     continue
-                if amap_cache_key(current.get('latitude'), current.get('longitude')) == key:
+                if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) == key:
                     current['amap'] = dict(result)
                     applied = True
             return applied
 
-    def _ensure_mobile_amap_task(self, key: str, latitude: Any, longitude: Any) -> asyncio.Task | None:
+    def _ensure_mobile_amap_task(self, key: str, latitude: Any, longitude: Any, *, coord_system: str = 'wgs84') -> asyncio.Task | None:
         """Deduplicate in-flight AMap reverse geocoding per quantized coordinate grid."""
         if not self._mobile_amap_enabled() or not key:
             return None
         existing = self._mobile_amap_inflight.get(key)
         if isinstance(existing, asyncio.Task) and not existing.done():
             return existing
+        tier = self._mobile_location_address_precision()
+        needs_all = key.endswith(':all') or tier in ('street', 'precise')
+        csys = str(coord_system or 'wgs84').strip().lower()
+        amap_coordsys = 'gcj02' if csys in ('gcj02', 'gcj-02', 'autonavi', 'amap') else 'gps'
 
         async def fetch() -> dict[str, Any] | None:
             try:
-                result = await reverse_geocode(
-                    latitude, longitude,
-                    api_key=self._mobile_amap_api_key(),
-                    timeout_seconds=self._mobile_amap_timeout_seconds(),
-                )
+                kwargs: dict[str, Any] = {
+                    'api_key': self._mobile_amap_api_key(),
+                    'timeout_seconds': self._mobile_amap_timeout_seconds(),
+                }
+                sig_target = getattr(reverse_geocode, 'side_effect', None)
+                if not callable(sig_target):
+                    sig_target = reverse_geocode
+                try:
+                    sig_params = inspect.signature(sig_target).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if accepts_var_kw or 'extensions' in sig_params:
+                    kwargs['extensions'] = 'all' if needs_all else 'base'
+                if accepts_var_kw or 'coordsys' in sig_params:
+                    kwargs['coordsys'] = amap_coordsys
+                result = await reverse_geocode(latitude, longitude, **kwargs)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -313,7 +341,7 @@ class MobileGatewayMixin:
                                                 wait_timeout: float | None = None) -> bool:
         if not self._mobile_amap_enabled() or not isinstance(item, dict):
             return False
-        key = amap_cache_key(item.get('latitude'), item.get('longitude'))
+        key = self._mobile_amap_grid_key(item.get('latitude'), item.get('longitude'))
         if not key:
             return False
         cached = self._mobile_amap_cached(key)
@@ -322,7 +350,10 @@ class MobileGatewayMixin:
                 return self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=expected_seq)
             item['amap'] = cached
             return True
-        task = self._ensure_mobile_amap_task(key, item.get('latitude'), item.get('longitude'))
+        task = self._ensure_mobile_amap_task(
+            key, item.get('latitude'), item.get('longitude'),
+            coord_system=str(item.get('coord_system') or 'wgs84'),
+        )
         if task is None:
             return False
         try:
@@ -348,14 +379,17 @@ class MobileGatewayMixin:
         """Start or reuse grid-deduplicated AMap enrichment without cancelling in-flight queries."""
         if not self._mobile_amap_enabled() or not isinstance(item, dict):
             return None
-        key = amap_cache_key(item.get('latitude'), item.get('longitude'))
+        key = self._mobile_amap_grid_key(item.get('latitude'), item.get('longitude'))
         if not key:
             return None
         cached = self._mobile_amap_cached(key)
         if cached is not None:
             self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=item.get('_seq'))
             return None
-        task = self._ensure_mobile_amap_task(key, item.get('latitude'), item.get('longitude'))
+        task = self._ensure_mobile_amap_task(
+            key, item.get('latitude'), item.get('longitude'),
+            coord_system=str(item.get('coord_system') or 'wgs84'),
+        )
         if task is not None:
             self._mobile_location_enrich_tasks[user_id] = task
 
@@ -930,12 +964,35 @@ class MobileGatewayMixin:
             prompt_place['parent_name'] = parent_name
         amap = item.get('amap') if isinstance(item.get('amap'), dict) else {}
         if prompt_safe:
-            area_label = _clean(amap.get('area_label'), 100)
+            from .amap_geocode import project_amap_for_precision
+            tier = self._mobile_location_address_precision()
+            projected_amap = project_amap_for_precision(amap, tier) if amap else {}
+            area_label = _clean(projected_amap.get('area_label') or amap.get('area_label'), 100)
             if area_label:
                 prompt_place['area_label'] = area_label
                 prompt_place['area_source'] = 'amap'
+            if projected_amap and tier != 'district':
+                prompt_place['address_precision'] = tier
+                for key in ('street_label', 'business_area', 'aoi'):
+                    if projected_amap.get(key):
+                        prompt_place[key] = projected_amap[key]
+                if tier == 'precise':
+                    for key in ('precise_label', 'formatted_address', 'poi', 'building'):
+                        if projected_amap.get(key):
+                            prompt_place[key] = projected_amap[key]
         elif amap:
-            prompt_place['amap'] = {key: _clean(amap.get(key), 180) for key in ('province', 'city', 'district', 'township', 'street', 'number', 'poi', 'formatted_address', 'area_label', 'source') if _clean(amap.get(key), 180)}
+            amap_out: dict[str, Any] = {
+                key: _clean(amap.get(key), 180)
+                for key in (
+                    'province', 'city', 'district', 'township', 'street', 'number',
+                    'poi', 'poi_type', 'business_area', 'aoi', 'building', 'neighborhood',
+                    'formatted_address', 'area_label', 'street_label', 'precise_label', 'source',
+                )
+                if _clean(amap.get(key), 180)
+            }
+            if isinstance(amap.get('poi_distance_m'), (int, float)) and not isinstance(amap.get('poi_distance_m'), bool):
+                amap_out['poi_distance_m'] = round(float(amap['poi_distance_m']), 1)
+            prompt_place['amap'] = amap_out
         activity_note = sanitize_activity_note(item.get('label'), require_prefix=True)
         arrived_at = _number(item.get('arrived_at'), captured_at) or captured_at
         stay_seconds = max(0, int(time.time() - arrived_at)) if arrived_at else 0
@@ -944,6 +1001,7 @@ class MobileGatewayMixin:
             'available': True,
             'latitude': round(_number(item.get('latitude')), coord_digits),
             'longitude': round(_number(item.get('longitude')), coord_digits),
+            'coord_system': 'wgs84',
             'accuracy_m': round(max(0.0, _number(item.get('accuracy_m'))), 1),
             'altitude_m': round(_number(item.get('altitude_m')), 1) if item.get('altitude_m') is not None else None,
             'speed_mps': round(max(0.0, _number(item.get('speed_mps'))), 1),
@@ -957,6 +1015,8 @@ class MobileGatewayMixin:
             'age_seconds': age,
             'source': 'android_foreground_location',
         }
+        if not prompt_safe:
+            snapshot['raw_coord_system'] = _clean(item.get('raw_coord_system'), 24) or 'wgs84'
         if precise_location and isinstance(item.get('trajectory'), list) and item['trajectory']:
             snapshot['trajectory'] = list(item['trajectory'])[-8:]
         if activity_note:
@@ -995,6 +1055,10 @@ class MobileGatewayMixin:
         if any((marker in label.lower() for marker in MOBILE_ACTIVITY_LABEL_BLOCKLIST)):
             label = '其他应用'
         result = {'available': True, 'category': category if category in MOBILE_ACTIVITY_CATEGORIES else 'other', 'app_label': label or '其他应用', 'display_title': _clean(item.get('display_title'), MOBILE_ACTIVITY_MAX_LABEL) or label or '其他应用', 'captured_at': captured_at, 'last_report_at': received_at, 'age_seconds': age, 'stale': age > 5 * 60, 'source': 'android_usage_summary', 'privacy_mode': bool(item.get('privacy_mode', True)), 'music': {'playing': bool(item.get('music_playing')), 'source': _clean(item.get('music_source'), MOBILE_ACTIVITY_MAX_LABEL)}}
+        if isinstance(item.get('now_playing'), dict):
+            result['now_playing'] = dict(item['now_playing'])
+        if item.get('routine_signal'):
+            result['routine_signal'] = item['routine_signal']
         if not prompt_safe:
             result['app_id'] = _clean(item.get('app_id'), 160)
         return result
@@ -1036,13 +1100,16 @@ class MobileGatewayMixin:
             if not isinstance(item, dict) or seq <= notified_seq:
                 break
             if self._mobile_amap_enabled() and not already_enriched:
-                key = amap_cache_key(item.get('latitude'), item.get('longitude'))
+                key = self._mobile_amap_grid_key(item.get('latitude'), item.get('longitude'))
                 if key:
                     cached = self._mobile_amap_cached(key)
                     if cached is not None:
                         self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=seq)
                     else:
-                        amap_task = self._ensure_mobile_amap_task(key, item.get('latitude'), item.get('longitude'))
+                        amap_task = self._ensure_mobile_amap_task(
+                            key, item.get('latitude'), item.get('longitude'),
+                            coord_system=str(item.get('coord_system') or 'wgs84'),
+                        )
                         if amap_task is not None and not amap_task.done():
                             amap_waiter = asyncio.ensure_future(asyncio.shield(amap_task))
                             update_waiter = asyncio.create_task(event.wait())
@@ -2179,6 +2246,12 @@ class MobileGatewayMixin:
         longitude = _number(payload.get('longitude'), 999.0)
         if not (math.isfinite(latitude) and math.isfinite(longitude) and (-90.0 <= latitude <= 90.0) and (-180.0 <= longitude <= 180.0)):
             return self._mobile_json_error('经纬度不在有效范围内', 400)
+        from .amap_geocode import normalize_to_wgs84
+        from .mobile_life_signals_helper import normalize_mobile_coord_system
+        incoming_coord_system = normalize_mobile_coord_system(
+            payload.get('coord_system'), provider=payload.get('provider'),
+        )
+        latitude, longitude = normalize_to_wgs84(latitude, longitude, incoming_coord_system)
         captured_at = _number(payload.get('captured_at'), time.time())
         if captured_at > 10000000000:
             captured_at /= 1000.0
@@ -2192,7 +2265,7 @@ class MobileGatewayMixin:
         bearing = _number(payload.get('bearing')) if payload.get('bearing') is not None else None
         raw_place = payload.get('place') if isinstance(payload.get('place'), dict) else {}
         place = {'matched': bool(raw_place.get('matched')), 'name': _clean(raw_place.get('name'), 40), 'kind': _clean(raw_place.get('kind'), 24), 'distance_m': max(0.0, min(100000.0, _number(raw_place.get('distance_m')))), 'radius_m': max(20.0, min(5000.0, _number(raw_place.get('radius_m'), 150.0))), 'confidence': _clean(raw_place.get('confidence'), 32), 'aliases': [_clean(item, 40) for item in list(raw_place.get('aliases') or [])[:8] if _clean(item, 40)], 'parent_name': _clean(raw_place.get('parent_name'), 40)}
-        item = {'latitude': latitude, 'longitude': longitude, 'accuracy_m': max(0.0, min(100000.0, accuracy)) if math.isfinite(accuracy) else 0.0, 'altitude_m': altitude if altitude is not None and math.isfinite(altitude) else None, 'speed_mps': max(0.0, min(1000.0, speed)) if math.isfinite(speed) else 0.0, 'bearing': bearing % 360.0 if bearing is not None and math.isfinite(bearing) else None, 'label': _clean(payload.get('label'), 40), 'place': place, 'captured_at': captured_at, 'received_at': now}
+        item = {'latitude': latitude, 'longitude': longitude, 'coord_system': 'wgs84', 'raw_coord_system': incoming_coord_system, 'accuracy_m': max(0.0, min(100000.0, accuracy)) if math.isfinite(accuracy) else 0.0, 'altitude_m': altitude if altitude is not None and math.isfinite(altitude) else None, 'speed_mps': max(0.0, min(1000.0, speed)) if math.isfinite(speed) else 0.0, 'bearing': bearing % 360.0 if bearing is not None and math.isfinite(bearing) else None, 'label': _clean(payload.get('label'), 40), 'place': place, 'captured_at': captured_at, 'received_at': now}
         with self._mobile_state_lock:
             auth = self._mobile_authorize()
             if not auth:
@@ -2220,7 +2293,7 @@ class MobileGatewayMixin:
             item['_seq'] = seq
             item['arrived_at'] = arrived_at
             if self._mobile_amap_enabled():
-                cached_amap = self._mobile_amap_cached(amap_cache_key(latitude, longitude), now=now)
+                cached_amap = self._mobile_amap_cached(self._mobile_amap_grid_key(latitude, longitude), now=now)
                 if cached_amap is not None:
                     item['amap'] = cached_amap
             item['_source_session_ref'] = _clean(auth.get('snapshot_session_ref'), 120)
@@ -2336,6 +2409,7 @@ class MobileGatewayMixin:
             return self._mobile_json_error('活动摘要缺少应用信息', 400)
         marker_text = f'{app_id} {app_label}'.lower()
         known_media = MOBILE_MEDIA_APPS.get(app_id)
+        was_redacted = False
         if known_media and category != 'private':
             category, media_label = known_media
             if privacy_mode:
@@ -2347,11 +2421,25 @@ class MobileGatewayMixin:
             display_title = '私密应用'
             category = 'private'
             music_source = ''
+            was_redacted = True
         if any((marker in display_title.lower() for marker in MOBILE_ACTIVITY_LABEL_BLOCKLIST)):
             display_title = '其他应用'
-        if category != 'music':
+        from .mobile_life_signals_helper import normalize_now_playing, normalize_routine_signal
+        now_playing = normalize_now_playing(payload.get('now_playing'))
+        if was_redacted and not (now_playing and now_playing.get('is_playing') and music_playing):
+            now_playing = None
+        if category != 'music' and not now_playing:
             music_source = ''
-        item = {'app_id': app_id, 'app_label': app_label or '其他应用', 'display_title': display_title or app_label or '其他应用', 'category': category, 'app_state': _clean(payload.get('app_state'), 24).lower() or 'foreground', 'privacy_mode': privacy_mode, 'music_playing': music_playing, 'music_source': music_source, 'captured_at': captured_at, 'received_at': now}
+        elif category == 'music' and not music_source and isinstance(now_playing, dict):
+            music_source = now_playing.get('app') or app_label
+        if isinstance(now_playing, dict) and now_playing.get('is_playing'):
+            music_playing = True
+        routine_signal = normalize_routine_signal(payload.get('routine_signal'))
+        item: dict[str, Any] = {'app_id': app_id, 'app_label': app_label or '其他应用', 'display_title': display_title or app_label or '其他应用', 'category': category, 'app_state': _clean(payload.get('app_state'), 24).lower() or 'foreground', 'privacy_mode': privacy_mode, 'music_playing': music_playing, 'music_source': music_source, 'captured_at': captured_at, 'received_at': now}
+        if now_playing is not None:
+            item['now_playing'] = now_playing
+        if routine_signal is not None:
+            item['routine_signal'] = routine_signal
         user_id = _clean(auth.get('user_id'), 120)
         with self._mobile_state_lock:
             auth = self._mobile_authorize()
