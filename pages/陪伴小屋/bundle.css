@@ -6473,6 +6473,21 @@ body.state-connected{min-width:320px}
   gap: var(--sp-2);
   margin: var(--sp-4) 0 var(--sp-3);
 }
+.state-weekly-panel {
+  margin: var(--sp-3) 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+}
+.state-weekly-panel > summary { cursor: pointer; font-weight: 600; padding-block: var(--sp-2); }
+.state-weekly-panel > fieldset:first-of-type { margin-top: var(--sp-3); }
+.state-weekly-replacement {
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-3);
+  border-top: 1px solid var(--t-line);
+}
+.state-weekly-fields input, .state-weekly-fields select { min-width: 0; max-width: 100%; }
+.state-weekly-problem { color: var(--t-danger-ink, var(--t-text-strong)); }
 .state-weekly-file { max-width: 100%; min-width: 0; }
 .state-weekly-file input { max-width: 100%; }
 .state-weekly-grid button:focus-visible, .state-weekly-actions :is(button, input):focus-visible {
