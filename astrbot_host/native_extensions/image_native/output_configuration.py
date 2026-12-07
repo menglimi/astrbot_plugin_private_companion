@@ -410,10 +410,16 @@ def _legacy_options(value, previous):
 
 
 def _connection(value, previous, *, allow_idle_unload: bool = False):
-    allowed = {"base_url", "api_key", "api_key_set", "clear_api_key",
-               "timeout_seconds", "parameters", "workflows", "custom_headers_set", "custom_header_names"}
+    from companion_v2.references.prompt_adapter import MODEL_FAMILY_SET, normalize_model_family
+
+    allowed = {
+        "base_url", "api_key", "api_key_set", "clear_api_key",
+        "timeout_seconds", "parameters", "workflows",
+        "custom_headers_set", "custom_header_names",
+        "model_family", "apply_quality_preset",
+    }
     if allow_idle_unload:
-        allowed.add("idle_unload_seconds")
+        allowed.update({"idle_unload_seconds", "auto_free_on_oom", "use_websocket"})
     if not isinstance(value, dict) or value.keys() - allowed:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
@@ -441,6 +447,13 @@ def _connection(value, previous, *, allow_idle_unload: bool = False):
     if type(timeout) is not int or not 1 <= timeout <= MAX_TASK_TIMEOUT_SECONDS:
         raise NativeImageError("invalid_configuration")
     result["timeout_seconds"] = timeout
+    if "model_family" in result:
+        raw_family = result["model_family"]
+        if not isinstance(raw_family, str) or normalize_model_family(raw_family, default="") not in MODEL_FAMILY_SET:
+            raise NativeImageError("invalid_configuration")
+        result["model_family"] = normalize_model_family(raw_family, default="auto")
+    if "apply_quality_preset" in result and type(result["apply_quality_preset"]) is not bool:
+        raise NativeImageError("invalid_configuration")
     if allow_idle_unload:
         if "idle_unload_seconds" in result:
             result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
@@ -450,6 +463,9 @@ def _connection(value, previous, *, allow_idle_unload: bool = False):
             result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
                 previous.get("idle_unload_seconds"), strict=False,
             )
+        for flag in ("auto_free_on_oom", "use_websocket"):
+            if flag in result and type(result[flag]) is not bool:
+                raise NativeImageError("invalid_configuration")
     for key in ("parameters", "workflows"):
         if key in result:
             raw_value = result[key]

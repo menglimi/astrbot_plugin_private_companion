@@ -104,6 +104,21 @@ def failure_guidance(error_code, state, *, action):
                 "reason": "生图服务当前触发限流，本次请求未执行。",
                 "next_step": "请稍后再试，或提示用户检查生图服务限流状态。",
             }
+        if error_code == "comfyui_oom":
+            return {
+                "reason": "本地 ComfyUI 显存不足（CUDA OOM），本次任务已立即终止，未生成图片。",
+                "next_step": "请告知用户本地显卡显存不足导致本次出图中断，建议降低分辨率、关闭高分辨率修复或在陪伴小屋点击释放显存后再试。",
+            }
+        if error_code == "comfyui_execution_interrupted":
+            return {
+                "reason": "本地 ComfyUI 任务在执行过程中被中断或取消，未生成图片。",
+                "next_step": "请如实告知用户本次本地出图已被中断，未生成图片；如用户需要可再次发起。",
+            }
+        if error_code == "comfyui_execution_failed":
+            return {
+                "reason": "本地 ComfyUI 工作流节点执行报错，本次任务已立即终止，未生成图片。",
+                "next_step": "请告知用户 ComfyUI 工作流执行失败，建议在陪伴小屋的生图模型页点击连通探测与回执诊断查看具体报错节点。",
+            }
         if error_code in _IMAGE_BACKEND_REJECTED_CODES:
             return {
                 "reason": "生图后端拒绝了本次请求，未生成图片。",

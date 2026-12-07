@@ -19,6 +19,7 @@ import aiohttp
 
 from .backends import NativeTransportBackend
 from .comfyui_service import ComfyUIIdleUnloader
+from .image_native_client import ObjectInfoCache
 from .nai_backend import NAIImageBackend
 from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoint_timeout_seconds,
                                    image_model_family, is_xai_image_host,
@@ -1311,6 +1312,20 @@ class OutputRoutingBackend:
         self.revision = fingerprint(settings)
         self._closed = False
         self._comfyui_unloaders: dict[str, ComfyUIIdleUnloader] = {}
+        self._comfyui_object_info_caches: dict[str, ObjectInfoCache] = {}
+        self._comfyui_ws_results: dict[str, dict] = {}
+
+    def _comfyui_object_info_cache(self, comfy_config: dict) -> ObjectInfoCache | None:
+        if not isinstance(comfy_config, dict):
+            return None
+        base_url = str(comfy_config.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            return None
+        cache = self._comfyui_object_info_caches.get(base_url)
+        if cache is None:
+            cache = ObjectInfoCache()
+            self._comfyui_object_info_caches[base_url] = cache
+        return cache
 
     def _comfyui_idle_unloader(self, comfy_config: dict) -> ComfyUIIdleUnloader | None:
         if self._closed or not isinstance(comfy_config, dict):
@@ -1369,6 +1384,8 @@ class OutputRoutingBackend:
                             cfg,
                             self.directory / route,
                             idle_unloader=(self._comfyui_idle_unloader(cfg) if route == "comfyui" else None),
+                            object_info_cache=(self._comfyui_object_info_cache(cfg) if route == "comfyui" else None),
+                            ws_results=(self._comfyui_ws_results if route == "comfyui" else None),
                         )
                     except NativeImageError:
                         continue
@@ -1390,6 +1407,8 @@ class OutputRoutingBackend:
                         cfg,
                         self.directory / name,
                         idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+                        object_info_cache=(self._comfyui_object_info_cache(cfg) if name == "comfyui" else None),
+                        ws_results=(self._comfyui_ws_results if name == "comfyui" else None),
                     )
                 except NativeImageError:
                     continue
@@ -1498,6 +1517,10 @@ class OutputRoutingBackend:
                 reason = "endpoint_unavailable"
                 if isinstance(exc, NativeImageError) and isinstance(backend, NativeTransportBackend) and exc.code:
                     pre_fence_local_codes.append(exc.code)
+                    if exc.diagnostics:
+                        diagnostics.extend(exc.diagnostics)
+                        rejected = True
+                        continue
                     if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
                         reason = exc.code
                         detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation))
@@ -1522,6 +1545,21 @@ class OutputRoutingBackend:
             raise NativeImageError("native_backend_unconfigured", unconfirmed=False)
         raise NativeImageError("unsupported_image_operation", unconfirmed=False)
 
+    async def wait_for_locator(self, locator, authorize, *, timeout_seconds: float) -> bool:
+        name = locator.get("backend")
+        if name != "comfyui":
+            return False
+        cfg = self.config.get(name, {})
+        backend = NativeTransportBackend(
+            name,
+            cfg,
+            self.directory / name,
+            idle_unloader=self._comfyui_idle_unloader(cfg),
+            object_info_cache=self._comfyui_object_info_cache(cfg),
+            ws_results=self._comfyui_ws_results,
+        )
+        return await backend.wait_for_locator(locator, authorize, timeout_seconds=timeout_seconds)
+
     async def recover(self, locator, authorize):
         name = locator.get("backend")
         if name not in {"comfyui", "sd_webui"}:
@@ -1532,6 +1570,8 @@ class OutputRoutingBackend:
             cfg,
             self.directory / name,
             idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+            object_info_cache=(self._comfyui_object_info_cache(cfg) if name == "comfyui" else None),
+            ws_results=(self._comfyui_ws_results if name == "comfyui" else None),
         )
         return await backend.recover(locator, authorize)
 
