@@ -24,7 +24,7 @@ the mechanism V1 used for its review reports.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import zoneinfo
 
@@ -168,14 +168,38 @@ def facets(simulation, *, intensity, max_facets=0):
     return tuple(result[:limit])
 
 
-def _sleep_execution_text(simulation):
+def energy_phrase(value):
+    """Map numeric energy (0-100) to natural language without raw score leakage."""
+    return _energy_text(value)
+
+
+def _format_local_hhmm(raw_timestamp, timezone_name=None):
+    raw = str(raw_timestamp or "").strip()
+    if not raw:
+        return ""
+    tz_id = str(timezone_name or "").strip() or DEFAULT_TIMEZONE
+    try:
+        zone = zoneinfo.ZoneInfo(tz_id)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, KeyError):
+        zone = zoneinfo.ZoneInfo(DEFAULT_TIMEZONE)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(zone).strftime("%H:%M")
+    except ValueError:
+        return raw[11:16] if len(raw) >= 16 else raw
+
+
+def _sleep_execution_text(simulation, *, timezone_name=None):
     """Only an actual sleep receipt is described; a plan never becomes a claim."""
     execution = simulation.get("sleep_execution")
     if not isinstance(execution, dict):
         return ""
     state = execution.get("state")
     if state == "sleeping" and execution.get("planned_wake_at"):
-        return "正在休息，计划 " + str(execution["planned_wake_at"])[11:16] + " 醒来"
+        tz = timezone_name or execution.get("timezone") or simulation.get("timezone") or DEFAULT_TIMEZONE
+        return "正在休息，计划 " + _format_local_hhmm(execution["planned_wake_at"], tz) + " 醒来"
     if state == "interrupted":
         if execution.get("early_interruptions"):
             return "刚入睡不久被唤醒，人还有点迷糊"

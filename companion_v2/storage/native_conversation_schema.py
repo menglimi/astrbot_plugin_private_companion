@@ -143,6 +143,15 @@ MATERIALIZED_INDEX_STATEMENTS = (
     # Fast index seek on deduplicated context hashes for private_scope & recalls/reset.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
     "ON conversation_native_observations(kind, context_hash, observed_at)",
+    # Covering partial index for role-wide private input workload queries in body_clock.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_private_role_observed "
+    "ON conversation_native_observations("
+    "json_extract(role_binding_key, '$.role.subject_id'), "
+    "json_extract(role_binding_key, '$.scope.bot_id'), "
+    "json_extract(role_binding_key, '$.scope.installation_id'), "
+    "observed_at DESC) "
+    "WHERE kind = 'input' AND delivery_state = 'input_observed' "
+    "AND scope_kind = 'private' AND role_binding_key <> ''",
 )
 
 TURN_TRIGGER_STATEMENTS = (
@@ -617,6 +626,17 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "idx_native_obs_context_hash",
                 "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
                 "ON conversation_native_observations(kind, context_hash, observed_at)",
+            ),
+            (
+                "idx_native_obs_private_role_observed",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_private_role_observed "
+                "ON conversation_native_observations("
+                "json_extract(role_binding_key, '$.role.subject_id'), "
+                "json_extract(role_binding_key, '$.scope.bot_id'), "
+                "json_extract(role_binding_key, '$.scope.installation_id'), "
+                "observed_at DESC) "
+                "WHERE kind = 'input' AND delivery_state = 'input_observed' "
+                "AND scope_kind = 'private' AND role_binding_key <> ''",
             ),
         ):
             if name not in existing_indexes:

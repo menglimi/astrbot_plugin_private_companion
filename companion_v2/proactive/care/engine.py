@@ -9,7 +9,7 @@ and a different layer.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .models import Concern, DeviceObservation, Impulse
@@ -141,6 +141,13 @@ def _bounded_int(value: Any, minimum: int, maximum: int, fallback: int) -> int:
     return min(maximum, max(minimum, number))
 
 
+def _logical_night_date(now: datetime, *, end_hour: int) -> str:
+    """Attribute early-morning hours of a cross-midnight night window to the night's start date."""
+    if now.hour < end_hour:
+        return (now.date() - timedelta(days=1)).isoformat()
+    return now.date().isoformat()
+
+
 def _light_impulse(observation: DeviceObservation, now: datetime) -> Impulse | None:
     if not observation.is_light or not observation.is_on() or observation.online is False:
         return None
@@ -154,7 +161,7 @@ def _light_impulse(observation: DeviceObservation, now: datetime) -> Impulse | N
         verdict="held",
         action="power_off",
         at=now.isoformat(timespec="seconds"),
-        marker=f"sleep_light:{observation.alias}:{now.date().isoformat()}",
+        marker=f"sleep_light:{observation.alias}:{_logical_night_date(now, end_hour=3)}",
     )
 
 
@@ -177,7 +184,7 @@ def _temperature_impulse(observation: DeviceObservation, now: datetime) -> Impul
         verdict="held",
         action="target_temperature",
         at=now.isoformat(timespec="seconds"),
-        marker=f"ac_temperature:{observation.alias}:{now.date().isoformat()}",
+        marker=f"ac_temperature:{observation.alias}:{_logical_night_date(now, end_hour=7)}",
     )
 
 

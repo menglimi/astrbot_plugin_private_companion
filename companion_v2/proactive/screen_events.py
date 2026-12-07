@@ -45,9 +45,15 @@ class ScreenContactEvents:
     def close(self):
         self.guard.close()
 
-    def _latest_contact(self, context):
-        return self.runtime.read_one("""SELECT MAX(created_at) AS latest FROM proactive_contacts
-            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'""", (context.key,))
+    def _latest_contact(self, context, *, since=None):
+        if since is not None:
+            return self.runtime.read_one("""SELECT created_at AS latest FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'
+                  AND created_at >= ?
+                ORDER BY created_at DESC LIMIT 1""", (context.key, stamp(since)))
+        return self.runtime.read_one("""SELECT created_at AS latest FROM proactive_contacts
+            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'
+            ORDER BY created_at DESC LIMIT 1""", (context.key,))
 
     def _daily_count(self, context, preferences, at):
         zone = ZoneInfo(preferences.values["quiet_timezone"])
@@ -59,8 +65,10 @@ class ScreenContactEvents:
               AND created_at >= ? AND created_at < ?""", (context.key, stamp(start), stamp(end)))[0]
 
     def _cooling_down(self, context, preferences, at):
-        latest = self._latest_contact(context)
         minutes = preferences.values["screen_glance_cooldown_minutes"]
+        if minutes <= 0:
+            return False
+        latest = self._latest_contact(context, since=at - timedelta(minutes=minutes))
         return bool(latest and latest["latest"] and at < datetime.fromisoformat(latest["latest"])
                     + timedelta(minutes=minutes))
 
@@ -200,9 +208,10 @@ class ScreenContactEvents:
         cooldown = timedelta(minutes=preferences.values["screen_glance_followup_cooldown_minutes"])
         row = self.runtime.read_one("""SELECT c.contact_id, d.delivered_at,
                 json_extract(c.record_json, '$.purpose') AS purpose
-            FROM proactive_contacts c JOIN background_deliveries d
-                ON d.task_id = c.task_id AND d.state = 'delivered'
-            WHERE c.origin_key = ? AND d.delivered_at IS NOT NULL
+            FROM background_deliveries d JOIN proactive_contacts c
+                ON c.task_id = d.task_id
+            WHERE d.origin_key = ? AND d.owner = 'proactive.contact'
+              AND d.state = 'delivered' AND d.delivered_at IS NOT NULL
             ORDER BY d.delivered_at DESC LIMIT 1""", (context.key,))
         if row is None or row["purpose"] == "screen":
             return None

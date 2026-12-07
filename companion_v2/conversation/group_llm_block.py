@@ -13,8 +13,10 @@ import json
 from datetime import datetime, timezone
 
 from companion_v2.execution.models import digest, encode, stamp
+from companion_v2.storage.read_cache import cached_read
 
 PREFIX = "conversation.group_llm_block.v1:"
+_GROUP_LLM_BLOCK_TABLES = frozenset({"runtime_metadata"})
 
 
 def group_block_key(*, platform_id, account_id, bot_id, group_id):
@@ -30,12 +32,20 @@ class GroupLLMBlock:
         self.runtime = runtime
         self.now = now or (lambda: datetime.now(timezone.utc))
 
-    def _read(self, key):
+    def _read_uncached(self, key):
         row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
         if row is None:
             return None
         value = json.loads(row["value"])
         return value if isinstance(value, dict) else None
+
+    def _read(self, key):
+        return cached_read(
+            self.runtime,
+            ("group_llm_block", key),
+            _GROUP_LLM_BLOCK_TABLES,
+            lambda: self._read_uncached(key),
+        )
 
     def status(self, key):
         value = self._read(key)
