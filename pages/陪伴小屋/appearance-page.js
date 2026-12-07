@@ -171,11 +171,11 @@ window.CompanionAppearancePage = (() => {
       <header class="ap-panel-head"><div class="ap-panel-title"><h2>主题</h2><p>色卡里的颜色就是主题令牌原色。</p></div>
         <span class="ap-count-badge">日间 ${lightCount} · 夜间 ${darkCount}</span></header>
       ${group("日间", "按一天的光线顺序", LIGHT_ORDER)}${group("夜间", "按陈设风格", DARK_ORDER)}
-      <label class="ap-switch-row">
+      <div class="ap-switch-row">
         <span><b>跟随小屋光照</b><small>小屋昼夜变化时自动切换主题。</small></span>
-        <span class="ap-switch${state.followLight ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照"></span>
-      </label>
+        <button type="button" class="ap-switch${state.followLight ? " on" : ""}" role="switch"
+          aria-checked="${state.followLight}" data-ap-follow aria-label="跟随小屋光照"></button>
+      </div>
     </section>`;
   }
 
@@ -207,16 +207,16 @@ window.CompanionAppearancePage = (() => {
         <button type="button" class="ap-switch${state.simplePrivate ? " on" : ""}" role="switch"
           aria-checked="${state.simplePrivate}" data-ap-simple-private aria-label="精简私聊视图"></button>
       </div>
-      <label class="ap-switch-row">
+      <div class="ap-switch-row">
         <span><b>放大辅助文字</b><small>放大说明与详情文字。</small></span>
-        <span class="ap-switch${state.largeText ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></span>
-      </label>
-      <label class="ap-switch-row">
+        <button type="button" class="ap-switch${state.largeText ? " on" : ""}" role="switch"
+          aria-checked="${state.largeText}" data-ap-large aria-label="放大辅助文字"></button>
+      </div>
+      <div class="ap-switch-row">
         <span><b>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</b><small>仅在当前浏览器关闭首页 3D 画布，全部设置页与管理接口照常可用，随时可恢复、无需重载插件。</small></span>
-        <span class="ap-switch${state.liteRoom3D ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></span>
-      </label>
+        <button type="button" class="ap-switch${state.liteRoom3D ? " on" : ""}" role="switch"
+          aria-checked="${state.liteRoom3D}" data-ap-lite-3d aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）"></button>
+      </div>
       <div class="ap-switch-row static">
         <span><b>尊重系统减少动态效果</b><small>与动效设置取更严格的一项。</small></span>
         <span class="ap-pill${state.systemReduced ? " on" : ""}">${state.systemReduced ? "系统已开启" : "系统未开启"}</span>
@@ -234,12 +234,12 @@ window.CompanionAppearancePage = (() => {
           <small>30 秒高光带你熟悉陪伴小屋、全局搜索与三层配置范围。</small></span>
         <button type="button" class="button small" data-ap-start-tour>重新观看导览</button>
       </div>
-      <label class="ap-switch-row">
+      <div class="ap-switch-row">
         <span><b>显示「我会牢牢记住你」记忆搭档安装提醒</b>
           <small>未安装或未启用配合记忆插件时，在陪伴小屋首页顶部提醒你补齐长期记忆。</small></span>
-        <span class="ap-switch${showHint ? " on" : ""}" role="switch" tabindex="0"
-          aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒"></span>
-      </label>
+        <button type="button" class="ap-switch${showHint ? " on" : ""}" role="switch"
+          aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒"></button>
+      </div>
       </div>
     </div>`;
   }
@@ -509,14 +509,6 @@ window.CompanionAppearancePage = (() => {
     }
   }
 
-  function onKeydown(event) {
-    if (event.key !== " " && event.key !== "Enter") return;
-    const switcher = event.target.closest?.("[data-ap-follow],[data-ap-large],[data-ap-lite-3d],[data-ap-hint]");
-    if (!switcher) return;
-    event.preventDefault();
-    switcher.click();
-  }
-
   function syncHintPreference(ticket) {
     const hintApi = window.CompanionMemoryCompanionHint;
     const api = product();
@@ -550,7 +542,6 @@ window.CompanionAppearancePage = (() => {
     const ticket = ++version;
     render();
     root.addEventListener("click", onClick);
-    root.addEventListener("keydown", onKeydown);
     window.addEventListener?.("companion:view-mode-changed", syncViewMode);
     syncHintPreference(ticket);
     if (typeof window.CompanionBrandIcon?.subscribe === "function") {
@@ -573,7 +564,7 @@ window.CompanionAppearancePage = (() => {
 
   function unmount() {
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
-    if (root) { root.removeEventListener("click", onClick); root.removeEventListener("keydown", onKeydown); }
+    root?.removeEventListener("click", onClick);
     window.removeEventListener?.("companion:view-mode-changed", syncViewMode);
     root = null; state = null;
     ++version;

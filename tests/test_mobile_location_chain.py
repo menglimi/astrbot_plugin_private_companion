@@ -189,6 +189,7 @@ class AmapCoordinateConversionTests(unittest.IsolatedAsyncioTestCase):
             ({"status": "1", "locations": "116.397900,39.908100"}, "116.397900,39.908100"),
             ({"status": "0", "info": "SERVICE_NOT_AVAILABLE"}, "116.391000,39.907000"),
             ({"status": "1", "locations": "nan,100"}, "116.391000,39.907000"),
+            (asyncio.TimeoutError(), "116.391000,39.907000"),
         )
         for conversion, expected_location in cases:
             with self.subTest(conversion=conversion):
@@ -200,7 +201,8 @@ class AmapCoordinateConversionTests(unittest.IsolatedAsyncioTestCase):
 
                 geocode = {"status": "1", "regeocode": {"addressComponent": {"district": "东城区"}}}
                 session = MagicMock()
-                session.get.side_effect = [http_response(conversion), http_response(geocode)]
+                conversion_result = conversion if isinstance(conversion, Exception) else http_response(conversion)
+                session.get.side_effect = [conversion_result, http_response(geocode)]
                 session_scope = MagicMock()
                 session_scope.__aenter__.return_value = session
                 with patch.object(amap_geocode.aiohttp, "ClientSession", return_value=session_scope):

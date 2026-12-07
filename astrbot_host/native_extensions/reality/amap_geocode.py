@@ -96,7 +96,7 @@ async def _amap_location(session, location: str, key: str, timeout_seconds: floa
             if response.status != 200:
                 return location
             payload = await response.json(content_type=None)
-    except (TimeoutError, aiohttp.ClientError, ValueError):
+    except (asyncio.TimeoutError, TimeoutError, aiohttp.ClientError, ValueError):
         return location
 
     if not isinstance(payload, dict) or str(payload.get("status")) != "1":
@@ -126,19 +126,18 @@ async def reverse_geocode(
         return None
     request_budget = max(1.0, min(20.0, float(timeout_seconds or 5.0)))
     key = _text(api_key, 160)
+    async def lookup():
+        async with aiohttp.ClientSession() as session:
+            # Leave time to geocode the original coordinates if conversion fails.
+            location = await _amap_location(
+                session, f"{lon:.6f},{lat:.6f}", key, request_budget / 2,
+            )
+            params = {"key": key, "location": location, "extensions": "base", "output": "JSON"}
+            async with session.get(AMAP_REVERSE_GEOCODE_URL, params=params) as response:
+                return await response.json(content_type=None) if response.status == 200 else None
+
     try:
-        async with asyncio.timeout(request_budget):
-            async with aiohttp.ClientSession() as session:
-                # Some keys cannot use coordinate conversion. Leave time for a
-                # best-effort geocode with the original coordinates in that case.
-                location = await _amap_location(
-                    session, f"{lon:.6f},{lat:.6f}", key, request_budget / 2,
-                )
-                params = {"key": key, "location": location, "extensions": "base", "output": "JSON"}
-                async with session.get(AMAP_REVERSE_GEOCODE_URL, params=params) as response:
-                    if response.status != 200:
-                        return None
-                    payload = await response.json(content_type=None)
+        payload = await asyncio.wait_for(lookup(), timeout=request_budget)
     except Exception:
         return None
     return normalize_amap_response(payload)

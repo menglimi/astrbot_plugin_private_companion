@@ -967,14 +967,16 @@ class StateMaintenance:
 
     def foreground_busy(self, context):
         from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context, at=self.tasks.now(), role_wide=True):
+        now = self.tasks.now()
+        if foreground_busy(self.runtime, context, at=now, role_wide=True):
             return True
         return self.runtime.read_one("""SELECT 1 FROM conversation_flows f JOIN conversation_batches b USING(batch_id)
-            WHERE f.state IN ('collecting','generating','delivering')
+            WHERE f.state IN ('collecting','generating','delivering') AND f.deadline_at > ?
               AND json_extract(b.context_json, '$.role_binding.scope.installation_id') = ?
               AND json_extract(b.context_json, '$.role_binding.scope.bot_id') = ?
               AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ? LIMIT 1""",
-            (context.scope.installation_id, context.scope.bot_id, context.role_binding.role.subject_id)) is not None
+            (stamp(now), context.scope.installation_id, context.scope.bot_id,
+             context.role_binding.role.subject_id)) is not None
 
     def _events(self, context, *, since=None):
         """Read only inputs newer than the simulation they will update."""

@@ -1,9 +1,11 @@
 """The V2 perception page edits only its selected private role's owners."""
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
@@ -27,6 +29,46 @@ from companion_v2.role_profile.configuration import (
     configuration_fields as role_profile_fields,
     target_for as role_profile_target_for,
 )
+
+
+class NativePerceptionStatusCacheTests(unittest.TestCase):
+    def test_concurrent_reads_share_only_the_same_operator_binding(self):
+        api = NativePerceptionWebAPI(None)
+        app, context = NS(runtime=object()), NS(key="role-context")
+        operator = NS(subject="admin", binding_id="binding", binding_revision=1)
+        other = NS(subject="operator", binding_id="other-binding", binding_revision=1)
+        started, waiting, release = Event(), Event(), Event()
+
+        class TrackingFuture(Future):
+            def result(self, *args, **kwargs):
+                waiting.set()
+                return super().result(*args, **kwargs)
+
+        def read_status(app, context, requester, at, *, layer):
+            if requester is operator:
+                started.set()
+                if not release.wait(5):
+                    raise AssertionError("status projection was not released")
+            return {"operator": requester.subject}
+
+        def status(requester):
+            return api._status_cached(app, context, requester, support.NOW, layer=ConfigLayer.ROLE)
+
+        with patch("astrbot_host.native_perception_api.Future", TrackingFuture):
+            with patch.object(api, "_status", side_effect=read_status) as read:
+                with ThreadPoolExecutor(max_workers=3) as executor:
+                    try:
+                        first = executor.submit(status, operator)
+                        self.assertTrue(started.wait(5))
+                        second = executor.submit(status, operator)
+                        self.assertTrue(waiting.wait(5))
+                        independent = executor.submit(status, other)
+                        self.assertEqual(independent.result(timeout=5), {"operator": "operator"})
+                    finally:
+                        release.set()
+                    self.assertEqual(first.result(timeout=5), {"operator": "admin"})
+                    self.assertEqual(second.result(timeout=5), {"operator": "admin"})
+                self.assertEqual(read.call_count, 2)
 
 
 class NativePerceptionAPITests(unittest.IsolatedAsyncioTestCase):

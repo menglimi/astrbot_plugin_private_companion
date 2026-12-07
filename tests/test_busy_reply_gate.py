@@ -264,6 +264,19 @@ class BusyGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                                         "text", digest(body), self.clock.now())
         return app.flow.accept(context, event, role_instruction="原角色人格提示", defer_seconds=defer)
 
+    async def test_expired_reply_flow_does_not_keep_role_state_busy(self):
+        host = await self.start(self.host())
+        app = host.application
+        batch = host.receive(self.event()).unwrap()
+        context = self.context(app, batch)
+        self.assertTrue(app.state_maintenance.foreground_busy(context))
+
+        _, deadline = self.times(app, batch)
+        self.clock.advance(deadline - self.clock.now())
+
+        self.assertEqual(app.flow.row(batch)["state"], "collecting")
+        self.assertFalse(app.state_maintenance.foreground_busy(context))
+
     def source(self, app, context, identifier, body):
         from companion_v2.foundation.refs import AudienceRef, SourceRef, VersionRef
         from companion_v2.execution.models import digest
