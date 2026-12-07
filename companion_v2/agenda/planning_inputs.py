@@ -176,7 +176,7 @@ def _sleep_execution_summary(app, context, at):
         summary["started_at"] = raw["started_at"]
     if isinstance(raw.get("planned_wake_at"), str) and raw["planned_wake_at"]:
         summary["planned_wake_at"] = raw["planned_wake_at"]
-    if isinstance(raw.get("kind"), str) and raw["kind"]:
+    if raw.get("kind") in ("night", "nap", "manual"):
         summary["sleep_kind"] = raw["kind"]
     debt = raw.get("sleep_debt_minutes")
     if isinstance(debt, (int, float)):
@@ -184,7 +184,7 @@ def _sleep_execution_summary(app, context, at):
     return summary
 
 
-def _structural_state_signals(app, context, at):
+def _structural_state_signals(app, context):
     """Strictly structural, private-text-free role state enums for role-global refine."""
     service = getattr(app, "role_state", None)
     if service is None:
@@ -216,9 +216,6 @@ def _structural_state_signals(app, context, at):
         outing_kind = values.get("outing_kind")
         if isinstance(outing_kind, str) and outing_kind in OUTING_KINDS:
             signals["outing_kind"] = outing_kind
-    presence = values.get("presence")
-    if isinstance(presence, str) and presence.strip():
-        signals["presence"] = " ".join(presence.split())[:8]
     if not signals:
         return None
     updated_at = record.get("updated_at")
@@ -555,7 +552,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             material["role_state"] = role_state
             used_chars += size
     if mode == "refine" and role_global:
-        state_signals = _structural_state_signals(app, context, at)
+        state_signals = _structural_state_signals(app, context)
         if state_signals is not None:
             size = len(json.dumps(state_signals, ensure_ascii=False, separators=(",", ":")))
             if used_chars + size <= MATERIAL_CHARS:

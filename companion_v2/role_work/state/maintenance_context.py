@@ -37,15 +37,16 @@ def dialogue_start(maintenance, context, at, *, lookback_days=None):
 
 
 def recent_dialogue(maintenance, context, at, *, start, end,
-                    limit=DEFAULT_DIALOGUE_LIMIT, max_chars=DEFAULT_DIALOGUE_MAX_CHARS):
+                    limit=DEFAULT_DIALOGUE_LIMIT, max_chars=DEFAULT_DIALOGUE_MAX_CHARS, kind=None):
     item_limit = clamp_budget(limit, hard_cap=MAX_DIALOGUE_LIMIT, default=DEFAULT_DIALOGUE_LIMIT)
     char_limit = clamp_budget(max_chars, hard_cap=MAX_DIALOGUE_MAX_CHARS, default=DEFAULT_DIALOGUE_MAX_CHARS)
-    if item_limit == 0 or char_limit == 0:
+    if item_limit == 0 or char_limit == 0 or start >= end:
         return ()
     # Each window is read with its own authority; raw private text is never pooled
     # into a different window's model request or shared state.
     return tuple(item for item in dialogue(maintenance.app.messages, context, at,
-        start=start, end=end, limit=item_limit, max_chars=char_limit) if item["at"] > start)
+        start=start, end=end, limit=item_limit, max_chars=char_limit, kind=kind)
+        if start < item["at"] <= end)
 
 
 def fingerprint(items):

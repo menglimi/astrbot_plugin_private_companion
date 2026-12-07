@@ -12,6 +12,7 @@ from companion_v2.agenda.models import Frequency, Schedule
 from companion_v2.agenda.planning import planning_profile
 from companion_v2.agenda.planning_inputs import capture
 from companion_v2.agenda.planning_output import parse_output
+from companion_v2.agenda.weekly_schedule import SCHEMA as WEEKLY_SCHEDULE_SCHEMA
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import encode, stamp
 from companion_v2.model_gateway.routing import configuration_fields
@@ -33,7 +34,7 @@ def _schedule_doc(start: datetime, *, frequency: Frequency = Frequency.ONCE, cou
 
 
 class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
-    async def _enable_calendar(self):
+    async def _enable_calendar(self, **changes):
         self.grant(self.important, self.task_context.scope, "calendar.read")
         self.grant(self.important, self.task_context.scope, "calendar.write")
         # Ensure calendar_enabled is True on role settings.
@@ -45,13 +46,13 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
             "operation_key": "enable-cal-for-alarm",
             "edit_token": st["edit_token"],
             "role_edit_token": st["role_edit_token"],
-            "changes": {"calendar_enabled": True},
+            "changes": {"calendar_enabled": True, **changes},
         })
         self.assertTrue(res.is_success, res)
 
     def _add_calendar_item(self, identifier: str, *, title: str, start: datetime, minutes: int = 60,
                            kind: str = "role_plan", frequency: Frequency = Frequency.ONCE,
-                           planning: dict | None = None, accept: bool = False):
+                           planning: dict | None = None, accept: bool = False, operator=None):
         self.app.calendar.command(
             self.task_context,
             identifier=identifier,
@@ -64,7 +65,7 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
                 schedule=_schedule_doc(start, frequency=frequency),
                 duration_minutes=minutes,
             ),
-            planning=planning,
+            planning=planning, operator=operator,
         )
         if accept and kind == "commitment":
             self.app.calendar.command(
@@ -95,6 +96,9 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
                                 planning={"mode": "daily", "interruptibility": "free"})
         self._add_calendar_item("unconfirmed-date", title="早茶约定", kind="commitment",
                                 start=datetime(2026, 12, 7, 6, 45, tzinfo=SHANGHAI), accept=False)
+        self._add_calendar_item("generated-busy", title="早课后整理资料",
+                                start=datetime(2026, 12, 7, 6, 50, tzinfo=SHANGHAI),
+                                planning={"mode": "daily", "interruptibility": "busy"})
         self.assertIsNone(routine.calendar_wake_alarm(
             self.task_context, bedtime, bedtime + timedelta(minutes=480)))
 
@@ -108,7 +112,7 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
 
         # Explicit wake-up plan at 07:00 beats 07:15 class buffer -> earliest is 07:00.
         self._add_calendar_item("wake-plan", title="起床洗漱，吃早饭赶早八",
-                                start=datetime(2026, 12, 7, 7, 0, tzinfo=SHANGHAI), minutes=50)
+                                start=datetime(2026, 12, 7, 7, 0, tzinfo=SHANGHAI), minutes=50, operator=self.core)
         sleep = routine.start_sleep("daily-sleep-2026-12-07", 480, sleep_kind="night")
         expected_wake = datetime(2026, 12, 7, 7, 0, tzinfo=SHANGHAI).astimezone(timezone.utc)
         self.assertEqual(sleep.work.due_at, expected_wake)
@@ -150,8 +154,8 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
         # At 00:05, daily plan adds 07:00 起床 -> sync_active_sleep_alarm tightens due_at to 07:00.
         midnight_plan_at = datetime(2026, 12, 7, 0, 5, tzinfo=SHANGHAI).astimezone(timezone.utc)
         self.clock.advance(midnight_plan_at - self.clock.now())
-        self._add_calendar_item("dawn-wake", title="早间洗漱起床",
-                                start=datetime(2026, 12, 7, 7, 0, tzinfo=SHANGHAI), minutes=40)
+        self._add_calendar_item("dawn-wake", title="起床洗漱",
+                                start=datetime(2026, 12, 7, 7, 0, tzinfo=SHANGHAI), minutes=40, operator=self.core)
 
         tightened = routine.sync_active_sleep_alarm(self.task_context, midnight_plan_at)
         self.assertTrue(tightened)
@@ -174,6 +178,36 @@ class CalendarWakeAlarmAndOversleepTests(LifeFixture, unittest.IsolatedAsyncioTe
         self.assertIs(finished.state, State.COMPLETED)
         self.assertEqual(finished.sleep.slept_seconds, 450 * 60)
         await self.settle()
+
+    async def test_overnight_alarm_uses_configured_class_before_calendar_generation(self):
+        await self.setup_life()
+        weekly = {
+            "schema": WEEKLY_SCHEDULE_SCHEMA,
+            "skip_holidays": False,
+            "entries": [{"weekday": 1, "start": "08:00", "end": "09:40", "title": "高等数学"}],
+            "overrides": {"2026-12-14": {"action": "cancel"}},
+        }
+        await self._enable_calendar(planning_timezone="Asia/Shanghai",
+                                    planning_weekly_schedule=json.dumps(weekly, ensure_ascii=False))
+        await self.configure(sleep_enabled=True, sleep_minutes=540, sleep_timezone="Asia/Shanghai")
+        bedtime = datetime(2026, 12, 6, 23, 30, tzinfo=SHANGHAI).astimezone(timezone.utc)
+        self.clock.advance(bedtime - self.clock.now())
+        context = self.task_context
+        self.assertEqual(self.app.calendar.occurrences(
+            context, start=bedtime, end=bedtime + timedelta(hours=10),
+        )["items"], [])
+        routine = self.manager.life
+        sleep = routine.start_sleep("class-before-generation", 540, sleep_kind="night")
+        self.assertEqual(sleep.work.due_at, datetime(2026, 12, 7, 7, 15, tzinfo=SHANGHAI))
+        self.assertEqual(sleep.sleep.base_need_minutes, 540)
+        late_bedtime = datetime(2026, 12, 7, 7, 30, tzinfo=SHANGHAI)
+        self.assertEqual(routine.calendar_wake_alarm(
+            context, late_bedtime, late_bedtime + timedelta(hours=9),
+        ), datetime(2026, 12, 7, 8, 0, tzinfo=SHANGHAI))
+        cancelled_bedtime = bedtime + timedelta(days=7)
+        self.assertIsNone(routine.calendar_wake_alarm(
+            context, cancelled_bedtime, cancelled_bedtime + timedelta(hours=9),
+        ))
 
     async def test_should_allow_oversleep_blocks_within_45m_horizon_and_allows_relaxed_days(self):
         await self.setup_life()
@@ -234,7 +268,7 @@ class PlannerSleepAwarenessAndSuppressionTests(StateFixture, unittest.IsolatedAs
                 **state_data(
                     hunger="刚和私密好友吃完番茄鸡蛋面",
                     location="私密秘密基地宿舍",
-                    presence="在宿舍",
+                    presence="短句私人地点",
                 ),
                 "hunger_level": "sated",
                 "room_category": "bedroom",
@@ -277,14 +311,14 @@ class PlannerSleepAwarenessAndSuppressionTests(StateFixture, unittest.IsolatedAs
         self.assertEqual(refine_job["sources"], ())
         self.assertNotIn("role_state", refine_job["material"])
         signals = refine_job["material"]["state_signals"]
-        self.assertEqual(set(signals.keys()), {"hunger_level", "room_category", "outing_kind", "presence", "updated_at"})
+        self.assertEqual(set(signals.keys()), {"hunger_level", "room_category", "outing_kind", "updated_at"})
         self.assertEqual(signals["hunger_level"], "sated")
         self.assertEqual(signals["room_category"], "bedroom")
         self.assertEqual(signals["outing_kind"], "stay_in")
-        self.assertEqual(signals["presence"], "在宿舍")
         serialized = json.dumps(refine_job["material"], ensure_ascii=False)
         self.assertNotIn("番茄鸡蛋面", serialized)
         self.assertNotIn("私密秘密基地", serialized)
+        self.assertNotIn("短句私人地点", serialized)
 
     async def test_auto_refine_skips_active_sleep_non_alarm_and_recent_sated_meal(self):
         app, context, manager = await self.ready()
@@ -363,7 +397,7 @@ class PlannerSleepAwarenessAndSuppressionTests(StateFixture, unittest.IsolatedAs
         self.assertTrue(app.calendar_planning._should_auto_refine(context, occ_lunch, series_lunch, stale_at))
         await app.close()
 
-    def test_parse_output_rejects_daily_items_overlapping_active_sleep_but_allows_wake_and_fixed_classes(self):
+    def test_parse_output_keeps_fixed_classes_and_discards_generated_sleep_overlaps(self):
         sleep_start = datetime(2026, 12, 5, 2, 11, tzinfo=SHANGHAI)
         sleep_end = datetime(2026, 12, 5, 10, 11, tzinfo=SHANGHAI)
         day_start = datetime(2026, 12, 5, 2, 30, tzinfo=SHANGHAI)
@@ -379,6 +413,11 @@ class PlannerSleepAwarenessAndSuppressionTests(StateFixture, unittest.IsolatedAs
             "existing": [],
             "active_sleep_window": (sleep_start, sleep_end),
         }
+        fixed_start = datetime(2026, 12, 5, 8, 0, tzinfo=SHANGHAI)
+        job["fixed_weekly_windows"] = ((fixed_start, fixed_start + timedelta(minutes=90)),)
+        job["fixed_weekly_items"] = ((calendar_data(
+            title="固定专业课", schedule=_schedule_doc(fixed_start), duration_minutes=90,
+        ), {"source": "weekly_schedule", "fixed": True}),)
         payload = json.dumps({"items": [
             {"title": "睡到自然醒", "start": datetime(2026, 12, 5, 9, 15, tzinfo=SHANGHAI).isoformat(), "minutes": 35, "detail": "自然醒"},
             {"title": "起床洗漱", "start": datetime(2026, 12, 5, 7, 0, tzinfo=SHANGHAI).isoformat(), "minutes": 30, "detail": "早起"},
@@ -387,10 +426,12 @@ class PlannerSleepAwarenessAndSuppressionTests(StateFixture, unittest.IsolatedAs
             {"title": "下午看展览", "start": datetime(2026, 12, 5, 14, 0, tzinfo=SHANGHAI).isoformat(), "minutes": 60, "detail": "逛逛"},
         ]}, ensure_ascii=False)
         accepted, rejected = parse_output(payload, job)
-        self.assertEqual([item[0]["title"] for item in accepted], ["起床洗漱", "专业课", "醒后喝温水", "下午看展览"])
-        self.assertEqual(rejected, ({"index": 0, "code": "overlaps_active_sleep"},))
+        self.assertEqual([item[0]["title"] for item in accepted], ["固定专业课", "醒后喝温水", "下午看展览"])
+        self.assertEqual(rejected, tuple({"index": index, "code": "overlaps_active_sleep"} for index in range(3)))
 
-        # Even if the ONLY item overlaps active sleep, parse_output must cleanly return empty items without raising.
+        # Filtering the only generated item should still return a valid empty plan.
+        job.pop("fixed_weekly_windows")
+        job.pop("fixed_weekly_items")
         only_overlap = json.dumps({"items": [
             {"title": "睡到自然醒", "start": datetime(2026, 12, 5, 9, 15, tzinfo=SHANGHAI).isoformat(), "minutes": 35},
         ]}, ensure_ascii=False)

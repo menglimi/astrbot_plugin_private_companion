@@ -26,42 +26,26 @@ _WORKLOAD_TABLES = frozenset({
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
 
-_ALARM_SKIP_PREFIXES = ("取消", "跳过", "暂停", "停止", "暂不", "不再")
-_NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|准备睡|入睡|睡觉")
-_WAKE_ALARM_TITLE_RE = re.compile(
-    r"起床|闹钟|叫醒|早起|醒来|早醒|(?:洗漱.*(?:早|晨)|(?:早|晨).*洗漱)|(?:早.*醒|醒.*早)"
-)
-_FIXED_MORNING_TITLE_RE = re.compile(
-    r"上课|专业课|早八|早课|课程|必修课|选修课|实验课|考试|测验|会议|例会|答辩|值班|上班|通勤"
-)
+_WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
+_NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|入睡|睡觉")
 
 
-def classify_calendar_alarm(item, *, frequency: str | None = None) -> str | None:
-    """Classify an accepted calendar item as a 'wake' alarm, 'fixed' morning trigger, or None."""
-    if not isinstance(item, dict):
+def classify_calendar_alarm(item, *, series=None) -> str | None:
+    """Return the alarm type for an accepted, explicitly scheduled event."""
+    if item.get("state") != "accepted":
         return None
-    kind = item.get("kind")
-    state = item.get("state")
-    if kind not in ("role_plan", "commitment") or state != "accepted":
+    if item.get("kind") == "commitment":
+        return "fixed"
+    if item.get("kind") != "role_plan":
         return None
-    title = str(item.get("title") or "").strip()
-    if title.startswith(_ALARM_SKIP_PREFIXES):
-        return None
-    natural_wake = bool(_NATURAL_SLEEP_OR_WAKE_RE.search(title))
-    if not natural_wake and _WAKE_ALARM_TITLE_RE.search(title):
+    planning = item.get("planning") or {}
+    if planning.get("fixed") is True or planning.get("source") == "weekly_schedule":
+        return "fixed"
+    editor = (series or {}).get("changed_by") or {}
+    title = item.get("title", "").strip()
+    if (editor.get("kind") == "human" and _WAKE_ALARM_TITLE_RE.search(title)
+            and not _NATURAL_SLEEP_OR_WAKE_RE.search(title)):
         return "wake"
-    if kind == "commitment":
-        return "fixed"
-    if natural_wake:
-        return None
-    planning = item.get("planning") if isinstance(item.get("planning"), dict) else {}
-    interruptibility = str(planning.get("interruptibility") or item.get("interruptibility") or "").strip().lower()
-    is_fixed_weekly = planning.get("fixed") is True or planning.get("source") == "weekly_schedule"
-    if (is_fixed_weekly
-            or interruptibility == "busy"
-            or (frequency is not None and frequency != "once")
-            or bool(_FIXED_MORNING_TITLE_RE.search(title))):
-        return "fixed"
     return None
 
 
@@ -377,6 +361,7 @@ class RoleBodyClock:
     def finish_due(self, context, allow_oversleep=True):
         # The caller has checked current role.life.run authority. Dream writing remains window-owned.
         at = self.tasks.now()
+        finished = []
         with self.runtime.transaction():
             for activity in self.active(context, "sleep"):
                 if activity.work.due_at > at:
@@ -399,7 +384,8 @@ class RoleBodyClock:
                                                  receipt.interruptions, receipt.early_interruptions)
                 completed = replace(receipt, slept_seconds=total, wake_until=None,
                                      quality_min=low, quality_max=high)
-                self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                finished.append(self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                     expected_revision=activity.revision, state=State.COMPLETED,
                     operation_id="body-wake-" + digest([activity.activity_id, activity.revision]),
-                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed)
+                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed))
+        return tuple(finished)

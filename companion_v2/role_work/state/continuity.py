@@ -5,7 +5,7 @@ Design principles:
   Activity labels and durations are decided by the foreground LLM in ``<pc_meta>``
   and stored as one generic, bounded lease record in ``runtime_metadata``.
 - Cross-channel continuity without privacy leakage: the rolling ring buffer keeps
-  ONLY the character's own recent sent replies (last 6 within 120 minutes) across
+  ONLY the character's own recent sent replies (last 3 within 20 minutes) across
   private and group chats, stripped of protocol tags and redacted — never storing
   user IDs, group IDs, or third-party chat text.
 - Pure ``companion_v2`` module: never imports host packages.
@@ -32,8 +32,8 @@ LIFE_LEASE_MIN_MINUTES = 5
 LIFE_LEASE_MAX_MINUTES = 240
 LIFE_LEASE_ACTIVITY_MAX_CHARS = 80
 
-SELF_UTTERANCE_MAX_ITEMS = 6
-SELF_UTTERANCE_WINDOW_MINUTES = 120
+SELF_UTTERANCE_MAX_ITEMS = 3
+SELF_UTTERANCE_WINDOW_MINUTES = 20
 SELF_UTTERANCE_MAX_CHARS = 180
 _CLOCK_SKEW_TOLERANCE_SECONDS = 5.0
 

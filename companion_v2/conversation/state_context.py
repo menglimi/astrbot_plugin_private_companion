@@ -27,6 +27,7 @@ from companion_v2.sources.repositories import SourceRepository
 FEELING_ONLY_STATE_INSTRUCTION = (
     "role_state 仅包含角色自身当前的主观感受与清醒/休息状态，不是用户身体信息或医疗结论；"
     "话题合适时可自然用第一人称带出感受，不追问用户同类状况，也不把缺失项臆造为已发生。"
+    "sleep_execution 记录实际睡眠进展，临时接话可带出此刻的困倦，醒来与睡眠结束按回执表达。"
 )
 _FEELING_ONLY_SLEEP_STATES = frozenset({"awake", "sleeping", "interrupted"})
 

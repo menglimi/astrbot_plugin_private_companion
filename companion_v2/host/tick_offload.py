@@ -748,51 +748,6 @@ def _routine_uses_defaults(routine: RoleLifeRuntime) -> bool:
     )
 
 
-async def _wake_shared_due_offload(routine: RoleLifeRuntime, sleeping):
-    if not uses_default_method(routine, RoleLifeRuntime, "_wake_shared_due"):
-        result = await routine._wake_shared_due()
-    else:
-        await routine.preflight()
-        now = routine.app.now()
-        body_clock = routine.app.role_state.body_clock
-        allow_fn = getattr(routine, "should_allow_oversleep", None)
-        if callable(allow_fn):
-            def _allow_for(activity):
-                try:
-                    return bool(allow_fn(routine.context, activity, now))
-                except TypeError:
-                    return bool(allow_fn(activity, now))
-            allow_oversleep = _allow_for
-        else:
-            allow_oversleep = True
-
-        def _finish_due():
-            finish_fn = body_clock.finish_due
-            try:
-                sig = inspect.signature(finish_fn)
-                supports_kw = (
-                    "allow_oversleep" in sig.parameters
-                    or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
-                )
-            except (TypeError, ValueError):
-                supports_kw = False
-            if supports_kw:
-                return finish_fn(routine.context, allow_oversleep=allow_oversleep)
-            return finish_fn(routine.context)
-
-        await asyncio.to_thread(_finish_due)
-        routine.app.notify()
-        result = Outcome.success({"state": "sleep_timer_checked"})
-    sm = getattr(routine.app, "state_maintenance", None)
-    if sm is not None and hasattr(sm, "schedule_wake_refresh"):
-        still_sleeping = await asyncio.to_thread(
-            routine.app.role_state.body_clock.active, routine.context, "sleep"
-        )
-        if not still_sleeping:
-            await asyncio.to_thread(sm.schedule_wake_refresh, routine.context, routine.app.now())
-    return result
-
-
 def _scan_life_routine_sync(
     routine: RoleLifeRuntime,
     active_workers: frozenset[str],
@@ -820,22 +775,13 @@ def _scan_life_routine_sync(
         routine.authorize()
         now = routine.app.now()
         resumed = routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
-        if any(item.state is LifeState.COMPLETED for item in (resumed or ())):
-            sm = getattr(routine.app, "state_maintenance", None)
-            if sm is not None and hasattr(sm, "schedule_wake_refresh"):
-                sm.schedule_wake_refresh(routine.context, now)
-        sync_fn = getattr(routine, "sync_active_sleep_alarm", None)
-        if callable(sync_fn):
-            try:
-                sync_fn(routine.context, now)
-            except TypeError:
-                sync_fn(now)
+        if any(item.state is LifeState.COMPLETED for item in resumed):
+            routine._schedule_wake_state_refresh(routine.context, now)
+        routine.sync_active_sleep_alarm(routine.context, now)
         for sleeping in routine.app.role_state.body_clock.active(routine.context, "sleep"):
             wake_key = routine.wake_key(sleeping)
             if sleeping.work.due_at <= now and routine.should_attempt_wake(wake_key, now, active_workers):
-                to_launch.append(
-                    ("wake", wake_key, lambda r=routine, s=sleeping: _wake_shared_due_offload(r, s), 30)
-                )
+                to_launch.append(("wake", wake_key, routine._wake_shared_due, 30))
         active_records = routine.active_activities()
         for activity in active_records:
             if (

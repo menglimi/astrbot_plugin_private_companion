@@ -120,12 +120,12 @@ def _can_use_batched_dialogue(messages):
 
 
 def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-                      include_turns=False):
+                      include_turns=False, kind=None):
     runtime = messages.runtime
     observed_at = normalize_utc(at, field="observed_at")
     at_stamp = stamp(observed_at)
     with source_dependencies.validation_batch(runtime, observed_at):
-        obs_rows = rows(runtime, context, start=start, end=end, limit=limit)
+        obs_rows = rows(runtime, context, start=start, end=end, limit=limit, kind=kind)
         if not obs_rows:
             return ()
         if context.scope.installation_id != runtime.installation_id:
@@ -297,7 +297,7 @@ def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, 
 
 
 def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-             include_turns=False):
+             include_turns=False, kind=None):
     """Read a bounded, validated private native dialogue in chronological order.
 
     Only input observations and actual assistant send returns are exposed.  The
@@ -308,13 +308,13 @@ def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars
         return ()
     if _can_use_batched_dialogue(messages):
         return _dialogue_batched(messages, context, at, start=start, end=end,
-                                 limit=limit, max_chars=max_chars, include_turns=include_turns)
+                                 limit=limit, max_chars=max_chars, include_turns=include_turns, kind=kind)
     result = []
     remaining = max_chars
     # Apply the text budget from the latest messages backwards. Reading in
     # chronological order first could spend the whole budget on older inputs
     # and silently omit the assistant's latest care/recovery feedback.
-    for row in rows(messages.runtime, context, start=start, end=end, limit=limit):
+    for row in rows(messages.runtime, context, start=start, end=end, limit=limit, kind=kind):
         if remaining <= 0:
             break
         try:

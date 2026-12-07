@@ -626,8 +626,7 @@ class CalendarPlanning:
             return False
         if not active_sleeps:
             return False
-        frequency = (series.get("schedule") or {}).get("frequency")
-        if _classify_calendar_alarm(item, frequency=frequency) is not None:
+        if _classify_calendar_alarm(item, series=series) is not None:
             return False
         for sleep in active_sleeps:
             work = getattr(sleep, "work", None)
@@ -645,8 +644,14 @@ class CalendarPlanning:
         if not _is_meal_block(item, series):
             return False
         try:
-            state_record = self.app.role_state.records.get(context, "current")
-        except Exception:
+            service = self.app.role_state
+            settings, _ = service.settings(context)
+            if not settings["enabled"] or not settings["hunger_enabled"]:
+                return False
+            if service.records.storage(context) != "role":
+                return False
+            state_record = service.records.get(context, "current")
+        except TaskError:
             return False
         if not isinstance(state_record, dict):
             return False

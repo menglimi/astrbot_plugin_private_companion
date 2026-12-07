@@ -2,8 +2,7 @@
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from datetime import timedelta
 
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
@@ -18,32 +17,6 @@ INTERVENTION_DEBOUNCE_SECONDS = 6
 INTERVENTION_POST_REPLY_COALESCE_SECONDS = 2.5
 INTERVENTION_INPUT_WINDOW = timedelta(minutes=3)
 _ERROR_DETAIL_MAX_CHARS = 120
-_MORNING_WAKE_MIN_SLEPT_MINUTES = 180
-_MORNING_WAKE_APPROACH_MINUTES = 90
-_MORNING_WAKE_AWAKE_CUES = (
-    "醒了", "刚醒", "起床", "洗漱", "早八", "教室", "上课",
-    "吃早饭", "吃早餐", "早呀", "早安", "出门了", "到学校",
-)
-_MORNING_WAKE_SLEEPING_CUES = (
-    "继续睡", "接着睡", "闭眼睡", "闭眼睛睡", "再眯会", "再睡会",
-    "睡回笼觉", "准备睡", "去睡了", "晚安",
-    "还没起", "没起床", "还没醒", "没睡醒", "不想起",
-)
-
-
-def _parse_iso_dt(raw, *, fallback_tz=None):
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None and fallback_tz is not None:
-        parsed = parsed.replace(tzinfo=fallback_tz)
-    return parsed
 
 
 def _sanitize_error_detail(error: BaseException, *, limit: int = _ERROR_DETAIL_MAX_CHARS) -> str:
@@ -460,137 +433,6 @@ class CoreReplyObservations:
 
         return self._schedule(record, context_key=context.key, before=prepared.get("native_source_future"))
 
-    def _maybe_wake_from_morning_reply(self, context, assistant_text, now) -> bool:
-        """Bounded morning private-chat wake-up when an active night sleep lags real wake-up.
-
-        All four guardrails must hold simultaneously:
-        (a) live ``body_clock`` shows ``state == "sleeping"`` with ``kind == "night"``
-            and valid ``started_at`` / ``planned_wake_at``;
-        (b) slept duration >= 180 minutes AND (local time in 05:30..11:59 OR
-            within 90 minutes of ``planned_wake_at``);
-        (c) ``assistant_text`` carries clear awake/morning activity cues without
-            sleeping/back-to-sleep cues;
-        (d) ends the active night sleep and immediately schedules wake state refresh.
-        """
-        if (context is None
-                or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE):
-            return False
-        if not isinstance(assistant_text, str) or not assistant_text.strip():
-            return False
-        from companion_v2.conversation.text_processing import strip_internal_expression_protocol
-        cleaned = " ".join(strip_internal_expression_protocol(assistant_text).split())
-        if not cleaned:
-            return False
-        if any(cue in cleaned for cue in _MORNING_WAKE_SLEEPING_CUES):
-            return False
-        if not any(cue in cleaned for cue in _MORNING_WAKE_AWAKE_CUES):
-            return False
-        app = getattr(self.session, "application", None)
-        body_clock = getattr(getattr(app, "role_state", None), "body_clock", None)
-        if body_clock is None:
-            return False
-        try:
-            sleep = body_clock.read(context, now=now)
-        except Exception:
-            return False
-        if not isinstance(sleep, dict):
-            return False
-        sleep_kind = sleep.get("kind") if "kind" in sleep else sleep.get("sleep_kind")
-        if sleep.get("state") != "sleeping" or sleep_kind != "night":
-            return False
-        started_at = _parse_iso_dt(sleep.get("started_at"), fallback_tz=now.tzinfo)
-        planned_wake_at = _parse_iso_dt(sleep.get("planned_wake_at"), fallback_tz=now.tzinfo)
-        if started_at is None or planned_wake_at is None:
-            return False
-        elapsed_minutes = (now - started_at).total_seconds() / 60.0
-        raw_slept = sleep.get("slept_minutes")
-        if isinstance(raw_slept, (int, float)) and not isinstance(raw_slept, bool):
-            slept_minutes = min(elapsed_minutes, float(raw_slept))
-        else:
-            slept_minutes = elapsed_minutes
-        if slept_minutes < _MORNING_WAKE_MIN_SLEPT_MINUTES:
-            return False
-        tz_name = str(sleep.get("timezone") or "").strip() or "Asia/Shanghai"
-        try:
-            zone = ZoneInfo(tz_name)
-        except (ZoneInfoNotFoundError, ValueError, KeyError):
-            zone = now.tzinfo
-        local_now = now.astimezone(zone) if zone is not None else now
-        in_morning_window = (
-            5 <= local_now.hour <= 11
-            and (local_now.hour > 5 or local_now.minute >= 30)
-        )
-        near_planned_wake = (planned_wake_at - now) <= timedelta(minutes=_MORNING_WAKE_APPROACH_MINUTES)
-        if not (in_morning_window or near_planned_wake):
-            return False
-
-        woke = False
-        life_runtime = getattr(app, "life_runtime", None)
-        direct_wake = getattr(life_runtime, "wake", None)
-        if callable(direct_wake):
-            try:
-                direct_wake(context, reason="morning_dialogue_wake")
-                woke = True
-            except TypeError:
-                woke = False
-        if not woke:
-            active_sleeps = body_clock.active(context, "sleep")
-            target = next(
-                (
-                    item for item in active_sleeps
-                    if getattr(item, "work", None) is not None
-                    and item.work.kind == "sleep"
-                    and (item.sleep is None or item.sleep.kind == "night")
-                ),
-                None,
-            )
-            if target is None or now <= target.started_at:
-                return False
-            op_id = "morning-dialogue-wake-" + digest([target.activity_id, target.revision])
-            routines = getattr(life_runtime, "routines", None)
-            routine = None
-            if isinstance(routines, dict):
-                routine = routines.get(target.work.context_key) or routines.get(context.key)
-            app_now_fn = getattr(app, "now", None)
-            app_now = app_now_fn() if callable(app_now_fn) else None
-            if (routine is not None
-                    and getattr(routine, "instruction", None) is not None
-                    and app_now is not None
-                    and abs((app_now - now).total_seconds()) <= 5
-                    and app_now > target.started_at):
-                try:
-                    routine.wake(
-                        target.activity_id,
-                        expected_revision=target.revision,
-                        operation_id=op_id,
-                    )
-                    woke = True
-                except Exception:
-                    woke = False
-            if not woke:
-                body_clock.finish(
-                    context,
-                    target,
-                    operation_id=op_id,
-                    observed_at=now,
-                    checkpoint="早晨私聊确认已醒来，提前结束夜间睡眠",
-                )
-                notify = getattr(app, "notify", None)
-                if callable(notify):
-                    notify()
-                woke = True
-        if woke:
-            sm = getattr(app, "state_maintenance", None)
-            schedule_wake = getattr(sm, "schedule_wake_refresh", None)
-            if callable(schedule_wake):
-                schedule_wake(context, now)
-            logger.info(
-                "[CompanionV2] 早晨私聊确认角色已醒，结束夜间睡眠并立即安排状态刷新 context=%s slept_min=%.0f",
-                context.key[:12],
-                slept_minutes,
-            )
-        return woke
-
     def output(self, prepared, text, *, state="output_observed"):
         context, at = prepared["context"], self.session.now()
         trailing_meta = prepared.get("trailing_meta")
@@ -632,18 +474,6 @@ class CoreReplyObservations:
                 except Exception as error:
                     logger.debug("[CompanionV2] 活动租约写入跳过 error_type=%s", type(error).__name__)
             if state == "send_returned" and context.scope.kind is ScopeKind.PRIVATE:
-                if isinstance(text, str) and text.strip():
-                    try:
-                        from companion_v2.role_work.state.continuity import record_self_utterance
-                        record_self_utterance(
-                            self.session.runtime, context, text, at=at, scope_kind="private",
-                        )
-                    except Exception as error:
-                        logger.debug("[CompanionV2] 私聊自述缓冲写入跳过 error_type=%s", type(error).__name__)
-                    try:
-                        self._maybe_wake_from_morning_reply(context, text, at)
-                    except Exception as error:
-                        logger.debug("[CompanionV2] 早晨私聊唤醒检查跳过 error_type=%s", type(error).__name__)
                 entry = self._deferred_inputs.get(prepared.get("turn_id"))
                 if entry is not None:
                     entry["stale_done"] = True

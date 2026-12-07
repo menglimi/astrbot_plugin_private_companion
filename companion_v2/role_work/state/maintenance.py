@@ -60,10 +60,7 @@ from .configuration import FEATURE_SWITCHES
 from .ownership import role_owner, role_schedule_key
 from . import humanized
 from . import mood
-from .continuity import (
-    read_active_life_lease,
-    read_recent_self_utterances,
-)
+from .continuity import read_active_life_lease
 from .cycle_prompts import (
     MAINTENANCE as CYCLE_MAINTENANCE,
     PHASE_HINTS as CYCLE_PHASE_HINTS,
@@ -599,34 +596,19 @@ class StateMaintenance:
         if row is None or not row["enabled"]:
             return False
         due_at = stamp(now)
-        pulled_earlier = row["next_at"] > due_at
-        if pulled_earlier:
-            with self.runtime.transaction() as connection:
-                connection.execute(
-                    """UPDATE role_state_schedules
-                       SET next_at = CASE WHEN next_at > ? THEN ? ELSE next_at END
-                       WHERE context_key = ? AND enabled = 1""",
-                    (due_at, due_at, schedule_key),
-                )
-                connection.execute(
-                    "DELETE FROM runtime_metadata WHERE key = ?",
-                    (self._idle_fingerprint_key(context),),
-                )
-            self._scan_after = None
-            self.app.notify()
-            return True
-        if self.runtime.read_one(
-            "SELECT 1 FROM runtime_metadata WHERE key = ?",
-            (self._idle_fingerprint_key(context),),
-        ) is not None:
-            with self.runtime.transaction() as connection:
-                connection.execute(
-                    "DELETE FROM runtime_metadata WHERE key = ?",
-                    (self._idle_fingerprint_key(context),),
-                )
-            self._scan_after = None
-            self.app.notify()
-        return False
+        with self.runtime.transaction() as connection:
+            moved = connection.execute(
+                """UPDATE role_state_schedules SET next_at = ?
+                   WHERE context_key = ? AND enabled = 1 AND next_at > ?""",
+                (due_at, schedule_key, due_at),
+            ).rowcount
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?",
+                (self._idle_fingerprint_key(context),),
+            )
+        self._scan_after = None
+        self.app.notify()
+        return bool(moved)
 
     def _can_anchor_schedule(self, context):
         try:
@@ -1729,12 +1711,23 @@ class StateMaintenance:
             self, context, now,
             lookback_days=settings.get("maintenance_dialogue_lookback_days"),
         )
+        dialogue_limit = settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT)
+        dialogue_chars = settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS)
         recent_dialogue = (() if intervention else maintenance_context.recent_dialogue(
             self, context, now, start=dialogue_start, end=stamp(now),
-            limit=settings.get("maintenance_dialogue_limit", maintenance_context.DEFAULT_DIALOGUE_LIMIT),
-            max_chars=settings.get("maintenance_dialogue_max_chars", maintenance_context.DEFAULT_DIALOGUE_MAX_CHARS),
+            limit=dialogue_limit, max_chars=dialogue_chars,
         ))
-        dialogue_source_refs = maintenance_context.dialogue_sources(self, recent_dialogue)
+        # Keep a small amount of recent role dialogue across maintenance rounds in
+        # this same window. The native history reader reapplies access and reset checks.
+        recent_assistant_replies = (() if intervention else maintenance_context.recent_dialogue(
+            self, context, now, start=stamp(now - timedelta(hours=2)), end=min(dialogue_start, stamp(now)),
+            limit=max(0, min(6, dialogue_limit - len(recent_dialogue))),
+            max_chars=max(0, min(1080, dialogue_chars - sum(len(item["text"]) for item in recent_dialogue))),
+            kind="assistant",
+        ))
+        dialogue_source_refs = maintenance_context.dialogue_sources(
+            self, (*recent_dialogue, *recent_assistant_replies),
+        )
         sources = tuple(dict.fromkeys((*sources, *dialogue_source_refs)))
         intervention_dialogue = (self._intervention_dialogue(context, now) if intervention else ())
         intervention_source_refs = (
@@ -1770,14 +1763,6 @@ class StateMaintenance:
         sleep_enabled = True if sleep_cfg is None else bool(sleep_cfg.get("sleep_enabled", False))
         active_life_lease = read_active_life_lease(self.runtime, context, now=now)
         window_reset = reset_boundary(self.runtime, context.scope)
-        recent_self_utterances = read_recent_self_utterances(self.runtime, context, now=now)
-        if window_reset is not None and recent_self_utterances:
-            reset_at = window_reset.get("reset_at")
-            if isinstance(reset_at, str) and reset_at:
-                recent_self_utterances = tuple(
-                    item for item in recent_self_utterances
-                    if str(item.get("at") or "") > reset_at
-                )
         return {"context": context, "instruction": instruction, "request_id": request_id, "at": now,
             "revision": record["revision"] if record else 0, "record_hash": digest(record), "record": record,
             "previous": previous,
@@ -1793,7 +1778,7 @@ class StateMaintenance:
             "recent_dialogue": recent_dialogue, "dialogue_start": dialogue_start,
             "dialogue_stale": None if intervention else self._read_dialogue_stale(context),
             "active_life_lease": active_life_lease,
-            "recent_self_utterances": recent_self_utterances,
+            "recent_assistant_replies": recent_assistant_replies,
             "growth_refs": growth_refs, "skills_partial": skills_partial,
             "intervention": bool(intervention),
             "intervention_dialogue": intervention_dialogue,
@@ -1872,11 +1857,10 @@ class StateMaintenance:
         return True
 
     async def run(self, context, instruction, request_id, *, intervention=False, expected_input_epoch=None,
-                  combined_calendar_job=None, review_revision=None, manual=False, reason=None):
+                  combined_calendar_job=None, review_revision=None, manual=False):
         key = "state-task-" + digest([context.key, request_id])
         if self.closed:
             raise TaskError("state_closed", "maintenance is closed")
-        is_manual = bool(manual) or reason == "manual"
         if intervention:
             self._check_intervention(context, self.tasks.now())
             if (expected_input_epoch is not None
@@ -1897,14 +1881,14 @@ class StateMaintenance:
             review = self.review_status(context)
             if review["revision"] != review_revision or not review_appointment.is_due(review, now):
                 return {"state": "skipped", "reason": "state_review_changed"}
-            if self.foreground_busy(context) or (not is_manual and self._sleep_wake_at(context, now) is not None):
+            if self.foreground_busy(context) or (not manual and self._sleep_wake_at(context, now) is not None):
                 return {"state": "deferred", "retry_at": review["retry_at"]}
         job = self.prepare(context, instruction, request_id, intervention=intervention,
                            expected_input_epoch=expected_input_epoch,
                            combined_calendar_job=combined_calendar_job)
         if review_revision is not None and job["review_appointment"]["revision"] != review_revision:
             return {"state": "skipped", "reason": "state_review_changed"}
-        if not is_manual:
+        if not manual:
             gated = await self._maybe_skip_by_background_gate(context, job, request_id)
             if gated is not None:
                 return gated
@@ -2100,8 +2084,9 @@ class StateMaintenance:
             "sleep_profile": job["sleep_profile"], "sleep_schedule": job.get("sleep_schedule"),
             "simulation_history": job["simulation_history"],
             "recent_dialogue": job["recent_dialogue"],
-            **({"recent_self_utterances": list(job["recent_self_utterances"])}
-               if job.get("recent_self_utterances") else {}),
+            "recent_assistant_replies": [
+                {"at": item["at"], "text": item["text"]} for item in job["recent_assistant_replies"]
+            ],
             **({"active_life_lease": job["active_life_lease"]} if job.get("active_life_lease") else {}),
             **({"dialogue_refresh_reason": "stale_by_dialogue"} if job.get("dialogue_stale") else {}),
             **({"dialogue_state_delta": job["dialogue_stale"]["state_delta"]}

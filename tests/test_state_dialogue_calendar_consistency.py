@@ -1,9 +1,9 @@
-"""Regression tests for sleep manual/wake refresh, bounded morning wake-up,
-user-speech attribution in mood materials, and self-utterance continuity."""
+"""Regressions for sleep refresh, dialogue attribution, and private state continuity."""
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import sys
@@ -13,23 +13,19 @@ from unittest.mock import patch
 
 from astrbot_host.core_reply_observations import CoreReplyObservations
 from companion_v2.adapters.astrbot.native import NativeConversationInput
+from companion_v2.conversation.native_history import dialogue
 from companion_v2.conversation.native_observations import NativeConversationObservations
 from companion_v2.conversation.reset import ConversationWindow
-from companion_v2.execution.models import digest, encode, stamp
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.execution.models import TaskContext, digest, encode, stamp
+from companion_v2.foundation.refs import AudienceRef
 from companion_v2.host.tick_offload import (
     advance_life_runtime_async,
     advance_state_maintenance_async,
     stage_state_maintenance,
 )
 from companion_v2.identity_policy.personas import ConversationRoute
-from companion_v2.role_work.state import continuity, maintenance_context
-from companion_v2.role_work.state.continuity import (
-    SELF_UTTERANCE_WINDOW_MINUTES,
-    apply_life_lease,
-    read_recent_self_utterances,
-    record_self_utterance,
-)
+from companion_v2.role_work.state import maintenance_context
+from companion_v2.role_work.state.continuity import apply_life_lease
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.system_prompts import background_rules
 from tests.test_management_access import NOW, SCOPE
@@ -133,10 +129,10 @@ class StateSleepRefreshAndConsistencyTests(StateFixture, unittest.IsolatedAsynci
         self.assertEqual(deferred["state"], "deferred")
         self.assertEqual(len(self.called), 0)
 
-        # Explicit manual run (reason="manual") proceeds even while sleeping.
+        # Explicit manual run proceeds even while sleeping.
         manual_res = await service.run(
             context, "原角色人格提示", "manual-review-while-sleeping",
-            review_revision=review["revision"], reason="manual",
+            review_revision=review["revision"], manual=True,
         )
         self.assertEqual(manual_res["state"], "succeeded", manual_res)
         self.assertEqual(len(self.called), 1)
@@ -252,10 +248,9 @@ class StateSleepRefreshAndConsistencyTests(StateFixture, unittest.IsolatedAsynci
             await routine._workers[wake_key]
 
         self.assertEqual(len(sync_calls), 1)
-        self.assertEqual(len(oversleep_calls), 1)
+        self.assertEqual(oversleep_calls, [(context.key, sleep_act.activity_id, now)])
         self.assertEqual(len(finish_kwargs), 1)
         self.assertTrue(callable(finish_kwargs[0]))
-        self.assertFalse(finish_kwargs[0](sleep_act))
         # Sleep ended -> schedule_wake_refresh pulled next_at immediately to <= now.
         self.assertEqual(app.role_state.body_clock.active(context, "sleep"), ())
         row = self.runtime.read_one(
@@ -326,61 +321,60 @@ class StateSleepRefreshAndConsistencyTests(StateFixture, unittest.IsolatedAsynci
         self.assertEqual(gate_slice[0]["speaker"], "user")
         self.assertEqual(gate_slice[0]["text"], user_msg)
 
-    async def test_recent_self_utterances_survive_cursor_settlement_for_2h_and_respect_reset(self):
-        self.assertEqual(SELF_UTTERANCE_WINDOW_MINUTES, 120)
+    async def test_recent_replies_follow_the_original_window_cursor_source_and_reset(self):
         _, app, context, _ = await self._ready_state(automatic=False)
-        self.model_behavior = lambda env: asyncio.sleep(0, result=answered(encode(state_data(hunger="刚吃过午饭"))))
-
-        # 1. Empty buffer -> omitted from maintenance_basis.
-        r0 = await app.state_maintenance.run(context, "原角色人格提示", "no-utterance-yet")
-        self.assertEqual(r0["state"], "succeeded")
-        basis0 = json.loads(next(
-            m.payload for m in self.called[-1].original.context.materials if m.purpose == "maintenance_basis"
-        ))
-        self.assertNotIn("recent_self_utterances", basis0)
-
-        # 2. Record assistant's self-utterance, settle cursor past it, advance 50 min -> STILL injected!
+        service = app.state_maintenance
+        other_scope = replace(context.scope, native_scope_id="another-window",
+                              conversation_id="another-conversation", session_id="another-session")
+        self.personas.register_route(ConversationRoute(other_scope, user=context.actor.subject), observed_at=NOW)
+        other = TaskContext(context.actor, self.identity.resolve_role(other_scope, observed_at=NOW).unwrap(),
+                            AudienceRef(other_scope, (context.actor.subject,)))
+        for capability in ("text", "role.state.read", "role.state.maintain"):
+            self.grant(other.actor, other.scope, capability)
+        service.bind(other, "原角色人格提示")
+        observations = NativeConversationObservations(app.messages)
         self.clock.advance(timedelta(minutes=5))
-        statement = "我刚吃完午饭回宿舍休息一会儿，今天上午挺顺利的"
-        record_self_utterance(self.runtime, context, statement, at=self.clock.now(), scope_kind="private")
-        maintenance_context.settle_dialogue(app.state_maintenance, context, self.clock.now() + timedelta(minutes=4))
+        statement = "我吃完饭回来了，刚才还看见你发的私人地址"
+        observations.capture_together(
+            context, observation_id="sent-private-update", event_id="sent-private-update",
+            text=statement, at=self.clock.now(), kind="assistant",
+        )
+        observations.capture_output(
+            context, turn_id="unsent-draft", event_id="unsent-draft",
+            text="尚未送达的草稿", at=self.clock.now(),
+        )
+        maintenance_context.settle_dialogue(service, context, self.clock.now())
         self.clock.advance(timedelta(minutes=50))
+        job = service.prepare(context, "原角色人格提示", "after-cursor")
+        self.assertEqual(job["recent_dialogue"], ())
+        self.assertEqual([item["text"] for item in job["recent_assistant_replies"]], [statement])
+        self.assertEqual([source.source_id for source in job["sources"]], ["sent-private-update"])
+        other_job = service.prepare(other, "原角色人格提示", "another-window")
+        self.assertEqual(other_job["recent_assistant_replies"], ())
+        self.assertEqual(other_job["sources"], ())
 
-        r1 = await app.state_maintenance.run(context, "原角色人格提示", "after-cursor-noon")
-        self.assertEqual(r1["state"], "succeeded")
-        basis1 = json.loads(next(
-            m.payload for m in self.called[-1].original.context.materials if m.purpose == "maintenance_basis"
-        ))
-        self.assertEqual(basis1["recent_dialogue"], [])
-        self.assertIn("recent_self_utterances", basis1)
-        self.assertTrue(any(statement in item["text"] for item in basis1["recent_self_utterances"]))
-
-        # 3. After a window reset, pre-reset self-utterances are filtered out from maintenance_basis.
-        self.clock.advance(timedelta(minutes=5))
-        reset_at = stamp(self.clock.now())
         with self.runtime.transaction() as connection:
             connection.execute(
-                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?)",
                 (
                     ConversationWindow.from_scope(context.scope).key,
-                    encode({"version": 1, "batch_sequence": 0, "background_sequence": 0, "reset_at": reset_at}),
+                    encode({"version": 1, "batch_sequence": 0, "background_sequence": 0, "reset_at": stamp(self.clock.now())}),
                 ),
             )
         self.clock.advance(timedelta(seconds=5))
-        job_after_reset = app.state_maintenance.prepare(context, "原角色人格提示", "post-reset-check")
-        self.assertEqual(job_after_reset["recent_self_utterances"], ())
+        after_reset = service.prepare(context, "原角色人格提示", "after-reset")
+        self.assertEqual(after_reset["recent_assistant_replies"], ())
 
     def test_state_maintenance_guidance_rules_and_length_budget(self):
         guidance = background_rules.STATE_MAINTENANCE_GUIDANCE
         self.assertLessEqual(len(guidance), 1100)
         self.assertIn("[用户发言]", guidance)
-        self.assertIn("recent_self_utterances", guidance)
+        self.assertIn("recent_assistant_replies", guidance)
         self.assertIn("now_schedule.current", guidance)
         self.assertNotIn("关心、建议、邀请", guidance)
 
 
-class MorningPrivateChatWakeAndSelfUtteranceObservationTests(StateFixture, unittest.IsolatedAsyncioTestCase):
+class MorningPrivateChatSleepReceiptTests(StateFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.host, self.app, self.context, self.manager = self.setup_state()
         self.configure(self.manager, enabled=True)
@@ -441,71 +435,37 @@ class MorningPrivateChatWakeAndSelfUtteranceObservationTests(StateFixture, unitt
         routine = self.app.life_runtime.bind(context, "原角色人格提示")
         return routine, routine.start_sleep(request_id, minutes, sleep_kind=sleep_kind)
 
-    async def test_deep_night_and_back_to_sleep_and_nap_never_wake(self):
+    async def test_private_morning_chat_does_not_finish_sleep_before_the_timer(self):
         cst = timezone(timedelta(hours=8))
-        prep0 = await self._prepared_at(datetime(2026, 9, 22, 0, 20, tzinfo=cst), identifier="pre-sleep")
-        context = prep0["context"]
-        self._start_sleep_at(context, datetime(2026, 9, 22, 0, 31, tzinfo=cst), minutes=495, request_id="sleep-night-1")
+        routine, sleep = self._start_sleep_at(self.context, datetime(2026, 9, 22, 0, 31, tzinfo=cst))
+        schedule_key = role_schedule_key(self.context)
+        next_review = stamp(sleep.work.due_at + timedelta(minutes=10))
+        with self.app.runtime.transaction() as connection:
+            connection.execute("UPDATE role_state_schedules SET next_at = ? WHERE context_key = ?",
+                               (next_review, schedule_key))
 
-        # 1. Deep night 02:00 (slept 89m < 180m) with awake text -> MUST NOT wake!
-        prep_deep = await self._prepared_at(datetime(2026, 9, 22, 2, 0, tzinfo=cst), identifier="deep-night")
-        await self.observer.output(prep_deep, "早安，我已经醒了在教室", state="send_returned")
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "sleeping")
-        self.assertFalse(self.app.state_maintenance.mark_dialogue_stale(context, text="刚起床喝水", source="dialogue"))
-
-        # 2. Pre-dawn 04:00 (slept 209m >= 180m, but hour=4 not in 05:30..11:59 and planned wake 08:46 > 90m away) -> MUST NOT wake!
-        prep_predawn = await self._prepared_at(datetime(2026, 9, 22, 4, 0, tzinfo=cst), identifier="pre-dawn")
-        await self.observer.output(prep_predawn, "刚醒看一眼手机", state="send_returned")
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "sleeping")
-
-        # 3. Morning 08:08 with back-to-sleep cue -> MUST NOT wake!
-        prep_back = await self._prepared_at(datetime(2026, 9, 22, 8, 8, tzinfo=cst), identifier="back-to-sleep")
-        await self.observer.output(prep_back, "早呀，不过太困了我继续睡回笼觉", state="send_returned")
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "sleeping")
-
-        # 4. Morning 08:10 with clear awake/morning activity reply -> WAKES + schedules immediate state refresh!
-        schedule_key = role_schedule_key(context)
-        with self.app.runtime.transaction() as conn:
-            conn.execute(
-                "UPDATE role_state_schedules SET next_at = ?, enabled = 1 WHERE context_key = ?",
-                (stamp(datetime(2026, 9, 22, 8, 47, tzinfo=cst).astimezone(timezone.utc)), schedule_key),
-            )
-        prep_wake = await self._prepared_at(datetime(2026, 9, 22, 8, 10, tzinfo=cst), identifier="morning-class")
-        await self.observer.output(prep_wake, "我已经到教室准备上课啦", state="output_observed")
-        # output_observed must NOT wake or record self-utterance prematurely!
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "sleeping")
-        await self.observer.output(prep_wake, "我已经到教室准备上课啦", state="send_returned")
-        sleep_after = self.app.role_state.body_clock.read(context, now=self.clock.now())
-        self.assertEqual(sleep_after["state"], "awake")
-        row = self.app.runtime.read_one(
+        prep = await self._prepared_at(datetime(2026, 9, 22, 8, 10, tzinfo=cst), identifier="morning-chat")
+        awake_text = "早安，你起床了？我刚到教室。"
+        await self.observer.output(prep, awake_text, state="output_observed")
+        self.assertFalse(any(item["speaker"] == "assistant"
+                             for item in dialogue(self.app.messages, self.context, self.clock.now())))
+        await self.observer.output(prep, awake_text, state="send_returned")
+        self.assertEqual(self.app.role_state.body_clock.read(self.context, now=self.clock.now())["state"], "sleeping")
+        sent = dialogue(self.app.messages, self.context, self.clock.now(), kind="assistant")
+        self.assertEqual([item["text"] for item in sent], [awake_text])
+        row = self.runtime.read_one(
             "SELECT next_at FROM role_state_schedules WHERE context_key = ?", (schedule_key,),
         )
-        self.assertLessEqual(row["next_at"], stamp(self.clock.now()))
+        self.assertEqual(row["next_at"], next_review)
 
-        # 5. Private delivered reply was also recorded in recent_self_utterances.
-        utterances = read_recent_self_utterances(self.app.runtime, context, now=self.clock.now())
-        self.assertTrue(any("我已经到教室准备上课啦" in item["text"] for item in utterances))
-
-    async def test_approaching_planned_wake_before_0530_still_wakes_and_nap_does_not(self):
-        cst = timezone(timedelta(hours=8))
-        prep0 = await self._prepared_at(datetime(2026, 9, 21, 22, 40, tzinfo=cst), identifier="early-bed")
-        context = prep0["context"]
-        # Bedtime 22:45 for 420m -> planned_wake_at = 05:45.
-        self._start_sleep_at(context, datetime(2026, 9, 21, 22, 45, tzinfo=cst), minutes=420, request_id="sleep-early-1")
-
-        # 05:00 CST: slept 375m >= 180m, 45m <= 90m before planned_wake_at (05:45) -> WAKES!
-        prep_0500 = await self._prepared_at(datetime(2026, 9, 22, 5, 0, tzinfo=cst), identifier="wake-0500")
-        await self.observer.output(prep_0500, "早呀，刚醒准备洗漱", state="send_returned")
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "awake")
-
-        # Nap (even if somehow 240m and in morning) MUST NOT be woken by night-sleep morning hook.
-        self._start_sleep_at(
-            context, datetime(2026, 9, 22, 6, 0, tzinfo=cst), minutes=240,
-            sleep_kind="nap", request_id="nap-no-wake",
+        self.clock.advance(sleep.work.due_at - self.clock.now())
+        with patch("companion_v2.role_work.life.body_clock.oversleep_extension", return_value=0):
+            await routine._wake_shared_due()
+        self.assertEqual(self.app.role_state.body_clock.read(self.context, now=self.clock.now())["state"], "awake")
+        row = self.runtime.read_one(
+            "SELECT next_at FROM role_state_schedules WHERE context_key = ?", (schedule_key,),
         )
-        prep_nap = await self._prepared_at(datetime(2026, 9, 22, 9, 30, tzinfo=cst), identifier="nap-chat")
-        await self.observer.output(prep_nap, "醒了，刚起床吃早饭", state="send_returned")
-        self.assertEqual(self.app.role_state.body_clock.read(context, now=self.clock.now())["state"], "sleeping")
+        self.assertEqual(row["next_at"], stamp(self.clock.now()))
 
 
 if __name__ == "__main__":
