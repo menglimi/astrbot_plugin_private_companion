@@ -251,10 +251,12 @@ def build_static_contract(scope_kind, features=None):
         )
         if flag == "life" and features.get("custom_life_reference_style"):
             effective_rule = LIFE_MATERIAL_GUIDANCE
+        if flag == "current_time" and features.get("custom_time_style"):
+            effective_rule = CURRENT_TIME_MEANING
         selected.append(effective_rule)
         if rule != STATIC_GROUP_PARTICIPATION_RULES:
             hoisted.append(effective_rule)
-        if flag == "current_time":
+        if flag == "current_time" and effective_rule == rule:
             hoisted.extend((CURRENT_TIME_MEANING, CORE_REPLY_TIME_STYLE))
     if not selected:
         return "", (), channel

@@ -4,13 +4,16 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
 
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_context import CURRENT_TIME_MEANING, build_core_reply_prompt
+from astrbot_host.core_reply_perception import inject_core_reply_perception_context, inject_core_reply_perception_policy
+from companion_v2.conversation.date_context import CALENDAR_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import CORE_REPLY_TIME_STYLE
 
 
-class CoreReplyTimeContextTests(unittest.TestCase):
-    def test_private_prompt_always_includes_local_clock_and_history_boundary(self):
+class CoreReplyTimeContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_prompt_always_includes_local_clock_and_history_boundary(self):
         settings = {"guidance": "", "calendar_timezone": "Asia/Shanghai", "calendar_enabled": False,
                     "platform_enabled": True, "model_route_enabled": True,
                     "configured_modalities_enabled": True}
@@ -55,6 +58,38 @@ class CoreReplyTimeContextTests(unittest.TestCase):
         self.assertNotIn(CORE_REPLY_TIME_STYLE, "\n".join(configured.perception_instructions))
         self.assertEqual(json.loads(configured.perception_context)["current_local_time"],
                          perception["current_local_time"])
+
+        settings["calendar_enabled"] = True
+        for scope in (ScopeKind.PRIVATE, ScopeKind.GROUP):
+            context.scope.kind = scope
+            for custom in ("", "沿着人物卡的语气决定怎样接话。"):
+                with self.subTest(scope=scope, custom=custom):
+                    with patch("astrbot_host.core_reply_context.SystemPromptContext") as prompts:
+                        prompts.return_value.overrides.return_value = {"reply_time_style": custom}
+                        configured = build_core_reply_prompt(application, context, native_input, at=at)
+                    prepared = {
+                        "context": context,
+                        "native_input": native_input,
+                        "static_contract_features": configured.static_contract_features,
+                        "perception_options": configured.perception_options,
+                        "perception_context": configured.perception_context,
+                        "perception_instructions": configured.perception_instructions,
+                    }
+                    extras = {CORE_REPLY_CONTEXT_EXTRA: {"prepared": prepared}}
+                    event = NS(get_extra=extras.get)
+                    request = NS(system_prompt="当前人格", extra_user_content_parts=[])
+                    inject_core_reply_perception_policy(event, request)
+                    await inject_core_reply_perception_context(event, request, prefetched={})
+                    user_context = "\n".join(part.text for part in request.extra_user_content_parts)
+                    full_prompt = request.system_prompt + "\n" + user_context
+                    self.assertIn(CALENDAR_INSTRUCTION, request.system_prompt)
+                    self.assertRegex(user_context, r'"local_date":\s*"2026-10-12"')
+                    self.assertNotIn(CORE_REPLY_TIME_STYLE, full_prompt)
+                    self.assertNotIn("先自然打招呼", full_prompt)
+                    if custom:
+                        self.assertEqual(full_prompt.count(custom), 1)
+        settings["calendar_enabled"] = False
+        context.scope.kind = ScopeKind.PRIVATE
 
         # Native snapshots name their arrival time ``at``. Preparation can run
         # after another reply part has been sent, so its wall time is too late.
