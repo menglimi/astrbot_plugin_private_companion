@@ -26,6 +26,7 @@ from companion_v2.identity_policy.personas import PersonaBinding, PersonaSelecto
 from companion_v2.model_gateway.budget import BudgetLedger
 from companion_v2.model_gateway.models import Amount, BudgetPolicy, ModelTaskProfile, ProviderResponse
 from companion_v2.model_gateway.routing import ModelRouter, configuration_fields
+from companion_v2.system_prompts.catalog import CORE_REPLY_TIME_STYLE
 from companion_v2.model_gateway.service import LocalModelGateway
 from companion_v2.sources.models import SourceRecord
 from tests.test_management_access import INSTALLATION, NOW, SCOPE
@@ -165,7 +166,9 @@ class ConversationMessageTests(MessageFixture, unittest.IsolatedAsyncioTestCase)
         batch = self.accept()
         self.accept(self.event("input-2"), batch_id=batch)
         contribution = ContextContribution("slow", "memory", "maintenance", ContributionState.DEFERRED)
-        await self.generate(batch=batch, contributions=(contribution,))
+        with patch("companion_v2.system_prompts.context.SystemPromptContext.overrides",
+                   return_value={"reply_time_style": ""}):
+            await self.generate(batch=batch, contributions=(contribution,))
         request = self.called[0][1].original
         self.assertEqual(request.role_instruction, "Original role prompt")
         self.assertEqual(request.role_binding, self.context.role_binding)
@@ -178,6 +181,8 @@ class ConversationMessageTests(MessageFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(json.loads(calendar.payload)["timezone"], "Asia/Shanghai")
         self.assertEqual(json.loads(calendar.payload)["local_date"], "2026-09-21")
         self.assertIn("日历材料只表示按指定时区", request.instruction)
+        self.assertNotIn(CORE_REPLY_TIME_STYLE, request.instruction)
+        self.assertNotIn("先自然打招呼", request.instruction)
         self.assertEqual(request.context.deferred, (contribution,))
         self.assertEqual([p["state"] for p in self.parts(batch)], ["pending", "pending"])
         self.assertEqual(self.history(), [])

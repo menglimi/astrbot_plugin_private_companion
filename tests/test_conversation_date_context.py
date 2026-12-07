@@ -27,7 +27,7 @@ class LocalDateContextTests(unittest.TestCase):
     def test_calendar_instruction_does_not_compress_real_world_durations(self):
         self.assertIn("elapsed_minutes", date_context.CALENDAR_INSTRUCTION)
         self.assertIn("煮饭", date_context.CALENDAR_INSTRUCTION)
-        self.assertIn("不能只隔一两分钟", date_context.CALENDAR_INSTRUCTION)
+        self.assertIn("只有材料支持时", date_context.CALENDAR_INSTRUCTION)
 
     def test_fixed_holiday_name_is_a_calendar_label(self):
         result = project_local_date(datetime(2026, 5, 1, 4, tzinfo=timezone.utc), "Asia/Shanghai")

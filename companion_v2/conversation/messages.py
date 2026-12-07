@@ -675,8 +675,18 @@ class ConversationMessages:
             relationship_profile_snapshot, context)
         if relationship_profile_instruction:
             request = replace(request, instruction=request.instruction + relationship_profile_instruction)
+        has_life_material = any(item.state is ContributionState.READY for item in life_materials)
+        if calendar_enabled or has_life_material or state_materials:
+            from companion_v2.system_prompts.context import SystemPromptContext
+            prompt_overrides = SystemPromptContext(self.runtime).overrides(context)
         if calendar_enabled:
-            request = replace(request, instruction=request.instruction + "\n" + CALENDAR_INSTRUCTION)
+            from companion_v2.system_prompts.catalog import CORE_REPLY_TIME_STYLE
+            calendar_rules = [CALENDAR_INSTRUCTION]
+            if perception_values is None or perception_values["current_time_enabled"]:
+                time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+                if time_style:
+                    calendar_rules.append(time_style)
+            request = replace(request, instruction=request.instruction + "\n" + "\n".join(calendar_rules))
             if any(item.purpose == "upcoming_important_dates" and item.state is ContributionState.READY
                    for item in contributions):
                 request = replace(request, instruction=request.instruction + "\n" + IMPORTANT_DATES_INSTRUCTION)
@@ -708,10 +718,6 @@ class ConversationMessages:
             request = replace(request, instruction=request.instruction + "\n" + AWARENESS_INSTRUCTION)
         if any(item.state is ContributionState.READY for item in relationship_materials):
             request = replace(request, instruction=request.instruction + "\n" + RELATIONSHIP_INSTRUCTION)
-        has_life_material = any(item.state is ContributionState.READY for item in life_materials)
-        if has_life_material or state_materials:
-            from companion_v2.system_prompts.context import SystemPromptContext
-            prompt_overrides = SystemPromptContext(self.runtime).overrides(context)
         if has_life_material:
             request = replace(request, instruction=request.instruction + "\n" + life_reference_instruction(prompt_overrides))
         if any(item.state is ContributionState.READY for item in growth_materials):
