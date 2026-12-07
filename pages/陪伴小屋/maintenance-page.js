@@ -4418,8 +4418,17 @@ window.CompanionMaintenancePage = (() => {
         validated: "回复已通过校验", tools: "工具请求已通过校验", captured: "已交给记忆解析", refusal: "模型拒绝",
       };
       const callDetails = [];
-      const preparationLabels = {context_build: "素材准备", request_authorization: "请求授权", prompt_injection: "提示词注入",
-        tool_injection: "工具注入", send_tool_injection: "发送工具注入"};
+      const preparationLabels = {
+        context_build: "素材准备",
+        request_authorization: "请求授权",
+        prompt_injection: "提示词注入",
+        tool_injection: "工具注入",
+        passive_cadence: "对话节奏检测",
+        group_turn_notes: "群聊轮次语境",
+        send_tool_injection: "发送工具注入",
+        perception_injection: "感知信息注入",
+        telemetry_capture: "遥测快照采集",
+      };
       (Array.isArray(trace.preparation_steps) ? trace.preparation_steps : []).forEach(step => {
         callDetails.push({at: step.started_at, kind: "preparation", label: "插件准备 · " + (preparationLabels[step.name] || "准备阶段"),
           state: step.state, elapsed: step.elapsed_ms});
