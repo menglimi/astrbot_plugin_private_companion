@@ -360,8 +360,8 @@ class _OfferedTool:
 
 
 class CoreReplyFunctionTool(FunctionTool):
-    def __init__(self, session, offered):
-        from .core_reply_image_prompt import core_image_tool_contract
+    def __init__(self, session, offered, *, image_values=None):
+        from .core_reply_image_prompt import core_image_tool_contract, fixed_prompt_guidance
         reference_limit = None
         if offered.spec.action == "image.edit":
             try:
@@ -370,17 +370,26 @@ class CoreReplyFunctionTool(FunctionTool):
                     getattr(session.application, "native_tool_port", None))
             except Exception:
                 reference_limit = None
+        image_values = getattr(session, "_image_tool_values", None)
         description, parameters = core_image_tool_contract(offered.spec.action, offered.spec.description,
                                                           json.loads(offered.spec.parameters_json),
-                                                          reference_limit=reference_limit)
+                                                          reference_limit=reference_limit,
+                                                          image_values=image_values)
         # Final gate for this request's declarations: the image contract above
         # rewrites parameters, and only what is handed to AstrBot reaches a
         # provider client.
         super().__init__(name=native_tool_name(offered.spec.action), description=description,
                          parameters=portable_tool_schema(parameters))
         self._session, self._action = session, offered.spec.action
+        self._fixed_prompt_guided = bool(
+            image_values and image_values.get("fixed_prompt_mode") == "guide"
+            and "prompt" in parameters.get("properties", {})
+            and fixed_prompt_guidance(self._action, image_values)
+        )
 
     async def call(self, context, **kwargs):
+        if self._fixed_prompt_guided:
+            return await self._session.call(self._action, context, kwargs, fixed_prompt_guided=True)
         return await self._session.call(self._action, context, kwargs)
 
 
@@ -868,7 +877,8 @@ class CoreReplyToolSession:
             raise TypeError("core tool authorization must return an Outcome")
         require(result)
 
-    async def call(self, action, wrapper, arguments):
+    async def call(self, action, wrapper, arguments, *, fixed_prompt_guided=False):
+        guided_action = action if fixed_prompt_guided else None
         result = None
         try:
             self._latch_group_skip(wrapper, action, arguments)
@@ -993,7 +1003,7 @@ class CoreReplyToolSession:
                     observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
                     from .native_extensions.image_enrichment import image_enrichment_context
-                    with image_enrichment_context(self.prepared, self.context):
+                    with image_enrichment_context(self.prepared, self.context, guided_action=guided_action):
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)
                 else:
                     result = await executor_for(self.application).execute(self, call_id, action, arguments)
@@ -1376,6 +1386,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         offered, image_values = core_image_tools(session, session.catalog())
     else:
         offered, image_values = session.catalog(), None
+    session._image_tool_values = image_values
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
             not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)):
@@ -1391,7 +1402,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         existing = [tool for tool in existing
                     if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
     names = {tool.name for tool in existing}
-    appended = [CoreReplyFunctionTool(session, item) for item in offered
+    appended = [CoreReplyFunctionTool(session, item, image_values=image_values) for item in offered
                 if native_tool_name(item.spec.action) not in names]
     if appended:
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic

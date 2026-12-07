@@ -115,6 +115,30 @@ class NativeImageProvider:
                         "横版常用 3:2 或 16:9，竖版常用 2:3 或 9:16，方图用 1:1。"
                     ),
                 }
+            if operation == "generate":
+                properties["characters"] = {
+                    "type": "array",
+                    "description": (
+                        "可选：多角色分区描述与站位坐标，最多 6 名角色（仅在后端支持多角色文生图且画面含 2 名及以上人物时使用；"
+                        "单人或纯景物直接省略本字段）。启用时主 prompt 只写全局人数、构图与环境光影，各角色外貌穿搭与动作分别填入对应项。"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": {"type": "string", "description": "该角色的外貌、穿搭与动作描述。"},
+                            "x": {
+                                "type": "number",
+                                "description": "可选：水平中心坐标 0.0(左)~1.0(右)，0.5 居中；不指定时直接省略该字段（勿传 null），系统会自动左右均分。",
+                            },
+                            "y": {
+                                "type": "number",
+                                "description": "可选：垂直中心坐标 0.0(上)~1.0(下)，默认 0.5；不指定时直接省略该字段（勿传 null）。",
+                            },
+                        },
+                        "required": ["prompt"],
+                        "additionalProperties": False,
+                    },
+                }
             if operation == "edit":
                 properties["artifact_id"] = {"type": "string", "description": "仅编辑本身份与当前会话范围内 Image 已保存的原图时填写非空产物 ID；使用本轮附图、最近生成图或 reference_ids 时省略此字段，不能填写路径。"}
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},
@@ -177,6 +201,8 @@ class NativeImageProvider:
             allowed = {"prompt", "negative_prompt", "subject_mode"}
             if operation in ("generate", "edit"):
                 allowed.update(("aspect_ratio", "use_identity_reference"))
+            if operation == "generate":
+                allowed.add("characters")
             if "use_identity_reference" in args and type(args["use_identity_reference"]) is not bool:
                 raise NativeImageError("invalid_identity_reference_policy", unconfirmed=False)
             if operation == "edit":
@@ -194,6 +220,21 @@ class NativeImageProvider:
             if "subject_mode" in args:
                 if type(args["subject_mode"]) is not str or args["subject_mode"] not in SUBJECT_MODES:
                     raise NativeImageError("invalid_subject_mode", unconfirmed=False)
+            if operation == "generate" and "characters" in args:
+                chars = args["characters"]
+                if type(chars) is not list or len(chars) > 6:
+                    raise NativeImageError("invalid_image_arguments", unconfirmed=False)
+                for entry in chars:
+                    if not isinstance(entry, dict) or entry.keys() - {"prompt", "x", "y"} or "prompt" not in entry:
+                        raise NativeImageError("invalid_image_arguments", unconfirmed=False)
+                    char_prompt = require_text(entry["prompt"], "prompt")
+                    if len(char_prompt) > 4000:
+                        raise NativeImageError("invalid_image_arguments", unconfirmed=False)
+                    for axis in ("x", "y"):
+                        if axis in entry:
+                            coord = entry[axis]
+                            if type(coord) not in (int, float) or not 0.0 <= coord <= 1.0:
+                                raise NativeImageError("invalid_image_arguments", unconfirmed=False)
             if operation == "edit" and "artifact_id" in args and args["artifact_id"] != "":
                 require_text(args["artifact_id"], "artifact_id")
                 if any(name in args for name in ("reference_roles", "reference_ids", "reference_indices")):

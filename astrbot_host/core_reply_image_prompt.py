@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.media.output_settings import (
+    DEFAULTS as IMAGE_OUTPUT_DEFAULTS,
     SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
 )
 from companion_v2.execution.models import TaskError
@@ -80,7 +81,62 @@ _COMPACT_TOOL_PURPOSES = {
 }
 
 
-def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
+_NAI5_MODEL_RE = re.compile(r"^nai(?:-diffusion)?-?5\b", re.IGNORECASE)
+
+
+_DEFAULT_NEG_TOKENS = frozenset(
+    token.strip().casefold()
+    for key in ("text2img_negative_prompt", "selfie_negative_prompt", "edit_negative_prompt")
+    for token in str(IMAGE_OUTPUT_DEFAULTS.get(key) or "").split(",")
+    if token.strip()
+)
+
+
+def _extract_role_negative_guidance(image_values, action):
+    """Collect role-specific negative tags beyond built-in default placeholders."""
+    if not isinstance(image_values, Mapping):
+        return ""
+    keys = (
+        ("negative_prompt", "text2img_negative_prompt", "selfie_negative_prompt")
+        if action == "image.generate"
+        else ("negative_prompt", "edit_negative_prompt")
+    )
+    seen = set()
+    ordered = []
+    for key in keys:
+        raw = str(image_values.get(key) or "").strip()
+        if not raw:
+            continue
+        for chunk in re.split(r"[,，]", raw):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            low = token.casefold()
+            if low in _DEFAULT_NEG_TOKENS or low in seen:
+                continue
+            seen.add(low)
+            ordered.append(token)
+    return ", ".join(ordered)
+
+
+def fixed_prompt_guidance(action, values):
+    if action == "image.edit":
+        detail = values.get("edit_fixed_prompt", "").strip()
+        return f"角色改图固定提示词参考：{detail}（按改图目标选用，保留原图时沿用原有细节）。" if detail else ""
+    if action != "image.generate":
+        return ""
+    normal = values.get("text2img_fixed_prompt", "").strip()
+    selfie = values.get("selfie_fixed_prompt", "").strip()
+    if not normal and not selfie:
+        return ""
+    detail = f"常规：{normal}；自拍：{selfie}" if normal and selfie and normal != selfie else normal or selfie
+    return (
+        f"角色出镜固定提示词参考：{detail}。"
+        "结合视角、穿搭与动作取用入镜角色的可见细节，纯景物或无关人物省略。"
+    )
+
+
+def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
@@ -89,17 +145,71 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     if has_limit:
         description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
+    settings = image_values if isinstance(image_values, Mapping) else {}
+    route = settings.get("tool_prompt_routes", {}).get(action, settings)
+    nai_model = route.get("nai_model", "")
+    prompt_format = route.get("prompt_format", "traditional")
+    is_nai = bool(route.get("nai_backend"))
+    is_nai5_tag = bool(is_nai and prompt_format == "nai" and _NAI5_MODEL_RE.match(nai_model))
+    supports_characters = (
+        action == "image.generate" and is_nai and route.get("nai_characters_supported") is True
+        and isinstance(properties.get("characters"), dict)
+    )
+    if not supports_characters:
+        properties.pop("characters", None)
+    if is_nai5_tag and supports_characters:
+        items_props = (properties["characters"].get("items") or {}).get("properties")
+        if isinstance(items_props, dict) and isinstance(items_props.get("prompt"), dict):
+            items_props["prompt"]["description"] = (
+                "该角色的英文标签描述（可用 1.3::tag:: 权重及 source#动作 / target#动作 互动语法）。"
+            )
     prompt = properties.get("prompt")
     if isinstance(prompt, dict):
         if action == "image.edit":
-            prompt["description"] = (
+            prompt_desc = (
                 "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
                 "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
             )
+            if is_nai5_tag:
+                prompt_desc += (
+                    "\n后端为 NovelAI Diffusion V5（后端按当前模板处理画风），"
+                    "请输出英文逗号分隔标签，权重用 NAI 原生 1.3::tag:: / -2::tag::（勿用 (tag:1.3) 旧语法）。"
+                )
         elif action == "image.mask_edit":
-            prompt["description"] = "局部修改描述。"
+            prompt_desc = "局部修改描述。"
+        elif is_nai5_tag:
+            prompt_desc = (
+                "后端为 NovelAI Diffusion V5（后端按当前模板处理画风）。"
+                "请输出英文逗号分隔标签，按场景需要注明时段和光影；"
+                "权重语法使用 NAI 原生 1.3::tag:: 强化、-2::tag:: 局部抑制（勿用 (tag:1.3) 旧括号语法）。"
+            )
         else:
-            prompt["description"] = "画面描述。"
+            prompt_desc = "画面描述。"
+        if supports_characters:
+            prompt_desc += (
+                "\n多人同框可用 characters 数组分区描述角色和站位。全局提示词写人数、构图、环境和光影，"
+                "角色外貌、穿搭与动作写在各自的分区。"
+            )
+        if settings.get("fixed_prompt_mode") == "guide":
+            fixed = fixed_prompt_guidance(action, settings)
+            if fixed:
+                prompt_desc += "\n" + fixed
+        prompt["description"] = prompt_desc
+    neg_prop = properties.get("negative_prompt")
+    if settings and isinstance(neg_prop, dict) and action in ("image.generate", "image.edit"):
+        neg_mode = settings.get("negative_mode", "safe_default")
+        is_tag_fmt = prompt_format in {"nai", "traditional"}
+        if neg_mode != "replace":
+            neg_desc = "后端按当前设置处理默认排除项。可补充当前画面特有的排除项"
+            neg_desc += "，英文逗号分隔。" if is_tag_fmt else "。"
+        else:
+            neg_desc = "当前为完全替换模式。角色自定义负面词与本次填写的排除项共同生效"
+            neg_desc += "（英文逗号分隔）。" if is_tag_fmt else "。"
+        if settings.get("fixed_prompt_mode") == "guide":
+            role_neg = _extract_role_negative_guidance(settings, action)
+            if role_neg:
+                neg_desc += f"\n角色负面排除参考：{role_neg}（按当前画面视角选用）。"
+        neg_prop["description"] = neg_desc
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
             "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
@@ -196,11 +306,23 @@ def core_image_tools(session, offered):
             configuration = None
         if configuration:
             nai = configuration.get("nai") or {}
-            _, routes = model_route_material._image_routes(configuration["settings"], "generate")
-            if routes and routes[0] == "nai" and nai.get("available"):
-                mode = nai.get("prompt_format")
-                if mode in {"nai", "natural"}:
-                    values = {**values, "prompt_format": mode, "nai_backend": True}
+            route_settings = {}
+            for action in ("image.generate", "image.edit"):
+                operation = action.removeprefix("image.")
+                _, routes = model_route_material._image_routes(configuration["settings"], operation)
+                current = {"prompt_format": values["prompt_format"]}
+                if (routes and routes[0] == "nai" and nai.get("available")
+                        and operation in (nai.get("operations") or ("generate", "edit"))):
+                    current.update(
+                        nai_backend=True,
+                        nai_model=str(nai.get("default_model") or "").strip(),
+                        nai_characters_supported=nai.get("characters_supported") is True,
+                    )
+                    mode = nai.get("prompt_format")
+                    if mode in {"nai", "natural"}:
+                        current["prompt_format"] = mode
+                route_settings[action] = current
+            values = {**values, **route_settings["image.generate"], "tool_prompt_routes": route_settings}
         denial = image_request_denial(session.application.runtime, session.context, values)
     except Exception as error:
         logger.warning("[CompanionV2] 核心生图偏好暂不可用 error_type=%s", type(error).__name__)
@@ -590,6 +712,8 @@ def resolve_identity_reference_call(session, action, arguments):
         if not identifiers or not roles:
             return action, arguments
     if action == "image.generate":
+        if working_args.get("characters"):
+            return action, working_args
         if not any(item.spec.action == "image.edit" for item in session.catalog()):
             return action, working_args
         return "image.edit", {**working_args, "reference_ids": [base],
