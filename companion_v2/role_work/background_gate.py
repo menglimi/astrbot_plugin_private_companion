@@ -566,23 +566,40 @@ async def _run_routed_llm_state_delta_gate(
             getattr(error, "code", type(error).__name__),
         )
         return BackgroundGateDecision(True, BACKGROUND_GATE_ENGINE_LLM, "tier1_fallback", "llm_route_unavailable")
+    from companion_v2.model_gateway.aux_dispatch import (
+        adapt_aux_llm_timeout,
+        build_live_aux_fence,
+        prefer_fast_non_thinking_providers,
+    )
     if not providers:
         return BackgroundGateDecision(True, BACKGROUND_GATE_ENGINE_LLM, "tier1_fallback", "llm_no_provider")
-    provider = providers[0]
+    ordered = prefer_fast_non_thinking_providers(providers, primary_model=model_override)
+    provider, cand_model = ordered[0]
     max_output = min(
         LLM_STATE_DELTA_MAX_OUTPUT_TOKENS,
         int(getattr(provider, "maximum_output_tokens", LLM_STATE_DELTA_MAX_OUTPUT_TOKENS) or LLM_STATE_DELTA_MAX_OUTPUT_TOKENS),
+    )
+    live_fence = build_live_aux_fence(
+        runtime=getattr(gateway, "runtime", None),
+        tasks=getattr(gateway, "tasks", None),
     )
     envelope = ModelEnvelope(
         request,
         "判断这组最新私聊是否需要更新角色状态。",
         max(16, max_output),
         digest([task_kind, request_id, "background-gate"]),
-        model_override=model_override if model_override != getattr(provider, "model", "") else "",
+        model_override=cand_model if cand_model != getattr(provider, "model", "") else "",
         provider_capabilities=getattr(provider, "capabilities", ()),
+        before_dispatch=live_fence,
+    )
+    effective_timeout = adapt_aux_llm_timeout(
+        timeout_seconds,
+        provider,
+        model_name=cand_model or getattr(provider, "model", ""),
+        thinking_floor=25.0,
     )
     try:
-        response = await asyncio.wait_for(provider.generate(envelope), timeout=timeout_seconds)
+        response = await asyncio.wait_for(provider.generate(envelope), timeout=effective_timeout)
     except Exception as error:
         logger.debug(
             "[CompanionV2] 后台状态预筛轻量 LLM 调用降级 error_type=%s",

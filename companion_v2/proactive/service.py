@@ -113,11 +113,33 @@ CONTACT_LANE_BUSY = "proactive_lane_busy"
 PRE_COMPOSE_SKIP_REPEAT_THRESHOLD = 2
 PRE_COMPOSE_SKIP_COOLDOWN_MINUTES = 120
 EVENT_SKIP_COOLDOWN_MINUTES = 20
+EVENT_SKIP_BACKOFF_MINUTES: tuple[int, ...] = (20, 60, 180)
+PROACTIVE_WINDOW_HOURLY_CAP = 6
 PROACTIVE_SELF_HISTORY_CAP = 4
 _PUSHED_CONTACT_CACHE_MAX = 2048
 AFTERGLOW_DANGLING_EXEMPT_MIN_SCORE = 50
 AFTERGLOW_DANGLING_EXEMPT_MARGIN = 15
-_COOLDOWN_EVENT_TRIGGERS = frozenset({"reality_location_event", "news_event"})
+_COOLDOWN_EVENT_TRIGGERS = frozenset({
+    "reality_location_event",
+    "news_event",
+    "screen_event",
+    "weather_event",
+    "weather_change_event",
+    "balance_event",
+    "calendar_event",
+    "meal_event",
+    "greeting_event",
+    "followup_event",
+    "open_loop_event",
+    "activity_event",
+    "growth_event",
+    "journal_event",
+    "reminiscence_event",
+})
+_COOLDOWN_EXEMPT_EVENT_TRIGGERS = frozenset({
+    "relationship_event",
+    "reminder_voice_event",
+})
 _PRE_COMPOSE_VOLUNTARY_PURPOSES = frozenset({
     "chat", "care", "affection", "play", "invitation", "repair",
 })
@@ -476,7 +498,7 @@ class ProactiveContacts:
     @staticmethod
     def _cache_sharing_eligible(preferences, *, purpose: str, administrator_test: bool, is_official_alert: bool) -> bool:
         return (
-            bool(preferences.values.get("cache_sharing_proactive", False))
+            bool(preferences.values.get("cache_sharing_proactive", True))
             and not administrator_test
             and not is_official_alert
             and purpose != "news"
@@ -820,20 +842,35 @@ class ProactiveContacts:
             logger.debug("[CompanionV2] 主动节奏轻量 LLM 路由不可用 kind=%s error_type=%s",
                          selected_kind, type(error).__name__)
             return ""
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_timeout,
+            build_live_aux_fence,
+            prefer_fast_non_thinking_providers,
+        )
         task_prompt = "按要求只输出紧凑 JSON 对象，不添加多余解释。"
         config_token = digest([selected_kind, provider_id, stage, task_prompt])
-        for index, provider in enumerate(providers):
+        live_fence = build_live_aux_fence(runtime=self.runtime, tasks=self.tasks)
+        ordered = prefer_fast_non_thinking_providers(providers, primary_model=model_override)
+        for provider, cand_model in ordered:
             budget = max(1, min(int(max_output_tokens), int(getattr(provider, "maximum_output_tokens", max_output_tokens))))
+            effective_override = cand_model if cand_model != getattr(provider, "model", "") else ""
             envelope = ModelEnvelope(
                 assist_request,
                 task_prompt,
                 budget,
                 config_token,
-                model_override=model_override if index == 0 else "",
+                model_override=effective_override,
                 provider_capabilities=getattr(provider, "capabilities", ()),
+                before_dispatch=live_fence,
+            )
+            effective_timeout = adapt_aux_llm_timeout(
+                timeout_seconds,
+                provider,
+                model_name=cand_model or getattr(provider, "model", ""),
+                thinking_floor=25.0,
             )
             try:
-                response = await asyncio.wait_for(provider.generate(envelope), timeout=timeout_seconds)
+                response = await asyncio.wait_for(provider.generate(envelope), timeout=effective_timeout)
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -1752,19 +1789,66 @@ class ProactiveContacts:
                         }
 
         has_event_trigger = isinstance(automatic_origin, dict) and any(
-            isinstance(key, str) and key != "relationship_event" and key.endswith("_event") and value is not None
+            isinstance(key, str) and key not in _COOLDOWN_EXEMPT_EVENT_TRIGGERS and key.endswith("_event") and value is not None
             for key, value in automatic_origin.items()
         )
-        if has_event_trigger:
-            event_window = timedelta(minutes=EVENT_SKIP_COOLDOWN_MINUTES)
-            event_cutoff = at_utc - event_window
-            # Bound the SQL scan by 2x window on the indexed ``created_at`` column so
-            # ``proactive_contacts_origin_recent_idx`` avoids full-history scans while
-            # still seeing both skips when newest >= event_cutoff and gap <= event_window.
-            event_scan_cutoff = at_utc - (event_window * 2)
-            for event_key in sorted(_COOLDOWN_EVENT_TRIGGERS):
-                if automatic_origin.get(event_key) is None:
+        # Per-window hourly hard cap across automatic proactive attempts (exempts explicit reminders).
+        is_explicit_reminder = (
+            isinstance(automatic_origin, dict)
+            and automatic_origin.get("reminder_voice_event") is not None
+        )
+        hourly_cap = getattr(self, "hourly_window_cap", PROACTIVE_WINDOW_HOURLY_CAP)
+        if not is_explicit_reminder and isinstance(hourly_cap, int) and hourly_cap > 0:
+            hour_cutoff = at_utc - timedelta(hours=1)
+            hourly_rows = self.runtime.read_all(
+                """SELECT record_json, created_at FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND created_at >= ?
+                     AND COALESCE(json_extract(record_json, '$.administrator_test'), 0) = 0
+                     AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
+                     AND json_extract(record_json, '$.automatic_origin') IS NOT NULL
+                   ORDER BY created_at DESC LIMIT ?""",
+                (context.key, stamp(hour_cutoff), hourly_cap + 1),
+            )
+            counted_stamps = []
+            for row in hourly_rows:
+                try:
+                    doc = json.loads(row["record_json"])
+                except (TypeError, ValueError):
                     continue
+                if not isinstance(doc, dict):
+                    continue
+                origin_doc = doc.get("automatic_origin")
+                if isinstance(origin_doc, dict) and origin_doc.get("reminder_voice_event") is not None:
+                    continue
+                counted_stamps.append(row["created_at"])
+            if len(counted_stamps) >= hourly_cap:
+                oldest_in_window = normalize_utc(
+                    datetime.fromisoformat(counted_stamps[hourly_cap - 1]),
+                    field="hourly cap timestamp",
+                )
+                return {
+                    "gate": "proactive_hourly_window_cap",
+                    "skip_reason": "pre_compose_skip_cooldown",
+                    "cooldown_until": oldest_in_window + timedelta(hours=1),
+                }
+
+        if has_event_trigger:
+            max_backoff_minutes = max(EVENT_SKIP_BACKOFF_MINUTES) if EVENT_SKIP_BACKOFF_MINUTES else EVENT_SKIP_COOLDOWN_MINUTES
+            max_backoff_window = timedelta(minutes=max_backoff_minutes)
+            # Bound the SQL scan on the indexed ``created_at`` column so
+            # ``proactive_contacts_origin_recent_idx`` avoids full-history scans.
+            event_scan_cutoff = at_utc - (max_backoff_window * 2)
+            active_event_keys = sorted({
+                key for key, value in automatic_origin.items()
+                if isinstance(key, str)
+                and value is not None
+                and key not in _COOLDOWN_EXEMPT_EVENT_TRIGGERS
+                and (key in _COOLDOWN_EVENT_TRIGGERS or key.endswith("_event"))
+                and re.fullmatch(r"[A-Za-z0-9_]+", key)
+            })
+            max_streak_rows = PRE_COMPOSE_SKIP_REPEAT_THRESHOLD + len(EVENT_SKIP_BACKOFF_MINUTES) + 1
+            for event_key in active_event_keys:
                 event_rows = self.runtime.read_all(
                     f"""SELECT record_json, created_at FROM proactive_contacts
                         WHERE origin_key = ?
@@ -1773,7 +1857,7 @@ class ProactiveContacts:
                           AND COALESCE(json_extract(record_json, '$.skip_reason'), '') != 'pre_compose_skip_cooldown'
                           AND json_extract(record_json, '$.automatic_origin.{event_key}') IS NOT NULL
                         ORDER BY created_at DESC LIMIT ?""",
-                    (context.key, stamp(event_scan_cutoff), PRE_COMPOSE_SKIP_REPEAT_THRESHOLD),
+                    (context.key, stamp(event_scan_cutoff), max_streak_rows),
                 )
                 if len(event_rows) < PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
                     continue
@@ -1787,22 +1871,39 @@ class ProactiveContacts:
                             and doc.get("decision") == "skip"
                             and doc.get("skip_reason") in _PRE_COMPOSE_REPEATABLE_SKIP_REASONS):
                         event_stamps.append(row["created_at"])
-                if len(event_stamps) == PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                    else:
+                        break
+                if len(event_stamps) >= PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
                     newest_at = normalize_utc(
                         datetime.fromisoformat(event_stamps[0]),
                         field="skip cooldown timestamp",
                     )
-                    oldest_at = normalize_utc(
-                        datetime.fromisoformat(event_stamps[-1]),
-                        field="skip cooldown timestamp",
+                    if self._has_user_input_after(context, stamp(newest_at)):
+                        continue
+                    consecutive_stamps = [newest_at]
+                    for raw_ts in event_stamps[1:]:
+                        ts = normalize_utc(datetime.fromisoformat(raw_ts), field="skip cooldown timestamp")
+                        if self._has_user_input_after(context, stamp(ts)):
+                            break
+                        consecutive_stamps.append(ts)
+                    effective_streak = len(consecutive_stamps)
+                    if effective_streak < PRE_COMPOSE_SKIP_REPEAT_THRESHOLD:
+                        continue
+                    tier_idx = min(
+                        effective_streak - PRE_COMPOSE_SKIP_REPEAT_THRESHOLD,
+                        len(EVENT_SKIP_BACKOFF_MINUTES) - 1,
                     )
-                    if (newest_at >= event_cutoff
-                            and (newest_at - oldest_at) <= event_window
-                            and not self._has_user_input_after(context, stamp(newest_at))):
+                    backoff_minutes = EVENT_SKIP_BACKOFF_MINUTES[tier_idx]
+                    event_window = timedelta(minutes=backoff_minutes)
+                    event_cutoff = at_utc - event_window
+                    oldest_in_streak = consecutive_stamps[-1]
+                    if newest_at >= event_cutoff and (newest_at - oldest_in_streak) <= max_backoff_window:
                         return {
                             "gate": f"{event_key}_skip_cooldown",
                             "skip_reason": "pre_compose_skip_cooldown",
                             "cooldown_until": newest_at + event_window,
+                            "backoff_minutes": backoff_minutes,
+                            "streak": effective_streak,
                         }
         if not has_event_trigger and purpose in _PRE_COMPOSE_VOLUNTARY_PURPOSES:
             recent_rows = self.runtime.read_all(
@@ -3986,7 +4087,8 @@ class ProactiveContacts:
     def outstanding_judgements(self, *, limit=8):
         """Sealed drafts waiting for their judgement, oldest first."""
         return self.runtime.read_all("""SELECT c.contact_id, c.origin_key, c.record_json AS contact_record,
-              t.task_id AS judge_task_id, t.state AS judge_state, t.record_json AS judge_record
+              t.task_id AS judge_task_id, t.state AS judge_state, t.record_json AS judge_record,
+              t.generation AS judge_generation, t.deadline_at AS judge_deadline_at
             FROM proactive_contacts c LEFT JOIN execution_tasks t
               ON t.task_id = json_extract(c.record_json, '$.judge.task_id')
             WHERE json_extract(c.record_json, '$.decision') = 'judge_pending'

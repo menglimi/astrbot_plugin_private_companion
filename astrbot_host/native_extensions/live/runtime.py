@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+
 from .common import *
 from ..service import NativeService
 from ..usage import TokenUsageTracker, flush_model_usage
@@ -12,6 +14,52 @@ from .speech_methods import LiveSpeechMethods
 from .activity_methods import LiveActivityMethods
 from .model_methods import LiveModelMethods
 from .state import LiveStateStore
+
+_LIVE_BOUNDED_LRU_MAXLEN = 2048
+
+
+class BoundedLRUSet:
+    """Drop-in bounded LRU set backed by OrderedDict to prevent unbounded memory growth."""
+
+    def __init__(self, maxlen: int = _LIVE_BOUNDED_LRU_MAXLEN):
+        self._maxlen = max(1, int(maxlen))
+        self._items: OrderedDict[Any, None] = OrderedDict()
+
+    def add(self, value: Any) -> None:
+        if value in self._items:
+            self._items.move_to_end(value)
+            return
+        self._items[value] = None
+        while len(self._items) > self._maxlen:
+            self._items.popitem(last=False)
+
+    def discard(self, value: Any) -> None:
+        self._items.pop(value, None)
+
+    def remove(self, value: Any) -> None:
+        del self._items[value]
+
+    def update(self, iterable) -> None:
+        for item in iterable:
+            self.add(item)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def __contains__(self, value: Any) -> bool:
+        if value in self._items:
+            self._items.move_to_end(value)
+            return True
+        return False
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
 
 class LiveRuntime(NativeService, LiveSettingsMethods, LiveRoomsMethods, LiveMediaMethods, LiveSpeechMethods, LiveActivityMethods, LiveModelMethods, SubtitleMixin, MouthSyncMixin, Live2DMixin, SoullinkMixin, TwitchMixin):
 
@@ -56,15 +104,15 @@ class LiveRuntime(NativeService, LiveSettingsMethods, LiveRoomsMethods, LiveMedi
         self._bili_last_auto_reply_at = 0.0
         self._bili_auto_reply_minute_marks: deque[float] = deque(maxlen=120)
         self._bili_auto_reply_history: deque[dict[str, Any]] = deque(maxlen=30)
-        self._bili_acknowledged_support_event_ids: set[str] = set()
-        self._bili_processing_support_event_ids: set[str] = set()
+        self._bili_acknowledged_support_event_ids: BoundedLRUSet = BoundedLRUSet(_LIVE_BOUNDED_LRU_MAXLEN)
+        self._bili_processing_support_event_ids: BoundedLRUSet = BoundedLRUSet(_LIVE_BOUNDED_LRU_MAXLEN)
         self._bilibili_ai_memory_tasks: set[asyncio.Task] = set()
-        self._bilibili_ai_written_event_ids: set[str] = set()
+        self._bilibili_ai_written_event_ids: BoundedLRUSet = BoundedLRUSet(_LIVE_BOUNDED_LRU_MAXLEN)
         self._bili_session_started_at = 0.0
         self._bili_session_id = ''
         self._bili_summary_written_for_session = False
         self._init_twitch_runtime(cache_size)
-        self._private_companion_writeback_seen: set[str] = set()
+        self._private_companion_writeback_seen: BoundedLRUSet = BoundedLRUSet(_LIVE_BOUNDED_LRU_MAXLEN)
         self._private_companion_last_state_at = 0.0
         self._bili_reply_event_template: Optional[AstrMessageEvent] = None
         self._bili_area_by_id: dict[int, BilibiliLiveArea] = {}
@@ -128,6 +176,7 @@ class LiveRuntime(NativeService, LiveSettingsMethods, LiveRoomsMethods, LiveMedi
             ('vts_parameter_scheduler', self._vts_parameter_scheduler.stop),
             ('vts_disconnect', self.vts.disconnect),
             ('parameter_vts_disconnect', self._parameter_vts.disconnect),
+            ('flush_live_state', self._live_state_store.flush_async),
             ('flush_model_usage', lambda: flush_model_usage(self)),
         )
         for name, action in steps:
