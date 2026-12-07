@@ -226,13 +226,15 @@ class Tier1MaterialDeltaAndCadenceTests(unittest.TestCase):
         self.assertIn("今天", jintian_cadence.banned_openers)
         self.assertIn("今早", jintian_cadence.banned_openers)
 
-        # Heuristic essay detector flags clichés, overlong text, and banned consecutive openers.
+        # Heuristic essay detector flags overlong text and banned consecutive openers
+        # (semantic essay detection lives in Tier-2 Laya/LLM draft_quality gate).
         is_essay, reasons = life_publish.looks_like_ai_diary_essay(
-            "今天真是治愈的一天，忙碌之余感受到了生活的温柔与小确幸。", cadence=jintian_cadence,
+            "今天真是治愈的一天，忙碌之余感受到了生活的温柔与小确幸。\n\n第二段继续写写感想。\n\n第三段再总结一下。",
+            cadence=jintian_cadence,
         )
         self.assertTrue(is_essay)
-        self.assertIn("essay_cliche", reasons)
         self.assertIn("banned_consecutive_opener", reasons)
+        self.assertIn("multi_paragraph", reasons)
 
         is_natural, natural_reasons = life_publish.looks_like_ai_diary_essay(
             "窗台风突然大了，收衣服差点吹跑一只袜子。", cadence=short_cadence,
@@ -254,13 +256,22 @@ class Tier1CommentTriageTests(unittest.IsolatedAsyncioTestCase):
         self._tmp.cleanup()
 
     def test_pure_emoji_and_single_word_low_info_route_to_like_only_or_skip_in_0ms(self):
-        for text in ("赞", "666", "👍", "👍👍", "好耶", "好耶！", "哈哈哈", "nb", "yyds",
-                     "[em]e100[/em]", "[doge]", "打卡", "贴贴", "nice!", "❤️❤️"):
+        # Structural low-info tokens (emoji, QQ face codes, repeated chars/digits) route in 0ms.
+        for text in ("666", "👍", "👍👍", "哈哈哈", "[em]e100[/em]", "[doge]", "❤️❤️"):
             with self.subTest(like_only=text):
                 res = triage_comment(text)
                 self.assertEqual(res.action, "like_only")
                 self.assertEqual(res.reason, LIKE_ONLY)
                 self.assertFalse(res.ambiguous)
+
+        # Short semantic words defer to Tier-2 Laya comment_triage (gate_choice) instead of a static lexicon.
+        for text in ("赞", "好耶", "好耶！", "nb", "yyds", "打卡", "贴贴", "nice!"):
+            with self.subTest(ambiguous_short=text):
+                tier1 = triage_comment(text)
+                self.assertTrue(tier1.ambiguous)
+                routed = triage_comment(text, gate_choice="like_only")
+                self.assertEqual(routed.action, "like_only")
+                self.assertEqual(routed.reason, LIKE_ONLY)
 
         for text in ("", "   ", "...", "！！！", "。。。"):
             with self.subTest(skip=text):
@@ -268,8 +279,8 @@ class Tier1CommentTriageTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(res.action, "skip")
                 self.assertEqual(res.reason, SKIP_LOW_INFO)
 
-        # Substantive questions & longer replies never get misrouted to like_only.
-        for text in ("好看吗？", "这是在哪买的呀", "我也去过这家店，他们家的桂花拿铁特别香！"):
+        # Explicit question marks & longer substantive replies never get marked ambiguous.
+        for text in ("好看吗？", "我也去过这家店，他们家的桂花拿铁特别香！"):
             with self.subTest(reply=text):
                 res = triage_comment(text)
                 self.assertEqual(res.action, "reply")
@@ -312,7 +323,7 @@ class Tier1CommentTriageTests(unittest.IsolatedAsyncioTestCase):
             [{"post_ref": "ref-1", "post_id": "tid-1", "author": "角色", "text": "午后喝了柠檬茶",
               "comments": [
                   {"author_uin": "11", "author": "甲", "text": "👍", "at": "1759000001"},
-                  {"author_uin": "12", "author": "乙", "text": "好耶", "at": "1759000002"},
+                  {"author_uin": "12", "author": "乙", "text": "666", "at": "1759000002"},
                   {"author_uin": "13", "author": "丙", "text": "这家柠檬茶好喝吗？", "at": "1759000003"},
               ]}],
         )

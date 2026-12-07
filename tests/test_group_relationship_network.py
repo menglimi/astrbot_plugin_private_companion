@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.knowledge.catalog import MemberEntry
 from companion_v2.relationships.group_network import (
@@ -41,12 +42,18 @@ def person(account, name, *, groups=None, private=False):
 class GroupRelationshipNetworkTests(unittest.TestCase):
     def test_adjacent_members_form_bounded_edge_and_duplicate_event_is_ignored(self):
         at = datetime(2026, 10, 1, tzinfo=timezone.utc)
+        playful = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="playful_tease",
+            turn_posture="playful",
+        )
         document = fold_event(None, context=context(), event=event("200", at, "evt-1"),
                               text="大家好")
         document = fold_event(document, context=context(), event=event("201", at + timedelta(seconds=30), "evt-2"),
-                              text="哈哈")
+                              text="哈哈", turn_intent_bundle=playful)
         repeated = fold_event(document, context=context(), event=event("201", at + timedelta(seconds=30), "evt-2"),
-                              text="哈哈")
+                              text="哈哈", turn_intent_bundle=playful)
         self.assertEqual(len(repeated["edges"]), 1)
         edge = next(iter(repeated["edges"].values()))
         self.assertEqual(edge["count"], 1)

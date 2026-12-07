@@ -1247,7 +1247,15 @@ class MultiHostSession:
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
 
-    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at):
+    def _observe_group_joke_boundary(
+        self,
+        context,
+        speaker_id: str,
+        text: str,
+        observed_at,
+        *,
+        turn_intent_bundle=None,
+    ):
         """Record per-member group teasing sensitivity under each speaker's own identity."""
         try:
             from companion_v2.conversation.group_joke_boundary import (
@@ -1259,7 +1267,13 @@ class MultiHostSession:
             if not group_owner:
                 return
             if speaker_id and isinstance(text, str) and text.strip():
-                GroupJokeBoundaryStore(self.runtime).observe_message(group_owner, speaker_id, text, at=observed_at)
+                GroupJokeBoundaryStore(self.runtime).observe_message(
+                    group_owner,
+                    speaker_id,
+                    text,
+                    at=observed_at,
+                    turn_intent_bundle=turn_intent_bundle,
+                )
         except (NameError, UnboundLocalError):
             raise
         except Exception as error:
@@ -1329,6 +1343,9 @@ class MultiHostSession:
                                     captured,
                                     text=combine_text_and_forward_summary(captured.text, parsed_forwards),
                                 )
+                from .turn_intent_router import get_event_turn_intent_bundle
+
+                existing_event_bundle = get_event_turn_intent_bundle(event)
                 # V1 records the bounded group observation before its reply
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
@@ -1340,7 +1357,8 @@ class MultiHostSession:
                     observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
-                                  received_at=captured.at, event_id=captured.event_id)
+                                  received_at=captured.at, event_id=captured.event_id,
+                                  turn_intent_bundle=existing_event_bundle)
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 def record_group_observation():
                     self._record_platform_names(event, context)
@@ -1350,15 +1368,14 @@ class MultiHostSession:
                         captured.principal.native_account_id,
                         speaker_text,
                         captured.at,
+                        turn_intent_bundle=existing_event_bundle,
                     )
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
                     from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
-                    from .turn_intent_router import get_event_turn_intent_bundle
                     values = await asyncio.to_thread(group_participation_settings, self.runtime, context)
                     facts = group_trigger_facts(event, context.scope.account_id)
-                    existing_event_bundle = get_event_turn_intent_bundle(event)
                     sleep_mute = await asyncio.to_thread(
                         group_sleep_mute_decision,
                         self.runtime,
@@ -2101,7 +2118,11 @@ class MultiHostSession:
                         primary_mention = self._core_user_mention_matches(
                             event, context, candidate, captured.text, captured.at)
                         voice_explicit_request = is_explicit_voice_request(
-                            captured.text, policy=candidate, primary_mention=primary_mention)
+                            captured.text,
+                            policy=candidate,
+                            primary_mention=primary_mention,
+                            **bundle_kw,
+                        )
                         voice_random_flip = (
                             candidate.chance(channel) < 1.0 and not voice_explicit_request
                         )

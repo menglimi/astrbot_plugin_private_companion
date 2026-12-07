@@ -16,11 +16,11 @@ read here.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import json
-import re
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.foundation.refs import ScopeKind
 
@@ -39,11 +39,6 @@ MAX_PROMPT_EDGES = 4
 MAX_PROMPT_CHARS = 2400
 MAX_MEMBER_CLUES = 6
 MAX_UNMATCHED_CLUES = 32
-
-_TONE_RULES = (
-    ("tension", (r"别吵", r"闭嘴", r"你什么意思", r"太过分", r"有病吧", r"生气了")),
-    ("banter", (r"哈哈+", r"笑死", r"没绷住", r"玩梗", r"整活", r"你不行", r"就这")),
-)
 
 
 def owner_key(context) -> str:
@@ -89,11 +84,16 @@ def _edge_key(first: str, second: str) -> tuple[str, str, str]:
     return a, b, a + ":" + b
 
 
-def _tone(text: str) -> str:
-    compact = _clean(text, MAX_RECENT_CHARS)
-    for tone, patterns in _TONE_RULES:
-        if any(re.search(pattern, compact, flags=re.IGNORECASE) for pattern in patterns):
-            return tone
+def _tone(text: str, *, turn_intent_bundle=None) -> str:
+    """Derive interaction tone strictly from Laya TurnIntentBundle (Fail-Open ordinary)."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        mood = bundle.group_mood if bundle.has_head("group_mood") else None
+        posture = bundle.turn_posture if bundle.has_head("turn_posture") else None
+        if mood == "heated" or posture == "hostile":
+            return "tension"
+        if mood == "playful_tease" or posture == "playful":
+            return "banter"
     return "ordinary"
 
 
@@ -143,7 +143,7 @@ def _alias(item, value, kind, at):
     item["aliases"] = aliases[:MAX_ALIASES]
 
 
-def fold_event(existing, *, context, event, text, at=None, nickname="", card=""):
+def fold_event(existing, *, context, event, text, at=None, nickname="", card="", turn_intent_bundle=None):
     """Fold one already admitted group input into the bounded graph document."""
     at = at or event.received_at
     document = existing if _valid_document(existing) else _empty_document(context, at)
@@ -178,6 +178,7 @@ def fold_event(existing, *, context, event, text, at=None, nickname="", card="")
     previous = document.get("last") if isinstance(document.get("last"), dict) else None
     previous_id = str(previous.get("speaker_id") or "") if previous else ""
     previous_at = _when(previous.get("at")) if previous else None
+    current_tone = _tone(text, turn_intent_bundle=turn_intent_bundle)
     if previous_id and previous_id != account_id and previous_at is not None:
         gap = (at - previous_at).total_seconds()
         if 0 <= gap <= LINK_WINDOW_SECONDS:
@@ -188,12 +189,13 @@ def fold_event(existing, *, context, event, text, at=None, nickname="", card="")
                         "last_seen": _iso(at), "tone": "ordinary", "summary": "近期连续接话"}
             edge["count"] = max(0, int(edge.get("count") or 0)) + 1
             edge["last_seen"] = max(str(edge.get("last_seen") or _iso(at)), _iso(at))
-            tones = {_tone(str(previous.get("text") or "")), _tone(text)}
+            previous_tone = str(previous.get("tone") or "ordinary")
+            tones = {previous_tone, current_tone}
             edge["tone"] = "tension" if "tension" in tones else "banter" if "banter" in tones else "ordinary"
             edge["summary"] = {"tension": "近期有紧绷表达", "banter": "近期有玩笑或接梗",
                                 "ordinary": "近期连续接话"}[edge["tone"]]
             document["edges"][edge_id] = edge
-    document["last"] = {"speaker_id": account_id, "at": _iso(at), "text": snippet}
+    document["last"] = {"speaker_id": account_id, "at": _iso(at), "text": snippet, "tone": current_tone}
     document["updated_at"] = _iso(at)
     if len(document["members"]) > MAX_MEMBERS:
         ranked = sorted(document["members"].items(), key=lambda pair: str(pair[1].get("last_seen") or ""), reverse=True)
@@ -367,12 +369,12 @@ class GroupRelationshipStore:
             return None
         return value if _valid_document(value) else None
 
-    def observe(self, context, event, connection, *, text=""):
+    def observe(self, context, event, connection, *, text="", turn_intent_bundle=None):
         if context.scope.kind is not ScopeKind.GROUP:
             return
         key = metadata_key(owner_key(context))
         document = fold_event(self._load(connection, key), context=context, event=event,
-                              text=text, at=event.received_at)
+                              text=text, at=event.received_at, turn_intent_bundle=turn_intent_bundle)
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                            (key, encode(document)))

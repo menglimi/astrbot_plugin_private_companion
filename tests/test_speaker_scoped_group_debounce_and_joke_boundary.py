@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_tools import inject_core_turn_notes, prepare_group_turn_notes
+from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
 from astrbot_host.group_debounce import (
     GROUP_BURST_CONTEXT_EXTRA,
     GroupDebounce,
@@ -34,6 +35,7 @@ from companion_v2.conversation.group_joke_boundary import (
     joke_boundary_owner_key,
 )
 from companion_v2.conversation.private_debounce import Policy
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.storage.runtime import StorageRuntime
 from tests.group_host_support import GroupFixture
@@ -324,7 +326,31 @@ class SpeakerScopedGroupDebounceTests(unittest.IsolatedAsyncioTestCase):
 
 class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     def test_regex_priority_never_misclassifies_real_anger_as_pure_joke_and_respects_negation(self):
-        # P1 counterexamples: mixed with laugh words, genuine anger MUST NOT become playful_ease!
+        heated_hostile = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="hostile",
+        )
+        heated_serious = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="serious",
+        )
+        playful_tease = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="playful_tease",
+            turn_posture="playful",
+        )
+
+        # Playful banter ("笑死我真的生气了") with Laya playful_tease eases instead of locking.
+        ironic_sig, ironic_delta = classify_joke_signal("笑死我真的生气了", turn_intent_bundle=playful_tease)
+        self.assertEqual(ironic_sig, "playful_ease")
+        self.assertLess(ironic_delta, 0.0)
+
+        # Genuine anger signaled by Laya heated+hostile MUST register strong_objection.
         for angry_text in (
             "笑死我真的生气了",
             "哈哈哈别再拿我开玩笑了",
@@ -332,16 +358,16 @@ class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             "别开这种玩笑了，我是认真的",
             "哈哈哈哈，我真的生气了，别再这样了",
         ):
-            signal, delta = classify_joke_signal(angry_text)
+            signal, delta = classify_joke_signal(angry_text, turn_intent_bundle=heated_hostile)
             self.assertEqual(signal, "strong_objection", f"expected strong_objection for {angry_text!r}")
             self.assertGreater(delta, 0.0)
 
-        # Mild objection even with laugh filler still registers objection, not ease.
-        mild_sig, mild_delta = classify_joke_signal("笑死，但别调侃我")
+        # Mild objection signaled by Laya heated+serious registers mild_objection, not ease.
+        mild_sig, mild_delta = classify_joke_signal("笑死，但别调侃我", turn_intent_bundle=heated_serious)
         self.assertEqual(mild_sig, "mild_objection")
         self.assertGreater(mild_delta, 0.0)
 
-        # Explicit negation / reconciliation MUST ease rather than spike sensitivity.
+        # Reconciliation / playful mood MUST ease rather than spike sensitivity.
         for ease_text in (
             "我没生气了",
             "我没有真的生气了",
@@ -351,7 +377,7 @@ class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             "没事啦哈哈哈",
             "哈哈哈哈笑死了",
         ):
-            signal, delta = classify_joke_signal(ease_text)
+            signal, delta = classify_joke_signal(ease_text, turn_intent_bundle=playful_tease)
             self.assertEqual(signal, "playful_ease", f"expected playful_ease for {ease_text!r}")
             self.assertLess(delta, 0.0)
 
@@ -362,9 +388,21 @@ class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         runtime = _open_temp_runtime(self)
         store = GroupJokeBoundaryStore(runtime)
         t0 = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+        heated_hostile = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="hostile",
+        )
 
         def _obs(idx: int):
-            return store.observe_message("grp-concurrent", f"member-{idx}", "笑死我真的生气了", at=t0 + timedelta(seconds=idx))
+            return store.observe_message(
+                "grp-concurrent",
+                f"member-{idx}",
+                "别拿我开玩笑了",
+                at=t0 + timedelta(seconds=idx),
+                turn_intent_bundle=heated_hostile,
+            )
 
         with ThreadPoolExecutor(max_workers=6) as executor:
             list(executor.map(_obs, range(12)))
@@ -379,14 +417,22 @@ class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         app = session.application
         target_a = self.controller.settings.target("group-a")
         target_b = self.controller.settings.target("group-b")
+        heated_hostile = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="hostile",
+        )
 
-        # 1) Member 201 sends "笑死我真的生气了" in group-a through the real inbound prepare_group hook.
-        ev1 = self.group_event(identifier="901", sender="201", text="笑死我真的生气了")
+        # 1) Member 201 sends genuine objection (Laya heated+hostile) in group-a through prepare_group.
+        ev1 = self.group_event(identifier="901", sender="201", text="别再拿我开玩笑了")
+        ev1.set_extra(TURN_INTENT_BUNDLE_EXTRA, heated_hostile)
         res1 = await session.prepare_group(ev1, target_a)
         self.assertTrue(res1.is_success, res1.failure)
 
         # 2) Member 201 sends a second strong objection -> escalates to strict!
         ev2 = self.group_event(identifier="902", sender="201", text="别开这种玩笑了，我是认真的")
+        ev2.set_extra(TURN_INTENT_BUNDLE_EXTRA, heated_hostile)
         res2 = await session.prepare_group(ev2, target_a)
         self.assertTrue(res2.is_success, res2.failure)
 
