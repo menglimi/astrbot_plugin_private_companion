@@ -7,14 +7,19 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import get_ident
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 
 from astrbot_host.native_extensions import together_room_execution
+from astrbot_host.native_extensions.together.rooms_methods import TogetherRoomsMethods
+from astrbot_host.native_extensions.together.settings_methods import TogetherSettingsMethods
 from companion_v2.conversation.external_tools import ExternalToolInvocation
 from companion_v2.execution.models import TaskContext, encode
 from companion_v2.foundation.refs import AudienceRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef
 from companion_v2.identity_policy.models import AuthenticatedHostPrincipal, ResolvedIdentity, RoleBinding
+from companion_v2.together.models import RoomTicketStore
 from companion_v2.together.mobile.origin import MOBILE_ROOM_CALL
 from companion_v2.together.provider import NativeTogetherError, NativeTogetherProvider
 from tests.native_internal_support import internal_registry
@@ -27,6 +32,40 @@ class FakeStore:
     def update(self, scope, operation_id, **fields):
         self.events.append(fields)
         return {"id": operation_id, **fields}
+
+
+class DashboardRoomOffloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_page_room_resolves_an_empty_primary_user_once_off_the_event_loop(self):
+        loop_thread = get_ident()
+        lookup_threads = []
+
+        class Runtime(TogetherSettingsMethods, TogetherRoomsMethods):
+            server_enabled = True
+            room_server = SimpleNamespace(running=True)
+            ticket_store = RoomTicketStore()
+
+            def _get_chat_provider(self):
+                return object()
+
+            def _resolve_primary_user_id(self):
+                lookup_threads.append(get_ident())
+                return ""
+
+            def _ticket_url(self, ticket):
+                return "/join/" + ticket.token
+
+        request = SimpleNamespace(
+            json=AsyncMock(return_value={"mode": "call", "open_browser": True}),
+            client_host="127.0.0.1", headers={"host": "127.0.0.1:6185"},
+        )
+        runtime = Runtime()
+        with patch("astrbot_host.native_extensions.together.settings_methods.request", request), \
+                patch("astrbot_host.native_extensions.together.settings_methods.webbrowser.open", return_value=True):
+            result = await runtime.page_create_room()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(result["data"]["browser_opened"])
+        self.assertEqual(len(lookup_threads), 1)
+        self.assertNotEqual(lookup_threads[0], loop_thread)
 
 
 class FakePlugin:

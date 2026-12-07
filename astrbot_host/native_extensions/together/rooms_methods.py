@@ -131,7 +131,7 @@ class TogetherRoomsMethods:
             from companion_v2.execution.models import encode
             from companion_v2.together.provider import scope_key
             bridge = MobileTogetherBridge(controller)
-            resolved = bridge._target_context(target_user)
+            resolved = await asyncio.to_thread(bridge._target_context, target_user)
             if resolved is None:
                 return None
             _session, application, context = resolved
@@ -140,7 +140,8 @@ class TogetherRoomsMethods:
             scope = context.scope
             if getattr(scope.kind, 'value', '') != 'private':
                 return None
-            if bridge._admitted(registry, application, context, 'together.room.create') is None:
+            admitted = await asyncio.to_thread(bridge._admitted, registry, application, context, 'together.room.create')
+            if admitted is None:
                 return None
             persona_guard = getattr(registry, 'persona_guard', None)
             if not callable(persona_guard):
@@ -149,7 +150,8 @@ class TogetherRoomsMethods:
             if not isinstance(persona, dict):
                 return None
             now = controller.now() if callable(getattr(controller, 'now', None)) else None
-            base_execution = together_context_execution(
+            base_execution = await asyncio.to_thread(
+                together_context_execution,
                 getattr(registry, 'together_execution', None) or {},
                 application,
                 context,
@@ -182,8 +184,11 @@ class TogetherRoomsMethods:
 
     def issue_room_ticket(self, *, mode: str, user_id: str='', native_v2: dict[str, Any] | None=None) -> RoomTicket:
         resolved_user = _single_line(user_id, 80) or self._resolve_primary_user_id()
+        return self._issue_resolved_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
+
+    def _issue_resolved_room_ticket(self, *, mode: str, user_id: str, native_v2: dict[str, Any] | None=None) -> RoomTicket:
         binding = NativeRoomBinding(**native_v2) if native_v2 is not None else None
-        return self.ticket_store.issue(mode=self.resolve_room_mode(mode), user_id=resolved_user, native_v2=binding)
+        return self.ticket_store.issue(mode=self.resolve_room_mode(mode), user_id=user_id, native_v2=binding)
 
     def resolve_room_mode(self, mode: str) -> str:
         """Return the mode this plugin can actually run for a new room."""
@@ -621,7 +626,8 @@ class TogetherRoomsMethods:
                 await self.send_room_error(room, '请在 V2 陪伴对话中调用一起房间邀请，再把返回的邀请码发给受邀者。', code='v2_invitation_required')
                 return
             binding = asdict(room.native_v2) if room.native_v2 is not None else None
-            ticket = self.issue_room_ticket(mode=room.mode, user_id=room.user_id, native_v2=binding)
+            user_id = _single_line(room.user_id, 80) or await asyncio.to_thread(self._resolve_primary_user_id)
+            ticket = self._issue_resolved_room_ticket(mode=room.mode, user_id=user_id, native_v2=binding)
             await self.send_room_payload(room, {'type': 'invite_link', 'url': self._ticket_url(ticket), 'expires_at': ticket.expires_at})
             return
         if message_type == 'ping':
