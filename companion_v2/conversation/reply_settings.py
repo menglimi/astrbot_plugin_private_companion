@@ -10,6 +10,14 @@ from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 
+from .group_debounce_settings import (
+    DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
+    LIMITS as GROUP_DEBOUNCE_LIMITS,
+    PRESET_CONFIGS as GROUP_DEBOUNCE_PRESET_CONFIGS,
+    PRESET_MODES as GROUP_DEBOUNCE_PRESET_MODES,
+    GroupDebounceSettings,
+    infer_preset as infer_group_debounce_preset,
+)
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
 from .multimodal_gate import MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
@@ -182,7 +190,8 @@ ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(("streaming", "part_gap_ms", "image_position", "rules_enabled"))
     | frozenset(("voice_enabled", *("voice_" + key for key in VOICE_FIELDS)))
     | frozenset(GROUP_AIR_DEFAULTS)
-    | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(PRIVATE_CLOSING_DEFAULTS)
+    | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(GROUP_DEBOUNCE_DEFAULTS)
+    | frozenset(PRIVATE_CLOSING_DEFAULTS)
     | frozenset(PRIVATE_DEBOUNCE_DEFAULTS) | frozenset(PRIVATE_REPLY_DECISION_DEFAULTS)
     | (frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_GROUP_FIELDS)
     | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
@@ -294,6 +303,16 @@ def group_continuation_settings(values):
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid", "invalid group conversation follow-up setting")
     return settings
+
+
+def group_debounce_settings(values, *, fallback=None):
+    """Validate and return normalized per-group debounce settings."""
+    if type(values) is not dict:
+        raise ConfigurationError("reply_configuration_invalid", "group debounce settings must be a mapping")
+    try:
+        return GroupDebounceSettings.from_values(values, fallback=fallback)
+    except ValueError as error:
+        raise ConfigurationError("reply_configuration_invalid", str(error)) from error
 
 
 def private_debounce_settings(values):
@@ -412,6 +431,7 @@ def validate(values):
     voice = set(voice_settings())
     air = set(GROUP_AIR_DEFAULTS)
     continuation = set(GROUP_CONTINUATION_DEFAULTS)
+    group_debounce = set(GROUP_DEBOUNCE_DEFAULTS)
     private_closing = set(PRIVATE_CLOSING_DEFAULTS)
     private_debounce = set(PRIVATE_DEBOUNCE_DEFAULTS)
     private_reply_decision = set(PRIVATE_REPLY_DECISION_DEFAULTS)
@@ -441,7 +461,7 @@ def validate(values):
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - private_reply_decision
+            or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
             - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration
             - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
@@ -488,6 +508,7 @@ def validate(values):
             voice_policy(values)
         group_air_settings(values)
         group_continuation_settings(values)
+        group_debounce_settings(values)
         PrivateClosingSettings.from_values(values)
         PrivateReplyDecisionSettings.from_values(values)
         private_debounce_settings(values)
@@ -540,7 +561,7 @@ def expression_prompt_sections():
 def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults = {**asdict(segmentation), "streaming": streaming, "part_gap_ms": round(gap * 1000),
               **SPACING_DEFAULTS, "image_position": "after_text", **voice_settings(voice), **GROUP_AIR_DEFAULTS,
-              **GROUP_CONTINUATION_DEFAULTS, **PRIVATE_CLOSING_DEFAULTS,
+              **GROUP_CONTINUATION_DEFAULTS, **GROUP_DEBOUNCE_DEFAULTS, **PRIVATE_CLOSING_DEFAULTS,
               **PRIVATE_DEBOUNCE_DEFAULTS, **PRIVATE_REPLY_DECISION_DEFAULTS, **GROUP_WAKEUP_DEFAULTS,
               **GROUP_SAFETY_DEFAULTS, **SILENCE_DEFAULTS, **OUTBOUND_DEFAULTS, **TEXT_DEFAULTS}
     # The field remains in the backend contract so older snapshots can still
@@ -565,7 +586,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
               "part_gap_log_base": (1.1, 5.0),
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
               "reply_diagnostic_limit": (10, 300),
-              **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **PRIVATE_CLOSING_LIMITS,
+              **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
               **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
     limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1)})
     limits["context_image_caption_max_items"] = (0, 8)
@@ -696,9 +717,19 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                     (row["target_key"],))
         return tuple(sorted(cleared))
 
-    def __init__(self, runtime, voice=None):
+    def __init__(self, runtime, voice=None, *, group_debounce=None):
         super().__init__(runtime)
         self.voice = voice or VoiceReplyPolicy()
+        self._group_debounce = group_debounce
+
+    def _group_debounce_default(self):
+        source = self._group_debounce
+        if callable(source):
+            try:
+                source = source()
+            except Exception:
+                return None
+        return source if isinstance(source, GroupDebounceSettings) else None
 
     def read(self, target, fields):
         storage_target = self._stable_group_target(target)
@@ -776,8 +807,82 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                 elif debounce_preset.value != "custom" and inferred != debounce_preset.value:
                     snapshot = replace(snapshot, fields={**snapshot.fields,
                         debounce_preset_key: replace(debounce_preset, value="custom")})
+        group_fallback = self._group_debounce_default()
+        if (target.scope is not None and target.scope.kind is ScopeKind.GROUP
+                and (group_fallback is None or not group_fallback.burst_enabled)):
+            wakeup = snapshot.fields.get(GROUP + ".group_wakeup_enabled")
+            question_wakeup = snapshot.fields.get(GROUP + ".group_wakeup_question_enabled")
+            if (wakeup is not None and wakeup.value and question_wakeup is not None and question_wakeup.value
+                    and not any(item.source is not None for name, item in snapshot.fields.items()
+                                if name.removeprefix(GROUP + ".") in GROUP_DEBOUNCE_DEFAULTS)):
+                group_fallback = GroupDebounceSettings.from_preset("group_burst")
+        if group_fallback is not None:
+            fallback_values = group_fallback.to_values()
+            updated_group_fields = None
+            for short_name, fallback_val in fallback_values.items():
+                field_id = GROUP + "." + short_name
+                current_field = snapshot.fields.get(field_id)
+                if current_field is not None and current_field.source is None and current_field.value != fallback_val:
+                    if updated_group_fields is None:
+                        updated_group_fields = dict(snapshot.fields)
+                    updated_group_fields[field_id] = replace(current_field, value=fallback_val)
+            if updated_group_fields is not None:
+                snapshot = replace(snapshot, fields=updated_group_fields)
+        group_preset_key = GROUP + ".group_debounce_preset"
+        group_preset = snapshot.fields.get(group_preset_key)
+        if group_preset is not None:
+            g_enabled = snapshot.fields.get(GROUP + ".group_debounce_enabled")
+            g_min = snapshot.fields.get(GROUP + ".group_debounce_min_ms")
+            g_max = snapshot.fields.get(GROUP + ".group_debounce_max_ms")
+            g_total = snapshot.fields.get(GROUP + ".group_debounce_total_ms")
+            g_burst_enabled = snapshot.fields.get(GROUP + ".group_burst_enabled")
+            g_burst_scope = snapshot.fields.get(GROUP + ".group_burst_merge_scope")
+            g_burst_window = snapshot.fields.get(GROUP + ".group_burst_window_seconds")
+            g_burst_rate = snapshot.fields.get(GROUP + ".group_burst_rate_threshold")
+            g_burst_merge = snapshot.fields.get(GROUP + ".group_burst_merge_seconds")
+            g_burst_max = snapshot.fields.get(GROUP + ".group_burst_max_messages")
+            if all(item is not None for item in (
+                g_enabled, g_min, g_max, g_total, g_burst_enabled,
+                g_burst_scope, g_burst_window, g_burst_rate, g_burst_merge, g_burst_max
+            )):
+                inferred_group = infer_group_debounce_preset(
+                    enabled=g_enabled.value,
+                    min_ms=g_min.value,
+                    max_ms=g_max.value,
+                    total_ms=g_total.value,
+                    burst_enabled=g_burst_enabled.value,
+                    burst_merge_scope=g_burst_scope.value,
+                    burst_window_seconds=g_burst_window.value,
+                    burst_rate_threshold=g_burst_rate.value,
+                    burst_merge_seconds=g_burst_merge.value,
+                    burst_max_messages=g_burst_max.value,
+                )
+                if group_preset.source is None:
+                    if inferred_group != group_preset.value:
+                        snapshot = replace(snapshot, fields={**snapshot.fields,
+                            group_preset_key: replace(group_preset, value=inferred_group)})
+                elif (group_preset.value not in ("off", "custom")
+                        and g_enabled.value is True
+                        and inferred_group != group_preset.value):
+                    snapshot = replace(snapshot, fields={**snapshot.fields,
+                        group_preset_key: replace(group_preset, value="custom")})
         from companion_v2.relationships.account_link_settings import overlay_snapshot
         return overlay_snapshot(self.runtime, target, fields, snapshot)
+
+    @staticmethod
+    def _normalize_group_debounce_changes(normalized):
+        group_preset_key = GROUP + ".group_debounce_preset"
+        if group_preset_key in normalized:
+            preset_value = normalized[group_preset_key]
+            preset_cfg = GROUP_DEBOUNCE_PRESET_CONFIGS.get(preset_value)
+            if isinstance(preset_cfg, dict):
+                for short_key, preset_field_value in preset_cfg.items():
+                    if preset_value == "off" and short_key == "group_debounce_enabled":
+                        continue
+                    full_key = GROUP + "." + short_key
+                    if full_key not in normalized:
+                        normalized[full_key] = preset_field_value
+        return normalized
 
     @staticmethod
     def _normalize_semantic_debounce_changes(normalized):
@@ -805,6 +910,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
     def preview_set(self, target, fields, *, changes):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
+        normalized = self._normalize_group_debounce_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         result = super().preview_set(target, fields, changes=normalized)
@@ -814,6 +920,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
+        normalized = self._normalize_group_debounce_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         reset_fields = list(reset)

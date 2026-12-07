@@ -1150,6 +1150,8 @@ def prepare_core_reply_event(
             from .core_reply_voice import commit_pending_voice_claim, release_pending_voice_claim
 
             if chain is None:
+                if is_voice:
+                    release_pending_voice_claim(event)
                 return False
             parts = native_reply_messages(event, chain)
             delivered_any = False
@@ -1165,8 +1167,8 @@ def prepare_core_reply_event(
                 current_has_record = any(
                     isinstance(component, Record) for component in getattr(part, "chain", ())
                 )
-                await _pace_qq_send(current_has_record=current_has_record)
                 try:
+                    await _pace_qq_send(current_has_record=current_has_record)
                     await authorize_delivery()
                     wire = await native_wire_message(event, part)
                     assert_core_reply_connection(event)
@@ -1212,6 +1214,8 @@ def prepare_core_reply_event(
                         observe_core_reaction_returned(event, part, submit=state.get("media_submit"))
                     except Exception:
                         pass
+            if is_voice and not delivered_any:
+                release_pending_voice_claim(event)
             return delivered_any
 
         async def deliver_post_text_media(

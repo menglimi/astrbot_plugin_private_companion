@@ -510,6 +510,16 @@ async def terminate_process_tree_async(
             job.close()
 
 
+_BACKGROUND_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _track_cleanup_task(task: asyncio.Task[Any]) -> asyncio.Task[Any]:
+    """Keep a strong reference to shielded cleanup tasks until completion."""
+    _BACKGROUND_CLEANUP_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_CLEANUP_TASKS.discard)
+    return task
+
+
 def _attach_job_and_resume(
     process: Any,
     job: WindowsProcessJob | None,
@@ -533,16 +543,43 @@ def _attach_job_and_resume(
             elif getattr(process, "pid", None):
                 job.assign_process(process)
     finally:
-        if was_suspended and handle is not None:
-            resumed = _resume_process_handle(handle)
+        if was_suspended:
+            resumed = False
+            if handle is not None:
+                resumed = _resume_process_handle(handle)
+            else:
+                pid = getattr(process, "pid", None)
+                if pid and _kernel32 is not None:
+                    opened = _kernel32.OpenProcess(
+                        _PROCESS_SUSPEND_RESUME, False, int(pid)
+                    )
+                    if opened:
+                        try:
+                            resumed = _resume_process_handle(int(opened))
+                        finally:
+                            try:
+                                _kernel32.CloseHandle(opened)
+                            except Exception:
+                                pass
             if not resumed:
                 # Never leave a suspended process orphaned.
-                try:
-                    if job is not None and job.assigned:
+                if job is not None and job.assigned:
+                    try:
                         job.terminate_sync(exit_code=1, wait_zero_timeout=0.5)
-                    process.kill()
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
+                kill_fn = getattr(process, "kill", None)
+                killed = False
+                if callable(kill_fn):
+                    try:
+                        kill_fn()
+                        killed = True
+                    except Exception:
+                        pass
+                if not killed:
+                    pid = getattr(process, "pid", None)
+                    if pid and (job is None or not job.assigned):
+                        _taskkill_tree_sync(int(pid))
                 raise OSError("Failed to resume suspended Windows child process")
 
 
@@ -606,6 +643,31 @@ async def spawn_managed_subprocess_async(
     if env is not None:
         kwargs["env"] = dict(env)
 
+    async def _cleanup_aborted_spawn() -> None:
+        try:
+            spawned = await spawning
+            try:
+                _attach_job_and_resume(
+                    spawned, job, use_suspended, host_job_attacher=host_job_attacher
+                )
+            except Exception:
+                pass
+            await terminate_process_tree_async(spawned, job=job, wait_timeout=2.0)
+        except Exception:
+            pass
+        finally:
+            if job is not None:
+                job.close()
+
+    async def _cleanup_attached(proc: Any) -> None:
+        try:
+            await terminate_process_tree_async(proc, job=job, wait_timeout=2.0)
+        except Exception:
+            pass
+        finally:
+            if job is not None:
+                job.close()
+
     # Shield creation so an intervening cancellation cannot orphan the spawned handle.
     spawning = asyncio.ensure_future(
         asyncio.create_subprocess_exec(
@@ -619,15 +681,10 @@ async def spawn_managed_subprocess_async(
     try:
         process = await asyncio.shield(spawning)
     except BaseException:
-        try:
-            process = await spawning
-            _attach_job_and_resume(
-                process, job, use_suspended, host_job_attacher=host_job_attacher
-            )
-            await terminate_process_tree_async(process, job=job, wait_timeout=2.0)
-        except Exception:
-            if job is not None:
-                job.close()
+        cleanup = _track_cleanup_task(asyncio.ensure_future(_cleanup_aborted_spawn()))
+        # The cleanup owns the job even if the caller is cancelled again
+        # before the suspended child can be attached.
+        await asyncio.shield(cleanup)
         raise
 
     try:
@@ -635,7 +692,8 @@ async def spawn_managed_subprocess_async(
             process, job, use_suspended, host_job_attacher=host_job_attacher
         )
     except BaseException:
-        await terminate_process_tree_async(process, job=job, wait_timeout=2.0)
+        cleanup = _track_cleanup_task(asyncio.ensure_future(_cleanup_attached(process)))
+        await asyncio.shield(cleanup)
         raise
 
     return ManagedAsyncProcess(process=process, job=job)

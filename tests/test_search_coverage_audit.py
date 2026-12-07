@@ -75,7 +75,7 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 45})
+        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 51, "together": 45})
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
@@ -83,13 +83,34 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertEqual(result["errors"], [])
         self.assertEqual(result["conf_schema_visible_count"], len(build_search_catalog()["plugin_config"]))
         self.assertGreaterEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 280)
+        self.assertEqual(result["frontend"]["native_extension_fields"], 281)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
         self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
         self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
         self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
         self.assertGreaterEqual(len(result["index_html_search_registrants"]), 5)
+
+    def test_group_debounce_schema_keys_preserved_and_searchable(self):
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+        section = schema["group_high_intensity_queue"]
+        self.assertIn("陪伴小屋", section.get("hint", ""))
+        self.assertEqual(
+            set(section["items"].keys()),
+            {
+                "enabled",
+                "merge_scope",
+                "burst_window_seconds",
+                "burst_rate_threshold",
+                "burst_merge_seconds",
+                "burst_max_messages",
+            },
+        )
+        catalog = build_search_catalog()
+        paths = {item["path"] for item in catalog["plugin_config"]}
+        for key in section["items"]:
+            self.assertIn(f"group_high_intensity_queue.{key}", paths)
 
     def test_duplicate_json_key_gate_catches_silent_overwrite(self):
         with TemporaryDirectory(prefix="dup-json-") as tmp:

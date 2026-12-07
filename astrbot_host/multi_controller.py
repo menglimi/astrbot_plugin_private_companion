@@ -1922,6 +1922,64 @@ class AstrBotMultiController:
                                            merged_event_ids=merged_event_ids,
                                            latest_native_text=latest_native_text)
 
+    async def group_debounce_settings_for_event(self, event, target=None):
+        """Read this group's live debounce policy (window > role > legacy host config)."""
+        session = self.session
+        if session is None or self.runtime is None:
+            return None
+        if target is None:
+            target = self.target_for_event(event)
+        if not isinstance(target, GroupTarget):
+            return None
+        bridge = getattr(getattr(session, "bridge", None), "groups", None)
+        if bridge is None:
+            return None
+        account = bridge.accounts.get((target.platform_id, target.account_id))
+        if account is None or account.bot_id != target.bot_id:
+            return None
+        route = group_event_route(event)
+        conversation_id, role, _ = await bridge._role(account, route.session_id)
+        from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+        from companion_v2.conversation.group_debounce_settings import DEFAULTS as GROUP_DEBOUNCE_DEFAULTS
+        from companion_v2.conversation.reply_settings import (
+            GROUP as REPLY_GROUP,
+            OWNER as REPLY_OWNER,
+            group_debounce_settings,
+        )
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        scope = ScopeRef(
+            self.runtime.installation_id,
+            target.platform_id,
+            ScopeKind.GROUP,
+            target.group_id,
+            target.bot_id,
+            target.account_id,
+            conversation_id,
+            route.session_id,
+        )
+        config_target = ConfigTarget(
+            scope.installation_id, ConfigLayer.WINDOW, role, scope, bot_id=target.bot_id
+        )
+        configuration = getattr(session.application, "configuration", None)
+        owners = getattr(configuration, "_owners", None)
+        owner = owners.get(REPLY_OWNER) if isinstance(owners, Mapping) else None
+        if owner is None:
+            return None
+        wakeup_fields = {"group_wakeup_enabled", "group_wakeup_question_enabled"}
+        fields = tuple(
+            field for field in configuration.registry.group(REPLY_GROUP)
+            if field.field_id.removeprefix(REPLY_GROUP + ".") in (GROUP_DEBOUNCE_DEFAULTS.keys() | wakeup_fields)
+        )
+        if not fields:
+            return None
+        snapshot = await asyncio.to_thread(owner.read, config_target, fields)
+        values = {
+            field_id.removeprefix(REPLY_GROUP + "."): item.value
+            for field_id, item in snapshot.fields.items()
+        }
+        return group_debounce_settings(values)
+
     async def receive_group_repeat(self, event, admission, *, prepared=None):
         """Forward the two literal repeat actions without a model fallback."""
         from .group_repeat import receive_group_repeat
