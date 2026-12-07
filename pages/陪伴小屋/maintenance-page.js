@@ -1713,8 +1713,8 @@ window.CompanionMaintenancePage = (() => {
     const product = window.CompanionProduct;
     /* CompanionProduct.request uses the same plugin-relative endpoint contract
        as the bridge.  configEndpoint() is the absolute catalog value, so it
-       must be shortened before it reaches product.request; otherwise the host
-       receives the plugin name twice and rejects it. */
+       must be shortened via product.relative() (stripping both the plugin
+       prefix and any leading slash) before reaching product.request or api(). */
     const path = configPath({windowScoped: suffix === "/live-injection"});
     const cleanSuffix = suffix ? "/" + String(suffix).replace(/^\/+/, "") : "";
     if (typeof product?.request === "function") {
@@ -1722,14 +1722,14 @@ window.CompanionMaintenancePage = (() => {
         ? product.request("GET", path + cleanSuffix, query || undefined)
         : product.request("POST", path + cleanSuffix, body || {});
     }
-    const httpPath = "/" + path + cleanSuffix;
+    const route = path + cleanSuffix;
     if (method === "GET") {
       const queryText = Object.entries(query || {})
         .map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value)))
         .join("&");
-      return api("GET", httpPath + (queryText ? "?" + queryText : ""));
+      return api("GET", route + (queryText ? "?" + queryText : ""));
     }
-    return api("POST", httpPath, body || {});
+    return api("POST", route, body || {});
   }
 
   async function loadLiveInjection() {

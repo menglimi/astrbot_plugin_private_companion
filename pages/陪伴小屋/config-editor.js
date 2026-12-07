@@ -228,7 +228,8 @@ window.CompanionConfigEditors = (() => {
      help: "低频把角色自己的生活发到空间。检查到点时先记一次尝试，再写草稿、走和手动发说说完全相同的发布链路与审计；失败或结果未知都不会立刻重来。",
      fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
               "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
-              "life_publish_style_prompt"]},
+              "life_publish_respect_sleep", "life_publish_style_preset", "life_publish_length_rhythm",
+              "life_publish_allow_photo_only", "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
      fields: ["topic_auto_enabled", "topic_require_confirmation", "topic_prompt_guidance"]},
@@ -399,6 +400,7 @@ window.CompanionConfigEditors = (() => {
       labels: {trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
         group_enabled:"允许群聊生图", request_permission:"生图权限",
         max_calls_per_turn:"单轮最多生图次数",
+        image_delivery_mode:"生图投递方式", inspect_generated_image:"发图后让模型查看成图",
         proactive_enabled:"允许主动生图", proactive_probability:"主动生图概率", proactive_max_daily:"主动生图每日上限",
         prompt_format:"表达方式", style:"画面风格",
         style_prompt:"自定义风格", negative_mode:"负面策略", negative_prompt:"自定义负面提示词",
@@ -419,6 +421,8 @@ window.CompanionConfigEditors = (() => {
         group_enabled:"关闭后群聊不再向模型提供生图与改图工具；私聊请求和主动生成不受影响。",
         request_permission:"仅核心管理员：只有安装核心管理员可以请求生图或改图；所有人：当前会话中可正常回复的成员都可以请求。群聊请求还要开启「允许群聊生图」。",
         max_calls_per_turn:"限制同一轮对话内原生生图/改图工具最多执行的次数（填 -1 表示不限，允许 1–20，默认 3），防止模型重复触发循环生图。",
+        image_delivery_mode:"直接发图（推荐）：图片生成后直接投递给当前会话（群聊仍必经安全审核），角色只需自然配文；先交模型复核：图片先返回给模型再决定是否发送，耗时与 Token 消耗更高。",
+        inspect_generated_image:"仅在「直接发图」模式下生效。开启后会把已生成的图片回传给多模态主模型看一眼，让配文更贴合成图细节；纯文本模型或想节省视觉 Token 时建议关闭。",
         fixed_prompt_mode:"前置拼接：生图时由系统直接拼入提示词开头；工具引导：不硬性拼接，改为写入生图工具说明供模型结合镜头视角与构图按需选用（适合背影、局部特写或多角色同框）。",
         apply_fixed_prompt_only_for_character:"开启后，各类固定提示词仅在角色本人入镜/自拍或携带身份参考图时注入；纯风景/纯物件（scene_only）以及无身份参考的改图（edit_preserve）会自动跳过角色固定词。",
         style_prompt:"可填写画风或画师串等自定义风格词；当主路线为 NAI 直连时，画师串与默认负面提示词由 NAI 生图插件接管，不叠加此处风格。",
@@ -427,15 +431,17 @@ window.CompanionConfigEditors = (() => {
       },
       choices:{trigger_mode:{tool:"工具优先",rules:"规则快判",off:"关闭"},
         request_permission:{core_only:"仅核心管理员",everyone:"所有人"},
+        image_delivery_mode:{auto_send:"直接发图（推荐）",model_review:"先交模型复核"},
         prompt_format:{traditional:"传统标签",natural:"自然语言",nai:"NAI 联动"},
         style:{realistic:"真实",anime:"二次元",custom:"其他"},
         negative_mode:{safe_default:"安全默认",merge:"合并自定义",replace:"完全替换"},
         fixed_prompt_mode:{prepend:"前置拼接",guide:"工具引导"}},
-      segmentedChoices:["trigger_mode","request_permission","prompt_format","style","negative_mode","fixed_prompt_mode"],
+      segmentedChoices:["trigger_mode","request_permission","image_delivery_mode","prompt_format","style","negative_mode","fixed_prompt_mode"],
       rows:{style_prompt:2,negative_prompt:2,text2img_fixed_prompt:2,text2img_negative_prompt:2,
         selfie_fixed_prompt:2,selfie_negative_prompt:2,edit_fixed_prompt:2,edit_negative_prompt:2,
         scene_presets_json:7},
       order:["trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
+        "image_delivery_mode","inspect_generated_image",
         "proactive_enabled","proactive_probability","proactive_max_daily",
         "enrichment_enabled","enrichment_provider_id","enrichment_timeout_seconds","enrichment_max_tokens",
         "prompt_format","style","style_prompt","negative_mode","negative_prompt",
@@ -443,7 +449,8 @@ window.CompanionConfigEditors = (() => {
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
       sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
-        "group_enabled","request_permission","max_calls_per_turn"]},
+        "group_enabled","request_permission","max_calls_per_turn",
+        "image_delivery_mode","inspect_generated_image"]},
         {id:"proactive",title:"主动生图",
           help:"主动生图共享「表达 → 语音朗读 → 语音/表情包/配图智能触发门控」：缺乏视觉画面感的抽象想法会在扣减每日额度前自动跳过。",
           fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
@@ -1587,6 +1594,8 @@ window.CompanionConfigEditors = (() => {
         contact_followup_after_minutes: "接回旧话题前的等待时间（分钟）",
         contact_followup_cooldown_minutes: "接回旧话题的冷却时间（分钟）",
         generation_history_limit: "主动消息参考的近期对话轮数",
+        planning_history_material_limit: "双阶段规划历史材料条数",
+        writing_history_material_limit: "双阶段写作历史材料条数",
         generation_mode: "主动消息生成方式",
         planning_history_material_limit: "两阶段规划历史材料上限（项）",
         writing_history_material_limit: "两阶段写作历史材料上限（项）",
@@ -1836,6 +1845,10 @@ window.CompanionConfigEditors = (() => {
         life_publish_min_interval_hours: "两条生活说说最短间隔（小时）",
         life_publish_max_daily: "生活说说每日上限",
         life_publish_retry_minutes: "生活说说失败重试间隔（分钟）",
+        life_publish_respect_sleep: "角色睡眠时暂停发生活说说",
+        life_publish_style_preset: "生活说说文风模式",
+        life_publish_length_rhythm: "说说篇幅节奏",
+        life_publish_allow_photo_only: "允许配图时发纯图（不配文字）",
         life_publish_style_prompt: "生活说说风格补充",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title}) => [
           [prefix + "_enabled", title + " · 启用"],
@@ -1867,6 +1880,10 @@ window.CompanionConfigEditors = (() => {
         life_publish_min_interval_hours: "两条成功说说的最短间隔，1 到 168 小时；只按成功发布计算，草稿或已知发布失败不会占满整个间隔。",
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
         life_publish_retry_minutes: "草稿或已知发布失败后，隔多少分钟允许再试，5 到 180；结果未知仍会按更长的间隔等待，避免重复发布。",
+        life_publish_respect_sleep: "开启后，角色正在睡眠或处于休息时段时自动跳过生活说说检查，不积累补发欠账，避免睡眠期间发空间出戏。",
+        life_publish_style_preset: "决定自动生活说说的整体写法：真人动态偏口语碎念、少套路、不写日记总结；极简晒图主打纯图或一句超短图注；经典日记体保留 60～150 字详细叙事。",
+        life_publish_length_rhythm: "控制字数怎么变化：自然起伏（推荐）每次在极短一句、日常短句与偶发略长之间自然切换；也可固定为简短 1～2 句、中等篇幅（约 25～65 字）或较长叙事（约 60～140 字）。",
+        life_publish_allow_photo_only: "开启后，当角色觉得这张图本身就够表达时，可以只发图片不写字；如果配图读取或生图失败，会自动改用备用短句，不会发空动态。",
         life_publish_style_prompt: "只影响生活说说的语气与写法（例如更口语、少用感叹号）；不改变主题、授权、间隔与任何事实边界。",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title, scenes}) => [
           [prefix + "_enabled", "关闭后这个主题的说说一律不发，模型提出的该主题会被拒；不影响其他主题。"],
@@ -1881,6 +1898,17 @@ window.CompanionConfigEditors = (() => {
           auto_jev: "自动优先 Laya JEV",
           llm: "轻量 LLM 辅助",
           rules_only: "仅本地规则",
+        },
+        life_publish_style_preset: {
+          natural_feed: "真人动态（推荐）",
+          minimal_photo: "极简晒图",
+          classic_diary: "经典日记体",
+        },
+        life_publish_length_rhythm: {
+          varied: "自然起伏（推荐）",
+          short: "简短 1～2 句",
+          medium: "中等篇幅",
+          long: "较长叙事",
         },
       },
       searchAliases: {
@@ -2127,7 +2155,9 @@ window.CompanionConfigEditors = (() => {
             ...(selection.role_id ? {role_id: selection.role_id} : {})};
           const relativeEndpoint = typeof product?.relative === "function"
             ? product.relative(endpoint)
-            : (endpoint.startsWith(PREFIX) ? endpoint.slice(PREFIX.length) : endpoint).replace(/^\/+/, "");
+            : String(endpoint || "")
+              .replace(/^\/+astrbot_plugin_private_companion\/+/, "")
+              .replace(/^\/+/, "");
           batchRead.promise = Promise.resolve(product.request("GET", relativeEndpoint,
             query)).then(payload => {
               if (!payload || typeof payload !== "object" || typeof payload.sections !== "object") {

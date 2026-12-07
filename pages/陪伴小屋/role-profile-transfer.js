@@ -31,6 +31,7 @@
   style.textContent = `
     .role-profile-transfer-body{min-height:0;overflow:auto;padding:var(--sp-4) var(--sp-5)}
     .role-profile-transfer-note{margin:0 0 var(--sp-3);color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.6}
+    .role-profile-transfer-status{margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);border:1px solid color-mix(in srgb,var(--t-risk-ink) 32%,var(--t-line));border-radius:var(--r-sm);background:var(--t-risk-quiet);color:var(--t-risk-ink);font-size:var(--fs-tiny);line-height:1.55}
     .role-profile-transfer-list{display:grid;gap:1px;border:1px solid var(--t-line);border-radius:var(--r-sm);overflow:hidden}
     .role-profile-transfer-row{display:grid;grid-template-columns:28px minmax(110px,180px) minmax(0,1fr) minmax(0,1fr);gap:var(--sp-2);align-items:start;padding:var(--sp-2) var(--sp-3);background:var(--t-surface);border-bottom:1px solid var(--t-line)}
     .role-profile-transfer-row:last-child{border-bottom:0}
@@ -127,6 +128,7 @@
       if (!base) throw new Error("当前角色还没有可用的档案接口。");
       const documentValue = await product.request("GET", base + "/profile-export");
       download(documentValue, role);
+      window.CompanionToast?.("已导出角色档案 JSON。");
     } catch (error) {
       showError(error?.message || "导出失败，请刷新页面后重试。");
     }
@@ -163,6 +165,7 @@
   }
 
   function closeDialog() {
+    showError("", true);
     if (dialog?.open) dialog.close();
     importPreview = null;
   }
@@ -259,7 +262,13 @@
       await product.request("POST", preview.base + "/profile-import/apply", { document: preview.document, fields });
       if (importPreview === preview) {
         closeDialog();
-        if (endpoint() === preview.base) window.location.reload();
+        if (endpoint() === preview.base) {
+          window.CompanionToast?.(`已导入 ${fields.length} 项角色档案字段。`);
+          document.dispatchEvent(new CustomEvent("companion:role-profile-updated", { detail: { fields } }));
+          if (typeof product?.refreshSummary === "function") {
+            void Promise.resolve(product.refreshSummary()).catch(() => {});
+          }
+        }
       }
     } catch (error) {
       if (importPreview === preview) showError(error?.message || "导入失败，请重试。", true);

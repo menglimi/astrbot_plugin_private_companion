@@ -14,6 +14,7 @@
 
   if (!dialog || !title || !message || !cancel || !accept || typeof dialog.showModal !== "function") {
     window.CompanionConfirm = () => Promise.resolve(false);
+    window.CompanionAlert = () => Promise.resolve(true);
     return;
   }
 
@@ -22,6 +23,7 @@
     active = queue.shift();
     title.textContent = active.options.title;
     message.textContent = active.options.message;
+    cancel.hidden = active.options.alertOnly === true;
     cancel.textContent = active.options.cancelText;
     accept.textContent = active.options.confirmText;
     if (save) {
@@ -29,6 +31,7 @@
       save.textContent = active.options.saveText;
     }
     dialog.dataset.hasSave = String(!!active.options.saveText);
+    dialog.dataset.mode = active.options.alertOnly ? "alert" : "confirm";
     if (status) { status.textContent = ""; status.hidden = true; }
     if (details) {
       details.textContent = "";
@@ -48,7 +51,7 @@
     }
     dialog.dataset.intent = active.options.danger ? "danger" : "normal";
     dialog.showModal();
-    cancel.focus({preventScroll: true});
+    (active.options.alertOnly ? accept : cancel).focus({preventScroll: true});
   }
 
   function finish(confirmed) {
@@ -95,6 +98,7 @@
           confirmText: typeof options.confirmText === "string" && options.confirmText.trim() ? options.confirmText.trim() : "确认",
           cancelText: typeof options.cancelText === "string" && options.cancelText.trim() ? options.cancelText.trim() : "取消",
           danger: options.danger === true,
+          alertOnly: options.alertOnly === true,
           details: Array.isArray(options.details) ? options.details : [],
           saveText: typeof options.onSave === "function" ? options.saveText || "保存并切换" : "",
           onSave: options.onSave,
@@ -103,6 +107,16 @@
         resolve,
       });
       showNext();
+    });
+  };
+
+  window.CompanionAlert = request => {
+    const options = typeof request === "string" ? {message: request} : request || {};
+    return window.CompanionConfirm({
+      ...options,
+      title: typeof options.title === "string" && options.title.trim() ? options.title.trim() : "提示",
+      confirmText: typeof options.confirmText === "string" && options.confirmText.trim() ? options.confirmText.trim() : "知道了",
+      alertOnly: true,
     });
   };
 

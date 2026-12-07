@@ -14,8 +14,8 @@
     <div id="container"></div>
     <div id="ui">
         <h2>小屋预览 - 风格切换</h2>
-        <button onclick="loadStyle('forest')">森林静谧</button>
-        <button onclick="loadStyle('urban')">城市避难</button>
+        <button type="button" data-preview-style="forest">森林静谧</button>
+        <button type="button" data-preview-style="urban">城市避难</button>
         <p id="status">加载中...</p>
     </div>
 
@@ -67,6 +67,11 @@
         // 渲染循环
         function animate() { requestAnimationFrame(animate); renderer.render(scene, camera); }
         animate();
+
+        document.getElementById('ui')?.addEventListener('click', (event) => {
+            const btn = event.target.closest('[data-preview-style]');
+            if (btn) void window.loadStyle(btn.dataset.previewStyle);
+        });
 
         // 初始加载
         loadStyle('masterpiece');

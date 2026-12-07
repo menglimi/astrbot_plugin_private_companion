@@ -290,7 +290,7 @@
 .model-ln i{font-style:normal;font-size:var(--fs-micro);color:var(--m-ink3);white-space:nowrap}
 .model-ps{display:flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;min-width:0}
 /* ---- 批量测试停靠栏 ---- */
-.model-dock{position:sticky;bottom:12px;z-index:20;display:flex;flex-direction:column;gap:var(--sp-2);opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,16px,0) scale(0.985);will-change:transform,opacity;transition:transform 180ms var(--m-ease-in),opacity 160ms ease-in,visibility 0s linear 180ms}
+.model-dock{position:sticky;bottom:var(--sp-3);z-index:var(--z-sticky-savebar,20);display:flex;flex-direction:column;gap:var(--sp-2);opacity:0;visibility:hidden;pointer-events:none;transform:translate3d(0,16px,0) scale(0.985);will-change:transform,opacity;transition:transform 180ms var(--m-ease-in),opacity 160ms ease-in,visibility 0s linear 180ms}
 .model-dock:empty{display:none}
 .model-dock.is-open{opacity:1;visibility:visible;pointer-events:none;transform:translate3d(0,0,0) scale(1);transition:transform 240ms var(--m-ease-out),opacity 200ms ease-out,visibility 0s linear 0s}
 .model-dock>*{pointer-events:none}
@@ -459,9 +459,9 @@
 .model-pv .caps{display:flex;gap:var(--sp-1);flex-wrap:wrap;margin-top:var(--sp-1)}
 .model-pv .mt{display:flex;align-items:center;gap:var(--sp-2);white-space:nowrap;flex-wrap:wrap;justify-content:flex-end}
 /* ---- 抽屉 ---- */
-.model-mask{position:fixed;inset:0;background:var(--scrim);opacity:0;visibility:hidden;pointer-events:none;transition:opacity 220ms ease-out,visibility 0s linear 220ms;z-index:40}
+.model-mask{position:fixed;inset:0;background:var(--scrim);opacity:0;visibility:hidden;pointer-events:none;transition:opacity 220ms ease-out,visibility 0s linear 220ms;z-index:var(--z-drawer,40)}
 .model-mask.on{opacity:1;visibility:visible;pointer-events:auto;transition:opacity 220ms ease-out,visibility 0s linear 0s}
-.model-drawer{position:fixed;top:0;right:0;height:100vh;height:100dvh;width:376px;max-width:92vw;background:var(--m-card);box-shadow:var(--t-shadow-lift);transform:translate3d(100%,0,0);opacity:0;visibility:hidden;pointer-events:none;will-change:transform,opacity;transition:transform 220ms cubic-bezier(0.4,0,1,1),opacity 180ms ease-in,visibility 0s linear 220ms;z-index:41;padding:var(--sp-4) var(--sp-5);overflow:auto;display:grid;gap:var(--sp-3);align-content:start;color:var(--m-ink);font-size:var(--fs-body)}
+.model-drawer{position:fixed;top:0;right:0;height:100vh;height:100dvh;width:376px;max-width:92vw;background:var(--m-card);box-shadow:var(--t-shadow-lift);transform:translate3d(100%,0,0);opacity:0;visibility:hidden;pointer-events:none;will-change:transform,opacity;transition:transform 220ms cubic-bezier(0.4,0,1,1),opacity 180ms ease-in,visibility 0s linear 220ms;z-index:calc(var(--z-drawer,40) + 1);padding:var(--sp-4) var(--sp-5);overflow:auto;display:grid;gap:var(--sp-3);align-content:start;color:var(--m-ink);font-size:var(--fs-body)}
 .model-drawer.on{transform:translate3d(0,0,0);opacity:1;visibility:visible;pointer-events:auto;transition:transform 260ms cubic-bezier(0.22,1,0.36,1),opacity 200ms ease-out,visibility 0s linear 0s}
 .model-drawer .dh{display:flex;gap:var(--sp-2);align-items:flex-start}
 .model-drawer .dh h3{margin:0;font-size:var(--fs-title);overflow-wrap:anywhere}
@@ -659,7 +659,7 @@
 .model-img-connection>header b{font-size:var(--fs-body);font-weight:600}
 .model-img-connection>header span{font-size:var(--fs-micro);color:var(--m-ink3)}
 .model-img-connection input{width:100%;min-height:38px}
-.model-img-savebar{position:sticky;bottom:0;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--m-line);background:color-mix(in srgb,var(--m-card) 94%,transparent);backdrop-filter:blur(12px);flex-wrap:wrap}
+.model-img-savebar{position:sticky;bottom:0;z-index:var(--z-sticky-savebar,20);display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--m-line);background:color-mix(in srgb,var(--m-card) 94%,transparent);backdrop-filter:blur(12px);flex-wrap:wrap}
 .model-img-savebar>span{color:var(--m-ink3);font-size:var(--fs-tiny)}
 .model-img-savebar>div{display:flex;gap:var(--sp-2);flex-wrap:wrap}
 .model-imgconfig>.model-note{margin:0 var(--sp-4) var(--sp-3);font-size:var(--fs-micro)}

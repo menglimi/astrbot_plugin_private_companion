@@ -337,12 +337,20 @@ window.CompanionProduct = (() => {
         fields:context.draft.fields||[],save:()=>workspaceDraftAction(owner,context,"save"),
         discard:()=>workspaceDraftAction(owner,context,"discard")}));
   }
+  function createSessionNonce() {
+    try {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+        return globalThis.crypto.randomUUID();
+      }
+    } catch (_) {}
+    return "nonce-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+  }
   function workspaceDraftAction(owner,context,action) {
     return new Promise(resolve=>{
       const requestId="draft-"+(++workspaceDraftSequence);
       const timer=setTimeout(()=>{workspaceDraftRequests.delete(requestId);resolve({error:"操作回执未收到，请回到成员详情核对。"});},65000);
       workspaceDraftRequests.set(requestId,{owner,context,resolve,timer});
-      owner.contentWindow.postMessage({channel:"companion-workspace",kind:"draft-action",requestId,action},"*");
+      owner.contentWindow.postMessage({channel:"companion-workspace",kind:"draft-action",sessionNonce:context.sessionNonce,requestId,action},"*");
     });
   }
   const workspaceBundleLoads = new Map();
@@ -578,8 +586,8 @@ window.CompanionProduct = (() => {
   applyAppearance();
   function setTheme(theme) { return setAppearance("theme", theme); }
   function sendWorkspace(payload) {
-    for (const owner of workspaceFrames.keys()) {
-      if (owner.isConnected) owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");
+    for (const [owner, context] of workspaceFrames) {
+      if (owner.isConnected) owner.contentWindow.postMessage({channel:"companion-workspace",sessionNonce:context.sessionNonce,...payload},"*");
     }
   }
   const target = () => catalog?.targets.find(item => item.target_id === selected.target_id
@@ -772,21 +780,52 @@ window.CompanionProduct = (() => {
     try { return await Promise.race([promise, new Promise((_,reject) => {timer = setTimeout(() => reject(fail("bridge_timeout")),timeoutMs);})]); }
     finally { clearTimeout(timer); }
   }
+  function normalizeBridgePath(path) {
+    const raw = String(path ?? "");
+    if (!raw) return raw;
+    let normalized = raw;
+    let strippedPrefix = false;
+    let strippedSlash = false;
+    while (normalized.startsWith(PREFIX) || normalized.startsWith(HOST + "/")) {
+      strippedPrefix = true;
+      normalized = normalized.startsWith(PREFIX)
+        ? normalized.slice(PREFIX.length)
+        : normalized.slice(HOST.length + 1);
+    }
+    if (normalized.startsWith("/")) {
+      strippedSlash = true;
+      while (normalized.startsWith("/")) normalized = normalized.slice(1);
+      while (normalized.startsWith(HOST + "/")) {
+        strippedPrefix = true;
+        normalized = normalized.slice(HOST.length + 1);
+      }
+    }
+    if (strippedPrefix || strippedSlash) {
+      console.warn("[CompanionV2] CompanionProduct.request normalized non-relative endpoint path", {
+        endpoint: diagnosticEndpoint(raw),
+        normalized: diagnosticEndpoint(normalized),
+        stripped_prefix: strippedPrefix,
+        stripped_leading_slash: strippedSlash,
+      });
+    }
+    return normalized;
+  }
   async function validateBridgeIdentity(activeBridge) {
     const context = await bounded(activeBridge.ready());
     if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
   }
   async function api(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
+    const route = normalizeBridgePath(path);
     try {
       const activeBridge = bridge || await bridgeFor();
       if (!bridgeReady) await validateBridgeIdentity(activeBridge);
-      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(path,body) : activeBridge.apiPost(path,body), timeoutMs));
+      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(route, body) : activeBridge.apiPost(route, body), timeoutMs));
     }
     catch(error) {
       if (error?.code === "bridge_timeout") {
         console.warn("[CompanionV2] Dashboard request timed out", {
-          method, endpoint: diagnosticEndpoint(path), elapsed_ms: Date.now() - startedAt, timeout_ms: timeoutMs,
+          method, endpoint: diagnosticEndpoint(route), elapsed_ms: Date.now() - startedAt, timeout_ms: timeoutMs,
         });
       }
       /* 老版页面桥会把机器码放在 Error.message 或 Error.code 上，未必经过
@@ -1254,7 +1293,7 @@ window.CompanionProduct = (() => {
   const rows = items => `<div class="home-rows">${items.join("")}</div>`;
   /* 动作按钮沿用旧的 data-* 契约（data-life / data-go / data-home-section），
      事件委托在 app.js，不因为换了外壳而失效。 */
-  const link = (text, attrs) => `<button class="button small" ${attrs}>${text}</button>`;
+  const link = (text, attrs) => `<button type="button" class="button small" ${attrs}>${text}</button>`;
   function stateCard() {
     return window.CompanionHomeSidebar.renderState({state:data.state,life:data.life,loading,unavailable,
       unavailableCode:name=>failureCodes[name]||""});
@@ -1503,6 +1542,8 @@ window.CompanionProduct = (() => {
     return {key:scopeKey(),kind,tab:owner.parentElement.dataset.workspaceTab,
       scope_kind:selectedTarget?.scope_kind,
       accounts_api:catalog?.accounts_api,
+      sessionNonce:createSessionNonce(),
+      handshakeVerified:false,
       api:kind==="designer"?"/"+HOST+"/persona-designer":kind==="identity"?catalog?.acquaintance_api
         :workspaceApi(kind)};
   }
@@ -1515,6 +1556,7 @@ window.CompanionProduct = (() => {
       pendingWorkshopHandoff = null;
     }
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
+      sessionNonce:context.sessionNonce,
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
         selection:{...selected},member_edit:context.member_edit||null,
@@ -1527,19 +1569,24 @@ window.CompanionProduct = (() => {
       if (!owner.isConnected) {workspaceFrames.delete(owner);continue;}
       const context=workspaceContext(owner);
       context.lifetime=previous.lifetime;
+      const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
       // Account and person directories have installation scope. Keep their DOM
       // and in-flight reads while the selected role's routing context changes.
-      if (["host","identity","designer"].includes(context.kind)) Object.assign(previous,context);
-      else {
+      if (["host","identity","designer"].includes(context.kind)) {
+        if (!tabChanged) {
+          context.sessionNonce=previous.sessionNonce;
+          context.handshakeVerified=previous.handshakeVerified;
+        }
+        Object.assign(previous,context);
+      } else {
         clearTimeout(previous.loadTimer);
         workspaceFrames.set(owner,context);
       }
-      const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
       if ((!["host","identity","designer"].includes(context.kind) && previous.key!==context.key) || tabChanged) {
         setWorkspaceLoadState(owner,"loading","正在切换当前对象…");
         if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
         else startWorkspace(owner,context);
-      } else sendWorkspaceContext(owner,context);
+      } else sendWorkspaceContext(owner,["host","identity","designer"].includes(context.kind)?previous:context);
     }
   }
   function mountWorkspace() {
@@ -1560,7 +1607,7 @@ window.CompanionProduct = (() => {
     const previous=owner&&workspaceFrames.get(owner);
     if(!owner||!previous)return;
     clearTimeout(previous.loadTimer);
-    const context={...previous,lifetime:{}};
+    const context={...previous,lifetime:{},sessionNonce:createSessionNonce(),handshakeVerified:false};
     workspaceFrames.set(owner,context);
     startWorkspace(owner,context);
   });
@@ -1611,7 +1658,15 @@ window.CompanionProduct = (() => {
     const valid=()=>{if(!bridgeReady||workspaceFrames.get(owner)!==context||!owner.isConnected
       || (!["host","identity","designer"].includes(context.kind)&&scopeKey()!==context.key))throw fail("scope_changed");};
     const send=payload=>{if(workspaceFrames.get(owner)?.lifetime===context.lifetime&&owner.isConnected)
-      owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");};
+      owner.contentWindow.postMessage({channel:"companion-workspace",sessionNonce:context.sessionNonce,...payload},"*");};
+    if(message.kind!=="ready"){
+      if(typeof message.sessionNonce==="string"){
+        if(message.sessionNonce!==context.sessionNonce)return;
+        context.handshakeVerified=true;
+      }else if(context.handshakeVerified){
+        return;
+      }
+    }
     if(message.kind==="draft-state"){
       if(context.kind==="identity")context.draft=message.draft;
       return;
@@ -1874,12 +1929,12 @@ window.CompanionProduct = (() => {
   function extensionsMarkup(ids) {
     const extensions = manifest?.extensions?.filter(p=>!ids||ids.includes(p.capability_id))||[];
     if(!extensions.length) return empty(loading?"正在读取能力目录…":"尚未读取 V2 内置拓展目录。请刷新，或在账号与会话中检查连接。");
-    return `<div class="capabilities-grid">${extensions.map(p=>`<article class="panel capability"><div class="capability-top"><div><h3>${e(p.label)}</h3><small>V2 本体内置 · ${e(p.version||"未读取")}</small></div><span class="pill ${p.integration_state==="connected"?"":"gray"}">${e(labels[p.integration_state]||"状态未知")}</span></div><p>${e(p.description)}</p><div class="capability-footer"><span>${e(p.reason)}</span><button class="button small" data-product-provider="${e(p.capability_id)}">查看入口</button></div></article>`).join("")}</div>`;
+    return `<div class="capabilities-grid">${extensions.map(p=>`<article class="panel capability"><div class="capability-top"><div><h3>${e(p.label)}</h3><small>V2 本体内置 · ${e(p.version||"未读取")}</small></div><span class="pill ${p.integration_state==="connected"?"":"gray"}">${e(labels[p.integration_state]||"状态未知")}</span></div><p>${e(p.description)}</p><div class="capability-footer"><span>${e(p.reason)}</span><button type="button" class="button small" data-product-provider="${e(p.capability_id)}">查看入口</button></div></article>`).join("")}</div>`;
   }
   function providersMarkup(ids) {
     const providers = manifest?.providers?.filter(p=>!ids||ids.includes(p.capability_id))||[];
     if(!providers.length) return "";
-    return `<div class="capabilities-grid">${providers.map(p=>`<article class="panel capability"><div class="capability-top"><div><h3>${e(p.label)}</h3><small>${e(p.version||"未安装")}</small></div><span class="pill ${p.integration_state==="connected"?"":"gray"}">${e(labels[p.integration_state]||"状态未知")}</span></div><p>${e(p.description)}</p><div class="capability-footer"><span>${e(p.reason)}</span><button class="button small" data-product-provider="${e(p.capability_id)}">查看入口</button></div></article>`).join("")}</div>`;
+    return `<div class="capabilities-grid">${providers.map(p=>`<article class="panel capability"><div class="capability-top"><div><h3>${e(p.label)}</h3><small>${e(p.version||"未安装")}</small></div><span class="pill ${p.integration_state==="connected"?"":"gray"}">${e(labels[p.integration_state]||"状态未知")}</span></div><p>${e(p.description)}</p><div class="capability-footer"><span>${e(p.reason)}</span><button type="button" class="button small" data-product-provider="${e(p.capability_id)}">查看入口</button></div></article>`).join("")}</div>`;
   }
   function capabilitiesMarkup() {
     const external = providersMarkup();
@@ -1992,7 +2047,7 @@ window.CompanionProduct = (() => {
     for (const [owner, context] of workspaceFrames) {
       if (owner.isConnected && context.kind === kind && context.ready) {
         try {
-          owner.contentWindow?.postMessage({channel: "companion-workspace", kind: "focus-selector", selector, highlight}, "*");
+          owner.contentWindow?.postMessage({channel: "companion-workspace", sessionNonce: context.sessionNonce, kind: "focus-selector", selector, highlight}, "*");
           return true;
         } catch (_) { /* ignore cross-frame errors */ }
       }

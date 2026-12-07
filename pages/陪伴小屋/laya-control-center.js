@@ -1801,90 +1801,94 @@ window.CompanionLayaControlCenter = (() => {
     const replyKeys = ["reply_role", "reply_window"].filter(key => grouped.has(key));
     const parallelKeys = [...grouped.keys()].filter(key => !hostKeys.includes(key) && !replyKeys.includes(key));
 
-    await Promise.all([
-      ...parallelKeys.map(key => runBucket(key, grouped.get(key))),
-      (async () => {
-        for (const key of replyKeys) {
-          await runBucket(key, grouped.get(key));
-          if (replyKeys.length > 1 && key === "reply_role" && state.snapshots.replyWindow?.route) {
-            try {
-              const refreshed = await apiRequest("GET", state.snapshots.replyWindow.route, undefined, { layer: "window" });
-              if (currentGeneration === mountGeneration && root) {
-                state.snapshots.replyWindow = {
-                  phase: "ready",
-                  settings: refreshed.settings || {},
-                  raw: refreshed,
-                  editToken: refreshed.edit_token || "",
-                  route: state.snapshots.replyWindow.route,
-                  layer: "window",
-                };
-              }
-            } catch {}
+    try {
+      await Promise.all([
+        ...parallelKeys.map(key => runBucket(key, grouped.get(key))),
+        (async () => {
+          for (const key of replyKeys) {
+            await runBucket(key, grouped.get(key));
+            if (replyKeys.length > 1 && key === "reply_role" && state.snapshots.replyWindow?.route) {
+              try {
+                const refreshed = await apiRequest("GET", state.snapshots.replyWindow.route, undefined, { layer: "window" });
+                if (currentGeneration === mountGeneration && root) {
+                  state.snapshots.replyWindow = {
+                    phase: "ready",
+                    settings: refreshed.settings || {},
+                    raw: refreshed,
+                    editToken: refreshed.edit_token || "",
+                    route: state.snapshots.replyWindow.route,
+                    layer: "window",
+                  };
+                }
+              } catch {}
+            }
           }
-        }
-      })(),
-      (async () => {
-        for (const key of hostKeys) {
-          await runBucket(key, grouped.get(key));
-          if (hostKeys.length > 1 && key === hostKeys[0]) {
-            try {
-              const refreshed = await apiRequest("GET", "host-options");
-              if (currentGeneration === mountGeneration && root) {
-                state.snapshots.hostOptions = {
-                  phase: "ready",
-                  poke: refreshed.poke || null,
-                  qq_pre_reply_reaction: refreshed.qq_pre_reply_reaction || null,
-                  editTokens: refreshed.edit_tokens || {},
-                };
-              }
-            } catch {}
+        })(),
+        (async () => {
+          for (const key of hostKeys) {
+            await runBucket(key, grouped.get(key));
+            if (hostKeys.length > 1 && key === hostKeys[0]) {
+              try {
+                const refreshed = await apiRequest("GET", "host-options");
+                if (currentGeneration === mountGeneration && root) {
+                  state.snapshots.hostOptions = {
+                    phase: "ready",
+                    poke: refreshed.poke || null,
+                    qq_pre_reply_reaction: refreshed.qq_pre_reply_reaction || null,
+                    editTokens: refreshed.edit_tokens || {},
+                  };
+                }
+              } catch {}
+            }
           }
-        }
-      })(),
-    ]);
+        })(),
+      ]);
 
-    if (currentGeneration !== mountGeneration || !root) return false;
-    state.busy = false;
-    state.busyLabel = "";
+      if (currentGeneration !== mountGeneration || !root) return false;
 
-    for (const id of succeededIds) {
-      delete state.draft[id];
-    }
-    if (failures.length > 0) {
-      for (const [id, val] of Object.entries(failedChanges)) {
-        state.draft[id] = val;
+      for (const id of succeededIds) {
+        delete state.draft[id];
       }
-      state.failedChanges = failedChanges;
-      state.failedSummary = summaryLabel || "";
-    } else {
-      state.failedChanges = null;
-      state.failedSummary = "";
+      if (failures.length > 0) {
+        for (const [id, val] of Object.entries(failedChanges)) {
+          state.draft[id] = val;
+        }
+        state.failedChanges = failedChanges;
+        state.failedSummary = summaryLabel || "";
+      } else {
+        state.failedChanges = null;
+        state.failedSummary = "";
+      }
+
+      await loadAll({ preserveDraft: failures.length > 0 });
+      if (currentGeneration !== mountGeneration || !root) return false;
+
+      if (!failures.length) {
+        state.draft = {};
+        state.bad = false;
+        const doneText = summaryLabel
+          ? `${summaryLabel}（已同步更新 ${updatedCount} 项）`
+          : `已保存 ${updatedCount} 项决策开关。`;
+        state.notice = doneText;
+        notifyToast(doneText);
+        state.onSaved?.();
+        return true;
+      }
+
+      state.bad = true;
+      state.notice = updatedCount > 0
+        ? `已同步 ${updatedCount} 项，但 ${Object.keys(failedChanges).length} 项保存失败：${failures.map(item => item.message).join("；")}`
+        : `保存失败：${failures.map(item => item.message).join("；")}`;
+      notifyToast(state.notice);
+      if (updatedCount > 0) state.onSaved?.();
+      return false;
+    } finally {
+      if (currentGeneration === mountGeneration && root) {
+        state.busy = false;
+        state.busyLabel = "";
+        paint();
+      }
     }
-
-    await loadAll({ preserveDraft: failures.length > 0 });
-    if (currentGeneration !== mountGeneration || !root) return false;
-
-    if (!failures.length) {
-      state.draft = {};
-      state.bad = false;
-      const doneText = summaryLabel
-        ? `${summaryLabel}（已同步更新 ${updatedCount} 项）`
-        : `已保存 ${updatedCount} 项决策开关。`;
-      state.notice = doneText;
-      notifyToast(doneText);
-      state.onSaved?.();
-      paint();
-      return true;
-    }
-
-    state.bad = true;
-    state.notice = updatedCount > 0
-      ? `已同步 ${updatedCount} 项，但 ${Object.keys(failedChanges).length} 项保存失败：${failures.map(item => item.message).join("；")}`
-      : `保存失败：${failures.map(item => item.message).join("；")}`;
-    notifyToast(state.notice);
-    if (updatedCount > 0) state.onSaved?.();
-    paint();
-    return false;
   }
 
   function requestPresetApply(presetId) {
@@ -2696,6 +2700,38 @@ window.CompanionLayaControlCenter = (() => {
     }
   }
 
+  function computeScopeSignature(nextScope, nextHarassment) {
+    const product = window.CompanionProduct;
+    const target = product?.target?.() || null;
+    const role = product?.role?.() || null;
+    const selection = product?.selection?.() || null;
+    const prevScope = state.scopeKind;
+    const prevHarassment = state.harassmentApi;
+    state.scopeKind = nextScope;
+    state.harassmentApi = nextHarassment;
+    let endpoints;
+    try {
+      endpoints = resolveEndpoints();
+    } finally {
+      state.scopeKind = prevScope;
+      state.harassmentApi = prevHarassment;
+    }
+    return JSON.stringify([
+      nextScope || endpoints.scopeKind || "",
+      endpoints.concreteWindowSelected ? "1" : "0",
+      selection?.target_id || target?.target_id || "",
+      target?.group_id || "",
+      selection?.role_id || role?.role_id || "",
+      endpoints.modelRoute || "",
+      endpoints.replyRoleRoute || endpoints.replyRoute || "",
+      endpoints.replyWindowRoute || "",
+      endpoints.configRoute || "",
+      endpoints.stateRoute || "",
+      endpoints.harassmentRoute || "",
+      nextHarassment || "",
+    ]);
+  }
+
   function mount(node, options = {}) {
     if (!node) return;
     const sameNode = root === node;
@@ -2705,6 +2741,7 @@ window.CompanionLayaControlCenter = (() => {
       unmount();
       root = node;
       state = createInitialState(options);
+      state.scopeSignature = computeScopeSignature(nextScope, nextHarassment);
       root.addEventListener?.("click", onClick);
       root.addEventListener?.("input", onInput);
       root.addEventListener?.("change", onChange);
@@ -2727,11 +2764,23 @@ window.CompanionLayaControlCenter = (() => {
       void loadAll();
       return;
     }
-    const scopeChanged = state.scopeKind !== nextScope || state.harassmentApi !== nextHarassment;
+    const nextSignature = computeScopeSignature(nextScope, nextHarassment);
+    const scopeChanged = state.scopeSignature !== nextSignature
+      || state.scopeKind !== nextScope
+      || state.harassmentApi !== nextHarassment;
     state.scopeKind = nextScope;
     state.harassmentApi = nextHarassment;
+    state.scopeSignature = nextSignature;
     if (typeof options.onSaved === "function") state.onSaved = options.onSaved;
-    if (scopeChanged || (options.refreshOnReenter && !isDirty())) {
+    if (scopeChanged) {
+      state.snapshots = createInitialState(options).snapshots;
+      state.draft = {};
+      state.notice = "";
+      state.bad = false;
+      state.failedChanges = null;
+      state.failedSummary = "";
+      void loadAll({ preserveDraft: false });
+    } else if (options.refreshOnReenter && !isDirty()) {
       void loadAll({ preserveDraft: false });
     } else {
       paint();

@@ -151,8 +151,8 @@
 .laya-hub-auto-pill.is-parent_off{background:var(--t-warn-quiet);color:var(--t-warn-ink)}
 .laya-hub-auto-pill.is-off,.laya-hub-auto-pill.is-unknown{background:var(--t-surface-sunken);color:var(--t-text-faint)}
 
-/* 底部吸底未保存变更条：毛玻璃浮层 + 自动避让 3D 小屋画中画与收起头像浮标 */
-.laya-hub-dirty-bar{position:sticky;bottom:var(--sp-3);z-index:14;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));border-radius:var(--r-md);background:color-mix(in srgb,var(--t-surface-raised) 90%,transparent);backdrop-filter:blur(12px);box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-soft)}
+/* 底部吸底未保存变更条：毛玻璃浮层 + 统一层级阶梯 + 自动避让 3D 小屋画中画与收起头像浮标 */
+.laya-hub-dirty-bar{position:sticky;bottom:var(--sp-3);z-index:var(--z-sticky-savebar,20);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:1px solid color-mix(in srgb,var(--t-accent) 44%,var(--t-line-firm));border-radius:var(--r-md);background:color-mix(in srgb,var(--t-surface-raised) 90%,transparent);backdrop-filter:blur(12px);box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-soft)}
 .laya-hub-dirty-bar strong{color:var(--t-accent-ink);font-variant-numeric:tabular-nums}
 .laya-hub-dirty-actions{display:flex;align-items:center;gap:var(--sp-2)}
 

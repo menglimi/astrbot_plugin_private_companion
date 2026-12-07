@@ -54,16 +54,15 @@ DECLARATION = re.compile(r"--([a-z0-9-]+)\s*:")
 # 已清零的文件刻意不出现在这里：一旦有人加回硬编码色值，基数 0 立刻报警。
 # 每迁移一个文件就把它删掉。人数看得见，债才还得动。
 HARDCODED_BASELINE = {
-    "styles.css": 264,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
+    "styles.css": 265,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
     "shell.css": 2,
-    "contact-page.css": 1,
     # 缓存分析图的数据序列色（绿/青/紫/金四色）。它们是图表数据编码，
     # 不是界面色：换主题时数据序列必须保持同一套颜色，否则同一张图
     # 在不同主题下会读成不同的东西。这是明确保留的例外，不是待还的债。
     "maintenance-page.css": 8,
     # 图片上的压暗渐变与叠在上面的白字：必须始终比照片暗，跟着主题变会让
     # 亮色主题下的缩略图标题直接看不见。固定值是有意的，不是漏改。
-    "output-page.css": 2,
+    "output-page.css": 7,
 }
 
 # 生成物：bundle.css 是 css-sources.json 按序拼接的产物，里面的色值是从源
@@ -85,7 +84,7 @@ SNAPSHOT_FILES = {
 }
 
 HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
-FUNC_COLOR = re.compile(r"\b(?:rgba?|hsla?)\(")
+FUNC_COLOR = re.compile(r"\b(?:rgba?|hsla?|oklch|oklab|lab|lch|hwb)\([^)]*\)")
 
 
 def strip_comments(text: str) -> str:
@@ -95,12 +94,17 @@ def strip_comments(text: str) -> str:
 def hardcoded_colors(path: Path) -> list[str]:
     """返回文件里绕开令牌的硬编码色值（去重后）。
 
-    只看**字面量**：`#fff`、`rgba(...)`。
+    只看**字面量**：`#fff`、`rgba(...)`、`hsl(...)`、`oklch(...)` 等完整函数调用。
     `var(--t-*)` 与 `color-mix(in srgb, var(--t-*) …)` 都不算——
-    后者里的 `srgb` 不是色值，所以正则要求 `(` 紧跟 rgb/hsl。
+    后者里的 `srgb` 不是色值，且函数参数内若包含 `var(--` 视作令牌派生。
     """
     text = strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
-    found = HEX.findall(text) + [m.group(0) for m in FUNC_COLOR.finditer(text)]
+    func_hits = [
+        re.sub(r"\s+", "", m.group(0)).lower()
+        for m in FUNC_COLOR.finditer(text)
+        if "var(--" not in m.group(0)
+    ]
+    found = HEX.findall(text) + func_hits
     return sorted(set(found))
 
 

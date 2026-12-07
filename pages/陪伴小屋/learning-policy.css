@@ -173,7 +173,7 @@
   --lp-dock-right:var(--sp-4);
   position:fixed;
   left:calc(var(--lp-dock-left) + (100vw - var(--lp-dock-left) - var(--lp-dock-right)) / 2);
-  bottom:20px;z-index:12;transform:translateX(-50%);
+  bottom:var(--sp-5);z-index:var(--z-sticky-savebar,20);transform:translateX(-50%);
   width:min(560px,calc(100vw - var(--lp-dock-left) - var(--lp-dock-right)));
   max-width:560px;pointer-events:none;
 }

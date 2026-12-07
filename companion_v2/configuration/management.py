@@ -82,9 +82,9 @@ from ..device.configuration import (GROUP as PHONE_GROUP, OWNER as PHONE_OWNER,
 from ..library.configuration import (GROUP as LIBRARY_GROUP, OWNER as LIBRARY_OWNER,
     configuration_fields as library_fields)
 from ..references.configuration import (GROUP as REFERENCE_GROUP, OWNER as REFERENCE_OWNER,
-    configuration_fields as reference_fields)
+    configuration_fields as reference_fields, target_for as reference_target_for)
 from ..references.wardrobe import (GROUP as WARDROBE_GROUP, OWNER as WARDROBE_OWNER,
-    configuration_fields as wardrobe_fields)
+    configuration_fields as wardrobe_fields, target_for as wardrobe_target_for)
 from ..proactive.configuration import (GROUP as CONTACT_GROUP, WINDOW_QUOTA_FIELDS,
     configuration_fields as contact_fields)
 from ..conversation.content.authoring_service import (GROUP as AUTHORING_GROUP,
@@ -464,8 +464,9 @@ class PhoneManagement(GroupEditor):
 
     def _target(self):
         app = getattr(self, "app", None)
-        if app is not None and getattr(app, "phone_settings", None) is not None:
-            return app.phone_settings.target_for(self.context)
+        phone_settings = getattr(app, "phone_settings", None)
+        if phone_settings is not None:
+            return phone_settings.target_for(self.context)
         return phone_target_for(self.context)
 
     @staticmethod
@@ -1057,9 +1058,10 @@ class WardrobeManagement(GroupEditor):
 
     def _target(self):
         app = getattr(self, "app", None)
-        if app is not None and getattr(app, "wardrobe_settings", None) is not None:
-            return app.wardrobe_settings.target(self.context)
-        return super()._target()
+        wardrobe_settings = getattr(app, "wardrobe_settings", None)
+        if wardrobe_settings is not None:
+            return wardrobe_settings.target(self.context)
+        return wardrobe_target_for(self.context)
 
 
 class ReferenceManagement(GroupEditor):
@@ -1079,9 +1081,10 @@ class ReferenceManagement(GroupEditor):
 
     def _target(self):
         app = getattr(self, "app", None)
-        if app is not None and getattr(app, "reference_settings", None) is not None:
-            return app.reference_settings.target(self.context)
-        return super()._target()
+        reference_settings = getattr(app, "reference_settings", None)
+        if reference_settings is not None:
+            return reference_settings.target(self.context)
+        return reference_target_for(self.context)
 
 
 class ProactiveContactManagement(GroupEditor):

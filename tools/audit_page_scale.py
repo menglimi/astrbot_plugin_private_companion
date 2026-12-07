@@ -91,7 +91,11 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 双区系统提示词保护框与灵性对比沙盒全部使用尺度与主题语义令牌。
             "soul-sandbox-panel.css",
             # 可视化上下文编辑器全部使用尺度与主题语义令牌。
-            "context-editor-panel.css")
+            "context-editor-panel.css",
+            # 全部剩余样式表归入统一尺度令牌门禁（清零遗留未登记文件）。
+            "home-loading.css", "page-motion.css", "qzone-images.css",
+            "screen-observation.css", "theme-skins.css", "tokens-bridge.css",
+            "ui-field-align.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #
@@ -457,21 +461,19 @@ def main():
         if name != "tokens.css":
             failures.append("%s 重复声明尺度令牌（会静默覆盖 tokens.css）" % name)
 
-    print("\n【三之二】凡已使用字号令牌的页面都必须受判定")
-    # 自发现：新页面一旦用上 --fs-*，就该同时进入 MIGRATED，
-    # 否则它会绕过【一】的阈值检查——"新写的页不用管"正是尺度再次失控的入口。
-    # 令牌定义本身（tokens.css）与只提到名字的注释不算「使用」。
+    print("\n【三之二】凡页面源样式表都必须纳入尺度判定（堵死纯 px 绕过口子）")
+    # 严格登记：除 tokens.css 与仍在过渡期的 OTHERS 外，任何新增 .css 文件
+    # （哪怕完全不写 var(--fs-*)、通篇纯 px）都必须先进入 MIGRATED 并过零写死审计，
+    # 彻底堵死“新文件不引用令牌就能逃逸”的盲区。
     TOKEN_FILES = {"tokens.css"}
     for path in page_sources():
-        if path.name in MIGRATED or path.name in TOKEN_FILES:
+        if path.name in MIGRATED or path.name in TOKEN_FILES or path.name in OTHERS:
             continue
         judged.add(path.name)
-        text = re.sub(r"/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
-        if re.search(r"var\(--fs-", text):
-            failures.append("%s 使用了 --fs-* 但不在 MIGRATED 名单里" % path.name)
-            print("  ✗ %-22s 已用字号令牌，却未纳入阈值判定" % path.name)
-    if not any("不在 MIGRATED" in f for f in failures):
-        print("  ✓ 所有使用字号令牌的页面都已在判定名单内")
+        failures.append("%s 未纳入 MIGRATED 名单（禁止未受控新样式表绕过尺度门禁）" % path.name)
+        print("  ✗ %-22s 未登记在 MIGRATED 名单内" % path.name)
+    if not any("未纳入 MIGRATED" in f for f in failures):
+        print("  ✓ 全部页面源样式表均已纳入尺度判定名单")
 
     print("\n【三之三】尺度令牌的引用必须真有声明")
     # 这一类缺陷已经咬过两次，且两次都是**静默**的：

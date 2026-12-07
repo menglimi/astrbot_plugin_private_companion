@@ -35,7 +35,7 @@ def _extract_workspace_tokens(tokens_css):
     """
     clean = re.sub(r"/\*.*?\*/", "", tokens_css, flags=re.S)
     scale_prop = re.compile(
-        r"(--(?:sp-[0-9]+|r-(?:2xs|xs|sm|md|lg|xl|pill)|fs-[a-z]+|dur(?:-[a-z]+)?|"
+        r"(--(?:sp-[0-9]+|r-(?:2xs|xs|sm|md|lg|xl|pill)|fs-[a-z]+|dur(?:-[a-z]+)?|z-[a-z0-9-]+|"
         r"type-scale|density-scale|font-scale|motion|numeric-font|numeric-spacing)\s*:[^;{}]+)"
     )
     alias_prop = re.compile(r"(--(?:t-[a-z0-9-]+|scrim)\s*:[^;{}]+)")
@@ -150,7 +150,11 @@ def publish(*, check=False, preview=None):
     index_path = SOURCE / "index.html"
     index_text = index_path.read_text(encoding="utf-8-sig")
     index_text = re.sub(r"bundle\.css\?v=[^\"]+", f"bundle.css?v={bundle_hash}", index_text)
-    index_text = re.sub(r'(src|href)="([^"?#]+\.(?:js|css))\?v=[0-9a-f]{12}"', _sync_asset_version, index_text)
+    index_text = re.sub(
+        r'(src|href)="([^"?#:][^"?#]*\.(?:js|css))(?:\?v=[^"]*)?"',
+        _sync_asset_version,
+        index_text,
+    )
     projected["index.html"] = emit(index_path, index_text.encode("utf-8"))
     files["index.html"] = projected["index.html"]
     hashes = {name: hashlib.sha256(payload).hexdigest() for name, payload in sorted(files.items())}

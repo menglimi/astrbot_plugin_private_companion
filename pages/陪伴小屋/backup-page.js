@@ -378,12 +378,12 @@ window.CompanionBackupPage = (() => {
       </div>
       <div class="backup-snapshot-actions">
         ${deleting
-          ? `<button class="button small danger" data-backup-delete-confirm="${e(id)}"${deleteDisabled ? " disabled" : ""}>
+          ? `<button type="button" class="button small danger" data-backup-delete-confirm="${e(id)}"${deleteDisabled ? " disabled" : ""}>
                ${data.busy === "delete" ? "正在删除…" : "确认删除"}</button>
-             <button class="button small" data-backup-delete-abort${data.busy ? " disabled" : ""}>再想想</button>`
-          : `<button class="button small" data-backup-preview="${e(id)}"${data.busy || pendingSame ? " disabled" : ""}>
+             <button type="button" class="button small" data-backup-delete-abort${data.busy ? " disabled" : ""}>再想想</button>`
+          : `<button type="button" class="button small" data-backup-preview="${e(id)}"${data.busy || pendingSame ? " disabled" : ""}>
                ${busy ? "正在校验…" : "预览还原"}</button>
-             <button class="button small danger" data-backup-delete="${e(id)}"${deleteDisabled ? " disabled" : ""}${deleteBlocked ? ' title="请先完成或放弃待重启的还原请求"' : ""}>删除</button>`}
+             <button type="button" class="button small danger" data-backup-delete="${e(id)}"${deleteDisabled ? " disabled" : ""}${deleteBlocked ? ' title="请先完成或放弃待重启的还原请求"' : ""}>删除</button>`}
       </div>
     </li>`;
   }
@@ -435,12 +435,12 @@ window.CompanionBackupPage = (() => {
       <p class="backup-preview-warn">暂存还原时会生成当前数据的安全副本。</p>
       <div class="backup-preview-actions">
         ${confirming
-          ? `<button class="button small danger" data-backup-confirm ${data.busy === "restore" ? "disabled" : ""}>
+          ? `<button type="button" class="button small danger" data-backup-confirm ${data.busy === "restore" ? "disabled" : ""}>
                ${data.busy === "restore" ? "正在暂存…"
                  : (legacy ? "确认只还原主库" : "确认暂存还原")}</button>
-             <button class="button small" data-backup-cancel>再想想</button>`
-          : `<button class="button small danger" data-backup-stage>${legacy ? "暂存「仅主库」还原" : "暂存还原请求"}</button>
-             <button class="button small" data-backup-cancel>取消</button>`}
+             <button type="button" class="button small" data-backup-cancel>再想想</button>`
+          : `<button type="button" class="button small danger" data-backup-stage>${legacy ? "暂存「仅主库」还原" : "暂存还原请求"}</button>
+             <button type="button" class="button small" data-backup-cancel>取消</button>`}
       </div>
     </section>`;
   }
@@ -464,12 +464,12 @@ window.CompanionBackupPage = (() => {
     const actions = data.cancellable
       ? (confirming
         ? `<div class="backup-pending-actions">
-             <button class="button small danger" data-backup-cancel-confirm ${data.busy === "cancel" ? "disabled" : ""}>
+             <button type="button" class="button small danger" data-backup-cancel-confirm ${data.busy === "cancel" ? "disabled" : ""}>
                ${data.busy === "cancel" ? "正在放弃…" : "确认放弃这个还原请求"}</button>
-             <button class="button small" data-backup-cancel-abort>再想想</button>
+             <button type="button" class="button small" data-backup-cancel-abort>再想想</button>
            </div>`
         : `<div class="backup-pending-actions">
-             <button class="button small" data-backup-cancel-request>放弃这个还原请求</button>
+             <button type="button" class="button small" data-backup-cancel-request>放弃这个还原请求</button>
              <small>只清除等待队列并留一份当前数据的安全副本，不会删除任何快照。</small>
            </div>`)
       : "";
@@ -496,7 +496,7 @@ window.CompanionBackupPage = (() => {
       return `<section class="backup-unavailable">
         <p>${e(data.notice || "备份列表暂时读不出来。")}</p>
         <div class="backup-unavailable-actions">
-          <button class="button small" data-backup-retry>重新读取</button>
+          <button type="button" class="button small" data-backup-retry>重新读取</button>
         </div>
       </section>`;
     }
@@ -518,12 +518,12 @@ window.CompanionBackupPage = (() => {
               <small>${e(item.reason || "")}</small>
               ${id ? (confirming
                 ? `<span class="backup-problem-actions">
-                     <button class="button small danger" data-backup-quarantine-confirm="${e(id)}"
+                     <button type="button" class="button small danger" data-backup-quarantine-confirm="${e(id)}"
                        ${data.busy === "quarantine" ? "disabled" : ""}>
                        ${data.busy === "quarantine" ? "正在隔离…" : "确认隔离"}</button>
-                     <button class="button small" data-backup-quarantine-abort>再想想</button>
+                     <button type="button" class="button small" data-backup-quarantine-abort>再想想</button>
                    </span>`
-                : `<button class="button small" data-backup-quarantine="${e(id)}">隔离这一项</button>`) : ""}
+                : `<button type="button" class="button small" data-backup-quarantine="${e(id)}">隔离这一项</button>`) : ""}
             </li>`;
           }).join("")}</ul>
         </section>`
@@ -534,7 +534,7 @@ window.CompanionBackupPage = (() => {
       <label for="backupNote">备注（可选，最多 200 字）</label>
       <div class="backup-create-row">
         <input id="backupNote" type="text" maxlength="200" placeholder="例如：升级插件之前">
-        <button class="button small" data-backup-create ${data.busy === "create" ? "disabled" : ""}>
+        <button type="button" class="button small" data-backup-create ${data.busy === "create" ? "disabled" : ""}>
           ${data.busy === "create" ? "正在生成…" : "生成快照"}
         </button>
       </div>

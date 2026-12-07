@@ -1028,7 +1028,8 @@
   });
   $("refresh").addEventListener("click", () => load({personaId: sourceId}));
   $("back-self").addEventListener("click", () => {
-    window.parent?.postMessage?.({channel: "companion-workspace", kind: "navigate",
+    const sessionNonce = window.AstrBotPluginPage?.getSessionNonce?.();
+    window.parent?.postMessage?.({channel: "companion-workspace", ...(sessionNonce ? {sessionNonce} : {}), kind: "navigate",
       target: {tab: "selfProfile"}}, "*");
   });
   $("persona-search").addEventListener("input", () => {

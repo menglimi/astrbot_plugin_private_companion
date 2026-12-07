@@ -583,10 +583,10 @@ window.CompanionSemanticPage = (() => {
     else {
       html+='<div class="semantic-learning-toolbar"><form id="semanticSearch">';
       if(group)html+='<select name="kind" aria-label="素材类型"><option value="slang" '+(kind==="slang"?'selected':'')+'>群黑话</option><option value="reaction" '+(kind==="reaction"?'selected':'')+'>反应素材</option></select>';
-      html+='<input name="query" type="search" maxlength="2000" placeholder="检索语义条目" aria-label="检索语义条目"><button class="button" '+(busy?'disabled':'')+'>检索</button></form>'+
+      html+='<input name="query" type="search" maxlength="2000" placeholder="检索语义条目" aria-label="检索语义条目"><button type="submit" class="button" '+(busy?'disabled':'')+'>检索</button></form>'+
         '<label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?'disabled':'')+'></label>'+
         (kind==="reaction"?batchAnalyzeButton():"")+'</div>';
-      if(result)html+='<div class="semantic-results"><strong>检索结果</strong><span>'+(result.embedded||0)+'/'+(result.eligible||0)+' 已建索引</span>'+(result.items||[]).map((item,index)=>'<button data-semantic-open="'+escape(item.id)+'" data-semantic-kind="'+escape(item.kind||kind)+'">'+escape(item.payload.name||item.payload.term||'未命名条目 '+(index+1))+'</button>').join('')+'</div>';
+      if(result)html+='<div class="semantic-results"><strong>检索结果</strong><span>'+(result.embedded||0)+'/'+(result.eligible||0)+' 已建索引</span>'+(result.items||[]).map((item,index)=>'<button type="button" data-semantic-open="'+escape(item.id)+'" data-semantic-kind="'+escape(item.kind||kind)+'">'+escape(item.payload.name||item.payload.term||'未命名条目 '+(index+1))+'</button>').join('')+'</div>';
       const rows=(state.items||[]).map(item=>{
         const payload=item.payload||{},itemKind=item.kind||kind,slang=itemKind==="slang";
         const migrated=payload.collection_source==="legacy_migration"||Boolean(payload.legacy_source_id||payload.legacy_filename);
@@ -606,7 +606,7 @@ window.CompanionSemanticPage = (() => {
       if(window.CompanionAutoScroll){
         if(Object.values(after).some(Boolean)||state.items?.length)html+='<div class="semantic-autoscroll" data-semantic-autoscroll></div>';
       }else if(Object.values(after).some(Boolean)){
-        html+='<button class="button" data-semantic="more" '+(busy?'disabled':'')+'>加载更多</button>';
+        html+='<button type="button" class="button" data-semantic="more" '+(busy?'disabled':'')+'>加载更多</button>';
       }
     }
     html+='</section>';
@@ -702,9 +702,9 @@ window.CompanionSemanticPage = (() => {
     else if(kinds.length) {
       /* 表情 / 群词义两个切页：按 ARIA tabs 写全（tablist + tab + 一个 tabpanel），
          之前只给了 role="tab"，读屏器报「标签页」却找不到受控面板。 */
-      if(kinds.length>1)html+='<div class="semantic-toolbar"><div class="semantic-tabs" role="tablist"><button role="tab" id="semantic-tab-reaction" aria-controls="semantic-panel" aria-selected="'+(kind==="reaction")+'" data-semantic-kind="reaction">表情</button><button role="tab" id="semantic-tab-slang" aria-controls="semantic-panel" aria-selected="'+(kind==="slang")+'" data-semantic-kind="slang">群词义</button></div>';
+      if(kinds.length>1)html+='<div class="semantic-toolbar"><div class="semantic-tabs" role="tablist"><button type="button" role="tab" id="semantic-tab-reaction" aria-controls="semantic-panel" aria-selected="'+(kind==="reaction")+'" data-semantic-kind="reaction">表情</button><button type="button" role="tab" id="semantic-tab-slang" aria-controls="semantic-panel" aria-selected="'+(kind==="slang")+'" data-semantic-kind="slang">群词义</button></div>';
       else html+='<div class="semantic-toolbar"><span class="semantic-kind-label">'+(kind==="reaction"?"表情素材":"当前群词义")+'</span>';
-      if(catalogReady())html+='<form id="semanticSearch"><input name="query" type="search" maxlength="2000" placeholder="检索'+(kind==="reaction"?"表情":"群词义")+'" aria-label="检索素材"><button class="button" '+(busy?"disabled":"")+'>检索</button></form>';
+      if(catalogReady())html+='<form id="semanticSearch"><input name="query" type="search" maxlength="2000" placeholder="检索'+(kind==="reaction"?"表情":"群词义")+'" aria-label="检索素材"><button type="submit" class="button" '+(busy?"disabled":"")+'>检索</button></form>';
       html+='</div>';
       html+=`<div id="semantic-panel" role="tabpanel"${kinds.length>1?` aria-labelledby="semantic-tab-${kind}"`:""}>`;
       if(!catalogReady())html+='<p class="memory-notice">当前群会话尚无可验证的成员输入；收到群消息后即可管理。</p>';
@@ -735,7 +735,7 @@ window.CompanionSemanticPage = (() => {
             +'</div></div>';
         }
       }
-      if(result)html+='<div class="semantic-results"><strong>检索结果 · '+(result.mode==="hybrid"?"语义与关键词":"关键词")+'</strong><span>'+(result.embedded||0)+'/'+(result.eligible||0)+' 已建索引'+(result.fallback_reason?" · 模型暂不可用":"")+'</span>'+(result.items||[]).map((item,index)=>'<button data-semantic-open="'+escape(item.id)+'">'+escape(item.payload.name||item.payload.term||'未命名素材 '+(index+1))+' · '+Number(item.score).toFixed(2)+'</button>').join("")+'</div>';
+      if(result)html+='<div class="semantic-results"><strong>检索结果 · '+(result.mode==="hybrid"?"语义与关键词":"关键词")+'</strong><span>'+(result.embedded||0)+'/'+(result.eligible||0)+' 已建索引'+(result.fallback_reason?" · 模型暂不可用":"")+'</span>'+(result.items||[]).map((item,index)=>'<button type="button" data-semantic-open="'+escape(item.id)+'">'+escape(item.payload.name||item.payload.term||'未命名素材 '+(index+1))+' · '+Number(item.score).toFixed(2)+'</button>').join("")+'</div>';
       html+='<div class="semantic-list">'+(state.items||[]).map(item=>{const payload=item.payload||{};const migrated=payload.collection_source==="legacy_migration"||Boolean(payload.legacy_source_id||payload.legacy_filename);const source={private_capture:"私聊自动收录",group_capture:"群聊自动收录",legacy_migration:"V1 表情迁移"}[payload.collection_source]||(migrated?"V1 表情迁移":"手动收录");
         const analysisCode=migrated&&(!payload.analysis||payload.analysis==="pending")
           ?(payload.manual_fields?.length?"legacy_imported":"legacy_pending"):payload.analysis;
@@ -772,7 +772,7 @@ window.CompanionSemanticPage = (() => {
       if(window.CompanionAutoScroll){
         if(state.next_after||state.items?.length)html+='<div class="semantic-autoscroll" data-semantic-autoscroll></div>';
       }else if(state.next_after){
-        html+='<button class="button" data-semantic="more" '+(busy?'disabled':'')+'>加载更多</button>';
+        html+='<button type="button" class="button" data-semantic="more" '+(busy?'disabled':'')+'>加载更多</button>';
       }
       }
       html+='</div>';

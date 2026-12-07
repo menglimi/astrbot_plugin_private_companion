@@ -1510,7 +1510,7 @@
 .maint-prompt-field > span small { color: var(--t-text-faint); font-size:var(--fs-micro); font-weight: 500; white-space:nowrap; }
 .maint-prompt-field textarea { width: 100%; min-height: 320px; resize: vertical; padding:var(--sp-3); border: 1px solid var(--t-line-firm); border-radius:var(--r-xs); outline: 0; color: var(--t-text-strong); background: var(--t-surface-raised); font: inherit; font-size:var(--fs-tiny); line-height: 1.75; }
 .maint-prompt-field textarea:focus { border-color: var(--t-accent); box-shadow: 0 0 0 2px var(--t-accent-quiet); }
-.maint-prompt-editor-foot { position:sticky; bottom:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); margin-top:var(--sp-1); padding:var(--sp-2) 0; border-top:1px solid var(--t-line); background:var(--t-surface); }
+.maint-prompt-editor-foot { position:sticky; bottom:0; z-index:var(--z-sticky-savebar,20); display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); margin-top:var(--sp-1); padding:var(--sp-2) 0; border-top:1px solid var(--t-line); background:var(--t-surface); }
 .maint-prompt-status { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); min-width:0; color:var(--t-text-faint); font-size:var(--fs-micro); line-height:1.5; }
 .maint-prompt-status b { color:var(--t-text-soft); font-size:var(--fs-micro); font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
 .maint-prompt-status[data-state="dirty"] { color: var(--t-accent-ink); }
