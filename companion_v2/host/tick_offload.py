@@ -46,7 +46,7 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import CAPACITY_REFUSALS
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.foundation.worker_reaping import reap_done_workers
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
@@ -1271,7 +1271,9 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             now = sm.tasks.now()
             if sm._preflight_checks.get(row["context_key"], now) > now:
                 continue
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            context = sm._restore_schedule_context(row)
+            if context is None:
+                continue
             active_binding = sm._current_role_binding(context)
             if active_binding is None:
                 if in_boot_grace:
@@ -1294,7 +1296,9 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                 row = sm._read_scheduled_cycle(context)
                 if row is None:
                     continue
-                context = TaskContext.restore(json.loads(row["context_json"]))
+                context = sm._restore_schedule_context(row)
+                if context is None:
+                    continue
                 if context.key not in sm.bindings:
                     sm._record_preflight(
                         row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
@@ -1378,6 +1382,8 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     return None, False
                 return (context, instruction, row, claim, review), False
             except TaskError as error:
+                if is_supervisor_fencing_error(error):
+                    raise
                 sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
                 continue
         if len(rows) < 16:

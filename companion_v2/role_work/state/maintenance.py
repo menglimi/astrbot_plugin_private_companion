@@ -9,6 +9,7 @@ from logging import getLogger
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
 
 from companion_v2.system_prompts.background_rules import (
     STATE_CYCLE_GUIDANCE, STATE_EVIDENCE, STATE_EXPRESSION_GUIDANCE, STATE_MAINTENANCE_GUIDANCE,
@@ -83,6 +84,7 @@ KIND = "role.state.maintain"
 # only slow step was cut at one minute, and the operator's configured value had no
 # relation to the time the round could actually spend.
 STATE_BUDGET_SECONDS = 180
+STATE_WORKER_TIMEOUT_SECONDS = STATE_BUDGET_SECONDS + 30
 STATE_MARGIN_SECONDS = 30
 STATE_PROVIDER_TIMEOUT_SECONDS = STATE_BUDGET_SECONDS - STATE_MARGIN_SECONDS
 PREFLIGHT_RETRY_SECONDS = 30
@@ -630,6 +632,16 @@ class StateMaintenance:
                             and self._can_anchor_schedule(binding[0])), None)
         return replacement or exact
 
+    def _restore_schedule_context(self, row):
+        try:
+            return TaskContext.restore(json.loads(row["context_json"]))
+        except (IndexError, KeyError, TypeError, ValueError) as error:
+            if is_supervisor_fencing_error(error):
+                raise
+            self._record_preflight(row, None, state="blocked", code="state_schedule_context_invalid",
+                                   stage="row_restore")
+            return None
+
     def _is_schedule_anchor(self, context):
         row = self.runtime.read_one("SELECT context_json FROM role_state_schedules WHERE context_key = ?",
                                     (role_schedule_key(context),))
@@ -721,9 +733,11 @@ class StateMaintenance:
         encoded = encode(values)
         row = self.runtime.read_one("SELECT * FROM role_state_schedules WHERE context_key = ?", (schedule_key,))
         legacy = self.runtime.read_all("""SELECT * FROM role_state_schedules
-            WHERE json_extract(context_json, '$.role_binding.scope.installation_id') = ?
-              AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
-              AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+            WHERE CASE WHEN json_valid(context_json) THEN
+                    json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                    AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                    AND json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                END
               AND context_key != ? ORDER BY next_at, context_key""",
             (context.scope.installation_id, context.scope.bot_id,
              context.role_binding.role.subject_id, schedule_key))
@@ -1272,11 +1286,20 @@ class StateMaintenance:
         if periodic:
             # Advance next_at before dispatch so restart doesn't repeat an unknown request.
             request_id = "state-period-" + digest([context.key, row["revision"], row["next_at"]])
-            operation = self.run(context, instruction, request_id, manual=is_manual)
         else:
             request_id = "state-review-" + digest([row["context_key"], review["revision"], retry_at])
-            operation = self.run(context, instruction, request_id, review_revision=review["revision"], manual=is_manual)
-        worker = asyncio.create_task(operation)
+
+        async def run_with_deadline():
+            try:
+                return await asyncio.wait_for(
+                    self.run(context, instruction, request_id,
+                             review_revision=None if periodic else review["revision"], manual=is_manual),
+                    timeout=STATE_WORKER_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError as error:
+                raise TaskError("state_worker_timeout", "state maintenance exceeded its worker deadline") from error
+
+        worker = asyncio.create_task(run_with_deadline())
         self.workers[context.key] = worker
         self.worker_schedules[context.key] = (row["context_key"], row["revision"], periodic)
         worker.add_done_callback(lambda done: self.app.notify())
@@ -2359,27 +2382,35 @@ class StateMaintenance:
         pending = self.__dict__.setdefault("_pending_reaped", [])
         updates = list(pending)
         pending.clear()
-        for key, worker in tuple(self.workers.items()):
-            if not worker.done():
-                continue
-            del self.workers[key]
+        def record(key, result, *, failed):
             schedule_ref = self.worker_schedules.pop(key, None)
             if isinstance(schedule_ref, tuple) and len(schedule_ref) >= 2:
                 schedule_key, expected_revision = schedule_ref[0], schedule_ref[1]
             else:
                 schedule_key, expected_revision = schedule_ref, None
-            if worker.cancelled():
-                continue
-            error = worker.exception()
-            result = ({"state": "failed", "code": getattr(error, "code", "state_worker_failed"),
-                       "retryable": True} if error else worker.result())
-            failed = error is not None or (isinstance(result, dict) and result.get("state") == "failed")
             if failed and isinstance(result, dict):
                 result = {**result, "retryable": True}
             self.results[key] = result
             if schedule_key is not None:
                 periodic = not isinstance(schedule_ref, tuple) or len(schedule_ref) < 3 or schedule_ref[2]
                 updates.append((schedule_key, encode(self.results[key]), failed and periodic, expected_revision))
+
+        def on_result(key, _, result):
+            record(key, result, failed=isinstance(result, dict) and result.get("state") == "failed")
+
+        def on_error(key, _, error):
+            record(key, {"state": "failed", "code": getattr(error, "code", "state_worker_failed")}, failed=True)
+
+        try:
+            reap_done_workers(self.workers, on_result=on_result, on_error=on_error, log=logger,
+                              label="state_maintenance")
+        except BaseException:
+            self.requeue_reaped_workers(updates)
+            raise
+        finally:
+            for key in tuple(self.worker_schedules):
+                if key not in self.workers:
+                    self.worker_schedules.pop(key, None)
         return tuple(updates)
 
     def requeue_reaped_workers(self, updates):
@@ -2550,7 +2581,9 @@ class StateMaintenance:
                         continue
             if self._preflight_checks.get(row["context_key"], now) > now:
                 continue
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            context = self._restore_schedule_context(row)
+            if context is None:
+                continue
             active_binding = self._current_role_binding(context)
             if active_binding is None:
                 self._record_preflight(row, context, state="waiting", code="state_role_context_unavailable",
@@ -2565,7 +2598,9 @@ class StateMaintenance:
                 row = self._read_scheduled_cycle(context)
                 if row is None:
                     continue
-                context = TaskContext.restore(json.loads(row["context_json"]))
+                context = self._restore_schedule_context(row)
+                if context is None:
+                    continue
                 if context.key not in self.bindings:
                     self._record_preflight(row, context, state="waiting", code="state_role_context_unavailable",
                                            stage="binding")
@@ -2631,6 +2666,8 @@ class StateMaintenance:
                 self._launch_cycle(context, instruction, row, claim, review)
                 return
             except TaskError as error:
+                if is_supervisor_fencing_error(error):
+                    raise
                 self._record_preflight(row, context, state="blocked", code=error.code, stage=stage, error=error)
                 continue
         if len(rows) < 16:
