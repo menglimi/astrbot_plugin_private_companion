@@ -21,6 +21,18 @@ _SCHEMA_KEY = "astrbot_core_reply_observations.v1"
 _OBSERVED_CATALOG_WATERMARK_KEY = "observed_model_catalog.watermark.v1"
 _CATALOG_BACKFILL_BATCH_SIZE = 500
 
+DECLARED_PREPARATION_STAGES: frozenset[str] = frozenset({
+    "context_build",
+    "request_authorization",
+    "prompt_injection",
+    "tool_injection",
+    "passive_cadence",
+    "group_turn_notes",
+    "send_tool_injection",
+    "perception_injection",
+    "telemetry_capture",
+})
+
 
 def role_key(context):
     scope = context.scope
@@ -50,9 +62,13 @@ def _validate_record(record):
         "request_hook_signature", "signature_scope", "agent_started_at", "preparation_steps", "materials", "offered_tools"}:
         raise ValueError("core telemetry records contain only declared metadata")
     for step in record.get("preparation_steps", []):
-        if (type(step) is not dict or set(step) - {"name", "state", "started_at", "finished_at", "elapsed_ms"}
-                or step.get("name") not in {"context_build", "request_authorization", "prompt_injection", "tool_injection", "passive_cadence", "send_tool_injection", "perception_injection", "telemetry_capture"}
-                or step.get("state") not in {"returned", "failed"}
+        if type(step) is not dict or set(step) - {"name", "state", "started_at", "finished_at", "elapsed_ms"}:
+            raise ValueError("core preparation contains only declared stages and timings")
+        stage_name = step.get("name")
+        if not isinstance(stage_name, str) or stage_name not in DECLARED_PREPARATION_STAGES:
+            stage_label = stage_name[:64] if isinstance(stage_name, str) else type(stage_name).__name__
+            raise ValueError(f"core preparation contains undeclared stage: {stage_label!r}")
+        if (step.get("state") not in {"returned", "failed"}
                 or step.get("elapsed_ms") is not None and (type(step["elapsed_ms"]) is not int or step["elapsed_ms"] < 0)):
             raise ValueError("core preparation contains only declared stages and timings")
     for material in record.get("materials", []):

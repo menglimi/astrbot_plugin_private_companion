@@ -222,15 +222,25 @@ class ContactRhythm:
                    AND json_extract(d.request_json, '$.source_ref') = c.contact_id) AS delivered_at
             FROM proactive_contacts c
             WHERE c.origin_key = ? ORDER BY c.created_at DESC, c.contact_id DESC LIMIT 1""", (context.key,))
+        return self._contact_history(row)
+
+    @staticmethod
+    def _contact_history(row):
+        """Read stored contact metadata with timestamps safe for timeline comparisons."""
         if row is None:
             return None
         try:
-            purpose = json.loads(row["record_json"]).get("purpose")
+            record = json.loads(row["record_json"])
+            created_at = datetime.fromisoformat(row["created_at"])
+            delivered_at = (datetime.fromisoformat(row["delivered_at"])
+                            if row["delivered_at"] is not None else None)
         except (TypeError, ValueError):
             return None
-        delivered_at = (datetime.fromisoformat(row["delivered_at"])
-                        if row["delivered_at"] else None)
-        return {"contact_id": row["contact_id"], "created_at": datetime.fromisoformat(row["created_at"]),
+        if (not isinstance(record, dict) or created_at.tzinfo is None
+                or (delivered_at is not None and delivered_at.tzinfo is None)):
+            return None
+        purpose = record.get("purpose")
+        return {"contact_id": row["contact_id"], "created_at": created_at,
                 "delivered_at": delivered_at,
                 "purpose": purpose if isinstance(purpose, str) else ""}
 
@@ -287,20 +297,14 @@ class ContactRhythm:
                    AND json_extract(d.request_json, '$.source_ref') = c.contact_id) AS delivered_at
             FROM proactive_contacts c
             WHERE c.contact_id = ? AND c.origin_key = ?""", (marker["origin_contact_id"], context.key))
-        if row is None:
+        contact = self._contact_history(row)
+        if (contact is None or contact["purpose"] not in BURST_ORIGIN_PURPOSES
+                or contact["delivered_at"] is None):
             return False
-        try:
-            purpose = json.loads(row["record_json"]).get("purpose")
-        except (TypeError, ValueError):
-            return False
-        if purpose not in BURST_ORIGIN_PURPOSES:
-            return False
-        if row["delivered_at"] is None:
-            return False
-        gap = self.burst_gap(context, preferences, row["contact_id"])
+        gap = self.burst_gap(context, preferences, contact["contact_id"])
         if gap != marker["gap_seconds"]:
             return False
-        opened = datetime.fromisoformat(row["delivered_at"]) + timedelta(seconds=gap)
+        opened = contact["delivered_at"] + timedelta(seconds=gap)
         expires = opened + min(timedelta(seconds=gap), SLOT_WINDOW)
         return (stamp(opened) == marker["opened_at"]
                 and stamp(expires) == marker["expires_at"] and opened <= at < expires)
