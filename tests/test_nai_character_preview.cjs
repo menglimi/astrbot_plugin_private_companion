@@ -19,7 +19,14 @@ async function renderCaptureDetail(detailPayload) {
   const single = new Map([
     ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
     ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
-    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    ["[data-output-preview-image]", {
+      hidden: true,
+      src: "",
+      alt: "",
+      addEventListener() {},
+      removeEventListener() {},
+      removeAttribute() {},
+    }],
     [".output-image-frame", {dataset: {}}],
     [".output-image-status span", {textContent: ""}],
     ["[data-output-native-selector]", {innerHTML: ""}],
