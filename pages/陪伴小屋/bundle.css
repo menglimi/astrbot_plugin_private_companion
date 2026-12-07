@@ -5830,6 +5830,33 @@ body.state-connected{min-width:320px}
 @container state-annual (max-width:560px){.state-annual-months{grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--sp-1)}}
 @media(max-width:650px){.state-annual-row input[type=text]{flex:1 1 100%}.state-annual-months{grid-template-columns:repeat(6,minmax(0,1fr));gap:2px}.state-annual-months small{display:none}.state-annual-months b{font-size:var(--fs-micro)}}
 @container state-annual (max-width:340px){.state-annual-months{grid-template-columns:repeat(4,minmax(0,1fr));gap:2px}.state-annual-months small{display:none}}
+.state-weekly{display:grid;gap:var(--sp-3);margin-top:var(--sp-3);min-width:0;container-type:inline-size;container-name:state-weekly}
+.state-weekly .state-annual-remove.is-year{width:auto;height:auto;min-height:34px;padding:var(--sp-1) var(--sp-3);white-space:nowrap;font-size:var(--fs-micro);font-weight:600}
+.state-weekly-term{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2) var(--sp-3);align-items:end}
+.state-weekly-term>label{display:grid;gap:var(--sp-1);color:var(--t-text-soft);font-size:var(--fs-micro);font-weight:600}
+.state-weekly-term input[type=date]{min-height:38px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-text-invert);color:var(--t-text);font:inherit;font-size:var(--fs-tiny)}
+.state-weekly-holiday-toggle{grid-column:1/-1;display:inline-flex!important;align-items:center;gap:var(--sp-2);font-weight:500!important}
+.state-weekly-days{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:var(--sp-1)}
+.state-weekly-day-tab{display:grid;justify-items:center;gap:2px;padding:var(--sp-2) var(--sp-1);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft);font:inherit;cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,color var(--dur-fast) ease}
+.state-weekly-day-tab span{font-size:var(--fs-micro);font-weight:650}
+.state-weekly-day-tab small{font-size:11px;color:var(--t-text-faint);font-variant-numeric:tabular-nums}
+.state-weekly-day-tab.has-items{border-color:var(--t-line-firm);color:var(--t-text-strong)}
+.state-weekly-day-tab.is-active{border-color:var(--state-tone-ink,var(--t-ok-ink));background:var(--state-tone-bg,var(--t-ok-quiet));color:var(--state-tone-ink,var(--t-ok-ink))}
+.state-weekly-day-tab.is-active small{color:var(--state-tone-ink,var(--t-ok-ink))}
+.state-weekly-entries{display:grid;gap:var(--sp-2)}
+.state-weekly-entry{display:grid;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft)}
+.state-weekly-entry-main,.state-weekly-entry-meta{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2)}
+.state-weekly-entry input,.state-weekly-entry select{min-width:0;min-height:34px;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line-firm);border-radius:var(--r-xs);background:var(--t-text-invert);color:var(--t-text);font:inherit;font-size:var(--fs-tiny)}
+.state-weekly-entry-main>input[type=text]{flex:1 1 160px}
+.state-weekly-entry-meta>input[type=text]{flex:1 1 120px}
+.state-weekly-weeks{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-micro);color:var(--t-text-soft)}
+.state-weekly-weeks input[type=number]{width:78px;text-align:center}
+.state-weekly-sub{padding-top:var(--sp-2);border-top:1px solid var(--t-line)}
+.state-weekly-sub>summary{width:max-content;max-width:100%;color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650;cursor:pointer}
+.state-weekly-override{display:grid;gap:var(--sp-2);padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft)}
+.state-weekly-override-entries{display:grid;gap:var(--sp-2);padding-left:var(--sp-3);border-left:2px solid var(--t-line-firm)}
+@container state-weekly (max-width:480px){.state-weekly-term{grid-template-columns:minmax(0,1fr)}.state-weekly-days{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:650px){.state-weekly-term{grid-template-columns:minmax(0,1fr)}.state-weekly-days{grid-template-columns:repeat(4,minmax(0,1fr))}}
 .state-planning-note{margin:var(--sp-2) 0 0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.55}
 .state-planning-panel .state-edit-help{color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.6}
 .state-planning-callout{margin:var(--sp-3) 0 0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-left:3px solid var(--t-accent);border-radius:var(--r-xs);background:var(--t-surface-soft);color:var(--t-text-soft)!important;font-size:var(--fs-micro)!important;line-height:1.55!important}

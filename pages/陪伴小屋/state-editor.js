@@ -41,6 +41,7 @@ window.CompanionStateEditor = (() => {
     state_view_stale:"角色或权限已变化，请读取当前版本后核对。",calendar_closed:"日程已取消或不存在。",
     planning_weather_location_required:"请先在本页填写角色天气地点，再启用天气感知。",
     planning_annual_calendars_invalid:"请核对年度日历的数据格式、日期范围与年份。",
+    planning_weekly_schedule_invalid:"请核对周期课表的数据格式、时间范围、单双周与冲突时段。",
     calendar_presence_target_invalid:"只有角色计划可以设置公开短状态。",calendar_presence_invalid:"请只填写日程公开文案。",
     calendar_text_invalid:"公开文案最多 8 个字，可留空。",core_access_required:"当前账号没有修改权限。",
     authorization_denied:"当前授权不足，请刷新核对。",dashboard_identity_required:"请重新登录 AstrBot 管理界面。",
@@ -160,6 +161,7 @@ window.CompanionStateEditor = (() => {
         }
         const defaultFor=key=>key==="presence_priority"?"custom_first"
           :key==="planning_density"?"sparse"
+          :key==="planning_weekly_schedule"?""
           :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
           :key==="reply_cycle_hint_mode"?"default"
           :key==="background_gate_engine"?"auto_jev"
@@ -223,6 +225,37 @@ window.CompanionStateEditor = (() => {
       if(annualToken&&draft.kind==="planning"&&Object.hasOwn(draft.values,"planning_annual_calendars")) {
         draft.values.planning_annual_calendars=maintenance.applyAnnualInput(draft.values.planning_annual_calendars,annualToken,event.target.value);
         emit();
+        return;
+      }
+      const weeklyToken=event.target.dataset?.stateWeekly;
+      if(weeklyToken&&draft.kind==="planning"&&Object.hasOwn(draft.values,"planning_weekly_schedule")) {
+        const nextVal=maintenance.applyWeeklyInput(draft.values.planning_weekly_schedule,weeklyToken,event.target.value,event.target.checked);
+        draft.values.planning_weekly_schedule=nextVal;
+        const structural=event.target.tagName==="SELECT"&&(weeklyToken.endsWith(".slot")||weeklyToken.endsWith(".action"));
+        if(structural) {
+          emit();
+        } else {
+          const formEl=event.target.closest?.("form");
+          const rawArea=formEl?.querySelector?.('[data-state-field="planning_weekly_schedule"]');
+          if(rawArea)rawArea.value=nextVal;
+          const problem=maintenance.weeklyScheduleProblem?.(nextVal)||"";
+          const box=formEl?.querySelector?.(".state-weekly");
+          if(box) {
+            let alertEl=box.querySelector(".state-annual-problem");
+            if(problem) {
+              if(!alertEl) {
+                alertEl=document.createElement("p");
+                alertEl.className="state-annual-problem";
+                alertEl.setAttribute("role","alert");
+                box.querySelector(".state-annual-head")?.insertAdjacentElement("afterend",alertEl);
+              }
+              alertEl.textContent=problem;
+            } else if(alertEl) {
+              alertEl.remove();
+            }
+          }
+          syncDraftControls(formEl);
+        }
         return;
       }
       if(!event.target.matches("[data-state-field]"))return;
@@ -323,7 +356,7 @@ window.CompanionStateEditor = (() => {
           values:{...base,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},stale:false};
       } else if(configKinds.has(previous.kind)) {
         const names=editableFields(previous.kind),touched=names.filter(key=>String(previous.values[key])!==String(previous.base[key]));
-        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first"):fresh.settings[key]]));
+        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first"):key==="planning_weekly_schedule"?(fresh.settings?.[key]??""):fresh.settings[key]]));
         const weatherLocationChanged=previous.kind==="weather"&&JSON.stringify(previous.weatherLocationParts)
           !==JSON.stringify(maintenance.weatherLocationParts(previous.base.planning_weather_location));
         draft={kind:previous.kind,base,token:previous.kind==="settings"&&windowSelected()?fresh.edit_token:fresh.role_edit_token,
@@ -362,6 +395,16 @@ window.CompanionStateEditor = (() => {
         draft.values.planning_annual_calendars=maintenance.annualAction(draft.values.planning_annual_calendars,
           annualActionBtn.dataset.stateAnnualAction,{index:annualActionBtn.dataset.stateAnnualIndex,
             group:annualActionBtn.dataset.stateAnnualGroup,row:annualActionBtn.dataset.stateAnnualRow});
+        emit();
+        return true;
+      }
+      const weeklyActionBtn=event.target.closest("[data-state-weekly-action]");
+      if(weeklyActionBtn) {
+        if(!draft||busy||pending)return true;
+        if(draft.kind!=="planning"||!Object.hasOwn(draft.values,"planning_weekly_schedule"))return true;
+        draft.values.planning_weekly_schedule=maintenance.weeklyAction(draft.values.planning_weekly_schedule,
+          weeklyActionBtn.dataset.stateWeeklyAction,{index:weeklyActionBtn.dataset.stateWeeklyIndex,
+            day:weeklyActionBtn.dataset.stateWeeklyDay,row:weeklyActionBtn.dataset.stateWeeklyRow});
         emit();
         return true;
       }

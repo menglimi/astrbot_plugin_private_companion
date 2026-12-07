@@ -68,6 +68,8 @@ window.CompanionStateMaintenance = (() => {
        这里只在「高级」折叠里作为原始数据出口。placeholder 因此不再是 JSON。*/
     planning_annual_calendars:{label:"年度日历与调休",type:"textarea",maxLength:16384,
       placeholder:"留空即使用默认日历。"},
+    planning_weekly_schedule:{label:"周期课表与固定排班",type:"textarea",maxLength:32768,
+      placeholder:"留空即不启用固定周课表。"},
     planning_weather_enabled:{label:"启用角色天气感知",type:"boolean"},
     planning_weather_location:{label:"角色天气地点",type:"weather-location",maxLength:512},
     planning_weather_max_age_minutes:{label:"天气信息最长沿用（分钟）",type:"number",min:5,max:120},
@@ -128,7 +130,7 @@ window.CompanionStateMaintenance = (() => {
     hunger:["hunger_enabled","hunger_expression_prompt"],
     weather:["planning_weather_enabled","planning_weather_location","planning_weather_max_age_minutes"],
     datetime:["planning_timezone"],
-    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_prompt"],
+    planning:["calendar_enabled","schedule_simulation_mode","planning_enabled","planning_density","planning_outfit_prompt_enabled","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items","planning_annual_calendars","planning_weekly_schedule","planning_prompt"],
     cycle:["cycle_enabled","cycle_mode","cycle_timezone","cycle_initialization","cycle_variation_enabled","cycle_discomfort_enabled",
       ...Object.keys(phases).map(key=>"cycle_"+key+"_days"),"cycle_expression_prompt","cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types",
       ...Object.keys(phases).flatMap(key=>["cycle_"+key+"_energy","cycle_"+key+"_prompt","cycle_"+key+"_mood"]),
@@ -368,9 +370,285 @@ window.CompanionStateMaintenance = (() => {
     return model.calendars.length>=1&&model.calendars.length<=ANNUAL_YEARS_MAX
       &&new Set(model.calendars.map(row=>row.year)).size===model.calendars.length;
   }
+  /* 周期课表与固定排班：与 companion_v2/agenda/weekly_schedule.py 的
+     companion.weekly-schedule.v1 契约完全对齐，前端提供可视化表单与逐日覆盖，
+     并在「高级 · 原始数据」里保持双向 JSON 同步。*/
+  const WEEKLY_SCHEMA="companion.weekly-schedule.v1";
+  const WEEKLY_BYTES_MAX=32768;
+  const WEEKLY_SLOTS_MAX=32;
+  const WEEKLY_ENTRIES_MAX=128;
+  const WEEKLY_OVERRIDES_MAX=64;
+  const WEEKLY_OVERRIDE_ENTRIES_MAX=32;
+  const WEEKLY_DAYS=[
+    {id:1,short:"周一"},{id:2,short:"周二"},{id:3,short:"周三"},
+    {id:4,short:"周四"},{id:5,short:"周五"},{id:6,short:"周六"},{id:7,short:"周日"}
+  ];
+  const WEEKLY_PARITIES={all:"每周",odd:"单周",even:"双周"};
+  const WEEKLY_INTERRUPTIBILITIES={busy:"专注（上课/值班）",free:"空闲（可随时聊）"};
+  const WEEKLY_OVERRIDE_ACTIONS={cancel:"停课/取消当日固定安排",replace:"替换为指定安排"};
+  let selectedWeeklyDay=1;
+  const weeklyText=value=>String(value??"").trim();
+  const clockMinutes=value=>{
+    if(!isClock(value))return null;
+    const [h,m]=value.split(":").map(Number);
+    return h*60+m;
+  };
+  function emptyWeeklySchedule() {
+    return {term_start:"",term_end:"",skip_holidays:true,slots:[],entries:[],overrides:[]};
+  }
+  function weeklySchedule(value) {
+    const text=weeklyText(value);
+    if(!text)return null;
+    let raw;
+    try {raw=JSON.parse(text);} catch {return null;}
+    if(!raw||typeof raw!=="object"||Array.isArray(raw)||raw.schema!==WEEKLY_SCHEMA)return null;
+    const slots=[];
+    if(raw.slots&&typeof raw.slots==="object"&&!Array.isArray(raw.slots)) {
+      for(const [key,spec] of Object.entries(raw.slots)) {
+        if(!spec||typeof spec!=="object"||Array.isArray(spec))return null;
+        slots.push({key:String(key),start:String(spec.start??""),end:String(spec.end??"")});
+      }
+    } else if(raw.slots!==undefined)return null;
+    if(raw.entries!==undefined&&!Array.isArray(raw.entries))return null;
+    const entries=(raw.entries||[]).map(item=>{
+      if(!item||typeof item!=="object"||Array.isArray(item))return null;
+      const weeks=Array.isArray(item.weeks)&&item.weeks.length===2?item.weeks:[null,null];
+      return {
+        weekday:Number.isInteger(item.weekday)?item.weekday:1,
+        slot:typeof item.slot==="string"?item.slot:"",
+        start:typeof item.start==="string"?item.start:"",
+        end:typeof item.end==="string"?item.end:"",
+        title:String(item.title??""),
+        location:String(item.location??""),
+        detail:String(item.detail??""),
+        presence:String(item.presence??""),
+        interruptibility:typeof item.interruptibility==="string"?item.interruptibility:"busy",
+        parity:typeof item.parity==="string"?item.parity:"all",
+        week_start:weeks[0]==null?"":String(weeks[0]),
+        week_end:weeks[1]==null?"":String(weeks[1]),
+      };
+    });
+    if(entries.includes(null))return null;
+    const overrides=[];
+    if(raw.overrides&&typeof raw.overrides==="object"&&!Array.isArray(raw.overrides)) {
+      for(const [day,spec] of Object.entries(raw.overrides)) {
+        if(!spec||typeof spec!=="object"||Array.isArray(spec))return null;
+        const list=Array.isArray(spec.entries)?spec.entries.map(item=>{
+          if(!item||typeof item!=="object"||Array.isArray(item))return null;
+          return {
+            slot:typeof item.slot==="string"?item.slot:"",
+            start:typeof item.start==="string"?item.start:"",
+            end:typeof item.end==="string"?item.end:"",
+            title:String(item.title??""),
+            location:String(item.location??""),
+            detail:String(item.detail??""),
+            presence:String(item.presence??""),
+            interruptibility:typeof item.interruptibility==="string"?item.interruptibility:"busy",
+          };
+        }):[];
+        if(list.includes(null))return null;
+        overrides.push({
+          date:String(day),
+          action:typeof spec.action==="string"?spec.action:"cancel",
+          reason:String(spec.reason??""),
+          entries:list,
+        });
+      }
+    } else if(raw.overrides!==undefined)return null;
+    return {
+      term_start:typeof raw.term_start==="string"?raw.term_start:"",
+      term_end:typeof raw.term_end==="string"?raw.term_end:"",
+      skip_holidays:typeof raw.skip_holidays==="boolean"?raw.skip_holidays:true,
+      slots,
+      entries,
+      overrides,
+    };
+  }
+  function weeklyScheduleValue(model, keepEmpty=true) {
+    if(!model)return "";
+    const out={schema:WEEKLY_SCHEMA,skip_holidays:!!model.skip_holidays};
+    if(model.term_start&&model.term_start.trim())out.term_start=model.term_start.trim();
+    if(model.term_end&&model.term_end.trim())out.term_end=model.term_end.trim();
+    const slots={};
+    for(const item of model.slots||[]) {
+      const key=String(item.key??"").trim(),start=String(item.start??"").trim(),end=String(item.end??"").trim();
+      if(!keepEmpty&&!key&&!start&&!end)continue;
+      slots[key]={start,end};
+    }
+    if(Object.keys(slots).length)out.slots=slots;
+    const entries=[];
+    for(const item of model.entries||[]) {
+      const title=String(item.title??"").trim(),slot=String(item.slot??"").trim(),
+        start=String(item.start??"").trim(),end=String(item.end??"").trim(),
+        location=String(item.location??"").trim(),detail=String(item.detail??"").trim(),
+        presence=String(item.presence??"").trim();
+      if(!keepEmpty&&!title&&!slot&&!start&&!end&&!location&&!detail)continue;
+      const row={weekday:Number(item.weekday)||1};
+      if(slot)row.slot=slot;
+      else {row.start=start;row.end=end;}
+      row.title=title;
+      if(location)row.location=location;
+      if(detail)row.detail=detail;
+      if(presence)row.presence=presence;
+      if(item.interruptibility&&item.interruptibility!=="busy")row.interruptibility=item.interruptibility;
+      if(item.parity&&item.parity!=="all")row.parity=item.parity;
+      const ws=String(item.week_start??"").trim(),we=String(item.week_end??"").trim();
+      if(ws!==""||we!=="")row.weeks=[Number(ws),Number(we)];
+      entries.push(row);
+    }
+    out.entries=entries;
+    const overrides={};
+    for(const ov of model.overrides||[]) {
+      const day=String(ov.date??"").trim(),reason=String(ov.reason??"").trim(),
+        action=ov.action==="replace"?"replace":"cancel";
+      if(!keepEmpty&&!day&&!reason&&(!ov.entries||!ov.entries.length))continue;
+      const spec={action};
+      if(reason)spec.reason=reason;
+      if(action==="replace") {
+        const list=[];
+        for(const item of ov.entries||[]) {
+          const title=String(item.title??"").trim(),slot=String(item.slot??"").trim(),
+            start=String(item.start??"").trim(),end=String(item.end??"").trim(),
+            location=String(item.location??"").trim(),detail=String(item.detail??"").trim(),
+            presence=String(item.presence??"").trim();
+          if(!keepEmpty&&!title&&!slot&&!start&&!end&&!location&&!detail)continue;
+          const row={};
+          if(slot)row.slot=slot;
+          else {row.start=start;row.end=end;}
+          row.title=title;
+          if(location)row.location=location;
+          if(detail)row.detail=detail;
+          if(presence)row.presence=presence;
+          if(item.interruptibility&&item.interruptibility!=="busy")row.interruptibility=item.interruptibility;
+          list.push(row);
+        }
+        spec.entries=list;
+      }
+      overrides[day]=spec;
+    }
+    if(Object.keys(overrides).length)out.overrides=overrides;
+    if(!keepEmpty&&!out.term_start&&!out.term_end&&!out.slots&&!out.entries.length&&!out.overrides)return "";
+    return JSON.stringify(out);
+  }
+  function weeklyScheduleProblem(value) {
+    if(typeof value!=="string")return "周期课表需要是文本格式。";
+    const text=value.trim();
+    if(!text)return "";
+    if(new TextEncoder().encode(value).length>WEEKLY_BYTES_MAX)return "周期课表总大小不能超过 32 KB。";
+    let raw;
+    try {raw=JSON.parse(text);} catch {return "原始数据不是合法的 JSON 对象，请检查引号和逗号。";}
+    if(!raw||typeof raw!=="object"||Array.isArray(raw))return "周期课表必须是一个 JSON 对象。";
+    const allowedTop=new Set(["schema","term_start","term_end","skip_holidays","slots","entries","overrides"]);
+    if(Object.keys(raw).some(key=>!allowedTop.has(key)))return "周期课表包含未支持的顶层字段。";
+    if(raw.schema!==WEEKLY_SCHEMA)return `周期课表的 schema 必须为 ${WEEKLY_SCHEMA}。`;
+    const ts=raw.term_start!=null?calendarDay(raw.term_start):null;
+    if(raw.term_start!=null&&!ts)return "学期开始日期需填写有效日期（YYYY-MM-DD）。";
+    const te=raw.term_end!=null?calendarDay(raw.term_end):null;
+    if(raw.term_end!=null&&!te)return "学期结束日期需填写有效日期（YYYY-MM-DD）。";
+    if(ts&&te&&te.at<ts.at)return "学期结束日期不能早于开始日期。";
+    if(raw.skip_holidays!==undefined&&typeof raw.skip_holidays!=="boolean")return "法定节假日停课开关必须为布尔值。";
+    const slots={};
+    if(raw.slots!==undefined) {
+      if(!raw.slots||typeof raw.slots!=="object"||Array.isArray(raw.slots))return "节次模板 slots 必须为对象。";
+      const keys=Object.keys(raw.slots);
+      if(keys.length>WEEKLY_SLOTS_MAX)return `节次模板最多配置 ${WEEKLY_SLOTS_MAX} 个。`;
+      for(const key of keys) {
+        if(!key.trim()||key!==key.trim()||[...key].length>32)return "节次名称需为 1–32 字且不含首尾空格。";
+        const spec=raw.slots[key];
+        if(!spec||typeof spec!=="object"||Array.isArray(spec)||Object.keys(spec).some(k=>k!=="start"&&k!=="end"))
+          return `节次「${key}」只接受 start 与 end 两个时刻字段。`;
+        const sm=clockMinutes(spec.start),em=clockMinutes(spec.end);
+        if(sm==null||em==null||em<=sm)return `节次「${key}」需填写有效的起止时刻（HH:MM），且结束晚于开始。`;
+        slots[key]={sm,em};
+      }
+    }
+    const resolveRange=(item,label)=>{
+      const hasSlot=item.slot!==undefined&&item.slot!==null;
+      const hasTime=(item.start!==undefined&&item.start!==null)||(item.end!==undefined&&item.end!==null);
+      if(hasSlot===hasTime)return {error:`${label}请选择节次模板，或同时填写开始与结束时刻（二者选一）。`};
+      if(hasSlot) {
+        if(typeof item.slot!=="string"||!Object.hasOwn(slots,item.slot))return {error:`${label}引用了不存在的节次模板。`};
+        return slots[item.slot];
+      }
+      const sm=clockMinutes(item.start),em=clockMinutes(item.end);
+      if(sm==null||em==null||em<=sm)return {error:`${label}需填写有效的起止时刻（HH:MM），且结束晚于开始。`};
+      return {sm,em};
+    };
+    const parsedEntries=[];
+    if(raw.entries!==undefined) {
+      if(!Array.isArray(raw.entries))return "周期安排 entries 必须为数组。";
+      if(raw.entries.length>WEEKLY_ENTRIES_MAX)return `周期安排最多配置 ${WEEKLY_ENTRIES_MAX} 条。`;
+      const allowedEntry=new Set(["weekday","slot","start","end","title","detail","location","presence","interruptibility","parity","weeks"]);
+      for(let i=0;i<raw.entries.length;i++) {
+        const item=raw.entries[i],tag=`第 ${i+1} 条周期安排`;
+        if(!item||typeof item!=="object"||Array.isArray(item)||Object.keys(item).some(k=>!allowedEntry.has(k)))
+          return `${tag}包含无效字段。`;
+        if(!Number.isInteger(item.weekday)||item.weekday<1||item.weekday>7)return `${tag}的星期需为 1–7。`;
+        if(typeof item.title!=="string"||!item.title.trim()||[...item.title.trim()].length>96)return `${tag}需填写 1–96 字的标题。`;
+        const range=resolveRange(item,tag);
+        if(range.error)return range.error;
+        const parity=item.parity===undefined?"all":item.parity;
+        if(!Object.hasOwn(WEEKLY_PARITIES,parity))return `${tag}的单双周必须为 all / odd / even。`;
+        if(item.interruptibility!==undefined&&!Object.hasOwn(WEEKLY_INTERRUPTIBILITIES,item.interruptibility))
+          return `${tag}的打扰属性必须为 busy 或 free。`;
+        let weeks=null;
+        if(item.weeks!==undefined&&item.weeks!==null) {
+          if(!Array.isArray(item.weeks)||item.weeks.length!==2||!Number.isInteger(item.weeks[0])||!Number.isInteger(item.weeks[1])
+            ||item.weeks[0]<1||item.weeks[1]>53||item.weeks[0]>item.weeks[1])
+            return `${tag}的周次范围需为 1–53 的两个递增整数。`;
+          weeks=item.weeks;
+        }
+        if((parity!=="all"||weeks!==null)&&!ts)return `${tag}使用了单双周或周次范围，请先填写学期开始日期。`;
+        for(const prev of parsedEntries) {
+          if(prev.weekday!==item.weekday)continue;
+          if(prev.parity!=="all"&&parity!=="all"&&prev.parity!==parity)continue;
+          if(prev.weeks&&weeks&&(prev.weeks[1]<weeks[0]||weeks[1]<prev.weeks[0]))continue;
+          if(prev.sm<range.em&&range.sm<prev.em)return `${tag}与同日另一条安排存在时间重叠。`;
+        }
+        parsedEntries.push({weekday:item.weekday,parity,weeks,sm:range.sm,em:range.em});
+      }
+    }
+    if(raw.overrides!==undefined) {
+      if(!raw.overrides||typeof raw.overrides!=="object"||Array.isArray(raw.overrides))return "逐日覆盖 overrides 必须为对象。";
+      const days=Object.keys(raw.overrides);
+      if(days.length>WEEKLY_OVERRIDES_MAX)return `逐日覆盖最多配置 ${WEEKLY_OVERRIDES_MAX} 天。`;
+      for(const day of days) {
+        if(!calendarDay(day))return `逐日覆盖的日期「${day||"空"}」需为 YYYY-MM-DD。`;
+        const spec=raw.overrides[day];
+        if(!spec||typeof spec!=="object"||Array.isArray(spec)||Object.keys(spec).some(k=>!["action","entries","reason"].includes(k)))
+          return `逐日覆盖 ${day} 包含无效字段。`;
+        if(!Object.hasOwn(WEEKLY_OVERRIDE_ACTIONS,spec.action))return `逐日覆盖 ${day} 的操作需为 cancel 或 replace。`;
+        if(spec.action==="cancel") {
+          if(spec.entries!==undefined&&spec.entries!==null&&(!Array.isArray(spec.entries)||spec.entries.length>0))
+            return `逐日覆盖 ${day} 选择取消时不能附带替换条目。`;
+          continue;
+        }
+        if(!Array.isArray(spec.entries)||spec.entries.length>WEEKLY_OVERRIDE_ENTRIES_MAX)
+          return `逐日覆盖 ${day} 的替换条目需为最多 ${WEEKLY_OVERRIDE_ENTRIES_MAX} 条的数组。`;
+        const seenRanges=[];
+        for(let j=0;j<spec.entries.length;j++) {
+          const item=spec.entries[j],tag=`逐日覆盖 ${day} 第 ${j+1} 条`;
+          if(!item||typeof item!=="object"||Array.isArray(item))return `${tag}格式无效。`;
+          if(typeof item.title!=="string"||!item.title.trim()||[...item.title.trim()].length>96)return `${tag}需填写 1–96 字的标题。`;
+          const range=resolveRange(item,tag);
+          if(range.error)return range.error;
+          if(seenRanges.some(prev=>prev.sm<range.em&&range.sm<prev.em))return `${tag}与同日其他替换条目时间重叠。`;
+          seenRanges.push(range);
+        }
+      }
+    }
+    return "";
+  }
+  function validWeeklySchedule(value) {
+    if(value===undefined)return true;
+    if(typeof value!=="string")return false;
+    if(!value.trim())return true;
+    return !weeklyScheduleProblem(value);
+  }
   function validField(name,value) {
     const field=definitions[name];if(!field)return false;
     if(name==="planning_annual_calendars")return validAnnualCalendars(value);
+    if(name==="planning_weekly_schedule")return validWeeklySchedule(value);
     if(name==="planning_weather_location")return validWeatherLocation(value);
     if(field.type==="boolean")return typeof value==="boolean";
     if(field.type==="number"||field.type==="range")return Number.isInteger(value)&&value>=minimumOf(field)&&value<=field.max;
@@ -411,6 +689,16 @@ window.CompanionStateMaintenance = (() => {
         const problem=annualCalendarsProblem(value);
         if(problem)throw new Error(problem);
         result[name]=value.trim()?annualCalendarsValue(annualCalendars(value).calendars,false):"";
+        continue;
+      }
+      if(name==="planning_weekly_schedule") {
+        const raw=value===undefined?"":value;
+        if(typeof raw!=="string")throw new Error("请核对周期课表与固定排班。");
+        const model=weeklySchedule(raw);
+        const cleaned=model?weeklyScheduleValue(model,false):raw.trim();
+        const problem=weeklyScheduleProblem(cleaned);
+        if(problem)throw new Error(problem);
+        result[name]=cleaned;
         continue;
       }
       if(!validField(name,value))throw new Error(field.type==="number"?`${field.label}请填写 ${rangeText(field)}的整数。`
@@ -527,6 +815,128 @@ window.CompanionStateMaintenance = (() => {
         <p class="state-planning-note">每个年份一项：<code>schema</code> 为 <code>${ANNUAL_SCHEMA}</code>，日期用 <code>YYYY-MM-DD</code>。</p>
       </details></div>`;
   }
+  function weeklyScheduleFields(values,e) {
+    const raw=String(values.planning_weekly_schedule??"");
+    const hasRaw=!!raw.trim();
+    const model=weeklySchedule(raw),problem=weeklyScheduleProblem(raw);
+    const activeDay=selectedWeeklyDay>=1&&selectedWeeklyDay<=7?selectedWeeklyDay:1;
+    if(!hasRaw) {
+      return `<div class="state-weekly">
+        <div class="state-annual-head">
+          <div><span>按周配置固定课表或排班</span><small>由系统按本地日期、周次与法定假日确定性生成，再与模型课余安排合并。</small></div>
+          <button type="button" class="state-annual-add" data-state-weekly-action="init">+ 新建周课表</button>
+        </div>
+        <p class="state-annual-empty">尚未配置周期课表。适合学生的固定课表或上班族的固定班次，不占用下方「生活偏好」4096 字额度。</p>
+        <details class="state-annual-advanced"><summary>高级 · 原始数据（JSON）</summary>
+          <p class="state-planning-note">也可直接粘贴 <code>${WEEKLY_SCHEMA}</code> JSON 批量导入。</p>
+          <label for="state-config-planning_weekly_schedule"><span>周期课表原始数据（JSON 对象）</span><textarea id="state-config-planning_weekly_schedule" data-state-field="planning_weekly_schedule" rows="4" maxlength="${WEEKLY_BYTES_MAX}" spellcheck="false" placeholder="${e(definitions.planning_weekly_schedule.placeholder)}">${e(raw)}</textarea></label>
+        </details>
+      </div>`;
+    }
+    const entries=model?model.entries:[],slots=model?model.slots:[],overrides=model?model.overrides:[];
+    const dayCounts=Object.fromEntries(WEEKLY_DAYS.map(d=>[d.id,0]));
+    for(const item of entries)if(dayCounts[item.weekday]!=null)dayCounts[item.weekday]+=1;
+    const slotOptions=slots.filter(s=>s.key.trim()).map(s=>`<option value="${e(s.key)}">${e(s.key)}${s.start&&s.end?` (${e(s.start)}–${e(s.end)})`:""}</option>`).join("");
+    const dayTabs=WEEKLY_DAYS.map(day=>{
+      const active=day.id===activeDay,count=dayCounts[day.id]||0;
+      return `<button type="button" id="state-weekly-day-${day.id}" class="state-weekly-day-tab${active?" is-active":""}${count?" has-items":""}" role="tab" aria-selected="${active}" data-state-weekly-action="select-day" data-state-weekly-day="${day.id}"><span>${day.short}</span><small>${count}</small></button>`;
+    }).join("");
+    const dayEntries=entries.map((item,index)=>({item,index})).filter(row=>row.item.weekday===activeDay);
+    const entryRows=dayEntries.map(({item,index})=>{
+      const useSlot=!!item.slot;
+      const selectedSlotOpts=slots.filter(s=>s.key.trim()).map(s=>`<option value="${e(s.key)}" ${item.slot===s.key?"selected":""}>${e(s.key)}${s.start&&s.end?` (${e(s.start)}–${e(s.end)})`:""}</option>`).join("");
+      return `<div class="state-weekly-entry">
+        <div class="state-weekly-entry-main">
+          <input id="state-weekly-entry-${index}-title" data-state-weekly="entry.${index}.title" type="text" maxlength="96" value="${e(item.title)}" placeholder="课程名或班次（如 高等数学 / 上午值班）" aria-label="安排标题">
+          <select id="state-weekly-entry-${index}-slot" data-state-weekly="entry.${index}.slot" aria-label="选择节次或自定义时间">
+            <option value="" ${!useSlot?"selected":""}>自定义时段</option>
+            ${selectedSlotOpts}
+          </select>
+          ${useSlot?"":`<input id="state-weekly-entry-${index}-start" data-state-weekly="entry.${index}.start" type="time" value="${e(item.start)}" aria-label="开始时间"><span class="state-annual-sep" aria-hidden="true">至</span><input id="state-weekly-entry-${index}-end" data-state-weekly="entry.${index}.end" type="time" value="${e(item.end)}" aria-label="结束时间">`}
+          <button type="button" class="state-annual-remove" data-state-weekly-action="remove-entry" data-state-weekly-index="${index}" aria-label="删除这条安排" title="删除"><i data-lucide="x" aria-hidden="true"></i></button>
+        </div>
+        <div class="state-weekly-entry-meta">
+          <input id="state-weekly-entry-${index}-location" data-state-weekly="entry.${index}.location" type="text" maxlength="128" value="${e(item.location)}" placeholder="地点（可选）" aria-label="地点">
+          <select id="state-weekly-entry-${index}-interruptibility" data-state-weekly="entry.${index}.interruptibility" aria-label="打扰属性">
+            ${Object.entries(WEEKLY_INTERRUPTIBILITIES).map(([k,text])=>`<option value="${k}" ${(item.interruptibility||"busy")===k?"selected":""}>${text}</option>`).join("")}
+          </select>
+          <select id="state-weekly-entry-${index}-parity" data-state-weekly="entry.${index}.parity" aria-label="单双周">
+            ${Object.entries(WEEKLY_PARITIES).map(([k,text])=>`<option value="${k}" ${(item.parity||"all")===k?"selected":""}>${text}</option>`).join("")}
+          </select>
+          <span class="state-weekly-weeks"><input id="state-weekly-entry-${index}-week_start" data-state-weekly="entry.${index}.week_start" type="number" min="1" max="53" step="1" value="${e(item.week_start)}" placeholder="起始周" aria-label="起始周"><span class="state-annual-sep">–</span><input id="state-weekly-entry-${index}-week_end" data-state-weekly="entry.${index}.week_end" type="number" min="1" max="53" step="1" value="${e(item.week_end)}" placeholder="结束周" aria-label="结束周"><span>周</span></span>
+        </div>
+      </div>`;
+    }).join("");
+    const slotRows=slots.map((s,index)=>`<div class="state-annual-row">
+      <input id="state-weekly-slot-${index}-key" data-state-weekly="slot.${index}.key" type="text" maxlength="32" value="${e(s.key)}" placeholder="节次名（如 1-2）" aria-label="节次名">
+      <input id="state-weekly-slot-${index}-start" data-state-weekly="slot.${index}.start" type="time" value="${e(s.start)}" aria-label="节次开始时间">
+      <span class="state-annual-sep" aria-hidden="true">至</span>
+      <input id="state-weekly-slot-${index}-end" data-state-weekly="slot.${index}.end" type="time" value="${e(s.end)}" aria-label="节次结束时间">
+      <button type="button" class="state-annual-remove" data-state-weekly-action="remove-slot" data-state-weekly-index="${index}" aria-label="删除节次" title="删除"><i data-lucide="x" aria-hidden="true"></i></button>
+    </div>`).join("");
+    const overrideRows=overrides.map((ov,index)=>{
+      const repRows=ov.action==="replace"?(ov.entries||[]).map((item,rIndex)=>{
+        const useSlot=!!item.slot;
+        const ovSlotOpts=slots.filter(s=>s.key.trim()).map(s=>`<option value="${e(s.key)}" ${item.slot===s.key?"selected":""}>${e(s.key)}${s.start&&s.end?` (${e(s.start)}–${e(s.end)})`:""}</option>`).join("");
+        return `<div class="state-weekly-entry is-sub">
+          <div class="state-weekly-entry-main">
+            <input id="state-weekly-ov-${index}-entry-${rIndex}-title" data-state-weekly="override.${index}.entry.${rIndex}.title" type="text" maxlength="96" value="${e(item.title)}" placeholder="替换事项标题" aria-label="替换事项标题">
+            <select id="state-weekly-ov-${index}-entry-${rIndex}-slot" data-state-weekly="override.${index}.entry.${rIndex}.slot" aria-label="替换事项节次">
+              <option value="" ${!useSlot?"selected":""}>自定义时段</option>${ovSlotOpts}
+            </select>
+            ${useSlot?"":`<input id="state-weekly-ov-${index}-entry-${rIndex}-start" data-state-weekly="override.${index}.entry.${rIndex}.start" type="time" value="${e(item.start)}" aria-label="开始时间"><span class="state-annual-sep">至</span><input id="state-weekly-ov-${index}-entry-${rIndex}-end" data-state-weekly="override.${index}.entry.${rIndex}.end" type="time" value="${e(item.end)}" aria-label="结束时间">`}
+            <button type="button" class="state-annual-remove" data-state-weekly-action="remove-override-entry" data-state-weekly-index="${index}" data-state-weekly-row="${rIndex}" aria-label="删除替换条目"><i data-lucide="x" aria-hidden="true"></i></button>
+          </div>
+        </div>`;
+      }).join(""):"";
+      return `<div class="state-weekly-override">
+        <div class="state-annual-row">
+          <input id="state-weekly-ov-${index}-date" data-state-weekly="override.${index}.date" type="date" value="${e(ov.date)}" aria-label="覆盖日期">
+          <select id="state-weekly-ov-${index}-action" data-state-weekly="override.${index}.action" aria-label="覆盖方式">
+            ${Object.entries(WEEKLY_OVERRIDE_ACTIONS).map(([k,text])=>`<option value="${k}" ${ov.action===k?"selected":""}>${text}</option>`).join("")}
+          </select>
+          <input id="state-weekly-ov-${index}-reason" data-state-weekly="override.${index}.reason" type="text" maxlength="128" value="${e(ov.reason)}" placeholder="原因（可选，如 校运会停课 / 周日补周一课）" aria-label="覆盖原因">
+          <button type="button" class="state-annual-remove" data-state-weekly-action="remove-override" data-state-weekly-index="${index}" aria-label="删除逐日覆盖"><i data-lucide="x" aria-hidden="true"></i></button>
+        </div>
+        ${ov.action==="replace"?`<div class="state-weekly-override-entries">${repRows}<button type="button" class="state-annual-addrow" data-state-weekly-action="add-override-entry" data-state-weekly-index="${index}"><i data-lucide="plus" aria-hidden="true"></i>添加当天替换事项</button></div>`:""}
+      </div>`;
+    }).join("");
+    const structured=model?`<section class="state-annual-card state-weekly-card">
+      <div class="state-weekly-term">
+        <label for="state-weekly-term-start"><span>学期/生效开始（可选）</span><input id="state-weekly-term-start" data-state-weekly="term_start" type="date" value="${e(model.term_start)}"></label>
+        <label for="state-weekly-term-end"><span>学期/生效结束（可选）</span><input id="state-weekly-term-end" data-state-weekly="term_end" type="date" value="${e(model.term_end)}"></label>
+        <label class="state-checkbox state-weekly-holiday-toggle" for="state-weekly-skip-holidays"><input id="state-weekly-skip-holidays" data-state-weekly="skip_holidays" type="checkbox" ${model.skip_holidays?"checked":""}><span>法定节假日自动停课（不影响普通周末）</span></label>
+      </div>
+      <div class="state-weekly-days" role="tablist" aria-label="选择星期">${dayTabs}</div>
+      <div class="state-weekly-entries" role="tabpanel" aria-labelledby="state-weekly-day-${activeDay}">
+        ${entryRows||`<p class="state-annual-empty">${WEEKLY_DAYS[activeDay-1].short}暂无固定安排。</p>`}
+        <button type="button" class="state-annual-addrow" data-state-weekly-action="add-entry" data-state-weekly-day="${activeDay}" ${entries.length>=WEEKLY_ENTRIES_MAX?"disabled":""}><i data-lucide="plus" aria-hidden="true"></i>添加${WEEKLY_DAYS[activeDay-1].short}固定安排</button>
+      </div>
+      <details class="state-weekly-sub"${slots.length?" open":""}><summary>节次时间模板（${slots.length}）</summary>
+        <p class="state-planning-note">可选：先定义常用节次（如 1-2: 08:00–09:40），上方课程可直接下拉复用。</p>
+        <div class="state-annual-rows">${slotRows}</div>
+        <button type="button" class="state-annual-addrow" data-state-weekly-action="add-slot" ${slots.length>=WEEKLY_SLOTS_MAX?"disabled":""}><i data-lucide="plus" aria-hidden="true"></i>添加节次模板</button>
+      </details>
+      <details class="state-weekly-sub"${overrides.length?" open":""}><summary>逐日覆盖 · 临时停课或补课（${overrides.length}）</summary>
+        <p class="state-planning-note">用于某天临时停课、调休补课或换班；优先级高于周期规则与节假日判断。</p>
+        <div class="state-annual-rows">${overrideRows}</div>
+        <button type="button" class="state-annual-addrow" data-state-weekly-action="add-override" ${overrides.length>=WEEKLY_OVERRIDES_MAX?"disabled":""}><i data-lucide="plus" aria-hidden="true"></i>添加逐日覆盖</button>
+      </details>
+    </section>`:"";
+    return `<div class="state-weekly">
+      <div class="state-annual-head">
+        <div><span>固定周课表 / 排班</span><small>已设 ${entries.length} 条周期安排 · ${slots.length} 个节次 · ${overrides.length} 项逐日覆盖（上限 32 KB）。</small></div>
+        <button type="button" class="state-annual-remove is-year" data-state-weekly-action="clear">清空课表</button>
+      </div>
+      ${problem?`<p class="state-annual-problem" role="alert"><i data-lucide="triangle-alert" aria-hidden="true"></i>${e(problem)}</p>`:""}
+      ${structured}
+      <details class="state-annual-advanced"${model?"":" open"}><summary>高级 · 原始数据（JSON）</summary>
+        <p class="state-planning-note">上方表单与这里是同一份数据，改动会双向同步；支持批量粘贴或导出备份。</p>
+        <label for="state-config-planning_weekly_schedule"><span>周期课表原始数据（JSON 对象）</span><textarea id="state-config-planning_weekly_schedule" data-state-field="planning_weekly_schedule" rows="5" maxlength="${WEEKLY_BYTES_MAX}" spellcheck="false" placeholder="${e(definitions.planning_weekly_schedule.placeholder)}">${e(raw)}</textarea></label>
+        <p class="state-planning-note"><code>schema</code> 为 <code>${WEEKLY_SCHEMA}</code>，星期为 <code>1</code>（周一）至 <code>7</code>（周日）。</p>
+      </details>
+    </div>`;
+  }
   function weatherLocationFields(values,e) {
     const location=weatherLocationParts(values.planning_weather_location);
     return `<div class="state-weather-location-fields">
@@ -599,7 +1009,8 @@ window.CompanionStateMaintenance = (() => {
           ${configField("planning_outfit_prompt_enabled",values,e,{help:"结合日程与天气，为本窗的聊天和自拍生成可复用的当天穿搭。"})}`)}
         ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度、日程密度与细化节奏。",`<div class="state-config-grid">${["planning_density","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true,help:name==="planning_density"?"控制每日自动规划的充实程度；简约留白沿用原有节奏，均衡与充实全天会生成更完整的日间时段。":""})).join("")}</div>`)}
         ${configGroup(3,"年度日历","按年份填写节假日、调休与节气；不填写时沿用默认日历。",annualCalendarFields(values,e))}
-        ${configGroup(4,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
+        ${configGroup(4,"周期课表与固定排班","按周一至周日配置上课或值班等固定时段；每日规划会确定性保留这些安排，只让模型填补课余空白。",weeklyScheduleFields(values,e))}
+        ${configGroup(5,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
       </div>`;
     }
     if(draft.kind==="weather")return `<div class="state-weather-settings-form">
@@ -665,7 +1076,7 @@ window.CompanionStateMaintenance = (() => {
   }
   function planningSummary(status,e) {
     const settings=status.settings||{},planning=status.planning;
-    const supported=fields("planning").every(key=>key==="planning_density"&&settings[key]===undefined?true:validField(key,settings[key]));
+    const supported=fields("planning").every(key=>(key==="planning_density"||key==="planning_weekly_schedule")&&settings[key]===undefined?true:validField(key,settings[key]));
     const heading=`<header class="state-planning-panel-heading"><h3>日程运行情况</h3></header>`;
     if(!supported)return heading+`<p class="state-edit-help">自动规划设置暂未完整读到，请重新读取状态后再查看。</p>`;
     const enabled=typeof planning?.enabled==="boolean"?planning.enabled:settings.planning_enabled;
@@ -689,6 +1100,7 @@ window.CompanionStateMaintenance = (() => {
       <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排（"+e(planningDensities[settings.planning_density||"sparse"]||planningDensities.sparse)+"）· 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
       <div><dt>规划范围</dt><dd>${e(settings.planning_horizon_days)} 天 · 每次最多 ${e(settings.planning_max_items)} 项 · ${e(settings.planning_timezone)}</dd></div>
       <div><dt>天气参考</dt><dd>${settings.planning_weather_enabled?"已开启 · "+e(weatherLocationParts(settings.planning_weather_location).name||"地点待配置")+" · 沿用 "+e(settings.planning_weather_max_age_minutes)+" 分钟":"已关闭"}</dd></div>
+      ${(()=>{const ws=weeklySchedule(settings.planning_weekly_schedule);return `<div><dt>固定周课表</dt><dd>${ws?`已配置 · ${ws.entries.length} 条周期安排${ws.overrides.length?` · ${ws.overrides.length} 项逐日覆盖`:""}`:"未配置"}</dd></div>`;})()}
       <div><dt>最近一次</dt><dd>${e(last)}${counts?` · ${e(counts)}`:""}</dd></div><div><dt>下次检查</dt><dd>${e(nextText)}</dd></div></dl>
       ${result?.code||result?.task_id?`<details class="state-receipt-reference" data-receipt="${e("planning:"+(result.task_id||result.mode||"latest"))}"><summary id="state-planning-receipt-summary">查看规划处理记录</summary><p>${e(last)}${counts?` · ${e(counts)}`:""}</p>${result.code?`<p>${e(({host_not_running:"角色尚未运行，请重新读取状态。",calendar_disabled:"角色日程总开关已关闭，请在本页启用。",authorization_denied:"当前身份未通过会话授权，请核对角色与私聊绑定。",model_task_unregistered:"规划模型尚未就绪，请检查模型设置。"})[result.code] || "本次规划未完成，请检查角色日程开关与模型设置。")}</p>`:""}</details>`:""}
       ${continuous?`<p class="state-edit-help state-planning-callout state-planning-callout-continuous">连续模式会把当前已接受的角色计划带入回复；普通消息仍保存在对话历史中，不会被逐条伪装成已完成的日程。</p>`:""}`;
@@ -765,6 +1177,95 @@ window.CompanionStateMaintenance = (() => {
     } else return annualText(raw);
     return annualCalendarsValue(calendars);
   }
+  function selectWeeklyDay(day) {
+    const id=Number(day);
+    if(Number.isInteger(id)&&id>=1&&id<=7)selectedWeeklyDay=id;
+  }
+  function applyWeeklyInput(raw, token, value, checked) {
+    const model=weeklySchedule(raw);
+    if(!model)return weeklyText(raw);
+    const parts=token.split(".");
+    if(parts.length===1) {
+      if(parts[0]==="term_start"||parts[0]==="term_end")model[parts[0]]=String(value??"");
+      else if(parts[0]==="skip_holidays")model.skip_holidays=!!checked;
+      else return weeklyText(raw);
+    } else if(parts[0]==="slot"&&parts.length===3) {
+      const slot=model.slots[Number(parts[1])];
+      if(!slot||!["key","start","end"].includes(parts[2]))return weeklyText(raw);
+      slot[parts[2]]=String(value??"");
+    } else if(parts[0]==="entry"&&parts.length===3) {
+      const entry=model.entries[Number(parts[1])];
+      if(!entry)return weeklyText(raw);
+      const prop=parts[2];
+      if(prop==="slot") {
+        entry.slot=String(value??"");
+        if(entry.slot) {entry.start="";entry.end="";}
+        else if(!entry.start&&!entry.end) {entry.start="08:00";entry.end="09:40";}
+      } else if(["title","start","end","location","detail","presence","interruptibility","parity","week_start","week_end"].includes(prop)) {
+        entry[prop]=String(value??"");
+      } else return weeklyText(raw);
+    } else if(parts[0]==="override"&&parts.length===3) {
+      const ov=model.overrides[Number(parts[1])];
+      if(!ov||!["date","action","reason"].includes(parts[2]))return weeklyText(raw);
+      ov[parts[2]]=String(value??"");
+      if(parts[2]==="action"&&ov.action==="cancel")ov.entries=[];
+    } else if(parts[0]==="override"&&parts.length===5&&parts[2]==="entry") {
+      const entry=model.overrides[Number(parts[1])]?.entries?.[Number(parts[3])];
+      if(!entry)return weeklyText(raw);
+      const prop=parts[4];
+      if(prop==="slot") {
+        entry.slot=String(value??"");
+        if(entry.slot) {entry.start="";entry.end="";}
+        else if(!entry.start&&!entry.end) {entry.start="08:00";entry.end="09:40";}
+      } else if(["title","start","end","location","detail","presence","interruptibility"].includes(prop)) {
+        entry[prop]=String(value??"");
+      } else return weeklyText(raw);
+    } else return weeklyText(raw);
+    return weeklyScheduleValue(model);
+  }
+  function weeklyAction(raw, action, data={}) {
+    if(action==="select-day") {selectWeeklyDay(data.day);return raw;}
+    if(action==="init")return weeklyScheduleValue(emptyWeeklySchedule());
+    if(action==="clear")return "";
+    const model=weeklySchedule(raw);
+    if(!model)return weeklyText(raw);
+    if(action==="add-slot") {
+      if(model.slots.length>=WEEKLY_SLOTS_MAX)return weeklyText(raw);
+      model.slots.push({key:"",start:"08:00",end:"09:40"});
+    } else if(action==="remove-slot") {
+      const idx=Number(data.index);
+      if(Number.isInteger(idx)&&idx>=0&&idx<model.slots.length)model.slots.splice(idx,1);
+    } else if(action==="add-entry") {
+      if(model.entries.length>=WEEKLY_ENTRIES_MAX)return weeklyText(raw);
+      const day=Number(data.day)||selectedWeeklyDay||1;
+      const firstSlot=model.slots.find(s=>s.key.trim());
+      model.entries.push({
+        weekday:day>=1&&day<=7?day:1,
+        slot:firstSlot?firstSlot.key:"",
+        start:firstSlot?"":"08:00",
+        end:firstSlot?"":"09:40",
+        title:"",location:"",detail:"",presence:"",
+        interruptibility:"busy",parity:"all",week_start:"",week_end:"",
+      });
+    } else if(action==="remove-entry") {
+      const idx=Number(data.index);
+      if(Number.isInteger(idx)&&idx>=0&&idx<model.entries.length)model.entries.splice(idx,1);
+    } else if(action==="add-override") {
+      if(model.overrides.length>=WEEKLY_OVERRIDES_MAX)return weeklyText(raw);
+      model.overrides.push({date:"",action:"cancel",reason:"",entries:[]});
+    } else if(action==="remove-override") {
+      const idx=Number(data.index);
+      if(Number.isInteger(idx)&&idx>=0&&idx<model.overrides.length)model.overrides.splice(idx,1);
+    } else if(action==="add-override-entry") {
+      const ov=model.overrides[Number(data.index)];
+      if(!ov||ov.entries.length>=WEEKLY_OVERRIDE_ENTRIES_MAX)return weeklyText(raw);
+      ov.entries.push({slot:"",start:"08:00",end:"09:40",title:"",location:"",detail:"",presence:"",interruptibility:"busy"});
+    } else if(action==="remove-override-entry") {
+      const ov=model.overrides[Number(data.index)],row=Number(data.row);
+      if(ov&&Number.isInteger(row)&&row>=0&&row<ov.entries.length)ov.entries.splice(row,1);
+    } else return weeklyText(raw);
+    return weeklyScheduleValue(model);
+  }
   function toggleChecklist(name,current,value,checked) {
     const spec=definitions[name];if(spec?.type!=="checklist")return current;
     const selected=new Set(String(current||"").split(",").map(item=>item.trim()).filter(Boolean));
@@ -789,6 +1290,7 @@ window.CompanionStateMaintenance = (() => {
   ];
   const SEARCH_FIELD_ALIASES={
     planning_timezone:["规划时区","日程时区","小屋时区"],
+    planning_weekly_schedule:["课表","课程表","固定排班","周课表","单双周","学期","值班表","逐日覆盖"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
     reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
@@ -824,5 +1326,5 @@ window.CompanionStateMaintenance = (() => {
       section:"settings",sectionTitle:titles.settings,sectionCount:kinds.length+1,
     })));
   }
-  return {fields,label,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries};
+  return {fields,label,validField,normalized,weatherLocationParts,weatherLocationValue,toggleChecklist,applyAnnualInput,annualAction,weeklySchedule,weeklyScheduleProblem,applyWeeklyInput,weeklyAction,selectWeeklyDay,snapshot,canAlign,alignment,form,summary,planningSummary,titles,homeFeatures,pendingText,phases,actionSummary,syncDurationPreview,selectPhase,selectCycleView,resetPhase,searchEntries};
 })();
