@@ -88,8 +88,14 @@ class InterjectionPolicy:
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer")
         if type(self.address_words) is not tuple or any(
-                type(word) is not str or not word or len(word) > 40 for word in self.address_words):
-            raise ValueError("address words must be a bounded tuple of short strings")
+                type(word) is not str or not word.strip() for word in self.address_words):
+            raise ValueError("address words must be a bounded tuple of non-empty strings")
+        from companion_v2.foundation.display_names import sanitize_display_name
+        normalized_words = tuple(
+            cleaned for word in self.address_words
+            if (cleaned := sanitize_display_name(word, max_graphemes=64))
+        )
+        object.__setattr__(self, "address_words", normalized_words)
 
 
 def addresses_role(text, words):

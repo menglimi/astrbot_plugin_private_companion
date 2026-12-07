@@ -122,30 +122,41 @@ class ProactiveImages:
                         run.begin_effect()
                     reservation = slot
 
-            app = getattr(self.port, "application", None)
+            app = getattr(self.port, "application", None) or self.app
             effective_prompt = prompt
             if diagnostic:
                 subject_mode = "scene_only"
+            elif subject_mode == "none":
+                return {"state": "skipped", "code": "proactive_image_subject_none"}, None
+            elif subject_mode == "character_scene":
+                subject_mode = "character"
             elif subject_mode not in ("character", "scene_only", "edit_preserve"):
                 subject_mode = None if infer_scene_includes_character(prompt) else "scene_only"
             include_character = subject_mode != "scene_only"
-            if detect_image_prompt_mode(app=app, port=self.port, context=context, operation="generate").is_tag_based:
-                role_profile, persona = (
-                    ({}, "") if not include_character else await self._character_visuals(app, context, at)
-                )
-                authored = await author_scene_image_prompt(
-                    app=app,
-                    port=self.port,
-                    context=context,
-                    scene_prompt=prompt,
-                    include_character=include_character,
-                    role_profile=role_profile,
-                    persona=persona,
-                    identity=None,
-                    at=at,
-                    source="proactive_image",
-                )
-                effective_prompt = authored.prompt
+            role_profile, persona = (
+                ({}, "") if not include_character else await self._character_visuals(app, context, at)
+            )
+            identity_ref = (
+                self._resolve_identity_reference(app, context, at)
+                if include_character and not diagnostic
+                else None
+            )
+            authored = await author_scene_image_prompt(
+                app=app,
+                port=self.port,
+                context=context,
+                scene_prompt=prompt,
+                include_character=include_character,
+                role_profile=role_profile,
+                persona=persona,
+                identity=identity_ref,
+                at=at,
+                source="proactive_image",
+                allow_generic_fallback=bool(diagnostic),
+            )
+            effective_prompt = authored.prompt
+            if not diagnostic and not str(effective_prompt or "").strip():
+                return {"state": "skipped", "code": "proactive_image_no_visual_subject"}, None
             gen_kwargs = {
                 "invocation_id": contact_id,
                 "call_id": "proactive-image",
@@ -163,7 +174,7 @@ class ProactiveImages:
                         gen_kwargs["subject_mode"] = subject_mode
                 except (TypeError, ValueError):
                     pass
-            result = await self.port.generate_role_image(run, effective_prompt, None, **gen_kwargs)
+            result = await self.port.generate_role_image(run, effective_prompt, identity_ref, **gen_kwargs)
             if result.state != "succeeded" or not result.images:
                 if result.effect == "not_committed" and reservation is not None:
                     self.quota.release_proactive_message(reservation)
@@ -211,6 +222,44 @@ class ProactiveImages:
         except Exception:
             persona = ""
         return role_profile, persona
+
+    def _resolve_identity_reference(self, app, context, at):
+        """Return an active character base identity reference id when available."""
+        if app is None:
+            return None
+        references = getattr(app, "references", None)
+        if references is None:
+            return None
+        for method_name in ("base_identity_asset_id", "identity_reference_id", "default_identity_reference"):
+            finder = getattr(references, method_name, None)
+            if callable(finder):
+                try:
+                    found = finder(context, at)
+                except TypeError:
+                    try:
+                        found = finder(context)
+                    except Exception:
+                        found = None
+                except Exception:
+                    found = None
+                if isinstance(found, str) and found.strip():
+                    return found.strip()
+        lister = getattr(references, "active", None) or getattr(references, "list_active", None)
+        if callable(lister):
+            try:
+                items = lister(context) or ()
+            except Exception:
+                items = ()
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                roles = item.get("roles") or ()
+                usage = item.get("usage") or {}
+                if usage.get("base_identity") or "identity" in roles:
+                    asset_id = item.get("asset_id")
+                    if isinstance(asset_id, str) and asset_id.strip():
+                        return asset_id.strip()
+        return None
 
     def read(self, context, original):
         if self.port is None or not self.port.role_image_route(context):

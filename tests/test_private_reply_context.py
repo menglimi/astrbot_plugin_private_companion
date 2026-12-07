@@ -195,7 +195,7 @@ class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         _sync_native_contact_history(request, current, timeline)
         records = dump_messages_with_checkpoints([Message.model_validate(item) for item in request.contexts])
         self.assertEqual(records, [{"role": "assistant", "content": "普通回复"},
-            {"role": "assistant", "content": "【已送达主动消息 · 2026-09-21T03:00:00+00:00】\n刚才分享"}])
+            {"role": "assistant", "content": "刚才分享"}])
         compact = _compact_private_reply_context(timeline, request)["before_input"]
         self.assertTrue(compact[2]["text_in_host_history"])
         self.assertNotIn("text", compact[2])

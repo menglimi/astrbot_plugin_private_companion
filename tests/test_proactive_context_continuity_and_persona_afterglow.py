@@ -279,7 +279,8 @@ class ProactiveEagerTailAppendAndPostDeliveryPushTests(ContactScheduleFixture, u
         self.assertEqual(len(saved), 2)
         self.assertEqual(saved[0], {"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
         self.assertEqual(saved[1]["role"], "assistant")
-        self.assertIn("【已送达主动消息 · 2026-12-05T11:15:21+00:00】", saved[1]["content"])
+        self.assertNotIn("【已送达主动消息", saved[1]["content"])
+        self.assertNotIn("+00:00", saved[1]["content"])
         self.assertIn("[语音] 外面起风啦", saved[1]["content"])
         self.assertIn("[图片] 傍晚街角微风", saved[1]["content"])
 

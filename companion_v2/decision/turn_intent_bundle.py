@@ -24,6 +24,7 @@ from .schemas import (
     MEMORY_RECALL_NEED_CHOICES,
     PRIVATE_CLOSING_INTENT_CHOICES,
     STICKER_PREF_SIGNAL_CHOICES,
+    TEMPORAL_RECALL_SCOPE_CHOICES,
     TURN_POSTURE_CHOICES,
     TURN_TONE_CHOICES,
     VOICE_LANG_CHOICES,
@@ -43,6 +44,7 @@ CONDITIONAL_HEADS = (
     "host_tool_hint",
     "reply_intent",
     "reply_style",
+    "temporal_recall_scope",
 )
 ALL_BUNDLE_HEADS = CORE_HEADS + CONDITIONAL_HEADS
 BUNDLE_SOURCES = frozenset({"laya_bundle", "fallback"})
@@ -60,6 +62,7 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "host_tool_hint": frozenset(HOST_TOOL_HINT_CHOICES),
     "reply_intent": REPLY_INTENTS,
     "reply_style": REPLY_STYLES,
+    "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
 }
 
 # Hard safety crisis override: strictly scoped to acute self-harm / suicide /
@@ -226,6 +229,25 @@ _HOST_TOOL_HINT_INSTRUCTIONS = (
     "如“刚才谁把代码撤回了”谈论代码回滚而非聊天撤回记录，应选 none。"
 )
 
+_TEMPORAL_RECALL_SCOPE_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断用户本轮追问或提及的回忆时间范围；未指向特定时间段或仅讨论当下/未来选 none。"
+    ),
+    "criteria": {
+        "none": "未指定历史时间窗，或仅谈此刻/未来安排。",
+        "recent_moments": "刚才、刚刚、前几分钟或刚发生的片刻。",
+        "today_morning": "今天早上、今早、清晨或上午。",
+        "today_noon": "今天中午、午饭或午休时段。",
+        "today_afternoon": "今天下午或傍晚前。",
+        "today_evening": "今天晚上、今晚或傍晚后。",
+        "today_all": "泛指今天一整天，未限定具体时段。",
+        "yesterday": "昨天、昨晚或前一天。",
+        "recent_days": "这几天、前两天、最近一周或近期。",
+        "specific_past": "更早的某天、上周/上月/去年或明确历史事件。",
+    },
+}
+
 _CAPABILITY_ALIASES: dict[str, str] = {
     "voice": "voice",
     "tts": "voice",
@@ -313,6 +335,7 @@ class TurnIntentBundle:
     host_tool_hint: str | None = None
     reply_intent: str | None = None
     reply_style: str | None = None
+    temporal_recall_scope: str | None = None
     source: str = "fallback"
     scope_kind: str = "private"
     evaluated_heads: tuple[str, ...] = ()
@@ -358,6 +381,7 @@ class TurnIntentBundle:
             "schema": BUNDLE_SCHEMA_VERSION,
             "source": self.source,
             "memory_recall_need": self.memory_recall_need,
+            "temporal_recall_scope": self.temporal_recall_scope or "none",
             "turn_tone": self.turn_tone,
             "turn_posture": self.turn_posture,
         }
@@ -395,6 +419,7 @@ def compose_turn_intent_questions(
     has_recent_sticker: bool = False,
     narrow_style_rules_present: bool = False,
     pending_host_signals: Collection[str] | Mapping[str, bool] = (),
+    include_temporal_recall_scope: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Compose one single-pass question dict with zero wasted conditional heads."""
     scope = _normalize_scope_kind(scope_kind)
@@ -439,6 +464,9 @@ def compose_turn_intent_questions(
     if narrow_style_rules_present:
         questions["reply_intent"] = deepcopy(DECISION_QUESTIONS["reply_intent"])
         questions["reply_style"] = deepcopy(DECISION_QUESTIONS["reply_style"])
+
+    if include_temporal_recall_scope:
+        questions["temporal_recall_scope"] = deepcopy(_TEMPORAL_RECALL_SCOPE_QUESTION)
 
     return questions
 
@@ -649,6 +677,7 @@ def parse_turn_intent_bundle(
         host_tool_hint=parsed.get("host_tool_hint"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
+        temporal_recall_scope=parsed.get("temporal_recall_scope"),
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
@@ -703,6 +732,7 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         host_tool_hint=parsed.get("host_tool_hint"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
+        temporal_recall_scope=parsed.get("temporal_recall_scope"),
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
@@ -723,6 +753,7 @@ __all__ = [
     "MEMORY_RECALL_NEED_CHOICES",
     "PRIVATE_CLOSING_INTENT_CHOICES",
     "STICKER_PREF_SIGNAL_CHOICES",
+    "TEMPORAL_RECALL_SCOPE_CHOICES",
     "TURN_POSTURE_CHOICES",
     "TURN_TONE_CHOICES",
     "TurnIntentBundle",

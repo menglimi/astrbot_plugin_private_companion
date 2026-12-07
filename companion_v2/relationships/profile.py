@@ -160,8 +160,15 @@ class ConversationRelationshipProfileContext:
         except (ConfigurationError, TypeError, ValueError) as error:
             raise TaskError("relationship_profile_snapshot_invalid",
                             "the sealed relationship profile is invalid") from error
-        lines = [f"- {FIELD_LABELS[name]}：{value.strip()}"
-                 for name, value in values.items() if value.strip()]
+        from companion_v2.foundation.display_names import sanitize_display_name
+        lines = []
+        for name, value in values.items():
+            raw = value.strip()
+            if not raw:
+                continue
+            rendered = sanitize_display_name(raw, max_graphemes=FIELD_LIMITS.get(name, 100)) if name in ("preferred_name", "display_name", "nickname") else raw
+            if rendered:
+                lines.append(f"- {FIELD_LABELS[name]}：{rendered}")
         instruction = INSTRUCTION
         try:
             instruction = SystemPromptContext(self.runtime).overrides(context).get("relationship") or INSTRUCTION
