@@ -1306,6 +1306,57 @@ window.CompanionOutputPage=(()=>{
     for(const sub of (item?.submissions||[]))collect(sub?.warnings);
     return messages;
   }
+  const NAI_PREVIEW_MAX_CHARS=6,NAI_PREVIEW_TIP_MAX=140,NAI_PREVIEW_LEGEND_MAX=96;
+  function clampUnitCoord(value){
+    if(typeof value==="boolean"||value===""||value==null)return 0.5;
+    const num=Number(value);
+    return Number.isFinite(num)?Math.min(1,Math.max(0,num)):0.5;
+  }
+  function truncatePreviewText(text,limit){
+    const clean=String(text||"").replace(/\s+/g," ").trim();
+    return clean.length>limit?clean.slice(0,limit-1)+"…":clean;
+  }
+  function captureCharacters(item){
+    if(!item||typeof item!=="object")return [];
+    const candidates=[];
+    if(Array.isArray(item.submissions)){
+      for(let i=item.submissions.length-1;i>=0;i--){
+        const sub=item.submissions[i];
+        candidates.push(sub?.prompts?.characters,sub?.request?.characters,sub?.parameters?.characters,sub?.characters);
+      }
+    }
+    candidates.push(item.characters,item.request?.characters,item.parameters?.characters);
+    const raw=candidates.find(list=>Array.isArray(list)&&list.length>0);
+    if(!raw)return [];
+    const slots=[];
+    for(const entry of raw){
+      if(!entry||typeof entry!=="object"||Array.isArray(entry))continue;
+      const center=Array.isArray(entry.centers)?entry.centers[0]:entry.center;
+      const caption=(typeof entry.prompt==="string"&&entry.prompt.trim())
+        ||(typeof entry.char_caption==="string"&&entry.char_caption.trim())
+        ||(typeof entry.caption==="string"&&entry.caption.trim())||"";
+      slots.push({index:slots.length+1,x:clampUnitCoord(entry.x??center?.x),y:clampUnitCoord(entry.y??center?.y),caption});
+      if(slots.length>=NAI_PREVIEW_MAX_CHARS)break;
+    }
+    return slots;
+  }
+  function renderNaiCharacterStage(item){
+    const chars=captureCharacters(item);
+    if(!chars.length)return "";
+    const pins=chars.map(c=>{
+      const xPct=String(Number((c.x*100).toFixed(2))),yPct=String(Number((c.y*100).toFixed(2)));
+      const xStr=c.x.toFixed(2),yStr=c.y.toFixed(2);
+      const tip=truncatePreviewText(c.caption,NAI_PREVIEW_TIP_MAX)||"未填写角色描述";
+      const title=`角色 #${c.index} (${xStr}, ${yStr})：${tip}`;
+      const edge=`${c.x<=0.24?" is-left":c.x>=0.76?" is-right":""}${c.y<=0.26?" is-top":""}`;
+      return `<span class="output-nai-stage-pin${edge}" tabindex="0" data-nai-char-index="${c.index}" data-nai-char-x="${xStr}" data-nai-char-y="${yStr}" style="left:${xPct}%;top:${yPct}%" title="${esc(title)}" aria-label="${esc(title)}"><span class="output-nai-stage-dot" aria-hidden="true">${c.index}</span><span class="output-nai-stage-tip" role="tooltip"><strong>#${c.index} (${xStr}, ${yStr})</strong><span>${esc(tip)}</span></span></span>`;
+    }).join("");
+    const legend=chars.map(c=>{
+      const summary=truncatePreviewText(c.caption,NAI_PREVIEW_LEGEND_MAX)||"未填写角色描述";
+      return `<li><span class="output-nai-stage-badge" aria-hidden="true">${c.index}</span><span class="output-nai-stage-coord">(${c.x.toFixed(2)}, ${c.y.toFixed(2)})</span><span class="output-nai-stage-caption">${esc(summary)}</span></li>`;
+    }).join("");
+    return `<section class="output-nai-stage-card" data-output-nai-character-stage aria-label="NAI 多角色 5×5 站位微预览"><header class="output-nai-stage-head"><strong>多角色站位微预览（5×5）</strong><span>${chars.length} 位角色 · 悬停或聚焦编号查看描述</span></header><div class="output-nai-stage-body"><div class="output-nai-stage-canvas" role="group" aria-label="5×5 归一化构图画布"><svg class="output-nai-stage-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path d="M20 0V100M40 0V100M60 0V100M80 0V100M0 20H100M0 40H100M0 60H100M0 80H100"/></svg>${pins}</div><ol class="output-nai-stage-legend">${legend}</ol></div></section>`;
+  }
   function renderPromptCaptures(){
     const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
     const items=promptCaptures?.items||[];
@@ -1317,7 +1368,7 @@ window.CompanionOutputPage=(()=>{
       ${previewWarnings.length?`<div class="output-config-unavailable" data-output-nai-weight-preview-warnings role="status">${previewWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
       <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
       <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交${item.warning_count?` · ${item.warning_count} 条诊断提示`:""}</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
-      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
+      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${renderNaiCharacterStage(promptCaptureDetail)}${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
   }
   async function loadPromptCaptures(){
     if(promptCaptureBusy||!product()?.role()?.model_api)return;
