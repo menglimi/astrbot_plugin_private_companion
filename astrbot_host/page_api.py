@@ -144,6 +144,8 @@ class PageWebAPI:
                  "Read which plugin currently provides model-facing memory"),
                 (PREFIX + "/page/memory-companion", self.memory_companion, ["GET"],
                  "Read whether the recommended MemoryCompanion plugin is installed and active"),
+                (PREFIX + "/page/extension-cards", self.extension_cards, ["GET"],
+                 "Read registered optional UI extension cards"),
                 (PREFIX + "/page/display-preferences", self.display_preferences, ["GET"],
                  "Read this Dashboard account's Companion display preferences"),
                 (PREFIX + "/page/display-preferences", self.save_display_preferences, ["POST"],
@@ -162,6 +164,32 @@ class PageWebAPI:
                   "Save this Dashboard user's room layout"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
+
+    async def extension_cards(self):
+        """Return read-only registered UI extension cards (empty list when none registered)."""
+        from .extension_bus import extension_bus_for
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            if request.query:
+                raise TaskError("page_request_invalid", "extension cards endpoint does not accept query overrides")
+            if getattr(self.controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            bus = (
+                extension_bus_for(getattr(self.controller, "context", None))
+                or extension_bus_for(self.controller)
+            )
+            cards = bus.list_ui_extension_cards() if bus is not None else []
+            return outcome_response(Outcome.success({"cards": cards}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
 
     async def search_catalog(self):
         """Return non-secret searchable metadata for global search and all-features overview."""

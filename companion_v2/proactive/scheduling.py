@@ -156,10 +156,62 @@ class ContactSchedule:
         self.relationship_events = RelationshipContactEvents(contacts, messages)
         self._diagnostics_cleaned_at = None
         self._connection_available = None
+        self._extension_proactive_poller = None
+        self._extension_proactive_has_providers = None
+        self._extension_proactive_signals = []
 
     def bind_connection_gate(self, available):
         """Pause outbound planning for unavailable accounts without retiring a window."""
         self._connection_available = available
+
+    def bind_extension_proactive_poller(self, poller, *, has_providers=None):
+        """Attach an optional zero-overhead proactive signal poller for external extensions."""
+        self._extension_proactive_poller = poller if callable(poller) else None
+        self._extension_proactive_has_providers = has_providers if callable(has_providers) else None
+
+    def _has_extension_proactive_providers(self):
+        if self._closed or not callable(getattr(self, "_extension_proactive_poller", None)):
+            return False
+        check = getattr(self, "_extension_proactive_has_providers", None)
+        if callable(check):
+            try:
+                return bool(check())
+            except Exception:
+                return False
+        return True
+
+    async def poll_extension_proactive(self, *, context=None, scope="private", now=None):
+        """Poll optional extension proactive signals respecting sleep & foreground gates."""
+        if not self._has_extension_proactive_providers():
+            return []
+        at = now if now is not None else self.tasks.now()
+        sleep = from_health_source(self.health_source, at)
+        if sleep is not None and sleep.quiet_until > at:
+            return []
+        if context is not None:
+            from companion_v2.conversation.native_turns import foreground_busy
+            if await asyncio.to_thread(foreground_busy, self.runtime, context, at=at):
+                return []
+        role_id = str(
+            getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+        ).strip()
+        req_ctx = {
+            "context": context,
+            "scope": scope,
+            "scope_kind": scope,
+            "role_id": role_id,
+            "at": at.isoformat() if hasattr(at, "isoformat") else "",
+        }
+        try:
+            polled = self._extension_proactive_poller(req_ctx, scope=scope)
+            if asyncio.iscoroutine(polled) or hasattr(polled, "__await__"):
+                polled = await polled
+        except Exception:
+            return []
+        if isinstance(polled, list) and polled:
+            self._extension_proactive_signals = polled[:16]
+            return list(self._extension_proactive_signals)
+        return []
 
     def mark_urgent_reminder(self):
         """Wake the existing contact schedule pass without adding another loop."""
@@ -2470,6 +2522,18 @@ class ContactSchedule:
                     self._cursor = 0
                 if native_count < 16:
                     self._native_cursor = 0
+            if self._has_extension_proactive_providers() and available > 0 and rows:
+                first_ctx = None
+                for row in rows:
+                    try:
+                        cand = self._row_context(row)
+                        if getattr(getattr(cand, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                            first_ctx = cand
+                            break
+                    except Exception:
+                        continue
+                if first_ctx is not None:
+                    await self.poll_extension_proactive(context=first_ctx, scope="private", now=now)
             if not self._closed:
                 await asyncio.to_thread(
                     self._note_coordinator, self.tasks.now(), "running", "contact_schedule_running",

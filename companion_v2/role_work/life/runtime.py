@@ -562,6 +562,22 @@ class RoleLifeRuntime:
         if alarm_at is not None and due_at == alarm_at:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         self.app.notify()
+        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+        if callable(emitter):
+            try:
+                emitter("role.state_changed", {
+                    "kind": "sleep",
+                    "asleep": True,
+                    "is_sleeping": True,
+                    "sleep_state": "sleeping",
+                    "sleep_kind": sleep_kind,
+                    "planned_wake_at": work.due_at.isoformat() if work.due_at else "",
+                    "role_id": self.owner.persona_id,
+                    "context_key": self.context.key,
+                    "source": "role_life.sleep_start",
+                })
+            except Exception:
+                pass
         return saved
 
     def _start_due_night_sleep(self, now):
@@ -619,6 +635,20 @@ class RoleLifeRuntime:
             observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
+        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+        if callable(emitter):
+            try:
+                emitter("role.state_changed", {
+                    "kind": "sleep",
+                    "asleep": False,
+                    "is_sleeping": False,
+                    "sleep_state": "awake",
+                    "role_id": self.owner.persona_id,
+                    "context_key": self.context.key,
+                    "source": "role_life.wake",
+                })
+            except Exception:
+                pass
         return saved
 
     def reading_unsettled(self, activity, *, scheduled=False):
