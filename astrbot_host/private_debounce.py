@@ -112,6 +112,7 @@ class PrivateDebounce:
                                     if resolution_timeout is not None and resolution_timeout > 0 else None)
         self._pending: dict[str, Pending] = {}
         self._active_prewarm_tasks: set[asyncio.Task[Any]] = set()
+        self._active_semantic_tasks: set[asyncio.Task[Any]] = set()
         self._lock = asyncio.Lock()
         self._sequence = 0
         self._closed = False
@@ -226,8 +227,6 @@ class PrivateDebounce:
             return None
         if self.policy is not None and not self.policy.enabled:
             return None
-        self._sequence += 1
-        ticket = self._sequence
         received = self._clock() if received_at is None else received_at
         pending = self._pending.get(key)
         created_at = getattr(event, "created_at", None)
@@ -256,14 +255,13 @@ class PrivateDebounce:
                     return None
             entries = [*initial_entries, (event, text, created_at)]
             tickets: list[int] = []
-            if initial_entries:
-                base_ticket = ticket - 1
-                # Assign strictly increasing synthetic tickets before the owner ticket.
-                for idx in range(len(initial_entries)):
-                    self._sequence += 1
-                    tickets.append(base_ticket + idx)
+            # Assign strictly increasing global sequence tickets for any replayed
+            # entries first, then for the new owning event (never reusing prior tickets).
+            for _ in initial_entries:
                 self._sequence += 1
-                ticket = self._sequence
+                tickets.append(self._sequence)
+            self._sequence += 1
+            ticket = self._sequence
             tickets.append(ticket)
             policy = self.policy
             any_prior_cue = any(has_deferral_or_media_cue(item[1]) for item in initial_entries)
@@ -293,23 +291,26 @@ class PrivateDebounce:
             self._pending[key] = pending
             return Reservation(pending, ticket)
 
+        if pending.force_ready:
+            return None
+
         combined_attachments = (*pending.attachments, *initial_attachments, *incoming_attachments)
         if initial_attachments or incoming_attachments:
             combined_types = [_attachment_kind(part) for part in combined_attachments]
             if combined_types.count("Image") > MAX_INPUT_IMAGES or combined_types.count("Reply") > 1:
+                self.flush(key)
                 return None
         if pending.attachments and pending.state == "active" and pending.owner is not event:
             self._transfer_attachment_files(pending.attachments, pending.owner, event)
         if initial_attachments:
             pending.attachments.extend(initial_attachments)
         pending.attachments.extend(incoming_attachments)
-        if initial_entries:
-            for item in initial_entries:
-                self._sequence += 1
-                pending.entries.append(item)
-                pending.tickets.append(self._sequence)
+        for item in initial_entries:
             self._sequence += 1
-            ticket = self._sequence
+            pending.entries.append(item)
+            pending.tickets.append(self._sequence)
+        self._sequence += 1
+        ticket = self._sequence
         pending.entries.append((event, text, created_at))
         pending.tickets.append(ticket)
         pending.created = min(pending.created, received)
@@ -809,10 +810,13 @@ class PrivateDebounce:
                                 name=f"companion:laya-debounce:{pending.key}",
                             )
 
+                            self._active_semantic_tasks.add(task)
+
                             def _on_semantic_done(
                                 done_task: asyncio.Task[tuple[str | None, bool]],
                                 _refund=_refund_slot,
                             ) -> None:
+                                self._active_semantic_tasks.discard(done_task)
                                 if done_task.cancelled():
                                     _refund(refund_launch=False)
                                     return
@@ -1054,9 +1058,9 @@ class PrivateDebounce:
             return True
 
     def flush(self, key):
-        """End a collecting window at the next event-loop turn without dropping it."""
+        """End a collecting or active window at the next event-loop turn without dropping it."""
         pending = self._pending.get(key)
-        if pending is None or pending.state != "active":
+        if pending is None or pending.state not in {"active", "collecting"}:
             return False
         pending.force_ready = True
         pending.wake.set()
@@ -1075,19 +1079,32 @@ class PrivateDebounce:
         return merge_texts(item[1] for item in items)
 
     async def close(self):
+        semantic_tasks: list[asyncio.Task[Any]] = []
         async with self._lock:
             self._closed = True
             pending = tuple(self._pending.values())
             self._pending.clear()
             for item in pending:
+                sem_task = item.parallel_semantic_task
+                if sem_task is not None:
+                    semantic_tasks.append(sem_task)
                 self._cancel_prewarm(item)
                 item.state = "closed"
                 item.wake.set()
             prewarm_tasks = tuple(self._active_prewarm_tasks)
             self._active_prewarm_tasks.clear()
-        cancelling = [task for task in prewarm_tasks if not task.done()]
+            tracked_semantic = tuple(self._active_semantic_tasks)
+            self._active_semantic_tasks.clear()
+        seen_ids: set[int] = set()
+        cancelling: list[asyncio.Task[Any]] = []
+        for task in (*prewarm_tasks, *semantic_tasks, *tracked_semantic):
+            if task is not None and not task.done() and id(task) not in seen_ids:
+                seen_ids.add(id(task))
+                cancelling.append(task)
         for task in cancelling:
-            task.cancel()
+            cancelling_count = getattr(task, "cancelling", None)
+            if not (callable(cancelling_count) and cancelling_count() > 0):
+                task.cancel()
         if cancelling:
             await asyncio.wait(cancelling, timeout=0.5)
         if self.semantic is not None:
