@@ -2213,7 +2213,9 @@ class MultiHostSession:
                             "live": prewarm.relationship_profile_live,
                             "fields": prewarm.relationship_profile_fields,
                         },
-                        "_prewarm_image_access_warmed": prewarm.image_access_warmed,
+                        # SpeculativePrewarmBundle does not carry this flag; keep the key
+                        # (consumers check for True) but never raise when it is missing.
+                        "_prewarm_image_access_warmed": getattr(prewarm, "image_access_warmed", False),
                         "debounce_prewarm": {
                             "reused": True,
                             "elapsed_ms": prewarm.elapsed_ms,
