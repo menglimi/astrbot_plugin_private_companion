@@ -123,6 +123,8 @@ GROUP_INSTRUCTION = (
 CURRENT_TIME_MEANING = (
     "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
     "历史消息与摘要保留各自日期，不能充当当前时间。"
+    "当 local_calendar_context 或 current_local_time 标注 timezone_mode=\"follow_user\"（同频陪伴）时，"
+    "角色的实际生活时钟与昼夜节律已与该时区同步，严格以该时间与时段为准，绝不要自行换算回境外城市的现实 UTC 时差。"
 )
 SENT_CONTINUATION_INSTRUCTION = (
     SENT_MESSAGE_INSTRUCTION +
@@ -698,6 +700,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             perception_snapshot["settings"] = {**PERCEPTION_DEFAULTS, **captured}
         return perception_snapshot["settings"]
 
+    def conversation_timezone():
+        if "timezone" not in perception_snapshot:
+            from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+            configured = perception_settings()["calendar_timezone"]
+            perception_snapshot["timezone"] = effective_conversation_timezone(
+                runtime, configured, context=context, return_policy=True)
+        return perception_snapshot["timezone"]
+
     def optional(name, load, *, include_in_background=True, stable=False):
         began = time.monotonic()
         block, rendered, state = None, None, "empty"
@@ -1017,6 +1028,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
         settings = perception_settings()
+        effective_tz, tz_policy = conversation_timezone()
+        follow_user_active = (
+            tz_policy is not None
+            and tz_policy.effective_mode == "follow_user"
+            and effective_tz == tz_policy.effective_role_timezone
+        )
         perception_data, instructions = {}, []
         if settings["calendar_enabled"]:
             annual_calendars = None
@@ -1031,12 +1048,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             # local_calendar_context already carries timezone, local_date,
             # weekday, local_time and period, eliminating the duplicate
             # current_local_time projection and disabled stub noise.
-            payload = project_local_date(at, settings["calendar_timezone"], annual_calendars,
+            payload = project_local_date(at, effective_tz, annual_calendars,
                 holiday_enabled=settings["holiday_enabled"], holiday_country=settings["holiday_country"],
                 lunar_enabled=settings["lunar_enabled"], almanac_enabled=settings["almanac_enabled"],
                 automatic_solar_terms_enabled=settings["automatic_solar_terms_enabled"],
                 solar_term_port=getattr(messages, "solar_term_port", None))
-            perception_data["local_calendar_context"] = _compact_calendar_payload(payload)
+            compact_calendar = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_calendar, dict):
+                compact_calendar["timezone_mode"] = "follow_user"
+            perception_data["local_calendar_context"] = compact_calendar
             if settings["current_time_enabled"]:
                 time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
                 instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
@@ -1044,10 +1064,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if settings["almanac_enabled"]:
                 instructions.append(ALMANAC_INSTRUCTION)
         elif settings["current_time_enabled"]:
-            payload = project_local_date(at, settings["calendar_timezone"],
+            payload = project_local_date(at, effective_tz,
                 holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
                 almanac_enabled=False)
-            perception_data["current_local_time"] = _compact_calendar_payload(payload)
+            compact_time = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_time, dict):
+                compact_time["timezone_mode"] = "follow_user"
+            perception_data["current_local_time"] = compact_time
             time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
             instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         # Health material is private by construction: mobile telemetry is keyed
@@ -1122,14 +1145,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 except Exception as error:
                     logger.warning("[CompanionV2] 私聊生日日期参考降级 error_type=%s", type(error).__name__)
         personal_dates = project_personal_dates(
-            at, settings["calendar_timezone"], role_birthday=role_birthday,
+            at, effective_tz, role_birthday=role_birthday,
             user_birthday=user_birthday)
         if context.scope.kind is ScopeKind.PRIVATE and runtime is not None:
             try:
                 from companion_v2.relationships import anniversaries
                 personal_dates["auto_anniversaries"] = list(anniversaries.upcoming(
                     runtime, context, at,
-                    timezone_name=settings["calendar_timezone"], lookahead_days=3))
+                    timezone_name=effective_tz, lookahead_days=3))
             except Exception as error:
                 logger.warning("[CompanionV2] 互动纪念日日期参考降级 error_type=%s", type(error).__name__)
         if personal_dates["entries"] or personal_dates.get("auto_anniversaries"):
@@ -1239,7 +1262,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 mem_delegated = bool(mem_ctx.delegated())
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
             _memory_materials(mem_ctx, context, native_input, at,
-                              perception_settings()["calendar_timezone"])))
+                              conversation_timezone()[0])))
         # Avoid double memory injection when the external memory plugin already
         # owns foreground LLM hook injection (e.g. memory_companion / LivingMemory).
         if external_memory is not None and not (
@@ -1250,7 +1273,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("legacy_memory", lambda: _material_section("迁入的历史资料",
             LEGACY_MEMORY_INSTRUCTION,
             _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     perception_settings()["calendar_timezone"])))
+                                     conversation_timezone()[0])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))

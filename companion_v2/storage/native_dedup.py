@@ -50,6 +50,7 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 _ROLE_CACHE_MAX = 512
 _CONTEXT_CACHE_MAX = 2048
 _UNHASHED_PER_RUNTIME_MAX = 32
+_MATCHING_HASHES_PER_RUNTIME_MAX = 256
 _CACHE_LOCK = threading.Lock()
 _ROLE_BLOB_CACHE: OrderedDict[str, str] = OrderedDict()
 _CONTEXT_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -109,6 +110,28 @@ DEDUP_INDEX_STATEMENTS = (
     "json_extract(context_json, '$.role_binding.scope.installation_id'), "
     "scope_kind, "
     "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "context_hash)",
+    # Covering index for ``scope_family`` private and group window resolution.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_scope_family "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+    "json_extract(context_json, '$.role_binding.scope.platform'), "
+    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+    "json_extract(context_json, '$.role_binding.scope.account_id'), "
+    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
+    "json_extract(context_json, '$.audience.scope.kind'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "context_hash)",
+    # Covering index for cross-account link context and history lookups.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_account_link "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "json_extract(context_json, '$.audience.scope.platform'), "
+    "json_extract(context_json, '$.audience.scope.bot_id'), "
+    "json_extract(context_json, '$.audience.scope.account_id'), "
+    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "scope_kind, "
     "context_hash)",
 )
 
@@ -532,14 +555,12 @@ def matching_context_hashes(
 ) -> tuple[str, ...]:
     """Return all ``context_hash`` values in ``conversation_contexts`` matching ``where_sql``.
 
-    Because ``conversation_contexts`` holds only one row per distinct window
-    context (typically dozens of rows), evaluating ``json_extract(context_json, ...)``
-    filters against it takes microseconds and avoids scanning large tables.
-
-    Results are revision-cached on a runtime whose write epochs are tracked, so
-    repeated scans in one tick are free. A transient read failure never enters the
-    cache; by default it fails open to an empty tuple, while a cache loader may
-    pass ``raise_on_transient=True`` to propagate ``_TransientReadError``.
+    Results are served by covering expression indexes on ``conversation_contexts``
+    and revision-cached on a runtime whose write epochs are tracked, so repeated
+    scans in one tick are free while bypassing active write transactions. A
+    transient read failure never enters the cache; by default it fails open to an
+    empty tuple, while a cache loader may pass ``raise_on_transient=True`` to
+    propagate ``_TransientReadError``.
     """
     try:
         if not _has_table(runtime_or_conn, "conversation_contexts"):
@@ -550,12 +571,14 @@ def matching_context_hashes(
             raise transient from error
         return ()
 
+    params_tuple = tuple(parameters)
+
     def load() -> tuple[str, ...]:
         try:
             rows = _read_all(
                 runtime_or_conn,
                 f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
-                parameters,
+                params_tuple,
             )
         except (sqlite3.OperationalError, StorageOpenError) as error:
             transient = transient_read_error(error)
@@ -569,7 +592,7 @@ def matching_context_hashes(
             if (row["context_hash"] if hasattr(row, "keys") else row[0])
         )
 
-    cache_key = ("native_dedup.matching_context_hashes", where_sql, parameters)
+    cache_key = ("native_dedup.matching_context_hashes", where_sql, params_tuple)
     try:
         return cached_read(runtime_or_conn, cache_key, _CONTEXT_HASH_TABLES, load)
     except _TransientReadError:

@@ -597,16 +597,22 @@ class ConversationMessages:
                 raise TaskError("important_dates_snapshot_invalid", "sealed important dates are invalid")
             important_date_settings = important_dates["settings"]
         calendar_enabled = perception_values is None or perception_values["calendar_enabled"]
-        timezone_name = perception_values["calendar_timezone"] if perception_values else self.timezone_name
+        configured_timezone = perception_values["calendar_timezone"] if perception_values else self.timezone_name
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+        timezone_name, tz_policy = effective_conversation_timezone(
+            self.runtime, configured_timezone, context=context, return_policy=True)
         if calendar_enabled:
-            calendar_payload = json.dumps(project_local_date(calendar_at, timezone_name, annual_calendars,
-                                          lunar_enabled=perception_values is None or perception_values["lunar_enabled"],
-                                          holiday_enabled=perception_values is None or perception_values["holiday_enabled"],
-                                          holiday_country=perception_values["holiday_country"] if perception_values else "CN",
-                                          automatic_solar_terms_enabled=perception_values is not None and perception_values["automatic_solar_terms_enabled"],
-                                          almanac_enabled=perception_values is not None and perception_values["almanac_enabled"],
-                                          solar_term_port=self.solar_term_port),
-                                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            projected_calendar = project_local_date(calendar_at, timezone_name, annual_calendars,
+                lunar_enabled=perception_values is None or perception_values["lunar_enabled"],
+                holiday_enabled=perception_values is None or perception_values["holiday_enabled"],
+                holiday_country=perception_values["holiday_country"] if perception_values else "CN",
+                automatic_solar_terms_enabled=perception_values is not None and perception_values["automatic_solar_terms_enabled"],
+                almanac_enabled=perception_values is not None and perception_values["almanac_enabled"],
+                solar_term_port=self.solar_term_port)
+            if (tz_policy is not None and tz_policy.effective_mode == "follow_user"
+                    and timezone_name == tz_policy.effective_role_timezone):
+                projected_calendar["timezone_mode"] = "follow_user"
+            calendar_payload = json.dumps(projected_calendar, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             contributions.append(ContextContribution(
                 "calendar:" + timezone_name, "conversation.calendar", "local_calendar_context",
                 ContributionState.READY, calendar_payload))

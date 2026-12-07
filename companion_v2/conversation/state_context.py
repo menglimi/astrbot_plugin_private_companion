@@ -18,7 +18,10 @@ from companion_v2.role_work.state.configuration import (
     STATE_INJECTION_MODES,
 )
 from companion_v2.role_work.state.cycle_prompts import reply_instruction
-from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
+from companion_v2.role_work.state.service import (
+    INSTRUCTION as STATE_INSTRUCTION,
+    frame_active_sleep_state,
+)
 from companion_v2.sources.dependencies import link, validation_batch
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.repositories import SourceRepository
@@ -455,6 +458,30 @@ class ConversationStateContext:
         return FEELING_ONLY_STATE_INSTRUCTION if cls.is_feeling_only(materials) else STATE_INSTRUCTION
 
     @staticmethod
+    def _sleep_framing_instruction(simulation, *, observed_at=None):
+        if not isinstance(simulation, dict):
+            return ""
+        sleep = simulation.get("sleep_execution")
+        if not isinstance(sleep, dict) or sleep.get("state") != "sleeping":
+            return ""
+        if "slept_minutes" not in sleep and observed_at is not None:
+            _, sleep = frame_active_sleep_state(simulation, sleep, at=observed_at)
+        note = sleep.get("sleep_progress_note")
+        stale = bool(sleep.get("pre_bedtime_state_stale"))
+        if not note and not stale:
+            return ""
+        parts = []
+        if note:
+            parts.append("【当前睡眠进度】" + str(note))
+        if stale:
+            parts.append(
+                "注意：role_state 的文字记录冻结于本次入睡之前，已过期且已被清理；"
+                "若此刻被消息打断或即将到点醒来，请严格以 sleep_execution 的已睡时长与计划醒来时间为准，"
+                "表现为睡梦中被吵醒或快醒的迷糊状态，切勿复述入睡前的“正犯困/这就去睡了”。"
+            )
+        return "\n" + "".join(parts)
+
+    @staticmethod
     def instruction(materials, *, cycle_guidance=None):
         blocks, simulations, schedules = [], [], []
         intensity, max_facets, max_chars, cycle_hint_mode = None, 0, 0, DEFAULT_REPLY_CYCLE_HINT_MODE
@@ -493,6 +520,10 @@ class ConversationStateContext:
                 blocks.append(reply_instruction(simulation, guidance=""))
             blocks.append(mood.prompts.reply(simulation.get("values", {}).get("mood"), dynamics,
                                              neutral=dynamics.get("neutral", True)))
+            sleep_note = ConversationStateContext._sleep_framing_instruction(
+                simulation, observed_at=projection.get("observed_at"))
+            if sleep_note:
+                blocks.append(sleep_note)
         # The role_schedule material already carries the JSON items once; emit rules only here.
         blocks.extend(schedule_instruction(item, include_items=False) for item in schedules)
         if intensity:

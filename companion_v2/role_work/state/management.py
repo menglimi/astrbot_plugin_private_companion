@@ -11,6 +11,7 @@ from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.delivery.presence_diagnostics import describe_presentation
 from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
 from companion_v2.sources.dependencies import validation_batch
 from .ownership import role_schedule_key
 from .configuration import (DEFAULTS, GROUP, OWNER, PERMISSIONS, role_target_for,
@@ -116,12 +117,18 @@ class StateManagement:
                 review_deferred_by_sleep = due_dt <= now
             except ValueError:
                 review_deferred_by_sleep = review_due_at <= stamp(now)
+        tz_policy = resolve_role_timezone_policy(
+            self.app.runtime,
+            self.context,
+            planning_timezone=settings["planning_timezone"],
+        )
         settings["mood_cross_window"] = True
-        local_day = now.astimezone(ZoneInfo(settings["planning_timezone"]))
+        local_day = now.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
         day_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
         day_end = day_start + timedelta(days=1)
         watchdog_stats = combined_health_stats(self.app, self.context, now=now)
         return {"settings": settings,
+            "timezone_policy": tz_policy.document(),
             "body_scope": {"installation_id": self.context.scope.installation_id,
                 "bot_id": self.context.scope.bot_id, "role_id": self.context.role_binding.role.subject_id,
                 "settings": [name for name in DEFAULTS if name in ("hunger_enabled", "health_enabled") or name.startswith("cycle_")]},

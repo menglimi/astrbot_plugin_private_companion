@@ -149,6 +149,8 @@ async def collect_fields(registry, invocation, request, session, *, guard):
         settings = getattr(registry.application, "perception_settings", None)
         if settings is not None:
             name = settings.capture(context, at)["settings"].get("calendar_timezone") or name
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+        name = effective_conversation_timezone(getattr(registry.application, "runtime", None), name, context=context)
         guard()
         material = references.prompt_material(context, local_date=at.astimezone(ZoneInfo(name)).date().isoformat())
         fields["current_outfit"] = material.get("daily_outfit")

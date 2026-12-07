@@ -360,10 +360,12 @@ def validate_changes(changes, reset=()):
 def read_settings(runtime, context):
     """One window read of this group; unusable stored values fall back to defaults."""
     from .configuration import LifeConfigurationOwner, configuration_fields, target_for, values
+    from .timezone_policy import effective_sleep_settings
     try:
         snapshot = LifeConfigurationOwner(runtime.configuration_store).read(
             target_for(context), configuration_fields())
-        return Settings.from_values(values(snapshot))
+        effective, _ = effective_sleep_settings(runtime, context, values(snapshot), life_snapshot=snapshot)
+        return Settings.from_values(effective)
     except (ValueError, TypeError, KeyError):
         return Settings.from_values(DEFAULTS)
 

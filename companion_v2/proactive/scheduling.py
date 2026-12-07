@@ -749,6 +749,8 @@ class ContactSchedule:
         result = self._planning_preferences(context, at, preference_cache)
         if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            return None
         instruction, _ = self.bound_role(context, at)
         preferences = require(result)
         if preferences.kill_switch_reason():
@@ -821,6 +823,9 @@ class ContactSchedule:
         from companion_v2.conversation.native_turns import foreground_busy
         if foreground_busy(self.runtime, context, at=at):
             self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
+            return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
             return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
@@ -897,9 +902,24 @@ class ContactSchedule:
             self._note_window(context, row, at, "rhythm", "skipped", "closing_silence", next_at=closing_hold)
             return None
         soft_event_blocked = self._recent_attempt_blocking(context, at, min(base_interval, SOFT_EVENT_MIN_GAP))
-        if soft_event_blocked and burst is None:
-            self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
-            return None
+        if soft_event_blocked:
+            if self.wake_events is not None:
+                nudge_cooldown = min(
+                    base_interval,
+                    timedelta(minutes=max(1, preferences.values["morning_nudge_delay_minutes"])),
+                )
+                if not self._recent_attempt_blocking(context, at, nudge_cooldown):
+                    candidate = self.wake_events.select(context, preferences, at, source=event.source,
+                                                         interaction=interaction)
+                    if candidate is not None and candidate[2].get("action") == "wake_nudge":
+                        opportunity, intents, marker = candidate
+                        intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                            context.scope, at, (event.source,)))) for intent in intents)
+                        return context, opportunity, intents, batch["role_instruction"], {
+                            **origin, "morning_event": marker}
+            if burst is None:
+                self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+                return None
         if not soft_event_blocked:
             if self.wake_events is not None:
                 candidate = self.wake_events.select(context, preferences, at, source=event.source,
@@ -1686,7 +1706,7 @@ class ContactSchedule:
         preferences.require_contact("followup")
 
     def _recent_attempt_blocking(self, context, at, cooldown, *, include_skips=False):
-        """True if a recent contact task ran inside the cooldown window.
+        """True if a recent contact task or confirmed delivery ran inside ``cooldown``.
 
         When ``include_skips`` is False, a model ``skip`` retires only its own
         opportunity ID. Ordinary slots check all attempts at the base interval,
@@ -1694,6 +1714,10 @@ class ContactSchedule:
         This avoids both immediate fallback after a skip and treating silence
         from an unsent draft as another unanswered contact.
         """
+        contacts = getattr(self, "contacts", None)
+        delegate = getattr(contacts, "recent_contact_cooldown_blocking", None)
+        if callable(delegate):
+            return delegate(context, at, cooldown, include_skips=include_skips)
         cutoff = stamp(at - cooldown)
         if include_skips:
             latest = cached_read(

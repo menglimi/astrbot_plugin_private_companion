@@ -610,8 +610,12 @@ class NativePerceptionWebAPI:
                     environment_settings = status["environment"]["settings"]
                 calendar = {"status": "disabled"}
                 if model_settings["calendar_enabled"]:
+                    from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+                    effective_tz, tz_policy = effective_conversation_timezone(
+                        runtime, model_settings["calendar_timezone"], context=context, return_policy=True)
                     calendar = {"status": "available", **project_local_date(
-                        observed_at, model_settings["calendar_timezone"],
+                        observed_at, effective_tz,
                         configured_annual_calendars(environment_settings["planning_annual_calendars"]),
                         holiday_enabled=model_settings["holiday_enabled"],
                         holiday_country=model_settings["holiday_country"],
@@ -619,6 +623,9 @@ class NativePerceptionWebAPI:
                         automatic_solar_terms_enabled=model_settings["automatic_solar_terms_enabled"],
                         almanac_enabled=model_settings["almanac_enabled"],
                         solar_term_port=getattr(getattr(app, "messages", None), "solar_term_port", None))}
+                    if (tz_policy is not None and tz_policy.effective_mode == "follow_user"
+                            and effective_tz == tz_policy.effective_role_timezone):
+                        calendar["timezone_mode"] = "follow_user"
                 return operator, environment_settings, calendar
 
             operator, environment_settings, calendar = await asyncio.to_thread(load_initial)

@@ -5,16 +5,18 @@ from datetime import time
 import json
 from zoneinfo import ZoneInfo
 
-from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget
+from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import OwnerSnapshot
 from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from .rest_gate import DEFAULTS as REST_GATE_DEFAULTS, LIMITS as REST_GATE_LIMITS
 from .rest_gate import validate_changes as validate_rest_changes, validate_values as validate_rest_values
+from .timezone_policy import DEFAULT_TIMEZONE_MODE, TIMEZONE_MODES
 
 GROUP = "role.life"
 DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "timezone": "Asia/Shanghai",
+            "timezone_mode": DEFAULT_TIMEZONE_MODE,
             "sleep_enabled": False, "sleep_time": "00:30", "sleep_timezone": "Asia/Shanghai",
             "sleep_variation_minutes": 20, "sleep_window_minutes": 120, "sleep_minutes": 480,
             "reading_enabled": False, "reading_share_in_group": False, "derive_enabled": True,
@@ -23,8 +25,9 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
             **REST_GATE_DEFAULTS}
 OWNER = "role.life.settings"
-SLEEP_FIELDS = frozenset(("sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes",
-                          "sleep_window_minutes", "sleep_minutes", "reading_share_in_group"))
+SLEEP_FIELDS = frozenset(("timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
+                          "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+                          "reading_share_in_group"))
 AFTERGLOW_MODES = ("auto", "轻", "标准", "明显")
 
 
@@ -55,6 +58,9 @@ def values(snapshot):
     result = {name.rsplit(".", 1)[-1]: value for name, value in source.items()}
     ZoneInfo(result["timezone"])
     ZoneInfo(result["sleep_timezone"])
+    if result.get("timezone_mode", DEFAULT_TIMEZONE_MODE) not in TIMEZONE_MODES:
+        raise ValueError("unsupported role timezone mode")
+    result["timezone_mode"] = result.get("timezone_mode", DEFAULT_TIMEZONE_MODE)
     for name in ("diary_time", "sleep_time"):
         parsed = time.fromisoformat(result[name])
         if parsed.tzinfo is not None or parsed.second or parsed.microsecond or len(result[name]) != 5:
@@ -90,14 +96,29 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
     def is_shared(self, field):
         return field.group_id == GROUP and field.field_id.rsplit(".", 1)[-1] in SLEEP_FIELDS
 
+    def adopt_window_value_on_write(self, field, changed_fields):
+        if field.field_id == GROUP + ".timezone_mode":
+            return field.field_id in changed_fields
+        return super().adopt_window_value_on_write(field, changed_fields)
+
+    def _validate_timezone_mode_changes(self, changes):
+        key = GROUP + ".timezone_mode"
+        if key in (changes or {}):
+            value = changes[key]
+            if value not in TIMEZONE_MODES:
+                raise ConfigurationError("life_timezone_mode_invalid",
+                                         "timezone_mode must be follow_user or role_city")
+
     # The rest-gate fields are window-scoped and must not reach the reader in a
     # shape it would have to coerce, so a write is checked before it is stored.
     def preview_set(self, target, fields, *, changes):
         result = super().preview_set(target, fields, changes=changes)
+        self._validate_timezone_mode_changes(changes)
         validate_rest_changes(changes)
         return result
 
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
+        self._validate_timezone_mode_changes(changes)
         validate_rest_changes(changes, reset)
         return super().write(target, fields, changes=changes, reset=reset,
                              expected_revision=expected_revision, observed_at=observed_at)
