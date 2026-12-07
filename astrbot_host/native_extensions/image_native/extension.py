@@ -9,6 +9,13 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from .bootstrap import build_provider
+from .local_probe import (
+    free_local_backend_vram,
+    inspect_comfyui_workflow,
+    local_templates_and_presets,
+    probe_comfyui,
+    probe_sd_webui,
+)
 from .output_configuration import public_configuration, save_configuration, settings
 from .output_routing import OnlineImageBackend
 from .owner import NativeImageOwner
@@ -106,6 +113,61 @@ class ImageExtensionAPI:
                     "diagnostics": list(result.get("receipt", {}).get("diagnostics", ()) or ())}
         finally:
             await owner.close()
+
+    def _resolved_local_connection(self, backend: str, overrides: dict | None = None) -> tuple[str, str, dict]:
+        if backend not in {"comfyui", "sd_webui"}:
+            raise NativeImageError("invalid_configuration")
+        source = settings(self)
+        saved = source.get(backend) if isinstance(source.get(backend), dict) else {}
+        saved_url = str(saved.get("base_url") or "").strip().rstrip("/")
+        override = overrides if isinstance(overrides, dict) else {}
+        override_url = str(override.get("base_url") or "").strip().rstrip("/")
+        effective_url = override_url or saved_url
+        override_key = str(override.get("api_key") or "").strip()
+        # Security invariant: never forward a previously saved API key to a
+        # different unsaved draft URL.
+        if override_key:
+            effective_key = override_key
+        elif not override_url or override_url == saved_url:
+            effective_key = str(saved.get("api_key") or "").strip()
+        else:
+            effective_key = ""
+        return effective_url, effective_key, saved
+
+    async def probe_local_backend(self, backend: str, overrides: dict | None = None) -> dict:
+        base_url, api_key, saved = self._resolved_local_connection(backend, overrides)
+        if backend == "comfyui":
+            override = overrides if isinstance(overrides, dict) else {}
+            workflows = override.get("workflows") if isinstance(override.get("workflows"), dict) else saved.get("workflows")
+            return await probe_comfyui(base_url, api_key, workflows=workflows)
+        return await probe_sd_webui(base_url, api_key)
+
+    async def import_comfyui_workflow(
+        self,
+        raw_workflow,
+        *,
+        operation: str = "generate",
+        probe_nodes: bool = False,
+        overrides: dict | None = None,
+    ) -> dict:
+        base_url = ""
+        api_key = ""
+        if probe_nodes:
+            base_url, api_key, _ = self._resolved_local_connection("comfyui", overrides)
+        return await inspect_comfyui_workflow(
+            raw_workflow,
+            operation=operation,
+            base_url=base_url,
+            api_key=api_key,
+            probe_nodes=probe_nodes,
+        )
+
+    async def free_local_vram(self, backend: str, overrides: dict | None = None) -> dict:
+        base_url, api_key, _ = self._resolved_local_connection(backend, overrides)
+        return await free_local_backend_vram(backend, base_url, api_key)
+
+    def local_templates_and_presets(self) -> dict:
+        return local_templates_and_presets()
 
     def close(self):
         provider = self._native_v2_provider
