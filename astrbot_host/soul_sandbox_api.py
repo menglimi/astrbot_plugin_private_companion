@@ -28,6 +28,7 @@ from companion_v2.system_prompts.preview import (
 )
 
 from .management_identity import current_request_username, require_controller_management_operator
+from .session_topology import managed_native_origins
 
 
 logger = logging.getLogger(__name__)
@@ -121,18 +122,6 @@ def _summarize_conversations_sync(raw_entries: list[tuple[str, Any]]) -> list[di
     return sorted(seen.values(), key=lambda row: (row["updated_at"], row["umo"], row["cid"]), reverse=True)
 
 
-async def _managed_sandbox_origins(controller: Any) -> set[str]:
-    inventory = getattr(getattr(controller, "session_topology", None), "inventory", None)
-    if not callable(inventory):
-        return set()
-    settings = getattr(controller, "settings", None)
-    targets = await inventory(settings=settings if hasattr(settings, "all_targets") else None)
-    return {
-        row["unified_msg_origin"] for row in targets
-        if row.get("managed") and row.get("native") and row.get("unified_msg_origin")
-    }
-
-
 async def _list_sandbox_conversations(controller: Any) -> list[dict[str, Any]]:
     context = getattr(controller, "context", None)
     manager = getattr(context, "conversation_manager", None)
@@ -141,7 +130,7 @@ async def _list_sandbox_conversations(controller: Any) -> list[dict[str, Any]]:
         return []
 
     raw_entries: list[tuple[str, Any]] = []
-    for umo in sorted(await _managed_sandbox_origins(controller)):
+    for umo in sorted(await managed_native_origins(controller)):
         try:
             conversations = await _maybe_await(get_conversations(umo))
         except Exception:
@@ -220,7 +209,7 @@ class SoulSandboxWebAPI:
         cid = str(doc.get("cid") or "").strip()
         if not umo:
             return []
-        if umo not in await _managed_sandbox_origins(self.controller):
+        if umo not in await managed_native_origins(self.controller):
             raise TaskError("soul_sandbox_history_unavailable", "select a managed conversation window")
         window_size = int(doc.get("window_turns") or 12)
         return await _load_sandbox_history_window(self.controller, umo, cid, window_size)

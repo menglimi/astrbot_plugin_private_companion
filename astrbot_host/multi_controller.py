@@ -2260,6 +2260,8 @@ class AstrBotMultiController:
                     await setup_api.aclose()
                 except Exception as error:
                     logger.warning("[CompanionV2] 停机取消设置测试任务失败 error_type=%s", type(error).__name__)
+            from .context_editor_api import close_context_snapshots
+            await close_context_snapshots(self)
             from .exchange_rate import close_exchange_rate_services
             from .pricing_sources import close_pricing_catalog_services
             from .quota_service import close_quota_watch_services
