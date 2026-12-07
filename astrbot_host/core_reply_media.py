@@ -338,10 +338,15 @@ def frozen_image_locators(event):
             identifier = _identifier(part.id)
             if identifier is None:
                 continue
+            raw_chain = tuple(part.chain or ())
             embedded = tuple(image_locator(index, item.file, item.url)
-                             for index, item in enumerate(part.chain or ()) if type(item) is Image)
+                             for index, item in enumerate(raw_chain) if type(item) is Image)
             sender, client = _identifier(part.sender_id), None
             if event_platform_name(event) != "telegram":
+                if raw_chain and not embedded:
+                    # Host already populated Reply.chain with zero Image components;
+                    # do not fabricate a phantom image quote for pure-text replies.
+                    continue
                 client = OneBotClient(event)
             elif not embedded:
                 continue

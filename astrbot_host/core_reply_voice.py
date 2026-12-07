@@ -1650,6 +1650,7 @@ async def synthesize_deferred_whole_voice(
     renderer,
     delivery,
     authorize,
+    skip_cooldown_claim: bool = False,
 ):
     """Synthesize one whole-reply voice clip for post-text background delivery.
 
@@ -1704,7 +1705,7 @@ async def synthesize_deferred_whole_voice(
     claim_route = getattr(delivery, "claim_core_route", None)
     kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
-    has_cooldown_claim = callable(claim_route) and bool(cooldown)
+    has_cooldown_claim = (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:

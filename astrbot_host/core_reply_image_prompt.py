@@ -818,7 +818,14 @@ def _attachment_guidance(session):
     """Name this turn's direct attachments so the model cannot silently drop them."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator
     locators = getattr(session, "image_locators", ()) or ()
-    count = sum(1 for item in locators if isinstance(item, NativeImageLocator) or hasattr(item, "images"))
+    count = 0
+    for item in locators:
+        if isinstance(item, NativeImageLocator):
+            count += 1
+        elif hasattr(item, "images"):
+            quoted_images = getattr(item, "images", ()) or ()
+            if quoted_images:
+                count += len(quoted_images)
     if count == 0:
         return ""
     indices = "0" if count == 1 else f"0 到 {count - 1}"
