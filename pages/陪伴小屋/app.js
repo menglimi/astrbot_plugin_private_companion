@@ -6889,7 +6889,7 @@ const searchIndex=[
   ['开始使用','首次连接、陪伴通用模型、选择对象、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南']}],
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
-  ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
+  ['手机端连接','陪伴终端扫码配对、网关与上报','link-2','manage','mobile',{aliases:['二维码','扫码','扫码配对','二维码配对','扫一扫','手机配对','连接手机','陪伴终端','配对','网关','手机上报','已配对设备','Tailscale']}],
   ['外观与设置','主题、密度、圆角、字号、动效与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
