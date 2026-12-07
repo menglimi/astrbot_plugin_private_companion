@@ -52,10 +52,9 @@ def normalize_characters(value: Any, *, allow_tuple: bool = True) -> tuple[dict[
             raw_coord = item[axis]
             if type(raw_coord) not in (int, float):
                 raise NativeImageError("invalid_image_characters", unconfirmed=False)
-            numeric = float(raw_coord)
-            if not math.isfinite(numeric):
+            if type(raw_coord) is float and not math.isfinite(raw_coord):
                 raise NativeImageError("invalid_image_characters", unconfirmed=False)
-            clamped = round(max(0.0, min(1.0, numeric)), 3)
+            clamped = round(float(max(0.0, min(1.0, raw_coord))), 3)
             coords[axis] = 0.0 if clamped == 0.0 else clamped
         normalized.append({"prompt": cleaned_prompt, "x": coords["x"], "y": coords["y"]})
     return tuple(normalized)

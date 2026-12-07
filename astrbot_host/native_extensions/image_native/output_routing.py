@@ -25,7 +25,7 @@ from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoi
                                    normalize_comfyui_idle_unload_seconds, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
-                    aspect_ratio_dimensions, fingerprint)
+                    aspect_ratio_dimensions, fingerprint, normalize_characters)
 
 OPENAI_COMPATIBLE_PLATFORMS = frozenset({"openai", "openrouter", "agnes", "sensenova", "doubao"})
 DOUBAO_PLATFORM = "doubao"
@@ -142,7 +142,8 @@ REJECTED_REQUEST = "request_invalid"
 ABORTING_CODES = frozenset({"image_authority_revoked", "image_provider_stopped",
                            "image_usage_unavailable", "model_budget_exhausted", "model_budget_policy_changed",
                            "image_model_task_mismatch", "image_model_provider_unavailable",
-                           "image_model_session_closed", "model_request_already_started"})
+                           "image_model_session_closed", "model_request_already_started",
+                           "invalid_image_characters"})
 
 MAX_ERROR_BODY_BYTES = 4096
 MAX_ERROR_DETAIL_CHARS = 160
@@ -196,13 +197,21 @@ def _redact(value: str, secrets) -> str:
     return _BEARER.sub("Bearer ***", result)
 
 
-def _secrets(config, prompt: str = "", negative_prompt: str = ""):
+def _secrets(config, invocation):
     values = [config.get("api_key")]
     headers = config.get("custom_headers")
     if isinstance(headers, dict):
         values.extend(headers.values())
-    values.extend((prompt, negative_prompt))
-    return tuple(value for value in values if isinstance(value, str) and len(value) >= 4)
+    values.extend((invocation.prompt, invocation.negative_prompt))
+    arguments = invocation.envelope.get("arguments")
+    if isinstance(arguments, dict):
+        values.append(arguments.get("prompt"))
+        characters = arguments.get("characters")
+        if isinstance(characters, list):
+            values.extend(entry["prompt"].strip() for entry in characters
+                          if isinstance(entry, dict) and isinstance(entry.get("prompt"), str))
+    return tuple(sorted({value for value in values if isinstance(value, str) and len(value) >= 4},
+                        key=len, reverse=True))
 
 
 def _error_fields(raw: bytes) -> dict:
@@ -910,7 +919,7 @@ class OnlineImageBackend:
         submit_headers = dict(headers)
         if platform == MODELSCOPE_PLATFORM:
             submit_headers["X-ModelScope-Async-Mode"] = "true"
-        secrets = _secrets(config, invocation.prompt, invocation.negative_prompt)
+        secrets = _secrets(config, invocation)
         timeout = aiohttp.ClientTimeout(total=endpoint_timeout_seconds(config))
         extra_receipt = {}
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
@@ -1396,12 +1405,11 @@ class OutputRoutingBackend:
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
         arguments = invocation.envelope.get("arguments", {})
-        fallback_characters = (
-            invocation.parameters.get("characters")
-            or (arguments.get("characters")
-                if invocation.operation == "generate" and isinstance(arguments, dict)
-                else None)
-        )
+        fallback_characters = ()
+        if invocation.operation == "generate":
+            fallback_characters = invocation.parameters.get("characters", ())
+            if not fallback_characters and isinstance(arguments, dict) and "characters" in arguments:
+                fallback_characters = normalize_characters(arguments["characters"])
         for backend in self._routes(invocation.operation):
             routed = True
             operations = backend.operations
@@ -1439,7 +1447,12 @@ class OutputRoutingBackend:
             except Rejected as failure:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
-                diagnostics.append(dict(failure.diagnostics[0]))
+                diagnostic = dict(failure.diagnostics[0])
+                if effective_invocation is not invocation:
+                    diagnostic["detail"] = _redact(
+                        diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),
+                    )
+                diagnostics.append(diagnostic)
                 if failure.kind == REJECTED_STOP:
                     raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
                                            unconfirmed=False)
@@ -1457,7 +1470,7 @@ class OutputRoutingBackend:
                 rejected = True
                 continue
             except Exception as exc:
-                if (isinstance(exc, NativeImageError) and not exc.unconfirmed
+                if (isinstance(exc, NativeImageError) and not dispatched and not exc.unconfirmed
                         and exc.code == "unsupported_image_characters"):
                     diagnostics.append(_diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT))
                     unsupported_characters = True
@@ -1487,7 +1500,7 @@ class OutputRoutingBackend:
                     pre_fence_local_codes.append(exc.code)
                     if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
                         reason = exc.code
-                        detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation.prompt, effective_invocation.negative_prompt))
+                        detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation))
                 diagnostics.append(_diagnostic(config, 0, reason, _flatten(detail)[:280]))
                 rejected = True
         if request_invalid:

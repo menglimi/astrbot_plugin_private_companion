@@ -179,6 +179,8 @@ class ClosedSchemaAndNormalizationTests(unittest.IsolatedAsyncioTestCase):
 
         six_slots = [{"prompt": f"char {i}"} for i in range(6)]
         self.assertEqual(len(normalize_characters(six_slots)), 6)
+        bounded = normalize_characters([{"prompt": "1girl", "x": 10 ** 400, "y": -(10 ** 400)}])
+        self.assertEqual(bounded, ({"prompt": "1girl", "x": 1.0, "y": 0.0},))
 
         bad_cases = (
             [{"prompt": f"char {i}"} for i in range(7)],
@@ -638,6 +640,33 @@ class NAIBackendDualKeySanitizationAndFallbackTests(unittest.IsolatedAsyncioTest
         self.assertNotIn("characters", captured[0].parameters)
         self.assertIn("1girl, silver hair, on the left", captured[0].prompt)
         self.assertIn("1girl, black hair, on the right", captured[0].prompt)
+
+    async def test_routing_does_not_try_backup_after_slot_error_from_dispatched_request(self):
+        router = OutputRoutingBackend(
+            {"enabled": True, "backend": "auto",
+             "sd_webui": {"base_url": "http://127.0.0.1:7860"},
+             "operation_routes": {"generate": ["nai", "sd_webui"], "edit": []}},
+            self.root / "routes-dispatched",
+            context=self.context,
+        )
+        invocation = ImageInvocation(
+            "scope", "req-fenced", "inv-fenced", "origin", "generate",
+            "2girls, coffee shop", parameters={"characters": [{"prompt": "silver hair"}]},
+        )
+
+        async def fail_after_dispatch(_invocation, _references, dispatch):
+            await dispatch()
+            raise NativeImageError("unsupported_image_characters", unconfirmed=False)
+
+        with (
+            patch.object(NAIImageBackend, "execute", side_effect=fail_after_dispatch),
+            patch("astrbot_host.native_extensions.image_native.output_routing.NativeTransportBackend") as backup,
+        ):
+            with self.assertRaises(NativeImageError) as caught:
+                await router.execute(invocation, (), self._dispatch)
+            backup.return_value.execute.assert_not_called()
+        self.assertEqual(self.fences, 1)
+        self.assertEqual(caught.exception.code, "unsupported_image_characters")
 
     async def test_routing_fallback_to_online_backend_flattens_prompt_and_strips_characters(self):
         self.api.generate_for_companion.side_effect = None
