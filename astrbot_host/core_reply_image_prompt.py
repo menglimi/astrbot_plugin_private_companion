@@ -80,7 +80,10 @@ _COMPACT_TOOL_PURPOSES = {
 }
 
 
-def core_image_tool_contract(action, description, parameters, *, reference_limit=None):
+_NAI5_MODEL_RE = re.compile(r"^nai(?:-diffusion)?-?5\b", re.IGNORECASE)
+
+
+def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
         return description, parameters
@@ -89,15 +92,38 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     if has_limit:
         description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
+    has_values = isinstance(image_values, Mapping)
+    is_nai = bool(has_values and image_values.get("nai_backend"))
+    nai_model = str(image_values.get("nai_model") or "").strip() if has_values else ""
+    prompt_format = str(image_values.get("prompt_format") or "traditional").strip() if has_values else ""
+    is_nai5_tag = bool(is_nai and prompt_format == "nai" and _NAI5_MODEL_RE.match(nai_model))
+    if is_nai5_tag and isinstance(properties.get("characters"), dict):
+        items_props = (properties["characters"].get("items") or {}).get("properties")
+        if isinstance(items_props, dict) and isinstance(items_props.get("prompt"), dict):
+            items_props["prompt"]["description"] = (
+                "该角色的英文标签描述（可用 1.3::tag:: 权重及 source#动作 / target#动作 互动语法）。"
+            )
     prompt = properties.get("prompt")
     if isinstance(prompt, dict):
         if action == "image.edit":
-            prompt["description"] = (
+            prompt_desc = (
                 "画面或修改描述；多参考图按顺序写明图一、图二等用途；"
                 "模仿附图姿势时实际选择该图并赋予 pose，不能只转述姿势后省略图片。"
             )
+            if is_nai5_tag:
+                prompt_desc += (
+                    "\n后端为 NovelAI Diffusion V5（画师与画质词已自动前置，勿重复堆砌画师串），"
+                    "请输出英文逗号分隔标签，权重用 NAI 原生 1.3::tag:: / -2::tag::（勿用 (tag:1.3) 旧语法）。"
+                )
+            prompt["description"] = prompt_desc
         elif action == "image.mask_edit":
             prompt["description"] = "局部修改描述。"
+        elif is_nai5_tag:
+            prompt["description"] = (
+                "后端为 NovelAI Diffusion V5（画师与画质词已自动前置，勿重复堆砌画师串）。"
+                "请输出英文逗号分隔标签，并包含时段光影词（morning/afternoon/evening/night）；"
+                "权重语法使用 NAI 原生 1.3::tag:: 强化、-2::tag:: 局部抑制（勿用 (tag:1.3) 旧括号语法）。"
+            )
         else:
             prompt["description"] = "画面描述。"
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
@@ -199,8 +225,13 @@ def core_image_tools(session, offered):
             _, routes = model_route_material._image_routes(configuration["settings"], "generate")
             if routes and routes[0] == "nai" and nai.get("available"):
                 mode = nai.get("prompt_format")
+                extra_nai = {
+                    "nai_backend": True,
+                    "nai_model": str(nai.get("default_model") or "").strip(),
+                }
                 if mode in {"nai", "natural"}:
-                    values = {**values, "prompt_format": mode, "nai_backend": True}
+                    extra_nai["prompt_format"] = mode
+                values = {**values, **extra_nai}
         denial = image_request_denial(session.application.runtime, session.context, values)
     except Exception as error:
         logger.warning("[CompanionV2] 核心生图偏好暂不可用 error_type=%s", type(error).__name__)
