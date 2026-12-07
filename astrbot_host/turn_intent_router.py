@@ -33,6 +33,7 @@ from companion_v2.foundation.refs import ScopeKind
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_decision import core_decision_facts
 from .laya_client import _decision_from_result
+from .turn_semantics_bus import publish_turn_semantics
 
 
 logger = logging.getLogger(__name__)
@@ -68,14 +69,14 @@ def get_event_turn_intent_bundle(event: Any) -> TurnIntentBundle | None:
         return None
     try:
         direct = coerce_turn_intent_bundle(getter(TURN_INTENT_BUNDLE_EXTRA))
-        if direct is not None and direct.is_laya_bundle:
+        if direct is not None and direct.is_authoritative:
             return direct
         core = getter(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(core, Mapping):
             prepared = core.get("prepared")
             if isinstance(prepared, Mapping):
                 from_prepared = coerce_turn_intent_bundle(prepared.get("laya_turn_bundle"))
-                if from_prepared is not None and from_prepared.is_laya_bundle:
+                if from_prepared is not None and from_prepared.is_authoritative:
                     return from_prepared
     except Exception:
         return None
@@ -360,6 +361,10 @@ async def prepare_turn_intent_bundle(
     has_recent_sticker: bool | None = None,
     narrow_style_rules_present: bool | None = None,
     pending_host_signals: Collection[str] | Mapping[str, bool] | None = None,
+    memory_provider_active: bool = False,
+    affect_tracking_active: bool = False,
+    active_extension_mode: str = "",
+    host_context: Any = None,
     group_admission: Mapping[str, Any] | None = None,
     group_trigger: Mapping[str, Any] | None = None,
     service: Any = None,
@@ -541,6 +546,9 @@ async def prepare_turn_intent_bundle(
         has_recent_sticker=recent_sticker,
         narrow_style_rules_present=narrow_style,
         pending_host_signals=host_signals,
+        memory_provider_active=memory_provider_active,
+        affect_tracking_active=affect_tracking_active,
+        active_extension_mode=active_extension_mode,
     )
 
     # Optionally piggyback enabled group DECISION_QUESTIONS into the exact same
@@ -644,6 +652,25 @@ async def prepare_turn_intent_bundle(
 
     _mark_outcome("ok")
     _attach_bundle(prepared, event, bundle)
+    resolved_turn_id = str(
+        (prepared.get("turn_id") if isinstance(prepared, Mapping) else None)
+        or getattr(captured, "event_id", None)
+        or getattr(getattr(event, "message_obj", None), "message_id", None)
+        or ""
+    ).strip()
+    resolved_host_ctx = (
+        host_context
+        or getattr(application, "host_context", None)
+        or getattr(getattr(application, "controller", None), "context", None)
+    )
+    semantics_payload = publish_turn_semantics(
+        resolved_turn_id,
+        bundle,
+        host_context=resolved_host_ctx,
+        scope_kind=bundle.scope_kind,
+    )
+    if isinstance(prepared, dict):
+        prepared["turn_semantics"] = semantics_payload
     if piggybacked_fields is not None and isinstance(prepared, dict) and isinstance(answers, Mapping):
         bundled_decision = _extract_bundled_group_decision(
             answers,

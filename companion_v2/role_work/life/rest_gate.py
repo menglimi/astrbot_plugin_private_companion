@@ -94,28 +94,6 @@ LIMITS = {
     "rest_backlog_max_messages": (1, MAX_BACKLOG_ENTRIES),
 }
 REST_FIELDS = frozenset(DEFAULTS)
-# V1 ``_rest_reply_boundary_score``: a negative score means "do not reply", a
-# score at or above the wake threshold means "this is worth waking up for", and
-# everything else falls through to the probability or model decision.
-NO_REPLY_BOUNDARY = (r"(?:了|啦|吧|我|这(?:个|条|句|段)(?:消息|话|话题|内容|问题)?|这(?:条)?消息|本条消息|消息|哈|噢|哦|$|[，。！？,.!?])")
-NO_REPLY_PATTERN = re.compile(
-    r"(?:不用|不必|无需|别|不要|先别|暂时别|今晚别|今天别)(?:再)?(?:回(?:复)?|理我|搭理我|接话|说话|出声)"
-    + NO_REPLY_BOUNDARY)
-PROACTIVE_ONLY_PATTERN = re.compile(
-    r"(?:别|不要|先别|暂时别|今晚别|今天别).{0,10}主动.{0,8}(?:打扰|吵|发消息|找我|回(?:复)?|理我|搭理我|接话|说话)")
-CORRECTION_PATTERN = re.compile(
-    r"你.{0,6}(没睡|没在睡|不是在睡|不是睡|不在睡|还没睡|醒着|清醒|没休息|没在休息|不是在休息|不是休息|不在休息)"
-    r"|别装睡|别装休息|装睡|装睡觉|明明醒着|明明没睡|明明没休息|又没睡|又没休息")
-WAKEUP_PATTERN = re.compile(
-    r"快醒|醒醒|醒一醒|醒来|醒过来|别睡了?|别睡啦|别睡嘛|先别睡|别睡别睡|起床|起来|快起|回我一下|快回|马上回")
-QUIET_PATTERN = re.compile(
-    r"(?:不用|不必|无需|别|不要|先别|暂时别|今晚别|今天别)(?:再)?(?:回(?:复)?|理我|搭理我|接话|说话|出声)"
-    + NO_REPLY_BOUNDARY
-    + r"|(?:别|不要|先别|暂时别|今晚别|今天别).{0,10}(?:打扰|吵我|叫我|主动|发消息|找我)"
-    r"|(?:安静点|闭嘴|别说话|不要说话|别醒|继续睡)")
-GOODNIGHT_PATTERN = re.compile(r"(?:晚安|好梦|早点睡|早点休息|睡个好觉)")
-URGENT_PATTERN = re.compile(r"救命|出事|急|紧急|重要|不舒服|难受|害怕|崩溃|报警|医院|摔|痛")
-SOFT_WAKEUP_PATTERN = re.compile(r"醒了吗|睡了吗|在吗|能不能回|可以回吗|想你|陪我|听我说|还睡吗|还在睡吗")
 BACKLOG_INSTRUCTION = (
     "下面是角色休息期间到达、当时没有回复的私聊，按到达顺序列出，只作为醒来后的补看材料：不声称当时已经回过，不把整段休息说成没有收到消息，也不把它当成新请求重复索取信息。"
 )
@@ -220,43 +198,46 @@ def local_minutes(now, timezone):
     return local.hour * 60 + local.minute
 
 
-def boundary_score(text, *, turn_intent_bundle=None):
-    """V1 ``_rest_reply_boundary_score``: ``(score, reason)`` on compacted text.
+def boundary_score(
+    text,
+    *,
+    turn_intent_bundle=None,
+    prototype_router=None,
+    query_vector=None,
+):
+    """Return ``(score, reason)`` for rest/sleep boundary urgency.
 
-    Hard self-harm / crisis signals ALWAYS return ``(100, "hard_safety_crisis")``
-    regardless of bundle classification. Otherwise, when a Laya
-    ``TurnIntentBundle`` evaluated ``wake_urgency``, trust it authoritatively so
-    colloquial "急着买奶茶" / third-party "我妈叫我别说话" never mis-trigger.
+    1. Class-A hard safety guardrail: acute self-harm / crisis signals ALWAYS
+       return ``(100, "hard_safety_crisis")`` regardless of bundle or router state.
+    2. Authoritative ``TurnIntentBundle`` (Laya or offline ``prototype_router``)
+       evaluating ``wake_urgency``.
+    3. Direct zero-LLM ``<0.3ms`` ``SemanticPrototypeRouter`` fallback when a
+       query embedding vector is available (Fail-Open below ``tau=0.62``).
+    4. Strict Fail-Open ``(0, "normal")`` — zero regex keyword guessing so
+       colloquial "急着买奶茶" or third-party "我妈叫我别说话" never mis-trigger.
     """
     if has_hard_crisis_signal(text):
         return 100, "hard_safety_crisis"
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("wake_urgency"):
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("wake_urgency"):
+        prefix = "laya" if bundle.is_laya_bundle else "prototype"
         if bundle.wake_urgency == "urgent":
-            return 100, "laya_wake_urgent"
+            return 100, f"{prefix}_wake_urgent"
         if bundle.wake_urgency == "quiet_respect":
-            return -100, "laya_quiet_respect"
-        return 0, "laya_normal"
+            return -100, f"{prefix}_quiet_respect"
+        return 0, f"{prefix}_normal"
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return 0, "empty"
-    if NO_REPLY_PATTERN.search(compact):
-        return -100, "user_asks_no_reply"
-    proactive_only_quiet = bool(PROACTIVE_ONLY_PATTERN.search(compact))
-    if CORRECTION_PATTERN.search(compact):
-        return 100, "user_corrects_not_resting"
-    if WAKEUP_PATTERN.search(compact):
-        return 100, "explicit_wakeup_request"
-    if not proactive_only_quiet and QUIET_PATTERN.search(compact):
-        return -100, "user_asks_quiet"
-    if GOODNIGHT_PATTERN.search(compact):
-        return 100, "goodnight_ack"
-    if proactive_only_quiet:
-        return 0, "user_asks_no_proactive"
-    if URGENT_PATTERN.search(compact):
-        return 100, "urgent_or_explicit_wakeup"
-    if SOFT_WAKEUP_PATTERN.search(compact):
-        return 72, "soft_wakeup_request"
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False):
+                if match.route == "urgent":
+                    return 100, "prototype_wake_urgent"
+                if match.route == "quiet_respect":
+                    return -100, "prototype_quiet_respect"
     return 0, "normal"
 
 
@@ -438,11 +419,26 @@ def active_sleep_execution(runtime, context, *, now):
             "wake_at": wake_at, "until_seconds": until}
 
 
-def group_sleep_wake_urgency(text, *, turn_intent_bundle=None):
+def group_sleep_wake_urgency(
+    text,
+    *,
+    turn_intent_bundle=None,
+    prototype_router=None,
+    query_vector=None,
+):
     """Only actionable requests and urgent signals can interrupt group silence."""
-    score, reason = boundary_score(text, turn_intent_bundle=turn_intent_bundle)
+    score, reason = boundary_score(
+        text,
+        turn_intent_bundle=turn_intent_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
     if score >= 100 and reason not in {
-        "hard_safety_crisis", "laya_wake_urgent", "explicit_wakeup_request", "urgent_or_explicit_wakeup",
+        "hard_safety_crisis",
+        "laya_wake_urgent",
+        "prototype_wake_urgent",
+        "explicit_wakeup_request",
+        "urgent_or_explicit_wakeup",
     }:
         return 0, reason
     return score, reason

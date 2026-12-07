@@ -190,6 +190,10 @@ def _prepare_private_closing_with_recent(event, prepared, *, application, now=No
         return result, ()
     text = str(prepared.get("text") or getattr(native, "text", "") or "")
     bundle = prepared.get("laya_turn_bundle")
+    if bundle is None and event is not None:
+        from .turn_intent_router import get_event_turn_intent_bundle
+
+        bundle = get_event_turn_intent_bundle(event)
     decision_kwargs = {"current_text": text, "at": at, "has_media": _has_heavy_content(event)}
     if bundle is not None:
         decision_kwargs["turn_intent_bundle"] = bundle

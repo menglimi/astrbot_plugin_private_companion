@@ -24,9 +24,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
-import re
 from typing import Any, Mapping
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, normalize_utc, stamp
 
 
@@ -98,64 +98,6 @@ MILESTONE_STAGES: tuple[tuple[str, str, int, str], ...] = (
     ("soulmate", "灵魂相伴", 1120, "细水长流的笃定默契，柔和而真实"),
 )
 
-_APOLOGY_RE = re.compile(
-    r"(?:对不起|抱歉|不好意思|我错了|是我的错|怪我|刚才是我不好|别生气|别气了|原谅我|赔个不是|赔罪|是我太急|是我说重了|sorry|apologize)",
-    re.IGNORECASE,
-)
-_COMFORT_RE = re.compile(
-    r"(?:抱抱|摸摸头|摸头|别难过|别委屈|不委屈|不难过|哄哄你|哄你|乖啦|辛苦了|没事了|我陪你|我在呢|别伤心|给你顺顺毛|贴贴安慰)",
-    re.IGNORECASE,
-)
-_AFFECTION_RE = re.compile(
-    r"(?:好想你|很想你|想你了|超喜欢你|最喜欢你|喜欢你|爱你|贴贴|蹭蹭|亲亲|晚安好梦|么么|离不开你)",
-    re.IGNORECASE,
-)
-_CLOSE_RE = re.compile(
-    r"(?:有你真好|还是你懂我|只跟你说|跟你说个悄悄话|谢谢你一直陪我|靠你了|幸好有你|真贴心)",
-    re.IGNORECASE,
-)
-_WARM_RE = re.compile(
-    r"(?:谢谢|感谢|开心|太棒了|太好了|真不错|好玩|好吃|分享给你|陪我聊聊|辛苦啦|夸夸|你真好)",
-    re.IGNORECASE,
-)
-_LIVELY_RE = re.compile(
-    r"(?:哈哈|嘿嘿|嘻嘻|哇塞|绝了|笑死|冲呀|太逗了|好耶|耶！|yyds)",
-    re.IGNORECASE,
-)
-_RELAXED_RE = re.compile(
-    r"(?:早安|早上好|午安|晚安|吃了吗|在干嘛|忙完啦|下班啦|歇会儿|摸鱼|慢慢聊)",
-    re.IGNORECASE,
-)
-# Explicitly companion-directed harsh/hurtful phrases.
-# Generic venting terms ("烦死了", "气死了", "累死了", "好烦", "真没用", "有病吧")
-# MUST be syntactically anchored to a second-person target so everyday venting
-# ("今天上班烦死了", "老板这个需求烦死了", "加班累死了", "你没用过这个吗", "你讨厌什么")
-# is never misclassified as hostility toward the companion.
-_HURT_SECOND_PERSON_RE = re.compile(
-    r"(?:"
-    r"讨厌你|恨你|别烦我|别理我|不想理你|别跟我说话|离我远点|"
-    r"懒得搭理你|少管我|关你屁事|"
-    r"(?:烦死|气死|讨厌死)你|"
-    r"(?:被你|让你|叫你)(?:烦死|气死|气坏|折腾死)|"
-    r"你(?:是不是)?有病吧?|"
-    r"你(?:怎么(?:这么|老是|总是)?|真是?|真的|实在|太|好|很|这么|老是|总是|简直)?(?:烦死了|烦死人|太烦了|好烦|真烦|很烦|烦人|气死我了?)|"
-    r"你(?:怎么(?:这么|老是|总是)?|真是?|真的|实在|太|好|很|这么|简直)(?:笨|蠢|没用|讨厌|恶心)|"
-    r"你(?:别|不要|能不能别)(?:再)?(?:烦我|理我|说话|吵我|管我)"
-    r")",
-    re.IGNORECASE,
-)
-_HURT_RE = _HURT_SECOND_PERSON_RE
-_HURT_IMPERATIVE_RE = re.compile(r"(?:滚开|滚蛋|滚吧|闭嘴|去死)", re.IGNORECASE)
-_SELF_DIRECTED_HURT_RE = re.compile(r"我(?:自己)?(?:真笨|真蠢|真没用|好笨|好蠢|好烦|烦死了|气死了|累死了)")
-_REPORTED_THIRD_PARTY_RE = re.compile(
-    r"(?:他|她|老板|领导|同事|客户|甲方|老师|同学|别人|人家|对方)(?:居然|竟然|直接|还|就)?(?:让我|叫我|冲我|对我|跟我说|说我|骂我)",
-    re.IGNORECASE,
-)
-_AVOIDANT_RE = re.compile(
-    r"(?:算了吧|算了|随你吧|随便吧|随便你|没什么好说的|不想聊了|不聊了|懒得说|就那样吧|呵呵|哦。?$)",
-    re.IGNORECASE,
-)
-
 SIGNAL_KINDS = frozenset({
     "neutral",
     "relaxed",
@@ -169,6 +111,18 @@ SIGNAL_KINDS = frozenset({
     "comfort",
     "apology_comfort",
 })
+
+# Authoritative mapping from Laya / PrototypeRouter `affect_interaction_cue`
+# (and fallback `turn_posture`/`turn_tone`) to bounded `InteractionSignal`.
+_AFFECT_CUE_TO_SIGNAL_KIND: dict[str, str] = {
+    "neutral": "neutral",
+    "warm_affection": "warm",
+    "playful_banter": "lively",
+    "apology": "apology",
+    "comfort": "comfort",
+    "avoidant_cool": "avoidant",
+    "hurt_directed": "hurt",
+}
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -433,15 +387,26 @@ class EmotionalSpillSignal:
         }
 
 
-def _is_directed_hurt(cleaned: str) -> bool:
-    """Return True only when harsh/hurtful phrasing is directed at the companion."""
-    if _HURT_SECOND_PERSON_RE.search(cleaned):
-        return True
-    if _SELF_DIRECTED_HURT_RE.search(cleaned):
-        return False
-    if _HURT_IMPERATIVE_RE.search(cleaned) and not _REPORTED_THIRD_PARTY_RE.search(cleaned):
-        return True
-    return False
+def _signal_from_cue(cue: str | None, *, intensity: float = 1.0) -> InteractionSignal | None:
+    if not isinstance(cue, str) or not cue.strip():
+        return None
+    normalized = cue.strip().lower()
+    if normalized in SIGNAL_KINDS:
+        return InteractionSignal(
+            kind=normalized,
+            intensity=0.5 if normalized == "neutral" else intensity,
+            apology=normalized in ("apology", "apology_comfort"),
+            comfort=normalized in ("comfort", "apology_comfort"),
+        )
+    mapped = _AFFECT_CUE_TO_SIGNAL_KIND.get(normalized)
+    if mapped is None:
+        return None
+    return InteractionSignal(
+        kind=mapped,
+        intensity=0.5 if mapped == "neutral" else intensity,
+        apology=mapped == "apology",
+        comfort=mapped == "comfort",
+    )
 
 
 def classify_interaction_signal(
@@ -449,8 +414,20 @@ def classify_interaction_signal(
     *,
     explicit_kind: str | None = None,
     intensity: float = 1.0,
+    turn_intent_bundle: Any = None,
+    turn_semantics: Mapping[str, Any] | None = None,
+    prototype_router: Any = None,
+    query_vector: Any = None,
 ) -> InteractionSignal:
-    """Deterministic zero-LLM turn cue classifier with explicit override support."""
+    """Resolve turn-level affect cue via Laya/CEP semantics or Embedding prototypes.
+
+    Replaces the legacy 210-branch regex heuristics with strict semantic authority
+    and Fail-Open ``neutral`` safety when neither Laya nor an Embedding prototype
+    vector is available, eliminating false positives such as:
+    - ``"不好意思问下这题怎么解"`` -> ``neutral`` (never ``apology``)
+    - ``"这家店一点都不好吃"`` -> ``neutral`` (never ``warm``)
+    - ``"随便吧"`` -> ``neutral`` (never ``avoidant``)
+    """
     if explicit_kind is not None:
         kind = str(explicit_kind).strip().lower()
         return InteractionSignal(
@@ -459,35 +436,54 @@ def classify_interaction_signal(
             apology=kind in ("apology", "apology_comfort"),
             comfort=kind in ("comfort", "apology_comfort"),
         )
-    cleaned = " ".join(str(text or "").split()).strip()
-    if not cleaned:
+
+    # 1. Authoritative Laya / PrototypeRouter TurnIntentBundle head.
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_authoritative:
+        if bundle.has_head("affect_interaction_cue") and bundle.affect_interaction_cue is not None:
+            resolved = _signal_from_cue(bundle.affect_interaction_cue, intensity=intensity)
+            if resolved is not None:
+                return resolved
+        # Secondary derivation from core posture/tone heads when affect head was not mounted.
+        if bundle.turn_posture == "hostile":
+            return InteractionSignal(kind="hurt", intensity=intensity)
+        if bundle.turn_tone == "distant":
+            return InteractionSignal(kind="avoidant", intensity=intensity)
+        if bundle.turn_tone == "warm":
+            return InteractionSignal(kind="warm", intensity=intensity)
+        if bundle.turn_tone == "playful" or bundle.turn_posture == "playful":
+            return InteractionSignal(kind="lively", intensity=intensity)
         return InteractionSignal(kind="neutral", intensity=0.5)
 
-    has_apology = bool(_APOLOGY_RE.search(cleaned))
-    has_comfort = bool(_COMFORT_RE.search(cleaned))
-    if has_apology and has_comfort:
-        return InteractionSignal(kind="apology_comfort", intensity=intensity, apology=True, comfort=True)
-    if has_apology:
-        return InteractionSignal(kind="apology", intensity=intensity, apology=True, comfort=False)
-    if has_comfort:
-        return InteractionSignal(kind="comfort", intensity=intensity, apology=False, comfort=True)
+    # 2. Shared CEP v1 `turn_semantics.v1` snapshot (zero duplicate parsing).
+    if isinstance(turn_semantics, Mapping) and turn_semantics.get("source") in {"laya_bundle", "prototype_router"}:
+        cue_sig = _signal_from_cue(turn_semantics.get("affect_interaction_cue"), intensity=intensity)
+        if cue_sig is not None:
+            return cue_sig
+        posture = str(turn_semantics.get("turn_posture") or "").strip().lower()
+        tone = str(turn_semantics.get("turn_tone") or "").strip().lower()
+        if posture == "hostile":
+            return InteractionSignal(kind="hurt", intensity=intensity)
+        if tone == "distant":
+            return InteractionSignal(kind="avoidant", intensity=intensity)
+        if tone == "warm":
+            return InteractionSignal(kind="warm", intensity=intensity)
+        if tone == "playful" or posture == "playful":
+            return InteractionSignal(kind="lively", intensity=intensity)
+        return InteractionSignal(kind="neutral", intensity=0.5)
 
-    # Check companion-directed hurt before positive cues, never mistaking everyday
-    # third-party/work venting ("今天上班烦死了") or self-criticism ("我真笨") for hostility.
-    if _is_directed_hurt(cleaned):
-        return InteractionSignal(kind="hurt", intensity=intensity)
-    if _AVOIDANT_RE.search(cleaned) and len(cleaned) <= 24:
-        return InteractionSignal(kind="avoidant", intensity=intensity)
-    if _AFFECTION_RE.search(cleaned):
-        return InteractionSignal(kind="affectionate", intensity=intensity)
-    if _CLOSE_RE.search(cleaned):
-        return InteractionSignal(kind="close", intensity=intensity)
-    if _WARM_RE.search(cleaned):
-        return InteractionSignal(kind="warm", intensity=intensity)
-    if _LIVELY_RE.search(cleaned):
-        return InteractionSignal(kind="lively", intensity=intensity)
-    if _RELAXED_RE.search(cleaned):
-        return InteractionSignal(kind="relaxed", intensity=intensity)
+    # 3. Zero-LLM <0.3ms Embedding Semantic Prototype Router offline fallback.
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False) and getattr(match, "route", None):
+                proto_sig = _signal_from_cue(str(match.route), intensity=intensity)
+                if proto_sig is not None:
+                    return proto_sig
+
+    # 4. Strict Fail-Open: never guess affect from hand-written regexes.
+    del text
     return InteractionSignal(kind="neutral", intensity=0.5)
 
 
@@ -834,8 +830,22 @@ class AffectDynamicsStore:
         signal: InteractionSignal | None = None,
         at: datetime,
         bot_id: str = "",
+        turn_intent_bundle: Any = None,
+        turn_semantics: Mapping[str, Any] | None = None,
+        prototype_router: Any = None,
+        query_vector: Any = None,
     ) -> tuple[InteractionDynamics, InteractionSignal]:
-        resolved = signal if isinstance(signal, InteractionSignal) else classify_interaction_signal(text)
+        resolved = (
+            signal
+            if isinstance(signal, InteractionSignal)
+            else classify_interaction_signal(
+                text,
+                turn_intent_bundle=turn_intent_bundle,
+                turn_semantics=turn_semantics,
+                prototype_router=prototype_router,
+                query_vector=query_vector,
+            )
+        )
         with self.runtime.transaction():
             settings = self.read_settings(role_id, user_key, bot_id=bot_id)
             current = self.read_state(role_id, user_key, bot_id=bot_id)

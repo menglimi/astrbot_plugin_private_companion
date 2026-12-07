@@ -155,10 +155,16 @@ class AffectDynamicsPureTests(unittest.TestCase):
             avoidant_level=1.0,
             updated_at=T0,
         )
-        # Turn 1: sincere apology -> exact 0.35 repair factor (2.0 * 0.65 = 1.30).
+        # Turn 1: sincere apology via authoritative Laya affect_interaction_cue -> exact 0.35 repair factor.
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+        apology_bundle = TurnIntentBundle(
+            affect_interaction_cue="apology",
+            source="laya_bundle",
+            evaluated_heads=("affect_interaction_cue",),
+        )
         t1 = apply_interaction_turn(
             hurt_state,
-            classify_interaction_signal("对不起，刚才是我说重了"),
+            classify_interaction_signal("对不起，刚才是我说重了", turn_intent_bundle=apology_bundle),
             at=T0 + timedelta(seconds=1),
         )
         self.assertAlmostEqual(t1.hurt_level, 2.0 * (1.0 - APOLOGY_REPAIR_FACTOR), delta=0.02)
@@ -166,10 +172,15 @@ class AffectDynamicsPureTests(unittest.TestCase):
         # Still slightly hurt after 1 apology (no instant whiplash).
         self.assertEqual(t1.affect_label, "hurt")
 
-        # Turn 2: comfort -> exact 0.25 repair factor (~1.30 * 0.75 = 0.975).
+        # Turn 2: comfort via authoritative Laya affect_interaction_cue -> exact 0.25 repair factor.
+        comfort_bundle = TurnIntentBundle(
+            affect_interaction_cue="comfort",
+            source="laya_bundle",
+            evaluated_heads=("affect_interaction_cue",),
+        )
         t2 = apply_interaction_turn(
             t1,
-            classify_interaction_signal("抱抱，别委屈啦我陪你"),
+            classify_interaction_signal("抱抱，别委屈啦我陪你", turn_intent_bundle=comfort_bundle),
             at=T0 + timedelta(seconds=2),
         )
         self.assertAlmostEqual(t2.hurt_level, t1.hurt_level * (1.0 - COMFORT_REPAIR_FACTOR), delta=0.02)
@@ -178,31 +189,33 @@ class AffectDynamicsPureTests(unittest.TestCase):
         # Turn 3: apology + comfort -> hurt drops smoothly below active threshold (0.75).
         t3 = apply_interaction_turn(
             t2,
-            classify_interaction_signal("真的抱歉呀，摸摸头别难过了"),
+            classify_interaction_signal("真的抱歉呀，摸摸头别难过了", explicit_kind="apology_comfort"),
             at=T0 + timedelta(seconds=3),
         )
         self.assertLess(t3.hurt_level, 0.75)
         self.assertNotEqual(t3.affect_label, "hurt")
 
     def test_classifier_ignores_self_directed_frustration(self):
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
         sig = classify_interaction_signal("唉我真笨，连这都能忘")
-        self.assertNotEqual(sig.kind, "hurt")
-        directed = classify_interaction_signal("你真笨，别烦我")
+        self.assertEqual(sig.kind, "neutral")
+        hurt_bundle = TurnIntentBundle(
+            affect_interaction_cue="hurt_directed",
+            source="laya_bundle",
+            evaluated_heads=("affect_interaction_cue",),
+        )
+        directed = classify_interaction_signal("你真笨，别烦我", turn_intent_bundle=hurt_bundle)
         self.assertEqual(directed.kind, "hurt")
 
-    def test_classifier_guards_everyday_venting_and_detects_directed_hurt(self):
-        everyday_venting = (
+    def test_classifier_guards_everyday_venting_and_eliminates_regex_false_positives(self):
+        everyday_venting_and_traps = (
             "今天上班烦死了",
             "老板提的这个需求烦死了",
             "加班累死了",
             "气死了，甲方又改需求",
-            "烦死了",
-            "气死了",
-            "累死了",
-            "这破工具真没用",
-            "老板有病吧，周五晚上发消息",
-            "跟你说今天真的烦死了",
-            "你知道吗，差点气死了",
+            "不好意思问下这题怎么解",
+            "这家店一点都不好吃",
+            "随便吧",
             "老板让我闭嘴，真无语",
             "那个同事直接叫我滚蛋",
             "你没用过这个软件吗",
@@ -210,34 +223,21 @@ class AffectDynamicsPureTests(unittest.TestCase):
             "你讨厌什么食物",
         )
         baseline = InteractionDynamics(role_id="role-a", user_key="user-1", positive_level=1.5, updated_at=T0)
-        for idx, text in enumerate(everyday_venting):
+        for idx, text in enumerate(everyday_venting_and_traps):
             sig = classify_interaction_signal(text)
-            self.assertNotEqual(sig.kind, "hurt", msg=f"everyday venting misclassified as hurt: {text!r}")
+            self.assertEqual(sig.kind, "neutral", msg=f"offline fail-open must stay neutral: {text!r}")
+            self.assertFalse(sig.apology, msg=f"polite phrase must never trigger apology: {text!r}")
             after = apply_interaction_turn(baseline, sig, at=T0 + timedelta(seconds=idx + 1))
             self.assertEqual(after.hurt_level, 0.0, msg=f"everyday venting raised hurt_level: {text!r}")
             self.assertNotEqual(project_reply_temperature(after).tier, "guarded", msg=text)
 
-        directed_hurt = (
-            "你烦死了",
-            "你好烦啊",
-            "你真烦",
-            "烦死你了",
-            "别烦我",
-            "烦死了别理我",
-            "你气死我了",
-            "被你气死了",
-            "你真没用",
-            "你怎么这么没用",
-            "你有病吧",
-            "你是不是有病",
-            "讨厌你",
-            "你真讨厌",
-            "闭嘴",
-            "滚蛋",
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+        hurt_bundle = TurnIntentBundle(
+            affect_interaction_cue="hurt_directed",
+            source="laya_bundle",
+            evaluated_heads=("affect_interaction_cue",),
         )
-        for text in directed_hurt:
-            sig = classify_interaction_signal(text)
-            self.assertEqual(sig.kind, "hurt", msg=f"directed hurt missed: {text!r}")
+        self.assertEqual(classify_interaction_signal("你烦死了", turn_intent_bundle=hurt_bundle).kind, "hurt")
 
     def test_nine_stage_milestone_projection_is_read_only_and_monotonic(self):
         self.assertEqual(len(MILESTONE_STAGES), 9)
@@ -961,8 +961,14 @@ class AffectWorldviewIntegrationTests(MessageFixture, unittest.IsolatedAsyncioTe
         role_id = self.context.role_binding.role.subject_id
         user_key = self.context.actor.subject.subject_id
         bot_id = self.context.scope.bot_id or ""
-        # Record a real hurt turn at T0 so state decays on every wall-clock read.
-        store.record_turn(role_id, user_key, text="你烦死了别理我", at=NOW, bot_id=bot_id)
+        # Record a real hurt turn at T0 via structured signal so state decays on wall-clock reads.
+        store.record_turn(
+            role_id,
+            user_key,
+            signal=InteractionSignal(kind="hurt", intensity=1.0),
+            at=NOW,
+            bot_id=bot_id,
+        )
 
         clock_now = [NOW]
         app = NS(

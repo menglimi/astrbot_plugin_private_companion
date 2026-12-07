@@ -426,9 +426,9 @@ class GroupSleepMuteTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(res["admitted"], mention)
             self.assertEqual(res["reason"], "role_sleeping_group_muted")
 
-        # Explicit @bot + urgent text (boundary_score >= 100) passes!
+        # Explicit @bot + hard crisis text (boundary_score >= 100) passes!
         urgent = (await self.controller.group_reply_candidate(
-            self._group_event("快醒出急事了", mention="100")
+            self._group_event("我真的不想活了", mention="100")
         )).unwrap()
         self.assertTrue(urgent["admitted"])
         self.assertEqual(urgent["reason"], "mention")
@@ -470,7 +470,7 @@ class GroupSleepMuteTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             sleep_mute_group_allow_wake="urgent_mention",
         )
         self._start_role_sleep(minutes=30, request="nap-urgent-debounce")
-        urgent = self._group_event("快醒出急事了", sender="201", mention="100")
+        urgent = self._group_event("我真的不想活了", sender="201", mention="100")
         followup = self._group_event("晚安，明天有课吗？", sender="202", mention="100")
         manager = self.plugin._group_debounce_manager()
         enqueued = asyncio.Queue()

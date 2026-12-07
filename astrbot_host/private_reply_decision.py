@@ -45,15 +45,17 @@ class Assessment:
 
 
 def _acknowledgement(text):
-    compact = text.strip()
-    categories = set(private_closing.closing_categories(compact))
+    """Pure structural check for a brief non-question acknowledgement or emoji (zero lexicon)."""
+    compact = str(text or "").strip()
+    if not compact or private_closing.question_or_request(compact):
+        return False
     normalized = private_closing.normalize(compact)
-    return (
-        (bool(categories) and categories <= {"ack", "thanks"})
-        or (len(normalized) >= 2 and set(normalized) == {"哈"})
-        or (bool(compact) and any(unicodedata.category(char) == "So" for char in compact)
-            and all(unicodedata.category(char)[0] in "SMPZ" or char == "\u200d" for char in compact))
-    )
+    if not normalized:
+        return bool(
+            any(unicodedata.category(char) == "So" for char in compact)
+            and all(unicodedata.category(char)[0] in "SMPZ" or char == "\u200d" for char in compact)
+        )
+    return len(normalized) <= 4
 
 
 class PrivateReplyDecision:

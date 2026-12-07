@@ -2034,7 +2034,13 @@ async def _append_reply_temperature_part(parts, prepared, application, query_tex
             already_recorded = isinstance(prepared, dict) and bool(prepared.get("_affect_turn_recorded"))
             if not already_recorded:
                 dynamics, _signal = store.record_turn(
-                    role_id, user_key, text=str(query_text or ""), at=now, bot_id=bot_id,
+                    role_id,
+                    user_key,
+                    text=str(query_text or ""),
+                    at=now,
+                    bot_id=bot_id,
+                    turn_intent_bundle=prepared.get("laya_turn_bundle"),
+                    turn_semantics=prepared.get("turn_semantics"),
                 )
                 if isinstance(prepared, dict):
                     prepared["_affect_turn_recorded"] = True
