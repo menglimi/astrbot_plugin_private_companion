@@ -9358,7 +9358,7 @@ body.reduce-motion [role="button"].is-refreshing svg{
 .output-nai-defaults{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:calc(var(--sp-3) * .75);margin:0}
 .output-nai-defaults dt{color:var(--t-text-faint);font-size:var(--fs-micro)}
 .output-nai-defaults dd{margin:0;color:var(--t-text);font-size:var(--fs-body);line-height:1.5;overflow-wrap:anywhere}
-.output-nai-operations{display:flex;flex-wrap:wrap;gap:var(--sp-3)}
+.output-nai-operations{display:flex;flex-wrap:wrap;align-items:center;gap:var(--sp-3)}
 @media(max-width:760px){.output-nai-defaults{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:480px){.output-nai-defaults{grid-template-columns:minmax(0,1fr)}}
 

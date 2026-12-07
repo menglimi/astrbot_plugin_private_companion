@@ -11,7 +11,7 @@ from .package import package_hash
 from .references import (EDIT_REFERENCE_ROLES, ReferenceSelectionError, edit_role,
                          select_edit_tickets)
 from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
-                    ReferenceOffer, document, fingerprint, require_text)
+                    ReferenceOffer, document, fingerprint, normalize_characters, require_text)
 from .waiting import deadline_timestamp, wait_for_output
 
 
@@ -128,7 +128,7 @@ class NativeImageProvider:
                             "prompt": {"type": "string", "description": "该角色的外貌、穿搭与动作描述。"},
                             "x": {
                                 "type": "number",
-                                "description": "可选：水平中心坐标 0.0(左)~1.0(右)，0.5 居中；不指定时直接省略该字段（勿传 null），系统会自动左右均分。",
+                                "description": "可选：水平中心坐标 0.0(左)~1.0(右)，默认 0.5（居中）；不指定时直接省略该字段（勿传 null）。",
                             },
                             "y": {
                                 "type": "number",
@@ -178,7 +178,15 @@ class NativeImageProvider:
     def _request(self, request: dict) -> dict:
         self._live()
         try:
-            value = json.loads(document(request))
+            try:
+                value = json.loads(document(request))
+            except NativeImageError as exc:
+                if (exc.code == "invalid_image_request" and isinstance(request, dict)
+                        and request.get("schema") == SCHEMA and request.get("action") == "image.generate"
+                        and isinstance(request.get("arguments"), dict)
+                        and "characters" in request["arguments"]):
+                    normalize_characters(request["arguments"]["characters"], allow_tuple=False)
+                raise
             required = {"schema", "invocation_id", "parent_task_id", "tool_call_id", "action", "origin_key",
                         "context", "binding", "arguments", "arguments_hash", "deadline_at"}
             if not isinstance(value, dict) or required - value.keys() or value["schema"] != SCHEMA:
@@ -221,20 +229,7 @@ class NativeImageProvider:
                 if type(args["subject_mode"]) is not str or args["subject_mode"] not in SUBJECT_MODES:
                     raise NativeImageError("invalid_subject_mode", unconfirmed=False)
             if operation == "generate" and "characters" in args:
-                chars = args["characters"]
-                if type(chars) is not list or len(chars) > 6:
-                    raise NativeImageError("invalid_image_arguments", unconfirmed=False)
-                for entry in chars:
-                    if not isinstance(entry, dict) or entry.keys() - {"prompt", "x", "y"} or "prompt" not in entry:
-                        raise NativeImageError("invalid_image_arguments", unconfirmed=False)
-                    char_prompt = require_text(entry["prompt"], "prompt")
-                    if len(char_prompt) > 4000:
-                        raise NativeImageError("invalid_image_arguments", unconfirmed=False)
-                    for axis in ("x", "y"):
-                        if axis in entry:
-                            coord = entry[axis]
-                            if type(coord) not in (int, float) or not 0.0 <= coord <= 1.0:
-                                raise NativeImageError("invalid_image_arguments", unconfirmed=False)
+                normalize_characters(args["characters"], allow_tuple=False)
             if operation == "edit" and "artifact_id" in args and args["artifact_id"] != "":
                 require_text(args["artifact_id"], "artifact_id")
                 if any(name in args for name in ("reference_roles", "reference_ids", "reference_indices")):
@@ -495,6 +490,10 @@ class NativeImageProvider:
         parameters = {}
         if "aspect_ratio" in arguments:
             parameters["aspect_ratio"] = arguments["aspect_ratio"]
+        if operation == "generate" and "characters" in arguments:
+            normalized_characters = normalize_characters(arguments["characters"], allow_tuple=False)
+            if normalized_characters:
+                parameters["characters"] = normalized_characters
         image_intent = value.get("image_intent")
         if image_intent is not None:
             if (not isinstance(image_intent, dict)

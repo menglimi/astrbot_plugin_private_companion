@@ -205,7 +205,58 @@ test("NAI direct mode keeps unsupported edit controls disabled", async () => {
   const html = state.single.get("#outputNaiWorkspace").innerHTML;
   assert.match(html, /data-output-nai-operation="edit" disabled/);
   assert.doesNotMatch(html, /data-output-nai-operation="generate" disabled/);
+  assert.match(html, /data-output-nai-multi-char="unavailable"/);
+  assert.match(html, /多角色分槽：未就绪（仅官方协议 V4\.5\/V5 可用）/);
   state.page.unmount();
+});
+
+test("NAI multi-char status chip shows ready state for supports_multi_char or characters_supported", async () => {
+  const readyState = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    api_profile: "starbridge",
+    default_model: "nai-diffusion-4-5-full",
+    operations: ["generate", "edit"],
+    supports_multi_char: true,
+  });
+  readyState.page.mount(readyState.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const readyHtml = readyState.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(readyHtml, /class="output-status-chip is-ready" data-output-nai-multi-char="ready"/);
+  assert.match(readyHtml, /多角色分槽：已就绪（V4\.5\/V5 官方协议）/);
+  readyState.page.unmount();
+
+  const compatReadyState = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    default_model: "nai-diffusion-5-full",
+    operations: ["generate", "edit"],
+    characters_supported: true,
+  });
+  compatReadyState.page.mount(compatReadyState.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const compatHtml = compatReadyState.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(compatHtml, /class="output-status-chip is-ready" data-output-nai-multi-char="ready"/);
+  assert.match(compatHtml, /多角色分槽：已就绪（V4\.5\/V5 官方协议）/);
+  compatReadyState.page.unmount();
+
+  const v3State = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    default_model: "nai-diffusion-3",
+    operations: ["generate", "edit"],
+    supports_multi_char: false,
+    characters_supported: false,
+  });
+  v3State.page.mount(v3State.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const v3Html = v3State.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(v3Html, /class="output-status-chip" data-output-nai-multi-char="unavailable"/);
+  assert.match(v3Html, /多角色分槽：未就绪（仅官方协议 V4\.5\/V5 可用）/);
+  v3State.page.unmount();
 });
 
 test("an uninstalled NAI plugin has no configuration controls or dead links", async () => {
