@@ -92,10 +92,11 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
     if has_limit:
         description += f"最多接收 {reference_limit} 张参考图。"
     properties = parameters.get("properties", {})
-    has_values = isinstance(image_values, Mapping)
-    is_nai = bool(has_values and image_values.get("nai_backend"))
-    nai_model = str(image_values.get("nai_model") or "").strip() if has_values else ""
-    prompt_format = str(image_values.get("prompt_format") or "traditional").strip() if has_values else ""
+    settings = image_values if isinstance(image_values, Mapping) else {}
+    route = settings.get("tool_prompt_routes", {}).get(action, settings)
+    nai_model = route.get("nai_model", "")
+    prompt_format = route.get("prompt_format", "traditional")
+    is_nai = bool(route.get("nai_backend"))
     is_nai5_tag = bool(is_nai and prompt_format == "nai" and _NAI5_MODEL_RE.match(nai_model))
     if is_nai5_tag and isinstance(properties.get("characters"), dict):
         items_props = (properties["characters"].get("items") or {}).get("properties")
@@ -112,7 +113,7 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
             )
             if is_nai5_tag:
                 prompt_desc += (
-                    "\n后端为 NovelAI Diffusion V5（画师与画质词已自动前置，勿重复堆砌画师串），"
+                    "\n后端为 NovelAI Diffusion V5（后端按当前模板处理画风），"
                     "请输出英文逗号分隔标签，权重用 NAI 原生 1.3::tag:: / -2::tag::（勿用 (tag:1.3) 旧语法）。"
                 )
             prompt["description"] = prompt_desc
@@ -120,12 +121,23 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
             prompt["description"] = "局部修改描述。"
         elif is_nai5_tag:
             prompt["description"] = (
-                "后端为 NovelAI Diffusion V5（画师与画质词已自动前置，勿重复堆砌画师串）。"
-                "请输出英文逗号分隔标签，并包含时段光影词（morning/afternoon/evening/night）；"
+                "后端为 NovelAI Diffusion V5（后端按当前模板处理画风）。"
+                "请输出英文逗号分隔标签，按场景需要注明时段和光影；"
                 "权重语法使用 NAI 原生 1.3::tag:: 强化、-2::tag:: 局部抑制（勿用 (tag:1.3) 旧括号语法）。"
             )
         else:
             prompt["description"] = "画面描述。"
+    neg_prop = properties.get("negative_prompt")
+    if settings and isinstance(neg_prop, dict) and action in ("image.generate", "image.edit"):
+        neg_mode = settings.get("negative_mode", "safe_default")
+        is_tag_fmt = prompt_format in {"nai", "traditional"}
+        if neg_mode != "replace":
+            neg_desc = "后端按当前设置处理默认排除项。可补充当前画面特有的排除项"
+            neg_desc += "，英文逗号分隔。" if is_tag_fmt else "。"
+        else:
+            neg_desc = "当前为完全替换模式。角色自定义负面词与本次填写的排除项共同生效"
+            neg_desc += "（英文逗号分隔）。" if is_tag_fmt else "。"
+        neg_prop["description"] = neg_desc
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (
             "0起附图索引；省则自动回退当前会话最近生成的图；仅用reference_ids传[]。"
@@ -222,16 +234,19 @@ def core_image_tools(session, offered):
             configuration = None
         if configuration:
             nai = configuration.get("nai") or {}
-            _, routes = model_route_material._image_routes(configuration["settings"], "generate")
-            if routes and routes[0] == "nai" and nai.get("available"):
-                mode = nai.get("prompt_format")
-                extra_nai = {
-                    "nai_backend": True,
-                    "nai_model": str(nai.get("default_model") or "").strip(),
-                }
-                if mode in {"nai", "natural"}:
-                    extra_nai["prompt_format"] = mode
-                values = {**values, **extra_nai}
+            route_settings = {}
+            for action in ("image.generate", "image.edit"):
+                operation = action.removeprefix("image.")
+                _, routes = model_route_material._image_routes(configuration["settings"], operation)
+                current = {"prompt_format": values["prompt_format"]}
+                if (routes and routes[0] == "nai" and nai.get("available")
+                        and operation in (nai.get("operations") or ("generate", "edit"))):
+                    current.update(nai_backend=True, nai_model=str(nai.get("default_model") or "").strip())
+                    mode = nai.get("prompt_format")
+                    if mode in {"nai", "natural"}:
+                        current["prompt_format"] = mode
+                route_settings[action] = current
+            values = {**values, **route_settings["image.generate"], "tool_prompt_routes": route_settings}
         denial = image_request_denial(session.application.runtime, session.context, values)
     except Exception as error:
         logger.warning("[CompanionV2] 核心生图偏好暂不可用 error_type=%s", type(error).__name__)

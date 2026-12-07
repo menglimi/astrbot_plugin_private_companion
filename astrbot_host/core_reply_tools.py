@@ -360,7 +360,7 @@ class _OfferedTool:
 
 
 class CoreReplyFunctionTool(FunctionTool):
-    def __init__(self, session, offered):
+    def __init__(self, session, offered, *, image_values=None):
         from .core_reply_image_prompt import core_image_tool_contract
         reference_limit = None
         if offered.spec.action == "image.edit":
@@ -370,7 +370,6 @@ class CoreReplyFunctionTool(FunctionTool):
                     getattr(session.application, "native_tool_port", None))
             except Exception:
                 reference_limit = None
-        image_values = getattr(session, "_image_tool_values", None)
         description, parameters = core_image_tool_contract(offered.spec.action, offered.spec.description,
                                                           json.loads(offered.spec.parameters_json),
                                                           reference_limit=reference_limit,
@@ -1324,7 +1323,6 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         offered, image_values = core_image_tools(session, session.catalog())
     else:
         offered, image_values = session.catalog(), None
-    session._image_tool_values = image_values
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
             not private_chat or profile == "full" or any(item.owner == "semantic" for item in offered)):
@@ -1340,7 +1338,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         existing = [tool for tool in existing
                     if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
     names = {tool.name for tool in existing}
-    appended = [CoreReplyFunctionTool(session, item) for item in offered
+    appended = [CoreReplyFunctionTool(session, item, image_values=image_values) for item in offered
                 if native_tool_name(item.spec.action) not in names]
     if appended:
         # AstrBot only canonicalises the OpenAI schema; the Gemini and Anthropic

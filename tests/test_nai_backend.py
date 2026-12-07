@@ -343,3 +343,37 @@ class NAIBackendTests(unittest.IsolatedAsyncioTestCase):
             image_values={"nai_backend": True, "nai_model": "nai-diffusion-5-full", "prompt_format": "natural"},
         )
         self.assertEqual(natural_params["properties"]["prompt"]["description"], "画面描述。")
+
+        _, edit_params = core_image_tool_contract(
+            "image.edit",
+            "",
+            {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+            image_values={
+                "nai_backend": True, "nai_model": "nai-diffusion-5-full", "prompt_format": "nai",
+                "tool_prompt_routes": {"image.edit": {"prompt_format": "natural"}},
+            },
+        )
+        self.assertNotIn("NovelAI", edit_params["properties"]["prompt"]["description"])
+        self.assertNotIn("英文逗号", edit_params["properties"]["negative_prompt"]["description"])
+
+    def test_negative_prompt_tool_schema_reflects_negative_mode_and_format(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tool_contract
+
+        for mode in ("safe_default", "merge"):
+            _, params = core_image_tool_contract(
+                "image.generate",
+                "",
+                {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+                image_values={"negative_mode": mode, "prompt_format": "nai"},
+            )
+            desc = params["properties"]["negative_prompt"]["description"]
+            self.assertIn("后端按当前设置处理默认排除项", desc)
+            self.assertIn("英文逗号分隔", desc)
+
+        _, replaced = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+            image_values={"negative_mode": "replace", "prompt_format": "natural"},
+        )
+        self.assertIn("完全替换模式", replaced["properties"]["negative_prompt"]["description"])
