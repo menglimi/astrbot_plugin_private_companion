@@ -127,7 +127,7 @@
   min-height: 27px;
   padding:var(--sp-1) var(--sp-2);
   border: 1px solid color-mix(in srgb, var(--t-text-invert) 24%, transparent);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   color: var(--t-text-invert);
   font-size:var(--fs-tiny);
   line-height: 1;
@@ -837,8 +837,8 @@
 .maint-diagnostic-summary strong { color: var(--t-text-strong); font-size:var(--fs-body); }
 .maint-diagnostic-summary span { color: var(--t-text-faint); font-size:var(--fs-micro); }
 .maint-diagnostic-categories { display: flex; flex-wrap: wrap; gap:var(--sp-1); padding:2px 0 var(--sp-2); border-bottom: 1px solid var(--t-line); }
-.maint-diagnostic-categories button { display: inline-flex; align-items: center; gap:var(--sp-1); min-height: 28px; padding:0 var(--sp-2); border: 1px solid transparent; border-radius:var(--r-2xs); color: var(--t-text-soft); background: transparent; font: inherit; font-size:var(--fs-micro); cursor: pointer; }
-.maint-diagnostic-categories button b { display: grid; place-items: center; min-width: 16px; height: 16px; border-radius:var(--r-sm); color: var(--t-text-faint); background: var(--t-surface-sunken); font-size:var(--fs-micro); }
+.maint-diagnostic-categories button { display: inline-flex; align-items: center; gap:var(--sp-1); min-height: 28px; padding:0 var(--sp-2); border: 1px solid transparent; border-radius:var(--r-sm); color: var(--t-text-soft); background: transparent; font: inherit; font-size:var(--fs-micro); cursor: pointer; }
+.maint-diagnostic-categories button b { display: grid; place-items: center; min-width: 16px; height: 16px; border-radius:50%; color: var(--t-text-faint); background: var(--t-surface-sunken); font-size:var(--fs-micro); }
 .maint-diagnostic-categories button.is-active { border-color: var(--t-line); color: var(--t-accent-ink); background: var(--t-surface-raised); }
 .maint-diagnostic-categories button:focus-visible,
 .maint-diagnostic-filter button:focus-visible { outline: 2px solid var(--t-focus); outline-offset: 1px; }
@@ -1155,7 +1155,7 @@
 .maint-diagnostic-focus-actions button:focus-visible,
 .maint-faq article button:focus-visible { outline: 2px solid var(--t-focus); outline-offset: 2px; }
 .maint-diagnostic-categories { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr)); gap:var(--sp-1); padding:var(--sp-2) 0 var(--sp-3); }
-.maint-diagnostic-categories button { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; justify-content: stretch; gap:3px var(--sp-2); min-width: 0; min-height: 54px; padding:var(--sp-2) var(--sp-2); border: 1px solid var(--t-line); border-radius:var(--r-2xs); color: var(--t-text-soft); background: var(--t-surface); text-align: left; transition: border-color 170ms ease, background 170ms ease, transform 170ms ease; }
+.maint-diagnostic-categories button { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; justify-content: stretch; gap:3px var(--sp-2); min-width: 0; min-height: 54px; padding:var(--sp-2) var(--sp-2); border: 1px solid var(--t-line); border-radius:var(--r-sm); color: var(--t-text-soft); background: var(--t-surface); text-align: left; transition: border-color 170ms ease, background 170ms ease, transform 170ms ease; }
 .maint-diagnostic-categories button:hover { border-color: var(--t-line-firm); background: var(--t-surface-raised); transform: translateY(-1px); }
 .maint-diagnostic-categories button span { overflow: hidden; color: var(--t-text-strong); font-size:var(--fs-micro); font-weight: 680; text-overflow: ellipsis; white-space: nowrap; }
 .maint-diagnostic-categories button b { min-width: 19px; height: 19px; border-radius: 50%; font-size:var(--fs-micro); }
@@ -2947,7 +2947,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   min-height:43px;
   padding:var(--sp-1) var(--sp-2) var(--sp-1) calc(var(--sp-2) + 5px);
   border:0;
-  border-radius:var(--r-2xs);
+  border-radius:var(--r-sm);
   color:var(--t-text-soft);
   background:transparent;
   text-align:left;
@@ -3180,7 +3180,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   min-height:28px;
   padding:0 var(--sp-2);
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background:var(--t-surface);
   color:var(--t-text-soft);
   font:inherit;
@@ -3484,7 +3484,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   gap:2px;
   padding:2px;
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background:var(--t-surface-soft);
   white-space:nowrap;
 }
@@ -3494,7 +3494,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   min-width:24px;
   padding:0 var(--sp-1);
   border:1px solid transparent;
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:transparent;
   color:var(--t-text-faint);
   font:inherit;
@@ -3838,7 +3838,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   margin-bottom:var(--sp-3);
   padding:var(--sp-1);
   border:1px solid var(--t-line);
-  border-radius:var(--r-sm);
+  border-radius:var(--r-md);
   background:var(--t-surface-soft);
 }
 .maint-preview-mode-tab {
@@ -3848,7 +3848,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   min-height:36px;
   padding:var(--sp-1) var(--sp-3);
   border:1px solid transparent;
-  border-radius:var(--r-xs);
+  border-radius:var(--r-sm);
   background:transparent;
   color:var(--t-text-soft);
   font:inherit;
@@ -3871,7 +3871,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   display:inline-flex;
   align-items:center;
   padding:0 var(--sp-1);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-micro);
   background:var(--t-surface);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);
@@ -4003,7 +4003,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-2);
   border:1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:var(--t-surface-soft);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);

@@ -130,7 +130,7 @@
 /* 页头上的判定徽标：与环心同一套色，两处看到的是同一个判定。 */
 .ct-verdict{
   display:inline-flex;align-items:center;gap:var(--sp-1);padding:2px var(--sp-2) 2px var(--sp-2);
-  border-radius:var(--r-pill);font-size:var(--fs-tiny);font-weight:600;
+  border-radius:var(--r-xs);font-size:var(--fs-tiny);font-weight:600;
   background:var(--t-surface-soft);color:var(--t-text-soft);
   transition:background var(--dur-fast) ease,color var(--dur-fast) ease;
 }
@@ -172,7 +172,7 @@
 /* ===== 通知 ===== */
 .ct-notice{
   display:flex;align-items:flex-start;gap:var(--sp-2);margin:0;
-  padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm);
+  padding:var(--sp-2) var(--sp-3);border-radius:var(--r-md);
   background:var(--t-ok-quiet);color:var(--t-ok-ink);font-size:var(--fs-body);
 }
 .ct-notice.is-error{background:var(--t-risk-quiet);color:var(--t-risk-ink)}
@@ -1416,7 +1416,7 @@
 .ct-src-section.is-branch-off > .ct-src-section-fields:focus-within{opacity:1}
 .ct-src-row{
   display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
-  gap:var(--sp-3);padding:var(--sp-2) var(--sp-2);border-radius:var(--r-xs);
+  gap:var(--sp-3);padding:var(--sp-2) var(--sp-2);border-radius:var(--r-md);
   min-width:0;min-height:44px;
   transition:background var(--dur-fast) ease,opacity var(--dur-fast) ease;
 }

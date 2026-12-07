@@ -472,7 +472,7 @@ body.state-connected{min-width:320px}
 .state-scope .state-scope-current>span{font-size:var(--fs-tiny);color:var(--t-text-faint)}
 .state-scope .state-scope-current>strong{min-width:0;font-size:var(--fs-body);color:var(--t-text-strong);overflow-wrap:anywhere}
 .state-scope .state-scope-current>small{grid-column:2;margin:0;font-size:var(--fs-micro);line-height:1.5;color:var(--t-text-soft)}
-.state-dashboard{min-width:0;margin:0 0 var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);overflow:hidden}
+.state-dashboard{min-width:0;margin:0 0 var(--sp-4);border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);overflow:hidden}
 .state-dashboard>header,.state-dashboard>footer{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
 .state-dashboard>header{border-bottom:1px solid var(--t-line)}
 .state-dashboard>header>div{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
@@ -480,7 +480,7 @@ body.state-connected{min-width:320px}
 .state-dashboard h2{margin:0;color:var(--t-text-strong);font-size:var(--fs-lead);font-weight:600;line-height:1.4}
 .state-dashboard-updated{color:var(--t-text-faint);font-size:var(--fs-micro);text-align:right}
 .state-dashboard-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(118px,100%),1fr));gap:0;padding:var(--sp-1) var(--sp-2)}
-.state-board-point{position:relative;display:grid;grid-template-columns:22px minmax(0,1fr);grid-template-rows:auto auto;align-content:center;align-items:center;gap:3px var(--sp-2);min-width:0;min-height:67px;padding:var(--sp-2) var(--sp-2);border:0;border-right:1px solid var(--t-line);border-bottom:1px solid var(--t-line);border-radius:var(--r-2xs);background:transparent;color:var(--t-text-soft);text-align:left;cursor:pointer;transition:background-color .16s ease,color .16s ease}
+.state-board-point{position:relative;display:grid;grid-template-columns:22px minmax(0,1fr);grid-template-rows:auto auto;align-content:center;align-items:center;gap:3px var(--sp-2);min-width:0;min-height:67px;padding:var(--sp-2) var(--sp-2);border:0;border-right:1px solid var(--t-line);border-bottom:1px solid var(--t-line);border-radius:var(--r-sm);background:transparent;color:var(--t-text-soft);text-align:left;cursor:pointer;transition:background-color .16s ease,color .16s ease}
 .state-board-point>i{grid-column:1;grid-row:1/3;width:17px;height:17px;color:var(--t-accent-ink);stroke-width:1.8}
 .state-board-point>.state-board-route{position:absolute;top:var(--sp-2);right:var(--sp-2);grid-column:auto;grid-row:auto;width:12px;height:12px;color:var(--t-text-faint)}
 .state-board-point:hover>.state-board-route{color:var(--t-accent-ink)}
@@ -489,10 +489,10 @@ body.state-connected{min-width:320px}
 .state-board-point:hover{background:var(--t-surface-soft);color:var(--t-text)}
 .state-board-point[aria-expanded="true"]{background:var(--t-accent-quiet);box-shadow:inset 0 -2px var(--t-accent)}
 .state-board-point[aria-expanded="true"]>i,.state-board-point[aria-expanded="true"]>strong{color:var(--t-accent-ink)}
-.state-board-point meter{grid-column:2;grid-row:3;width:100%;height:4px;margin-top:2px;appearance:none;border:0;border-radius:var(--r-sm);background:var(--t-surface-sunken)}
-.state-board-point meter::-webkit-meter-bar{height:4px;border:0;border-radius:var(--r-sm);background:var(--t-surface-sunken);box-shadow:none}
-.state-board-point meter::-webkit-meter-optimum-value{border-radius:var(--r-sm);background:var(--t-ok-ink)}
-.state-board-point meter::-moz-meter-bar{border-radius:var(--r-sm);background:var(--t-ok-ink)}
+.state-board-point meter{grid-column:2;grid-row:3;width:100%;height:4px;margin-top:2px;appearance:none;border:0;border-radius:var(--r-pill);background:var(--t-surface-sunken)}
+.state-board-point meter::-webkit-meter-bar{height:4px;border:0;border-radius:var(--r-pill);background:var(--t-surface-sunken);box-shadow:none}
+.state-board-point meter::-webkit-meter-optimum-value{border-radius:var(--r-pill);background:var(--t-ok-ink)}
+.state-board-point meter::-moz-meter-bar{border-radius:var(--r-pill);background:var(--t-ok-ink)}
 .state-board-point.tone-health>i{color:var(--t-ok-ink)}.state-board-point.tone-hunger>i{color:var(--t-risk-ink)}
 .state-board-point.tone-sleep>i{color:var(--t-accent-ink)}.state-board-point.tone-cycle>i{color:var(--t-risk-ink)}
 .state-board-point.tone-busy>i{color:var(--t-warn-ink)}.state-board-point.tone-location>i{color:var(--t-ok-ink)}

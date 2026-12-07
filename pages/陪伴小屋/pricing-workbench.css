@@ -435,7 +435,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);
@@ -1098,7 +1098,7 @@
   appearance: none;
   padding: 2px var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font-family: ui-monospace, Consolas, monospace;

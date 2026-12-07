@@ -5,10 +5,13 @@
  *    且 sharp / standard / round 三档全部为严格递增整数像素；
  * 2. 色彩主题（6 套 data-theme）与圆角几何彻底解耦，零 --skin-r-* 声明/引用，
  *    零粗暴 :root[data-radius] .panel 全局覆写；
- * 3. 首页视觉重点区满足同心圆角与对齐法则（天气条 16/8、3D 舞台 20 + HUD 12px 贴角全胶囊、
+ * 3. 首页视觉重点区严格遵守同心圆角公式 R_inner = max(4px, R_outer - pad)
+ *    （天气条 16/8、3D 舞台 20 + HUD 12px 贴角精确 8px 同心圆角、底部 7 枚家具按钮 8px、
  *    左侧导航与滑块 8px 对齐、状态面板 16px 内边距 8px -> 子卡 8px 精确同心）；
- * 4. 全站主界面零写死 px 圆角、零 calc() 幽灵小数圆角、零裸 999px、零圆角裁切左竖条反模式；
- * 5. sync_framework_page 同步出的工作区 bundle 携带与 tokens.css 一致的圆角阶梯。
+ * 4. 严格收口 var(--r-pill) 白名单：全站非正圆交互按钮/HUD/分段条/工具条/超 22px 胶囊零残留，
+ *    且全站嵌套容器-子元素圆角无反同心或等大挤压；
+ * 5. 全站主界面零写死 px 圆角、零 calc() 幽灵小数圆角、零裸 999px、零圆角裁切左竖条反模式；
+ * 6. sync_framework_page 同步出的工作区 bundle 携带与 tokens.css 一致的圆角阶梯。
  */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -124,7 +127,7 @@ test('色彩主题与圆角几何彻底解耦：6 套色板零圆角覆写、全
   }
 });
 
-test('首页视觉精细化契约：同心圆角、3D 舞台 HUD 12px 贴角全胶囊、导航与滑块 8px 一致', () => {
+test('首页同心几何规范：3D 舞台 HUD 与底部家具钮统一 8px 精确同心、零 999px 大胶囊', () => {
   const homeCss = stripComments(readHouseCss('home.css'));
   const shellCss = stripComments(readHouseCss('shell.css'));
   const stylesCss = stripComments(readHouseCss('styles.css'));
@@ -134,7 +137,7 @@ test('首页视觉精细化契约：同心圆角、3D 舞台 HUD 12px 贴角全�
   assert.match(extractBlocks(homeCss, '.home-environment'), /border-radius\s*:\s*var\(--r-lg\)/);
   assert.match(extractBlocks(homeCss, '.home-environment-refresh'), /border-radius\s*:\s*var\(--r-sm\)/);
 
-  // 2. 3D 舞台 20px；舞台三大 HUD（角色/操作/提示）统一 12px(sp-3) 边距 + 全胶囊
+  // 2. 3D 舞台 20px；舞台三大 HUD（角色/操作/提示）12px(sp-3) 贴角精确同心 20 - 12 = 8px (var(--r-sm))，严禁 999px 大胶囊
   assert.match(extractBlocks(shellCss, '.stage-region .room-stage'), /border-radius\s*:\s*var\(--r-xl\)/);
   assert.match(extractBlocks(stylesCss, '.room-stage'), /border-radius\s*:\s*var\(--r-xl\)/);
   const stageOverlay = extractBlocks(shellCss, '.stage-overlay');
@@ -143,21 +146,43 @@ test('首页视觉精细化契约：同心圆角、3D 舞台 HUD 12px 贴角全�
   const stageRole = extractBlocks(shellCss, '.stage-role');
   assert.match(stageRole, /top\s*:\s*var\(--sp-3\)/);
   assert.match(stageRole, /left\s*:\s*var\(--sp-3\)/);
-  assert.match(stageRole, /border-radius\s*:\s*var\(--r-pill\)/);
-  assert.match(extractBlocks(shellCss, '.stage-role-picker'), /border-radius\s*:\s*var\(--r-pill\)/);
-  assert.match(extractBlocks(shellCss, '.stage-overlay-button'), /border-radius\s*:\s*var\(--r-pill\)/);
+  assert.match(stageRole, /border-radius\s*:\s*var\(--r-sm\)/);
+  assert.doesNotMatch(stageRole, /--r-pill|999px/);
+  const stageRolePicker = extractBlocks(shellCss, '.stage-role-picker');
+  assert.match(stageRolePicker, /border-radius\s*:\s*var\(--r-xs\)/);
+  assert.doesNotMatch(stageRolePicker, /--r-pill|999px/);
+  const stageOverlayBtn = extractBlocks(shellCss, '.stage-overlay-button');
+  assert.match(stageOverlayBtn, /border-radius\s*:\s*var\(--r-sm\)/);
+  assert.doesNotMatch(stageOverlayBtn, /--r-pill|999px/);
   const voxelHint = extractBlocks(stylesCss, '.voxel-hint');
   assert.match(voxelHint, /left\s*:\s*var\(--sp-3\)/);
   assert.match(voxelHint, /bottom\s*:\s*var\(--sp-3\)/);
-  assert.match(voxelHint, /border-radius\s*:\s*var\(--r-pill\)/);
+  assert.match(voxelHint, /border-radius\s*:\s*var\(--r-sm\)/);
+  assert.doesNotMatch(voxelHint, /--r-pill|999px/);
 
-  // 3. 左侧导航按钮与滑动指示器统一 var(--r-sm)，且改用内缩 ::before 竖条
+  // 3. 底部 7 枚家具按钮统一 var(--r-sm) (8px)，绝不使用 999px 大胶囊
+  const furnitureBtn = extractBlocks(shellCss, '.stage-furniture-strip button');
+  assert.match(furnitureBtn, /border-radius\s*:\s*var\(--r-sm\)/);
+  assert.doesNotMatch(furnitureBtn, /--r-pill|999px/);
+
+  // 4. 移动端悬浮收起态角色卡精确同心：12px 外框 (pad 4px) -> 8px 内嵌头像 (12 - 4 = 8px)
+  const roleCardPill = extractBlocks(shellCss, 'body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([hidden])');
+  assert.match(roleCardPill, /border-radius\s*:\s*var\(--r-md\)/);
+  assert.doesNotMatch(roleCardPill, /--r-pill|999px/);
+  assert.match(extractBlocks(shellCss, '.stage-role-card-pill-avatar'), /border-radius\s*:\s*var\(--r-sm\)/);
+
+  // 5. 搜索弹窗分段切换器精确同心：12px 轨道 (pad 4px) -> 8px 按钮 (12 - 4 = 8px)
+  const searchScope = extractBlocks(stylesCss, '.search-scope');
+  assert.match(searchScope, /border-radius\s*:\s*var\(--r-md\)/);
+  assert.match(extractBlocks(stylesCss, '.search-scope button'), /border-radius\s*:\s*var\(--r-sm\)/);
+
+  // 6. 左侧导航按钮与滑动指示器统一 var(--r-sm)，且改用内缩 ::before 竖条
   assert.match(extractBlocks(shellCss, '.shell-nav-link'), /border-radius\s*:\s*var\(--r-sm\)/);
   assert.match(extractBlocks(motionCss, '.shell-nav-indicator'), /border-radius\s*:\s*var\(--r-sm\)/);
   assert.match(extractBlocks(shellCss, '.shell-nav-link[aria-current="page"]::before'), /border-radius\s*:\s*var\(--r-pill\)/);
   assert.match(extractBlocks(motionCss, '.shell-nav-indicator::before'), /border-radius\s*:\s*var\(--r-pill\)/);
 
-  // 4. 首页状态看板精确同心：外框 var(--r-lg)=16px，内边距 var(--sp-2)=8px，内卡 var(--r-sm)=8px (16 - 8 = 8)
+  // 7. 首页状态看板精确同心：外框 var(--r-lg)=16px，内边距 var(--sp-2)=8px，内卡 var(--r-sm)=8px (16 - 8 = 8)
   const boardB2 = extractBlocks(homeCss, '.home-state-board.is-b2');
   assert.match(boardB2, /padding\s*:\s*var\(--sp-2\)/);
   assert.match(boardB2, /border-radius\s*:\s*var\(--r-lg\)/);
@@ -167,6 +192,113 @@ test('首页视觉精细化契约：同心圆角、3D 舞台 HUD 12px 贴角全�
   const stateOpen = extractBlocks(homeCss, '.home-state-open');
   assert.match(stateOpen, /top\s*:\s*var\(--sp-3\)/);
   assert.match(stateOpen, /right\s*:\s*var\(--sp-3\)/);
+
+  // 8. 三档 data-radius（sharp/standard/round）均严格满足核心同心公式 R_inner = max(4, R_outer - pad)
+  const tokensCss = stripComments(readHouseCss('tokens.css'));
+  const modes = {
+    sharp: { padHud: 10, padBoard: 6, padTab: 2 },
+    standard: { padHud: 12, padBoard: 8, padTab: 4 },
+    round: { padHud: 14, padBoard: 10, padTab: 4 },
+  };
+  for (const [mode, pads] of Object.entries(modes)) {
+    const map = parseRadiusMap(extractBlocks(tokensCss, `:root[data-radius="${mode}"]`));
+    const px = k => Number.parseInt(map[k], 10);
+    assert.equal(px('r-xl') - pads.padHud, px('r-sm'), `${mode}: 舞台(${px('r-xl')}) - ${pads.padHud} 应等于 HUD(${px('r-sm')})`);
+    assert.equal(px('r-lg') - pads.padBoard, px('r-sm'), `${mode}: 看板(${px('r-lg')}) - ${pads.padBoard} 应等于内卡(${px('r-sm')})`);
+    assert.equal(px('r-md') - pads.padTab, px('r-sm'), `${mode}: 轨(${px('r-md')}) - ${pads.padTab} 应等于项(${px('r-sm')})`);
+  }
+});
+
+test('全站 --r-pill 严格白名单与嵌套同心守卫：零交互大胶囊、零超 22px 胶囊标签、零反同心嵌套', () => {
+  const pillViolations = [];
+  const nestViolations = [];
+  const R_VAL = {
+    '--r-micro': 4, '--r-2xs': 4, '--r-xs': 6, '--r-sm': 8,
+    '--r-md': 12, '--r-lg': 16, '--r-xl': 20, '--r-pill': 999,
+    '--t-tab-radius': 8, '--t-tab-track-radius': 12,
+    '--field-radius': 8, '--radius': 12, '--m-r': 12,
+  };
+  const SP_VAL = { '--sp-1': 4, '--sp-2': 8, '--sp-3': 12, '--sp-4': 16, '--sp-5': 22, '--sp-6': 30 };
+  const switchExactAllow = new Set([
+    '.model-switch i', '.model-switch i::after', '.switch', '.switch::after',
+    '.wb-switch-track', '.wb-switch-thumb', '.all-feature-toggle-visual',
+    '.model-tabs .c', '.self-page .wb-journal .wb-identity-picker .wb-source-count',
+  ]);
+
+  for (const name of fs.readdirSync(HOUSE_DIR).filter(f => f.endsWith('.css') && !['bundle.css', 'tokens.css', 'tokens-bridge.css'].includes(f))) {
+    const css = stripComments(readHouseCss(name));
+    const parsedRules = [];
+
+    for (const m of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+      const sel = m[1].replace(/\s+/g, ' ').trim();
+      const body = m[2];
+      const sl = sel.toLowerCase();
+      const nb = body.replace(/\s+/g, '');
+
+      // 1. 收集带圆角与内边距的规则用于嵌套同心校验
+      const rm = body.match(/border-radius\s*:\s*([^;]+)/);
+      if (rm) {
+        let rNum = null;
+        for (const [k, v] of Object.entries(R_VAL)) {
+          if (rm[1].includes(`var(${k}`)) { rNum = v; break; }
+        }
+        let pad = null;
+        const pm = body.match(/(?<![-\w])padding\s*:\s*([^;]+)/);
+        if (pm) {
+          const p0 = pm[1].trim().split(/\s+/)[0];
+          if (p0.startsWith('var(') && p0.endsWith(')')) {
+            pad = SP_VAL[p0.slice(4, -1)] ?? null;
+          } else if (/^\d+px$/.test(p0)) {
+            pad = Number.parseInt(p0, 10);
+          }
+        }
+        if (rNum !== null) parsedRules.push({ sel, rNum, pad });
+      }
+
+      // 2. 校验 var(--r-pill) 白名单
+      if (!body.includes('var(--r-pill)')) continue;
+      if (switchExactAllow.has(sel)) continue;
+      if (/scrollbar|slider-runnable-track|slider-thumb|range-track|range-thumb|meter|progress/.test(sl)) continue;
+      if (/::(?:before|after)/.test(sel) && /(?:width|height)\s*:\s*[1-6]px/.test(body)) continue;
+      const wm = body.match(/(?<![-\w])width\s*:\s*([0-9.]+(?:px|rem|em))/);
+      const hm = body.match(/(?<![-\w])height\s*:\s*([0-9.]+(?:px|rem|em))/);
+      if (wm && hm && wm[1] === hm[1]) continue; // 正圆头像/圆点/正圆微型按钮
+      if (hm && /^([1-9]|1[0-2])px$/.test(hm[1])) continue; // 细进度条/轨道/竖条
+      if (wm && hm && /switch|toggle-visual|toggle-track|care-track|config-toggle>span|model-switch/.test(sl)) continue;
+
+      const isInteractive = nb.includes('cursor:pointer')
+        || /(?:^|[\s>,+~])(?:button|a|input|select|summary)(?:$|[\s.:#\[>+~])/.test(sl)
+        || /-btn|button|-tab|-filter|-action|-link|-picker|-close|-reset|-clear|-manage|-apply|-allow|-open|-refresh|-copy|-jump|-opt|stage-role|stage-overlay|voxel-hint|room-stage::after|furniture|dock|segment|unit-switch|stepper/.test(sl);
+      const mhm = body.match(/min-height\s*:\s*(\d+)px/);
+      const hmPx = body.match(/(?<![-\w])height\s*:\s*(\d+)px/);
+      const mh = mhm ? Number.parseInt(mhm[1], 10) : (hmPx ? Number.parseInt(hmPx[1], 10) : 0);
+      const pm = body.match(/(?<![-\w])padding\s*:\s*([^;]+)/);
+      const p0 = pm ? pm[1].trim().split(/\s+/)[0] : '';
+      const tallPad = ['var(--sp-1)', 'var(--sp-2)', 'var(--sp-3)', 'var(--sp-4)'].includes(p0) || /^(?:[3-9]|[1-9]\d)px$/.test(p0);
+
+      if (isInteractive) {
+        pillViolations.push(`${name}: 交互控件不应使用 --r-pill (${sel})`);
+      } else if (mh > 22 || tallPad) {
+        pillViolations.push(`${name}: 高度超过 22px 的非正圆标签/容器不应使用 --r-pill (${sel})`);
+      }
+    }
+
+    // 3. 校验同文件直接父子选择器的同心圆角关系
+    for (const parent of parsedRules) {
+      if (parent.rNum >= 999 || parent.pad === null) continue;
+      for (const child of parsedRules) {
+        if (child.sel === parent.sel || child.sel.includes('::') || child.rNum >= 999) continue;
+        if (child.sel.startsWith(parent.sel + ' ') || child.sel.startsWith(parent.sel + '>')) {
+          if (child.rNum > parent.rNum || (child.rNum === parent.rNum && parent.pad >= 4)) {
+            nestViolations.push(`${name}: 非同心嵌套 ${parent.sel}(r=${parent.rNum}, pad=${parent.pad}) -> ${child.sel}(r=${child.rNum})`);
+          }
+        }
+      }
+    }
+  }
+
+  assert.deepEqual(pillViolations, [], '发现超出白名单的 --r-pill 用法：\n' + pillViolations.join('\n'));
+  assert.deepEqual(nestViolations, [], '发现非同心圆角嵌套：\n' + nestViolations.join('\n'));
 });
 
 test('workspace-bundles 同步携带统一的 4px 偶数网格圆角阶梯', () => {
