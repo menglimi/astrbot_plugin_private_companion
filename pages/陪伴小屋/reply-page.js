@@ -1216,20 +1216,8 @@ window.CompanionReplyPage = (() => {
     const minMs = Number(d.group_debounce_min_ms ?? 800);
     const maxMs = Number(d.group_debounce_max_ms ?? 1600);
     const totalMs = Number(d.group_debounce_total_ms ?? 3000);
-    if (Number.isFinite(minMs) && Number.isFinite(maxMs) && minMs > maxMs) {
-      return {
-        tone: "warn",
-        iconName: "triangle-alert",
-        text: `参数冲突：普通连发最短等待（${minMs} 毫秒）不能大于最长等待（${maxMs} 毫秒），请调大最长等待或调小最短等待后再保存。`,
-      };
-    }
-    if (Number.isFinite(maxMs) && Number.isFinite(totalMs) && totalMs < maxMs) {
-      return {
-        tone: "warn",
-        iconName: "triangle-alert",
-        text: `参数冲突：总等待上限（${totalMs} 毫秒）不能小于最长等待（${maxMs} 毫秒），请调大总等待上限后再保存。`,
-      };
-    }
+    const warning = debounceOrderWarning(minMs, maxMs, totalMs, "普通连发");
+    if (warning) return {tone: "warn", iconName: "triangle-alert", text: warning};
     const minS = formatSecondsText(minMs);
     const maxS = formatSecondsText(maxMs);
     const totalS = formatSecondsText(totalMs);
@@ -1255,10 +1243,66 @@ window.CompanionReplyPage = (() => {
     };
   }
 
-  function groupDebouncePreviewBadgeMarkup(draft) {
-    const meta = groupDebouncePreviewMeta(draft);
-    return `<span class="reply-debounce-badge is-${e(meta.tone)}" data-reply-group-debounce-preview data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
+  function debounceOrderWarning(minMs, maxMs, totalMs, label) {
+    if (Number.isFinite(minMs) && Number.isFinite(maxMs) && minMs > maxMs) {
+      return `参数冲突：${label}最短等待（${minMs} 毫秒）不能大于最长等待（${maxMs} 毫秒）。`;
+    }
+    if (Number.isFinite(maxMs) && Number.isFinite(totalMs) && maxMs > totalMs) {
+      return `参数冲突：总等待上限（${totalMs} 毫秒）不能小于最长等待（${maxMs} 毫秒）。`;
+    }
+    return "";
+  }
+
+  function debounceOrderFix(scope, wbState) {
+    const fields = scope === "group" ? GROUP_DEBOUNCE_BASE_FIELDS : DEBOUNCE_TIMING_FIELDS;
+    const draft = wbState?.draft;
+    const container = wbState?.container;
+    if (!draft || !container || wbState.locked() || wbState.stale || Object.keys(wbState.conflicts).length) return null;
+    const items = fields.map(name => container.fields[name]);
+    if (!items.every(item => item?.kind === "int")) return null;
+    const values = fields.map(name => draft[name]);
+    if (!values.every(Number.isInteger) || !debounceOrderWarning(...values, "")) return null;
+    values.sort((left, right) => left - right);
+    const updates = {};
+    let previous = -Infinity;
+    for (const [index, name] of fields.entries()) {
+      const item = items[index];
+      const upper = Math.min(...items.slice(index).map(later => later.maximum ?? Infinity));
+      const value = Math.max(previous, item.minimum ?? -Infinity, Math.min(upper, values[index]));
+      if (value > upper || !window.CompanionWorkbench.valid(item, value)) return null;
+      if (value !== draft[name]) updates[name] = value;
+      previous = value;
+    }
+    const preset = scope + "_debounce_preset";
+    if (container.fields[preset] && draft[preset] !== "custom") updates[preset] = "custom";
+    return Object.keys(updates).every(name => {
+      const item = container.fields[name];
+      return !item.editable.length || item.editable.includes(item.writeLayer || container.writeLayer);
+    }) ? updates : null;
+  }
+
+  function debouncePreviewBadgeMarkup(meta, attributes = "") {
+    return `<span class="reply-debounce-badge is-${e(meta.tone)}"${attributes} data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
       + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
+  }
+
+  function groupDebouncePreviewBadgeMarkup(draft) {
+    return debouncePreviewBadgeMarkup(groupDebouncePreviewMeta(draft), " data-reply-group-debounce-preview");
+  }
+
+  function debounceOrderNoteMarkup(scope, wbState) {
+    const draft = wbState?.draft || draftSettings();
+    if (!draft) return "";
+    const group = scope === "group";
+    const privateWarning = draft.private_debounce_enabled === true
+      ? debounceOrderWarning(draft.private_debounce_min_ms, draft.private_debounce_max_ms, draft.private_debounce_total_ms, "私聊")
+      : "";
+    const meta = group ? groupDebouncePreviewMeta(draft)
+      : privateWarning ? {tone: "warn", iconName: "triangle-alert", text: privateWarning} : null;
+    if (!meta) return "";
+    return (group ? groupDebouncePreviewBadgeMarkup(draft) : debouncePreviewBadgeMarkup(meta))
+      + (meta.tone === "warn" && debounceOrderFix(scope, wbState)
+        ? `<button type="button" class="button small reply-debounce-fix" data-reply-debounce-fix="${scope}">按顺序修正草稿</button>` : "");
   }
 
   const DEBOUNCE_PRESETS = {
@@ -1990,13 +2034,12 @@ window.CompanionReplyPage = (() => {
     }
   }
 
-  function refreshGroupDebouncePreviewNote() {
-    const draft = instance?.state?.draft || state.status?.settings;
-    if (!draft) return;
-    const noteSlot = root?.querySelector?.('[data-wb-field-note="group_debounce_enabled"]')
-      || root?.querySelector?.('[data-wb-row="group_debounce_enabled"]')?.querySelector?.("[data-wb-field-note]");
+  function refreshDebounceOrderNote(scope) {
+    const field = scope + "_debounce_enabled";
+    const noteSlot = root?.querySelector?.(`[data-wb-field-note="${field}"]`)
+      || root?.querySelector?.(`[data-wb-row="${field}"]`)?.querySelector?.("[data-wb-field-note]");
     if (noteSlot) {
-      noteSlot.innerHTML = groupDebouncePreviewBadgeMarkup(draft);
+      noteSlot.innerHTML = debounceOrderNoteMarkup(scope, instance?.state);
       window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
     }
   }
@@ -2006,7 +2049,7 @@ window.CompanionReplyPage = (() => {
     const presetCfg = GROUP_DEBOUNCE_PRESETS[presetKey];
     const draft = instance?.state?.draft;
     if (!presetCfg || presetCfg.min_ms == null || !draft) {
-      refreshGroupDebouncePreviewNote();
+      refreshDebounceOrderNote("group");
       return;
     }
     const updates = {
@@ -2040,7 +2083,7 @@ window.CompanionReplyPage = (() => {
           }
         }
       }
-      refreshGroupDebouncePreviewNote();
+      refreshDebounceOrderNote("group");
       syncDebounceWorkbenchBar();
     } finally {
       syncingGroupDebouncePreset = false;
@@ -2055,7 +2098,7 @@ window.CompanionReplyPage = (() => {
     const isChildEdit = GROUP_DEBOUNCE_CHILD_FIELDS.includes(changedField);
     const inferred = inferGroupDebouncePreset(draft);
     if (!isChildEdit || currentPreset === "custom" || currentPreset === inferred) {
-      refreshGroupDebouncePreviewNote();
+      refreshDebounceOrderNote("group");
       return;
     }
     const base = instance?.state?.base;
@@ -2091,7 +2134,7 @@ window.CompanionReplyPage = (() => {
           }
         }
       }
-      refreshGroupDebouncePreviewNote();
+      refreshDebounceOrderNote("group");
       syncDebounceWorkbenchBar();
     } finally {
       syncingGroupDebouncePreset = false;
@@ -2204,8 +2247,12 @@ window.CompanionReplyPage = (() => {
     } else if (el?.dataset?.wbField) {
       if (el.dataset.wbField === "private_debounce_preset") {
         applyDebouncePreset(el.value);
+        refreshDebounceOrderNote("private");
       } else if (DEBOUNCE_CHILD_FIELDS.includes(el.dataset.wbField)) {
         syncDebouncePresetFromChild(el.dataset.wbField);
+        refreshDebounceOrderNote("private");
+      } else if (el.dataset.wbField === "private_debounce_enabled") {
+        refreshDebounceOrderNote("private");
       } else if (el.dataset.wbField === "group_debounce_enabled") {
         const draft = instance?.state?.draft;
         if (draft && draft.group_debounce_enabled === true && draft.group_debounce_preset === "off") {
@@ -2214,7 +2261,7 @@ window.CompanionReplyPage = (() => {
           const presetSelect = root?.querySelector?.('[data-wb-field="group_debounce_preset"]');
           if (presetSelect) presetSelect.value = "standard";
         }
-        refreshGroupDebouncePreviewNote();
+        refreshDebounceOrderNote("group");
       } else if (el.dataset.wbField === "group_debounce_preset") {
         applyGroupDebouncePreset(el.value);
       } else if (GROUP_DEBOUNCE_CHILD_FIELDS.includes(el.dataset.wbField)) {
@@ -2228,6 +2275,16 @@ window.CompanionReplyPage = (() => {
   }
 
   function onClick(event) {
+    const debounceScope = event.target.closest("[data-reply-debounce-fix]")?.dataset.replyDebounceFix;
+    if (debounceScope === "group" || debounceScope === "private") {
+      const changes = debounceOrderFix(debounceScope, instance?.state);
+      if (changes && instance.stageFields(changes)) {
+        root?.querySelector?.(`[data-wb-field="${Object.keys(changes)[0]}"]`)?.focus?.({preventScroll: true});
+        schedulePreview();
+        notifyStatus();
+      }
+      return;
+    }
     const example = event.target.closest("[data-reply-example]")?.dataset.replyExample;
     if (example === "custom") {
       state.examplePreset = "custom";
@@ -2540,8 +2597,8 @@ window.CompanionReplyPage = (() => {
       resetWindowPath: "/reset-window",
       normalizeDraft: normalizeReplyDraft,
       fieldNotes: {
-        group_debounce_enabled: (_value, wbState) =>
-          groupDebouncePreviewBadgeMarkup(wbState?.draft || draftSettings()),
+        group_debounce_enabled: (_value, wbState) => debounceOrderNoteMarkup("group", wbState),
+        private_debounce_enabled: (_value, wbState) => debounceOrderNoteMarkup("private", wbState),
         group_debounce_preset: value => groupDebouncePresetBadgeMarkup(value),
         private_debounce_preset: value => debouncePresetBadgeMarkup(value),
         private_debounce_semantic_mode: (value, wbState) =>

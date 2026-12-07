@@ -3415,6 +3415,25 @@ window.CompanionWorkbench = (() => {
       await refresh({force: true, allowCache: false});
     }
 
+    function stageFields(changes) {
+      const entries = Object.entries(changes);
+      if (!entries.length || locked() || !state.draft || state.stale
+          || Object.keys(state.conflicts).length) return false;
+      if (!entries.every(([name, value]) => {
+        const item = state.container?.fields[name];
+        return item && (!item.editable.length || item.editable.includes(item.writeLayer || state.container.writeLayer))
+          && valid(item, value);
+      })) return false;
+      const names = Object.keys(changes);
+      Object.assign(state.draft, changes);
+      resets_ = resets_.filter(name => !names.includes(name));
+      state.savedState = "";
+      state.notice = "";
+      state.bad = false; state.ok = false;
+      paint();
+      return true;
+    }
+
     async function saveField(name, value) {
       const restriction = state.status && statusRestriction?.(state.status);
       if (restriction) return {state:"unavailable", message:localized(error(restriction))};
@@ -3624,7 +3643,7 @@ window.CompanionWorkbench = (() => {
     }
 
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, resetWindowOverrides, stop,
+    const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, stageFields, resetWindowOverrides, stop,
       start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
