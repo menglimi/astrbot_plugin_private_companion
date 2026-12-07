@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.media.output_settings import (
+    DEFAULTS as IMAGE_OUTPUT_DEFAULTS,
     SUBJECT_MODES, effective_settings, image_request_denial, is_rule_image_request, prompt_instruction,
 )
 from companion_v2.execution.models import TaskError
@@ -83,6 +84,58 @@ _COMPACT_TOOL_PURPOSES = {
 _NAI5_MODEL_RE = re.compile(r"^nai(?:-diffusion)?-?5\b", re.IGNORECASE)
 
 
+_DEFAULT_NEG_TOKENS = frozenset(
+    token.strip().casefold()
+    for key in ("text2img_negative_prompt", "selfie_negative_prompt", "edit_negative_prompt")
+    for token in str(IMAGE_OUTPUT_DEFAULTS.get(key) or "").split(",")
+    if token.strip()
+)
+
+
+def _extract_role_negative_guidance(image_values, action):
+    """Collect role-specific negative tags beyond built-in default placeholders."""
+    if not isinstance(image_values, Mapping):
+        return ""
+    keys = (
+        ("negative_prompt", "text2img_negative_prompt", "selfie_negative_prompt")
+        if action == "image.generate"
+        else ("negative_prompt", "edit_negative_prompt")
+    )
+    seen = set()
+    ordered = []
+    for key in keys:
+        raw = str(image_values.get(key) or "").strip()
+        if not raw:
+            continue
+        for chunk in re.split(r"[,，]", raw):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            low = token.casefold()
+            if low in _DEFAULT_NEG_TOKENS or low in seen:
+                continue
+            seen.add(low)
+            ordered.append(token)
+    return ", ".join(ordered)
+
+
+def fixed_prompt_guidance(action, values):
+    if action == "image.edit":
+        detail = values.get("edit_fixed_prompt", "").strip()
+        return f"角色改图固定提示词参考：{detail}（按改图目标选用，保留原图时沿用原有细节）。" if detail else ""
+    if action != "image.generate":
+        return ""
+    normal = values.get("text2img_fixed_prompt", "").strip()
+    selfie = values.get("selfie_fixed_prompt", "").strip()
+    if not normal and not selfie:
+        return ""
+    detail = f"常规：{normal}；自拍：{selfie}" if normal and selfie and normal != selfie else normal or selfie
+    return (
+        f"角色出镜固定提示词参考：{detail}。"
+        "结合视角、穿搭与动作取用入镜角色的可见细节，纯景物或无关人物省略。"
+    )
+
+
 def core_image_tool_contract(action, description, parameters, *, reference_limit=None, image_values=None):
     """Annotate only the request-local schema; leave the provider catalog intact."""
     if action not in _COMPACT_TOOL_PURPOSES:
@@ -116,17 +169,21 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
                     "\n后端为 NovelAI Diffusion V5（后端按当前模板处理画风），"
                     "请输出英文逗号分隔标签，权重用 NAI 原生 1.3::tag:: / -2::tag::（勿用 (tag:1.3) 旧语法）。"
                 )
-            prompt["description"] = prompt_desc
         elif action == "image.mask_edit":
-            prompt["description"] = "局部修改描述。"
+            prompt_desc = "局部修改描述。"
         elif is_nai5_tag:
-            prompt["description"] = (
+            prompt_desc = (
                 "后端为 NovelAI Diffusion V5（后端按当前模板处理画风）。"
                 "请输出英文逗号分隔标签，按场景需要注明时段和光影；"
                 "权重语法使用 NAI 原生 1.3::tag:: 强化、-2::tag:: 局部抑制（勿用 (tag:1.3) 旧括号语法）。"
             )
         else:
-            prompt["description"] = "画面描述。"
+            prompt_desc = "画面描述。"
+        if settings.get("fixed_prompt_mode") == "guide":
+            fixed = fixed_prompt_guidance(action, settings)
+            if fixed:
+                prompt_desc += "\n" + fixed
+        prompt["description"] = prompt_desc
     neg_prop = properties.get("negative_prompt")
     if settings and isinstance(neg_prop, dict) and action in ("image.generate", "image.edit"):
         neg_mode = settings.get("negative_mode", "safe_default")
@@ -137,6 +194,10 @@ def core_image_tool_contract(action, description, parameters, *, reference_limit
         else:
             neg_desc = "当前为完全替换模式。角色自定义负面词与本次填写的排除项共同生效"
             neg_desc += "（英文逗号分隔）。" if is_tag_fmt else "。"
+        if settings.get("fixed_prompt_mode") == "guide":
+            role_neg = _extract_role_negative_guidance(settings, action)
+            if role_neg:
+                neg_desc += f"\n角色负面排除参考：{role_neg}（按当前画面视角选用）。"
         neg_prop["description"] = neg_desc
     if action == "image.edit" and isinstance(properties.get("reference_indices"), dict):
         properties["reference_indices"]["description"] = (

@@ -361,7 +361,7 @@ class _OfferedTool:
 
 class CoreReplyFunctionTool(FunctionTool):
     def __init__(self, session, offered, *, image_values=None):
-        from .core_reply_image_prompt import core_image_tool_contract
+        from .core_reply_image_prompt import core_image_tool_contract, fixed_prompt_guidance
         reference_limit = None
         if offered.spec.action == "image.edit":
             try:
@@ -380,8 +380,15 @@ class CoreReplyFunctionTool(FunctionTool):
         super().__init__(name=native_tool_name(offered.spec.action), description=description,
                          parameters=portable_tool_schema(parameters))
         self._session, self._action = session, offered.spec.action
+        self._fixed_prompt_guided = bool(
+            image_values and image_values.get("fixed_prompt_mode") == "guide"
+            and "prompt" in parameters.get("properties", {})
+            and fixed_prompt_guidance(self._action, image_values)
+        )
 
     async def call(self, context, **kwargs):
+        if self._fixed_prompt_guided:
+            return await self._session.call(self._action, context, kwargs, fixed_prompt_guided=True)
         return await self._session.call(self._action, context, kwargs)
 
 
@@ -869,7 +876,8 @@ class CoreReplyToolSession:
             raise TypeError("core tool authorization must return an Outcome")
         require(result)
 
-    async def call(self, action, wrapper, arguments):
+    async def call(self, action, wrapper, arguments, *, fixed_prompt_guided=False):
+        guided_action = action if fixed_prompt_guided else None
         result = None
         try:
             self._latch_group_skip(wrapper, action, arguments)
@@ -994,7 +1002,7 @@ class CoreReplyToolSession:
                     observe_generated_image_publication(self, arguments)
                 if action in IMAGE_ACTIONS:
                     from .native_extensions.image_enrichment import image_enrichment_context
-                    with image_enrichment_context(self.prepared, self.context):
+                    with image_enrichment_context(self.prepared, self.context, guided_action=guided_action):
                         result = await executor_for(self.application).execute(self, call_id, action, arguments)
                 else:
                     result = await executor_for(self.application).execute(self, call_id, action, arguments)

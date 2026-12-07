@@ -17,6 +17,7 @@ CHOICES = {
     "prompt_format": {"traditional", "natural", "nai"},
     "style": {"realistic", "anime", "custom"},
     "negative_mode": {"safe_default", "merge", "replace"},
+    "fixed_prompt_mode": {"prepend", "guide"},
     "request_permission": {"core_only", "everyone"},
     "image_delivery_mode": {"auto_send", "model_review"},
 }
@@ -109,6 +110,7 @@ DEFAULTS = {
     "allow_user_requests": True, "trigger_mode": "rules",
     "group_enabled": True, "request_permission": "everyone",
     "max_calls_per_turn": DEFAULT_MAX_CALLS_PER_TURN,
+    "fixed_prompt_mode": "prepend",
     "apply_fixed_prompt_only_for_character": True,
     "enrichment_enabled": False, "enrichment_provider_id": "",
     "enrichment_timeout_seconds": 45, "enrichment_max_tokens": 1200,
@@ -356,7 +358,7 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     }
 
 
-def apply_prompts(arguments, action, values, *, reference_roles=()):
+def apply_prompts(arguments, action, values, *, reference_roles=(), fixed_prompt_guided=False):
     result = dict(arguments)
     original = result.get("prompt", "")
     presets = parse_scene_presets(values.get("scene_presets_json", DEFAULTS["scene_presets_json"]))
@@ -370,7 +372,12 @@ def apply_prompts(arguments, action, values, *, reference_roles=()):
     kind = "edit" if action != "image.generate" else (
         "selfie" if re.search(r"自拍|selfie|self.portrait", original, re.I) else "text2img")
     intent = resolve_image_subject_intent(arguments, action, values, reference_roles=reference_roles)
-    fixed_block = values[kind + "_fixed_prompt"] if intent["inject_fixed_prompt"] else ""
+    fixed_mode = str(values.get("fixed_prompt_mode") or "prepend").strip()
+    fixed_block = (
+        values[kind + "_fixed_prompt"]
+        if intent["inject_fixed_prompt"] and not (fixed_prompt_guided and fixed_mode == "guide")
+        else ""
+    )
     if intent["preserve_source_style"]:
         style, style_prompt = "", ""
     else:

@@ -863,14 +863,16 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 image_arguments = {**image_arguments, "prompt": image_arguments["prompt"] + (
                     "\nUse today's outfit reference to preserve the character's clothing, colors, layers and accessories, "
                     "following any requested wardrobe changes. Follow the requested framing, pose and setting.")}
+            from .image_enrichment import fixed_prompt_is_guided
+            guided = fixed_prompt_is_guided(invocation.context, action)
             prompts = apply_prompts(
-                image_arguments, action, preferences, reference_roles=effective_roles,
+                image_arguments, action, preferences, reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
             request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
             nai_prompts = apply_prompts(
                 image_arguments, action,
                 {**preferences, "style": "custom", "style_prompt": ""},
-                reference_roles=effective_roles,
+                reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
             nai_negative, nai_negative_mode = resolve_nai_negative_prompt(
                 image_arguments, action, preferences,
