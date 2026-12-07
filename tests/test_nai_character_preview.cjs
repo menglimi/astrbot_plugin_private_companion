@@ -72,6 +72,7 @@ async function renderCaptureDetail(detailPayload) {
         throw new Error(`unexpected ${method} ${endpoint}`);
       },
     },
+    addEventListener() {},
     dispatchEvent() {},
     document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
   };
