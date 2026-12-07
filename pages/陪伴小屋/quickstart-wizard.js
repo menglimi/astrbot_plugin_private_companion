@@ -492,6 +492,7 @@ window.CompanionQuickstartWizard = (() => {
   }
 
   function isBindingRequiredError(err) {
+    if (typeof err === "string") return err.includes("setup_binding_confirmation_required");
     const text = [err?.code, err?.error, err?.reason, err?.message]
       .filter(Boolean)
       .map(v => String(v))
@@ -499,46 +500,51 @@ window.CompanionQuickstartWizard = (() => {
     return text.includes("setup_binding_confirmation_required");
   }
 
+  async function clearPendingPreset() {
+    if (!state.setupStatus?.pending_preset_count) return;
+    const result = await req("POST", "setup/preset/defer", {patches: []});
+    if (result?.pending_preset_count !== 0) throw new Error("暂存的预设清理失败，请重试。");
+    state.setupStatus.pending_preset_count = 0;
+  }
+
   async function applyPreset(presetId) {
-    if (presetId === KEEP_CURRENT_ID) {
-      state.selectedPreset = KEEP_CURRENT_ID;
-      state.bad = false;
-      state.warn = false;
-      state.notice = "已保留你当前的自定义相处配置，未做任何改动。";
-      state.step = 4;
-      render();
-      return;
-    }
+    const keepCurrent = presetId === KEEP_CURRENT_ID;
     const preset = PRESETS.find(item => item.id === presetId);
-    if (!preset) return;
-    state.selectedPreset = preset.id;
+    if (!keepCurrent && !preset) return;
+    state.selectedPreset = presetId;
     state.busy = true;
     state.bad = false;
     state.warn = false;
-    state.notice = `正在应用「${preset.title}」相处预设…`;
+    state.notice = keepCurrent ? "正在确认保留当前配置…" : `正在应用「${preset.title}」相处预设…`;
     render();
     try {
+      if (keepCurrent) {
+        await clearPendingPreset();
+        state.notice = "已保留当前相处配置。";
+        state.step = 4;
+        return;
+      }
       const role = product()?.role?.();
       const configBase = role?.config_api
         ? product().relative(role.config_api)
         : "setup/config";
       const totalSections = preset.patches.length;
       let appliedSections = 0;
-      const unboundSections = [];
+      const unboundPatches = [];
       for (const patch of preset.patches) {
         let readErr = null;
         const readRes = await req("GET", configBase, { sections: patch.section }).catch(err => {
           readErr = err;
           return null;
         });
-        if (readErr && isBindingRequiredError(readErr)) {
-          unboundSections.push(patch.section);
+        if (isBindingRequiredError(readErr || readRes?.section_errors?.[patch.section])) {
+          unboundPatches.push(patch);
           continue;
         }
         const sec = readRes?.sections?.[patch.section];
         if (!sec?.edit_token) {
           if (!readErr && !role?.config_api && state.setupStatus?.binding?.confirmed === false && patch.section === "group_participation") {
-            unboundSections.push(patch.section);
+            unboundPatches.push(patch);
           }
           continue;
         }
@@ -559,11 +565,23 @@ window.CompanionQuickstartWizard = (() => {
           appliedSections++;
         } catch (writeErr) {
           if (isBindingRequiredError(writeErr)) {
-            unboundSections.push(patch.section);
+            unboundPatches.push(patch);
             continue;
           }
           throw writeErr;
         }
+      }
+      const unboundSections = unboundPatches.map(patch => patch.section);
+      const queued = unboundPatches.length ? await req("POST", "setup/preset/defer", {
+        preset_id: preset.id,
+        patches: unboundPatches,
+        replace: true,
+      }).catch(() => null) : null;
+      const queuedSections = Array.isArray(queued?.deferred_sections) ? queued.deferred_sections : [];
+      if (queuedSections.length) {
+        state.setupStatus = {...state.setupStatus, pending_preset_count: queued.pending_preset_count};
+      } else if (!unboundPatches.length && appliedSections === totalSections) {
+        await clearPendingPreset();
       }
       if (appliedSections === totalSections && totalSections > 0) {
         state.appliedPreset = preset.id;
@@ -571,6 +589,16 @@ window.CompanionQuickstartWizard = (() => {
         state.bad = false;
         state.warn = false;
         state.notice = `已应用「${preset.title}」预设（未改动任何模型选择）。随时可在对应页面微调。`;
+      } else if (queuedSections.length) {
+        state.appliedPreset = "";
+        state.matchedPreset = "";
+        state.warn = true;
+        const queuedGroup = queuedSections.includes("group_participation");
+        if (appliedSections > 0 && queuedGroup) {
+          state.notice = "已保存私聊基础节奏。群聊配置将在确认窗口且宿主就绪后自动应用。";
+        } else {
+          state.notice = `「${preset.title}」有 ${queuedSections.length} 项已暂存，确认窗口且宿主就绪后会自动应用。`;
+        }
       } else if (appliedSections > 0) {
         state.appliedPreset = "";
         state.matchedPreset = "";
@@ -793,7 +821,8 @@ window.CompanionQuickstartWizard = (() => {
         const cls = s.id === state.step ? "is-current" : s.id < state.step ? "is-done" : "";
         return `<li class="${cls}"><button type="button" data-qs-step="${s.id}" aria-current="${s.id === state.step ? "step" : "false"}"><i>${s.id < state.step ? "✓" : s.id}</i><span>${esc(s.label)}</span></button></li>`;
       }).join("")}</ol>
-      ${state.notice ? `<div class="qs-notice${state.bad ? " is-error" : state.warn ? " is-warn" : ""}" role="status">${esc(state.notice)}</div>` : ""}
+      ${state.notice ? `<div class="qs-notice${state.bad ? " is-error" : state.warn ? " is-warn" : ""}" role="status">${esc(state.notice)}</div>`
+        : state.setupStatus?.pending_preset_count ? '<div class="qs-notice is-warn" role="status">有预设正在等待窗口绑定和宿主就绪。</div>' : ""}
       ${state.loading ? '<p class="qs-loading">正在读取开箱状态…</p>' : stepContentMarkup()}
     </section>`;
   }

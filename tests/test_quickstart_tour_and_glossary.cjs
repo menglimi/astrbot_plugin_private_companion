@@ -453,8 +453,9 @@ test("CompanionTour 侧栏外观步骤优先聚光 [data-shell-section=\"appeara
 });
 
 test("极速开箱向导未绑定时选「群聊活宝」如实提示部分生效，绑定后才报全量生效", async () => {
-  async function runGroupSparkCase({ bound }) {
+  async function runGroupSparkCase({ bound, canQueue = false }) {
     const writes = [];
+    const queueRequests = [];
     const statusPayload = {
       step: bound ? "complete" : "binding",
       ready: bound,
@@ -497,6 +498,11 @@ test("极速开箱向导未绑定时选「群聊活宝」如实提示部分生�
               writes.push(body);
               return { ok: true };
             }
+            if (method === "POST" && route === "setup/preset/defer") {
+              queueRequests.push(body);
+              if (!canQueue) throw new Error("deferred presets unavailable");
+              return {deferred_sections: ["group_participation"], pending_preset_count: 1};
+            }
             return { ok: true };
           },
         },
@@ -517,7 +523,7 @@ test("极速开箱向导未绑定时选「群聊活宝」如实提示部分生�
     host.fire("click", { target: { closest: s => (s === "[data-qs-step]" ? { dataset: { qsStep: "3" } } : null) } });
     const step3Html = host.innerHTML;
     api.unmount();
-    return { writes, step4Html, step3Html };
+    return { writes, queueRequests, step4Html, step3Html };
   }
 
   const unbound = await runGroupSparkCase({ bound: false });
@@ -527,6 +533,17 @@ test("极速开箱向导未绑定时选「群聊活宝」如实提示部分生�
   assert.match(unbound.step4Html, /已保存私聊基础节奏。完成窗口绑定后，可重新应用预设以启用群聊/);
   assert.doesNotMatch(unbound.step4Html, /已应用「群聊活宝」预设/);
   assert.doesNotMatch(unbound.step3Html, /qs-preset-badge is-live">已应用/);
+
+  const staged = await runGroupSparkCase({bound: false, canQueue: true});
+  assert.deepEqual(staged.writes.map(write => write.section), ["proactive.contact"]);
+  assert.equal(staged.queueRequests.length, 1);
+  assert.equal(staged.queueRequests[0].preset_id, "group_spark");
+  assert.equal(JSON.stringify(staged.queueRequests[0].patches),
+    JSON.stringify([{section: "group_participation", changes: {
+      enable_group_social_context: true, enable_group_interjection: true,
+    }}]));
+  assert.match(staged.step4Html, /群聊配置将在确认窗口且宿主就绪后自动应用/);
+  assert.doesNotMatch(staged.step4Html, /已应用「群聊活宝」预设/);
 
   const bound = await runGroupSparkCase({ bound: true });
   assert.equal(bound.writes.length, 2);

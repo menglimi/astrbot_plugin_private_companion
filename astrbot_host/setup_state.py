@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from errno import EACCES
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from time import sleep
 from uuid import uuid4
 
@@ -14,6 +17,139 @@ SCHEMA_VERSION = 4
 # 与旧版配置引导一致的步骤键：窗口、模型、人格与世界知识、关系教学、主动功能与强度、
 # 日程与观察、群聊配置，最后可经由主动消息测试或一键体检确认完成（ready）。
 SETUP_STEPS = ("model", "knowledge", "relationships", "proactive", "life", "group")
+
+MAX_PENDING_PRESET_PATCHES = 8
+MAX_PENDING_PRESET_CHANGES = 16
+_PRESET_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_CLOCK_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_PROACTIVE_INTENSITY_PRESETS = frozenset({
+    "off", "custom", "balanced", "high_private", "high_group", "live",
+})
+# Strict allowlist for preset patches deferred before the first core-window
+# binding confirmation. Only non-privilege rhythm/participation switches belong
+# here; security, access-control, model routing, and file-path settings are
+# deliberately excluded.
+DEFERRED_PRESET_ALLOWLIST: dict[str, dict[str, tuple]] = {
+    "group_participation": {
+        "enable_group_social_context": ("bool",),
+        "enable_group_interjection": ("bool",),
+        "mention_force_reply_enabled": ("bool",),
+        "enable_group_topic_threads": ("bool",),
+        "enable_group_mood_detection": ("bool",),
+        "enable_group_roleplay_strength": ("bool",),
+        "enable_group_moments": ("bool",),
+        "enable_group_moment_portrait": ("bool",),
+        "enable_group_joke_guard": ("bool",),
+        "enable_group_persona_denoise": ("bool",),
+        "enable_group_repeat_follow": ("bool",),
+    },
+    "proactive.contact": {
+        "enabled": ("bool",),
+        "automatic_enabled": ("bool",),
+        "proactive_intensity_preset": ("enum", _PROACTIVE_INTENSITY_PRESETS),
+        "max_contacts_24h": ("int", 0, 100),
+        "quiet_enabled": ("bool",),
+        "quiet_start": ("clock",),
+        "quiet_end": ("clock",),
+        "enable_daily_greetings": ("bool",),
+        "enable_proactive_burst": ("bool",),
+    },
+}
+
+
+class InvalidDeferredPreset(ValueError):
+    """A deferred preset patch violated the allowlist, schema, or queue limit."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _validate_deferred_field_value(section: str, field: str, value, spec: tuple) -> None:
+    kind = spec[0]
+    if kind == "bool":
+        if type(value) is not bool:
+            raise InvalidDeferredPreset(
+                "setup_preset_value_invalid",
+                f"deferred preset field {section}.{field} must be a boolean",
+            )
+    elif kind == "int":
+        low, high = spec[1], spec[2]
+        if type(value) is not int or value < low or value > high:
+            raise InvalidDeferredPreset(
+                "setup_preset_value_invalid",
+                f"deferred preset field {section}.{field} must be an integer between {low} and {high}",
+            )
+    elif kind == "enum":
+        allowed = spec[1]
+        if type(value) is not str or value not in allowed:
+            raise InvalidDeferredPreset(
+                "setup_preset_value_invalid",
+                f"deferred preset field {section}.{field} has an unsupported option",
+            )
+    elif kind == "clock":
+        if type(value) is not str or not _CLOCK_RE.fullmatch(value):
+            raise InvalidDeferredPreset(
+                "setup_preset_value_invalid",
+                f"deferred preset field {section}.{field} must use HH:MM 24-hour format",
+            )
+
+
+def normalize_pending_preset_patch(
+    patch: object,
+    *,
+    preset_id: str = "",
+    queued_at: str = "",
+    require_queued_at: bool = False,
+) -> dict:
+    """Validate and normalize one deferred preset patch against the strict allowlist."""
+    if type(patch) is not dict:
+        raise InvalidDeferredPreset("setup_preset_patch_invalid", "each deferred preset patch must be an object")
+    allowed_keys = {"section", "changes", "preset_id", "queued_at"} if require_queued_at else {"section", "changes", "preset_id"}
+    if not {"section", "changes"} <= set(patch) or set(patch) - allowed_keys:
+        raise InvalidDeferredPreset("setup_preset_patch_invalid", "deferred preset patch has unexpected or missing fields")
+    section = patch.get("section")
+    if type(section) is not str or section not in DEFERRED_PRESET_ALLOWLIST:
+        raise InvalidDeferredPreset(
+            "setup_preset_section_not_allowed",
+            "this configuration section cannot be deferred before window binding",
+        )
+    changes = patch.get("changes")
+    if type(changes) is not dict or not changes or len(changes) > MAX_PENDING_PRESET_CHANGES:
+        raise InvalidDeferredPreset(
+            "setup_preset_patch_invalid",
+            "deferred preset changes must be a non-empty bounded object",
+        )
+    schema = DEFERRED_PRESET_ALLOWLIST[section]
+    normalized_changes: dict[str, object] = {}
+    for field, value in changes.items():
+        if type(field) is not str or field not in schema:
+            raise InvalidDeferredPreset(
+                "setup_preset_field_not_allowed",
+                f"field {field!r} is not allowed in deferred preset section {section}",
+            )
+        _validate_deferred_field_value(section, field, value, schema[field])
+        normalized_changes[field] = value
+    raw_preset_id = patch.get("preset_id", preset_id)
+    if raw_preset_id is None:
+        raw_preset_id = ""
+    if type(raw_preset_id) is not str or (raw_preset_id and not _PRESET_ID_RE.fullmatch(raw_preset_id)):
+        raise InvalidDeferredPreset("setup_preset_patch_invalid", "preset_id must be a short identifier")
+    raw_queued_at = patch.get("queued_at", queued_at)
+    if require_queued_at:
+        if type(raw_queued_at) is not str or not raw_queued_at.strip() or len(raw_queued_at) > 64:
+            raise InvalidDeferredPreset("setup_preset_patch_invalid", "queued_at must be a non-empty timestamp")
+    else:
+        if raw_queued_at is None:
+            raw_queued_at = ""
+        if type(raw_queued_at) is not str or len(raw_queued_at) > 64:
+            raise InvalidDeferredPreset("setup_preset_patch_invalid", "queued_at is invalid")
+    return {
+        "section": section,
+        "changes": normalized_changes,
+        "preset_id": raw_preset_id,
+        "queued_at": raw_queued_at.strip(),
+    }
 
 
 class SetupStepsIncomplete(ValueError):
@@ -37,7 +173,8 @@ class InvalidSetupProgress(ValueError):
 def empty_state() -> dict:
     return {"schema_version": SCHEMA_VERSION, "completed": [],
             "skipped": [], "proactive_test": None, "ready": False,
-            "finished_at": None, "finished_by": None}
+            "finished_at": None, "finished_by": None,
+            "pending_preset_patches": [], "replayed_preset_sections": []}
 
 
 def _retry_progress_io(operation, *args):
@@ -55,10 +192,19 @@ def _retry_progress_io(operation, *args):
     return operation(*args)
 
 
+def _serialize_progress_write(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._write_lock:
+            return method(self, *args, **kwargs)
+    return locked
+
+
 class SetupStateStore:
     def __init__(self, data_root):
         self.root = Path(data_root).resolve() / "setup"
         self.path = self.root / "progress.json"
+        self._write_lock = RLock()
 
     def read(self) -> dict:
         try:
@@ -115,8 +261,9 @@ class SetupStateStore:
             "schema_version", "completed", "skipped", "proactive_test", "ready",
             "finished_at", "finished_by",
         }
+        optional_fields = {"pending_preset_patches", "replayed_preset_sections"}
         if (document.get("schema_version") != SCHEMA_VERSION
-                or set(document) != expected_fields
+                or not (expected_fields <= set(document) <= (expected_fields | optional_fields))
                 or type(document.get("completed")) is not list
                 or type(document.get("skipped")) is not list
                 or any(item not in SETUP_STEPS for item in document["completed"] + document["skipped"])
@@ -128,6 +275,43 @@ class SetupStateStore:
                 or (document["finished_by"] is not None and (type(document["finished_by"]) is not str or not document["finished_by"].strip()))
                 or (bool(document["finished_at"]) != bool(document["finished_by"]))):
             raise InvalidSetupProgress()
+        if "pending_preset_patches" not in document:
+            document["pending_preset_patches"] = []
+        else:
+            raw_pending = document["pending_preset_patches"]
+            if type(raw_pending) is not list or len(raw_pending) > MAX_PENDING_PRESET_PATCHES:
+                raise InvalidSetupProgress(
+                    "setup_progress_invalid_presets",
+                    "pending_preset_patches must be a bounded list",
+                )
+            normalized_pending = []
+            seen_sections: set[str] = set()
+            for item in raw_pending:
+                try:
+                    entry = normalize_pending_preset_patch(item, require_queued_at=True)
+                except InvalidDeferredPreset as error:
+                    raise InvalidSetupProgress("setup_progress_invalid_presets", str(error)) from error
+                if entry["section"] in seen_sections:
+                    raise InvalidSetupProgress(
+                        "setup_progress_invalid_presets",
+                        "pending_preset_patches contains duplicate sections",
+                    )
+                seen_sections.add(entry["section"])
+                normalized_pending.append(entry)
+            document["pending_preset_patches"] = normalized_pending
+        if "replayed_preset_sections" not in document:
+            document["replayed_preset_sections"] = []
+        else:
+            raw_replayed = document["replayed_preset_sections"]
+            if (type(raw_replayed) is not list
+                    or len(raw_replayed) > MAX_PENDING_PRESET_PATCHES
+                    or any(type(name) is not str or name not in DEFERRED_PRESET_ALLOWLIST for name in raw_replayed)
+                    or len(set(raw_replayed)) != len(raw_replayed)):
+                raise InvalidSetupProgress(
+                    "setup_progress_invalid_presets",
+                    "replayed_preset_sections must be a deduplicated list of allowed sections",
+                )
+            document["replayed_preset_sections"] = list(raw_replayed)
         test = document["proactive_test"]
         if test is not None:
             if (type(test) is not dict or test.get("state") not in ("started", "failed", "unknown", "delivered", "received")
@@ -171,6 +355,7 @@ class SetupStateStore:
         document["ready"] = has_test_ready or has_manual_finish
         return document
 
+    @_serialize_progress_write
     def reset_invalid(self) -> str | None:
         """Back up the invalid progress before replacing it with fresh progress."""
         try:
@@ -210,6 +395,7 @@ class SetupStateStore:
             except OSError:
                 pass
 
+    @_serialize_progress_write
     def complete(self, step: str, *, skipped: bool = False) -> dict:
         if step not in SETUP_STEPS:
             raise ValueError("unknown setup step")
@@ -223,6 +409,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def begin_proactive_test(self, *, attempt_id: str, started_at: str) -> dict:
         state = self.read()
         if state["ready"]:
@@ -240,6 +427,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def record_proactive_test_progress(self, *, attempt_id: str, stages: list[dict], route: dict | None = None,
                                        task_id: str = "", delivery_state: str = "", receipt_ref: str = "") -> dict:
         if (not isinstance(stages, list) or len(stages) > 16
@@ -270,6 +458,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def record_test_contact_permission(self, *, attempt_id: str, enabled_before: bool) -> dict:
         if type(enabled_before) is not bool:
             raise ValueError("the previous contact permission must be boolean")
@@ -282,6 +471,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def mark_test_contact_permission_restored(self, *, attempt_id: str) -> dict:
         state = self.read()
         receipt = state["proactive_test"]
@@ -291,6 +481,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def finish_proactive_test(self, *, delivered: bool | None = None, outcome: str | None = None,
                               finished_at: str, error_code: str = "", report: dict | None = None) -> dict:
         state = self.read()
@@ -313,6 +504,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def confirm_proactive_test(self, *, attempt_id: str, confirmed_by: str, confirmed_at: str) -> dict:
         state = self.read()
         receipt = state["proactive_test"]
@@ -328,6 +520,7 @@ class SetupStateStore:
         self.write(state)
         return state
 
+    @_serialize_progress_write
     def finish(self, *, finished_by: str, finished_at: str) -> dict:
         if (type(finished_by) is not str or not finished_by.strip()
                 or type(finished_at) is not str or not finished_at.strip()):
@@ -336,5 +529,89 @@ class SetupStateStore:
         state["ready"] = True
         state["finished_by"] = finished_by.strip()
         state["finished_at"] = finished_at.strip()
+        self.write(state)
+        return state
+
+    @_serialize_progress_write
+    def stage_pending_preset_patches(
+        self,
+        patches: object,
+        *,
+        preset_id: str = "",
+        queued_at: str,
+        replace: bool = False,
+    ) -> dict:
+        """Validate, idempotently deduplicate by section, and persist deferred preset patches."""
+        if type(patches) is not list or not patches or len(patches) > MAX_PENDING_PRESET_PATCHES:
+            raise InvalidDeferredPreset(
+                "setup_preset_patch_invalid",
+                "provide between 1 and 8 deferred preset patches",
+            )
+        if type(queued_at) is not str or not queued_at.strip() or len(queued_at) > 64:
+            raise InvalidDeferredPreset("setup_preset_patch_invalid", "queued_at must be a valid timestamp")
+        if preset_id is None:
+            preset_id = ""
+        if type(preset_id) is not str or (preset_id and not _PRESET_ID_RE.fullmatch(preset_id)):
+            raise InvalidDeferredPreset("setup_preset_patch_invalid", "preset_id must be a short identifier")
+        incoming_by_section: dict[str, dict] = {}
+        for raw_patch in patches:
+            normalized = normalize_pending_preset_patch(
+                raw_patch, preset_id=preset_id, queued_at=queued_at.strip(), require_queued_at=False,
+            )
+            incoming_by_section[normalized["section"]] = normalized
+        state = self.read()
+        previous_queue = state["pending_preset_patches"]
+        queue = [item for item in previous_queue if not replace or item["section"] in incoming_by_section]
+        changed = queue != previous_queue
+        for section, entry in incoming_by_section.items():
+            existing_index = next((idx for idx, item in enumerate(queue) if item["section"] == section), None)
+            if existing_index is not None:
+                existing = queue[existing_index]
+                if existing["changes"] == entry["changes"] and existing["preset_id"] == entry["preset_id"]:
+                    continue
+                queue[existing_index] = entry
+                changed = True
+            else:
+                if len(queue) >= MAX_PENDING_PRESET_PATCHES:
+                    raise InvalidDeferredPreset(
+                        "setup_preset_patch_invalid",
+                        "pending preset queue has reached its maximum size",
+                    )
+                queue.append(entry)
+                changed = True
+        replayed = [name for name in state["replayed_preset_sections"] if name not in incoming_by_section]
+        if replayed != state["replayed_preset_sections"]:
+            changed = True
+        if changed:
+            state["pending_preset_patches"] = queue
+            state["replayed_preset_sections"] = replayed
+            self.write(state)
+        return state
+
+    @_serialize_progress_write
+    def clear_pending_preset_patches(self) -> dict:
+        state = self.read()
+        if state["pending_preset_patches"]:
+            state["pending_preset_patches"] = []
+            self.write(state)
+        return state
+
+    @_serialize_progress_write
+    def mark_pending_preset_patches_replayed(self, sections: list[str], *, expected=None) -> dict:
+        """Atomically clear replayed sections from the pending queue and record them."""
+        if (type(sections) is not list
+                or len(sections) > MAX_PENDING_PRESET_PATCHES
+                or any(type(name) is not str or name not in DEFERRED_PRESET_ALLOWLIST for name in sections)):
+            raise InvalidDeferredPreset("setup_preset_section_not_allowed", "invalid replayed preset section list")
+        deduped = list(dict.fromkeys(sections))
+        replayed_set = set(deduped)
+        state = self.read()
+        if expected is not None and state["pending_preset_patches"] != expected:
+            return state
+        state["pending_preset_patches"] = [
+            item for item in state["pending_preset_patches"]
+            if item["section"] not in replayed_set
+        ]
+        state["replayed_preset_sections"] = deduped
         self.write(state)
         return state
