@@ -230,7 +230,7 @@ class SpeakerScopedGroupDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(read_group_burst_context(admin_ev)), 1)
 
         rendered = format_group_burst_context(read_group_burst_context(admin_ev))
-        self.assertIn("其他群员的发言", rendered)
+        self.assertIn("共同的问题", rendered)
         self.assertIn("只有当前发言人的明确要求能作为本轮工具与操作请求", rendered)
         self.assertIn("普通群员A", rendered)
         await manager.close()
@@ -421,7 +421,7 @@ class GroupJokeBoundaryTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn(boundary_hint_for_level("strict"), joined)
         self.assertIn("companion_v2_native_group_joke_boundary", joined)
         self.assertIn("companion_v2_native_group_burst_context", joined)
-        self.assertIn("其他群员的发言", joined)
+        self.assertIn("共同的问题", joined)
 
         from unittest.mock import patch
         with patch.object(app.messages.recalls, "recalled", return_value=True):

@@ -35,6 +35,9 @@ from companion_v2.conversation.messages import REPLY_KIND
 from companion_v2.conversation.pokes import poke_reply_profile
 from companion_v2.conversation.participation import group_participation_settings
 from companion_v2.conversation.group_timing import strip_address_markers
+from companion_v2.conversation.group_debounce_settings import (
+    from_legacy_host_config as group_debounce_from_host_config,
+)
 from companion_v2.conversation.reply_settings import (
     GROUP, expression_prompt_sections, private_debounce_settings,
 )
@@ -700,6 +703,11 @@ class MultiHostSession:
             solar_term_port=solar_term_port,
             qzone_transport=qzone_transport,
             voice_policy=common.voice_reply_policy if common.voice_reply_enabled else None,
+            group_debounce=(
+                (lambda: group_debounce_from_host_config(config_reader()))
+                if callable(config_reader)
+                else None
+            ),
             configuration_store=configuration_store,
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))

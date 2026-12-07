@@ -137,6 +137,7 @@ from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
 from .astrbot_host.zero_token_commands import receive_zero_token_command
+from companion_v2.conversation.group_debounce_settings import GroupDebounceSettings
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -146,7 +147,7 @@ from .astrbot_host.group_debounce import (
     GroupDebounce,
     GroupHighIntensityQueueConfig,
     attach_group_burst_context,
-    group_plain_text,
+    group_debounce_text,
     replace_group_plain_text,
 )
 from companion_v2.adapters.astrbot.group import group_event_route
@@ -698,6 +699,27 @@ class PrivateCompanionV2StagingPlugin(Star):
             manager = GroupDebounce(high_intensity=high_intensity)
             self._group_debounce = manager
         return manager
+
+    async def _resolve_group_debounce_settings(self, event, target):
+        """Read this group's live debounce policy (window > role > installation fallback)."""
+        resolver = getattr(self.staging, "group_debounce_settings_for_event", None)
+        if not callable(resolver):
+            return None
+        try:
+            resolved = resolver(event, target)
+            if inspect.isawaitable(resolved):
+                resolved = await resolved
+            if isinstance(resolved, GroupDebounceSettings):
+                return resolved
+            if isinstance(resolved, Mapping):
+                return GroupDebounceSettings.from_values(resolved)
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 群聊防抖设置读取失败，回退默认策略 target=%s error_type=%s",
+                getattr(target, "target_id", ""),
+                type(error).__name__,
+            )
+        return None
 
     def _private_delivery_dedup(self):
         dedup = getattr(self, "_private_delivery_seen", None)
@@ -2380,19 +2402,54 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_burst_context = ()
         if channel == "group":
             group_target = str(getattr(target, "target_id", "") or "")
-            group_text = group_plain_text(event)
             try:
-                group_sender = group_event_route(event).sender_id if group_text is not None else ""
+                group_route = group_event_route(event)
             except Exception:
-                group_sender = ""
-                group_text = None
-            group_debounce_manager = self._group_debounce_manager()
-            group_debounce_manager.observe(group_target, group_sender,
-                                           eligible=group_text is not None and bool(group_sender),
-                                           event_id=event_ref)
-            if group_text is not None:
-                group_pending = group_debounce_manager.reserve_group(
-                    group_target, group_sender, event, group_text, event_id=event_ref)
+                group_route = None
+            group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
+            if group_debounce_cfg is not None and not group_debounce_cfg.active:
+                existing_group_debounce = getattr(self, "_group_debounce", None)
+                if existing_group_debounce is not None and group_target:
+                    existing_group_debounce.flush_target(group_target)
+            else:
+                group_debounce_manager = self._group_debounce_manager()
+                resolved_group_policy = group_debounce_manager.resolve_target_policy(
+                    group_target, group_debounce_cfg
+                )
+                if not resolved_group_policy.enabled:
+                    if group_target:
+                        group_debounce_manager.flush_target(group_target)
+                else:
+                    high_intensity = resolved_group_policy.high_intensity
+                    group_sender = group_route.sender_id if group_route is not None else ""
+                    account_id = None
+                    if group_route is not None and high_intensity.enabled and high_intensity.merge_scope == "group":
+                        # OneBot can give each group member a separate conversation and persona.
+                        if group_route._platform_name == "aiocqhttp" and group_route.session_id != group_route.group_id:
+                            high_intensity = replace_dataclass(high_intensity, merge_scope="speaker")
+                        else:
+                            account_id = group_route.account_id
+                    group_input = group_debounce_text(event, account_id=account_id) if group_sender else None
+                    group_debounce_manager.observe(
+                        group_target,
+                        group_sender,
+                        eligible=group_input is not None,
+                        event_id=event_ref,
+                        policy=resolved_group_policy.policy,
+                        high_intensity=high_intensity,
+                    )
+                    if group_input is not None:
+                        group_text, group_addressed = group_input
+                        group_pending = group_debounce_manager.reserve_group(
+                            group_target,
+                            group_sender,
+                            event,
+                            group_text,
+                            event_id=event_ref,
+                            priority=int(group_addressed),
+                            policy=resolved_group_policy.policy,
+                            high_intensity=high_intensity,
+                        )
             if group_pending is not None:
                 try:
                     status = await group_debounce_manager.wait_for_quiet(group_pending, event)
@@ -2411,11 +2468,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     suppress_default_reply(event)
                     return
                 if group_debounced_entries:
-                    partition = group_debounce_manager.partition_entries_by_owner(group_debounced_entries, event)
+                    partition = group_debounce_manager.partition_entries_by_owner(
+                        group_debounced_entries, event, preserve_native_address=group_addressed,
+                    )
                     group_owner_entries = partition.owner_entries
                     group_burst_context = partition.peer_context_records
                     if group_burst_context:
                         attach_group_burst_context(event, group_burst_context)
+                        logger.info("[CompanionV2] 群聊集中回复候选 event_ref=%s count=%d addressed=%s",
+                                    event_ref, len(group_debounced_entries), group_addressed)
                     if len(group_owner_entries) > 1:
                         if not replace_group_plain_text(event, partition.owner_text):
                             suppress_default_reply(event)

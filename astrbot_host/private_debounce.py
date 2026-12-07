@@ -209,6 +209,7 @@ class PrivateDebounce:
         text,
         *,
         received_at=None,
+        policy_override: Policy | None = None,
         attachments=(),
         settle_override_seconds: float | None = None,
         rollback_count: int = 0,
@@ -225,7 +226,8 @@ class PrivateDebounce:
         """
         if self._closed or not isinstance(key, str) or not key:
             return None
-        if self.policy is not None and not self.policy.enabled:
+        policy = self.policy if policy_override is None else policy_override
+        if policy is not None and not policy.enabled:
             return None
         received = self._clock() if received_at is None else received_at
         pending = self._pending.get(key)
@@ -263,7 +265,6 @@ class PrivateDebounce:
             self._sequence += 1
             ticket = self._sequence
             tickets.append(ticket)
-            policy = self.policy
             any_prior_cue = any(has_deferral_or_media_cue(item[1]) for item in initial_entries)
             deferral_active = (incoming_has_cue and not incoming_has_image) or (
                 any_prior_cue and not incoming_has_image and not any(

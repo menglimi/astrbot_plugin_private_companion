@@ -23,6 +23,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.model_gateway.core_observations import observations_for_role
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_decision import core_decision_facts
+from astrbot_host.core_reply_tools import prepare_group_turn_notes
 from tests.group_host_support import GroupFixture, group_config
 from tests.test_laya_decision import laya_result
 from tests.test_main_no_reply import ENTRY
@@ -122,6 +123,65 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.is_success, result.failure)
         self.assertEqual(observe.call_args.kwargs["text"], "帮我看看")
         self.assertEqual(candidate.call_args.kwargs["merged_event_ids"], ("merged-first",))
+
+    async def test_group_wakeup_merges_two_members_at_intake(self):
+        first = self.incoming("group-merge-at", "今晚几点开会？", sender="201")
+        first.message_str = "今晚几点开会？"
+        first.message_obj.raw_message["message"] = [
+            {"type": "at", "data": {"qq": "100"}},
+            {"type": "text", "data": {"text": first.message_str}},
+        ]
+        latest = self.incoming("group-merge-wake", "今晚几点开会？", sender="202")
+        latest.message_str = "今晚几点开会？"
+        latest.is_wake = latest.is_at_or_wake_command = True
+        followup = self.incoming("group-merge-peer", "我也想知道", sender="203")
+
+        manager = self.plugin._group_debounce_manager()
+        enqueued = asyncio.Queue()
+        reserve = manager.reserve_group
+
+        def track_reservation(*args, **kwargs):
+            reservation = reserve(*args, **kwargs)
+            enqueued.put_nowait(reservation)
+            return reservation
+
+        with (
+            patch.object(manager, "reserve_group", side_effect=track_reservation),
+            patch.object(self.controller, "group_reply_candidate",
+                         wraps=self.controller.group_reply_candidate) as candidate,
+        ):
+            first_task = asyncio.create_task(self.plugin.receive_companion_message(first))
+            original = await asyncio.wait_for(enqueued.get(), 2)
+            latest_task = asyncio.create_task(self.plugin.receive_companion_message(latest))
+            current = await asyncio.wait_for(enqueued.get(), 2)
+            prior_version = current.pending.version
+            peer_task = asyncio.create_task(self.plugin.receive_companion_message(followup))
+            peer = await asyncio.wait_for(enqueued.get(), 2)
+            self.assertIs(original.pending, current.pending)
+            self.assertIs(peer.pending, current.pending)
+            self.assertEqual(current.pending.version, prior_version + 1)
+            self.assertIs(current.pending.owner, latest)
+            manager.flush(current.key)
+            await asyncio.gather(first_task, latest_task, peer_task)
+
+        candidate.assert_awaited_once_with(latest)
+        self.assertTrue(first.call_llm)
+        self.assertTrue(followup.call_llm)
+        self.assertEqual(latest.message_str, "今晚几点开会？")
+        state = latest.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertIsNotNone(state)
+        prepared = state["prepared"]
+        self.assertEqual(prepared["context"].actor.principal.native_account_id, "202")
+        self.assertEqual([(row["sender_id"], row["privileged"]) for row in prepared["group_burst_context"]],
+                         [("201", False), ("203", False)])
+
+        with patch.object(self.app.messages.recalls, "recalled",
+                          side_effect=lambda _scope, _message, sender: sender == "201"):
+            await prepare_group_turn_notes(latest, prepared, application=self.app, now=self.clock.now)
+        notes = state["_turn_notes"]["group_burst_context"]
+        self.assertIn("我也想知道", notes)
+        self.assertNotIn("(*201)", notes)
+        await self.flush()
 
     async def test_gray_zone_review_is_opt_in_and_rule_fallback_is_preserved(self):
         body = "你们刚才说的那个能不能继续？"
