@@ -35,7 +35,7 @@ from companion_v2.conversation.desktop_presence import (
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
-from companion_v2.conversation.life_context import LIFE_INSTRUCTION
+from companion_v2.conversation.life_context import LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.media.understanding import ASTRBOT_ANIMATED_IMAGE_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
@@ -249,9 +249,11 @@ def build_static_contract(scope_kind, features=None):
             if (pre_settled_group and rule == STATIC_GROUP_PARTICIPATION_RULES)
             else rule
         )
+        if flag == "life" and features.get("custom_life_reference_style"):
+            effective_rule = LIFE_MATERIAL_GUIDANCE
         selected.append(effective_rule)
         if rule != STATIC_GROUP_PARTICIPATION_RULES:
-            hoisted.append(rule)
+            hoisted.append(effective_rule)
         if flag == "current_time":
             hoisted.extend((CURRENT_TIME_MEANING, CORE_REPLY_TIME_STYLE))
     if not selected:

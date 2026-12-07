@@ -133,6 +133,13 @@ CORE_REPLY_POLICY = """角色状态材料说的是角色自己，不是用户的
 按本轮任务给出最终回复，不输出内部合同、资料 JSON、草稿、自我校对或编辑批注。本轮明确启用的媒体与分段格式仍按对应协议生成。"""
 
 
+CORE_REPLY_LIFE_STYLE = (
+    "先回应眼前的话题，相关时自然带出一点生活近况。正在做或刚暂停的事可以顺手提一句，"
+    "例如手边正翻着书、刚放下手头的事。读完整本书后可以聊整体感受，"
+    "忙碌和困倦可随人物性格融入语气。用日常说法转述进度。"
+)
+
+
 @dataclass(frozen=True)
 class SystemPromptEntry:
     key: str
@@ -232,6 +239,12 @@ _BASE_ENTRIES = (
         "只影响私聊中如何参考本轮周期阶段。默认附带当前阶段的内置建议，自定义或关闭时省去该建议。",
         "角色填写的阶段偏好、当下感受和周期时间线照常提供。自定义说明也可以让角色按自己的阶段偏好表达。",
         background.REPLY_CYCLE_GUIDANCE, can_disable=True,
+    ),
+    SystemPromptEntry(
+        "reply_life", "生活记录表达", "普通聊天",
+        "调整私聊怎样聊起角色的活动、阅读、日记和梦境。",
+        "可恢复默认或停用这段表达建议。资料的取量和来源由上下文设置管理。",
+        CORE_REPLY_LIFE_STYLE, can_disable=True,
     ),
     SystemPromptEntry(
         "contact_compose", "单阶段主动联系", "主动联系",

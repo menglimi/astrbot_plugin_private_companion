@@ -65,7 +65,7 @@ from .forwards.service import ConversationForwards
 from .relationship_context import RELATIONSHIP_INSTRUCTION, RelationshipContext
 from companion_v2.relationships.profile import ConversationRelationshipProfileContext
 from companion_v2.relationships.group_network import GroupRelationshipStore
-from .life_context import ConversationLifeContext, LIFE_INSTRUCTION
+from .life_context import ConversationLifeContext, life_reference_instruction
 from .growth_context import ConversationRoleGrowthContext, ROLE_GROWTH_INSTRUCTION
 from .self_review_context import ConversationSelfReviewContext, SELF_REVIEW_INSTRUCTION
 from .style_context import ConversationExpressionStyleContext, EXPRESSION_STYLE_INSTRUCTION
@@ -708,15 +708,18 @@ class ConversationMessages:
             request = replace(request, instruction=request.instruction + "\n" + AWARENESS_INSTRUCTION)
         if any(item.state is ContributionState.READY for item in relationship_materials):
             request = replace(request, instruction=request.instruction + "\n" + RELATIONSHIP_INSTRUCTION)
-        if any(item.state is ContributionState.READY for item in life_materials):
-            request = replace(request, instruction=request.instruction + "\n" + LIFE_INSTRUCTION)
+        has_life_material = any(item.state is ContributionState.READY for item in life_materials)
+        if has_life_material or state_materials:
+            from companion_v2.system_prompts.context import SystemPromptContext
+            prompt_overrides = SystemPromptContext(self.runtime).overrides(context)
+        if has_life_material:
+            request = replace(request, instruction=request.instruction + "\n" + life_reference_instruction(prompt_overrides))
         if any(item.state is ContributionState.READY for item in growth_materials):
             request = replace(request, instruction=request.instruction + "\n" + ROLE_GROWTH_INSTRUCTION)
         if any(item.state is ContributionState.READY for item in open_item_materials):
             request = replace(request, instruction=request.instruction + "\n" + OPEN_ITEMS_INSTRUCTION)
         if state_materials:
-            from companion_v2.system_prompts.context import SystemPromptContext
-            cycle_guidance = SystemPromptContext(self.runtime).overrides(context).get("reply_cycle")
+            cycle_guidance = prompt_overrides.get("reply_cycle")
             state_base = self.role_state_context.base_instruction(state_materials)
             request = replace(request, instruction=request.instruction + "\n" + state_base
                               + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
