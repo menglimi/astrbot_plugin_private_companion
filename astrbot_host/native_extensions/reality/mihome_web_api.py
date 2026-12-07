@@ -122,65 +122,56 @@ _SECRET_PATTERN = re.compile(
     r"([\"']?\s*[:=]\s*[\"']?)([^,\s\"'&}]+)"
 )
 
-_LOGIN_ERROR_SCOPE_MARKERS = {
-    "credential_storage": (
-        "存储路径",
-        "文件无法读取",
-        "文件安全检查",
-        "文件权限",
-        "数据目录",
-        "临时凭证清理",
-        "本地凭证尚未清理",
-        "本地登录凭证移除失败",
-        "账号缓存清理",
-        "状态备份",
-    ),
-    "authorization": (
-        "鉴权失效",
-        "鉴权过期",
-        "授权失效",
-        "凭证失效",
-        "凭证过期",
-        "登录已过期",
-        "login_expired",
-        "unauthorized",
-        "authentication failed",
-    ),
-    "cloud_connection": (
-        "拉取云端",
-        "同步异常",
-        "同步设备列表超时",
-        "网络异常",
-        "连接异常",
-        "通信异常",
-        "云端接口异常",
-        "network_error",
-        "ssl_error",
-        "cloud_api_error",
-        "device_sync_error",
-    ),
-    "login_flow": (
-        "授权确认已超时",
-        "未能提取登录链接",
-        "二维码",
-        "扫码",
-        "登录进程",
-        "登录任务",
-        "登录失败",
-        "登录输出",
-        "沙盒",
-        "qrcode",
-    ),
+_VALID_ERROR_SCOPES = frozenset({
+    "credential_storage",
+    "authorization",
+    "cloud_connection",
+    "login_flow",
+})
+
+# Machine-readable ASCII error code -> authoritative scope mapping (zero Chinese text guessing).
+_ERROR_CODE_TO_SCOPE: dict[str, str] = {
+    "mihome_storage_insecure": "credential_storage",
+    "mihome_storage_check_failed": "credential_storage",
+    "mihome_credential_unreadable": "credential_storage",
+    "mihome_credential_remove_failed": "credential_storage",
+    "mihome_credential_harden_failed": "credential_storage",
+    "mihome_temp_credential_cleanup_failed": "credential_storage",
+    "mihome_state_save_failed": "credential_storage",
+    "mihome_cache_save_failed": "credential_storage",
+    "mihome_logout_process_active": "credential_storage",
+    "login_expired": "authorization",
+    "mihome_auth_expired": "authorization",
+    "unauthorized": "authorization",
+    "mihome_cloud_timeout": "cloud_connection",
+    "network_error": "cloud_connection",
+    "ssl_error": "cloud_connection",
+    "cloud_api_error": "cloud_connection",
+    "device_sync_error": "cloud_connection",
+    "mihome_login_timeout": "login_flow",
+    "mihome_qr_not_found": "login_flow",
+    "mihome_login_process_failed": "login_flow",
+    "mihome_login_process_stop_failed": "login_flow",
+    "mihome_login_cancelled_process_active": "login_flow",
+    "mihome_login_failed": "login_flow",
 }
 
 
 class WebAPIError(Exception):
     """可安全返回给管理页面的请求错误。"""
 
-    def __init__(self, message: str, status_code: int = 400):
+    def __init__(self, message: str, status_code: int = 400, *, error_code: str = ""):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        default_code = {
+            400: "mihome_bad_request",
+            401: "mihome_unauthorized",
+            403: "mihome_forbidden",
+            404: "mihome_not_found",
+            409: "mihome_conflict",
+        }.get(status_code, "mihome_request_error")
+        self.error_code = str(error_code or default_code).strip()
 
 
 def _redact_text(value: Any, *, limit: int = MAX_ERROR_LENGTH) -> str:
@@ -201,29 +192,24 @@ def _classify_login_error_scope(
     value: Any,
     *,
     credential_present: bool,
+    error_scope: str = "",
+    error_code: str = "",
+    credential_storage_error: bool = False,
 ) -> str:
-    """区分授权、凭证存储、登录流程与云端连接错误。
-
-    ``last_login_error`` 是旧状态字段，历史上也被设备同步的网络错误复用。
-    WebUI 只能把明确的鉴权失败标为授权问题，避免把临时网络故障误报为
-    “授权异常”。未知错误在没有凭证时按登录流程处理；已有凭证时保留为
-    一般账号问题。
-    """
-
+    """Resolve structured login error scope without guessing localized error strings."""
+    if credential_storage_error:
+        return "credential_storage"
+    explicit_scope = str(error_scope or "").strip().lower()
+    if explicit_scope in _VALID_ERROR_SCOPES:
+        return explicit_scope
+    explicit_code = str(error_code or "").strip().lower()
+    if explicit_code in _ERROR_CODE_TO_SCOPE:
+        return _ERROR_CODE_TO_SCOPE[explicit_code]
     message = str(value or "").strip().casefold()
     if not message:
         return ""
-    for scope in (
-        "credential_storage",
-        "authorization",
-        "cloud_connection",
-        "login_flow",
-    ):
-        if any(
-            marker.casefold() in message
-            for marker in _LOGIN_ERROR_SCOPE_MARKERS[scope]
-        ):
-            return scope
+    if message in _ERROR_CODE_TO_SCOPE:
+        return _ERROR_CODE_TO_SCOPE[message]
     return "unknown" if credential_present else "login_flow"
 
 
@@ -296,13 +282,14 @@ def _safe_handler(
             raise
         except WebAPIError as exc:
             return json_response(
-                {"ok": False, "error": exc.message},
+                {"ok": False, "error_code": exc.error_code, "error": exc.message},
                 status_code=exc.status_code,
             )
-        except MiHomeAuthError:
+        except MiHomeAuthError as exc:
             return json_response(
                 {
                     "ok": False,
+                    "error_code": getattr(exc, "error_code", "") or "mihome_auth_expired",
                     "error": "米家登录已失效，请重新扫码登录。",
                 },
                 status_code=401,
@@ -315,6 +302,7 @@ def _safe_handler(
             return json_response(
                 {
                     "ok": False,
+                    "error_code": getattr(exc, "error_code", "") or "mihome_cloud_error",
                     "error": "米家云端请求失败，请稍后重试或查看诊断信息。",
                     "detail": _redact_text(exc),
                 },
@@ -329,6 +317,7 @@ def _safe_handler(
             return json_response(
                 {
                     "ok": False,
+                    "error_code": "mihome_internal_error",
                     "error": "插件内部错误，请查看 AstrBot 日志。",
                 },
                 status_code=500,
@@ -1749,9 +1738,13 @@ class MiHomeWebAPI:
         self._reconcile_login_result(login)
         credential_present = bool(login.get("auth_exists"))
         login_error = _effective_login_error(login)
+        login_error_code = str(login.get("last_error_code") or "")
         login_error_scope = _classify_login_error_scope(
             login_error,
             credential_present=credential_present,
+            error_scope=str(login.get("last_error_scope") or ""),
+            error_code=login_error_code,
+            credential_storage_error=bool(login.get("credential_storage_error")),
         )
         rows = self._cached_device_rows(state)
         scenes = self._sanitized_scenes(state)
@@ -1781,6 +1774,7 @@ class MiHomeWebAPI:
                     "last_login_at": str(login.get("last_login_at") or ""),
                     "last_login_error": login_error,
                     "last_error_scope": login_error_scope,
+                    "last_error_code": login_error_code,
                     "authorization_problem": (
                         login_error_scope == "authorization"
                     ),
@@ -1942,9 +1936,13 @@ class MiHomeWebAPI:
         ).strip()[:64]
         login_payload = self._login_status_payload(known_qr_revision)
         login_error = _effective_login_error(login)
+        login_error_code = str(login.get("last_error_code") or "")
         login_error_scope = _classify_login_error_scope(
             login_error,
             credential_present=credential_present,
+            error_scope=str(login.get("last_error_scope") or ""),
+            error_code=login_error_code,
+            credential_storage_error=bool(login.get("credential_storage_error")),
         )
         return _sensitive_json_response(
             {
@@ -1959,6 +1957,7 @@ class MiHomeWebAPI:
                 "last_login_at": str(login.get("last_login_at") or ""),
                 "last_login_error": login_error,
                 "last_error_scope": login_error_scope,
+                "last_error_code": login_error_code,
                 "authorization_problem": login_error_scope == "authorization",
             }
         )
@@ -2555,6 +2554,9 @@ class MiHomeWebAPI:
         login_error_scope = _classify_login_error_scope(
             login_error,
             credential_present=credential_present,
+            error_scope=str(login.get("last_error_scope") or ""),
+            error_code=str(login.get("last_error_code") or ""),
+            credential_storage_error=bool(login.get("credential_storage_error")),
         )
 
         if login_error_scope == "authorization":

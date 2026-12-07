@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 
+from ..metadata import normalize_game_outcome, resolve_game_metadata
+
 
 GAME_LABELS = {
     "tictactoe": "井字棋", "gomoku": "五子棋", "xiangqi": "中国象棋",
@@ -67,13 +69,17 @@ def structured_game_result(record, *, state=None, room_id=None):
             "companion": f"{label}结束：对方赢了",
             "draw": f"{label}结束：双方平局",
         }[winner]
+    meta = resolve_game_metadata(kind)
+    normalized_outcome = normalize_game_outcome(winner) or "draw"
     return {
         "type": "companion_game_finished",
         "game_id": game_id,
         "room_id": resolved_room_id,
         "game_type": kind,
+        "category": meta["category"],
+        "icon": meta["icon"],
         "winner": winner,
-        "outcome": outcome,
+        "outcome": normalized_outcome,
         "summary": summary,
         "finished_at": recorded_time(record.get("ended_at")),
     }

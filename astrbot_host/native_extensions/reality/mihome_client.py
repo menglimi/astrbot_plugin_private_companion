@@ -88,18 +88,19 @@ DEVICE_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}")
 WORKER_QR_PAYLOAD_START = "[WORKER_QR_LOGIN_URL]"
 WORKER_QR_PAYLOAD_END = "[/WORKER_QR_LOGIN_URL]"
 MAX_LOGIN_URL_LENGTH = 8192
-DEVICE_SYNC_ERROR_PREFIXES = (
-    "拉取云端设备列表超时",
-    "鉴权失效",
-    "SSL 通信异常",
-    "网络异常:",
-    "云端接口异常",
-    "系统级同步异常:",
-)
+VALID_ERROR_SCOPES = frozenset({
+    "credential_storage",
+    "authorization",
+    "cloud_connection",
+    "login_flow",
+})
 
 
 class MiHomeClientError(Exception):
-    pass
+    def __init__(self, message: str = "", *, error_code: str = "", error_scope: str = ""):
+        super().__init__(message)
+        self.error_code = str(error_code or "").strip()
+        self.error_scope = str(error_scope or "").strip()
 
 
 class MiHomeDeviceDirectoryError(MiHomeClientError):
@@ -107,7 +108,8 @@ class MiHomeDeviceDirectoryError(MiHomeClientError):
 
 
 class MiHomeAuthError(MiHomeClientError):
-    pass
+    def __init__(self, message: str = "login_expired", *, error_code: str = "mihome_auth_expired", error_scope: str = "authorization"):
+        super().__init__(message, error_code=error_code, error_scope=error_scope)
 
 
 class MiHomeControlError(MiHomeClientError):
@@ -139,6 +141,8 @@ class MiHomeClient:
                 last_login_error=(
                     "登录凭证存储路径安全检查失败，请检查数据目录权限"
                 ),
+                last_error_scope="credential_storage",
+                last_error_code="mihome_storage_insecure",
             )
             return
         try:
@@ -147,7 +151,11 @@ class MiHomeClient:
             logger.error(
                 f"[MiHome] 登录凭证存储检查失败: {type(exc).__name__}"
             )
-            self.data_manager.update_state(last_login_error=str(exc))
+            self.data_manager.update_state(
+                last_login_error=str(exc),
+                last_error_scope=exc.error_scope or "credential_storage",
+                last_error_code=exc.error_code or "mihome_storage_check_failed",
+            )
         except (
             json.JSONDecodeError,
             UnicodeDecodeError,
@@ -163,6 +171,8 @@ class MiHomeClient:
                 last_login_error=(
                     "登录凭证文件无法读取，请在米家管理中退出登录后重新授权"
                 ),
+                last_error_scope="credential_storage",
+                last_error_code="mihome_credential_unreadable",
             )
 
     @staticmethod
@@ -183,7 +193,9 @@ class MiHomeClient:
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
-                "登录凭证存储路径安全检查失败，请检查数据目录权限"
+                "登录凭证存储路径安全检查失败，请检查数据目录权限",
+                error_code="mihome_storage_insecure",
+                error_scope="credential_storage",
             )
         api = mijiaAPI(self.data_manager.get_auth_path())
         self._configure_api_instance(api)
@@ -1078,6 +1090,16 @@ class MiHomeClient:
             "login_in_progress": self._login_status != LOGIN_IDLE,
             "last_login_at": state.get("last_login_at", ""),
             "last_login_error": state.get("last_login_error", ""),
+            "last_error_scope": (
+                "credential_storage"
+                if credential_storage_error
+                else str(state.get("last_error_scope", "") or "")
+            ),
+            "last_error_code": (
+                "mihome_state_save_failed"
+                if credential_storage_error
+                else str(state.get("last_error_code", "") or "")
+            ),
             "credential_storage_error": credential_storage_error,
             "login_state_recovered": login_state_recovered,
             "last_shared_error": state.get("last_shared_error", ""),
@@ -1094,9 +1116,13 @@ class MiHomeClient:
                 self._login_status = LOGIN_RUNNING
                 self.data_manager.update_state(
                     last_login_error="登录进程仍在运行，本地凭证尚未清理",
+                    last_error_scope="credential_storage",
+                    last_error_code="mihome_logout_process_active",
                 )
                 raise MiHomeClientError(
-                    "登录进程未能安全停止，请稍后重试登出"
+                    "登录进程未能安全停止，请稍后重试登出",
+                    error_code="mihome_logout_process_active",
+                    error_scope="credential_storage",
                 )
 
             self._login_status = LOGIN_IDLE
@@ -1104,9 +1130,13 @@ class MiHomeClient:
             if not ok:
                 self.data_manager.update_state(
                     last_login_error="本地登录凭证移除失败，请检查文件权限",
+                    last_error_scope="credential_storage",
+                    last_error_code="mihome_credential_remove_failed",
                 )
                 raise MiHomeClientError(
-                    "本地登录凭证移除失败，请检查文件权限后重试"
+                    "本地登录凭证移除失败，请检查文件权限后重试",
+                    error_code="mihome_credential_remove_failed",
+                    error_scope="credential_storage",
                 )
             self._clear_pending_login_state()
             previous_api = self.api
@@ -1125,6 +1155,8 @@ class MiHomeClient:
             state_cleared = self.data_manager.update_state(
                 last_login_at="",
                 last_login_error="",
+                last_error_scope="",
+                last_error_code="",
                 last_shared_error="",
                 last_control_error="",
                 last_control_device="",
@@ -1155,8 +1187,12 @@ class MiHomeClient:
             return {"status": "in_progress"}
         if not self.data_manager.auth_storage_is_secure():
             message = "登录凭证存储路径安全检查失败，请检查数据目录权限"
-            self.data_manager.update_state(last_login_error=message)
-            return {"status": "error", "message": message}
+            self.data_manager.update_state(
+                last_login_error=message,
+                last_error_scope="credential_storage",
+                last_error_code="mihome_storage_insecure",
+            )
+            return {"status": "error", "error_code": "mihome_storage_insecure", "message": message}
         auth_existed_before = self.data_manager.auth_exists()
 
         logger.info(f"[MiHome] 启动登录沙盒进程 -> {self._worker_script}")
@@ -1224,15 +1260,28 @@ class MiHomeClient:
                 )
                 if not stopped:
                     msg = "登录进程未能安全停止，请在米家管理中重试登出"
-                    self.data_manager.update_state(last_login_error=msg)
-                    return {"status": "error", "message": msg}
+                    self.data_manager.update_state(
+                        last_login_error=msg,
+                        last_error_scope="login_flow",
+                        last_error_code="mihome_login_process_stop_failed",
+                    )
+                    return {"status": "error", "error_code": "mihome_login_process_stop_failed", "message": msg}
                 if not cleanup_ok:
                     msg = "授权已超时，但临时凭证清理失败，请检查文件权限"
-                    self.data_manager.update_state(last_login_error=msg)
-                    return {"status": "error", "message": msg}
+                    self.data_manager.update_state(
+                        last_login_error=msg,
+                        last_error_scope="credential_storage",
+                        last_error_code="mihome_temp_credential_cleanup_failed",
+                    )
+                    return {"status": "error", "error_code": "mihome_temp_credential_cleanup_failed", "message": msg}
                 msg = "授权确认已超时 (120秒)" if qr_found else "超时未能提取登录链接"
-                self.data_manager.update_state(last_login_error=msg)
-                return {"status": "timeout" if qr_found else "qrcode_not_found"}
+                code = "mihome_login_timeout" if qr_found else "mihome_qr_not_found"
+                self.data_manager.update_state(
+                    last_login_error=msg,
+                    last_error_scope="login_flow",
+                    last_error_code=code,
+                )
+                return {"status": "timeout" if qr_found else "qrcode_not_found", "error_code": code}
 
             async with self._api_lock:
                 if proc.returncode == 0:
@@ -1246,12 +1295,18 @@ class MiHomeClient:
                             else "登录凭证安全检查与临时文件清理均失败，"
                             "请检查数据目录权限"
                         )
-                        self.data_manager.update_state(last_login_error=message)
-                        return {"status": "error", "message": message}
+                        self.data_manager.update_state(
+                            last_login_error=message,
+                            last_error_scope="credential_storage",
+                            last_error_code="mihome_credential_harden_failed",
+                        )
+                        return {"status": "error", "error_code": "mihome_credential_harden_failed", "message": message}
                     login_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                     pending_state = {
                         "last_login_at": login_at,
                         "last_login_error": "",
+                        "last_error_scope": "",
+                        "last_error_code": "",
                     }
                     state_saved = self.data_manager.update_state(
                         **pending_state,
@@ -1266,7 +1321,7 @@ class MiHomeClient:
                             "登录凭证已保存，但插件状态记录保存失败，"
                             "请检查数据目录权限"
                         )
-                        return {"status": "error", "message": message}
+                        return {"status": "error", "error_code": "mihome_state_save_failed", "message": message}
                     self._clear_pending_login_state()
                     return {"status": "success" if qr_found else "already_logged_in"}
                 else:
@@ -1276,11 +1331,19 @@ class MiHomeClient:
                     err = self._redact_login_output(
                         full_buffer[-800:].strip()
                     )
+                    error_scope = "login_flow"
+                    error_code = "mihome_login_process_failed"
                     if not cleanup_ok:
                         err = "登录失败，且临时凭证清理失败，请检查文件权限"
+                        error_scope = "credential_storage"
+                        error_code = "mihome_temp_credential_cleanup_failed"
                     logger.error(f"[MiHome] 沙盒异常退出: {err}")
-                    self.data_manager.update_state(last_login_error=err)
-                    return {"status": "error", "message": err}
+                    self.data_manager.update_state(
+                        last_login_error=err,
+                        last_error_scope=error_scope,
+                        last_error_code=error_code,
+                    )
+                    return {"status": "error", "error_code": error_code, "message": err}
         except asyncio.CancelledError:
             stopped, cleanup_ok = await self._abort_login_attempt(
                 proc,
@@ -1290,10 +1353,14 @@ class MiHomeClient:
             if not stopped:
                 self.data_manager.update_state(
                     last_login_error="登录任务已取消，但登录进程仍在运行",
+                    last_error_scope="login_flow",
+                    last_error_code="mihome_login_cancelled_process_active",
                 )
             elif not cleanup_ok:
                 self.data_manager.update_state(
                     last_login_error="登录任务已取消，但临时凭证清理失败",
+                    last_error_scope="credential_storage",
+                    last_error_code="mihome_temp_credential_cleanup_failed",
                 )
             raise
         except Exception as e:
@@ -1302,14 +1369,23 @@ class MiHomeClient:
                 login_generation,
                 auth_existed_before,
             )
+            error_scope = "login_flow"
+            error_code = "mihome_login_failed"
             if not stopped:
                 safe_error = "登录失败，且登录进程未能安全停止"
+                error_code = "mihome_login_process_stop_failed"
             elif not cleanup_ok:
                 safe_error = "登录失败，且临时凭证清理失败，请检查文件权限"
+                error_scope = "credential_storage"
+                error_code = "mihome_temp_credential_cleanup_failed"
             else:
                 safe_error = self._redact_login_output(str(e))
-            self.data_manager.update_state(last_login_error=safe_error)
-            return {"status": "error", "message": safe_error}
+            self.data_manager.update_state(
+                last_login_error=safe_error,
+                last_error_scope=error_scope,
+                last_error_code=error_code,
+            )
+            return {"status": "error", "error_code": error_code, "message": safe_error}
         finally:
             async with self._api_lock:
                 self._finalize_login_generation_locked(
@@ -1361,46 +1437,85 @@ class MiHomeClient:
                     did_to_name=did_to_name,
                     did_to_model=did_to_model,
                 )
-                previous_login_error = str(
-                    self.data_manager.load_state().get(
-                        "last_login_error",
-                        "",
-                    )
-                    or ""
-                ).strip()
-                if previous_login_error.startswith(
-                    DEVICE_SYNC_ERROR_PREFIXES
-                ):
+                current_state = self.data_manager.load_state()
+                previous_scope = str(current_state.get("last_error_scope", "") or "").strip()
+                if previous_scope in {"cloud_connection", "authorization"}:
                     state_updates["last_login_error"] = ""
+                    state_updates["last_error_scope"] = ""
+                    state_updates["last_error_code"] = ""
 
                 saved = self.data_manager.update_state(**state_updates)
                 if saved is False:
                     raise MiHomeClientError(
-                        "设备缓存保存失败，请检查插件数据目录"
+                        "设备缓存保存失败，请检查插件数据目录",
+                        error_code="mihome_cache_save_failed",
+                        error_scope="credential_storage",
                     )
                 return list(merged.values())
         except asyncio.TimeoutError as e:
-            self.data_manager.update_state(last_login_error="拉取云端设备列表超时")
-            raise MiHomeClientError("同步设备列表超时，请检查网络") from e
+            self.data_manager.update_state(
+                last_login_error="拉取云端设备列表超时",
+                last_error_scope="cloud_connection",
+                last_error_code="mihome_cloud_timeout",
+            )
+            raise MiHomeClientError(
+                "同步设备列表超时，请检查网络",
+                error_code="mihome_cloud_timeout",
+                error_scope="cloud_connection",
+            ) from e
         except LoginError as e:
-            self.data_manager.update_state(last_login_error="鉴权失效")
-            raise MiHomeAuthError("login_expired") from e
+            self.data_manager.update_state(
+                last_login_error="鉴权失效",
+                last_error_scope="authorization",
+                last_error_code="login_expired",
+            )
+            raise MiHomeAuthError("login_expired", error_code="login_expired") from e
         except SSLError as e:
-            self.data_manager.update_state(last_login_error="SSL 通信异常")
-            raise MiHomeClientError("ssl_error") from e
+            self.data_manager.update_state(
+                last_login_error="SSL 通信异常",
+                last_error_scope="cloud_connection",
+                last_error_code="ssl_error",
+            )
+            raise MiHomeClientError(
+                "ssl_error",
+                error_code="ssl_error",
+                error_scope="cloud_connection",
+            ) from e
         except RequestException as e:
-            self.data_manager.update_state(last_login_error=f"网络异常: {type(e).__name__}")
-            raise MiHomeClientError("network_error") from e
+            self.data_manager.update_state(
+                last_login_error=f"网络异常: {type(e).__name__}",
+                last_error_scope="cloud_connection",
+                last_error_code="network_error",
+            )
+            raise MiHomeClientError(
+                "network_error",
+                error_code="network_error",
+                error_scope="cloud_connection",
+            ) from e
         except APIError as e:
-            self.data_manager.update_state(last_login_error="云端接口异常")
-            raise MiHomeClientError("cloud_api_error") from e
+            self.data_manager.update_state(
+                last_login_error="云端接口异常",
+                last_error_scope="cloud_connection",
+                last_error_code="cloud_api_error",
+            )
+            raise MiHomeClientError(
+                "cloud_api_error",
+                error_code="cloud_api_error",
+                error_scope="cloud_connection",
+            ) from e
         except MiHomeClientError:
             raise
         except Exception as e:
             self.data_manager.update_state(
-                last_login_error=f"系统级同步异常: {type(e).__name__}"
+                last_login_error=f"系统级同步异常: {type(e).__name__}",
+                last_error_scope="cloud_connection",
+                last_error_code="device_sync_error",
             )
-            raise MiHomeClientError("device_sync_error") from e
+            raise MiHomeClientError(
+                "device_sync_error",
+                error_code="device_sync_error",
+                error_scope="cloud_connection",
+            ) from e
 
     async def get_scenes(self) -> List[Dict[str, Any]]:
         """读取云端场景列表，并在同步调用真实结束后更新缓存。"""

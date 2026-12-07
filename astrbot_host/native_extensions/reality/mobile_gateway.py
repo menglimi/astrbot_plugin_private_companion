@@ -32,6 +32,17 @@ except Exception:
 from astrbot.api import logger
 from companion_v2.conversation.location_context import sanitize_activity_note
 from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unlink_win_safe
+from companion_v2.foundation.weather_codes import (
+    normalize_weather_metadata,
+    wmo_adverse_level,
+    wmo_condition_group,
+)
+from companion_v2.games.metadata import (
+    GAME_CATALOG_METADATA,
+    enrich_game_descriptor,
+    normalize_game_outcome,
+    resolve_game_metadata,
+)
 from companion_v2.product import PRODUCT_VERSION
 try:
     import aiohttp
@@ -69,6 +80,59 @@ MOBILE_ACTIVITY_MAX_LABEL = 80
 MOBILE_ACTIVITY_CATEGORIES = {'video', 'music', 'browser', 'game', 'social', 'work', 'reading', 'private', 'other'}
 MOBILE_PRIVATE_APP_MARKERS = ('bank', 'finance', 'wallet', 'password', 'authenticator', 'otp', 'mail', 'email', 'message', 'sms', 'chat', 'wechat', 'qq', 'telegram', 'signal', 'whatsapp', 'gov', 'health')
 MOBILE_ACTIVITY_LABEL_BLOCKLIST = ('忽略', '系统提示', '提示词', '指令', 'prompt', 'instruction', '执行命令')
+MOBILE_HTTP_DEFAULT_ERROR_CODES: dict[int, str] = {
+    400: 'mobile_bad_request',
+    401: 'mobile_unauthorized',
+    403: 'mobile_forbidden',
+    404: 'mobile_not_found',
+    409: 'mobile_conflict',
+    413: 'mobile_payload_too_large',
+    429: 'mobile_rate_limited',
+    500: 'mobile_internal_error',
+    502: 'mobile_bad_gateway',
+    503: 'mobile_service_unavailable',
+    504: 'mobile_gateway_timeout',
+}
+
+MOBILE_SETTINGS_METADATA: tuple[dict[str, Any], ...] = (
+    {
+        'key': 'mobile.allow_prompt_coordinates',
+        'scope': 'location',
+        'requires_extensions': ['world_map'],
+    },
+    {
+        'key': 'mobile.amap_reverse_geocode_enabled',
+        'scope': 'location',
+        'requires_extensions': ['world_map'],
+    },
+    {
+        'key': 'mobile.world_map_panel',
+        'scope': 'world_map',
+        'requires_extensions': ['world_map'],
+    },
+    {
+        'key': 'mobile.games',
+        'scope': 'games',
+        'requires_extensions': ['game'],
+    },
+    {
+        'key': 'mobile.together_rooms',
+        'scope': 'together',
+        'requires_extensions': ['together'],
+    },
+)
+
+
+def _mobile_normalize_weather_payload(raw: Any) -> dict[str, Any]:
+    """Pass through standard WMO ``weather_code`` + ``adverse_level`` (0..3) without text guessing."""
+    if not isinstance(raw, dict):
+        return {}
+    return normalize_weather_metadata(raw)
+
+
+def _mobile_default_error_code(status: int) -> str:
+    return MOBILE_HTTP_DEFAULT_ERROR_CODES.get(int(status), 'mobile_request_failed')
+
 MOBILE_MEDIA_APPS = {
     'com.tencent.qqmusic': ('music', 'QQ音乐'),
     'com.tencent.qqmusicpad': ('music', 'QQ音乐'),
@@ -893,8 +957,9 @@ class MobileGatewayMixin:
         self._mobile_save_persisted_state()
 
     @staticmethod
-    def _mobile_json_error(message: str, status: int=400) -> tuple[dict[str, Any], int]:
-        return ({'ok': False, 'message': _clean(message, 240)}, status)
+    def _mobile_json_error(message: str, status: int=400, *, error_code: str='') -> tuple[dict[str, Any], int]:
+        resolved_code = _clean(error_code, 100) or _mobile_default_error_code(status)
+        return ({'ok': False, 'error_code': resolved_code, 'code': resolved_code, 'message': _clean(message, 240)}, status)
 
     def _mobile_reality_status(self) -> dict[str, Any]:
         status_getter = getattr(self, 'integration_status', None)
@@ -1264,12 +1329,25 @@ class MobileGatewayMixin:
             return {'available': False, 'ready': False, 'blockers': ['暂时无法确认此手机用户的游戏授权'], 'games': []}
         if type(result) is not dict or result.get('matched') is not True:
             return {'available': False, 'ready': False, 'blockers': ['请先在 V2 配置中绑定此手机用户的私聊目标'], 'games': []}
-        labels = {'tictactoe': '井字棋', 'gomoku': '五子棋', 'xiangqi': '中国象棋',
-                  'pig_dice': '掷骰竞分', 'blackjack': '二十一点', 'turtle_soup': '海龟汤', 'draw_guess': '你画我猜'}
         authorized = result.get('games') if type(result.get('games')) is list else []
-        games = [{'game_type': 'native_v2:' + kind, 'label': labels[kind],
-                  'description': '陪伴游戏房间', 'enabled': True, 'mode': 'native_v2'}
-                 for kind in labels if kind in authorized]
+        games = []
+        for kind in GAME_CATALOG_METADATA:
+            if kind not in authorized:
+                continue
+            meta = resolve_game_metadata(kind)
+            games.append({
+                'game_type': 'native_v2:' + kind,
+                'label': meta['label'],
+                'category': meta['category'],
+                'icon': meta['icon'],
+                'description': meta['description'],
+                'min_players': meta['min_players'],
+                'max_players': meta['max_players'],
+                'enabled': True,
+                'mode': 'native_v2',
+                'engine': 'native_v2',
+                'source': 'builtin',
+            })
         ready = bool(result.get('ready') and games)
         blockers = [] if ready else ['游戏房间未启用或此私聊目标尚未授权可用游戏']
         return {'available': bool(result.get('available')), 'enabled': bool(result.get('enabled')),
@@ -1322,7 +1400,7 @@ class MobileGatewayMixin:
                            'execution': 'v2_native', 'ready': room_ready,
                            'modes': [item for item in modes if isinstance(item, str)],
                            'reason': status.get('reason'), 'blockers': room_blockers, 'capabilities': together_capabilities}
-        return {'ok': True, 'data': {'api_version': MOBILE_API_VERSION, 'paired': not bool(auth.get('pairing')), 'user_id': user_id, 'connections': self._mobile_connection_status(user_id), 'reality': self._mobile_reality_status(), 'location': self._mobile_location_snapshot(user_id), 'device': self._mobile_device_snapshot(user_id), 'activity': self._mobile_activity_snapshot(user_id), 'telemetry': self._mobile_telemetry_snapshot(user_id), 'screen': self._mobile_screen_status(user_id), 'together': together_status, 'games': game_status, 'capabilities': {'room': room_ready, 'call': room_ready and 'call' in modes, 'watch': room_ready and 'watch' in modes, 'novel': together_capabilities['novel']['available'], 'work': together_capabilities['work']['available'], 'invite': together_capabilities['invite']['available'], 'join': together_capabilities['join']['available'], 'location': True, 'telemetry': self._mobile_telemetry_enabled(), 'activity': self._mobile_activity_enabled(), 'screen_upload': self._mobile_screen_upload_enabled(), 'games': bool(game_status.get('ready'))}}}
+        return {'ok': True, 'data': {'api_version': MOBILE_API_VERSION, 'paired': not bool(auth.get('pairing')), 'user_id': user_id, 'connections': self._mobile_connection_status(user_id), 'reality': self._mobile_reality_status(), 'location': self._mobile_location_snapshot(user_id), 'device': self._mobile_device_snapshot(user_id), 'activity': self._mobile_activity_snapshot(user_id), 'telemetry': self._mobile_telemetry_snapshot(user_id), 'screen': self._mobile_screen_status(user_id), 'together': together_status, 'games': game_status, 'settings_metadata': [dict(item) for item in MOBILE_SETTINGS_METADATA], 'capabilities': {'room': room_ready, 'call': room_ready and 'call' in modes, 'watch': room_ready and 'watch' in modes, 'novel': together_capabilities['novel']['available'], 'work': together_capabilities['work']['available'], 'invite': together_capabilities['invite']['available'], 'join': together_capabilities['join']['available'], 'location': True, 'telemetry': self._mobile_telemetry_enabled(), 'activity': self._mobile_activity_enabled(), 'screen_upload': self._mobile_screen_upload_enabled(), 'games': bool(game_status.get('ready'))}}}
 
     @staticmethod
     def _mobile_together_blocker(status: dict[str, Any]) -> str:
@@ -1350,33 +1428,37 @@ class MobileGatewayMixin:
 
     async def mobile_snapshot(self) -> tuple[dict[str, Any], int]:
         if not self._mobile_authorize():
-            return self._mobile_json_error('未授权的移动端请求', 401)
+            return self._mobile_json_error('未授权的移动端请求', 401, error_code='mobile_unauthorized')
         try:
             result = await self.v2_host_api().companion_v2_mobile_reality_snapshot(self._mobile_token_from_request())
         except asyncio.TimeoutError:
-            return self._mobile_json_error('V2 手机摘要读取超时', 504)
+            return self._mobile_json_error('V2 手机摘要读取超时', 504, error_code='mobile_snapshot_timeout')
         except Exception as error:
-            body, status = self._mobile_json_error('V2 手机摘要暂不可读取，请检查当前私聊身份和摘要读取授权', 409)
-            body['code'] = _clean(getattr(error, 'code', 'mobile_reality_snapshot_unavailable'), 100)
-            return body, status
+            code = _clean(getattr(error, 'code', 'mobile_reality_snapshot_unavailable'), 100) or 'mobile_reality_snapshot_unavailable'
+            return self._mobile_json_error('V2 手机摘要暂不可读取，请检查当前私聊身份和摘要读取授权', 409, error_code=code)
+        if isinstance(result, dict) and isinstance(result.get('snapshot'), dict):
+            snapshot_payload = dict(result['snapshot'])
+            if isinstance(snapshot_payload.get('weather'), dict):
+                snapshot_payload['weather'] = _mobile_normalize_weather_payload(snapshot_payload['weather'])
+                result = {**result, 'snapshot': snapshot_payload}
         return {'ok': True, 'data': result}, 200
 
     async def mobile_pair(self) -> tuple[dict[str, Any], int]:
         if self._mobile_pair_rate_limited():
-            return self._mobile_json_error('配对尝试过于频繁，请稍后再试', 429)
+            return self._mobile_json_error('配对尝试过于频繁，请稍后再试', 429, error_code='mobile_pair_rate_limited')
         auth = self._mobile_authorize(allow_pairing=True)
         if not auth or not auth.get('pairing'):
-            return self._mobile_json_error('配对令牌无效', 401)
+            return self._mobile_json_error('配对令牌无效', 401, error_code='mobile_pairing_token_invalid')
         payload = await self._mobile_request_payload()
         auth = self._mobile_authorize(allow_pairing=True)
         if not auth or not auth.get('pairing'):
-            return self._mobile_json_error('配对令牌无效', 401)
+            return self._mobile_json_error('配对令牌无效', 401, error_code='mobile_pairing_token_invalid')
         requested_user = _clean(payload.get('user_id'), 120)
         configured_user = self._mobile_allowed_user_id()
         if not configured_user:
-            return self._mobile_json_error('未配置可配对的主要用户 ID', 400)
+            return self._mobile_json_error('未配置可配对的主要用户 ID', 400, error_code='mobile_allowed_user_unconfigured')
         if requested_user and requested_user != configured_user:
-            return self._mobile_json_error('请求绑定的用户与网关配置不一致', 403)
+            return self._mobile_json_error('请求绑定的用户与网关配置不一致', 403, error_code='mobile_user_mismatch')
         user_id = configured_user
         context_getter = getattr(self, 'v2_host_api', None)
         try:
@@ -1447,8 +1529,9 @@ class MobileGatewayMixin:
         except (RuntimeError, OSError) as exc:
             if not self._mobile_proxy_rooms_enabled():
                 raise
+            exc_code = _clean(getattr(exc, 'code', ''), 80).lower()
             reason = _clean(exc, 240).lower()
-            if not any((token in reason for token in ('cloudflared', 'cloudflare', 'cft', '公网访问', '公网地址'))):
+            if exc_code not in {'public_tunnel_unavailable', 'public_url_unavailable', 'tunnel_unavailable'} and not any((token in reason for token in ('cloudflared', 'cloudflare', 'cft'))):
                 raise
             room_server = getattr(together, 'room_server', None)
             starter = getattr(room_server, 'start', None)
@@ -1495,8 +1578,8 @@ class MobileGatewayMixin:
         }.get(code, default_message)
         logger.warning('[CompanionV2] %s失败 code=%s error_type=%s',
                        label, code or default_code, type(exc).__name__)
-        body, status_code = self._mobile_json_error(message, 409)
-        body['code'] = code or default_code
+        resolved_code = code or default_code
+        body, status_code = self._mobile_json_error(message, 409, error_code=resolved_code)
         if resolved_request_id:
             body['data'] = {'request_id': resolved_request_id, 'execution_path': 'v2_native',
                             'capability': capability}
@@ -1517,9 +1600,9 @@ class MobileGatewayMixin:
     ) -> tuple[dict[str, Any], int]:
         uncertain = result.get('state') == 'unknown'
         native_code = _clean(result.get('code'), 100)
-        body, status_code = self._mobile_json_error(unknown_message if uncertain else failed_message, 409)
-        body['code'] = ('mobile_together_result_unknown' if uncertain
-                        else native_code or default_code)
+        resolved_code = ('mobile_together_result_unknown' if uncertain
+                         else native_code or default_code)
+        body, status_code = self._mobile_json_error(unknown_message if uncertain else failed_message, 409, error_code=resolved_code)
         body['data'] = {
             'request_id': request_id,
             'execution_path': 'v2_native',
@@ -1549,9 +1632,11 @@ class MobileGatewayMixin:
             capabilities = v2_status.get('capabilities') if isinstance(v2_status.get('capabilities'), dict) else {}
             modes = v2_status.get('modes') if isinstance(v2_status.get('modes'), list) else []
             if not v2_status.get('available') or not capabilities.get('create') or v2_status.get('ready') is False:
-                body, code = self._mobile_json_error(self._mobile_together_blocker(v2_status), 409)
-                body['code'] = v2_status.get('reason') or 'mobile_v2_together_not_ready'
-                return body, code
+                return self._mobile_json_error(
+                    self._mobile_together_blocker(v2_status),
+                    409,
+                    error_code=v2_status.get('reason') or 'mobile_v2_together_not_ready',
+                )
             if mode not in modes:
                 return self._mobile_json_error('当前 V2 一起拓展不支持所选房间模式', 409)
             if together is None:
@@ -1569,7 +1654,7 @@ class MobileGatewayMixin:
                     access_base = self._mobile_external_origin() if self._mobile_proxy_rooms_enabled() else str(access.get('url') or '')
                     native_local_allowed = native_client and self._mobile_proxy_rooms_enabled()
                     if mode == 'call' and (not native_local_allowed) and (not access_base or urlsplit(access_base).scheme.lower() != 'https'):
-                        return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409)
+                        return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409, error_code='mobile_https_required')
                     result = await self._mobile_call_gateway_aware(creator, session_token, request_id, mode)
                 except Exception as exc:
                     return self._mobile_together_exception_response(
@@ -1600,7 +1685,7 @@ class MobileGatewayMixin:
             room_url = self._mobile_room_url_via_gateway(str(room.get('url') or ''))
             native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
             if mode == 'call' and urlsplit(room_url).scheme.lower() != 'https' and (not (native_client and self._mobile_proxy_rooms_enabled())):
-                return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409)
+                return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409, error_code='mobile_https_required')
             return ({'ok': True, 'data': {'url': room_url, 'mode': mode, 'expires_at': room.get('expires_at'),
                 'request_id': request_id, 'execution_path': 'v2_native', 'capability': 'together.room.create',
                 **{key: result.get(key) for key in ('state', 'effect', 'operation_id', 'receipt_ref')}}}, 200)
@@ -1683,7 +1768,7 @@ class MobileGatewayMixin:
                 access_base = self._mobile_external_origin() if self._mobile_proxy_rooms_enabled() else str(access.get('url') or '')
                 native_local_allowed = native_client and self._mobile_proxy_rooms_enabled()
                 if not native_local_allowed and (not access_base or urlsplit(access_base).scheme.lower() != 'https'):
-                    return self._mobile_json_error('加入通话需要 HTTPS 安全地址', 409)
+                    return self._mobile_json_error('加入通话需要 HTTPS 安全地址', 409, error_code='mobile_https_required')
                 result = await self._mobile_call_gateway_aware(callback, session_token, request_id, invitation_id)
             except Exception as exc:
                 return self._mobile_together_exception_response(
@@ -1735,6 +1820,17 @@ class MobileGatewayMixin:
             'mobile_together_result_unknown': '对局准备超时，状态暂未同步，请稍后重试',
         }.get(code, fallback)
 
+    def _mobile_error_with_code(self, message: str, status: int, error_code: str) -> tuple[dict[str, Any], int]:
+        try:
+            return self._mobile_json_error(message, status, error_code=error_code)
+        except TypeError:
+            body, code = self._mobile_json_error(message, status)
+            if isinstance(body, dict):
+                resolved = _clean(error_code, 100) or _mobile_default_error_code(status)
+                body.setdefault('error_code', resolved)
+                body.setdefault('code', resolved)
+            return body, code
+
     def _mobile_game_unavailable_error(self) -> tuple[dict[str, Any], int]:
         registry = getattr(getattr(self, 'controller', None), 'native_extensions', None)
         issues = tuple(getattr(registry, 'issues', ()) or ()) if registry is not None else ()
@@ -1748,25 +1844,18 @@ class MobileGatewayMixin:
             '',
         )
         if 'game' in blocked_ids or game_issue in {'capability_descriptor_conflict', 'capability_identity_conflict'}:
-            body, status_code = self._mobile_json_error(
+            return self._mobile_error_with_code(
                 'V2 游戏模块因版本校验冲突被阻断，请升级或重载电脑端陪伴插件后重试',
                 503,
+                game_issue or 'capability_descriptor_conflict',
             )
-            body['code'] = game_issue or 'capability_descriptor_conflict'
-            return body, status_code
         status_fn = getattr(registry, 'status', None) if registry is not None else None
         runtime_state = str((status_fn('game') or {}).get('state') or '') if callable(status_fn) else ''
         if runtime_state == 'starting':
-            body, status_code = self._mobile_json_error('V2 游戏模块正在启动中，请稍候几秒再试', 503)
-            body['code'] = 'game_starting'
-            return body, status_code
+            return self._mobile_error_with_code('V2 游戏模块正在启动中，请稍候几秒再试', 503, 'game_starting')
         if runtime_state == 'failed':
-            body, status_code = self._mobile_json_error('V2 游戏模块启动失败，请检查电脑端陪伴插件日志后重试', 503)
-            body['code'] = 'game_start_failed'
-            return body, status_code
-        body, status_code = self._mobile_json_error('V2 游戏模块未启用，请在电脑端陪伴小屋启用游戏模块', 503)
-        body['code'] = 'mobile_game_unavailable'
-        return body, status_code
+            return self._mobile_error_with_code('V2 游戏模块启动失败，请检查电脑端陪伴插件日志后重试', 503, 'game_start_failed')
+        return self._mobile_error_with_code('V2 游戏模块未启用，请在电脑端陪伴小屋启用游戏模块', 503, 'mobile_game_unavailable')
 
     async def mobile_create_game_room(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -1786,9 +1875,11 @@ class MobileGatewayMixin:
             if response.get('state') != 'succeeded':
                 code = _clean(response.get('code'), 100)
                 fallback = '对局状态暂未同步，请稍后重试' if response.get('state') == 'unknown' else '游戏房间未能创建，请检查游戏服务与授权状态'
-                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, fallback), 409)
-                if code:
-                    body['code'] = code
+                body, status_code = self._mobile_json_error(
+                    self._mobile_game_error_message(code, fallback),
+                    409,
+                    error_code=code or ('mobile_together_result_unknown' if response.get('state') == 'unknown' else 'mobile_game_create_failed'),
+                )
                 body['uncertain'] = response.get('state') == 'unknown'
                 return body, status_code
             result = response['result']
@@ -1796,34 +1887,34 @@ class MobileGatewayMixin:
             body, status_code = self._mobile_json_error(
                 self._mobile_game_error_message('mobile_game_timeout', '游戏房间创建超时，请保留原 request_id 稍后重试'),
                 504,
+                error_code='mobile_game_timeout',
             )
-            body['code'] = 'mobile_game_timeout'
             body['uncertain'] = True
             return body, status_code
         except (ValueError, PermissionError) as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
-            body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409)
-            if code:
-                body['code'] = code
-            return body, status_code
+            return self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409, error_code=code or 'mobile_game_rejected')
         except (RuntimeError, OSError) as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
-            body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 503)
-            if code:
-                body['code'] = code
-            return body, status_code
+            return self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 503, error_code=code or 'mobile_game_unavailable')
         except Exception as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
             if code:
-                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409)
-                body['code'] = code
-                return body, status_code
+                return self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409, error_code=code)
             logger.exception('[RealityCompanion] 手机游戏房间创建失败: %s', _clean(exc, 180))
-            return self._mobile_json_error('手机游戏房间创建失败', 500)
+            return self._mobile_json_error('手机游戏房间创建失败', 500, error_code='mobile_game_create_failed')
         if not isinstance(result, dict) or not result.get('url'):
-            return self._mobile_json_error('游戏伴侣没有返回可用房间链接', 503)
+            return self._mobile_json_error('游戏伴侣没有返回可用房间链接', 503, error_code='mobile_game_url_missing')
         result = dict(result)
         result['url'] = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
+        if result.get('game_type'):
+            meta = resolve_game_metadata(
+                result.get('game_type'),
+                explicit_category=result.get('category'),
+                explicit_icon=result.get('icon'),
+            )
+            result['category'] = meta['category']
+            result['icon'] = meta['icon']
         return ({'ok': True, 'data': result}, 200)
 
     async def mobile_rematch_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
@@ -1857,25 +1948,30 @@ class MobileGatewayMixin:
             )
             result = response.get('result') if isinstance(response, dict) else None
         except asyncio.TimeoutError:
-            body, status_code = self._mobile_json_error(
+            return self._mobile_json_error(
                 self._mobile_game_error_message('mobile_game_timeout', '新一局准备超时，请稍后重试'),
                 504,
+                error_code='mobile_game_timeout',
             )
-            body['code'] = 'mobile_game_timeout'
-            return body, status_code
         except Exception as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
             if code:
                 status = 404 if code in {'game_not_found', 'game_not_found_in_scope'} else 409
-                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), status)
-                body['code'] = code
-                return body, status_code
+                return self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), status, error_code=code)
             logger.exception('[RealityCompanion] 手机游戏再来一局失败: %s', _clean(exc, 180))
-            return self._mobile_json_error('再来一局启动失败', 500)
+            return self._mobile_json_error('再来一局启动失败', 500, error_code='mobile_game_rematch_failed')
         if not isinstance(result, dict) or not result.get('url'):
-            return self._mobile_json_error('游戏伴侣没有返回新一局链接', 503)
+            return self._mobile_json_error('游戏伴侣没有返回新一局链接', 503, error_code='mobile_game_url_missing')
         result = dict(result)
         result['url'] = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
+        if result.get('game_type'):
+            meta = resolve_game_metadata(
+                result.get('game_type'),
+                explicit_category=result.get('category'),
+                explicit_icon=result.get('icon'),
+            )
+            result['category'] = meta['category']
+            result['icon'] = meta['icon']
         return ({'ok': True, 'data': result}, 200)
 
     async def mobile_prepare_rooms(self) -> tuple[dict[str, Any], int]:
@@ -2569,6 +2665,7 @@ class MobileGatewayMixin:
             if not item:
                 return ({
                     'ok': False,
+                    'error_code': 'mobile_location_reacquire_required',
                     'code': 'mobile_location_reacquire_required',
                     'reacquire_location': True,
                     'message': '当前没有可保活的位置，请重新获取定位',
@@ -2624,6 +2721,11 @@ class MobileGatewayMixin:
         else:
             body = {'ok': False, 'message': '移动端响应格式无效'}
             status = 500
+        if isinstance(body, dict) and body.get('ok') is False:
+            resolved_code = _clean(body.get('error_code') or body.get('code'), 100) or _mobile_default_error_code(status)
+            body = dict(body)
+            body.setdefault('error_code', resolved_code)
+            body.setdefault('code', resolved_code)
         return web.json_response(body, status=max(100, min(599, status)), headers={'Cache-Control': 'no-store', 'Pragma': 'no-cache', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff'})
 
     async def _mobile_aiohttp_dispatch(self, aio_request: Any, handler: Any) -> Any:

@@ -565,12 +565,18 @@
       : winner === "companion"
       ? `${label}结束：${partner}赢了`
       : `${label}结束：双方平局`;
+    const outcome = res?.outcome && ["win", "loss", "draw"].includes(res.outcome)
+      ? res.outcome
+      : (winner === "user" ? "win" : winner === "companion" ? "loss" : "draw");
     const payload = {
       type: "companion_game_finished",
       game_id: String(res.game_id || room.room_id || ""),
       room_id: String(res.room_id || room.room_id || accessToken || ""),
       game_type: String(res.game_type || room.game_type || ""),
+      category: String(res.category || ""),
+      icon: String(res.icon || ""),
       winner,
+      outcome,
       summary,
       finished_at: typeof res.finished_at === "number" ? res.finished_at : Math.floor(Date.now() / 1000),
     };

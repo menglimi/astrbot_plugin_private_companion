@@ -10,6 +10,8 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Mapping
 
+from companion_v2.foundation.weather_codes import wmo_adverse_level
+
 
 @dataclass(frozen=True)
 class ParseIssue:
@@ -44,6 +46,11 @@ class WeatherSnapshot:
     wind_kph: float | None
     alerts: tuple[WeatherAlert, ...]
     weather_code: int | None = None
+    adverse_level: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.adverse_level is None and self.weather_code is not None:
+            object.__setattr__(self, "adverse_level", wmo_adverse_level(self.weather_code))
 
 
 @dataclass(frozen=True)
@@ -131,6 +138,14 @@ def parse_weather_response(payload: object) -> tuple[WeatherSnapshot, tuple[Pars
             continue
         seen.add(key)
         alerts.append(alert)
+    raw_weather_code = current.get("weather_code")
+    if raw_weather_code is not None and (type(raw_weather_code) is not int or
+                                         not 0 <= raw_weather_code <= 99):
+        raise ValueError("current.weather_code")
+    raw_adverse_level = current.get("adverse_level")
+    if raw_adverse_level is not None and (type(raw_adverse_level) is not int or
+                                          not 0 <= raw_adverse_level <= 3):
+        raise ValueError("current.adverse_level")
     snapshot = WeatherSnapshot(
         provider=_text(payload.get("provider"), "provider"),
         location=_text(location, "location"),
@@ -140,11 +155,9 @@ def parse_weather_response(payload: object) -> tuple[WeatherSnapshot, tuple[Pars
         humidity_pct=_number(current.get("humidity_pct"), "humidity_pct", optional=True, minimum=0, maximum=100),
         wind_kph=_number(current.get("wind_kph"), "wind_kph", optional=True, minimum=0),
         alerts=tuple(alerts),
-        weather_code=current.get("weather_code"),
+        weather_code=raw_weather_code,
+        adverse_level=raw_adverse_level,
     )
-    if snapshot.weather_code is not None and (type(snapshot.weather_code) is not int or
-                                              not 0 <= snapshot.weather_code <= 99):
-        raise ValueError("current.weather_code")
     return snapshot, tuple(issues)
 
 

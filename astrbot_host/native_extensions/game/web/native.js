@@ -1150,12 +1150,18 @@
     emittedFinishedKey = dedupKey;
     const partner = partnerName();
     const summary = formatFinishedSummary(game, winner, partner);
+    const outcome = structured?.outcome && ["win", "loss", "draw"].includes(structured.outcome)
+      ? structured.outcome
+      : (winner === "user" ? "win" : winner === "companion" ? "loss" : "draw");
     const payload = {
       type: "companion_game_finished",
       game_id: gameId,
       room_id: roomId,
       game_type: String(structured?.game_type || game.game_type || ""),
+      category: String(structured?.category || ""),
+      icon: String(structured?.icon || ""),
       winner,
+      outcome,
       summary,
       finished_at: typeof structured?.finished_at === "number" ? structured.finished_at : Math.floor(Date.now() / 1000),
     };

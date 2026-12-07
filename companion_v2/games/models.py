@@ -369,12 +369,19 @@ class GameRoom:
                 "companion": f"{label}结束：对方赢了",
                 "draw": f"{label}结束：双方平局",
             }[winner]
+        from .metadata import normalize_game_outcome, resolve_game_metadata
+
+        meta = resolve_game_metadata(self.game_type)
+        outcome = normalize_game_outcome(winner) or "draw"
         return {
             "type": "companion_game_finished",
             "game_id": self.room_id,
             "room_id": self.room_id,
             "game_type": self.game_type,
+            "category": meta["category"],
+            "icon": meta["icon"],
             "winner": winner,
+            "outcome": outcome,
             "summary": summary,
             "finished_at": self.last_finished_at or None,
         }

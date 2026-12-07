@@ -394,6 +394,7 @@
         "description": "私聊允许传入精确坐标与轨迹",
         "type": "bool",
         "default": false,
+        "requires_extensions": ["world_map"],
         "hint": "仅在私聊主人本人窗口生效，群聊始终强制忽略。默认关闭，开启后可向私聊上下文附带精确经纬度与轨迹线索。",
         "condition": {
           "enabled": true
@@ -403,6 +404,7 @@
         "description": "启用高德逆地理编码",
         "type": "bool",
         "default": false,
+        "requires_extensions": ["world_map"],
         "hint": "可选。将手机坐标转换为城市/城区级场景背景，辅助判断通勤、区域天气和生活节点。默认关闭；不会把精确地址写入陪伴提示词。",
         "condition": {
           "enabled": true
