@@ -1361,6 +1361,33 @@ class MultiHostSession:
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
                     facts = group_trigger_facts(event, context.scope.account_id)
+                    from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
+                    from .turn_intent_router import get_event_turn_intent_bundle
+                    sleep_mute = group_sleep_mute_decision(
+                        self.runtime,
+                        context,
+                        now=self.now(),
+                        mute_enabled=values["sleep_mute_group_enabled"],
+                        allow_wake=values["sleep_mute_group_allow_wake"],
+                        mentioned=bool(facts["mentioned"]),
+                        text=captured.text,
+                        turn_intent_bundle=get_event_turn_intent_bundle(event),
+                    )
+                    if sleep_mute["muted"]:
+                        logger.info(
+                            "[CompanionV2] 角色睡眠中，群聊静默拦截 target=%s event_id=%s allow_wake=%s source=%s",
+                            target.target_id, captured.event_id,
+                            sleep_mute["allow_wake"], sleep_mute.get("sleep_source") or "sleep",
+                        )
+                        return Outcome.success({
+                            "admitted": False,
+                            "reason": sleep_mute["reason"],
+                            "sleep_mute": sleep_mute,
+                            "trigger_facts": facts,
+                            "mentioned": facts["mentioned"],
+                            "context_key": context.key,
+                            "event_id": captured.event_id,
+                        })
                     try:
                         continuation = participation.admission.continuation_status(context, captured.instruction,
                             captured.at, settings=settings, event_id=captured.event_id)

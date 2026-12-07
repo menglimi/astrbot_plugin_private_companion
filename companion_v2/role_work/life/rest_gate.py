@@ -37,6 +37,7 @@ from datetime import datetime, time, timedelta, timezone
 import json
 import random
 import re
+from typing import Any
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
@@ -50,6 +51,8 @@ from companion_v2.role_work.state.ownership import role_owner
 
 GROUP = "role.life"
 OWNER = "role.life.settings"
+GROUP_SLEEP_MUTE_WAKE_MODES = ("none", "mention", "urgent_mention")
+GROUP_SLEEP_MUTE_REASON = "role_sleeping_group_muted"
 # One durable wait per accepted batch. The value is the same ceiling
 # ``ConversationFlow.accept`` validates and ``deadline_for_deferral`` extends by,
 # so a rest deferral is always expressible and never outlives its own deadline.
@@ -433,6 +436,162 @@ def active_sleep_execution(runtime, context, *, now):
     until = None if wake_at is None else max(0.0, (wake_at - now).total_seconds())
     return {"resting": True, "reason": "sleep_execution", "sleep": activity.activity_id,
             "wake_at": wake_at, "until_seconds": until}
+
+
+def _role_private_rest_settings(runtime, context) -> Settings | None:
+    """Fallback reader for a role's private rest-window settings when queried from a group scope."""
+    from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+    from companion_v2.foundation.refs import ScopeKind, ScopeRef
+    from .configuration import LifeConfigurationOwner, configuration_fields, target_for, values
+
+    scope = getattr(context, "scope", None)
+    if scope is None or scope.kind is not ScopeKind.GROUP:
+        return None
+    store = getattr(runtime, "configuration_store", runtime)
+    if not hasattr(store, "read_one"):
+        return None
+    try:
+        group_snapshot = LifeConfigurationOwner(store).read(target_for(context), configuration_fields())
+        group_field = group_snapshot.fields.get(GROUP + ".enable_rest_reply_simulation")
+        if group_field is not None and group_field.explicit and group_field.value is False:
+            return None
+        row = store.read_one(
+            """SELECT t.target_json
+            FROM configuration_values v JOIN configuration_targets t USING (target_key)
+            WHERE v.field_id = ? AND v.value_json = 'true'
+              AND json_extract(t.target_json, '$.layer') = 'window'
+              AND json_extract(t.target_json, '$.installation_id') = ?
+              AND json_extract(t.target_json, '$.role_id') = ?
+              AND (json_extract(t.target_json, '$.scope.kind') = 'private'
+                   OR json_extract(t.target_json, '$.scope[1]') = 'private')
+              AND COALESCE(json_extract(t.target_json, '$.bot_id'),
+                           json_extract(t.target_json, '$.scope.bot_id')) IS ?
+            ORDER BY t.updated_at DESC, t.target_key DESC LIMIT 1""",
+            (GROUP + ".enable_rest_reply_simulation", scope.installation_id,
+             context.role_binding.role.subject_id, scope.bot_id),
+        )
+        if row is None:
+            return None
+        document = json.loads(row["target_json"])
+        raw_scope = document.get("scope")
+        if isinstance(raw_scope, dict):
+            private_scope = ScopeRef.restore(raw_scope)
+        elif isinstance(raw_scope, list) and len(raw_scope) >= 3:
+            private_scope = ScopeRef(
+                scope.installation_id, raw_scope[0], ScopeKind(raw_scope[1]), raw_scope[2],
+                bot_id=document.get("bot_id"),
+            )
+        else:
+            return None
+        private_target = ConfigTarget(
+            scope.installation_id, ConfigLayer.WINDOW, context.role_binding.role, private_scope
+        )
+        snapshot = LifeConfigurationOwner(store).read(private_target, configuration_fields())
+        return Settings.from_values(values(snapshot))
+    except Exception:
+        return None
+
+
+def group_sleep_mute_decision(
+    runtime,
+    context,
+    *,
+    now,
+    mute_enabled: bool,
+    allow_wake: str = "none",
+    mentioned: bool = False,
+    text: str = "",
+    turn_intent_bundle=None,
+) -> dict[str, Any]:
+    """Pure sleep-mute decision for group outbound paths.
+
+    1. First consults ``active_sleep_execution`` so an actively sleeping role is
+       muted automatically and resumes immediately upon natural wake or PAUSED
+       interruption from private chat.
+    2. When automatic sleep is disabled (``sleep_enabled=False``) and the role is
+       not currently in an active interrupted-sleep pause, smoothly falls back to
+       ``sleep_context`` if ``enable_rest_reply_simulation`` is enabled.
+    3. Enforces the three wake tiers: ``none``, ``mention`` (explicit @bot only,
+       excluding @all), and ``urgent_mention`` (explicit @bot plus
+       ``boundary_score(...) >= 100``).
+    """
+    mode = allow_wake if isinstance(allow_wake, str) and allow_wake in GROUP_SLEEP_MUTE_WAKE_MODES else "none"
+    if not mute_enabled:
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": "disabled",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": None,
+            "wake_at": None,
+        }
+    utc_now = normalize_utc(now, field="rest gate time")
+    sleep = active_sleep_execution(runtime, context, now=utc_now)
+    sleep_source: str | None = "sleep_execution" if sleep.get("resting") else None
+    if not sleep.get("resting"):
+        wake_at = sleep.get("wake_at")
+        actively_interrupted = (
+            sleep.get("reason") == "sleep_interrupted"
+            and (wake_at is None or wake_at > utc_now)
+        )
+        if not actively_interrupted:
+            try:
+                life_settings = read_settings(runtime, context)
+            except Exception:
+                life_settings = Settings.from_values(DEFAULTS)
+            if not life_settings.sleep_enabled:
+                fallback_settings = (
+                    life_settings
+                    if life_settings.enable_rest_reply_simulation
+                    else _role_private_rest_settings(runtime, context)
+                )
+                if fallback_settings is not None and fallback_settings.enable_rest_reply_simulation:
+                    fallback_sleep = sleep_context(runtime, context, now=utc_now, settings=fallback_settings)
+                    if fallback_sleep.get("resting"):
+                        sleep = fallback_sleep
+                        sleep_source = fallback_sleep.get("reason") or "rest_window"
+    if not sleep.get("resting"):
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": sleep.get("reason") or "not_sleeping",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": sleep.get("sleep"),
+            "wake_at": sleep.get("wake_at"),
+        }
+    base = {
+        "resting": True,
+        "allow_wake": mode,
+        "sleep_source": sleep_source,
+        "sleep": sleep.get("sleep"),
+        "wake_at": sleep.get("wake_at"),
+    }
+    if mode == "none":
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mode == "mention":
+        if mentioned is True:
+            return {"muted": False, "reason": "sleep_mute_mention_wake", **base}
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mentioned is True:
+        score, boundary_reason = boundary_score(text, turn_intent_bundle=turn_intent_bundle)
+        if score >= 100:
+            return {
+                "muted": False,
+                "reason": "sleep_mute_urgent_mention_wake",
+                "boundary_score": score,
+                "boundary_reason": boundary_reason,
+                **base,
+            }
+        return {
+            "muted": True,
+            "reason": GROUP_SLEEP_MUTE_REASON,
+            "boundary_score": score,
+            "boundary_reason": boundary_reason,
+            **base,
+        }
+    return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
 
 
 def sleep_context(runtime, context, *, now, settings=None):

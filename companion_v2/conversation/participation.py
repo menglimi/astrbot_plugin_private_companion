@@ -81,6 +81,8 @@ CONFIG_DEFAULTS = {
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
     "group_behavior_guidance": "",
+    "sleep_mute_group_enabled": False,
+    "sleep_mute_group_allow_wake": "none",
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_min_interval_minutes": (0, 1440),
@@ -94,6 +96,8 @@ CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(valu
 CONFIG_PROBABILITIES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is float)
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
 CONFIG_INTERRUPT_IMAGE = "group_repeat_interrupt_image_path"
+CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
 MAX_INTERRUPT_TEXT = 80
 MAX_INTERRUPT_IMAGE_PATH = 4096
 
@@ -135,6 +139,16 @@ def validate_interrupt_image_path(path):
     return path
 
 
+def validate_sleep_mute_allow_wake(mode):
+    """Closed wake-override enum for sleeping group-chat muting."""
+    if type(mode) is not str or mode not in SLEEP_MUTE_ALLOW_WAKE_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "sleep_mute_group_allow_wake must be one of: none, mention, urgent_mention",
+        )
+    return mode
+
+
 class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
     """Window-scoped group participation settings.
 
@@ -172,6 +186,9 @@ def _check_interrupt_text(fields):
     guidance = fields.get(CONFIG_GROUP + ".group_behavior_guidance")
     if guidance is not None and (type(guidance.value) is not str or len(guidance.value) > 1200):
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
+    allow_wake = fields.get(CONFIG_GROUP + "." + CONFIG_SLEEP_MUTE_ALLOW_WAKE)
+    if allow_wake is not None:
+        validate_sleep_mute_allow_wake(allow_wake.value)
 
 
 def group_participation_settings(runtime, context):
@@ -199,6 +216,7 @@ def group_participation_settings(runtime, context):
     validate_interrupt_image_path(settings[CONFIG_INTERRUPT_IMAGE])
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
+    validate_sleep_mute_allow_wake(settings[CONFIG_SLEEP_MUTE_ALLOW_WAKE])
     return settings
 
 
