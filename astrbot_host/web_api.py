@@ -48,6 +48,7 @@ from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
 from .delivery_audit_api import DeliveryAuditWebAPI
 from .soul_sandbox_api import SoulSandboxWebAPI
+from .context_editor_api import ContextEditorWebAPI
 from .log_api import LogWebAPI
 from .display_names import display_names
 from .huawei_health.api import HuaweiHealthWebAPI
@@ -205,6 +206,7 @@ class StagingWebAPI:
             all_routes += TuningWebAPI(self.controller).routes()
             all_routes += DeliveryAuditWebAPI(self.controller).routes()
             all_routes += SoulSandboxWebAPI(self.controller).routes()
+            all_routes += ContextEditorWebAPI(self.controller).routes()
             for route, handler, methods, description in all_routes:
                 wrapped = http_handler(handler)
                 register(route, wrapped, methods, description)

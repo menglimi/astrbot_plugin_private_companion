@@ -1363,6 +1363,8 @@ class AstrBotStagingController:
                     await asyncio.to_thread(self.runtime.close)
                     self.runtime = None
         finally:
+            from .context_editor_api import close_context_snapshots
+            await close_context_snapshots(self)
             from .exchange_rate import close_exchange_rate_services
             from .pricing_sources import close_pricing_catalog_services
             from .quota_service import close_quota_watch_services

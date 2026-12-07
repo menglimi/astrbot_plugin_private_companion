@@ -57,5 +57,6 @@
   "auto-scroll-loader.css",
   "brand-icon.css",
   "delivery-audit-panel.css",
-  "soul-sandbox-panel.css"
+  "soul-sandbox-panel.css",
+  "context-editor-panel.css"
 ]

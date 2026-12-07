@@ -32,6 +32,18 @@ from .display_names import configured_platform_families, event_person_names, pla
 logger = logging.getLogger(__name__)
 
 
+async def managed_native_origins(controller: Any) -> set[str]:
+    inventory = getattr(getattr(controller, "session_topology", None), "inventory", None)
+    if not callable(inventory):
+        return set()
+    settings = getattr(controller, "settings", None)
+    targets = await inventory(settings=settings if hasattr(settings, "all_targets") else None)
+    return {
+        row["unified_msg_origin"] for row in targets
+        if row.get("managed") and row.get("native") and row.get("unified_msg_origin")
+    }
+
+
 def session_route(umo):
     if not isinstance(umo, str):
         return None
