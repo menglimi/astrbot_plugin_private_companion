@@ -841,10 +841,14 @@ class ConfigurationWebAPI:
         return await self._run("status")
 
     async def configure(self):
+        from .perception_summary_cache import invalidate_perception_cache
         if self.setup_context is not None:
             async with self.controller._lifecycle_lock:
-                return await self._run("configure")
-        return await self._run("configure")
+                result = await self._run("configure")
+        else:
+            result = await self._run("configure")
+        invalidate_perception_cache(self.controller)
+        return result
 
     async def reset_window(self):
         from .web_api import outcome_response
@@ -897,6 +901,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(do_reset)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -1054,6 +1060,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(run)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -1090,6 +1098,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(run)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

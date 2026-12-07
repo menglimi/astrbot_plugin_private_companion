@@ -96,6 +96,8 @@ class RealityAccessWebAPI:
                     result = access.configure(operator, command, at)
                 if command is not None:
                     await registry.reconcile_service("reality")
+                    from .perception_summary_cache import invalidate_perception_cache
+                    invalidate_perception_cache(self.controller, "native_perception")
                 result["runtime"] = registry.status("reality")
                 return outcome_response(Outcome.success(result))
         except TaskError as error:

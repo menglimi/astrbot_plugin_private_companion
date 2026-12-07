@@ -45,6 +45,13 @@ from .breeze_provider import (
     merge_breeze_template,
 )
 from .management_identity import dashboard_operator
+from .perception_summary_cache import (
+    cache_get,
+    cache_set,
+    effective_auth_policy_epoch,
+    invalidate_perception_cache,
+    operator_cache_scope,
+)
 from .core_reply_configuration import CORE_MANAGED_FIELDS, project_core_reply_configuration
 from .exchange_rate import ExchangeRateService, read_astrbot_http_proxy
 from .pricing_inventory import (
@@ -827,6 +834,204 @@ class ModelWebAPI:
         except Exception:
             return {}
 
+    OVERVIEW_MODEL_TASK_KINDS = (
+        "conversation.reply",
+        "vision.review",
+        "screen.interpretation",
+        "conversation.image_narration",
+        "image.generate",
+    )
+
+    def read_overview_projection(self, session, operator, *, layer="role", bypass_cache=False):
+        """Read compact model route + embedded voice/image projections for Perception overview."""
+        manager = ModelManagement(session.application, session.profile.target)
+        target_key = getattr(getattr(session, "profile", None), "target", None) and getattr(session.profile.target, "key", "")
+        runtime = getattr(session.application, "runtime", None)
+        op_scope = operator_cache_scope(operator)
+        policy_epoch = effective_auth_policy_epoch(runtime, self.controller)
+        cache_key = (target_key, layer, "overview", policy_epoch, op_scope) if op_scope is not None else None
+        if not bypass_cache and cache_key is not None:
+            hit, cached = cache_get(self.controller, "model", cache_key)
+            if hit:
+                auth_outcome = manager.authorize(operator)
+                if not auth_outcome.is_success:
+                    return auth_outcome
+                return Outcome.success(cached)
+        res = None
+        voice_proj = None
+        image_proj = None
+        snap_ctx = runtime.read_snapshot() if callable(getattr(runtime, "read_snapshot", None)) else None
+        if snap_ctx is not None:
+            with snap_ctx:
+                res = manager.overview_status(operator, layer=layer, task_kinds=self.OVERVIEW_MODEL_TASK_KINDS)
+                if not res.is_success:
+                    return res
+                try:
+                    voice_proj = self._voice_projection(session, operator)
+                except Exception:
+                    voice_proj = None
+        else:
+            res = manager.overview_status(operator, layer=layer, task_kinds=self.OVERVIEW_MODEL_TASK_KINDS)
+            if not res.is_success:
+                return res
+            try:
+                voice_proj = self._voice_projection(session, operator)
+            except Exception:
+                voice_proj = None
+        try:
+            image_proj = self._image_projection()
+        except Exception:
+            image_proj = None
+        payload = dict(res.unwrap())
+        payload["host_route"] = self._host_route(session)
+        if isinstance(voice_proj, dict):
+            payload["voice_projection"] = voice_proj
+        if isinstance(image_proj, dict):
+            payload["image_projection"] = image_proj
+        if cache_key is not None and effective_auth_policy_epoch(runtime, self.controller) == policy_epoch:
+            cache_set(self.controller, "model", cache_key, payload)
+        return Outcome.success(payload)
+
+    def read_status_projection(self, session, operator, *, layer="role", bypass_cache=False):
+        """Read model task status + embedded voice/image projections with short-TTL caching."""
+        manager = ModelManagement(session.application, session.profile.target)
+        target_key = getattr(getattr(session, "profile", None), "target", None) and getattr(session.profile.target, "key", "")
+        runtime = getattr(session.application, "runtime", None)
+        op_scope = operator_cache_scope(operator)
+        policy_epoch = effective_auth_policy_epoch(runtime, self.controller)
+        cache_key = (target_key, layer, policy_epoch, op_scope) if op_scope is not None else None
+        if not bypass_cache and cache_key is not None:
+            hit, cached = cache_get(self.controller, "model", cache_key)
+            if hit:
+                auth_outcome = manager.authorize(operator)
+                if not auth_outcome.is_success:
+                    return auth_outcome
+                return Outcome.success(cached)
+        res = None
+        voice_proj = None
+        image_proj = None
+        snap_ctx = runtime.read_snapshot() if callable(getattr(runtime, "read_snapshot", None)) else None
+        if snap_ctx is not None:
+            with snap_ctx:
+                res = manager.status(operator, layer=layer)
+                if not res.is_success:
+                    return res
+                try:
+                    voice_proj = self._voice_projection(session, operator)
+                except Exception:
+                    voice_proj = None
+        else:
+            res = manager.status(operator, layer=layer)
+            if not res.is_success:
+                return res
+            try:
+                voice_proj = self._voice_projection(session, operator)
+            except Exception:
+                voice_proj = None
+        try:
+            image_proj = self._image_projection()
+        except Exception:
+            image_proj = None
+        payload = dict(res.unwrap())
+        payload["host_route"] = self._host_route(session)
+        payload["global_defaults"] = read_global_model_defaults(self.controller)
+        payload["tab_badges"] = self._tab_badges(session, operator)
+        if isinstance(voice_proj, dict):
+            payload["voice_projection"] = voice_proj
+        if isinstance(image_proj, dict):
+            payload["image_projection"] = image_proj
+        projected = project_core_reply_configuration(payload)
+        if cache_key is not None and effective_auth_policy_epoch(runtime, self.controller) == policy_epoch:
+            cache_set(self.controller, "model", cache_key, projected)
+        return Outcome.success(projected)
+
+    async def read_balance_swr(self, session, *, force_refresh=False, allow_network=True):
+        """Read configured service balance using cache-first SWR (zero network when allow_network=False)."""
+        runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(self.controller, "runtime", None)
+        runtime_root = getattr(runtime, "data_root", None)
+        try:
+            port = configured_balance_port(
+                self.controller.config,
+                context=getattr(self.controller, "context", None),
+                runtime_root=runtime_root,
+                controller=self.controller,
+            )
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+            return {
+                "configured": True, "available": False, "provider": "unknown",
+                "provider_label": "余额查询", "currency_label": "额度",
+                "observed_at": None, "amount": None, "state": "configuration_invalid",
+            }
+        if port is None:
+            return {
+                "configured": False, "available": False, "provider": "newapi",
+                "provider_label": "NewAPI", "currency_label": "额度",
+                "observed_at": None, "amount": None, "state": "not_configured",
+            }
+        read_cached = getattr(port, "read_cached", None)
+        schedule_bg = getattr(port, "schedule_background_refresh", None)
+        bg_scheduled = False
+        if callable(read_cached) and not force_refresh:
+            try:
+                observation, _ = await asyncio.to_thread(read_cached, schedule_refresh=False, session=session)
+            except Exception as error:
+                if callable(schedule_bg):
+                    try:
+                        bg_scheduled = bool(schedule_bg(session=session))
+                    except Exception:
+                        bg_scheduled = False
+                from .service_balance import balance_failure_data
+                meta_fn = getattr(port, "balance_metadata", None)
+                extra_meta = (await asyncio.to_thread(meta_fn, None)) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                return {"configured": True, "available": False, "provider": port.provider,
+                        "provider_label": port.provider_label, "currency_label": port.currency_label,
+                        "observed_at": None, "amount": None,
+                        "background_refresh_scheduled": bg_scheduled,
+                        **extra_meta, **balance_failure_data(error)}
+            if callable(schedule_bg):
+                try:
+                    bg_scheduled = bool(schedule_bg(session=session))
+                except Exception:
+                    bg_scheduled = False
+            from .service_balance import balance_observation_data, legacy_balance_currency_context
+            meta_fn = getattr(port, "balance_metadata", None)
+            extra_meta = (await asyncio.to_thread(meta_fn, observation)) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+            if "currency_context" not in extra_meta:
+                legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                if legacy_ctx is not None:
+                    extra_meta = {**extra_meta, "currency_context": legacy_ctx}
+            return {"configured": True, "available": True, "provider": port.provider,
+                    "provider_label": port.provider_label, "state": "available",
+                    "background_refresh_scheduled": bg_scheduled,
+                    **extra_meta, **balance_observation_data(port, observation)}
+        if not allow_network:
+            return {
+                "configured": True, "available": False, "provider": getattr(port, "provider", "newapi"),
+                "provider_label": getattr(port, "provider_label", "NewAPI"),
+                "currency_label": getattr(port, "currency_label", "额度"),
+                "observed_at": None, "amount": None, "state": "unavailable", "deferred": True,
+            }
+        async with self._balance_lock:
+            try:
+                observation = await asyncio.wait_for(port.fetch(), timeout=12)
+            except Exception as error:
+                from .service_balance import balance_failure_data
+                meta_fn = getattr(port, "balance_metadata", None)
+                extra_meta = meta_fn(None) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                return {"configured": True, "available": False, "provider": port.provider,
+                        "provider_label": port.provider_label, "currency_label": port.currency_label,
+                        "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
+            from .service_balance import balance_observation_data, legacy_balance_currency_context
+            meta_fn = getattr(port, "balance_metadata", None)
+            extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+            if "currency_context" not in extra_meta:
+                legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                if legacy_ctx is not None:
+                    extra_meta = {**extra_meta, "currency_context": legacy_ctx}
+            return {"configured": True, "available": True, "provider": port.provider,
+                    "provider_label": port.provider_label, "state": "available",
+                    **extra_meta, **balance_observation_data(port, observation)}
+
     async def _run(self, action):
         try:
             data = None
@@ -852,9 +1057,15 @@ class ModelWebAPI:
                 if session is None or runtime is None:
                     raise TaskError("staging_not_initialized", "load the V2 profile first")
             if action == "status":
-                _session, operator, manager, _status = await asyncio.to_thread(
-                    self._authorized, layer=layer, authorize=False, session=session, runtime=runtime)
-                result = await asyncio.to_thread(manager.status, operator, layer=layer)
+                def _run_status_core():
+                    sess, op, mgr, st = self._authorized(
+                        layer=layer, authorize=False, session=session, runtime=runtime)
+                    res = self.read_status_projection(sess, op, layer=layer)
+                    return sess, op, mgr, st, res
+
+                _session, operator, manager, _status, result = (
+                    await asyncio.to_thread(_run_status_core)
+                )
             elif action == "maintenance":
                 def _run_maintenance_core():
                     sess, op, mgr, st = self._authorized(
@@ -870,13 +1081,8 @@ class ModelWebAPI:
                 _session, operator, manager, _status = await asyncio.to_thread(
                     self._authorized, layer=layer, authorize=False, session=session, runtime=runtime)
                 result = await asyncio.to_thread(manager.configure, operator, {**data, "layer": layer})
-            if action in {"status", "configure"} and result.is_success:
-                if action == "status":
-                    payload = dict(result.unwrap())
-                    payload["host_route"] = self._host_route(_session)
-                    payload["global_defaults"] = read_global_model_defaults(self.controller)
-                    payload["tab_badges"] = await asyncio.to_thread(self._tab_badges, _session, operator)
-                    result = Outcome.success(payload)
+            if action == "configure" and result.is_success:
+                invalidate_perception_cache(self.controller, "model")
                 result = Outcome.success(project_core_reply_configuration(result.unwrap()))
             if action == "maintenance" and result.is_success:
                 payload = dict(result.unwrap())
@@ -1112,6 +1318,7 @@ class ModelWebAPI:
                     session=session,
                     now=observed_at,
                 )
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1138,50 +1345,13 @@ class ModelWebAPI:
 
     async def balance(self):
         try:
-            session, _op, _mgr, _status = await self._run_authorized_read()
-            runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(self.controller, "runtime", None)
-            runtime_root = getattr(runtime, "data_root", None)
-            async with self._balance_lock:
-                try:
-                    port = configured_balance_port(
-                        self.controller.config,
-                        context=getattr(self.controller, "context", None),
-                        runtime_root=runtime_root,
-                        controller=self.controller,
-                    )
-                except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
-                    return self._response(Outcome.success({
-                        "configured": True, "available": False, "provider": "unknown",
-                        "provider_label": "余额查询", "currency_label": "额度",
-                        "observed_at": None, "amount": None, "state": "configuration_invalid",
-                    }))
-                if port is None:
-                    return self._response(Outcome.success({
-                        "configured": False, "available": False, "provider": "newapi",
-                        "provider_label": "NewAPI", "currency_label": "额度",
-                        "observed_at": None, "amount": None, "state": "not_configured",
-                    }))
-                try:
-                    observation = await asyncio.wait_for(port.fetch(), timeout=12)
-                except Exception as error:
-                    from .service_balance import balance_failure_data
-                    meta_fn = getattr(port, "balance_metadata", None)
-                    extra_meta = meta_fn(None) if callable(meta_fn) else {"source_kind": "legacy_balance"}
-                    data = {"configured": True, "available": False, "provider": port.provider,
-                            "provider_label": port.provider_label, "currency_label": port.currency_label,
-                            "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
-                else:
-                    from .service_balance import balance_observation_data, legacy_balance_currency_context
-                    meta_fn = getattr(port, "balance_metadata", None)
-                    extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
-                    if "currency_context" not in extra_meta:
-                        legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
-                        if legacy_ctx is not None:
-                            extra_meta = {**extra_meta, "currency_context": legacy_ctx}
-                    data = {"configured": True, "available": True, "provider": port.provider,
-                            "provider_label": port.provider_label, "state": "available",
-                            **extra_meta, **balance_observation_data(port, observation)}
-                return self._response(Outcome.success(data))
+            try:
+                force_refresh = request.query.get("refresh") in ("1", "true")
+            except RuntimeError:
+                force_refresh = False
+            session, _op, _mgr, _status = await self._run_authorized_read(allow_query_keys=("refresh",))
+            data = await self.read_balance_swr(session, force_refresh=force_refresh, allow_network=True)
+            return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -1222,6 +1392,7 @@ class ModelWebAPI:
                 allowed_ids = {item["id"] for item in status.get("providers", [])
                                if "text" in (item.get("capabilities") or ())}
             saved = await save_global_model_defaults(self.controller, data, allowed_provider_ids=allowed_ids)
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(saved))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1318,6 +1489,7 @@ class ModelWebAPI:
                 self._authorized()
                 self._search_settings_store().update(data["revision"], data["changes"])
                 status = self._search_status()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(status))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1908,6 +2080,7 @@ class ModelWebAPI:
                 return payload
 
             payload = await self._run_authorized_read(_save)
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2128,6 +2301,7 @@ class ModelWebAPI:
                 session, operator, _manager, _status = self._authorized()
                 saved = require(ReplyManagement(session.application, session.profile.target,
                     layer=ConfigLayer.ROLE).configure(operator, data))
+                invalidate_perception_cache(self.controller, "model")
                 return self._response(Outcome.success({**self._voice_projection(session, operator),
                     "replayed": saved["replayed"]}))
             finally:
@@ -2386,6 +2560,7 @@ class ModelWebAPI:
                 write_image_settings(Path(self.controller.data_root) / IMAGE_SETTINGS, enabled)
                 if registry is not None:
                     registry.set_image_enabled(enabled)
+                invalidate_perception_cache(self.controller, "model")
                 return self._response(Outcome.success(self._image_projection()))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2688,6 +2863,7 @@ class ModelWebAPI:
                     raise TaskError("tts_provider_unsupported", "dynamic provider creation is unavailable")
                 await creator(config)
                 payload = self._tts_provider_payload()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2717,6 +2893,7 @@ class ModelWebAPI:
                         raise TaskError("tts_provider_unsupported", "dynamic provider updates are unavailable")
                     await updater(provider_id, normalized)
                 payload = self._tts_provider_payload()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2757,6 +2934,7 @@ class ModelWebAPI:
                 await creator(config)
                 payload = {**self._tts_provider_payload(), "created_id": candidate,
                            "provider_id": candidate, "source_provider_id": provider_id, "language": language}
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3047,6 +3225,7 @@ class ModelWebAPI:
                 )
                 data["status"] = status
                 data["message"] = message
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3159,6 +3338,7 @@ class ModelWebAPI:
                 async with self.controller._control_lock:
                     result["host_registered"] = bool(self._image_host_registered())
                     result["auto_reconnected"] = reconnected
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))

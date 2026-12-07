@@ -1,5 +1,6 @@
 """Dashboard routes for Screen's per-private-window consent."""
 
+import asyncio
 import json
 
 from astrbot.api.web import request
@@ -42,6 +43,35 @@ class ScreenAccessWebAPI:
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
             controller = self.controller
+            if command is None:
+                async with controller._control_lock:
+                    if controller._terminated:
+                        raise TaskError("staging_host_terminated", "the V2 host has stopped")
+                    session = controller.session or controller.last_session
+                    runtime = controller.runtime
+                    if session is None or runtime is None:
+                        raise TaskError("staging_not_initialized", "load the explicit V2 profile first")
+                    registry = controller.native_extensions
+                    entries = tuple(item for item in registry.declarations()
+                        if item.descriptor.tool.action == ACTION) if registry else ()
+                    if len(entries) != 1 or registry.current_declaration(entries[0].host_tool_id) != entries[0]:
+                        raise TaskError("screen_provider_unavailable", "one active native Screen provider is required")
+                    descriptor = entries[0].descriptor
+                    if descriptor.binding.provider != PROVIDER:
+                        raise TaskError("screen_provider_changed", "the native Screen provider changed")
+                    at = controller.now()
+
+                def _read_status():
+                    operator = dashboard_operator(runtime, username, at=at)
+                    service = ScreenAccess(session.application, session.profile.target, descriptor)
+                    state = service.status(operator, at)
+                    if is_core(runtime, operator.subject):
+                        port = registry.api("companion.screen.native")
+                        state["capture_source"] = port.source.snapshot()
+                    return state
+
+                result = await asyncio.to_thread(_read_status)
+                return outcome_response(Outcome.success(result))
             async with controller._control_lock:
                 if controller._terminated:
                     raise TaskError("staging_host_terminated", "the V2 host has stopped")
@@ -59,9 +89,7 @@ class ScreenAccessWebAPI:
                 at = controller.now()
                 operator = dashboard_operator(controller.runtime, username, at=at)
                 service = ScreenAccess(session.application, session.profile.target, descriptor)
-                if command is None:
-                    result = service.status(operator, at)
-                elif "expected_revision" in command:
+                if "expected_revision" in command:
                     validate_role_selection_command(command, error_code="screen_access_request_invalid")
                     selection = set_role_selection(
                         controller, operator, "companion.screen.native", session.profile.target, command, at)
@@ -77,7 +105,7 @@ class ScreenAccessWebAPI:
                         observer.invalidate(scrub=True)
                 if is_core(controller.runtime, operator.subject):
                     port = registry.api("companion.screen.native")
-                    state = result if command is None else result["status"]
+                    state = result["status"]
                     state["capture_source"] = port.source.snapshot()
                 return outcome_response(Outcome.success(result))
         except TaskError as error:

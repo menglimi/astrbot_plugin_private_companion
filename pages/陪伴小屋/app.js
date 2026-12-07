@@ -579,14 +579,14 @@ function updateRailBrand(){
       brand.innerHTML=hasCustom
         ?'<span class="brand-symbol has-custom-icon"></span><span>陪伴小屋</span>'
         :`<span class="brand-symbol">${I('house')}</span><span>陪伴小屋</span>`;
-      if(!hasCustom)icons();
+      if(!hasCustom)icons(brand);
     }
     window.CompanionBrandIcon?.applyToDom?.({skipIfUnchanged:true});
     return;
   }
   brand.classList.add('rail-outfit');
   brand.innerHTML=`<img src="${escapeHTML(src)}" alt="当前穿搭图">`;
-  icons();
+  icons(brand);
 }
 function integrationProvider(id){return integrationSnapshot?.extensions?.find(item=>item.capability_id===id)
   || integrationSnapshot?.providers?.find(item=>item.capability_id===id)||null;}
@@ -631,12 +631,14 @@ function onProductChanged(reason){
     renderShellSide();renderHomeEnvironment();syncFurniturePanelStatus();return;
   }
   if(reason?.kind==='integration-refresh'){
-    syncMountedStageIntegrations();renderStageBar();renderShellSide();syncFurniturePanelStatus();
+    discardStalePerceptionPanelCache({unmount:false});
+    syncMountedStageIntegrations();renderStageBar();syncFurnitureScene();renderShellSide();syncFurniturePanelStatus();
     const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
     window.CompanionNativeExtensionPanel?.refreshStatus();
     icons();
     return;
   }
+  discardStalePerceptionPanelCache({unmount:false});
   render();
 }
 function updateVoxelTour(running){const button=$('[data-voxel-tour]');if(button){button.setAttribute('aria-pressed',String(running));button.querySelector('span').textContent=running?'停止巡游':'巡游';}}
@@ -658,7 +660,7 @@ function syncEnvironment(value=state,{fromTheme=false}={}){
       stageSignature=JSON.stringify({...prev,scene:state.scene,weather:state.weather});
     }
   }
-  const summary=$('[data-weather-summary]');if(summary){summary.innerHTML=environmentSummary(value);icons();}
+  const summary=$('[data-weather-summary]');if(summary){summary.innerHTML=environmentSummary(value);icons(summary);}
   /* 通知外观层：小屋光照变了。开了「跟随光照」才会切主题，
      且光照明暗真的变了才动（同一时段内反复渲染不该触发切换）。
      由主题驱动的那一跳不再回告，避免与 syncLightFromTheme 成环。 */
@@ -1130,13 +1132,17 @@ const STAGE_BAR_ITEMS=[
   ['garden','sprout','成长花架'],
   ['wardrobe','door-open','衣柜陈设'],
 ];
+let stageBarMarkupCache='';
 function renderStageBar(){
   const host=$('#stageFurniture');
   if(!host)return;
   const selected=window.CompanionShell?.furniture||null;
-  host.innerHTML=STAGE_BAR_ITEMS.map(([id,icon,label])=>
+  const next=STAGE_BAR_ITEMS.map(([id,icon,label])=>
     `<button type="button" data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
   ).join('');
+  if(next===stageBarMarkupCache&&host.childElementCount)return;
+  stageBarMarkupCache=next;
+  host.innerHTML=next;
 }
 
 /* 右栏。选中家具时顶部多一段「它的用途与状态」，下面仍是三块概览——
@@ -1658,8 +1664,99 @@ function updateRoleContext(){
   if(node)node.outerHTML=markup;
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
 }
-window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();void loadRoomLayout();});
+window.addEventListener('companion:scope-changed',()=>{discardStalePerceptionPanelCache({unmount:false});updateRoleContext();refreshStageForScope();void loadRoomLayout();});
 window.addEventListener('companion:view-mode-changed',renderShellNavigation);
+const mountedPerceptionHosts = new WeakSet();
+let cachedPerceptionPanel = null;
+function perceptionRouteKey(){
+  try{
+    const role=product.role?.()||{};
+    return [role.model_api,role.perception_native_api,role.screen_access_api,role.reality_access_api].join('|');
+  }catch{return '';}
+}
+function isCachedPerceptionPanelValid(){
+  const scopeKey=product.scopeKey?.()||'';
+  return Boolean(
+    cachedPerceptionPanel
+    &&scopeKey
+    &&cachedPerceptionPanel.scopeKey===scopeKey
+    &&cachedPerceptionPanel.routeKey===perceptionRouteKey()
+  );
+}
+function discardPerceptionPanelCache({unmount=true}={}){
+  if(cachedPerceptionPanel){
+    cachedPerceptionPanel=null;
+    window.CompanionPerceptionOverviewPage?.unmount?.();
+  }else if(unmount){
+    window.CompanionPerceptionOverviewPage?.unmount?.();
+  }
+}
+function discardStalePerceptionPanelCache({unmount=false}={}){
+  if(!isCachedPerceptionPanelValid())discardPerceptionPanelCache({unmount});
+}
+function canParkPerceptionPanel(host){
+  if(!host||!host.querySelector?.('#perceptionOverviewWorkspace'))return false;
+  const scopeKey=product.scopeKey?.()||'';
+  if(!scopeKey)return false;
+  const routeKey=perceptionRouteKey();
+  if(!window.CompanionPerceptionOverviewPage?.hasRenderedOverview?.(scopeKey,routeKey))return false;
+  const ws=host.querySelector('#perceptionConfigWorkspace');
+  if(ws&&!ws.hidden)return false;
+  return true;
+}
+function parkPerceptionPanel(host){
+  if(!canParkPerceptionPanel(host))return false;
+  const scopeKey=product.scopeKey?.()||'';
+  const routeKey=perceptionRouteKey();
+  window.CompanionPerceptionOverviewPage?.suspend?.();
+  const fragment=document.createDocumentFragment();
+  while(host.firstChild)fragment.appendChild(host.firstChild);
+  cachedPerceptionPanel={scopeKey,routeKey,fragment};
+  return true;
+}
+function unmountNonPerceptionPanelWorkspaces(){
+  window.CompanionContactPage?.unmount?.();
+  window.CompanionLearningPage?.unmount?.();
+  window.CompanionBehaviorPage?.unmount?.();
+  window.CompanionLearningOverviewPage?.unmount?.();
+  window.CompanionLearningReviewPage?.unmount?.();
+  window.CompanionSelfReviewPage?.unmount?.();
+  window.CompanionDecisionPage?.unmount?.();
+  window.CompanionMemoryPage?.unmount?.();
+  window.CompanionMemorySettingsSection?.unmount?.();
+  window.CompanionMaintenancePage?.unmount?.();
+  window.CompanionReplyDiagnostics?.unmount?.();
+  window.CompanionDeliveryAuditPanel?.unmount?.();
+  window.CompanionSoulSandboxPanel?.unmount?.();
+  window.CompanionContextEditorPanel?.unmount?.();
+  window.CompanionStatePage?.unmount?.();
+  window.CompanionReplyPage?.unmount?.();
+  window.CompanionHostOptionsPage?.unmount?.();
+  window.CompanionUnderstandingPage?.unmount?.();
+  window.CompanionExpressionLearningPage?.unmount?.();
+  window.CompanionExpressionSignalsPage?.unmount?.();
+  window.CompanionExpressionSamplesPage?.unmount?.();
+  window.CompanionBackupPage?.unmount?.();
+  window.CompanionStoragePage?.unmount?.();
+  window.CompanionTuningPage?.unmount?.();
+  window.CompanionConfigPortPage?.unmount?.();
+  window.CompanionLayersPage?.unmount?.();
+  window.CompanionModelsPage?.unmount?.();
+  window.CompanionSemanticPage?.unmount?.();
+  window.CompanionAppearancePage?.unmount?.();
+  unmountSetupGuide();
+}
+function isHiddenPerceptionHost(node){
+  if(!node)return false;
+  const workspace=document.getElementById('perceptionConfigWorkspace');
+  if(!workspace||!workspace.contains?.(node))return false;
+  if(workspace.hidden)return true;
+  const page=node.closest?.('[data-perception-page]');
+  if(page?.hidden)return true;
+  const realityPane=node.closest?.('[data-reality-panel]');
+  if(realityPane?.hidden)return true;
+  return false;
+}
 function paintPanel(){
   const host=$('#shellPanel');
   if(!host)return;
@@ -1671,6 +1768,49 @@ function paintPanel(){
      键盘用户每换一页都得自己 Tab 过整个导航；读屏用户也听不到「换到哪一页了」。
      只在来源确实是导航时移动焦点——面板内部的刷新（轮询、保存回执）不该抢焦点。 */
   const fromRail=Boolean(document.activeElement?.closest?.('.rail'));
+  const targetIsPerception=section==='perception'&&!furniture&&!view;
+  if(!targetIsPerception&&canParkPerceptionPanel(host)){
+    parkPerceptionPanel(host);
+  }
+  if(targetIsPerception&&!cachedPerceptionPanel&&canParkPerceptionPanel(host)){
+    host.hidden=false;
+    if(fromRail){
+      const heading=host.querySelector('.shell-panel-head h2');
+      if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}
+    }
+    window.CompanionPerceptionOverviewPage?.resume?.();
+    return;
+  }
+  const restoreCachedPerception=Boolean(targetIsPerception&&isCachedPerceptionPanelValid());
+  if(restoreCachedPerception){
+    const parked=cachedPerceptionPanel;
+    cachedPerceptionPanel=null;
+    const commitCached=()=>{
+      product.unmountWorkspace?.();
+      unmountConfigEditors();
+      destroyQzoneAlbumAutoLoader();
+      unmountNonPerceptionPanelWorkspaces();
+      host.textContent='';
+      host.appendChild(parked.fragment);
+      host.hidden=false;
+      if(fromRail){
+        const heading=host.querySelector('.shell-panel-head h2');
+        if(heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}
+      }
+    };
+    const key=[section||'',furniture||'',view||'',currentNavigationHref()].join('|');
+    if(window.CompanionPageMotion)window.CompanionPageMotion.paintPage(host,key,commitCached);
+    else commitCached();
+    const resumed=window.CompanionPerceptionOverviewPage?.resume?.();
+    if(resumed===false){
+      const overviewHost=$('#perceptionOverviewWorkspace');
+      if(overviewHost)guarded('感知上下文',()=>window.CompanionPerceptionOverviewPage?.mount(overviewHost));
+    }
+    return;
+  }
+  if(targetIsPerception&&cachedPerceptionPanel){
+    discardPerceptionPanelCache({unmount:true});
+  }
   const commit=()=>{
     product.unmountWorkspace?.();
     unmountConfigEditors();
@@ -1693,7 +1833,7 @@ function paintPanel(){
      这一步必须在 innerHTML 之后，否则容器还不存在。 */
   mountPanelWorkspaces();
   pruneStrayConfigTierShells(host);
-  icons();
+  icons(host);
 }
 
 /* 面板内的动态工作区挂载。这里只挂「当前真的出现在面板里」的那些——
@@ -1802,10 +1942,8 @@ function mountPanelWorkspaces(){
   if(!$('#setupGuideHost')&&!$('#legacyMigrationWorkspace'))guarded('首次配置引导卸载',()=>unmountSetupGuide());
   const roleStateHost=$('#roleStateWorkspace');
   const roleWeatherHost=$('#perceptionRoleWeatherWorkspace');
-  const stateHost=roleWeatherHost||roleStateHost;
-  guarded('角色状态',()=>stateHost
-    ?window.CompanionStatePage?.mount(stateHost,{section:roleWeatherHost?'weather':roleStateHost.dataset.stateSection||'state',feature:roleStateHost?.dataset.stateInitialFeature||''})
-    :window.CompanionStatePage?.unmount());
+  if(roleStateHost)guarded('角色状态',()=>window.CompanionStatePage?.mount(roleStateHost,{section:roleStateHost.dataset.stateSection||'state',feature:roleStateHost.dataset.stateInitialFeature||''}));
+  else if(!roleWeatherHost)guarded('角色状态',()=>window.CompanionStatePage?.unmount());
   const replyHost=$('#replyWorkspace');
   const decisionReplyHost=$('#decisionReplyWorkspace');
   const contextImageHost=$('#contextImageWorkspace');
@@ -1870,9 +2008,83 @@ function mountPanelWorkspaces(){
   guarded('参考素材与衣柜',()=>imageMaterialsHost
     ?window.CompanionImageMaterialsPage?.mount(imageMaterialsHost)
     :window.CompanionImageMaterialsPage?.unmount());
-  if($('#modelWorkspace'))guarded('模型与连接',()=>window.CompanionModelsPage?.mount($('#modelWorkspace'),
-    route==='manage'&&manageTab==='models'?{initialTab:modelsPane,onTabChange:onModelsTabChange}:{}));
-  else guarded('模型与连接卸载',()=>window.CompanionModelsPage?.unmount?.());
+  function mountPerceptionSubpanels({modelTab=''}={}){
+    const roleWeatherHost=$('#perceptionRoleWeatherWorkspace');
+    if(roleWeatherHost){
+      if(!isHiddenPerceptionHost(roleWeatherHost)&&!mountedPerceptionHosts.has(roleWeatherHost)){
+        mountedPerceptionHosts.add(roleWeatherHost);
+        guarded('角色状态',()=>window.CompanionStatePage?.mount(roleWeatherHost,{section:'weather',feature:''}));
+      }
+    }
+    const modelHost=$('#modelWorkspace');
+    if(modelHost){
+      if(!isHiddenPerceptionHost(modelHost)&&!mountedPerceptionHosts.has(modelHost)){
+        mountedPerceptionHosts.add(modelHost);
+        const options=route==='manage'&&manageTab==='models'
+          ?{initialTab:modelsPane,onTabChange:onModelsTabChange}
+          :(modelTab?{initialTab:modelTab}:{});
+        guarded('模型与连接',()=>window.CompanionModelsPage?.mount(modelHost,options));
+      }
+    }else guarded('模型与连接卸载',()=>window.CompanionModelsPage?.unmount?.());
+    if($('#perceptionProviderWorkspace')){
+      const nativeHost=$('[data-native-extension-host="reality"]');
+      if(nativeHost&&!isHiddenPerceptionHost(nativeHost)&&!mountedPerceptionHosts.has(nativeHost)){
+        mountedPerceptionHosts.add(nativeHost);
+        guarded('现实触及设置',()=>window.CompanionNativeExtensionPanel?.mount(nativeHost,{extensionId:'reality'}));
+      }
+    }
+    const huaweiHost=$('#huaweiHealthWorkspace');
+    if(huaweiHost){
+      if(!isHiddenPerceptionHost(huaweiHost)&&!mountedPerceptionHosts.has(huaweiHost)){
+        mountedPerceptionHosts.add(huaweiHost);
+        guarded('华为运动健康',()=>window.CompanionHuaweiHealthPage?.mount(huaweiHost));
+      }
+    }else guarded('华为运动健康',()=>window.CompanionHuaweiHealthPage?.unmount());
+    const weatherSourceHost=$('#perceptionWeatherSourceWorkspace');
+    if(weatherSourceHost){
+      if(!isHiddenPerceptionHost(weatherSourceHost)&&!mountedPerceptionHosts.has(weatherSourceHost)){
+        mountedPerceptionHosts.add(weatherSourceHost);
+        guarded('天气数据源',()=>window.CompanionWeatherSourcePage?.mount(weatherSourceHost));
+      }
+    }else guarded('天气数据源',()=>window.CompanionWeatherSourcePage?.unmount());
+    const screenAccessHost=document.querySelector('[data-screen-access]');
+    if(screenAccessHost){
+      if(!isHiddenPerceptionHost(screenAccessHost)&&!mountedPerceptionHosts.has(screenAccessHost)){
+        mountedPerceptionHosts.add(screenAccessHost);
+        guarded('屏幕读取授权',()=>window.CompanionScreenAccess?.mount(screenAccessHost));
+      }
+    }else guarded('屏幕读取授权',()=>window.CompanionScreenAccess?.unmount());
+    const screenObservationHost=document.querySelector('[data-screen-observation]');
+    if(screenObservationHost){
+      if(!isHiddenPerceptionHost(screenObservationHost)&&!mountedPerceptionHosts.has(screenObservationHost)){
+        mountedPerceptionHosts.add(screenObservationHost);
+        guarded('最近主动识屏',()=>window.CompanionScreenObservation?.mount(screenObservationHost));
+      }
+    }else guarded('最近主动识屏',()=>window.CompanionScreenObservation?.unmount());
+    const realityAccessHost=document.querySelector('[data-reality-access]');
+    if(realityAccessHost){
+      if(!isHiddenPerceptionHost(realityAccessHost)&&!mountedPerceptionHosts.has(realityAccessHost)){
+        mountedPerceptionHosts.add(realityAccessHost);
+        guarded('现实触及授权',()=>window.CompanionRealityAccess?.mount(realityAccessHost));
+      }
+    }else guarded('现实触及授权',()=>window.CompanionRealityAccess?.unmount());
+    const nativeEnvHost=$('#nativeEnvironmentWorkspace');
+    const nativeCalHost=$('#nativeCalendarWorkspace');
+    const nativeModelHost=$('#nativeModelWorkspace');
+    const nativeNewsHost=$('#nativeNewsWorkspace');
+    const nativeHosts=[nativeEnvHost,nativeCalHost,nativeModelHost,nativeNewsHost].filter(Boolean);
+    if(nativeHosts.length){
+      const anyNativeVisible=nativeHosts.some(node=>!isHiddenPerceptionHost(node));
+      if(anyNativeVisible&&!mountedPerceptionHosts.has(nativeHosts[0])){
+        mountedPerceptionHosts.add(nativeHosts[0]);
+        guarded('原生感知',()=>window.CompanionNativePerceptionPage?.mount({
+          environment:nativeEnvHost,calendar:nativeCalHost,
+          model:nativeModelHost,news:nativeNewsHost}));
+      }
+    }else guarded('原生感知卸载',()=>window.CompanionNativePerceptionPage?.unmount?.());
+    mountPerceptionConfigEditors();
+  }
+  window.__companionMountPerceptionSubpanels = mountPerceptionSubpanels;
   const mobileConnectionHost=$('#mobileConnectionWorkspace');
   if(mobileConnectionHost)guarded('手机端连接',()=>
     window.CompanionNativeExtensionPanel?.mount(mobileConnectionHost,{extensionId:'reality',onlyGroup:'mobile'}));
@@ -1886,36 +2098,10 @@ function mountPanelWorkspaces(){
         target:semanticScope.target,selection:{target_id:semanticScope.target.target_id,role_id:semanticScope.role.role_id},
         scopeKey:semanticScope.key})
       :window.CompanionSemanticPage?.unmount());
-  if($('#perceptionProviderWorkspace'))guarded('现实触及设置',()=>{
-    const nativeHost=$('[data-native-extension-host="reality"]');
-    if(nativeHost)window.CompanionNativeExtensionPanel?.mount(nativeHost,{extensionId:'reality'});
-  });
   guarded('内置能力面板',()=>window.CompanionNativeExtensionPanel?.prune());
   if($('#perceptionOverviewWorkspace'))guarded('感知上下文',()=>window.CompanionPerceptionOverviewPage?.mount($('#perceptionOverviewWorkspace')));
-  else guarded('感知上下文卸载',()=>window.CompanionPerceptionOverviewPage?.unmount?.());
-  if($('#nativeEnvironmentWorkspace'))guarded('原生感知',()=>window.CompanionNativePerceptionPage?.mount({
-    environment:$('#nativeEnvironmentWorkspace'),calendar:$('#nativeCalendarWorkspace'),
-    model:$('#nativeModelWorkspace'),news:$('#nativeNewsWorkspace')}));
-  else guarded('原生感知卸载',()=>window.CompanionNativePerceptionPage?.unmount?.());
-  guarded('华为运动健康',()=>$('#huaweiHealthWorkspace')
-    ?window.CompanionHuaweiHealthPage?.mount($('#huaweiHealthWorkspace'))
-    :window.CompanionHuaweiHealthPage?.unmount());
-  const weatherSourceHost=$('#perceptionWeatherSourceWorkspace');
-  guarded('天气数据源',()=>weatherSourceHost
-    ?window.CompanionWeatherSourcePage?.mount(weatherSourceHost)
-    :window.CompanionWeatherSourcePage?.unmount());
-  const screenAccessHost=document.querySelector('[data-screen-access]');
-  guarded('屏幕读取授权',()=>screenAccessHost
-    ?window.CompanionScreenAccess?.mount(screenAccessHost)
-    :window.CompanionScreenAccess?.unmount());
-  const screenObservationHost=document.querySelector('[data-screen-observation]');
-  guarded('最近主动识屏',()=>screenObservationHost
-    ?window.CompanionScreenObservation?.mount(screenObservationHost)
-    :window.CompanionScreenObservation?.unmount());
-  const realityAccessHost=document.querySelector('[data-reality-access]');
-  guarded('现实触及授权',()=>realityAccessHost
-    ?window.CompanionRealityAccess?.mount(realityAccessHost)
-    :window.CompanionRealityAccess?.unmount());
+  else if(!cachedPerceptionPanel)guarded('感知上下文卸载',()=>window.CompanionPerceptionOverviewPage?.unmount?.());
+  mountPerceptionSubpanels();
   /* 外观与设置。它没有后端端点，读的写的是 :root 上的 data-* 与 localStorage，
      但"容器在就挂、不在就卸"这条照样要走：不卸的话，主题切换的叠化回调
      会继续操作已经丢弃的节点。 */
@@ -1973,7 +2159,7 @@ function syncStageSpace(){
    家具选择只调 renderShell()，因此帧循环与页面导航共用这个出口。 */
 function renderShellNavigation(){
   const navigationList=$('#navigationList');
-  if(navigationList)navigationList.innerHTML=navigationMarkup();
+  if(navigationList){const nextNav=navigationMarkup();if(navigationList.innerHTML!==nextNav)navigationList.innerHTML=nextNav;}
   const shell=window.CompanionShell;
   const nav=$('#shellNav');
   if(nav){
@@ -2031,7 +2217,7 @@ function renderShell(){
     ||directory.find(item=>item.station===shell?.furniture)?.name
     ||(shell?.furniture==='wardrobe'?'衣柜陈设':'陪伴小屋');
   const breadcrumb=$('#breadcrumb');
-  if(breadcrumb)breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
+  if(breadcrumb){breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;icons(breadcrumb);}
   document.title='陪伴小屋';
   renderHomeEnvironment();
   renderStageBar();
@@ -2204,8 +2390,18 @@ function render(){
   window.CompanionStatePage?.unmount();
   window.CompanionSemanticPage?.unmount();
   window.CompanionPerceptionPage?.unmount();
-  window.CompanionPerceptionOverviewPage?.unmount();
-  window.CompanionNativePerceptionPage?.unmount();
+  const shellPanelHost=$('#shellPanel');
+  const goingToPerception=route==='manage'&&manageTab==='perception';
+  const hasValidCachedPerception=isCachedPerceptionPanelValid();
+  const keepingLivePerception=Boolean(goingToPerception&&!cachedPerceptionPanel&&canParkPerceptionPanel(shellPanelHost));
+  if(!goingToPerception&&canParkPerceptionPanel(shellPanelHost)){
+    parkPerceptionPanel(shellPanelHost);
+  }else if(!hasValidCachedPerception&&!keepingLivePerception){
+    discardPerceptionPanelCache({unmount:true});
+  }
+  window.CompanionNativePerceptionPage?.unmount?.(
+    (isCachedPerceptionPanelValid()||keepingLivePerception)?{silent:true}:undefined
+  );
   window.CompanionHuaweiHealthPage?.unmount();
   window.CompanionWeatherSourcePage?.unmount();
   window.CompanionScreenAccess?.unmount();
@@ -2880,6 +3076,7 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
   /* 深链接指向某个折叠块时，先把包含它的竖列分组切出来，否则块虽展开却停在隐藏面板里。 */
   const realityPane=selectedSubpanel?.closest?.('[data-reality-panel]');
   if(realityPane)selectRealitySection(realityPane.dataset.realityPanel);
+  window.__companionMountPerceptionSubpanels?.({modelTab});
   if(single===true){
     /* 功能板条目只显示这一项的详情，不把同一分类的其他折叠块一起摊开。 */
     const details=[...panel.querySelectorAll('details.perception-subpanel')];
@@ -2977,6 +3174,7 @@ function selectRealitySection(section){
   shell.querySelectorAll('[data-reality-panel]').forEach(pane=>{
     pane.hidden=pane.dataset.realityPanel!==section;
   });
+  window.__companionMountPerceptionSubpanels?.();
   icons();
   return true;
 }
@@ -5417,6 +5615,36 @@ function mountLearningPolicyDock(){
     window.removeEventListener('companion:workbench-state',sync);
   };
 }
+function mountPerceptionConfigEditors(){
+  const lazySpecs=[
+    ['recallConfigWorkspace',['recall']],
+    ['screenConfigWorkspace',['screen']],
+    ['perceptionDatesWorkspace',['proactive.contact'],{
+      'proactive.contact':{sectionIds:['meal','date'],title:'重要日子与饭点',note:'日期和饭点只提供联系素材，是否主动联系仍受主动联系总开关与免打扰规则约束。'}
+    }],
+    ['perceptionBalanceConfigWorkspace',['proactive.contact'],{
+      'proactive.contact':{sectionIds:['balance'],title:'余额联系条件',note:'只控制已核验余额是否作为主动联系素材，不保存数据源令牌。'}
+    }],
+    ['perceptionWeatherConfigWorkspace',['proactive.contact'],{
+      'proactive.contact':{sectionIds:['weather']}
+    }],
+    ['perceptionOnlineQueryWorkspace',['proactive.contact'],{
+      'proactive.contact':{sectionIds:['news','web','selflink']}
+    }],
+    ['perceptionContactScreenWorkspace',['proactive.contact'],{
+      'proactive.contact':{sectionIds:['screen'],title:'设备观察契机',note:'这里只控制已授权设备结果能否成为主动联系素材；设备授权本身在本页上方管理。'}
+    }],
+  ];
+  for(const [id,kinds,views] of lazySpecs){
+    const el=document.getElementById(id);
+    if(!el||isHiddenPerceptionHost(el)||mountedPerceptionHosts.has(el))continue;
+    mountedPerceptionHosts.add(el);
+    guarded('配置分区:'+id,()=>{
+      const m=mountConfigEditor(id,kinds,views);
+      if(m)configEditorMounts.push(m);
+    });
+  }
+}
 function renderConfigEditors(){
   unmountConfigEditors();
   if($('#imageOutputWorkspace'))configEditorMounts.push(mountConfigEditor('imageOutputWorkspace',['image.output'],{
@@ -5471,24 +5699,24 @@ function renderConfigEditors(){
     };
   }
   if($('#busyGateWorkspace'))configEditorMounts.push(mountConfigEditor('busyGateWorkspace',['busy_gate']));
-  if($('#recallConfigWorkspace'))configEditorMounts.push(mountConfigEditor('recallConfigWorkspace',['recall']));
-  if($('#screenConfigWorkspace'))configEditorMounts.push(mountConfigEditor('screenConfigWorkspace',['screen']));
+  if($('#recallConfigWorkspace')&&!isHiddenPerceptionHost($('#recallConfigWorkspace'))){mountedPerceptionHosts.add($('#recallConfigWorkspace'));configEditorMounts.push(mountConfigEditor('recallConfigWorkspace',['recall']));}
+  if($('#screenConfigWorkspace')&&!isHiddenPerceptionHost($('#screenConfigWorkspace'))){mountedPerceptionHosts.add($('#screenConfigWorkspace'));configEditorMounts.push(mountConfigEditor('screenConfigWorkspace',['screen']));}
   if($('#webUnderstandingWorkspace'))configEditorMounts.push(mountConfigEditor('webUnderstandingWorkspace',['web_understanding']));
-  if($('#perceptionDatesWorkspace'))configEditorMounts.push(mountConfigEditor('perceptionDatesWorkspace',['proactive.contact'],{
+  if($('#perceptionDatesWorkspace')&&!isHiddenPerceptionHost($('#perceptionDatesWorkspace'))){mountedPerceptionHosts.add($('#perceptionDatesWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionDatesWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['meal','date'],title:'重要日子与饭点',note:'日期和饭点只提供联系素材，是否主动联系仍受主动联系总开关与免打扰规则约束。'}
-  }));
-  if($('#perceptionBalanceConfigWorkspace'))configEditorMounts.push(mountConfigEditor('perceptionBalanceConfigWorkspace',['proactive.contact'],{
+  }));}
+  if($('#perceptionBalanceConfigWorkspace')&&!isHiddenPerceptionHost($('#perceptionBalanceConfigWorkspace'))){mountedPerceptionHosts.add($('#perceptionBalanceConfigWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionBalanceConfigWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['balance'],title:'余额联系条件',note:'只控制已核验余额是否作为主动联系素材，不保存数据源令牌。'}
-  }));
-  if($('#perceptionWeatherConfigWorkspace'))configEditorMounts.push(mountConfigEditor('perceptionWeatherConfigWorkspace',['proactive.contact'],{
+  }));}
+  if($('#perceptionWeatherConfigWorkspace')&&!isHiddenPerceptionHost($('#perceptionWeatherConfigWorkspace'))){mountedPerceptionHosts.add($('#perceptionWeatherConfigWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionWeatherConfigWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['weather']}
-  }));
-  if($('#perceptionOnlineQueryWorkspace'))configEditorMounts.push(mountConfigEditor('perceptionOnlineQueryWorkspace',['proactive.contact'],{
+  }));}
+  if($('#perceptionOnlineQueryWorkspace')&&!isHiddenPerceptionHost($('#perceptionOnlineQueryWorkspace'))){mountedPerceptionHosts.add($('#perceptionOnlineQueryWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionOnlineQueryWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['news','web','selflink']}
-  }));
-  if($('#perceptionContactScreenWorkspace'))configEditorMounts.push(mountConfigEditor('perceptionContactScreenWorkspace',['proactive.contact'],{
+  }));}
+  if($('#perceptionContactScreenWorkspace')&&!isHiddenPerceptionHost($('#perceptionContactScreenWorkspace'))){mountedPerceptionHosts.add($('#perceptionContactScreenWorkspace'));configEditorMounts.push(mountConfigEditor('perceptionContactScreenWorkspace',['proactive.contact'],{
     'proactive.contact':{sectionIds:['screen'],title:'设备观察契机',note:'这里只控制已授权设备结果能否成为主动联系素材；设备授权本身在本页上方管理。'}
-  }));
+  }));}
   if($('#personConfigWorkspace'))configEditorMounts.push(mountConfigEditor('personConfigWorkspace',['person']));
   /* 兼容旧的访问规则深链接仍保留挂载；正式入口由用户页标题按钮打开弹窗。 */
   if($('#privateAccessWorkspace'))configEditorMounts.push(mountConfigEditor('privateAccessWorkspace',['private_access']));

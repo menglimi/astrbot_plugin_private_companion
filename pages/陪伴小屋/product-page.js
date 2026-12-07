@@ -800,6 +800,81 @@ window.CompanionProduct = (() => {
   }
   const DEFAULT_API_TIMEOUT_MS = 15000;
   const MAX_API_TIMEOUT_MS = 300000;
+  const GET_CACHE_TTL_MS = 15000;
+  const GET_CACHE_MAX_ENTRIES = 128;
+  const inFlightGets = new Map();
+  const getResponseCache = new Map();
+  let getMutationEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const cloneGetValue = value => {
+    if (value == null || typeof value !== "object") return value;
+    try {
+      if (typeof structuredClone === "function") return structuredClone(value);
+    } catch (_) {}
+    try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
+  };
+  function invalidateGetCache(prefix = "") {
+    getMutationEpoch += 1;
+    if (!prefix) {
+      getResponseCache.clear();
+      inFlightGets.clear();
+      return;
+    }
+    for (const key of [...getResponseCache.keys()]) {
+      if (key.includes(prefix)) getResponseCache.delete(key);
+    }
+    for (const key of [...inFlightGets.keys()]) {
+      if (key.includes(prefix)) inFlightGets.delete(key);
+    }
+  }
+  function dedupGet(cacheKey, fetcher, {ttlMs = GET_CACHE_TTL_MS, bypassCache = false, dedupOnly = false} = {}) {
+    if (bypassCache) {
+      return Promise.resolve().then ? (() => {
+        try { return Promise.resolve(fetcher()); } catch (syncError) { return Promise.reject(syncError); }
+      })() : Promise.resolve(fetcher());
+    }
+    if (!dedupOnly && ttlMs > 0) {
+      const cached = getResponseCache.get(cacheKey);
+      if (cached) {
+        if (Date.now() - cached.at <= ttlMs) {
+          return Promise.resolve(cloneGetValue(cached.value));
+        }
+        getResponseCache.delete(cacheKey);
+      }
+    }
+    if (inFlightGets.has(cacheKey)) {
+      return inFlightGets.get(cacheKey).then(cloneGetValue);
+    }
+    const epochAtStart = getMutationEpoch;
+    let rawPromise;
+    try {
+      rawPromise = Promise.resolve(fetcher());
+    } catch (syncError) {
+      return Promise.reject(syncError);
+    }
+    const shared = rawPromise.then(value => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      if (ttlMs > 0 && epochAtStart === getMutationEpoch) {
+        if (getResponseCache.size >= GET_CACHE_MAX_ENTRIES) {
+          const oldestKey = getResponseCache.keys().next().value;
+          if (oldestKey !== undefined) getResponseCache.delete(oldestKey);
+        }
+        getResponseCache.set(cacheKey, {at: Date.now(), value: cloneGetValue(value)});
+      }
+      return value;
+    }, error => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      throw error;
+    });
+    inFlightGets.set(cacheKey, shared);
+    return shared.then(cloneGetValue);
+  }
   const requestTimeout = options => Number.isInteger(options?.timeoutMs)
     && options.timeoutMs >= 1000
     ? Math.min(options.timeoutMs, MAX_API_TIMEOUT_MS) : DEFAULT_API_TIMEOUT_MS;
@@ -815,7 +890,7 @@ window.CompanionProduct = (() => {
     const context = await bounded(activeBridge.ready());
     if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
   }
-  async function api(method, path, body, options) {
+  async function apiRaw(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
     try {
       const activeBridge = bridge || await bridgeFor();
@@ -855,6 +930,18 @@ window.CompanionProduct = (() => {
       if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true);
       throw fail("invalid_response");
     }
+  }
+  function api(method, path, body, options) {
+    const verb = String(method || "GET").toUpperCase();
+    if (verb !== "GET") {
+      invalidateGetCache();
+      return apiRaw(verb, path, body, options).finally(() => { invalidateGetCache(); });
+    }
+    const bypassCache = options?.bypassCache === true || options?.cache === false
+      || (body && typeof body === "object" && (body.refresh === "1" || body.refresh === "true" || body.refresh === 1 || body.refresh === true));
+    const ttlMs = typeof options?.ttlMs === "number" ? options.ttlMs : (bypassCache ? 0 : GET_CACHE_TTL_MS);
+    const cacheKey = `${scopeKey()}|GET|${path}|${stableQueryKey(body)}`;
+    return dedupGet(cacheKey, () => apiRaw("GET", path, body, options), {ttlMs, bypassCache});
   }
   /* 桥的 endpoint 是**插件相对**路径：不带前导斜杠，也**不带插件目录名**。
    *
@@ -997,7 +1084,7 @@ window.CompanionProduct = (() => {
     if (target()?.scope_kind === "private") {
       names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
     }
-    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined)));
+    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined,{bypassCache:force})));
     if (ticket !== generation || request !== summaryRequest) return false;
     const fresh = {}, rejected = {}, rejectedCodes = {};
     results.forEach((result,index) => {
@@ -1047,11 +1134,11 @@ window.CompanionProduct = (() => {
       restoreAppearance();
       const settle = promise => promise.then(value => ({status:"fulfilled",value}), reason => ({status:"rejected",reason}));
       const preferencesRevision = preferencesTouched, preferencesChangedBeforeLoad = preferencesRevision > 0;
-      const preferencesTask = settle(api("GET","page/display-preferences"));
-      const browserPreferencesTask = settle(api("GET","page/browser-preferences"));
-      const manifestTask = settle(api("GET","integration/manifest"));
-      const extensionCardsTask = settle(api("GET","page/extension-cards"));
-      const directoryTask = settle(api("GET","page/targets"));
+      const preferencesTask = settle(api("GET","page/display-preferences",undefined,{bypassCache:true}));
+      const browserPreferencesTask = settle(api("GET","page/browser-preferences",undefined,{bypassCache:true}));
+      const manifestTask = settle(api("GET","integration/manifest",undefined,{bypassCache:true}));
+      const extensionCardsTask = settle(api("GET","page/extension-cards",undefined,{bypassCache:true}));
+      const directoryTask = settle(api("GET","page/targets",undefined,{bypassCache:true}));
       preferencesTask.then(result => {
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
         if (result.status !== "fulfilled") return;
@@ -1089,8 +1176,9 @@ window.CompanionProduct = (() => {
   async function refreshDirectoryAfterMapping() {
     if (!bridgeReady || !bridge) return;
     const ticket = ++generation;
-    const results = await Promise.allSettled([api("GET", "page/targets"), api("GET", "integration/manifest"),
-      api("GET", "page/browser-preferences")]);
+    invalidateGetCache();
+    const results = await Promise.allSettled([api("GET", "page/targets", undefined, {bypassCache:true}), api("GET", "integration/manifest", undefined, {bypassCache:true}),
+      api("GET", "page/browser-preferences", undefined, {bypassCache:true})]);
     if (ticket !== generation) return;
     if (results[0].status !== "fulfilled") throw results[0].reason;
     const directory = results[0].value;
@@ -1183,7 +1271,7 @@ window.CompanionProduct = (() => {
     return worldGlobe;
   }
   async function refreshIntegrations() {
-    manifest = await api("GET", "integration/manifest");
+    manifest = await api("GET", "integration/manifest", undefined, {bypassCache:true});
     changed({kind:"integration-refresh"});
     if (primaryWorldProvider()) void refreshWorldGlobe();
     return manifest;
@@ -1202,6 +1290,7 @@ window.CompanionProduct = (() => {
     }
     const ticket = ++generation;
     selected = next; selectionNotice = "";
+    invalidateGetCache();
     const preferencesSave = persistSelection();
     data = {}; failures = {}; failureCodes = {}; growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
@@ -2195,7 +2284,7 @@ window.CompanionProduct = (() => {
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
     scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
-    request:api,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
+    request:api,dedupGet,invalidateGetCache,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,

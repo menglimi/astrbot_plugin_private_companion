@@ -19,6 +19,7 @@ from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 
 from .management_identity import current_request_username, require_management_operator
+from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
 from .qq_pre_reply_reaction import read_settings as read_qq_pre_reply_reaction_settings
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
@@ -202,23 +203,62 @@ class HostOptionsWebAPI:
                                 "qq_pre_reply_reaction": "immediate",
                                 "balance": "immediate"}}
 
+    def read_balance_config_cached(self, *, bypass_cache: bool = False):
+        if not bypass_cache:
+            hit, cached = cache_get(self.controller, "balance_config", "balance")
+            if hit:
+                return cached
+        view = self._view()
+        payload = {
+            "service_balance": view["service_balance"],
+            "edit_tokens": {"balance": view["edit_tokens"]["balance"]},
+        }
+        cache_set(self.controller, "balance_config", "balance", payload)
+        return payload
+
     async def _run(self, group):
         from .web_api import outcome_response
 
         try:
+            if group in {"weather_status", "status", "balance_status"}:
+                username = current_request_username(request)
+                if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                    raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+                if request.query:
+                    raise TaskError("host_options_request_invalid", "host settings do not accept query overrides")
+                controller = self.controller
+                async with controller._control_lock:
+                    if getattr(controller, "_terminated", False):
+                        raise TaskError("staging_host_terminated", "plugin is stopped")
+                    runtime = controller.runtime
+                    if runtime is None:
+                        raise TaskError("staging_not_initialized", "load the V2 profile first")
+                    at = controller.now()
+
+                def _read_options():
+                    require_management_operator(runtime, username, at=at)
+                    if group == "weather_status":
+                        return Outcome.success(WeatherHostSettings(controller).view())
+                    if group == "balance_status":
+                        hit, cached = cache_get(controller, "balance_config", "view")
+                        if hit:
+                            return Outcome.success(cached)
+                        view = self._view()
+                        cache_set(controller, "balance_config", "view", view)
+                        return Outcome.success(view)
+                    return Outcome.success(self._view())
+
+                result = await asyncio.to_thread(_read_options)
+                return outcome_response(result)
             async with self.controller._control_lock:
                 operator = self._operator()
-                if group == "weather_status":
-                    result = Outcome.success(WeatherHostSettings(self.controller).view())
-                elif group in {"status", "balance_status"}:
-                    result = Outcome.success(self._view())
-                else:
-                    raw = await request.body()
-                    if len(raw) > (65536 if group == "balance" else 8192):
-                        raise ValueError("request is too large")
-                    data = _document(raw)
-                    result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
-                        if group == "weather" else self._configure(operator, group, data))
+                raw = await request.body()
+                if len(raw) > (65536 if group == "balance" else 8192):
+                    raise ValueError("request is too large")
+                data = _document(raw)
+                result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
+                    if group == "weather" else self._configure(operator, group, data))
+                invalidate_perception_cache(self.controller, "balance_config", "native_perception")
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

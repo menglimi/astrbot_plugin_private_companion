@@ -757,6 +757,69 @@ class QuotaWatchService:
                 cached[snap.station_id] = snap
         return cached
 
+    def read_cached_for_awareness(
+        self,
+        specs: list[QuotaStationSpec] | None = None,
+        *,
+        schedule_refresh: bool = True,
+        session: Any = None,
+    ) -> tuple[dict[str, QuotaSnapshot], bool]:
+        """Return cached quota snapshots immediately (<5ms) without blocking on upstream HTTP.
+
+        When ``schedule_refresh`` is True and any participating/enabled station is stale or
+        missing, schedules a single-flight background refresh task on the running event loop.
+        """
+        cached, _ = self.snapshot_cache.all()
+        scheduled = False
+        if schedule_refresh:
+            scheduled = self.maybe_schedule_background_refresh(session=session)
+            if not scheduled and specs:
+                now = self._current_time()
+                needs_probe = False
+                for spec in specs:
+                    if not spec.enabled:
+                        continue
+                    snap = cached.get(spec.id)
+                    if snap is None or not snap.checked_at:
+                        needs_probe = True
+                        break
+                    try:
+                        checked = datetime.fromisoformat(snap.checked_at)
+                        if checked.tzinfo is None:
+                            checked = checked.replace(tzinfo=timezone.utc)
+                        ttl = min(float(spec.interval_sec), AWARENESS_SNAPSHOT_FRESHNESS_CAP_SECONDS)
+                        if not (0 <= (now - checked).total_seconds() <= ttl):
+                            needs_probe = True
+                            break
+                    except ValueError:
+                        needs_probe = True
+                        break
+                if needs_probe:
+                    scheduled = self._schedule_background_refresh_now(session=session)
+        return cached, bool(scheduled or self.is_background_refresh_running())
+
+    def _schedule_background_refresh_now(self, *, session: Any = None) -> bool:
+        if self._bg_task is not None and not self._bg_task.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _bg() -> None:
+            try:
+                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
+                await self.refresh_all(force=False, session=session)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
+
+        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
+        self._bg_task = task
+        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
+        return True
+
     def maybe_schedule_background_refresh(self, *, session: Any = None) -> bool:
         """Schedule a non-blocking refresh if any enabled station snapshot is due."""
         stations, _awareness, _token, _legacy = self._effective_stations()
@@ -783,26 +846,7 @@ class QuotaWatchService:
                 break
         if not any_due:
             return False
-        if self._bg_task is not None and not self._bg_task.done():
-            return False
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-
-        async def _bg() -> None:
-            try:
-                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
-                await self.refresh_all(force=False, session=session)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
-
-        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
-        self._bg_task = task
-        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
-        return True
+        return self._schedule_background_refresh_now(session=session)
 
     async def detect(
         self,

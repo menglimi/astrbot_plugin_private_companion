@@ -209,6 +209,9 @@ class StagingWebAPI:
             all_routes += SoulSandboxWebAPI(self.controller).routes()
             all_routes += ContextEditorWebAPI(self.controller).routes()
             all_routes += SoulWebAPI(self.controller).routes()
+            all_routes.sort(
+                key=lambda entry: 0 if entry[0].endswith("/perception-native/dashboard-summary") else 1
+            )
             for route, handler, methods, description in all_routes:
                 wrapped = http_handler(handler)
                 register(route, wrapped, methods, description)

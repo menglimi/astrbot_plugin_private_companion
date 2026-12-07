@@ -175,6 +175,8 @@ class StateWebAPI:
                                         source="state_api",
                                     )
                                     bus.emit_event_nowait("role.state_changed", state_payload)
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

@@ -1410,6 +1410,12 @@
 .perception-board-hint{margin:var(--sp-4) 0 0;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.55}
 .perception-board-hint:before{content:"↳ ";color:var(--t-accent);font-weight:700}
 @media(max-width:900px){.perception-board{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:640px){
+  .perception-board-summary-pills{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;gap:var(--sp-1);max-width:100%;padding-right:var(--sp-3);scroll-padding-inline:var(--sp-3);-webkit-overflow-scrolling:touch;scroll-snap-type:x proximity;box-sizing:border-box}
+  .perception-board-summary-pills::after{content:"";flex:0 0 var(--sp-2)}
+  .perception-board-summary-pills::-webkit-scrollbar{display:none}
+  .perception-summary-pill{flex:none;padding:var(--sp-1) var(--sp-2);scroll-snap-align:start}
+}
 @media(max-width:600px){
   .perception-board-bar{padding:var(--sp-3) var(--sp-4)}
   .perception-board-count{width:100%;justify-content:space-between}
