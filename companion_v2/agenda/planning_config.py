@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.configuration.models import ConfigurationError
 from .annual_calendar import parse_annual_calendar
+from .weekly_schedule import MAX_BYTES as WEEKLY_SCHEDULE_MAX_BYTES, parse_weekly_schedule
 
 
 # The structural freshness ceiling lives here because weather_material imports this
@@ -35,6 +36,7 @@ DEFAULTS = {
     "planning_max_items": 32,
     "planning_prompt": "",
     "planning_annual_calendars": "",
+    "planning_weekly_schedule": "",
     "planning_weather_enabled": False,
     "planning_outfit_prompt_enabled": False,
     "planning_weather_location": "",
@@ -108,6 +110,19 @@ def configured_annual_calendars(value):
         raise ConfigurationError("planning_annual_calendars_invalid", "annual calendar JSON is invalid") from error
 
 
+def configured_weekly_schedule(value):
+    if type(value) is not str:
+        raise ConfigurationError("planning_weekly_schedule_invalid", "provide at most 32 KiB of weekly schedule JSON")
+    try:
+        if len(value.encode("utf-8")) > WEEKLY_SCHEDULE_MAX_BYTES:
+            raise ValueError("weekly schedule JSON exceeds 32 KiB")
+        if not value.strip():
+            return None
+        return parse_weekly_schedule(value)
+    except (TypeError, ValueError, OverflowError, UnicodeError) as error:
+        raise ConfigurationError("planning_weekly_schedule_invalid", "weekly schedule JSON is invalid") from error
+
+
 def validate_settings(values):
     mode = values.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
     if mode not in SCHEDULE_MODES:
@@ -122,6 +137,7 @@ def validate_settings(values):
     if len(values["planning_prompt"]) > 4096:
         raise ConfigurationError("planning_prompt_invalid", "keep planning preferences within 4096 characters")
     configured_annual_calendars(values["planning_annual_calendars"])
+    configured_weekly_schedule(values.get("planning_weekly_schedule", ""))
     location = configured_weather_location(values["planning_weather_location"])
     if values["planning_weather_enabled"] and location is None:
         raise ConfigurationError("planning_weather_location_required", "set the role location before enabling weather")
