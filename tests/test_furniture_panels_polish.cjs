@@ -288,20 +288,24 @@ function createFurnitureAppHarness(initial = {}) {
   };
 }
 
-test("日记与生活工作区：嵌入态紧凑 ~44px 顶栏、4 列 KPI、info 提示条与结构化睡眠卡片，且三份投影同步", () => {
+test("日记与生活工作区：嵌入态紧凑 ~44px 顶栏、4 列 KPI、info 提示条与结构化睡眠卡片，且单一源码直达 bundle", () => {
   const html = read("pages", "日记与生活", "workspace.html");
   const css = read("pages", "日记与生活", "style.css");
   const js = read("pages", "日记与生活", "app.js");
 
-  assert.equal(html.replace('<script src="/api/plugin/page/bridge-sdk.js" defer></script>', '<script src="../../embedded-bridge.js" defer></script>'),
-    read("pages", "陪伴小屋", "workspaces", "life", "index.html"), "workspaces/life/index.html 应与源码同步");
-  assert.equal(css, read("pages", "陪伴小屋", "workspaces", "life", "style.css"), "workspaces/life/style.css 应与源码同步");
-  assert.equal(js, read("pages", "陪伴小屋", "workspaces", "life", "app.js"), "workspaces/life/app.js 应与源码同步");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "life", "app.js")),
+    "不应再保留重复的 workspaces/life/app.js 副本");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "life", "style.css")),
+    "不应再保留重复的 workspaces/life/style.css 副本");
 
   const bundle = read("pages", "陪伴小屋", "workspace-bundles", "life.js");
   assert.match(bundle, /life-toolbar/);
   assert.match(bundle, /sleep-overview/);
   assert.match(bundle, /scope-banner/);
+  assert.ok(bundle.includes(JSON.stringify(css.replace(/\r\n/g, "\n").trim().slice(0, 120)).slice(1, -1)),
+    "workspace-bundles/life.js 应嵌入规范 style.css");
+  assert.ok(bundle.includes(JSON.stringify(js.replace(/\r\n/g, "\n").trim().slice(0, 120)).slice(1, -1)),
+    "workspace-bundles/life.js 应嵌入规范 app.js");
 
   // 紧凑顶栏与嵌入态零巨型留白契约
   assert.match(html, /<header id="life-toolbar" class="life-toolbar">/);

@@ -331,7 +331,20 @@
     ["频控与主题策略", "空间频控", "主题策略", "发帖频控"],
     ["主动检视", "素材与主动检视", "外部素材", "主动素材池"],
     ["事实治理", "事实更正", "钉选事实", "遗忘事实"],
-    ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "注入位置", "触发条件", "reply_policy", "proactive_judge"],
+    ["系统提示词", "提示词预览", "核心回复策略", "上下文预算", "注入位置", "触发条件", "reply_policy", "proactive_judge", "关闭可选提示词"],
+    ["去ai味", "去AI味", "自然表达", "短说说", "不写小作文", "生活说说文风", "说说篇幅节奏", "纯图说说", "睡眠暂停发空间", "防敷衍", "防重复"],
+    ["失效模型替换", "失效模型体检", "一键替换失效模型", "模型体检", "失效模型", "替换失效模型", "多备选模型链"],
+    ["astrbot判断", "AstrBot判断", "AstrBot原生判断", "判断提供商", "laya原生判断"],
+    ["替换策略", "关键词换模", "高价时段", "高价时段替代", "拒答兜底", "模型替换策略"],
+    ["nai后端", "NAI后端", "NAI联动", "场景预设", "生图观测", "生图调用记录", "novelai"],
+    ["群聊降噪", "群消息降噪", "群聊表达去噪"],
+    ["阶段观测", "P50", "响应延迟", "耗时分布", "阶段观测覆盖"],
+    ["回应规则", "拦截判断", "拦截处置", "黑名单管理", "骚扰拦截"],
+    ["放大辅助文字", "记忆搭档提醒", "记住你提醒", "恢复记忆提醒"],
+    ["角色导出", "导入角色", "角色档案迁移", "角色档案导入导出"],
+    ["语音渠道覆盖", "语音分渠道覆盖", "阶梯定价", "按调用轮次计价", "按次计价"],
+    ["b站联动", "B站联动", "B站 AI Bot", "小电视", "bilibili_ai_bot", "livingmemory", "LivingMemory 兼容"],
+    ["节假日调休", "调休分流", "工作日节假日", "日记梦境注入"],
     ["仅带当前感受", "状态注入模式", "私聊状态注入", "主动状态注入", "feeling_only", "reply_state_injection_mode", "proactive_state_injection_mode"],
     ["普通聊天阶段表达建议", "聊天阶段建议", "周期阶段建议", "仅用角色阶段偏好", "关闭额外阶段建议", "reply_cycle_hint_mode", "phase_preference"],
     ["本轮指导", "本轮指导模式", "自定义本轮指导", "关闭内置表达引导", "round_guidance", "guidance_mode", "guidance_prompt"],
@@ -365,7 +378,7 @@
     ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
     ["前台应用摘要", "屏幕上报", "手机画面上报", "screen_upload_enabled", "activity_enabled"],
     ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url"],
-    ["设置层管理", "删除设置层", "配置层级", "空壳层", "幽灵层", "恢复继承", "清除覆盖"],
+    ["设置层管理", "删除设置层", "配置层级", "空壳层清理", "空壳层", "幽灵层", "恢复继承", "清除覆盖", "清除窗口覆盖"],
   ];
 
   /* Precompile synonym map & pinyin for synonym phrases. */
@@ -1292,7 +1305,7 @@
 
   /* Built-in canonical entries covering all 7 previously unindexed UI surfaces:
    *   1. setup-guide (陪伴通用模型、引导步骤、快速配置)
-   *   2. workspaces/host (陪伴通用模型 / 共享启动模型、备用模型、账号映射、群目标、窗口合并)
+   *   2. pages/宿主管理 (陪伴通用模型 / 共享启动模型、备用模型、账号映射、群目标、窗口合并)
    *   3. models-page (all 25 functional tasks + voice TTS + image gen + web search + Laya + pricing)
    *   4. 8 standalone pages (appearance, storage, backup, huawei-health, weather-source, semantic, self-review, behavior)
    *   (5. _conf_schema.json & 6. 4 native extensions come dynamically from /search/catalog;
@@ -1328,7 +1341,7 @@
 
   function builtinSurfaceEntries() {
     const entries = [
-      /* 1. 账号与会话 (workspaces/host) — unified primary entry for 陪伴通用模型 */
+      /* 1. 账号与会话 (pages/宿主管理) — unified primary entry for 陪伴通用模型 */
       {
         group: "host.workspace",
         groupTitle: "账号与会话",
@@ -2175,6 +2188,50 @@
         aliases: ["频控与主题策略", "空间频控", "主题策略", "发帖频控", "空间主题策略", "每日说说上限"],
         location: { next: "manage", tab: "action", root: "#qzoneConfigWorkspace", selector: '[data-wb-field="action_min_interval_minutes"], #qzoneConfigWorkspace' },
       },
+      {
+        group: "qzone.section",
+        groupTitle: "行动",
+        section: "style",
+        sectionTitle: "QQ 空间 · 文风与节律",
+        field: "qzone_natural_style",
+        label: "生活说说文风模式、篇幅节奏、纯图说说与睡眠暂停发空间",
+        help: "在 QQ 空间设置中调节生活说说文风（去 AI 味 / 短说说）、纯图动态与睡眠时段自动暂停发布。",
+        aliases: ["去AI味", "短说说", "不写小作文", "生活说说文风", "说说篇幅节奏", "纯图说说", "睡眠暂停发空间"],
+        location: { next: "manage", tab: "action", root: "#qzoneConfigWorkspace", selector: "#qzoneConfigWorkspace" },
+      },
+      {
+        group: "expression.group",
+        groupTitle: "表达",
+        section: "group",
+        sectionTitle: "群聊降噪与表达",
+        field: "expression_group_denoise",
+        label: "群聊降噪与群聊表达去噪策略",
+        help: "降低群聊高频刷屏与无效噪音触发，保持群内插话克制自然。",
+        aliases: ["群聊降噪", "群消息降噪", "群聊表达去噪", "群聊表达"],
+        location: { next: "manage", tab: "expression", expressionModule: "expression-group", root: "#groupDenoiseWorkspace" },
+      },
+      {
+        group: "decision.tools",
+        groupTitle: "决策",
+        section: "tools",
+        sectionTitle: "工具档位与注入策略",
+        field: "tool_profile_and_journal_inject",
+        label: "工具档位（lean / custom）与日记梦境注入策略",
+        help: "调整群聊与私聊的工具注入档位（lean 精简省流 / custom 自定义）及上下文注入模式。",
+        aliases: ["工具档位", "lean", "精简工具档位", "日记梦境注入", "日记注入模式", "私聊工具档位"],
+        location: { next: "manage", tab: "decision", decisionView: "tempo", root: "#decisionReplyWorkspace" },
+      },
+      {
+        group: "perception.panel",
+        groupTitle: "感知",
+        section: "environment",
+        sectionTitle: "日期与历法",
+        field: "calendar_holiday_makeup",
+        label: "节假日、调休分流与本地时区日期上下文",
+        help: "开启国家/地区节假日与调休判断，自动区分工作日、休息日与角色当前时区。",
+        aliases: ["节假日调休", "调休分流", "法定节假日", "工作日节假日", "节假日设置"],
+        location: { next: "manage", tab: "perception", perceptionTab: "config-environment:perception-detail-calendar", root: "#nativeCalendarWorkspace" },
+      },
       /* 4j. 感知专题单项面板完整直达（确保全部 16 个 perception-detail-* 单项面板 100% 可搜） */
       {
         group: "perception.panel",
@@ -2336,10 +2393,50 @@
       }
     }
 
+    const SYSTEM_PROMPT_EXTRA_ALIASES = {
+      voice_rules: ["语音标签", "pc_tts", "朗读标签规则", "语音格式规则"],
+      voice_drama: ["Drama 3", "FishAudio Drama 3", "表演指令", "方括号语气指令"],
+      voice_s3_pro: ["S3 Pro", "Fish Audio S3 Pro", "S3 Pro 朗读指令", "局部语气标签", "日语语种标记"],
+      voice_indextts: ["IndexTTS2", "IndexTTS", "情绪指令", "情绪描述"],
+      voice_breeze: ["Breeze", "Breeze TTS", "非语言标签", "pc_instr", "表演说明"],
+      background: ["背景总则", "身份边界", "防越权", "背景资料规则"],
+      relationship: ["相处资料规则", "私聊关系说明"],
+      knowledge: ["世界知识规则", "世界观说明"],
+      memory: ["私聊记忆规则", "记忆摘要说明"],
+      reply_style: ["去AI味", "自然表达", "聊天风格", "防敷衍", "防重复", "不写小作文", "对话风格提示词"],
+      reply_time_style: ["时间表达", "隔夜接话", "问候时间规则"],
+      reply_policy: ["核心回复策略", "感知与媒体边界", "表情包理解规则", "状态归属规则"],
+      reply_cycle: ["聊天中的周期阶段表达", "私聊周期提示词", "周期表达建议"],
+      contact_compose: ["单阶段主动联系提示词", "主动开场提示词"],
+      contact_continuity: ["话题承接提示词", "防重复话题"],
+      contact_plan: ["双阶段规划提示词", "主动规划提示词"],
+      contact_write: ["双阶段写作提示词", "主动写作提示词"],
+      contact_image: ["主动消息配图", "主动生图配图规则", "主动发图提示词"],
+      contact_greeting: ["日常问候提示词", "早安晚安提示词"],
+      contact_night_greeting: ["夜间问候提示词", "晚安问候提示词"],
+      proactive_judge: ["主动发送前自检", "去套话", "主动复核提示词", "人格自检"],
+      state_maintenance: ["状态维护总说明", "后台状态维护提示词"],
+      state_expression: ["状态表达偏好说明", "精力饥饿表达"],
+      state_cycle: ["周期阶段表达", "生理期提示词"],
+      state_mood: ["心情描述提示词", "情绪表达提示词"],
+      journal_common: ["日记与梦境共用说明", "手账写作共用提示词"],
+      journal_diary: ["日记写作提示词", "写日记提示词"],
+      journal_dream: ["梦境写作提示词", "写梦境提示词"],
+      journal_derivatives: ["日记与梦境摘要提示词", "手账摘要提示词"],
+    };
     if (Array.isArray(catalog.system_prompts)) {
       for (const prompt of catalog.system_prompts) {
         const key = prompt?.key;
         if (typeof key !== "string" || !/^[a-z][a-z0-9_]*$/.test(key) || !prompt.label) continue;
+        const aliases = [...new Set([
+          key,
+          `system.prompts.${key}`,
+          `系统提示词 ${prompt.label}`,
+          prompt.group,
+          `${prompt.label}提示词`,
+          ...(SYSTEM_PROMPT_EXTRA_ALIASES[key] || []),
+          ...(Array.isArray(prompt.aliases) ? prompt.aliases : []),
+        ].filter(Boolean))];
         entries.push({
           group: "system.prompts",
           groupTitle: "系统提示词",
@@ -2348,7 +2445,7 @@
           field: key,
           label: prompt.label,
           help: prompt.description || "",
-          aliases: [key, `system.prompts.${key}`, `系统提示词 ${prompt.label}`],
+          aliases,
           location: {
             next: "manage", tab: "maintenance", subtab: "system-prompts", root: "#maintenanceWorkspace",
             selector: `[data-maint-view="system-prompts"]:not([hidden]) .maint-prompt-task[data-system-prompt="${key}"]`,
@@ -2498,7 +2595,69 @@
       }
     }
 
+    /* 5. Dynamic bundled extensions & external ecosystem providers (EXTERNAL_PROVIDERS + BUNDLED_EXTENSIONS) */
+    const ECOSYSTEM_PROVIDER_EXTRA_ALIASES = {
+      game: ["游戏棋桌", "共同游玩", "五子棋", "象棋", "海龟汤"],
+      live: ["直播与表演", "Live2D", "VTube Studio", "OBS", "SoulLink", "弹幕"],
+      reality: ["现实触及", "米家", "摄像头", "手机闹钟", "现实设备台"],
+      together: ["一起房间", "共处电话", "一起看", "一起读", "共读"],
+      image: ["生图与相册", "画面工作室", "参考图库", "NAI 生图"],
+      content: ["创作书架", "作品库", "QQ 空间", "原稿", "写小说"],
+      screen: ["屏幕陪伴", "屏幕台", "主动识屏", "截屏"],
+      video_vision: ["基米看得见视频", "观影机", "外部视频扩展"],
+      private_core_legacy: ["旧版陪伴核心", "旧版插件状态"],
+      bilibot: ["B站联动", "B站 AI Bot", "小电视", "bilibili_ai_bot", "B站动态"],
+      memory_companion: ["长期记忆搭档", "我会牢牢记住你", "记忆面板", "LivingMemory 兼容"],
+    };
+    if (Array.isArray(catalog.external_providers)) {
+      for (const prov of catalog.external_providers) {
+        const cap = prov?.capability_id || prov?.id;
+        if (!cap) continue;
+        let location;
+        if (["game", "live", "reality", "together"].includes(cap)) {
+          location = { next: "manage", tab: "all", nativeExtension: { id: cap, field: "", inline: false } };
+        } else if (cap === "image") {
+          location = { next: "manage", tab: "output", outputTab: "visual", root: "#imageControlWorkspace" };
+        } else if (cap === "content") {
+          location = { next: "manage", tab: "output", outputTab: "creation", root: "#contentAuthoringWorkspace" };
+        } else if (cap === "screen") {
+          location = { next: "manage", tab: "perception", perceptionTab: "config-screen:perception-detail-screen", root: "#screenConfigWorkspace" };
+        } else {
+          location = { next: "manage", tab: "all", root: ".all-functions-head" };
+        }
+        entries.push({
+          group: "ecosystem.provider",
+          groupTitle: "拓展与生态联动",
+          section: prov.kind || "provider",
+          sectionTitle: prov.furniture_name || prov.label || cap,
+          field: cap,
+          label: prov.label || cap,
+          help: prov.description || "陪伴生态扩展与外部联动能力",
+          aliases: [...new Set([
+            cap,
+            prov.id,
+            prov.label,
+            prov.furniture_name,
+            ...(ECOSYSTEM_PROVIDER_EXTRA_ALIASES[cap] || []),
+            ...(Array.isArray(prov.aliases) ? prov.aliases : []),
+          ].filter(Boolean))],
+          location,
+        });
+      }
+    }
+
     return entries;
+  }
+
+  let registeredNavRoutes = [];
+  function registerNavRoutes(routes) {
+    if (!Array.isArray(routes)) return;
+    registeredNavRoutes = routes.slice();
+    notifyRegistryChange();
+  }
+
+  function getNavRoutes() {
+    return registeredNavRoutes.slice();
   }
 
   function setCatalog(catalog) {
@@ -2558,6 +2717,8 @@
   const CompanionSearchRegistry = {
     register: registerSource,
     unregister: unregisterSource,
+    registerNavRoutes,
+    getNavRoutes,
     listSources: () => [...registrySources.keys()],
     onChange: onRegistryChange,
     setCatalog,

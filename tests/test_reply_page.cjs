@@ -508,11 +508,17 @@ test('stream delivery mode is editable when model streaming is enabled', async (
   assert.match(harnessed.slots.settings.innerHTML, /边生成边逐条发气泡/);
   assert.match(harnessed.slots.settings.innerHTML, /文字发完后顺手补发/);
   const memberEditor = fs.readFileSync(
-    path.resolve(__dirname, '../pages/陪伴小屋/workspaces/identity/member-editor.js'),
+    path.resolve(__dirname, '../pages/关系与权限/member-editor.js'),
     'utf8',
   );
   assert.match(memberEditor, /边生成边逐条发气泡/);
   assert.match(memberEditor, /文字发完后顺手补发/);
+  const identityBundle = fs.readFileSync(
+    path.resolve(__dirname, '../pages/陪伴小屋/workspace-bundles/identity.js'),
+    'utf8',
+  );
+  assert.match(identityBundle, /边生成边逐条发气泡/);
+  assert.match(identityBundle, /文字发完后顺手补发/);
 });
 
 test('cleanup mode only shows the control used by the selected mode', async () => {

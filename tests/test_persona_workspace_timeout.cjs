@@ -9,7 +9,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const source = fs.readFileSync(path.resolve(__dirname,
-  "../pages/陪伴小屋/workspaces/persona/app.js"), "utf8");
+  "../pages/人物设定工坊/app.js"), "utf8");
 
 test("persona workspace aligns model timeouts above backend deadline and wires /persona/cancel", () => {
   assert.match(source, /const TIMEOUT_BUFFER_MS = 15000;/);

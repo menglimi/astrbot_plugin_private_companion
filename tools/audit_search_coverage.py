@@ -227,6 +227,7 @@ function makeSandbox() {
     requestAnimationFrame: cb => cb(),
     matchMedia: windowObj.matchMedia,
     localStorage: { getItem: () => null, setItem(){}, removeItem(){} },
+    sessionStorage: { getItem: () => null, setItem(){}, removeItem(){} },
     MutationObserver: class { observe() {} disconnect() {} },
     WeakMap,
     WeakSet,
@@ -264,8 +265,10 @@ function makeSandbox() {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
+    "layers-page.js",
     "appearance-page.js",
     "models-page.js",
+    "output-page.js",
     "image-materials-page.js",
     "maintenance-page.js",
     "decision-page.js",
@@ -370,6 +373,11 @@ const staticSourceText = [
   readPage("understanding-page.js"),
   readPage("learning-page.js"),
   readPage("room-editor.js"),
+  readPage("layers-page.js"),
+  readPage("appearance-page.js"),
+  readPage("models-page.js"),
+  readPage("output-page.js"),
+  readPage("image-materials-page.js"),
 ].join("\n");
 
 const allDomIds = extractIds(staticSourceText);
@@ -633,13 +641,54 @@ for (const task of catalog.model_tasks || []) {
   }
 }
 
+/* 3b. Every built-in system prompt slot must be searchable */
+const promptFields = new Set((byGroup.get("system.prompts") || []).map(r => r.entry.field));
+for (const prompt of catalog.system_prompts || []) {
+  if (!promptFields.has(prompt.key)) {
+    errors.push(`Missing system prompt slot in searchable entries: ${prompt.key}`);
+  }
+}
+
+/* 3c. Every bundled/external/ecosystem provider must be searchable */
+const providerFields = new Set((byGroup.get("ecosystem.provider") || []).map(r => r.entry.field));
+for (const prov of catalog.external_providers || []) {
+  const cap = prov.capability_id || prov.id;
+  if (!providerFields.has(cap)) {
+    errors.push(`Missing external/ecosystem provider in searchable entries: ${cap}`);
+  }
+}
+
+/* 3d. Verify declarative module self-registration and NAV_ROUTES single source of truth */
+const registeredSources = win.CompanionSearchRegistry.listSources();
+for (const expectedSource of [
+  "module.layers", "module.models", "module.output", "module.imageMaterials",
+  "module.appearance", "module.maintenance", "module.decision", "module.roleProfileTransfer",
+]) {
+  if (!registeredSources.includes(expectedSource)) {
+    errors.push(`Page module failed to self-register in CompanionSearchRegistry: ${expectedSource}`);
+  }
+}
+if ((win.CompanionSearchRegistry.getNavRoutes?.() || []).length < 60) {
+  errors.push("NAV_ROUTES did not register declaratively into CompanionSearchRegistry");
+}
+
 /* 4. Required UI surface groups must all be present */
 const requiredGroups = [
   "setup.guide",
+  "layers.management",
   "host.workspace",
   "models.task",
   "models.tab",
+  "models.surface",
+  "output.surface",
+  "materials.surface",
   "appearance.page",
+  "appearance.surface",
+  "maintenance.surface",
+  "decision.surface",
+  "role_profile.transfer",
+  "system.prompts",
+  "ecosystem.provider",
   "storage.page",
   "tuning.page",
   "backup.page",
@@ -840,6 +889,33 @@ const probes = [
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
   { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
   { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
+  /* v2 Gate: System prompts, layers, output, decision, QZone style & ecosystem providers */
+  { q: "去AI味", expectAnyField: ["reply_style", "qzone_natural_style"] },
+  { q: "短说说", expectField: "qzone_natural_style" },
+  { q: "删除设置层", expectField: "layers_manage_and_delete" },
+  { q: "空壳层清理", expectField: "layers_purge_ghosts" },
+  { q: "AstrBot判断", expectField: "laya_astrbot_provider_mode" },
+  { q: "高价时段", expectField: "models_replacement_policy" },
+  { q: "NAI后端", expectField: "output_nai_backend" },
+  { q: "场景预设", expectField: "output_scene_presets" },
+  { q: "生图观测", expectField: "output_image_observability" },
+  { q: "参考图库", expectField: "materials_reference_gallery" },
+  { q: "群聊降噪", expectField: "expression_group_denoise" },
+  { q: "P50", expectField: "maintenance_stage_p50_latency" },
+  { q: "回应规则", expectField: "decision_response_rules" },
+  { q: "黑名单管理", expectField: "decision_safety_blacklist" },
+  { q: "记忆搭档提醒", expectField: "appearance_memory_hint" },
+  { q: "游戏棋桌", expectPage: "游戏棋桌" },
+  { q: "直播与表演", expectPage: "直播与表演" },
+  { q: "语音标签规则", expectField: "voice_rules" },
+  { q: "Drama 3", expectField: "voice_drama" },
+  { q: "S3 Pro", expectField: "voice_s3_pro" },
+  { q: "IndexTTS2", expectField: "voice_indextts" },
+  { q: "Breeze", expectField: "voice_breeze" },
+  { q: "自然表达", expectField: "reply_style" },
+  { q: "日记写作提示词", expectField: "journal_diary" },
+  { q: "梦境写作提示词", expectField: "journal_dream" },
+  { q: "B站联动", expectField: "bilibot" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);
@@ -898,6 +974,9 @@ const summary = {
   performance_tuning_count: (catalog.performance_tuning || []).length,
   native_extension_fields: (catalog.native_extensions || []).reduce((acc, e) => acc + (e.items || []).length, 0),
   model_tasks_count: taskFields.size,
+  system_prompts_count: promptFields.size,
+  external_providers_count: providerFields.size,
+  registered_module_sources: registeredSources.length,
   learning_subtabs_count: learningSubtabs.size,
   errors,
 };
@@ -977,6 +1056,36 @@ def run_audit() -> dict[str, Any]:
     if missing_tasks:
         errors.append(f"Model tasks in models-page.js missing from search catalog: {missing_tasks}")
 
+    # 3b. Verify ALL system_prompts/catalog.py ENTRIES are exported
+    from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+
+    expected_prompt_keys = {entry.key for entry in SYSTEM_PROMPT_ENTRIES}
+    actual_prompt_keys = {item["key"] for item in catalog.get("system_prompts", [])}
+    missing_prompts = sorted(expected_prompt_keys - actual_prompt_keys)
+    if missing_prompts:
+        errors.append(f"System prompts missing from search catalog: {missing_prompts}")
+
+    # 3c. Verify FieldRegistry & EXTERNAL_PROVIDERS/BUNDLED_EXTENSIONS export
+    field_reg = catalog.get("field_registry") or {}
+    if int(field_reg.get("group_count", 0)) < 30 or int(field_reg.get("field_count", 0)) < 800:
+        errors.append(
+            f"Backend FieldRegistry export looks incomplete: groups={field_reg.get('group_count')}, "
+            f"fields={field_reg.get('field_count')}"
+        )
+    from astrbot_host.integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+
+    expected_provider_caps = {
+        str(item.get("capability_id") or item.get("extension_id") or item.get("plugin_id") or "")
+        for item in (*BUNDLED_EXTENSIONS, *EXTERNAL_PROVIDERS)
+    }
+    actual_provider_caps = {
+        str(item.get("capability_id") or item.get("id") or "")
+        for item in catalog.get("external_providers", [])
+    }
+    missing_providers = sorted(c for c in (expected_provider_caps - actual_provider_caps) if c)
+    if missing_providers:
+        errors.append(f"Bundled/external providers missing from search catalog: {missing_providers}")
+
     # 4. Run Node end-to-end search registry + fuzzy recall verification
     with tempfile.TemporaryDirectory(prefix="search_audit_") as tmp_dir:
         script_path = Path(tmp_dir) / "audit_search_coverage.cjs"
@@ -1003,11 +1112,16 @@ def run_audit() -> dict[str, Any]:
 
     return {
         "ok": len(errors) == 0,
+        "catalog_version": catalog.get("version"),
         "conf_schema_visible_count": len(expected_conf_paths),
         "native_extension_counts": {
             ext_id: len(actual_exts[ext_id]["items"]) for ext_id in expected_exts if ext_id in actual_exts
         },
         "models_page_task_count": len(models_page_kinds),
+        "system_prompts_count": len(actual_prompt_keys),
+        "field_registry_groups": int(field_reg.get("group_count", 0)),
+        "field_registry_fields": int(field_reg.get("field_count", 0)),
+        "external_providers_count": len(actual_provider_caps),
         "index_html_search_registrants": registrants,
         "frontend": node_summary,
         "errors": errors,

@@ -41,15 +41,24 @@ def strip_comments(source: str) -> str:
     return re.sub(r"(?m)^\s*//.*$", "", source)
 
 
-def page_sources():
-    """页面自有的脚本与静态 HTML，**含 workspaces/ 子目录**，排除构建产物。
+WORKSPACE_SOURCE_DIRS = (
+    ROOT / "pages" / "宿主管理",
+    ROOT / "pages" / "日记与生活",
+    ROOT / "pages" / "关系与记忆",
+    ROOT / "pages" / "关系与权限",
+    ROOT / "pages" / "人物设定工坊",
+    ROOT / "pages" / "新的她",
+)
 
-    子目录不能漏：四个宿主工作区（host / identity / life / relationships）
-    各有自己的 app.js，它们的 class 也是真实渲染。漏掉会让工具把在用的规则
-    报成死的。
+
+def page_sources():
+    """页面自有的脚本与静态 HTML，含六个规范工作区源码目录，排除构建产物。
+
+    六个工作区（host / identity / life / relationships / persona / designer）
+    各自保留在 pages/<中文名>/ 下作为单一真相源，不再在 workspaces/ 中复制副本。
     """
     for path in PAGE.rglob("*.js"):
-        if "assets" in path.parts or "preview" in path.name or "node_modules" in path.parts:
+        if "assets" in path.parts or "workspace-bundles" in path.parts or "preview" in path.name or "node_modules" in path.parts:
             continue
         yield path
     for path in PAGE.rglob("*.html"):
@@ -57,6 +66,12 @@ def page_sources():
             "shell-preview.html", "theme-preview.html", "v2-surface-preview.html"}:
             continue
         yield path
+    for directory in WORKSPACE_SOURCE_DIRS:
+        if not directory.is_dir():
+            continue
+        for pattern in ("*.js", "*.html"):
+            for path in directory.glob(pattern):
+                yield path
 
 
 def rendered_classes() -> set[str]:

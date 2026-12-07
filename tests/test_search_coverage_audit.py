@@ -42,13 +42,16 @@ class SearchCatalogUnitTests(unittest.TestCase):
             }
         )
         catalog = build_search_catalog(fake_controller)
-        self.assertEqual(catalog["version"], 1)
-        self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
+        self.assertEqual(catalog["version"], 2)
+        self.assertGreaterEqual(len(catalog["model_tasks"]), 26)
         self.assertEqual(
             catalog["system_prompts"],
             [{"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
              for entry in SYSTEM_PROMPT_ENTRIES],
         )
+        self.assertGreaterEqual(catalog["field_registry"]["group_count"], 30)
+        self.assertGreaterEqual(catalog["field_registry"]["field_count"], 800)
+        self.assertGreaterEqual(len(catalog["external_providers"]), 10)
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
         self.assertEqual(len(by_path), len(catalog["plugin_config"]))
         self.assertNotIn("performance.enabled", by_path)
@@ -87,15 +90,22 @@ class SearchCatalogUnitTests(unittest.TestCase):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
+        self.assertEqual(result["catalog_version"], 2)
         self.assertEqual(result["conf_schema_visible_count"], len(build_search_catalog()["plugin_config"]))
-        self.assertGreaterEqual(result["models_page_task_count"], 25)
+        self.assertGreaterEqual(result["models_page_task_count"], 26)
+        self.assertEqual(result["system_prompts_count"], len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(result["field_registry_groups"], 30)
+        self.assertGreaterEqual(result["field_registry_fields"], 800)
+        self.assertGreaterEqual(result["external_providers_count"], 10)
         self.assertEqual(result["frontend"]["native_extension_fields"], 281)
+        self.assertEqual(result["frontend"]["system_prompts_count"], len(SYSTEM_PROMPT_ENTRIES))
+        self.assertGreaterEqual(result["frontend"]["registered_module_sources"], 9)
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 70)
         self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
         self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
-        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 5)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 8)
 
     def test_group_debounce_schema_keys_preserved_and_searchable(self):
         schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
@@ -128,7 +138,17 @@ class SearchCatalogUnitTests(unittest.TestCase):
     def test_index_html_search_script_order_gate_catches_premature_registration(self):
         errors, registrants = verify_index_html_search_script_order()
         self.assertEqual(errors, [])
-        self.assertGreaterEqual(len(registrants), 5)
+        for expected in (
+            "appearance-page.js",
+            "decision-page.js",
+            "image-materials-page.js",
+            "layers-page.js",
+            "maintenance-page.js",
+            "models-page.js",
+            "output-page.js",
+            "role-profile-transfer.js",
+        ):
+            self.assertIn(expected, registrants)
         with TemporaryDirectory(prefix="script-order-") as tmp:
             page_dir = Path(tmp)
             (page_dir / "search-engine.js").write_text("window.CompanionSearchRegistry = {};", encoding="utf-8")
@@ -179,14 +199,17 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         ok = await self._request()
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
-        self.assertEqual(data["version"], 1)
+        self.assertEqual(data["version"], 2)
         self.assertCountEqual(
             [item["path"] for item in data["plugin_config"]],
             [item["path"] for item in build_search_catalog(self.controller)["plugin_config"]],
         )
         self.assertEqual(len(data["native_extensions"]), 4)
-        self.assertGreaterEqual(len(data["model_tasks"]), 25)
+        self.assertGreaterEqual(len(data["model_tasks"]), 26)
+        self.assertEqual(len(data["system_prompts"]), len(SYSTEM_PROMPT_ENTRIES))
         self.assertIn("reply_policy", {entry["key"] for entry in data["system_prompts"]})
+        self.assertGreaterEqual(data["field_registry"]["field_count"], 800)
+        self.assertGreaterEqual(len(data["external_providers"]), 10)
 
 
 class FallbackProviderSaveTests(unittest.IsolatedAsyncioTestCase):
