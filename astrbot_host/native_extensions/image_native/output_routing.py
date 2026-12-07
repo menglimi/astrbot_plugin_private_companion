@@ -1259,6 +1259,40 @@ class OnlineImageBackend:
                 continue
 
 
+def _flatten_characters_for_fallback(prompt: str, characters) -> str:
+    """Merge NAI multi-character slot descriptions into the base prompt for non-NAI backends."""
+    base = prompt.strip() if isinstance(prompt, str) else ""
+    if not isinstance(characters, (list, tuple)) or not characters:
+        return prompt if isinstance(prompt, str) else ""
+    segments: list[str] = []
+    for entry in characters:
+        if not isinstance(entry, dict):
+            continue
+        raw_desc = entry.get("prompt")
+        if not isinstance(raw_desc, str):
+            continue
+        desc = raw_desc.strip()
+        if not desc:
+            continue
+        raw_x = entry.get("x", 0.5)
+        if type(raw_x) in (int, float) and math.isfinite(float(raw_x)):
+            pos_x = float(raw_x)
+        else:
+            pos_x = 0.5
+        lowered = desc.casefold()
+        if pos_x < 0.38 and "on the left" not in lowered:
+            desc = f"{desc}, on the left"
+        elif pos_x > 0.62 and "on the right" not in lowered:
+            desc = f"{desc}, on the right"
+        segments.append(desc)
+    if not segments:
+        return prompt if isinstance(prompt, str) else ""
+    joined = "; ".join(segments)
+    if not base:
+        return joined
+    return f"{base.rstrip(' ,，;；.')}; {joined}"
+
+
 class OutputRoutingBackend:
     def __init__(self, settings, directory, *, context=None):
         self.config = json.loads(json.dumps(settings))
@@ -1357,15 +1391,18 @@ class OutputRoutingBackend:
         prompt = invocation.envelope.get("image_prompt", {})
         if prompt:
             invocation = replace(invocation, prompt=prompt["positive"], negative_prompt=prompt["negative"])
-        routed = rejected = request_invalid = rate_limited = False
+        routed = rejected = request_invalid = rate_limited = unsupported_characters = False
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
         arguments = invocation.envelope.get("arguments", {})
-        partitioned = invocation.operation == "generate" and bool(arguments.get("characters"))
+        fallback_characters = (
+            invocation.parameters.get("characters")
+            or (arguments.get("characters")
+                if invocation.operation == "generate" and isinstance(arguments, dict)
+                else None)
+        )
         for backend in self._routes(invocation.operation):
-            if partitioned and not isinstance(backend, NAIImageBackend):
-                continue
             routed = True
             operations = backend.operations
             if invocation.operation not in operations:
@@ -1384,8 +1421,21 @@ class OutputRoutingBackend:
                 dispatched = True
 
             dispatch.read = getattr(before_dispatch, "read", before_dispatch)
+            effective_invocation = invocation
+            if not isinstance(backend, NAIImageBackend) and fallback_characters:
+                flattened_prompt = _flatten_characters_for_fallback(
+                    invocation.prompt, fallback_characters,
+                )
+                stripped_parameters = {
+                    key: value for key, value in invocation.parameters.items() if key != "characters"
+                }
+                effective_invocation = replace(
+                    invocation,
+                    prompt=flattened_prompt,
+                    parameters=stripped_parameters,
+                )
             try:
-                return await backend.execute(invocation, references, dispatch)
+                return await backend.execute(effective_invocation, references, dispatch)
             except Rejected as failure:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
@@ -1407,8 +1457,12 @@ class OutputRoutingBackend:
                 rejected = True
                 continue
             except Exception as exc:
-                if isinstance(exc, NativeImageError) and exc.code == "unsupported_image_characters":
-                    raise
+                if (isinstance(exc, NativeImageError) and not exc.unconfirmed
+                        and exc.code == "unsupported_image_characters"):
+                    diagnostics.append(_diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT))
+                    unsupported_characters = True
+                    rejected = True
+                    continue
                 if getattr(exc, "code", "") in ABORTING_CODES:
                     raise NativeImageError(exc.code, unconfirmed=dispatched, diagnostics=(
                         _diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT),)) from None
@@ -1433,7 +1487,7 @@ class OutputRoutingBackend:
                     pre_fence_local_codes.append(exc.code)
                     if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
                         reason = exc.code
-                        detail = _redact(str(exc.__cause__), _secrets(config, invocation.prompt, invocation.negative_prompt))
+                        detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation.prompt, effective_invocation.negative_prompt))
                 diagnostics.append(_diagnostic(config, 0, reason, _flatten(detail)[:280]))
                 rejected = True
         if request_invalid:
@@ -1443,14 +1497,16 @@ class OutputRoutingBackend:
             raise NativeImageError("backend_rate_limited", diagnostics=diagnostics,
                                    unconfirmed=False)
         if rejected or diagnostics:
+            if unsupported_characters and len(diagnostics) == 1:
+                raise NativeImageError("unsupported_image_characters", diagnostics=diagnostics,
+                                       unconfirmed=False)
             if len(diagnostics) == 1 and len(pre_fence_local_codes) == 1:
                 raise NativeImageError(pre_fence_local_codes[0], diagnostics=diagnostics,
                                        unconfirmed=False)
             raise NativeImageError("native_endpoints_rejected", diagnostics=diagnostics,
                                    unconfirmed=False)
         if not routed:
-            code = "unsupported_image_characters" if partitioned else "native_backend_unconfigured"
-            raise NativeImageError(code, unconfirmed=False)
+            raise NativeImageError("native_backend_unconfigured", unconfirmed=False)
         raise NativeImageError("unsupported_image_operation", unconfirmed=False)
 
     async def recover(self, locator, authorize):

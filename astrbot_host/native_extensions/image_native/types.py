@@ -19,6 +19,46 @@ MAX_REFERENCE_IMAGES = 16
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
 MAX_ARTIFACT_PIXELS = 40_000_000
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
+MAX_NAI_CHARACTERS = 6
+MAX_NAI_CHARACTER_PROMPT_CHARS = 1200
+
+
+def normalize_characters(value: Any, *, allow_tuple: bool = True) -> tuple[dict[str, Any], ...]:
+    """Validate and normalize optional NAI multi-character slot entries."""
+    allowed_containers = (list, tuple) if allow_tuple else (list,)
+    if type(value) not in allowed_containers:
+        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+    if not value:
+        return ()
+    if len(value) > MAX_NAI_CHARACTERS:
+        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+    normalized = []
+    for item in value:
+        if type(item) is not dict:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        if set(item) - {"prompt", "x", "y"} or "prompt" not in item:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        raw_prompt = item["prompt"]
+        if type(raw_prompt) is not str or "\x00" in raw_prompt:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        cleaned_prompt = raw_prompt.strip()
+        if not cleaned_prompt or len(cleaned_prompt) > MAX_NAI_CHARACTER_PROMPT_CHARS:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        coords = {}
+        for axis in ("x", "y"):
+            if axis not in item:
+                coords[axis] = 0.5
+                continue
+            raw_coord = item[axis]
+            if type(raw_coord) not in (int, float):
+                raise NativeImageError("invalid_image_characters", unconfirmed=False)
+            numeric = float(raw_coord)
+            if not math.isfinite(numeric):
+                raise NativeImageError("invalid_image_characters", unconfirmed=False)
+            clamped = round(max(0.0, min(1.0, numeric)), 3)
+            coords[axis] = 0.0 if clamped == 0.0 else clamped
+        normalized.append({"prompt": cleaned_prompt, "x": coords["x"], "y": coords["y"]})
+    return tuple(normalized)
 
 
 def aspect_ratio_dimensions(
@@ -217,7 +257,13 @@ class ImageInvocation:
             raise NativeImageError("invalid_negative_prompt")
         if not isinstance(self.parameters, Mapping):
             raise NativeImageError("invalid_image_parameters")
-        params = json.loads(document(dict(self.parameters)))
+        raw_params = dict(self.parameters)
+        normalized_characters: tuple[dict[str, Any], ...] = ()
+        if "characters" in raw_params:
+            if self.operation != "generate":
+                raise NativeImageError("unsupported_image_parameter")
+            normalized_characters = normalize_characters(raw_params.pop("characters"), allow_tuple=True)
+        params = json.loads(document(raw_params))
         allowed = {"width", "height", "aspect_ratio", "steps", "cfg_scale", "seed", "batch_size",
                    "sampler_name", "scheduler", "denoising_strength"}
         if params.keys() - allowed:
@@ -235,6 +281,8 @@ class ImageInvocation:
                     raise NativeImageError("invalid_image_parameter")
             elif type(value) is not int or value < (-1 if name == "seed" else 1):
                 raise NativeImageError("invalid_image_parameter")
+        if normalized_characters:
+            params["characters"] = normalized_characters
         references = tuple(self.reference_ids)
         if any(not isinstance(value, str) or not value for value in references) or len(set(references)) != len(references):
             raise NativeImageError("invalid_reference_ids")
