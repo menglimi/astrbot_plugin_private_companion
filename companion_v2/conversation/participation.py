@@ -372,7 +372,7 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -406,7 +406,8 @@ class GroupParticipation:
                 "text": text,
             },))[0]
             observation = observe(self.records, owner=owner_key(context), settings=settings,
-                                  items=(item,), at=received_at, current_speaker=speaker_id)
+                                  items=(item,), at=received_at, current_speaker=speaker_id,
+                                  turn_intent_bundle=turn_intent_bundle)
             records = observation["records"]
             if not records:
                 return False

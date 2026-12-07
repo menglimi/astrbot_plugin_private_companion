@@ -89,28 +89,6 @@ _LEADING_NOISE = re.compile(r"^[\s\"'“”‘’「」『』【】\[\]()（）�
 _GANG_OPENER = re.compile(r"^刚(?:刚|才)?")
 _JINTIAN_OPENER = re.compile(r"^今(?:天|日|早|晚|晨)")
 _REPETITIVE_DIARY_OPENERS = ("最近", "此刻", "这会儿", "原来", "其实", "忽然", "突然")
-_ESSAY_CLICHE_PATTERNS = (
-    "真是治愈",
-    "治愈的一天",
-    "生活的温柔",
-    "生活的小确幸",
-    "小确幸",
-    "岁月的静好",
-    "岁月静好",
-    "忙碌之余",
-    "内心感到无比",
-    "这一刻觉得",
-    "记录一下今天",
-    "不得不说",
-    "总的来说",
-    "总之今天",
-    "愿每一个",
-    "或许这就是",
-    "让人倍感",
-    "平淡却充实",
-    "满载而归的一天",
-    "收获满满的一天",
-)
 
 
 @dataclass(frozen=True)
@@ -648,8 +626,6 @@ def looks_like_ai_diary_essay(text: str, *, cadence: CadenceGuidance | None = No
     paragraphs = [line.strip() for line in raw.splitlines() if line.strip()]
     if len(paragraphs) >= 3:
         reasons.append("multi_paragraph")
-    if any(pattern in raw for pattern in _ESSAY_CLICHE_PATTERNS):
-        reasons.append("essay_cliche")
     head = _leading_text(raw)
     if cadence is not None and cadence.banned_openers:
         if any(head.startswith(opener) for opener in cadence.banned_openers):

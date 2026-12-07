@@ -61,50 +61,41 @@ NON_VISUAL_PROACTIVE_PURPOSES = frozenset({"reminder", "appointment", "balance"}
 # ---------------------------------------------------------------------------
 
 _TEXT_ONLY_RE = re.compile(
-    r"(?:^|[。！？!?，,；;\n])\s*(?:请|麻烦|这次|这回|本轮|现在|接下来)?\s*(?:"
+    r"(?:^|[。！？!?，,；;\n])\s*(?:请|这次)?\s*(?:"
     r"(?:只(?:用|要|发|回)?|仅(?:用|要)?|纯)\s*(?:文字|文本)"
-    r"|(?:不要|别|不用|不必|不需要|取消|停止).{0,8}(?:语音|音频|朗读|tts|表情包|发表情|配图|画图|生图)"
-    r"|(?:text\s*only|no\s+(?:voice|audio|sticker|meme|image)|(?:don't|do not)\s+(?:speak|read aloud|send\s+(?:voice|sticker|meme|image)))\b)",
+    r"|(?:不要|别|不用)\s*(?:发|用)?(?:语音|音频|tts)"
+    r"|\btext\s*only\b)",
     re.IGNORECASE,
 )
 
 _NEGATED_VOICE_RE = re.compile(
-    r"(?:不要|别|不用|不必|不需要|取消|停止).{0,10}(?:用|发|回|说|念|读|唱|哼|来)?\s*(?:语音|音频|朗读|tts|唱|哼)"
-    r"|\b(?:don't|do not|no|never|stop)\s+(?:use\s+|send\s+|reply\s+with\s+)?(?:voice|audio|tts|sing|speak|read aloud)\b",
+    r"(?:不要|别|不用).{0,6}(?:语音|音频|tts|唱歌)"
+    r"|\b(?:don't|do not|no)\s+(?:use\s+|send\s+)?(?:voice|audio|tts|sing)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_VOICE_REQUEST_RE = re.compile(
-    r"(?:(?:发|来|给|回|说|念|读|讲)(?:我)?(?:一?(?:条|段|句|个|声))?语音"
-    r"|(?:用|以)?语音(?:回|回复|回答|说|讲|念|读|聊|告诉我|发|播报)"
-    r"|(?:说|念|读|讲)给我听"
-    r"|(?:想听|听听|听一下|给我听).{0,6}(?:你的)?声音"
-    r"|(?:给我|为我|帮我|请|麻烦|能不能|可以|想听你).{0,8}(?:唱歌|唱一[首段句]|唱个|唱一下|哼一[段句首]|唱给我听)"
-    r"|^(?:请|麻烦|可以|能不能)?\s*(?:给我)?(?:唱歌|唱一[首段句]|唱个|哼一[段句首])"
-    r"|(?:唱|哼)[^，。！？\n]{0,12}给我听"
-    r"|\b(?:please\s+|can you\s+|could you\s+|would you\s+)?(?:send|reply\s+with|use|give\s+me)\s+(?:a\s+)?(?:voice(?:\s+(?:message|note|reply))?|audio\s+reply)\b"
-    r"|\b(?:read|say|speak)\s+(?:it|this|that)?\s*(?:aloud|out\s+loud|to\s+me)\b"
-    r"|\b(?:please\s+|can you\s+|could you\s+|would you\s+)?sing\s+(?:me\b|for me\b|a song\b)"
-    r"|(?:音声で|声で)(?:返事|返信|話して|読んで|言って))",
+    r"(?:发|来|给|用).{0,4}语音"
+    r"|唱一?[首段]歌"
+    r"|\b(?:send|reply\s+with)\s+(?:a\s+)?voice\s+(?:message|note|reply)\b",
     re.IGNORECASE,
 )
 
 _NEGATED_STICKER_RE = re.compile(
-    r"(?:不要|别|不用|不必|不需要).{0,8}(?:表情包|表情|梗图|斗图|贴纸|sticker|meme)"
-    r"|\b(?:no|don't|do not)\s+(?:send\s+)?(?:stickers?|memes?|emojis?)\b",
+    r"(?:不要|别|不用).{0,6}(?:表情包|贴纸|sticker|meme)"
+    r"|\b(?:no|don't|do not)\s+(?:send\s+)?(?:stickers?|memes?)\b",
     re.IGNORECASE,
 )
 
 _EXPLICIT_STICKER_REQUEST_RE = re.compile(
-    r"(?:(?:发|来|给|配|回)(?:我)?(?:一?(?:张|个|套|波))?(?:表情包|梗图|斗图|贴纸)"
-    r"|来斗图|斗个图|斗图吗"
-    r"|\b(?:send|give\s+me|drop|reply\s+with)\s+(?:a\s+)?(?:sticker|meme|reaction\s+image)\b)",
+    r"(?:发|来|给).{0,4}(?:表情包|斗图|贴纸)"
+    r"|\b(?:send|drop)\s+(?:a\s+)?(?:sticker|meme)\b",
     re.IGNORECASE,
 )
 
 _NEGATED_IMAGE_RE = re.compile(
-    r"(?:不要|别|不用|不必|不需要).{0,8}(?:画图|生图|配图|画画|生成图|发图|画一张)"
-    r"|\b(?:no|don't|do not)\s+(?:draw|generate|paint|send)\s+(?:an?\s+)?(?:image|picture|photo)\b",
+    r"(?:不要|别|不用).{0,6}(?:画图|生图|配图)"
+    r"|\b(?:no|don't|do not)\s+(?:draw|generate)\s+(?:an?\s+)?(?:image|picture)\b",
     re.IGNORECASE,
 )
 
@@ -146,38 +137,25 @@ _STACK_TRACE_RE = re.compile(
 )
 
 _TECH_STRONG_RE = re.compile(
-    r"(?:排查一下|帮我排查|怎么排查|报错了|报错信息|错误日志|崩溃日志|日志如下|看下日志|看看日志"
-    r"|修复\s*bug|修个\s*bug|修bug|定位问题|定位一下|依赖冲突|编译失败|构建失败|部署失败"
-    r"|内存泄漏|死锁|端口冲突|端口被占用|接口报错|接口返回\s*[45]\d{2}|服务挂了|服务崩了"
-    r"|堆栈信息|调用栈|\bstack\s*trace\b|\bsegfault\b|\bmerge\s*conflict\b|\bdocker\s*compose\b"
-    r"|\bnginx\s*配置|\bsql\s*报错|数据库报错|连接超时\s*error|\boom\b)",
+    r"(?:报错信息|错误日志|崩溃日志|堆栈信息|\bstack\s*trace\b|\bsegfault\b|\bmerge\s*conflict\b|\boom\b)",
     re.IGNORECASE,
 )
 
 _TECH_TOKEN_RE = re.compile(
-    r"\b(?:python|javascript|typescript|golang|rust|java|cpp|docker|dockerfile|kubernetes|k8s|"
-    r"nginx|redis|postgres|postgresql|sqlite|mysql|mongodb|webpack|vite|pytest|unittest|"
-    r"git|rebase|systemd|uvicorn|gunicorn|fastapi|flask|django|asyncio|coroutine|yaml|json|"
-    r"regex|api|sdk|cli|ssh|ssl|tls|cors|jwt|oauth|http|tcp|udp|dns|proxy|oom|cpu|gpu|cuda|"
-    r"venv|conda|pip|npm|node|linux|ubuntu|powershell|bash|shell|webhook|websocket|grpc)\b",
+    r"\b(?:python|typescript|rust|docker|compose|k8s|nginx|redis|postgres|sqlite|pytest|git|asyncio|fastapi|http|tcp|ssh|ssl|jwt|oom|cuda|api|endpoint|404|500|502|503|504)\b",
     re.IGNORECASE,
 )
 
 _TECH_PROBLEM_RE = re.compile(
-    r"(?:报错|失败|异常|崩溃|卡死|连不上|不通|拒绝连接|权限不足|超时|怎么解决|怎么修|如何修复|"
-    r"怎么配置|为什么会|不生效|冲突|泄漏|迁移|排查|调试"
-    r"|\b(?:debug|debugging|bug|bugs|error|errors|fail|failed|failure|crash|crashed|issue|fix|fixed)\b)",
+    r"(?:报错|崩溃|死锁|\b(?:debug|error|exception|crash|failed)\b)",
     re.IGNORECASE,
 )
 
+# Offline-only fallback when Laya turn_posture is unavailable; acute self-harm is
+# always enforced unconditionally by ``has_hard_crisis_signal`` (A-class safety).
 _SERIOUS_CONFLICT_RE = re.compile(
-    r"(?:我们谈谈|好好谈谈|严肃点|严肃一点|别开玩笑|认真说|认真一点|正经点"
-    r"|我很生气|气死我了|你太过分了|别敷衍我|不要敷衍|别拿表情包敷衍|别发狗头"
-    r"|吵架|冷战|分手|拉黑|删好友|失望透顶|彻底失望|受够了|不想再吵|郑重道歉|对不起我错了"
-    r"|去世|过世|葬礼|丧事|守灵|逝世|离世|住院了|住进医院|抢救|进\s*icu|重症监护|确诊(?:癌症|肿瘤|重病)|做手术|出车祸"
-    r"|抑郁症|重度抑郁|不想活|想死|自杀|割腕|轻生|绝望了|彻底崩溃|崩溃大哭"
-    r"|\b(?:we need to talk|be serious|stop joking|i(?:'m| am)\s+furious|passed away|funeral|"
-    r"hospitalized|in the icu|break up|severely depressed|suicide|kill myself)\b)",
+    r"(?:我们.{0,2}谈谈|很生气|抢救|葬礼"
+    r"|\b(?:we need to talk|be serious|passed away|funeral)\b)",
     re.IGNORECASE,
 )
 
@@ -324,17 +302,34 @@ def is_text_only_request(text: Any, *, turn_intent_bundle: Any = None) -> bool:
     return bool(_TEXT_ONLY_RE.search(prose))
 
 
-def is_explicit_voice_request(text: Any, *, policy=None, primary_mention: bool = False) -> bool:
+def is_explicit_voice_request(
+    text: Any,
+    *,
+    policy=None,
+    primary_mention: bool = False,
+    turn_intent_bundle: Any = None,
+) -> bool:
     """Return True when the user explicitly asks for voice or singing.
 
     Explicit user voice requests MUST NEVER be blocked by heuristic or semantic gates.
+    When Laya ``media_request`` is present in ``turn_intent_bundle``, trust it
+    authoritatively instead of running regexes.
     """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        if bundle.media_request == "text_only":
+            return False
+        if bundle.media_request in {"voice", "voice_sing"}:
+            return True
+        if bundle.has_head("voice_lang") and bundle.voice_lang != "auto":
+            return True
+        return bool(primary_mention)
     if not isinstance(text, str) or not text.strip():
         return bool(primary_mention)
     prose = _strip_code_for_intent(text).strip()
     if not prose:
         return False
-    if is_text_only_request(prose) or _NEGATED_VOICE_RE.search(prose):
+    if is_text_only_request(prose, turn_intent_bundle=bundle) or _NEGATED_VOICE_RE.search(prose):
         return False
     if primary_mention:
         return True
@@ -343,7 +338,7 @@ def is_explicit_voice_request(text: Any, *, policy=None, primary_mention: bool =
     try:
         from companion_v2.conversation.voice_reply import requested_voice_language
 
-        if requested_voice_language(prose):
+        if requested_voice_language(prose, turn_intent_bundle=bundle):
             return True
     except Exception:
         pass
@@ -355,11 +350,23 @@ def is_explicit_voice_request(text: Any, *, policy=None, primary_mention: bool =
     return False
 
 
-def is_explicit_sticker_request(text: Any) -> bool:
+def is_explicit_sticker_request(text: Any, *, turn_intent_bundle: Any = None) -> bool:
+    """Return True when the user explicitly requests a sticker/meme in this turn."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        if bundle.has_head("media_request") and bundle.media_request == "text_only":
+            return False
+        if bundle.has_head("sticker_pref_signal"):
+            if bundle.sticker_pref_signal == "opt_out":
+                return False
+            if bundle.sticker_pref_signal == "explicit_request":
+                return True
+        if bundle.has_head("media_request"):
+            return bundle.media_request == "sticker"
     if not isinstance(text, str) or not text.strip():
         return False
     prose = _strip_code_for_intent(text).strip()
-    if not prose or _NEGATED_STICKER_RE.search(prose) or is_text_only_request(prose):
+    if not prose or _NEGATED_STICKER_RE.search(prose) or is_text_only_request(prose, turn_intent_bundle=bundle):
         return False
     return bool(_EXPLICIT_STICKER_REQUEST_RE.search(prose))
 
@@ -551,7 +558,12 @@ def evaluate_voice_turn_gate(
     if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
 
-    if is_explicit_voice_request(user_text, policy=policy, primary_mention=primary_mention):
+    if is_explicit_voice_request(
+        user_text,
+        policy=policy,
+        primary_mention=primary_mention,
+        turn_intent_bundle=active_bundle,
+    ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
 
     signals = extract_laya_signals(laya_decision) if resolved_engine != "rules_only" else {}
@@ -633,7 +645,12 @@ def evaluate_voice_delivery_gate(
         return GateDecision(True, "singing_override", "explicit_override", resolved_engine, elapsed_ms=elapsed())
     if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
-    if is_explicit_voice_request(user_text, policy=policy, primary_mention=primary_mention):
+    if is_explicit_voice_request(
+        user_text,
+        policy=policy,
+        primary_mention=primary_mention,
+        turn_intent_bundle=active_bundle,
+    ):
         return GateDecision(True, "explicit_voice_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
 
     signals = extract_laya_signals(laya_decision) if resolved_engine != "rules_only" else {}
@@ -710,7 +727,7 @@ def evaluate_sticker_turn_gate(
     elapsed = lambda: round((perf_counter() - started) * 1000)
     active_bundle = turn_intent_bundle if resolved_engine != "rules_only" else None
 
-    if explicit_request or is_explicit_sticker_request(user_text):
+    if explicit_request or is_explicit_sticker_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
     if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())
@@ -1032,7 +1049,7 @@ async def evaluate_sticker_gate(
 
     if diagnostic:
         return GateDecision(True, "diagnostic_bypass", "explicit_override", resolved_engine, elapsed_ms=elapsed())
-    if explicit_request or is_explicit_sticker_request(user_text):
+    if explicit_request or is_explicit_sticker_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(True, "explicit_sticker_request", "explicit_override", resolved_engine, elapsed_ms=elapsed())
     if is_text_only_request(user_text, turn_intent_bundle=active_bundle):
         return GateDecision(False, "user_text_only_request", "tier1_rule", resolved_engine, elapsed_ms=elapsed())

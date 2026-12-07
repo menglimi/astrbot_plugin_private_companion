@@ -227,7 +227,7 @@ class GroupReplyAdmission:
             return "interest"
         if participation["enable_group_interjection"]:
             from .group_interjection import openings
-            signals = openings(compact)
+            signals = openings(compact, turn_intent_bundle=turn_intent_bundle)
             # Broad open_question cues cannot reopen disabled/below-threshold
             # public questions through the independent interjection switch.
             if "refusal" not in signals and "joke_reaction" in signals:

@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest
 from .group_timing import strip_address_markers, clean_group_text, repeat_signature
 
@@ -62,26 +63,13 @@ MOOD_VERSION = "group_mood.v2"
 MOOD_LABELS = ("tease", "banter", "serious", "tension", "confession", "dead_silence")
 MOOD_LABELS_ZH = {"tease": "调侃", "banter": "互怼", "serious": "严肃",
                   "tension": "火药味", "confession": "告白", "dead_silence": "冷场"}
-MOOD_SIGNALS = (
-    (r"哈哈+|呵呵+|嘿嘿+|笑死|没绷住|绷不住|好笑|好乐|乐了|2333+|www+|xswl+", "tease", 1.6),
-    (r"滑稽|阴阳|玩梗|整活|搞事|皮一下|开玩笑的|我开个玩笑", "tease", 1.4),
-    (r"你不行|菜鸡|就这|拉胯|太菜|你这不行", "banter", 1.8),
-    (r"？？？+", "banter", 0.6),
-    (r"说正事|认真讲|说真的|认真的|严肃点|不是玩笑|不开玩笑|别闹了|谈正事", "serious", 2.4),
-    (r"你什么意思|你再说一遍|别太过分|太过分了|有病吧|闭嘴|别吵|吵什么|急了", "tension", 2.6),
-    (r"想打架|单挑|开喷|人身攻击|侮辱", "tension", 2.8),
-    (r"我喜欢你|喜欢你|表白|在一起吧|好喜欢|心动|暗恋", "confession", 2.6),
-    (r"想要你|想你了|舍不得|抱抱你|贴贴", "confession", 1.4),
-)
 MOOD_HALF_LIVES = {"tease": 1500.0, "banter": 1800.0, "serious": 900.0,
                    "tension": 7200.0, "confession": 2400.0, "dead_silence": 3600.0}
 TENSION_WEIGHTS = {"tension": 1.0, "banter": 0.45, "tease": 0.18,
                    "confession": 0.12, "serious": 0.1, "dead_silence": 0.0}
-SPARK_PATTERNS = (r"修罗场", r"血流成河", r"没绷住", r"笑死", r"经典", r"名场面", r"这波",
-                  r"绷不住了", r"这谁顶得住", r"救命", r"好活", r"逆天", r"公开处刑", r"社死")
-OBJECTION_PATTERNS = (r"别拿我开玩笑", r"不要开我玩笑", r"别开这种玩笑", r"这不是玩笑",
-                      r"我不是在开玩笑", r"一点都不好笑", r"不好笑", r"过分了",
-                      r"玩笑适可而止", r"别再这样了", r"我真的生气了", r"生气了", r"别闹了")
+# Structural burst / minimal offline signals only; semantic mood & objection
+# classification is driven by Laya TurnIntentBundle (group_mood / turn_posture).
+_EXPLICIT_JOKE_BOUNDARY_RE = re.compile(r"(?:别|不要)再?拿我开玩笑|别开这种玩笑")
 # V1's mood-to-exaggeration base, without the private expression band: a group
 # turn has no private relationship band, so V1's neutral band modifier applies.
 STRENGTH_BASE = {"tease": 72.0, "banter": 66.0, "confession": 38.0,
@@ -89,6 +77,39 @@ STRENGTH_BASE = {"tease": 72.0, "banter": 66.0, "confession": 38.0,
 STRENGTH_TENSION_DAMPEN = 0.5 * 0.3
 STRENGTH_BANDS = ((60.0, "playful_high", "偏玩闹"), (35.0, "playful_moderate", "略玩闹"),
                   (12.0, "reserved", "克制"), (0.0, "minimal", "最低"))
+
+
+def _bundle_mood_deltas(turn_intent_bundle) -> tuple[tuple[str, float], ...]:
+    """Translate existing Laya group_mood / turn_posture heads into mood score deltas."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is None or not bundle.is_laya_bundle:
+        return ()
+    deltas: list[tuple[str, float]] = []
+    mood = bundle.group_mood if bundle.has_head("group_mood") else None
+    posture = bundle.turn_posture if bundle.has_head("turn_posture") else None
+    if mood == "heated" or posture == "hostile":
+        deltas.append(("tension", 2.8))
+    elif mood == "playful_tease" or posture == "playful":
+        deltas.append(("tease", 2.2))
+    elif posture == "serious":
+        deltas.append(("serious", 2.4))
+    return tuple(deltas)
+
+
+def _bundle_is_objection(turn_intent_bundle) -> bool | None:
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is None or not bundle.is_laya_bundle:
+        return None
+    mood = bundle.group_mood if bundle.has_head("group_mood") else None
+    posture = bundle.turn_posture if bundle.has_head("turn_posture") else None
+    tone = bundle.turn_tone if bundle.has_head("turn_tone") else None
+    if mood is None and posture is None:
+        return None
+    return bool(
+        posture == "hostile"
+        or mood == "heated"
+        or (posture == "serious" and tone == "upset")
+    )
 
 
 def parse_moment(value):
@@ -258,14 +279,18 @@ class GroupPresenceStore:
 
 # -- mood -----------------------------------------------------------------
 
-def fold_mood(existing, items, at):
-    """Fold the visible window into the stored group mood, V1's decay included."""
+def fold_mood(existing, items, at, *, turn_intent_bundle=None):
+    """Fold the visible window into the stored group mood using Laya bundle signals."""
     prior = project_mood(existing, at)
     scores = {label: _low((prior.get("mood_scores") or {}).get(label)) for label in MOOD_LABELS}
     processed = [str(key) for key in (prior.get("processed_keys") or ())][-MAX_PROCESSED_KEYS:]
     seen, count = set(processed), 0
     burst = {label: 0.0 for label in MOOD_LABELS}
-    for item in items:
+    last_member_index = max(
+        (idx for idx, entry in enumerate(items) if entry.get("kind") == "member"),
+        default=-1,
+    )
+    for idx, item in enumerate(items):
         if item.get("kind") != "member":
             continue  # the group's atmosphere is read from members, never from the role's own wording
         text = clean_group_text(item.get("text"))
@@ -277,11 +302,11 @@ def fold_mood(existing, items, at):
         seen.add(key)
         processed.append(key)
         count += 1
-        lowered = text.lower()
-        for pattern, mood, weight in MOOD_SIGNALS:
-            matches = len(re.findall(pattern, lowered))
-            if matches:
-                burst[mood] = min(100.0, burst[mood] + weight * min(3, matches))
+        item_bundle = item.get("turn_intent_bundle")
+        if item_bundle is None and idx == last_member_index:
+            item_bundle = turn_intent_bundle
+        for mood, weight in _bundle_mood_deltas(item_bundle):
+            burst[mood] = min(100.0, burst[mood] + weight)
     for label in MOOD_LABELS:
         if label == "dead_silence":
             continue
@@ -338,20 +363,24 @@ def _top_mood(scores):
     return ranked[0] if _low(scores.get(ranked[0])) > 0 else "dead_silence"
 
 
-def joke_guard(items, at):
-    """Window-level joke boundary signals; deliberately not a member profile.
-
-    V1 accumulated per-member sensitivity with a two-week calm decay. V2 keeps
-    the same objection vocabulary but only for the currently visible window and
-    without any member key, so the result can lower the joke energy of this turn
-    and can never become a stored claim about a person.
-    """
+def joke_guard(items, at, *, turn_intent_bundle=None):
+    """Window-level joke boundary signals driven by Laya TurnIntentBundle."""
     objections = []
-    for item in items:
+    last_member_index = max(
+        (idx for idx, entry in enumerate(items) if entry.get("kind") == "member"),
+        default=-1,
+    )
+    for idx, item in enumerate(items):
         if item.get("kind") != "member":
             continue
         text = clean_group_text(item.get("text"))
-        if text and any(re.search(pattern, text) for pattern in OBJECTION_PATTERNS):
+        if not text:
+            continue
+        item_bundle = item.get("turn_intent_bundle")
+        if item_bundle is None and idx == last_member_index:
+            item_bundle = turn_intent_bundle
+        bundle_flag = _bundle_is_objection(item_bundle)
+        if bundle_flag is True or (bundle_flag is None and _EXPLICIT_JOKE_BOUNDARY_RE.search(text)):
             objections.append(text[:MAX_MOMENT_CHARS])
     count = len(objections)
     level = ("blocked" if count >= JOKE_OBJECTION_BLOCK else
@@ -362,20 +391,23 @@ def joke_guard(items, at):
 
 # -- moments --------------------------------------------------------------
 
-def moment_candidates(items, at, *, window_seconds=MOMENT_BURST_SECONDS):
-    """Deterministic 名场面 candidates: spark wording, or a tight multi-speaker burst.
-
-    V1 also treated a quoted reply as a signal. The bounded V2 history carries no
-    member-level reply attribution, so that signal is not invented here.
-    """
+def moment_candidates(items, at, *, window_seconds=MOMENT_BURST_SECONDS, turn_intent_bundle=None):
+    """Deterministic 名场面 candidates from multi-speaker bursts and Laya cues."""
     texts = [item for item in items if item.get("kind") == "member" and clean_group_text(item.get("text"))
              and (parse_moment(item.get("received_at")) or at) <= at]
     candidates = []
+    last_idx = len(texts) - 1
     for index, item in enumerate(texts):
         text = clean_group_text(item["text"])
-        lowered = text.lower()
         score, reasons = 0.0, []
-        if any(re.search(pattern, lowered) for pattern in SPARK_PATTERNS):
+        item_bundle = item.get("turn_intent_bundle")
+        if item_bundle is None and index == last_idx:
+            item_bundle = turn_intent_bundle
+        bundle = coerce_turn_intent_bundle(item_bundle)
+        if bundle is not None and bundle.is_laya_bundle and (
+            (bundle.has_head("group_mood") and bundle.group_mood == "playful_tease")
+            or (bundle.has_head("turn_posture") and bundle.turn_posture == "playful")
+        ):
             score, reasons = score + 2.0, reasons + ["spark"]
         start = parse_moment(item.get("received_at"))
         speakers = {str(item.get("speaker_id") or "")}
@@ -438,23 +470,24 @@ def moment_facts(existing, at, *, limit=MAX_MOMENT_PROMPT_ITEMS):
     return tuple(active[:limit])
 
 
-def moment_portrait(items, current_speaker):
-    """Current speaker's own visible cues for this turn only; never stored.
-
-    V1 derived a provisional portrait from stored moments. V2 keeps it inside
-    the turn: the cues come from this speaker's own authorized messages in the
-    visible window, they are handed to the prompt as unverified reference, and
-    nothing about them is written anywhere.
-    """
-    text = " ".join(clean_group_text(item.get("text")) for item in items
-                    if item.get("kind") == "member" and str(item.get("speaker_id") or "") == str(current_speaker or ""))
+def moment_portrait(items, current_speaker, *, turn_intent_bundle=None):
+    """Current speaker's own visible cues for this turn only; never stored."""
+    speaker_items = [
+        item for item in items
+        if item.get("kind") == "member" and str(item.get("speaker_id") or "") == str(current_speaker or "")
+    ]
+    text = " ".join(clean_group_text(item.get("text")) for item in speaker_items)
     if not text:
         return {}
-    if any(re.search(pattern, text) for pattern in OBJECTION_PATTERNS):
+    bundle_obj = _bundle_is_objection(turn_intent_bundle)
+    if bundle_obj is True or (bundle_obj is None and _EXPLICIT_JOKE_BOUNDARY_RE.search(text)):
         return {"cue": "boundary", "text": text[:MAX_MOMENT_CHARS]}
-    sparks = [pattern for pattern in SPARK_PATTERNS if re.search(pattern, text)]
-    if sparks:
-        return {"cue": "playful", "sparks": tuple(sparks[:3]), "text": text[:MAX_MOMENT_CHARS]}
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and (
+        (bundle.has_head("group_mood") and bundle.group_mood == "playful_tease")
+        or (bundle.has_head("turn_posture") and bundle.turn_posture == "playful")
+    ):
+        return {"cue": "playful", "sparks": ("playful_tease",), "text": text[:MAX_MOMENT_CHARS]}
     return {}
 
 
@@ -474,27 +507,13 @@ def project_strength(mood_facts_value):
 
 
 def topic_signature(text):
-    """Build V1-style Chinese topic anchors from one admitted, bounded line."""
+    """Build bounded Chinese/alphanumeric topic anchors from one admitted line."""
     value = " ".join(strip_address_markers(clean_group_text(text)).split())[:160]
-    address_prefix = re.compile(
-        r"^(?:[嗯唔哦噢诶欸啊呀哎嘿嗨]+[。！？!?…~～，,\s]*)?"
-        r"(?:[\w\u4e00-\u9fffぁ-んァ-ヶー]{1,10}(?:大人|老师|主人|哥哥|姐姐|同学|宝宝|宝贝)"
-        r"[，,、：:\s~～…]*|(?!(?:今天|现在|刚才|刚刚|这会儿|早上|中午|晚上|外面|天气|最近|等下|待会)[，,、：:])"
-        r"[\w\u4e00-\u9fffぁ-んァ-ヶー]{1,3}[，,、：:]\s*)"
-    )
-    value = address_prefix.sub("", value, count=1).strip() or value
     tokens = re.findall(r"[\u4e00-\u9fff]{2,}|[A-Za-z0-9_]{3,}", value)
-    stopwords = {"刚才", "现在", "今天", "这个", "那个", "一下", "一点", "有点", "还是",
-        "没有", "已经", "时候", "用户", "对方", "主动", "消息", "这会儿", "内容", "第一",
-        "时间", "看到", "喜欢", "希望", "继续", "话题", "换个", "说过", "讲过", "提过",
-        "聊过", "发过", "前面", "之前", "刚刚", "群聊", "群里", "本群",
-        "我今", "我今天", "天想", "今天想", "我想", "你想", "我觉", "我觉得", "觉得",
-        "我感", "我感觉", "感觉", "我喜", "我喜欢", "我说", "你说", "他说", "然后", "所以",
-        "就是", "真的", "其实", "可能", "应该", "可以", "怎么", "什么", "最近"}
     anchors = []
 
     def add(anchor):
-        if (len(anchor) < 2 or anchor in stopwords
+        if (len(anchor) < 2
                 or re.fullmatch(r"[了啦呀呢嘛吗吧啊哦噢诶嗯]+", anchor)
                 or re.fullmatch(r"[年月日点分秒上下左右前后早晚中午今晚昨今明]+", anchor)):
             return
@@ -505,7 +524,8 @@ def topic_signature(text):
         if re.fullmatch(r"[A-Za-z0-9_]{3,}", token):
             add(token.lower())
             continue
-        cleaned = re.sub(r"(的时候|时候|一下|一点|了|啦|呀|呢|嘛|吗|吧|啊|哦|噢|诶|嗯)$", "", token)
+        cleaned = re.sub(r"(?:了|啦|呀|呢|嘛|吗|吧|啊|哦|噢|诶|嗯)+$", "", token)
+        cleaned = re.sub(r"^[我你他她]?(?:[今昨明][天晚])?[也都就还]?[想要会]?", "", cleaned)
         add(cleaned)
         if len(cleaned) >= 3:
             for size in (2, 3):
@@ -623,7 +643,7 @@ def fold_topic_threads(existing, items, at, *, max_threads=12):
     return record, facts
 
 
-def observe(store, *, owner, settings, items, at, current_speaker=""):
+def observe(store, *, owner, settings, items, at, current_speaker="", turn_intent_bundle=None):
     """Compute this turn's bounded observation facts and the records to fold.
 
     Nothing is written here: the caller folds ``records`` at the moment the turn
@@ -636,19 +656,23 @@ def observe(store, *, owner, settings, items, at, current_speaker=""):
         records[TOPIC_KIND] = record
     if settings["enable_group_social_context"]:
         if settings["enable_group_mood_detection"]:
-            record = fold_mood(store.read(owner, MOOD_KIND), items, at)
+            record = fold_mood(store.read(owner, MOOD_KIND), items, at, turn_intent_bundle=turn_intent_bundle)
             records[MOOD_KIND] = record
             facts["mood"] = mood_facts(record, at)
         if settings["enable_group_roleplay_strength"]:
             facts["strength"] = project_strength(facts.get("mood"))
         if settings["enable_group_moments"]:
-            record = fold_moments(store.read(owner, MOMENTS_KIND), moment_candidates(items, at), at)
+            record = fold_moments(
+                store.read(owner, MOMENTS_KIND),
+                moment_candidates(items, at, turn_intent_bundle=turn_intent_bundle),
+                at,
+            )
             records[MOMENTS_KIND] = record
             facts["moments"] = moment_facts(record, at)
         if settings["enable_group_moment_portrait"]:
-            facts["portrait"] = moment_portrait(items, current_speaker)
+            facts["portrait"] = moment_portrait(items, current_speaker, turn_intent_bundle=turn_intent_bundle)
         if settings["enable_group_joke_guard"]:
-            record = joke_guard(items, at)
+            record = joke_guard(items, at, turn_intent_bundle=turn_intent_bundle)
             records[JOKE_KIND] = record
             facts["joke_guard"] = record
     return {"facts": facts, "records": records}
