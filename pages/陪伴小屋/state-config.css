@@ -226,6 +226,44 @@
 .state-config-page .state-config-calibration p{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-tiny);line-height:1.7}
 .state-config-page .state-config-calibration button{flex:none}
 .state-config-page .state-planning-form{display:grid;gap:var(--sp-5)}
+.state-weekly-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 68px), 1fr));
+  gap: var(--sp-2);
+  margin: var(--sp-3) 0;
+}
+.state-weekly-grid button { display: grid; gap: var(--sp-1); min-width: 0; justify-content: center; }
+.state-weekly-grid button[aria-pressed="true"] { border-color: var(--t-accent); background: var(--t-surface-soft); }
+.state-weekly-grid small { font-size: var(--fs-tiny); color: var(--t-text-faint); }
+.state-weekly-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));
+  gap: var(--sp-3);
+  align-items: end;
+}
+.state-weekly-fields label { min-width: 0; }
+.state-weekly-fields input[type="checkbox"] { width: auto; align-self: flex-start; }
+.state-weekly-entry {
+  min-width: 0;
+  margin: 0 0 var(--sp-3);
+  padding: var(--sp-3);
+  border: 1px solid var(--t-line);
+  border-radius: var(--r-sm);
+}
+.state-weekly-entry button { margin-top: var(--sp-3); }
+.state-weekly-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--sp-2);
+  margin: var(--sp-4) 0 var(--sp-3);
+}
+.state-weekly-file { max-width: 100%; min-width: 0; }
+.state-weekly-file input { max-width: 100%; }
+.state-weekly-grid button:focus-visible, .state-weekly-actions :is(button, input):focus-visible {
+  outline: 2px solid var(--t-accent);
+  outline-offset: 2px;
+}
 .state-config-page .state-planning-mode-options{margin:var(--sp-3) 0;padding:0;border:0;gap:var(--sp-3)}
 .state-config-page .state-planning-mode-option{padding:var(--sp-3);border-radius:var(--r-sm);background:var(--t-surface-soft)}
 .state-config-page .state-planning-mode-option.is-selected{background:var(--t-ok-quiet);border-color:var(--t-ok-ink)}
