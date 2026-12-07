@@ -31,6 +31,7 @@ except Exception:
     request = None
 from astrbot.api import logger
 from companion_v2.conversation.location_context import sanitize_activity_note
+from companion_v2.foundation.subprocess_kit import atomic_replace_win_safe, unlink_win_safe
 from companion_v2.product import PRODUCT_VERSION
 try:
     import aiohttp
@@ -627,6 +628,7 @@ class MobileGatewayMixin:
         if not payload['sessions'] and not payload['locations']:
             self._mobile_remove_persisted_state(state_path)
             return
+        tmp_path: Path | None = None
         try:
             state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = state_path.with_name(f'{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
@@ -636,9 +638,12 @@ class MobileGatewayMixin:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            os.replace(tmp_path, state_path)
+            atomic_replace_win_safe(tmp_path, state_path)
         except OSError as exc:
             logger.debug('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
+        finally:
+            if tmp_path is not None:
+                unlink_win_safe(tmp_path, ignore_errors=True)
 
     def _mobile_load_persisted_state(self) -> tuple[int, int]:
         """Restore unexpired hashed sessions and TTL-valid locations bound to current pairing token."""

@@ -123,6 +123,11 @@
   font-size:var(--fs-tiny);
   line-height:1.55;
 }
+.qs-notice.is-warn{
+  border-color:color-mix(in srgb,var(--t-warn) 38%,var(--t-line));
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+}
 .qs-notice.is-error{
   border-color:color-mix(in srgb,var(--t-risk) 42%,var(--t-line));
   background:var(--t-risk-quiet);
