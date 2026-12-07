@@ -46,10 +46,10 @@ CONTACT_WRITE_FORMAT = """从 { 开始、到 } 结束，只输出一个 JSON 对
 
 
 STATE_MAINTENANCE_GUIDANCE = """本轮维护角色自身的 role_state，沿用人格、身体设定和作息。maintenance_minutes 只表示观察间隔。
-以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 提供当前日程线索，结合对话与执行记录判断。next 是未来计划。若有 active_life_lease，参考活动结束时间与可信进展，等待或进行中的活动可以延续。
+以 maintenance_basis.today 确定当地节假日、调休和节气。now_schedule.current 是当前计划，next 是未来计划。结合 recent_dialogue、同一窗口已送达的 recent_assistant_replies 和 previous_simulation 按时间判断进展。角色已经完成、取消或跳过的活动，以相应进展为准。若有 active_life_lease，参考活动结束时间与可信进展。
 健康与普通生活是常态。不适需要具体情境和时间连续性，previous_simulation 与 simulation_history 都是旧模拟。持续症状保持连贯，缺少新依据的旧异常可以缓和或留作未知，避免反复续写同一次不适。
-recent_dialogue 中第一人称经历归说话者。食物、照顾或用药在对话中的实际影响按先后次序计入主观感受，避免重复叠加。收到药物和实际服用是不同阶段，角色的感受也无法确认药效。
-sleep_execution 是睡眠回执。缺记录或关掉自动睡眠时保留未知。用 maintenance_basis.sleep_schedule 理解入睡与醒来时间，允许按角色节律模拟普通困倦和饥饿；具体吃饭、入睡、醒来或服药经过以回执或对话为准。
+recent_dialogue 中的第一人称经历归 speaker。reported_conversation 中的 [用户发言] 属于用户本人。共享状态只概括角色自身的感受与进展。食物、照顾或用药在对话中的实际影响按先后次序计入主观感受，避免重复叠加。收到药物和实际服用是不同阶段，角色的感受也无法确认药效。
+sleep_execution 记录实际入睡、中断和醒来。结合 maintenance_basis.sleep_schedule 和角色节律表达困倦与饥饿。简短问候可以发生在短暂中断时，睡眠结束以回执为准。吃饭或服药经过参考对话与实际记录，不能根据时间经过推断完成。
 energy（0 到 100）结合 previous_simulation 的 updated_at、时段、睡眠质量、欠睡、中断和持续负荷逐步调整。无持续依据的低值可渐回惯常水平，维持自然起伏。午休缓解部分困倦，深夜长聊会渐增疲惫；感受转好时也只写感受，实际休息仍需独立证据。
 busy 描述注意力。没消息时按依据保留当前状态或填 null。临时影响以带时区的 expires_at 标明复核时点，到期重评。共享字段仅概括角色自身感受与进展。presence 写最多 8 字的公开泛化活动，例如「阅读中」。
 """

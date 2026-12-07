@@ -666,6 +666,16 @@ class ProactiveContacts:
         if isinstance(sleep, dict):
             summary["sleep_execution"] = {key: sleep[key] for key in (
                 "state", "awake_minutes", "sleep_pressure", "sleep_debt_minutes") if key in sleep}
+        if summary:
+            updated_at = state.get("updated_at")
+            if isinstance(updated_at, str) and updated_at.strip():
+                summary["updated_at"] = updated_at
+                try:
+                    updated_dt = datetime.fromisoformat(updated_at)
+                    if updated_dt.tzinfo is not None and at is not None and at.tzinfo is not None:
+                        summary["age_minutes"] = max(0, round((at - updated_dt).total_seconds() / 60))
+                except (ValueError, TypeError):
+                    pass
         return summary or None
 
     def _proactive_state_injection_options(self, context):

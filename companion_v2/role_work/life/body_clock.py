@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import re
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind
@@ -24,6 +25,28 @@ _WORKLOAD_TABLES = frozenset({
     "conversation_native_observations",
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
+
+_WAKE_ALARM_TITLE_RE = re.compile(r"^(?:设置?(?:好)?(?:起床)?闹钟|闹钟|(?:晨间|早晨|早上|定时)?起床|叫醒)")
+_NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|入睡|睡觉")
+
+
+def classify_calendar_alarm(item, *, series=None) -> str | None:
+    """Return the alarm type for an accepted, explicitly scheduled event."""
+    if item.get("state") != "accepted":
+        return None
+    if item.get("kind") == "commitment":
+        return "fixed"
+    if item.get("kind") != "role_plan":
+        return None
+    planning = item.get("planning") or {}
+    if planning.get("fixed") is True or planning.get("source") == "weekly_schedule":
+        return "fixed"
+    editor = (series or {}).get("changed_by") or {}
+    title = item.get("title", "").strip()
+    if (editor.get("kind") == "human" and _WAKE_ALARM_TITLE_RE.search(title)
+            and not _NATURAL_SLEEP_OR_WAKE_RE.search(title)):
+        return "wake"
+    return None
 
 
 class RoleBodyClock:
@@ -335,9 +358,10 @@ class RoleBodyClock:
                 resumed.append(changed)
         return tuple(resumed)
 
-    def finish_due(self, context):
+    def finish_due(self, context, allow_oversleep=True):
         # The caller has checked current role.life.run authority. Dream writing remains window-owned.
         at = self.tasks.now()
+        finished = []
         with self.runtime.transaction():
             for activity in self.active(context, "sleep"):
                 if activity.work.due_at > at:
@@ -346,7 +370,8 @@ class RoleBodyClock:
                 elapsed = max(0, round((at - activity.updated_at).total_seconds()))
                 total = min(172800, receipt.slept_seconds + elapsed)
                 debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
-                extension = oversleep_extension(activity, sleep_debt_minutes=debt)
+                allow = allow_oversleep(activity) if callable(allow_oversleep) else bool(allow_oversleep)
+                extension = oversleep_extension(activity, sleep_debt_minutes=debt) if allow else 0
                 if extension:
                     slept = replace(receipt, slept_seconds=total, oversleep_minutes=extension)
                     work = replace(activity.work, due_at=activity.work.due_at + timedelta(minutes=extension))
@@ -359,7 +384,8 @@ class RoleBodyClock:
                                                  receipt.interruptions, receipt.early_interruptions)
                 completed = replace(receipt, slept_seconds=total, wake_until=None,
                                      quality_min=low, quality_max=high)
-                self.life.transition_activity(activity.activity_id, owner=role_owner(context),
+                finished.append(self.life.transition_activity(activity.activity_id, owner=role_owner(context),
                     expected_revision=activity.revision, state=State.COMPLETED,
                     operation_id="body-wake-" + digest([activity.activity_id, activity.revision]),
-                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed)
+                    observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed))
+        return tuple(finished)

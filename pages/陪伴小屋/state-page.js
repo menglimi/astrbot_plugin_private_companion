@@ -449,11 +449,18 @@ window.CompanionStatePage = (() => {
     const values=status.state?.values||{},settings=status.settings||{};
     const maintenance=maintenanceFeedback(status);
     const routineDue=status.maintenance?.enabled!==false&&maintenance.scheduled?status.maintenance?.next_at:null;
+    const reviewDeferred=Boolean(status.maintenance?.review_deferred_by_sleep);
     const reviewDue=status.maintenance?.review_due_at;
-    const timing=[routineDue?`下次例行更新 ${when(routineDue)}`:"",reviewDue?`复核预约 ${when(reviewDue)}`:""]
+    const reviewTiming=reviewDeferred?"复核预约 醒后复核":reviewDue?`复核预约 ${when(reviewDue)}`:"";
+    const timing=[routineDue?`下次例行更新 ${when(routineDue)}`:"",reviewTiming]
       .filter(Boolean).join(" · ");
+    const sleeping=status.body_sleep?.state==="sleeping";
+    const updatedText=status.state?.updated_at
+      ?`更新于 ${when(status.state.updated_at)}${sleeping?" · 睡眠期间快照暂停更新":""}`
+      :(sleeping?"睡眠期间快照暂停更新":statusLabel(status.state?.state));
     const energy=settings.energy_enabled===false?"未启用":typeof values.energy==="number"&&Number.isFinite(values.energy)?values.energy:valueLabel(values.energy);
-    const sleep=status.body_sleep?.state==="sleeping"?"睡眠中":settings.enabled===false?"维护已关闭":settings.sleep_enabled===false?"未启用":valueLabel(values.sleep);
+    const sleep=sleeping?"睡眠中":settings.enabled===false?"维护已关闭":settings.sleep_enabled===false?"未启用":valueLabel(values.sleep);
+    const sleepMeta=sleeping?"实际睡眠回执 · 其余状态将在醒后刷新":`${settings.enabled===false||settings.sleep_enabled===false?"状态模拟未运行":"状态模拟已启用"} · ${status.sleep_schedule?.enabled?"自动作息已启用":"自动作息未启用"}`;
     const health=!settings.enabled?"维护已关闭":settings.health_enabled===false?"已关闭":valueLabel(values.health);
     const hunger=!settings.enabled?"维护已关闭":settings.hunger_enabled===false?"已关闭":valueLabel(values.hunger);
     const rawMood=values.mood;
@@ -461,12 +468,12 @@ window.CompanionStatePage = (() => {
       :typeof rawMood==="string"?rawMood:rawMood?.description||"尚未记录";
     return `<section class="state-dashboard" aria-labelledby="state-dashboard-title">
       <header><div><span class="state-eyebrow">${e(personaLabel())}</span><h2 id="state-dashboard-title">状态看板</h2></div>
-        <span class="state-dashboard-updated">${e(status.state?.updated_at?`更新于 ${when(status.state.updated_at)}`:statusLabel(status.state?.state))}</span></header>
+        <span class="state-dashboard-updated">${e(updatedText)}</span></header>
       <div class="state-dashboard-grid">
         ${dashboardItem("energy","能量",energy,"battery-medium",`表达强度 ${settings.humanized_state_intensity??50} / 100`,"tone-energy")}
         ${dashboardItem("health","健康",health,"heart-pulse","人格共享模拟","tone-health")}
         ${dashboardItem("hunger","饥饿",hunger,"utensils","人格共享模拟","tone-hunger")}
-        ${dashboardItem("sleep","睡眠",sleep,"moon-star",`${settings.enabled===false||settings.sleep_enabled===false?"状态模拟未运行":"状态模拟已启用"} · ${status.sleep_schedule?.enabled?"自动作息已启用":"自动作息未启用"}`,"tone-sleep")}
+        ${dashboardItem("sleep","睡眠",sleep,"moon-star",sleepMeta,"tone-sleep")}
         ${dashboardItem("cycle","生理期",phaseLabel(status),"calendar-heart",settings.cycle_enabled?"人格共享模拟":"周期模拟未开启","tone-cycle")}
         ${dashboardItem("location","位置",valueLabel(values.location,settings.location_enabled!==false),"map-pin","对话中记录的人格位置","tone-location")}
         ${dashboardItem("mood","心情",mood,"smile","心情模拟设置","tone-mood")}

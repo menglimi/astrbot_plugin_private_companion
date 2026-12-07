@@ -774,7 +774,10 @@ def _scan_life_routine_sync(
             return "ok", (), (), False
         routine.authorize()
         now = routine.app.now()
-        routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        resumed = routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        if any(item.state is LifeState.COMPLETED for item in resumed):
+            routine._schedule_wake_state_refresh(routine.context, now)
+        routine.sync_active_sleep_alarm(routine.context, now)
         for sleeping in routine.app.role_state.body_clock.active(routine.context, "sleep"):
             wake_key = routine.wake_key(sleeping)
             if sleeping.work.due_at <= now and routine.should_attempt_wake(wake_key, now, active_workers):
@@ -1312,8 +1315,13 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     or context.key in active_worker_keys
                 ):
                     continue
-                deferred_until = sm._sleep_wake_at(context, now)
-                if deferred_until is None and not sm._is_manual_queued(row):
+                manual_queued = sm._is_manual_queued(row)
+                deferred_until = None
+                if not manual_queued:
+                    deferred_until = sm._sleep_wake_at(context, now)
+                if deferred_until is None and not manual_queued:
+                    deferred_until = sm._life_lease_defer_until(context, now)
+                if deferred_until is None and not manual_queued:
                     deferred_until = sm._dialogue_debounce_until(context, now)
                 if deferred_until is not None:
                     if periodic:
@@ -1321,16 +1329,21 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     continue
                 context, instruction, guard = sm._conversation_anchor((context, instruction, guard), now)
                 sm._clear_preflight(context)
-                idle_reason = sm._idle_skip_reason(context, settings, token, now) if review is None else None
+                idle_reason = (
+                    sm._idle_skip_reason(context, settings, token, now)
+                    if (review is None and not manual_queued)
+                    else None
+                )
                 if idle_reason is not None:
                     skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
+                    next_due = sm._next_periodic_due(context, settings["maintenance_minutes"], now)
                     with sm.runtime.transaction() as connection:
                         connection.execute(
                             """UPDATE role_state_schedules
                             SET next_at = ?, result_json = ?
                             WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
                             (
-                                stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                                stamp(next_due),
                                 encode(skipped),
                                 row["context_key"],
                                 row["next_at"],
@@ -1356,7 +1369,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                 if sm.workers or sm.pending or abandoned.is_set():
                     return None, False
                 claim = sm._claim_cycle(row, now, interval=settings["maintenance_minutes"],
-                                        periodic=periodic, review=review)
+                                        periodic=periodic, review=review, context=context)
                 if claim is None:
                     continue
                 claimed_cycle[0] = (row, claim, review)

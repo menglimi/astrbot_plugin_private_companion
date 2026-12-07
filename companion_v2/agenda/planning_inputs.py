@@ -157,6 +157,73 @@ def _sleep_schedule_summary(app, context):
         return None
 
 
+def _sleep_execution_summary(app, context, at):
+    """Privacy-safe live sleep execution facts (no chat or window-private text)."""
+    body_clock = getattr(getattr(app, "role_state", None), "body_clock", None)
+    if body_clock is None:
+        return None
+    try:
+        raw = body_clock.read(context, now=at)
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    state = raw.get("state")
+    if state not in ("sleeping", "awake", "interrupted"):
+        return None
+    summary = {"state": state}
+    if isinstance(raw.get("started_at"), str) and raw["started_at"]:
+        summary["started_at"] = raw["started_at"]
+    if isinstance(raw.get("planned_wake_at"), str) and raw["planned_wake_at"]:
+        summary["planned_wake_at"] = raw["planned_wake_at"]
+    if raw.get("kind") in ("night", "nap", "manual"):
+        summary["sleep_kind"] = raw["kind"]
+    debt = raw.get("sleep_debt_minutes")
+    if isinstance(debt, (int, float)):
+        summary["debt_minutes"] = int(debt)
+    return summary
+
+
+def _structural_state_signals(app, context):
+    """Strictly structural, private-text-free role state enums for role-global refine."""
+    service = getattr(app, "role_state", None)
+    if service is None:
+        return None
+    try:
+        settings, _ = service.settings(context)
+        if not settings.get("enabled", True):
+            return None
+        if service.records.storage(context) != "role":
+            return None
+        record = service.records.get(context, "current")
+    except Exception:
+        return None
+    if not isinstance(record, dict):
+        return None
+    values = record.get("values")
+    if not isinstance(values, dict):
+        return None
+    from companion_v2.role_work.state.model_wire import OUTING_KINDS, ROOM_CATEGORIES
+    signals = {}
+    if settings.get("hunger_enabled", True):
+        hunger_level = values.get("hunger_level")
+        if isinstance(hunger_level, str) and hunger_level in ("sated", "hungry", "full"):
+            signals["hunger_level"] = hunger_level
+    if settings.get("location_enabled", True):
+        room_category = values.get("room_category")
+        if isinstance(room_category, str) and room_category in ROOM_CATEGORIES:
+            signals["room_category"] = room_category
+        outing_kind = values.get("outing_kind")
+        if isinstance(outing_kind, str) and outing_kind in OUTING_KINDS:
+            signals["outing_kind"] = outing_kind
+    if not signals:
+        return None
+    updated_at = record.get("updated_at")
+    if isinstance(updated_at, str) and updated_at:
+        signals["updated_at"] = updated_at
+    return signals
+
+
 def _content_authoring_summary(app, context, at):
     from companion_v2.capabilities.models import CapabilityDesiredState
     from companion_v2.capabilities.repositories import CapabilityRepository
@@ -461,12 +528,36 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         if used_chars + size <= MATERIAL_CHARS:
             material["sleep_schedule"] = sleep_schedule
             used_chars += size
+    sleep_execution = _sleep_execution_summary(app, context, at)
+    active_sleep_window = None
+    if sleep_execution is not None:
+        size = len(json.dumps(sleep_execution, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + size <= MATERIAL_CHARS:
+            material["sleep_execution"] = sleep_execution
+            used_chars += size
+        if (sleep_execution.get("state") == "sleeping"
+                and sleep_execution.get("started_at")
+                and sleep_execution.get("planned_wake_at")):
+            try:
+                s_start = datetime.fromisoformat(sleep_execution["started_at"])
+                s_end = datetime.fromisoformat(sleep_execution["planned_wake_at"])
+                if s_start.tzinfo is not None and s_end.tzinfo is not None and s_start < s_end:
+                    active_sleep_window = (s_start, s_end)
+            except (ValueError, TypeError):
+                active_sleep_window = None
     role_state = _role_state_summary(app, context, at, role_global=role_global)
     if role_state is not None:
         size = len(json.dumps(role_state, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:
             material["role_state"] = role_state
             used_chars += size
+    if mode == "refine" and role_global:
+        state_signals = _structural_state_signals(app, context)
+        if state_signals is not None:
+            size = len(json.dumps(state_signals, ensure_ascii=False, separators=(",", ":")))
+            if used_chars + size <= MATERIAL_CHARS:
+                material["state_signals"] = state_signals
+                used_chars += size
     recent_life = None if role_global else _recent_life_summary(app, context, at)
     if recent_life is not None:
         size = len(json.dumps(recent_life, ensure_ascii=False, separators=(",", ":")))
@@ -559,6 +650,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
          "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
          "replace_daily": replace_daily, "fixed_weekly_items": tuple(fixed_weekly_items),
          "fixed_weekly_windows": tuple(fixed_weekly_windows),
+         "active_sleep_window": active_sleep_window,
         "occurrence": occurrence, "role_global": role_global, "material": material,
         "intervention_dialogue": intervention_dialogue,
         "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
