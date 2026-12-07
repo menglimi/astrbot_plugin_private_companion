@@ -246,7 +246,7 @@ test('学习工作台顶部 8 Tab 胶囊导航、总览间距语义色与角色�
   assert.match(app, /'role\.growth\.skills':\{[\s\S]*?presentation:'policy'[\s\S]*?listFields:\{custom_skills:\{maxItems:8,maxLength:24/);
   assert.match(app, /'expression\.learning':\{[\s\S]*?presentation:'policy'/);
   assert.match(renderer, /id="learningPolicySaveDock" class="learning-policy-dock"/);
-  assert.match(policyCss, /\.learning-policy-workspaces\{[^}]*padding-bottom:96px/);
+  assert.match(policyCss, /\.learning-policy-workspaces\{[^}]*padding-bottom:(?:96px|calc\(var\(--sp-4\) \* 6\)|calc\(var\(--sp-8\) \+ var\(--sp-6\) \+ var\(--sp-3\)\))/);
   assert.match(policyCss, /\.learning-policy-workspaces \.wb-policy \.wb-field-main\{[^}]*align-items:stretch/);
   assert.match(policyCss, /\.learning-policy-workspaces \.wb-policy \.wb-field-head\{[^}]*width:100%/);
   assert.match(policyCss, /\.learning-policy-workspaces \.wb-policy \.wb-label\{[^}]*justify-content:flex-start[^}]*text-align:left/);

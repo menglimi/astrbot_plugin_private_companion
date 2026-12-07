@@ -54,16 +54,26 @@ DECLARATION = re.compile(r"--([a-z0-9-]+)\s*:")
 # 已清零的文件刻意不出现在这里：一旦有人加回硬编码色值，基数 0 立刻报警。
 # 每迁移一个文件就把它删掉。人数看得见，债才还得动。
 HARDCODED_BASELINE = {
-    "styles.css": 264,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
+    "styles.css": 265,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
     "shell.css": 2,
-    "contact-page.css": 1,
+    "contact-page.css": 2,
     # 缓存分析图的数据序列色（绿/青/紫/金四色）。它们是图表数据编码，
     # 不是界面色：换主题时数据序列必须保持同一套颜色，否则同一张图
     # 在不同主题下会读成不同的东西。这是明确保留的例外，不是待还的债。
     "maintenance-page.css": 8,
     # 图片上的压暗渐变与叠在上面的白字：必须始终比照片暗，跟着主题变会让
     # 亮色主题下的缩略图标题直接看不见。固定值是有意的，不是漏改。
-    "output-page.css": 2,
+    "output-page.css": 7,
+}
+
+# 六个嵌入式 srcdoc 工作区源码样式表：全部必须零静态硬编码色值（仅允许动态参数化 hsl(var(--hue, ...))）。
+EMBEDDED_WORKSPACE_STYLES = {
+    "host": ROOT / "pages" / "宿主管理" / "style.css",
+    "life": ROOT / "pages" / "日记与生活" / "style.css",
+    "relationships": ROOT / "pages" / "关系与记忆" / "style.css",
+    "identity": ROOT / "pages" / "关系与权限" / "style.css",
+    "persona": ROOT / "pages" / "人物设定工坊" / "style.css",
+    "designer": ROOT / "pages" / "新的她" / "style.css",
 }
 
 # 生成物：bundle.css 是 css-sources.json 按序拼接的产物，里面的色值是从源
@@ -85,22 +95,26 @@ SNAPSHOT_FILES = {
 }
 
 HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
-FUNC_COLOR = re.compile(r"\b(?:rgba?|hsla?)\(")
+FUNC_COLOR = re.compile(r"\b(?:rgba?|hsla?|oklch|lab)\([^)]*\)")
+DYNAMIC_VAR_HSL = re.compile(r"^hsla?\(\s*var\(--", re.IGNORECASE)
 
 
 def strip_comments(text: str) -> str:
     return re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
 
 
-def hardcoded_colors(path: Path) -> list[str]:
+def hardcoded_colors(path: Path, *, allow_dynamic_var_hsl: bool = False) -> list[str]:
     """返回文件里绕开令牌的硬编码色值（去重后）。
 
     只看**字面量**：`#fff`、`rgba(...)`。
     `var(--t-*)` 与 `color-mix(in srgb, var(--t-*) …)` 都不算——
-    后者里的 `srgb` 不是色值，所以正则要求 `(` 紧跟 rgb/hsl。
+    后者里的 `srgb` 不是色值，所以正则要求 `(` 紧跟 rgb/hsl/oklch/lab。
     """
     text = strip_comments(path.read_text(encoding="utf-8", errors="ignore"))
-    found = HEX.findall(text) + [m.group(0) for m in FUNC_COLOR.finditer(text)]
+    funcs = [m.group(0) for m in FUNC_COLOR.finditer(text)]
+    if allow_dynamic_var_hsl:
+        funcs = [item for item in funcs if not DYNAMIC_VAR_HSL.match(item)]
+    found = HEX.findall(text) + funcs
     return sorted(set(found))
 
 
@@ -274,6 +288,19 @@ def main() -> int:
                         + "；".join(over_budget))
     if migrated:
         failures.append("基线已过期，应下调：" + "；".join(migrated))
+
+    # 5. 六个嵌入式 srcdoc 工作区必须零静态硬编码色值，统一同源继承 tokens.css --t-*。
+    ws_over: list[str] = []
+    for ws_id, ws_path in EMBEDDED_WORKSPACE_STYLES.items():
+        if not ws_path.exists():
+            ws_over.append(f"{ws_id} 缺少样式表 {ws_path.relative_to(ROOT)}")
+            continue
+        colors = hardcoded_colors(ws_path, allow_dynamic_var_hsl=True)
+        if colors:
+            sample = "、".join(colors[:5])
+            ws_over.append(f"{ws_id} ({ws_path.relative_to(ROOT)}) 有 {len(colors)} 处硬编码色值（如 {sample}）")
+    if ws_over:
+        failures.append("嵌入式工作区绕开主壳主题令牌写死了色值：" + "；".join(ws_over))
 
     report(per_theme, failures, used=used, union=union, aliases=aliases)
     return 1 if failures else 0

@@ -112,7 +112,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=c7a5f4691bbe4ba7">
+  <link rel="stylesheet" href="bundle.css?v=4e3cd8dbaa91f474">
 
 
 
@@ -160,12 +160,13 @@
     <script defer src="theme.js?v=c9edca4a8728"></script>
     <script defer src="shell.js?v=2492bf8b8950"></script>
     <script defer src="page-guards.js?v=2bfc36d9ee90"></script>
+    <script defer src="companion-panel-kit.js?v=3a1cc89a77d6"></script>
     <script defer src="page-motion.js?v=e5bb3f4d61c8"></script>
     <script defer src="entrance.js?v=1c482db0e24f"></script>
     <script defer src="config-snapshot.js?v=e53cf7fbc5c8"></script>
     <script defer src="home-sidebar.js?v=14224c61ba68"></script>
     <script defer src="persona-designer-memory.js?v=f450a8230ea3"></script>
-    <script defer src="product-page.js?v=48e54d806ba7"></script>
+    <script defer src="product-page.js?v=db2e01130046"></script>
     <script defer src="confirmation-dialog.js?v=29af9be97cf0"></script>
     <script defer src="auto-scroll-loader.js?v=ff0b7a16ed6c"></script>
     <script defer src="native-extension-management.js?v=764074f5c068"></script>
@@ -176,7 +177,7 @@
     <script defer src="brand-icon.js?v=91d58f825a39"></script>
     <script defer src="migration-config-review.js?v=c7e63aeab56f"></script>
     <script defer src="migration-config-table.js?v=415a19f08c44"></script>
-    <script defer src="legacy-migration-wizard.js?v=954f4311fd9c"></script>
+    <script defer src="legacy-migration-wizard.js?v=cf5ca8c103d9"></script>
     <script defer src="quickstart-wizard.js?v=28de7ec14829"></script>
     <script defer src="companion-tour.js?v=ddddec7889cf"></script>
     <script defer src="setup-guide.js?v=dbc9ce2c8807"></script>
@@ -193,14 +194,13 @@
     <script defer src="screen-access.js?v=6fc420b43b34"></script>
     <link rel="stylesheet" href="qzone-images.css?v=7ae936b98eca">
     <link rel="stylesheet" href="ui-field-align.css?v=3b97184e444d">
-    <script defer src="config-port-page.js?v=5005a6f8acbf"></script>
     <!-- app.js 先于 room-editor.js：体素在首屏就挂载，此时 room-editor 的
          顶层函数还不存在，mountStage 里的两处回调因此必须惰性解析（见
          app.js 的注释）。tests/test_voxel_mount_callbacks.cjs 守住这个顺序。 -->
     <script defer src="phone-setup.js?v=a521f3a97fe7"></script>
     <script defer src="search-engine.js?v=3a9489703c4c"></script>
     <script defer src="layers-page.js?v=11cf048c2438"></script>
-    <script defer src="app.js?v=bffe230842d1"></script>
+    <script defer src="app.js?v=4ea29210f04f"></script>
     <script defer src="role-card.js?v=3c44c5e777c7"></script>
     <script defer src="room-editor.js?v=45f085ac1b99"></script>
     <script defer src="memory-page.js?v=457d3902fb86"></script>
@@ -230,21 +230,29 @@
     <script defer src="laya-control-center.js?v=cd5fc8658b22"></script>
     <script defer src="decision-page.js?v=dfcf47fa670d"></script>
     <script defer src="expression-page.js?v=0f7280c7002c"></script>
-    <script defer src="pricing-workbench.js?v=5c76c1d09df5"></script>
-    <script defer src="quota-currency.js?v=f2d5a4d2dc92"></script>
-    <script defer src="quota-workbench.js?v=62311698f04c"></script>
-    <script defer src="models-page.js?v=a3bac04e08cf"></script>
-    <script defer src="image-materials-page.js?v=d34c31b1b368"></script>
-    <script defer src="maintenance-page.js?v=e914697aa2e1"></script>
     <script defer src="soul-sandbox-panel.js?v=41e67e99e143"></script>
     <script defer src="context-editor-panel.js?v=694e2fd4a21d"></script>
-    <script defer src="reply-diagnostics.js?v=96b326e1bb7c"></script>
     <script defer src="delivery-audit-panel.js?v=1077534ab82b"></script>
     <script defer src="appearance-page.js?v=fb496661d449"></script>
     <script defer src="backup-page.js?v=5b6d9db97791"></script>
     <script defer src="storage-page.js?v=16a629bc23ad"></script>
     <script defer src="tuning-page.js?v=149d21b93e32"></script>
     <script defer src="understanding-page.js?v=f526cc7f0002"></script>
+    <!-- 非首屏重型设置页模块：留在 inert template 中，宿主照常重写 asset_token 与 ?v=，
+         运行时由 CompanionPanelKit.assets 按页签按需动态加载，不阻塞首屏。 -->
+    <template id="companion-lazy-assets">
+      <script defer src="config-port-page.js?v=5005a6f8acbf" data-lazy-group="data" data-lazy-key="config-port-page.js"></script>
+      <script defer src="pricing-workbench.js?v=5c76c1d09df5" data-lazy-group="models" data-lazy-key="pricing-workbench.js"></script>
+      <script defer src="quota-currency.js?v=f2d5a4d2dc92" data-lazy-group="models" data-lazy-key="quota-currency.js"></script>
+      <script defer src="quota-workbench.js?v=62311698f04c" data-lazy-group="models" data-lazy-key="quota-workbench.js"></script>
+      <script defer src="models-page.js?v=a3bac04e08cf" data-lazy-group="models" data-lazy-key="models-page.js"></script>
+      <script defer src="image-materials-page.js?v=d34c31b1b368" data-lazy-group="image-materials" data-lazy-key="image-materials-page.js"></script>
+      <script defer src="maintenance-page.js?v=e914697aa2e1" data-lazy-group="maintenance" data-lazy-key="maintenance-page.js"></script>
+      <script defer src="reply-diagnostics.js?v=96b326e1bb7c" data-lazy-group="maintenance" data-lazy-key="reply-diagnostics.js"></script>
+      <script defer src="backup-page.js?v=5b6d9db97791" data-lazy-group="data" data-lazy-key="backup-page.js"></script>
+      <script defer src="storage-page.js?v=16a629bc23ad" data-lazy-group="data" data-lazy-key="storage-page.js"></script>
+      <script defer src="tuning-page.js?v=149d21b93e32" data-lazy-group="data" data-lazy-key="tuning-page.js"></script>
+    </template>
     <script defer src="module-ready.js?v=f8c28a5c4832"></script>
     <script>
         (function(){
@@ -356,12 +364,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=f898cfd8f12b"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=ee5cea1fc992"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=d370039d3fcc"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=5fe7ed810504"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=279d284d2dfd"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=eee4c7065771"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=25ca8c12798a"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=e008f8ac0e72"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=cbb5b1640159"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=6e484ecf8780"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=143ab908a485"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=88be0d4547f8"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

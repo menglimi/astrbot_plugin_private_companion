@@ -452,7 +452,7 @@ window.CompanionProduct = (() => {
       }
       followLight = saved.followLight === true;
       applyAppearance();
-      sendWorkspace({kind:"appearance",appearance:{...appearance}});
+      sendWorkspace({kind:"appearance",appearance:{...appearance},tokens:collectShellThemeTokens()});
       if (typeof saved.largeText === "boolean") {
         window.CompanionDisplayPreferences?.setLargeText?.(saved.largeText);
       }
@@ -470,6 +470,16 @@ window.CompanionProduct = (() => {
     preferencesTouched += 1;
     scheduleDisplayPreferencesSave();
   }
+  const SHELL_THEME_TOKEN_NAMES = [
+    "--t-canvas","--t-surface","--t-surface-soft","--t-surface-raised","--t-surface-sunken","--t-veil",
+    "--t-text","--t-text-strong","--t-text-soft","--t-text-faint","--t-text-invert",
+    "--t-accent","--t-accent-hover","--t-accent-quiet","--t-accent-ink","--t-accent-solid","--t-accent-solid-hover","--t-on-solid",
+    "--t-line","--t-line-firm",
+    "--t-ok","--t-ok-quiet","--t-ok-ink","--t-warn","--t-warn-quiet","--t-warn-ink","--t-risk","--t-risk-quiet","--t-risk-ink",
+    "--t-focus","--t-shadow","--t-shadow-lift","--t-brand","--scrim",
+    "--skin-heading-font","--skin-canvas-pattern","--skin-canvas-size",
+    "--skin-r-2xs","--skin-r-xs","--skin-r-sm","--skin-r-md","--skin-r-lg","--skin-r-xl",
+  ];
   const THEME_CANVAS_COLORS = {
     dawn: "#f4f1ea",
     light: "#f4f1ea",
@@ -481,6 +491,27 @@ window.CompanionProduct = (() => {
     contrast: "#ffffff",
   };
   const DARK_THEME_IDS = new Set(["night", "dark", "walnut"]);
+  let workspaceNonceCounter = 0;
+  function createWorkspaceNonce() {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      try { return globalThis.crypto.randomUUID(); } catch (_) {}
+    }
+    return `ws-${Date.now().toString(36)}-${(++workspaceNonceCounter).toString(36)}`;
+  }
+  function collectShellThemeTokens() {
+    if (typeof getComputedStyle !== "function" || !document.documentElement) return null;
+    try {
+      const style = getComputedStyle(document.documentElement);
+      if (!style || typeof style.getPropertyValue !== "function") return null;
+      const tokens = {};
+      let count = 0;
+      for (const name of SHELL_THEME_TOKEN_NAMES) {
+        const value = String(style.getPropertyValue(name) || "").trim();
+        if (value) { tokens[name] = value; count += 1; }
+      }
+      return count > 0 ? tokens : null;
+    } catch (_) { return null; }
+  }
   function syncThemeColorMeta(themeId = appearance.theme) {
     const root = document.documentElement;
     const isDark = DARK_THEME_IDS.has(themeId);
@@ -498,6 +529,27 @@ window.CompanionProduct = (() => {
     updateMeta("theme-color", color);
     updateMeta("color-scheme", isDark ? "dark" : "light");
     if (root?.style) root.style.colorScheme = isDark ? "dark" : "light";
+  }
+  /* 首帧无闪烁主题预注：仅针对包含 <html> 根标签的真实工作区文档生效，
+     保留最小片段/单测桩字符串原样，避免破坏非完整 HTML 夹具。 */
+  function hydrateWorkspaceSrcdoc(html) {
+    if (typeof html !== "string" || !/<html\b/i.test(html)) return html;
+    const attrs = [
+      `data-theme="${e(appearance.theme)}"`,
+      `data-density="${e(appearance.density)}"`,
+      `data-radius="${e(appearance.radius)}"`,
+      `data-type-scale="${e(appearance.typeScale)}"`,
+      `data-motion="${e(appearance.motion)}"`,
+    ];
+    let next = html.replace(/<html\b([^>]*)>/i, (_, existing) => {
+      const cleaned = String(existing || "").replace(/\s+data-(?:theme|density|radius|type-scale|motion)="[^"]*"/gi, "");
+      return `<html${cleaned} ${attrs.join(" ")}>`;
+    });
+    const scheme = DARK_THEME_IDS.has(appearance.theme) ? "dark" : "light";
+    if (/<meta\s+name="color-scheme"/i.test(next)) {
+      next = next.replace(/<meta\s+name="color-scheme"\s+content="[^"]*"\s*\/?>/i, `<meta name="color-scheme" content="${scheme}">`);
+    }
+    return next;
   }
   function applyAppearance() {
     const root = document.documentElement;
@@ -542,12 +594,16 @@ window.CompanionProduct = (() => {
   function setAppearance(name, value) {
     const spec = dimensions[name];
     if (!spec || !spec.values.includes(value) || appearance[name] === value) return appearance[name];
-    if (name === "theme") crossfadeTheme(value);
+    if (name === "theme") {
+      crossfadeTheme(value);
+      syncThemeColorMeta(value);
+    }
     appearance[name] = value;
     if (name !== "theme") applyAppearance();
+    else syncThemeColorMeta(value);
     writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
-    if (name === "theme") sendWorkspace({kind:"theme",theme:value});
+    if (name === "theme") sendWorkspace({kind:"theme",theme:value,tokens:collectShellThemeTokens()});
     else sendWorkspace({kind:"appearance",name,value});
     return appearance[name];
   }
@@ -578,8 +634,14 @@ window.CompanionProduct = (() => {
   applyAppearance();
   function setTheme(theme) { return setAppearance("theme", theme); }
   function sendWorkspace(payload) {
-    for (const owner of workspaceFrames.keys()) {
-      if (owner.isConnected) owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");
+    for (const [owner, context] of workspaceFrames.entries()) {
+      if (owner.isConnected) {
+        owner.contentWindow.postMessage({
+          channel:"companion-workspace",
+          ...(context?.sessionNonce ? {sessionNonce: context.sessionNonce} : {}),
+          ...payload,
+        },"*");
+      }
     }
   }
   const target = () => catalog?.targets.find(item => item.target_id === selected.target_id
@@ -1490,7 +1552,7 @@ window.CompanionProduct = (() => {
     },20000);
     loadWorkspaceBundle(context.kind).then(html=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
-      owner.srcdoc=html;
+      owner.srcdoc=hydrateWorkspaceSrcdoc(html);
     }).catch(error=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
       clearTimeout(context.loadTimer);
@@ -1515,6 +1577,7 @@ window.CompanionProduct = (() => {
       pendingWorkshopHandoff = null;
     }
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
+      ...(context.sessionNonce ? {sessionNonce: context.sessionNonce} : {}),
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
         selection:{...selected},member_edit:context.member_edit||null,
@@ -1536,10 +1599,14 @@ window.CompanionProduct = (() => {
       }
       const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
       if ((!["host","identity","designer"].includes(context.kind) && previous.key!==context.key) || tabChanged) {
+        context.sessionNonce = createWorkspaceNonce();
         setWorkspaceLoadState(owner,"loading","正在切换当前对象…");
-        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=hydrateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
         else startWorkspace(owner,context);
-      } else sendWorkspaceContext(owner,context);
+      } else {
+        if (!context.sessionNonce && previous.sessionNonce) context.sessionNonce = previous.sessionNonce;
+        sendWorkspaceContext(owner,context);
+      }
     }
   }
   function mountWorkspace() {
@@ -1548,8 +1615,9 @@ window.CompanionProduct = (() => {
     for (const owner of document.querySelectorAll(".product-workspace-frame")) {
       const context=workspaceContext(owner);
       context.lifetime={};
+      context.sessionNonce=createWorkspaceNonce();
       workspaceFrames.set(owner,context);
-      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=hydrateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
       else startWorkspace(owner,context);
     }
   }
@@ -1608,10 +1676,11 @@ window.CompanionProduct = (() => {
     const owner=[...workspaceFrames.keys()].find(frame=>event.source===frame.contentWindow);
     if(!owner)return;
     const context=workspaceFrames.get(owner);
+    if(typeof message.sessionNonce==="string"&&message.sessionNonce&&context.sessionNonce&&message.sessionNonce!==context.sessionNonce)return;
     const valid=()=>{if(!bridgeReady||workspaceFrames.get(owner)!==context||!owner.isConnected
       || (!["host","identity","designer"].includes(context.kind)&&scopeKey()!==context.key))throw fail("scope_changed");};
     const send=payload=>{if(workspaceFrames.get(owner)?.lifetime===context.lifetime&&owner.isConnected)
-      owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");};
+      owner.contentWindow.postMessage({channel:"companion-workspace",...(context.sessionNonce?{sessionNonce:context.sessionNonce}:{}),...payload},"*");};
     if(message.kind==="draft-state"){
       if(context.kind==="identity")context.draft=message.draft;
       return;
@@ -1628,7 +1697,7 @@ window.CompanionProduct = (() => {
       context.ready=true;
       // Display labels never participate in identity checks or request routing.
       sendWorkspaceContext(owner,context);
-      send({kind:"appearance",appearance:{...appearance}});
+      send({kind:"appearance",appearance:{...appearance},tokens:collectShellThemeTokens()});
       const queued=pendingWorkspaceFocus.get(context.kind);
       if(queued&&Date.now()-queued.at<15000){
         pendingWorkspaceFocus.delete(context.kind);
@@ -2035,5 +2104,9 @@ window.CompanionProduct = (() => {
     whenBridgeReady,bridgeNow,bridgeFor,
     /* 暴露给测试：endpoint 口径只有这一处定义，它被改错过一次
        （带上插件目录名 → 宿主拼两次 → 整片「未找到该路由」）。 */
-    relative};
+    relative,
+    /* 供原生按需脚本加载器复用同一套 asset_token 刷新契约，避免过期凭证导致静默加载失败。 */
+    refreshAssetUrl: refreshWorkspaceAssetUrl,
+    collectThemeTokens: collectShellThemeTokens,
+    hydrateWorkspaceSrcdoc};
 })();

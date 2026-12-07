@@ -16,15 +16,19 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null,sessionNonce="";
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
-  const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
+  const send=payload=>parent.postMessage({channel:"companion-workspace",...(sessionNonce?{sessionNonce}:{}),...payload},"*");
   /* 外观维度：主题沿用原有通道，另外四项按 name/value 应用。
      工作区各自的样式表只用得上其中一部分，未声明的维度不会产生副作用。
      主题列表取自 theme.js 注册表，不在这里再抄一份——抄一份就会飘，
      主页面加主题而工作区不认，值会被这个白名单挡掉、主题静默不生效。 */
   const themeIds = globalThis.CompanionTheme?.IDS || ["courtyard","dawn","dusk","night","walnut","contrast"];
+  const LEGACY_THEMES = {mist:"dawn",grove:"courtyard",coral:"dusk",light:"dawn",dark:"night"};
+  const DARK_THEMES = {night:true,walnut:true,dark:true};
+  const SAFE_TOKEN_NAME = /^--(?:t|skin|bg|text|border|accent|scrim|focus|dur|sp|r|fs)(?:-[a-z0-9-]+)?$/;
+  const UNSAFE_TOKEN_VALUE = /[;{}]|url\s*\(|expression\s*\(/i;
   const appearanceDimensions={
     theme:{dataset:"theme",values:themeIds},
     density:{dataset:"density",values:["compact","standard","roomy"]},
@@ -32,18 +36,69 @@
     typeScale:{dataset:"typeScale",values:["s","m","l","xl"]},
     motion:{dataset:"motion",values:["full","low","off"]},
   };
+  const normalizeTheme=value=>{
+    const raw=String(value||"");
+    if(globalThis.CompanionTheme?.migrate)return globalThis.CompanionTheme.migrate(raw);
+    return LEGACY_THEMES[raw]||raw;
+  };
+  const syncColorScheme=theme=>{
+    const root=document.documentElement;
+    if(!root)return;
+    const scheme=DARK_THEMES[theme]?"dark":"light";
+    if(root.style&&typeof root.style==="object"){
+      try{root.style.colorScheme=scheme;}catch(_){}
+    }
+    const meta=document.querySelector?.('meta[name="color-scheme"]');
+    if(meta&&typeof meta.setAttribute==="function")meta.setAttribute("content",scheme);
+  };
+  const appliedTokenKeys=new Set();
+  const applyThemeTokens=tokens=>{
+    const style=document.documentElement?.style;
+    if(!tokens||typeof tokens!=="object"||!style||typeof style.setProperty!=="function")return 0;
+    const nextKeys=new Set();
+    let applied=0;
+    for(const [name,raw] of Object.entries(tokens)){
+      if(!SAFE_TOKEN_NAME.test(name))continue;
+      const value=String(raw??"").trim();
+      if(!value||UNSAFE_TOKEN_VALUE.test(value))continue;
+      try{
+        style.setProperty(name,value);
+        nextKeys.add(name);
+        appliedKeysRecord(name);
+        applied+=1;
+      }catch(_){}
+    }
+    if(typeof style.removeProperty==="function"){
+      for(const oldKey of [...appliedTokenKeys]){
+        if(!nextKeys.has(oldKey)){
+          try{style.removeProperty(oldKey);}catch(_){}
+          appliedTokenKeys.delete(oldKey);
+        }
+      }
+    }
+    return applied;
+  };
+  const appliedKeysRecord=name=>appliedTokenKeys.add(name);
   const applyDimension=(name,value)=>{
     const spec=appearanceDimensions[name];
     // 主题额外走一次旧名迁移：工作区若被单独打开，localStorage 里可能还是 mist/grove/coral。
-    if(name==="theme"&&globalThis.CompanionTheme)value=globalThis.CompanionTheme.migrate(value);
+    if(name==="theme")value=normalizeTheme(value);
     if(!spec||!spec.values.includes(value))return false;
-    document.documentElement.dataset[spec.dataset]=value;
+    if(document.documentElement?.dataset)document.documentElement.dataset[spec.dataset]=value;
+    if(name==="theme")syncColorScheme(value);
     document.dispatchEvent(new CustomEvent("companion-appearance-change",{detail:{name,value}}));
     return true;
   };
+  if(document.documentElement?.dataset?.theme){
+    syncColorScheme(normalizeTheme(document.documentElement.dataset.theme));
+  }
   window.addEventListener("message",event=>{
     if(event.source!==parent||event.data?.channel!=="companion-workspace")return;
     const message=event.data;
+    if(typeof message.sessionNonce==="string"&&message.sessionNonce){
+      if(!sessionNonce)sessionNonce=message.sessionNonce;
+      else if(message.sessionNonce!==sessionNonce)return;
+    }
     if(message.kind==="context"){
       context=message.context;readyResolve(context);
       document.dispatchEvent(new CustomEvent("companion-context-change",{detail:context}));return;
@@ -60,14 +115,27 @@
     if(message.kind==="host-mappings-refresh-failed"){
       document.dispatchEvent(new CustomEvent("companion-mappings-refresh-failed",{detail:message}));return;
     }
-    if(message.kind==="theme"&&appearanceDimensions.theme.values.includes(message.theme)){
-      applyDimension("theme",message.theme);
-      document.dispatchEvent(new CustomEvent("companion-theme-change",{detail:{theme:message.theme}}));
+    if(message.kind==="theme-tokens"){
+      applyThemeTokens(message.tokens);
+      if(message.theme)applyDimension("theme",message.theme);
+      document.dispatchEvent(new CustomEvent("companion-theme-change",{detail:{theme:document.documentElement?.dataset?.theme||message.theme||"",tokens:message.tokens||null}}));
+      return;
+    }
+    if(message.kind==="theme"){
+      const normalized=normalizeTheme(message.theme);
+      if(!appearanceDimensions.theme.values.includes(normalized))return;
+      if(message.tokens)applyThemeTokens(message.tokens);
+      applyDimension("theme",normalized);
+      document.dispatchEvent(new CustomEvent("companion-theme-change",{detail:{theme:normalized,tokens:message.tokens||null}}));
       return;
     }
     if(message.kind==="appearance"){
+      if(message.tokens)applyThemeTokens(message.tokens);
       if(message.appearance)for(const [name,value] of Object.entries(message.appearance))applyDimension(name,value);
       else applyDimension(message.name,message.value);
+      if(message.appearance?.theme||message.name==="theme"){
+        document.dispatchEvent(new CustomEvent("companion-theme-change",{detail:{theme:document.documentElement?.dataset?.theme||"",tokens:message.tokens||null}}));
+      }
       return;
     }
     if(message.kind==="navigate-failed"){
