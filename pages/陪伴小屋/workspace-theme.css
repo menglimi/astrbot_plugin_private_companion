@@ -3,7 +3,7 @@
    layout, dimensions or component rules into the workspace. */
 :root[data-theme] {
   color-scheme: light;
-  --radius:var(--skin-r-md,12px);
+  --radius:var(--r-md);
   --page: var(--t-canvas);
   --surface: var(--t-surface);
   --surface-soft: var(--t-surface-soft);

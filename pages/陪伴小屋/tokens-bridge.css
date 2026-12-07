@@ -63,10 +63,3 @@
 :root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
   animation-duration:0s!important;
 }
-:root[data-radius] .panel,
-:root[data-radius] .content-panel,
-:root[data-radius] .capability,
-:root[data-radius] .console-section,
-:root[data-radius] .empty-state{
-  border-radius:var(--r-lg);
-}

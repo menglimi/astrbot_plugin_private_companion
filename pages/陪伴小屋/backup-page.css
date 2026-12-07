@@ -155,7 +155,7 @@
   display: inline-flex;
   align-items: center;
   padding:1px var(--sp-1);
-  border-radius: 999px;
+  border-radius: var(--r-pill);
   border: 1px solid var(--t-line);
   font-size:var(--fs-tiny);
   color: var(--t-text-soft);

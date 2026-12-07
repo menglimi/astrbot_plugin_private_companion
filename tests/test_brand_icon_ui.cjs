@@ -215,8 +215,8 @@ test("外观与设置页展示自定义图标入口、全局搜索收录自定�
   };
   expectRuleRadius("#homeShell\\s+\\.rail-brand\\s+\\.brand-symbol\\.has-custom-icon", /border-radius\s*:\s*var\(--r-md\)/, "侧栏/移动端顶栏自定义图标");
   expectRuleRadius("\\.ap-brand-thumb", /border-radius\s*:\s*var\(--r-md\)/, "外观页图标缩略图");
-  expectRuleRadius("\\.apv-brand-mark\\.has-custom", /border-radius\s*:\s*var\(--skin-r-sm,\s*var\(--r-sm\)\)/, "外观预览窗微图标");
-  expectRuleRadius("\\.brand-icon-crop-guide", /border-radius\s*:\s*calc\(var\(--r-xl\)\s*\*\s*2\.4\)/, "裁剪工作台辅助框");
+  expectRuleRadius("\\.apv-brand-mark\\.has-custom", /border-radius\s*:\s*var\(--r-sm\)/, "外观预览窗微图标");
+  expectRuleRadius("\\.brand-icon-crop-guide", /border-radius\s*:\s*28%/, "裁剪工作台辅助框");
   expectRuleRadius("\\.brand-icon-rail-mock-badge", /border-radius\s*:\s*var\(--r-md\)/, "侧栏实时预览徽标");
   expectRuleRadius("\\.brand-icon-orb-preview", /border-radius\s*:\s*var\(--r-lg\)/, "大尺寸细节预览框");
 });
