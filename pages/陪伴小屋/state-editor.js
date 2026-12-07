@@ -205,6 +205,12 @@ window.CompanionStateEditor = (() => {
       if(!form)return;
       const dirty=draftDirty();
       const hint=form.querySelector("[data-state-draft-hint]");if(hint)hint.hidden=!dirty;
+      const weeklyProblem=form.querySelector("[data-weekly-problem]");
+      if(weeklyProblem&&weekly){
+        const text=dirty?weekly.problem(draft.values[weeklyField]||""):"";
+        weeklyProblem.textContent=text;
+        weeklyProblem.hidden=!text;
+      }
       const reset=form.querySelector('[data-state-edit="reset"]');if(reset)reset.disabled=busy||!!pending||!dirty;
       const homeCount=form.querySelector("[data-state-home-count]");
       if(homeCount)homeCount.textContent=Object.keys(maintenance.homeFeatures).filter(name=>draft.values[name+"_enabled"]&&draft.values["home_show_"+name]).length+" 项允许展示";
@@ -216,7 +222,8 @@ window.CompanionStateEditor = (() => {
     function input(event) {
       if(!draft||busy)return;
       if(weekly&&draft.kind==="planning"&&!pending) {
-        const control=event.target;
+        const control=event.target,form=control.closest?.("form");
+        weekly.rememberPanels(draft,form);
         if(control.dataset?.weeklyImport!==undefined) {
           if(event.type==="input")return;
           const file=control.files?.[0],source=draft,previous=source.values[weeklyField];
@@ -226,6 +233,7 @@ window.CompanionStateEditor = (() => {
             if(!isCurrent())return;
             source.values[weeklyField]=value;
             source.weeklyRaw=false;
+            source.weeklyReplacements?.clear();
             say("已导入课表，保存后生效。");
             emit();
           }).catch(problem=>{
@@ -236,11 +244,19 @@ window.CompanionStateEditor = (() => {
           return;
         }
         if(control.dataset?.weeklyInput) {
-          if(weekly.input(draft,control))emit();
-          else syncDraftControls(control.closest?.("form"));
+          try {
+            if(weekly.input(draft,control,event.type)){say("");emit();}
+            else syncDraftControls(form);
+          } catch (problem) {
+            say(problem.message,true);
+            emit();
+          }
           return;
         }
-        if(control.dataset?.stateField===weeklyField)draft.weeklyRaw=true;
+        if(control.dataset?.stateField===weeklyField){
+          draft.weeklyRaw=true;
+          draft.weeklyReplacements?.clear();
+        }
       }
       const weatherPart=event.target.dataset?.stateWeatherLocation;
       if(draft.kind==="weather"&&weatherPart&&Object.hasOwn(draft.weatherLocationParts,weatherPart)) {
@@ -395,6 +411,12 @@ window.CompanionStateEditor = (() => {
           if(weekly.action(draft,weeklyButton)) {
             say("");
             emit();
+            const action=weeklyButton.dataset.weeklyAction;
+            const focusId={mode:draft.weeklyRaw?"state-weekly-json":"state-weekly-mode",
+              "remove-slot":"state-weekly-add-slot","remove-override":"state-weekly-add-override",
+              "remove-replacement":`state-weekly-add-replacement-${weeklyButton.dataset.weeklyIndex}`,
+              remove:"state-weekly-add"}[action];
+            if(focusId)document.getElementById(focusId)?.focus({preventScroll:true});
           }
         } catch(problem) {
           say(problem.message,true);
@@ -419,6 +441,8 @@ window.CompanionStateEditor = (() => {
       if(action==="reset"&&!busy&&draft){
         draft.values={...draft.base};
         if(draft.kind==="weather")draft.weatherLocationParts=maintenance.weatherLocationParts(draft.base.planning_weather_location);
+        draft.weeklyReplacements?.clear();
+        draft.weeklyNewDate="";
         say("已重置为上次保存的值。");emit();
       }
       if(action==="recover")send(true);
