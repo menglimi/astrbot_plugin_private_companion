@@ -2488,11 +2488,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if channel == "group":
             try:
                 candidate_kwargs = {}
-                if group_owner_entries is not None and len(group_owner_entries) > 1:
+                if group_debounced_entries and len(group_debounced_entries) > 1:
                     candidate_kwargs["merged_event_ids"] = tuple(
-                        message_id for item in group_owner_entries[:-1]
-                        if (message_id := str(getattr(getattr(item[0], "message_obj", None),
+                        message_id for item in group_debounced_entries
+                        if item[0] is not event
+                        and (message_id := str(getattr(getattr(item[0], "message_obj", None),
                                                      "message_id", "") or "")))
+                if group_owner_entries is not None and len(group_owner_entries) > 1:
                     candidate_kwargs["latest_native_text"] = group_owner_entries[-1][1]
                 candidate = await self.staging.group_reply_candidate(event, **candidate_kwargs)
                 if candidate.failure is not None:
@@ -2526,7 +2528,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
-            if group_owner_entries is not None and len(group_owner_entries) > 1:
+            if candidate_kwargs.get("merged_event_ids"):
                 group_admission = dict(group_admission)
                 group_admission["debounced_event_ids"] = candidate_kwargs["merged_event_ids"]
         logger.info("[CompanionV2] 核心回复准入检查 event_ref=%s channel=%s", event_ref, channel)

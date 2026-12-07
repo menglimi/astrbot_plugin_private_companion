@@ -164,7 +164,7 @@ class CoreReplyDecisionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             manager.flush(current.key)
             await asyncio.gather(first_task, latest_task, peer_task)
 
-        candidate.assert_awaited_once_with(latest)
+        candidate.assert_awaited_once_with(latest, merged_event_ids=("group-merge-at", "group-merge-peer"))
         self.assertTrue(first.call_llm)
         self.assertTrue(followup.call_llm)
         self.assertEqual(latest.message_str, "今晚几点开会？")
