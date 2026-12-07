@@ -1,6 +1,9 @@
 """Delegate native media sends through a context local to one admitted event."""
 
+from collections.abc import Mapping
 from copy import copy, deepcopy
+import json
+import threading
 
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.message.components import Image
@@ -210,6 +213,45 @@ class CurrentReplySendTool(SendMessageToUserTool):
             raise TaskError("core_reply_tool_event_changed", "the admitted native reply event changed")
         assert_core_reply_connection(self._event)
 
+    @classmethod
+    def bind_cached(cls, original, event, state, submit) -> "CurrentReplySendTool":
+        """Clone a cached Pydantic-validated send tool prototype and bind only per-event state."""
+        channel = str(state["prepared"].get("channel") or "")
+        try:
+            params_key = json.dumps(original.parameters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            params_key = id(original.parameters)
+        cache_key = (
+            cls,
+            original.name,
+            original.description,
+            params_key,
+            bool(original.active),
+            original.handler_module_path,
+            channel,
+        )
+        with _SEND_TOOL_PROTOTYPE_LOCK:
+            prototype = _SEND_TOOL_PROTOTYPES.get(cache_key)
+        if prototype is None:
+            # Construct via cls.__init__ once per signature so any subclass or upstream
+            # description/schema enrichments are captured into the cached prototype.
+            constructed = cls(original, event, state, submit)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = _clone_json_value(constructed.parameters)
+            cached_proto._original = cached_proto._event = cached_proto._state = None
+            cached_proto._prepared = cached_proto._origin = cached_proto._submit = None
+            with _SEND_TOOL_PROTOTYPE_LOCK:
+                if len(_SEND_TOOL_PROTOTYPES) >= _SEND_TOOL_PROTOTYPES_MAX:
+                    oldest = next(iter(_SEND_TOOL_PROTOTYPES))
+                    _SEND_TOOL_PROTOTYPES.pop(oldest, None)
+                _SEND_TOOL_PROTOTYPES[cache_key] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = _clone_json_value(prototype.parameters)
+        bound._original, bound._event, bound._state = original, event, state
+        bound._prepared, bound._origin, bound._submit = state["prepared"], event.unified_msg_origin, submit
+        return bound
+
     def observe(self, stage, result=None):
         self._state["_notify_delivery"](stage)
         if stage != "finished":
@@ -245,6 +287,41 @@ class CurrentReplySendTool(SendMessageToUserTool):
         return result
 
 
+_SEND_TOOL_PROTOTYPE_LOCK = threading.Lock()
+_SEND_TOOL_PROTOTYPES: dict[tuple, CurrentReplySendTool] = {}
+_SEND_TOOL_PROTOTYPES_MAX = 64
+
+
+def clear_core_reply_send_tool_cache() -> None:
+    """Clear cached CurrentReplySendTool prototypes (primarily for test isolation)."""
+    with _SEND_TOOL_PROTOTYPE_LOCK:
+        _SEND_TOOL_PROTOTYPES.clear()
+
+
+def _clone_json_value(value):
+    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_clone_json_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_clone_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    return value
+
+
+def _build_fast_toolset(tools) -> ToolSet:
+    from astrbot.core.agent.tool import FunctionTool
+    items = list(tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(ToolSet)
+        object.__setattr__(toolset, "tools", items)
+        return toolset
+    return ToolSet(tools=items)
+
+
 def inject_core_reply_send_tool(event, req, *, submit=None):
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     tools = getattr(getattr(req, "func_tool", None), "tools", ())
@@ -253,9 +330,9 @@ def inject_core_reply_send_tool(event, req, *, submit=None):
     replacements = []
     for tool in tools:
         original = tool._original if isinstance(tool, CurrentReplySendTool) else tool
-        replacements.append(CurrentReplySendTool(original, event, state, submit)
+        replacements.append(CurrentReplySendTool.bind_cached(original, event, state, submit)
                             if isinstance(original, SendMessageToUserTool) and original.handler is None else tool)
     if any(new is not old for new, old in zip(replacements, tools)):
-        req.func_tool = ToolSet(tools=replacements)
+        req.func_tool = _build_fast_toolset(replacements)
         return True
     return False
