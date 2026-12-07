@@ -2295,6 +2295,20 @@ class StateMaintenance:
                 if dirty_at is not None and dirty_at > job["at"]:
                     self._schedule_trailing_refresh(context, dirty_at)
             self._record_chat_dream_fragment(job, data)
+            self._emit_role_state_changed(
+                context,
+                revision=committed_revision,
+                data=data,
+                receipt=receipt,
+                source="state_maintenance",
+            )
+            if combined_cal is not None and calendar_items:
+                await self._emit_schedule_changed_async(
+                    context,
+                    action="calendar.plan.intervention",
+                    source="state_maintenance.combined",
+                    extra={"mode": "intervention", "saved": len(calendar_items)},
+                )
             return TaskResult("succeeded", effect="committed", result_ref=digest(receipt),
                 receipt_ref=receipt["operation_id"], operation_id=receipt["operation_id"])
         except BaseException as error:
@@ -2306,6 +2320,77 @@ class StateMaintenance:
             if run.task.task_id not in self.committed:
                 self.gateway.ledger.discard(result.call_id)
             raise
+
+    def _extension_event_channel(self):
+        emitter = (
+            getattr(self.app, "emit_extension_event", None)
+            or getattr(self.runtime, "emit_extension_event", None)
+        )
+        if not callable(emitter):
+            return None
+        has_subs = (
+            getattr(self.app, "has_extension_subscribers", None)
+            or getattr(self.runtime, "has_extension_subscribers", None)
+        )
+        if callable(has_subs) and not has_subs("role.state_changed"):
+            return None
+        return emitter
+
+    def _emit_role_state_changed(
+        self,
+        context,
+        *,
+        revision,
+        data,
+        receipt=None,
+        source="state_maintenance",
+    ):
+        emitter = self._extension_event_channel()
+        if emitter is None:
+            return
+        try:
+            from .snapshot_projection import build_role_state_changed_payload
+
+            payload = build_role_state_changed_payload(
+                context,
+                revision=revision,
+                data=data,
+                receipt=receipt,
+                updated_at=(receipt.get("updated_at") if isinstance(receipt, dict) else None) or stamp(self.tasks.now()),
+                action="state.maintain",
+                source=source,
+            )
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
+
+    async def _emit_schedule_changed_async(
+        self,
+        context,
+        *,
+        action="calendar.plan.intervention",
+        source="state_maintenance.combined",
+        extra=None,
+    ):
+        emitter = self._extension_event_channel()
+        if emitter is None:
+            return
+        try:
+            from .snapshot_projection import build_schedule_changed_payload
+
+            payload = await asyncio.to_thread(
+                build_schedule_changed_payload,
+                self.app,
+                self.runtime,
+                context,
+                now=self.tasks.now(),
+                action=action,
+                source=source,
+                extra=extra,
+            )
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
 
     def _pending_post_wake_effect(self, context, at):
         """Peek an unconsumed bounded post-wake dream energy shift for this role."""

@@ -129,6 +129,52 @@ class StateWebAPI:
 
                 result = await asyncio.to_thread(execute_mutation)
                 self._status_cache = None
+                if getattr(result, "is_success", False) and isinstance(data, dict):
+                    action_name = str(data.get("action") or "")
+                    if action_name in ("state.write", "cycle.align", "maintain") or action_name.startswith("calendar."):
+                        from .extension_bus import extension_bus_for
+                        bus = extension_bus_for(getattr(controller, "context", None)) or extension_bus_for(controller)
+                        if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                            target = getattr(getattr(session, "profile", None), "target", None)
+                            role_id = str(
+                                getattr(getattr(getattr(target, "role_binding", None), "role", None), "subject_id", "") or ""
+                            ).strip()
+                            unwrapped = result.unwrap() if callable(getattr(result, "unwrap", None)) else {}
+                            if action_name.startswith("calendar."):
+                                from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                                schedule_payload = await asyncio.to_thread(
+                                    build_schedule_changed_payload,
+                                    session.application,
+                                    runtime,
+                                    target,
+                                    now=observed_at,
+                                    action=action_name,
+                                    source="state_api",
+                                    extra={"schedule": unwrapped if isinstance(unwrapped, dict) else {}},
+                                )
+                                bus.emit_event_nowait("role.state_changed", schedule_payload)
+                            else:
+                                bus.emit_event_nowait("role.state_changed", {
+                                    "kind": "mood",
+                                    "action": action_name,
+                                    "source": "state_api",
+                                    "mood_changed": True,
+                                    "role_id": role_id,
+                                    "state": unwrapped if isinstance(unwrapped, dict) else {},
+                                })
+                                if action_name == "state.write":
+                                    from companion_v2.role_work.state.snapshot_projection import build_role_state_changed_payload
+
+                                    state_payload = build_role_state_changed_payload(
+                                        target,
+                                        data=data.get("data") if isinstance(data.get("data"), dict) else None,
+                                        receipt=unwrapped if isinstance(unwrapped, dict) else None,
+                                        updated_at=observed_at,
+                                        action=action_name,
+                                        source="state_api",
+                                    )
+                                    bus.emit_event_nowait("role.state_changed", state_payload)
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

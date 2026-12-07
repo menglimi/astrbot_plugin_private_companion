@@ -279,6 +279,37 @@ def project_location_context(
         parts.append(f"约 {updated_minutes_ago} 分钟前更新")
     if activity_note:
         parts.append("活动备注：" + activity_note)
+    raw_travel = snapshot.get("travel")
+    if isinstance(raw_travel, dict) and raw_travel.get("active") is True:
+        mode_label = _text(raw_travel.get("mode_label"), 24)
+        destination = _text(raw_travel.get("destination"), MAX_PLACE_NAME)
+        eta_raw = _number(raw_travel.get("eta_minutes"))
+        eta_minutes = max(0, int(round(eta_raw))) if eta_raw is not None and eta_raw >= 0 else None
+        eta_source = _text(raw_travel.get("eta_source"), 24)
+        travel_view = {
+            "active": True,
+            "current_phase": _text(raw_travel.get("current_phase"), 24) or "en_route",
+        }
+        if mode_label:
+            travel_view["mode_label"] = mode_label
+        if destination and destination != place_name:
+            travel_view["destination"] = destination
+        if eta_minutes is not None:
+            travel_view["eta_minutes"] = eta_minutes
+        if eta_source:
+            travel_view["eta_source"] = eta_source
+        result["travel"] = travel_view
+        travel_clause = ""
+        if mode_label and destination:
+            travel_clause = f"正在{mode_label}前往{destination}"
+        elif destination:
+            travel_clause = f"正在前往{destination}"
+        elif mode_label:
+            travel_clause = f"正在{mode_label}途中"
+        if eta_minutes is not None:
+            travel_clause = (travel_clause + f"（预计约 {eta_minutes} 分钟到达）") if travel_clause else f"预计约 {eta_minutes} 分钟到达"
+        if travel_clause:
+            parts.append(travel_clause)
     result["summary"] = "；".join(parts)
     return result
 
