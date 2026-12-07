@@ -26,6 +26,7 @@ from companion_v2.diagnostics.readonly_status import read_p6_readonly_status
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .memory_page_api import MemoryPageAPI
 from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
+from .turn_semantics_bus import TurnSemanticsBus, get_turn_semantics, turn_semantics_bus_for
 
 # Deprecated import surface for older host tests/extensions. It contains only
 # genuine external providers; bundled modules are never placed here.
@@ -520,6 +521,18 @@ class UnifiedCompanionExtensionAPI:
     async def read_memory_page_photo(self, *, target_plugin_id="", photo_ref=""):
         return await self._memory_page.read_photo(
             target_plugin_id=target_plugin_id, photo_ref=photo_ref)
+
+    def turn_semantics_bus(self) -> TurnSemanticsBus:
+        """Return the neutral per-turn semantic bus (bridges to CEP v1 when installed)."""
+        return turn_semantics_bus_for(getattr(self.controller, "context", None))
+
+    def get_turn_semantics(self, turn_id: str) -> dict[str, Any] | None:
+        """Read the shared ``turn_semantics.v1`` snapshot for ``turn_id`` without re-parsing."""
+        return get_turn_semantics(turn_id, host_context=getattr(self.controller, "context", None))
+
+    def subscribe_turn_semantics(self, callback, *, subscriber_id: str | None = None) -> str:
+        """Subscribe to neutral ``turn.semantics_resolved`` events (CEP or standalone)."""
+        return self.turn_semantics_bus().subscribe(callback, subscriber_id=subscriber_id)
 
     def capabilities(self):
         return {"api_version": self.api_version, "product_id": PRODUCT_ID,
