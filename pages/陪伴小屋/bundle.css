@@ -6813,6 +6813,7 @@ body.state-connected{min-width:320px}
 .reply-debounce-badge.is-ok{border-color:var(--t-ok-quiet);background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .reply-debounce-badge.is-warn{border-color:var(--t-warn-quiet);background:var(--t-warn-quiet);color:var(--t-warn-ink)}
 .reply-debounce-badge.is-muted{border-color:var(--t-line);background:var(--t-surface-soft);color:var(--t-text-soft)}
+.reply-debounce-fix{display:block;margin-top:var(--sp-2);max-width:100%;white-space:normal}
 
 /* expression-config.css */
 .expression-page{display:grid;gap:var(--sp-4);min-width:0}
