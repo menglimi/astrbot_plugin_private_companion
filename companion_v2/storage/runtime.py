@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
+import os
 import re
 from pathlib import Path
 import sqlite3
 import sys
-from threading import Condition, Lock, RLock, get_ident, local
+from threading import Condition, Lock, RLock, current_thread, get_ident, local, main_thread
 import time
 from typing import Iterator
 
@@ -283,6 +285,99 @@ def _running_task_key():
         return asyncio.current_task()
     except RuntimeError:
         return None
+
+
+SYNC_SQLITE_GUARD_ENV_VAR = "COMPANION_GUARD_SYNC_SQLITE_MAIN_THREAD"
+_SYNC_SQLITE_GUARD_MODES = frozenset(("off", "warn", "raise"))
+_SYNC_SQLITE_GUARD_OVERRIDE: ContextVar[str | None] = ContextVar(
+    "companion_sync_sqlite_guard_mode",
+    default=None,
+)
+
+
+def _resolve_sync_sqlite_guard_mode() -> str:
+    override = _SYNC_SQLITE_GUARD_OVERRIDE.get()
+    if override is not None:
+        return override
+    raw = os.environ.get(SYNC_SQLITE_GUARD_ENV_VAR)
+    if not raw:
+        return "off"
+    normalized = raw.strip().lower()
+    return normalized if normalized in _SYNC_SQLITE_GUARD_MODES else "off"
+
+
+@contextmanager
+def guard_main_thread_sync_sqlite(mode: str = "raise") -> Iterator[str]:
+    """Temporarily set the main-thread synchronous SQLite guard mode.
+
+    Supported modes are ``"off"``, ``"warn"``, and ``"raise"``. Uses a
+    ``ContextVar`` so tests can safely nest overrides and always restore the
+    prior setting on exit.
+    """
+    normalized = str(mode).strip().lower()
+    if normalized not in _SYNC_SQLITE_GUARD_MODES:
+        raise ValueError(
+            f"Invalid sync SQLite guard mode {mode!r}; expected one of 'off', 'warn', or 'raise'"
+        )
+    token = _SYNC_SQLITE_GUARD_OVERRIDE.set(normalized)
+    try:
+        yield normalized
+    finally:
+        _SYNC_SQLITE_GUARD_OVERRIDE.reset(token)
+
+
+def _format_sync_sqlite_caller(*, max_frames: int = 4) -> tuple[str, str]:
+    frame = sys._getframe(1)
+    while frame is not None and Path(frame.f_code.co_filename).name in {"runtime.py", "contextlib.py"}:
+        frame = frame.f_back
+    if frame is None:
+        frame = sys._getframe(1)
+    caller = f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}:{frame.f_code.co_name}"
+    frames: list[str] = []
+    cursor = frame
+    while cursor is not None and len(frames) < max_frames:
+        frames.append(f"{Path(cursor.f_code.co_filename).name}:{cursor.f_lineno}({cursor.f_code.co_name})")
+        cursor = cursor.f_back
+    return caller, " <- ".join(frames)
+
+
+def _guard_main_thread_sync_sqlite(operation: str, *, statement: str = "") -> None:
+    """Detect synchronous SQLite calls executed on the main thread inside a running asyncio loop.
+
+    Defaults to ``off`` for zero production runtime overhead. Worker threads
+    (``asyncio.to_thread`` / ``ThreadPoolExecutor``) and synchronous startup
+    paths without a running event loop are always permitted.
+    """
+    mode = _resolve_sync_sqlite_guard_mode()
+    if mode == "off":
+        return
+    if current_thread() is not main_thread():
+        return
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    caller, stack_summary = _format_sync_sqlite_caller()
+    sql_suffix = ""
+    if statement:
+        collapsed = " ".join(statement.split())
+        if len(collapsed) > StorageRuntime.SLOW_OPERATION_STATEMENT_CHARS:
+            collapsed = collapsed[:StorageRuntime.SLOW_OPERATION_STATEMENT_CHARS] + "…"
+        sql_suffix = f" sql={collapsed!r}"
+    if mode == "raise":
+        raise RuntimeError(
+            f"Synchronous SQLite '{operation}' called on the main thread while an asyncio "
+            f"event loop is running (caller={caller}{sql_suffix}). "
+            f"Offload via asyncio.to_thread() or read_*_async()."
+        )
+    logger.warning(
+        "V2 SQLite main-thread sync guard mode=warn operation=%s caller=%s thread=%s stack=%s%s",
+        operation,
+        caller,
+        current_thread().name,
+        stack_summary,
+        sql_suffix,
+    )
 
 
 @dataclass(slots=True)
@@ -1368,6 +1463,7 @@ class StorageRuntime:
 
     def checkpoint_passive(self) -> tuple[int, int, int]:
         """Checkpoint committed WAL pages on a maintenance connection."""
+        _guard_main_thread_sync_sqlite("checkpoint_passive")
         started = time.perf_counter()
         with self._lock:
             self._require_connection()
@@ -1408,6 +1504,7 @@ class StorageRuntime:
     def transaction(self, *, require_outermost: bool = False) -> Iterator[sqlite3.Connection]:
         """Compose repository writes; nested success is not an outer commit."""
 
+        _guard_main_thread_sync_sqlite("transaction")
         diagnostic = self._current_snapshot_diagnostic()
         if diagnostic is not None and not diagnostic["writer_owned"]:
             raise StorageOpenError("a read snapshot cannot be promoted to a write transaction")
@@ -1491,6 +1588,7 @@ class StorageRuntime:
     def read_snapshot(self) -> Iterator[sqlite3.Connection]:
         """Keep related reads on one SQLite snapshot, also inside an owned write."""
 
+        _guard_main_thread_sync_sqlite("read_snapshot")
         started = time.perf_counter()
         diagnostic = self._current_snapshot_diagnostic()
         owns_diagnostic = diagnostic is None
@@ -1703,6 +1801,7 @@ class StorageRuntime:
             raise
 
     def read_one(self, statement: str, parameters: tuple[object, ...]) -> sqlite3.Row | None:
+        _guard_main_thread_sync_sqlite("read_one", statement=statement)
         started = time.perf_counter()
         lock_acquired = started
         finished = None
@@ -1723,6 +1822,7 @@ class StorageRuntime:
                                         statement=statement)
 
     def read_all(self, statement: str, parameters: tuple[object, ...]) -> tuple[sqlite3.Row, ...]:
+        _guard_main_thread_sync_sqlite("read_all", statement=statement)
         started = time.perf_counter()
         lock_acquired = started
         finished = None
