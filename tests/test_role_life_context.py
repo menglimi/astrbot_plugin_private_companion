@@ -4,12 +4,17 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 import unittest
+from unittest.mock import patch
 
+from astrbot_host.core_reply_perception import _strip_hoisted_rules, build_static_contract
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
-from companion_v2.conversation.life_context import ConversationLifeContext, LIFE_INSTRUCTION, MAX_ACTIVITIES, MAX_PAYLOAD_CHARS
+from companion_v2.conversation.life_context import (
+    ConversationLifeContext, LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE, MAX_ACTIVITIES,
+    MAX_PAYLOAD_CHARS, life_reference_instruction,
+)
 from companion_v2.conversation.messages import ConversationMessages
 from companion_v2.execution.models import Lane, TaskError, digest
-from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, SubjectKind, SubjectRef
+from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, ScopeKind, SubjectKind, SubjectRef
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.model_gateway.models import Amount, ProviderResponse
 from companion_v2.role_work.journal import RoleJournalService
@@ -19,6 +24,8 @@ from companion_v2.role_work.life.context import RoleLifeContextReader
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State, RoleReadingReceipt
 from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.sources.models import SourceRecord
+from companion_v2.system_prompts.catalog import CORE_REPLY_LIFE_STYLE
+from companion_v2.system_prompts.context import SystemPromptContext
 from tests.test_conversation_messages import MessageFixture
 from tests.test_management_access import INSTALLATION, NOW, SCOPE
 
@@ -104,6 +111,22 @@ class LifeContextFixture(MessageFixture):
 
 
 class LifeContextTests(LifeContextFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_life_style_override_preserves_material_contract_across_reply_paths(self):
+        self.diary()
+        custom = "问到日记时，先聊当天印象最深的一件小事。"
+        with patch.object(SystemPromptContext, "overrides", return_value={"reply_life": custom}):
+            await self.generate()
+        instruction = self.called[-1][1].original.instruction
+        self.assertIn(custom, instruction)
+        self.assertIn(LIFE_MATERIAL_GUIDANCE, instruction)
+        self.assertNotIn(CORE_REPLY_LIFE_STYLE, instruction)
+
+        contract, hoisted, _ = build_static_contract(ScopeKind.PRIVATE, {"custom_life_reference_style": True})
+        self.assertIn(LIFE_MATERIAL_GUIDANCE, contract)
+        self.assertNotIn(CORE_REPLY_LIFE_STYLE, contract)
+        self.assertEqual(_strip_hoisted_rules(life_reference_instruction({"reply_life": custom}), hoisted), custom)
+        self.assertEqual(_strip_hoisted_rules(life_reference_instruction({"reply_life": ""}), hoisted), "")
+
     async def test_current_activity_read_span_and_subjective_writing_reach_original_role(self):
         reading = self.reading()
         self.activity("sleep", work=RoleWorkSpec("sleep", self.context.key, "sleep-request", due_at=NOW + timedelta(minutes=1)))

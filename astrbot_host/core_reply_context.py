@@ -22,7 +22,7 @@ from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCT
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
-from companion_v2.conversation.life_context import LIFE_INSTRUCTION, PUBLIC_READING_INSTRUCTION
+from companion_v2.conversation.life_context import PUBLIC_READING_INSTRUCTION, life_reference_instruction
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
@@ -1137,7 +1137,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
-            return _material_section("角色生活", LIFE_INSTRUCTION, life_materials)
+            return _material_section("角色生活", life_reference_instruction(prompt_overrides), life_materials)
 
         def private_public_reading():
             settings = perception_settings()
@@ -1358,6 +1358,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 application, context, perception_settings(), at)
         except Exception:
             static_contract_features = None
+    if "reply_life" in prompt_overrides and not is_group_scope:
+        static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),

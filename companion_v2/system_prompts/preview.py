@@ -253,6 +253,12 @@ def build_preview():
                 injection_slot="user_context",
                 condition="由日记与生活设置独立控制，不受状态仅感受模式影响",
             ),
+            _setting(
+                "reply_life",
+                "普通私聊中含活动、阅读、日记或梦境资料",
+                injection_slot="user_context",
+                trigger_condition="普通私聊的生活记录可用时",
+            ),
             _material(
                 "私聊与感知材料",
                 "[当前时间] [主动消息回执] [本轮原话]",
