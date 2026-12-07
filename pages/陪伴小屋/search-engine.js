@@ -364,7 +364,9 @@
     ["海外时区", "夏令时", "角色所在地时间", "本地时间策略", "calendar_timezone"],
     ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
     ["前台应用摘要", "屏幕上报", "手机画面上报", "screen_upload_enabled", "activity_enabled"],
-    ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url"],
+    ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url", "Tailscale", "组网地址"],
+    ["二维码", "扫码", "扫一扫", "扫码配对", "二维码配对", "配对二维码", "手机扫码", "手机配对", "连接手机", "手机二维码", "companion://pair"],
+    ["已配对设备", "已连接设备", "吊销设备", "断开手机", "踢掉设备", "30天刷新令牌", "刷新令牌", "持久会话", "重启掉配对"],
     ["设置层管理", "删除设置层", "配置层级", "空壳层", "幽灵层", "恢复继承", "清除覆盖"],
   ];
 
@@ -2309,6 +2311,29 @@
         aliases: ["情绪回落", "情绪自然回落节奏", "情绪半衰期", "positive_half_life_minutes"],
         location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "positive_half_life_minutes", selector: '[data-self-affect-field="positive_half_life_minutes"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
       },
+      /* 4l. 手机端连接 · 手机扫码配对与已连接设备（移动网关 V2） */
+      {
+        group: "mobile.connection",
+        groupTitle: "手机端连接",
+        section: "qr_pairing",
+        sectionTitle: "手机扫码配对",
+        field: "mobile_qr_pairing",
+        label: "手机扫码配对与配对二维码",
+        help: "生成 120 秒一次性配对二维码，支持 Tailscale 与局域网直连一键切换及 30 天刷新令牌自动续签。",
+        aliases: ["二维码", "扫码", "扫一扫", "扫码配对", "二维码配对", "配对二维码", "手机配对", "连接手机", "手机扫码", "Tailscale", "局域网直连", "companion://pair"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-qr-section], #mobilePairingTitle" },
+      },
+      {
+        group: "mobile.connection",
+        groupTitle: "手机端连接",
+        section: "paired_devices",
+        sectionTitle: "已连接设备管理",
+        field: "mobile_paired_devices",
+        label: "已配对设备与 30 天刷新令牌管理",
+        help: "查看已配对 Android 手机在线状态、30 天刷新令牌有效期，并支持单设备安全吊销。",
+        aliases: ["已配对设备", "已连接设备", "吊销设备", "断开手机", "踢掉设备", "30天刷新令牌", "刷新令牌", "持久会话", "重启掉配对"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-devices-section], #mobileGatewayTitle" },
+      },
     ];
     return entries;
   }
@@ -2430,7 +2455,8 @@
 
     /* 3. Native extension schemas (game / live / reality / together) */
     const NATIVE_EXT_EXTRA_ALIASES = {
-      "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址"],
+      "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址", "固定外部地址", "Tailscale"],
+      "reality.mobile.pairing_token": ["配对令牌", "手动配对令牌", "轮换配对令牌", "扫码配对", "手机配对"],
       "reality.mobile.host": ["移动端网关监听地址", "手机连不上", "局域网监听"],
       "reality.mobile.screen_upload_enabled": ["手机画面上报", "移动端画面", "屏幕上报"],
       "reality.mobile.activity_enabled": ["前台应用摘要", "手机活动状态"],
