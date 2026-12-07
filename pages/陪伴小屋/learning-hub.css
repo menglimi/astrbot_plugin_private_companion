@@ -321,7 +321,8 @@
 #expressionWorkspace .wb-switch{justify-self:end}
 #expressionWorkspace .wb-actions,#expressionWorkspace .wb-pending{grid-column:1/-1;margin:0}
 #expressionWorkspace .wb-actions{justify-content:flex-end;padding-top:var(--sp-3);border-top:0}
-#expressionWorkspace .wb-field.is-dirty{box-shadow:inset 3px 0 var(--t-accent)}
+#expressionWorkspace .wb-field.is-dirty{position:relative}
+#expressionWorkspace .wb-field.is-dirty::before{content:"";position:absolute;left:5px;top:7px;bottom:7px;width:3px;border-radius:var(--r-pill);background:var(--t-accent);pointer-events:none}
 #expressionWorkspace .wb-footer{display:none}
 @media(max-width:760px){#expressionWorkspace .wb-card-body{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:520px){
@@ -416,9 +417,10 @@ body:has(.learning-hub.is-review) #homeShell[data-away="true"] .stage-region{vis
 .learning-review-workspace .lh-review-queue-head p{margin:var(--sp-1) 0 0;color:var(--t-text-faint);font-size:var(--fs-micro)}
 .learning-review-workspace .lh-review-queue-head>span{color:var(--t-text-faint);font-size:var(--fs-tiny);font-variant-numeric:tabular-nums;white-space:nowrap}
 .learning-review-workspace .lh-review-queue-list{flex:0 0 auto;min-height:0;overflow-y:visible;overscroll-behavior:auto;display:flex;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3)}
-.learning-review-workspace .lh-review-row-wrap{display:grid;grid-template-columns:16px 22px minmax(0,1fr);align-items:start;gap:var(--sp-2);padding:var(--sp-2);border:1px solid transparent;border-radius:var(--r-sm);background:var(--t-surface-soft);transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.learning-review-workspace .lh-review-row-wrap{position:relative;display:grid;grid-template-columns:16px 22px minmax(0,1fr);align-items:start;gap:var(--sp-2);padding:var(--sp-2);border:1px solid transparent;border-radius:var(--r-sm);background:var(--t-surface-soft);transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .learning-review-workspace .lh-review-row-wrap:hover{border-color:var(--t-line-firm)}
-.learning-review-workspace .lh-review-row-wrap.is-selected{border-color:var(--t-accent);background:var(--t-surface-raised);box-shadow:inset 3px 0 0 var(--t-accent-solid)}
+.learning-review-workspace .lh-review-row-wrap.is-selected{border-color:var(--t-accent);background:var(--t-surface-raised)}
+.learning-review-workspace .lh-review-row-wrap.is-selected::before{content:"";position:absolute;left:4px;top:7px;bottom:7px;width:3px;border-radius:var(--r-pill);background:var(--t-accent-solid);pointer-events:none}
 .learning-review-workspace .lh-review-check{justify-self:center;width:16px;height:16px;margin:3px 0 0;cursor:pointer}
 .learning-review-workspace .lh-review-index{padding-top:3px;color:var(--t-text-faint);font-size:var(--fs-micro);font-variant-numeric:tabular-nums;text-align:right}
 .learning-review-workspace .lh-review-row{display:flex;flex-direction:column;gap:var(--sp-1);width:100%;min-width:0;padding:0;border:0;background:transparent;color:var(--t-text);text-align:left;cursor:pointer}

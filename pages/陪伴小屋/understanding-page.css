@@ -43,7 +43,8 @@
 .understanding-panel-heading h3{margin:0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
 .understanding-scope-badge{flex:none;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font-size:var(--fs-micro);white-space:nowrap}
 .understanding-editor-workspace{min-width:0}
-.understanding-editor-workspace .reply-scope-note{margin:0 0 var(--sp-4);padding:var(--sp-3) var(--sp-4);border:1px solid var(--t-line);border-left:3px solid var(--t-accent);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft)}
+.understanding-editor-workspace .reply-scope-note{position:relative;margin:0 0 var(--sp-4);padding:var(--sp-3) var(--sp-4) var(--sp-3) calc(var(--sp-4) + 6px);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft)}
+.understanding-editor-workspace .reply-scope-note::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--t-accent);pointer-events:none}
 .understanding-editor-workspace .reply-scope-note strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:600}
 .understanding-editor-workspace .reply-scope-note p{margin:var(--sp-1) 0 0;color:var(--t-text-soft)}
 .understanding-editor-workspace .wb-card{border:0!important;border-radius:0!important;background:transparent!important;box-shadow:none!important}

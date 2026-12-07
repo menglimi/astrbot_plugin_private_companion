@@ -52,7 +52,7 @@
 .voice-preview-badge{margin-left:auto;color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
 .voice-preview-text{margin:0;padding:var(--sp-2) 0;color:var(--t-text);font-size:var(--fs-body);line-height:1.8}
 .voice-wave{display:flex;align-items:flex-end;gap:3px;height:34px;padding:0 2px}
-.voice-wave i{flex:1;min-height:6px;height:calc(var(--h) * 1%);border-radius:3px;
+.voice-wave i{flex:1;min-height:6px;height:calc(var(--h) * 1%);border-radius:var(--r-pill);
   background:linear-gradient(180deg,var(--t-accent),
     color-mix(in srgb,var(--t-accent) 42%,transparent));transition:height .2s ease}
 .voice-hero.is-off .voice-wave i{background:var(--t-line-firm)}
@@ -94,22 +94,28 @@
 /* 语音配置卡：用轻质圆角子卡 + 左侧柔和覆盖边线替代无图例的高矮参差层轨竖条，
    保证同行控件底部基线严格对齐、ⓘ 固定右上角不孤立换行、数字框与单位同行不拆散。 */
 #replyWorkspace.expression-voice-focus .wb-field{
+  position:relative;
   grid-template-columns:0 minmax(0,1fr);align-items:stretch;
   gap:var(--sp-1) 0;height:100%;box-sizing:border-box;
-  padding:var(--sp-3) var(--sp-4);
+  padding:var(--sp-3) var(--sp-4) var(--sp-3) calc(var(--sp-4) + 4px);
   border:1px solid var(--t-line);border-radius:var(--r-sm);
   background:var(--t-surface-soft);
   transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease;
 }
 #replyWorkspace.expression-voice-focus .wb-field>.wb-rail{display:none}
 #replyWorkspace.expression-voice-focus .wb-field:not(.is-inherited){
-  border-left:3px solid var(--t-accent);background:var(--t-surface);
+  --accent-bar:var(--t-accent);background:var(--t-surface);
+}
+#replyWorkspace.expression-voice-focus .wb-field:not(.is-inherited)::before,
+#replyWorkspace.expression-voice-focus .wb-field.is-dirty::before{
+  content:"";position:absolute;left:5px;top:8px;bottom:8px;width:3px;
+  border-radius:var(--r-pill);background:var(--accent-bar);pointer-events:none;
 }
 #replyWorkspace.expression-voice-focus .wb-field.is-dirty{
+  --accent-bar:var(--t-accent-solid);
   border-color:color-mix(in srgb,var(--t-accent) 45%,var(--t-line-firm));
-  border-left:3px solid var(--t-accent-solid);background:var(--t-surface);
+  background:var(--t-surface);
 }
-#replyWorkspace.expression-voice-focus .wb-field.is-dirty::before{display:none}
 #replyWorkspace.expression-voice-focus .wb-field:hover{
   border-color:color-mix(in srgb,var(--t-accent) 32%,var(--t-line-firm));
 }

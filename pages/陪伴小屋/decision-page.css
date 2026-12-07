@@ -45,7 +45,7 @@
 .decision-signal b{font-weight:650}
 .decision-signal span{color:var(--t-text-soft);overflow-wrap:anywhere}
 .decision-reference-list{display:grid;gap:var(--sp-2)}
-.decision-reference-list>div{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border-radius:calc(var(--r-xs) * 1.2);background:var(--t-surface-soft)}
+.decision-reference-list>div{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-3);min-width:0;padding:var(--sp-3);border-radius:var(--r-sm);background:var(--t-surface-soft)}
 .decision-reference-list b{color:var(--t-text-strong);font-size:var(--fs-tiny)}
 .decision-reference-list span{overflow-wrap:anywhere;color:var(--t-text-soft);font-size:var(--fs-tiny);text-align:right}
 .decision-shortcuts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--sp-3);min-width:0}
@@ -60,7 +60,8 @@
    卡内由共享工作台 workbench.css 驱动均衡 2 列软底子卡、总开关通栏与 3 项对等开关 3 列网格。 */
 .decision-editors{gap:var(--sp-4)}
 .decision-editors .wb{gap:var(--sp-4)}
-.decision-editors .reply-scope-note{margin:0 0 var(--sp-4);padding:var(--sp-3) var(--sp-4);border:1px solid var(--t-line);border-left:3px solid var(--t-accent);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft)}
+.decision-editors .reply-scope-note{position:relative;margin:0 0 var(--sp-4);padding:var(--sp-3) var(--sp-4) var(--sp-3) calc(var(--sp-4) + 6px);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text-soft)}
+.decision-editors .reply-scope-note::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--t-accent);pointer-events:none}
 .decision-editors .reply-scope-note strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:600}
 .decision-editors .reply-scope-note p{margin:var(--sp-1) 0 0;color:var(--t-text-soft)}
 .decision-editors .wb-card-head{display:none}

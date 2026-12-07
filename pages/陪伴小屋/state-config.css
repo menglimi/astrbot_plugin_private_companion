@@ -47,9 +47,13 @@
   display:grid;align-content:start;gap:var(--sp-2);min-width:0;padding:0;border:0;
 }
 .state-config-page .state-workspace-overview[data-value-kind="narrative"] .state-workspace-current{
-  padding:var(--sp-4) var(--sp-5);border-radius:var(--r-md);
+  position:relative;
+  padding:var(--sp-4) var(--sp-5) var(--sp-4) calc(var(--sp-5) + 6px);border-radius:var(--r-md);
   background:var(--t-surface-soft);border:1px solid var(--t-line);
-  border-left:3px solid var(--state-tone-bar);
+}
+.state-config-page .state-workspace-overview[data-value-kind="narrative"] .state-workspace-current::before{
+  content:"";position:absolute;left:6px;top:10px;bottom:10px;width:3px;
+  border-radius:var(--r-pill);background:var(--state-tone-bar);pointer-events:none;
 }
 .state-config-page .state-workspace-current>span{
   font-size:var(--fs-micro);font-weight:600;letter-spacing:.02em;color:var(--state-tone-ink);

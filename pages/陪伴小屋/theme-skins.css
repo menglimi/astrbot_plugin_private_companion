@@ -22,8 +22,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,se
   background-size:var(--skin-canvas-size,auto);background-attachment:fixed}
 #homeShell .rail{background-color:var(--t-surface);background-image:var(--skin-canvas-pattern,none);
   background-size:var(--skin-canvas-size,auto);border-right-color:var(--t-line);border-top-color:var(--t-line)}
-#homeShell .shell-nav-link{border-radius:var(--skin-r-xs,var(--r-sm))}
-#homeShell .shell-nav-link[aria-pressed="true"]{box-shadow:inset 3px 0 var(--t-accent)}
+#homeShell .shell-nav-link{border-radius:var(--r-sm)}
 #homeShell .shell-panel{border-radius:var(--r-lg);box-shadow:var(--t-shadow-lift)}
 #homeShell .shell-panel-head{background-color:var(--t-surface-soft);
   background-image:var(--skin-canvas-pattern,none);background-size:var(--skin-canvas-size,auto)}

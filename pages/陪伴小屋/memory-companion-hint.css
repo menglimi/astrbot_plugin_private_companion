@@ -2,25 +2,38 @@
  * 全部使用 tokens.css 语义变量，零硬编码色值，兼容六套主题。 */
 
 .mc-hint-card {
+  position: relative;
   display: grid;
   gap: var(--sp-2);
-  padding: var(--sp-3);
+  padding: var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 8px);
   border: 1px solid var(--t-line-firm);
-  border-left: 3px solid var(--t-warn);
-  border-radius: var(--r-sm);
+  border-radius: var(--r-lg);
   background: var(--t-warn-quiet);
   color: var(--t-text);
   box-shadow: var(--t-shadow);
+  --accent-bar: var(--t-warn);
   transition: border-color .18s ease, background-color .18s ease, transform .18s ease;
 }
 
+.mc-hint-card::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--accent-bar, var(--t-warn));
+  pointer-events: none;
+}
+
 .mc-hint-card.is-ok {
-  border-left-color: var(--t-ok);
+  --accent-bar: var(--t-ok);
   background: var(--t-ok-quiet);
 }
 
 .mc-hint-card.is-compact {
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) calc(var(--sp-3) + 8px);
   margin-bottom: var(--sp-3);
 }
 
@@ -35,7 +48,7 @@
   display: inline-flex;
   align-items: center;
   padding: calc(var(--sp-1) / 2) var(--sp-2);
-  border-radius: var(--r-xs);
+  border-radius: var(--r-pill);
   background: color-mix(in srgb, var(--t-warn) 16%, transparent);
   color: var(--t-warn-ink);
   font-size: var(--fs-micro);
@@ -87,7 +100,7 @@
   max-height: calc(100dvh - 32px);
   padding: 0;
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-lg);
+  border-radius: var(--r-xl);
   background: var(--t-surface);
   color: var(--t-text);
   box-shadow: var(--t-shadow-lift);

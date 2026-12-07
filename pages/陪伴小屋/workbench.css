@@ -803,7 +803,7 @@
   color:var(--t-text-faint);font:600 10px/1 var(--numeric-font)}
 .wb-quote textarea{
   min-height:0;height:auto;resize:none;overflow:hidden;line-height:1.7;
-  border-bottom-left-radius:4px;box-shadow:var(--t-shadow);
+  border-bottom-left-radius:var(--r-micro);box-shadow:var(--t-shadow);
 }
 .wb-quote-remove{display:grid;place-items:center;width:24px;height:24px;margin-top:var(--sp-1);
   border:1px solid var(--t-line-firm);border-radius:50%;background:var(--t-surface);
