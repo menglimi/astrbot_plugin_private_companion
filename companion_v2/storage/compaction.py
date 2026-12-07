@@ -35,6 +35,10 @@ from companion_v2.storage.native_dedup import (
 from companion_v2.storage.runtime import table_exists
 from companion_v2.storage.semantic import REACTION_FILE_MARKER, SemanticStore
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
+from companion_v2.storage.history_archive import (
+    DEFAULT_HISTORY_ARCHIVE_DAYS,
+    archive_cold_history,
+)
 from companion_v2.storage.telemetry_archive import (
     ARCHIVE_FILENAME,
     DEFAULT_TELEMETRY_TTL_DAYS,
@@ -550,9 +554,15 @@ def compact_and_slim_databases(
     if dedup_native:
         steps["dedup"] = dedup_native_storage(runtime)
 
-    # 2. Cold telemetry archiving + pre-aggregated daily rollups.
+    # 2. Cold telemetry archiving + pre-aggregated daily rollups + 30d 6-table cold history archiving.
     if archive_telemetry:
         steps["archive"] = archive_cold_telemetry(runtime, ttl_days=effective_ttl_days, now=now)
+        steps["history_archive"] = archive_cold_history(
+            runtime,
+            ttl_days=max(DEFAULT_HISTORY_ARCHIVE_DAYS, effective_ttl_days),
+            now=now,
+            data_root=rt_root,
+        )
 
     # 2b. Safe TTL pruning of leaked/expired ephemeral runtime_metadata entries.
     if prune_metadata:

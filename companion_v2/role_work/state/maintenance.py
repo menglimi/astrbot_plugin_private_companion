@@ -1304,9 +1304,10 @@ class StateMaintenance:
         self.worker_schedules[context.key] = (row["context_key"], row["revision"], periodic)
         worker.add_done_callback(lambda done: self.app.notify())
 
-    def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
-                          sleep_execution=None, cycle_timeline=None, growth_refs=None,
-                          active_life_lease=None):
+    def _idle_env_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
+                              sleep_execution=None, cycle_timeline=None, growth_refs=None,
+                              active_life_lease=None):
+        """Environment-only fingerprint (excluding local_day_bucket) for deterministic idle decay."""
         if calendar is None:
             calendar = self._calendar(context, now)
         if activities is None:
@@ -1353,7 +1354,6 @@ class StateMaintenance:
         )
         return digest({
             "settings_token": token,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
             "calendar": calendar_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
@@ -1362,11 +1362,26 @@ class StateMaintenance:
             "life_lease": lease_node,
         })
 
-    def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint):
+    def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
+                          sleep_execution=None, cycle_timeline=None, growth_refs=None,
+                          active_life_lease=None):
+        env_fp = self._idle_env_fingerprint(
+            context, settings, token, now,
+            calendar=calendar, activities=activities, sleep_execution=sleep_execution,
+            cycle_timeline=cycle_timeline, growth_refs=growth_refs, active_life_lease=active_life_lease,
+        )
+        return digest({
+            "env_fingerprint": env_fp,
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+        })
+
+    def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint, env_fingerprint=None):
+        payload = {"revision": revision, "settled_at": stamp(settled_at), "fingerprint": fingerprint}
+        if isinstance(env_fingerprint, str) and env_fingerprint:
+            payload["env_fingerprint"] = env_fingerprint
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (self._idle_fingerprint_key(context),
-             encode({"revision": revision, "settled_at": stamp(settled_at), "fingerprint": fingerprint})))
+            (self._idle_fingerprint_key(context), encode(payload)))
 
     def _dialogue_stale_key(self, context):
         return DIALOGUE_STALE_PREFIX + role_schedule_key(context)
@@ -1564,7 +1579,7 @@ class StateMaintenance:
         cal_for_check = self._calendar(context, now, start=settled_at)
         if _calendar_transition_crossed(cal_for_check, since=settled_at, now=now):
             return None
-        current_fp = self._idle_fingerprint(
+        current_env_fp = self._idle_env_fingerprint(
             context, settings, token, now,
             calendar=calendar if calendar is not None else cal_for_check,
             activities=activities,
@@ -1572,9 +1587,54 @@ class StateMaintenance:
             cycle_timeline=cycle_timeline,
             growth_refs=growth_refs,
         )
-        if current_fp != saved.get("fingerprint"):
-            return None
-        return record, elapsed_minutes
+        current_fp = digest({
+            "env_fingerprint": current_env_fp,
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+        })
+        if current_fp == saved.get("fingerprint"):
+            return record, elapsed_minutes
+        # Idle day-bucket flip with zero external/calendar/condition/dialogue changes:
+        # apply deterministic resting decay without burning a background LLM round.
+        if saved.get("env_fingerprint") and current_env_fp == saved.get("env_fingerprint"):
+            self._apply_deterministic_idle_bucket_decay(
+                context, record=record, now=now, elapsed_minutes=elapsed_minutes,
+                new_fingerprint=current_fp, env_fingerprint=current_env_fp,
+            )
+            return record, elapsed_minutes
+        return None
+
+    def _apply_deterministic_idle_bucket_decay(
+        self, context, *, record, now, elapsed_minutes: float, new_fingerprint: str, env_fingerprint: str
+    ) -> None:
+        """Advance resting numeric dimensions gently on an idle day-bucket flip without calling LLM."""
+        try:
+            values = record.get("values") if isinstance(record, dict) else None
+            updated = False
+            if isinstance(values, dict) and elapsed_minutes >= 15.0:
+                step = max(1, min(5, int(elapsed_minutes // 30)))
+                for key, baseline in (("energy", 70), ("stress", 20), ("mood_score", 65)):
+                    val = values.get(key)
+                    if type(val) in (int, float):
+                        if val > baseline:
+                            values[key] = max(baseline, val - step)
+                            updated = True
+                        elif val < baseline:
+                            values[key] = min(baseline, val + step)
+                            updated = True
+            with self.runtime.transaction() as connection:
+                self._save_idle_fingerprint(
+                    connection, context,
+                    revision=record.get("revision"),
+                    settled_at=datetime.fromisoformat(record["updated_at"]) if isinstance(record.get("updated_at"), str) else now,
+                    fingerprint=new_fingerprint,
+                    env_fingerprint=env_fingerprint,
+                )
+            logger.info(
+                "[CompanionV2] 空闲时段桶翻转采用确定性稳态回落（跳过 LLM） schedule=%s elapsed_min=%.1f decayed=%s",
+                role_schedule_key(context)[:12], elapsed_minutes, updated,
+            )
+        except Exception:
+            logger.debug("[CompanionV2] 空闲时段桶确定性回落降级", exc_info=True)
 
     def _event_is_trivial_phatic(self, candidate, event):
         try:
@@ -2249,17 +2309,22 @@ class StateMaintenance:
                     preserve_mood_dynamics=mood_error is not None)
                 if not job.get("intervention"):
                     maintenance_context.settle_dialogue(self, context, job["at"])
-                idle_fp = self._idle_fingerprint(
+                idle_env_fp = self._idle_env_fingerprint(
                     context, job["settings"], job["token"], job["at"],
                     calendar=job["calendar"], activities=job["activities"],
                     sleep_execution=job["sleep_execution"],
                     cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"],
                     active_life_lease=job.get("active_life_lease"))
+                idle_fp = digest({
+                    "env_fingerprint": idle_env_fp,
+                    "local_day_bucket": _local_day_bucket(job["at"], self._idle_timezone(job["settings"])),
+                })
                 committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
                 if type(committed_revision) is not int:
                     committed_revision = job["revision"] + 1
                 self._save_idle_fingerprint(connection, context, revision=committed_revision,
-                                            settled_at=job["at"], fingerprint=idle_fp)
+                                            settled_at=job["at"], fingerprint=idle_fp,
+                                            env_fingerprint=idle_env_fp)
                 self._clear_dialogue_stale(connection, context, through=job["at"])
                 review = job["review_appointment"]
                 review_appointment.settle(self.runtime, connection, role_schedule_key(context), review,

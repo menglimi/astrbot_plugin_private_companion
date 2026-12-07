@@ -1310,6 +1310,10 @@ class CompanionApplication:
             PERIODIC_HIGH_WATER_RATIO,
             PERIODIC_LOW_WATER_RATIO,
         )
+        from companion_v2.storage.history_archive import (
+            DEFAULT_HISTORY_ARCHIVE_DAYS,
+            archive_cold_history,
+        )
         from companion_v2.storage.telemetry_archive import (
             DEFAULT_TELEMETRY_TTL_DAYS,
             archive_cold_telemetry,
@@ -1321,6 +1325,11 @@ class CompanionApplication:
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
         task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
+        history_archive_stats = archive_cold_history(
+            self.runtime,
+            ttl_days=max(DEFAULT_HISTORY_ARCHIVE_DAYS, int(ttl_days)),
+            now=now_at,
+        )
         metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
         task_prune = self.tasks.prune_terminal_tasks(
             retention_days=task_retention_days,
@@ -1333,6 +1342,7 @@ class CompanionApplication:
             archive_stats.get("core_rows_archived", 0) > 0
             or archive_stats.get("live_core_rows_slimmed", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
+            or history_archive_stats.get("total_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
             or task_prune.tasks_deleted > 0
         )
