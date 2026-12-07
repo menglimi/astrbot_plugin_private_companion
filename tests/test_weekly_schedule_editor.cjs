@@ -7,7 +7,7 @@ const test = require("node:test");
 let chromium;
 try { ({chromium} = require("playwright")); } catch {}
 
-test("the weekly schedule editor saves the role draft and preserves imported overrides", {
+test("the weekly schedule editor preserves imports and saves visual slot and date changes", {
   skip: chromium ? false : "未安装 playwright",
 }, async t => {
   const house = path.join(__dirname, "../pages/陪伴小屋");
@@ -74,12 +74,41 @@ test("the weekly schedule editor saves the role draft and preserves imported ove
   await page.getByText("已导入课表，保存后生效。").first().waitFor();
   await page.locator("#state-weekly-day-2").press("Enter");
   await page.locator('[data-weekly-action="add"]').press("Enter");
-  await page.getByLabel("安排名称").fill("晚班");
-  await page.getByLabel("开始时间").fill("18:00");
-  await page.getByLabel("结束时间").fill("20:00");
+  const title = page.getByLabel("安排名称", {exact: true});
+  await title.pressSequentially("晚班");
+  assert.equal(await title.evaluate(node => document.activeElement === node), true);
+  await page.getByLabel("开始时间", {exact: true}).fill("18:00");
+  await page.getByLabel("结束时间", {exact: true}).fill("17:00");
+  assert.match(await page.locator("[data-weekly-problem]").innerText(), /起止时间无效/);
+  await page.getByLabel("结束时间", {exact: true}).fill("20:00");
   await page.getByLabel("重复周期").selectOption("odd");
   await page.getByLabel("起始周").fill("1");
   await page.getByLabel("结束周").fill("9");
+
+  await page.locator("#state-weekly-slots").press("Enter");
+  const originalSlot = page.getByLabel("节次名称", {exact: true});
+  await originalSlot.fill("上午课");
+  await originalSlot.press("Tab");
+  assert.equal(await page.locator("[data-weekly-panel=slots]").evaluate(panel => panel.open), true);
+  await page.getByRole("button", {name: "添加节次"}).press("Enter");
+  await page.getByLabel("节次开始时间").nth(1).fill("14:00");
+  await page.getByLabel("节次结束时间").nth(1).fill("15:00");
+
+  await page.locator("#state-weekly-overrides").press("Enter");
+  await page.getByLabel("新增调整日期").fill("2026-12-16");
+  await page.getByRole("button", {name: "添加当天调整"}).press("Enter");
+  const override = page.locator("#state-weekly-override-1-action");
+  await override.selectOption("replace");
+  await page.getByRole("button", {name: "添加临时安排"}).press("Enter");
+  await page.getByLabel("临时安排名称").fill("补课");
+  await page.locator("#state-weekly-override-1-0-slot").selectOption("节次 1");
+  await override.selectOption("cancel");
+  await override.selectOption("replace");
+  assert.equal(await page.getByLabel("临时安排名称").inputValue(), "补课");
+  await page.locator("#state-weekly-remove-slot-1").press("Enter");
+  assert.equal(await page.locator("#state-weekly-override-1-0-start").inputValue(), "14:00");
+  assert.equal(await page.locator("#state-weekly-override-1-0-end").inputValue(), "15:00");
+  assert.equal(await page.locator("[data-weekly-problem]").isVisible(), false);
 
   for (const width of [920, 360]) {
     await page.setViewportSize({width, height: 800});
@@ -88,8 +117,10 @@ test("the weekly schedule editor saves the role draft and preserves imported ove
       last: grid.lastElementChild.getBoundingClientRect().right - grid.getBoundingClientRect().left,
     }));
     assert.ok(layout.last <= layout.columns + 1, "all weekdays should fit in the viewport");
+    const panel = page.locator("[data-weekly-panel=overrides]");
+    assert.equal(await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1), true);
     if (process.env.COMPANION_WEEKLY_SCREENSHOTS)
-      await page.locator(".state-weekly-grid").screenshot({path: path.join(
+      await panel.screenshot({path: path.join(
         process.env.COMPANION_WEEKLY_SCREENSHOTS, `weekly-schedule-${width}.png`)});
   }
   const download = page.waitForEvent("download");
@@ -104,7 +135,11 @@ test("the weekly schedule editor saves the role draft and preserves imported ove
   assert.deepEqual(Object.keys(command.changes), ["planning_weekly_schedule"]);
   assert.deepEqual(JSON.parse(command.changes.planning_weekly_schedule), {
     ...imported,
-    entries: [...imported.entries, {weekday: 2, title: "晚班", start: "18:00", end: "20:00",
-      parity: "odd", weeks: [1, 9]}],
+    slots: {"上午课": imported.slots["上午班"]},
+    entries: [{...imported.entries[0], slot: "上午课"},
+      {weekday: 2, title: "晚班", start: "18:00", end: "20:00", parity: "odd", weeks: [1, 9]}],
+    overrides: {...imported.overrides, "2026-12-16": {
+      action: "replace", entries: [{title: "补课", start: "14:00", end: "15:00"}],
+    }},
   });
 });
