@@ -104,13 +104,37 @@ async function testRapidFilterSwitchNotDroppedAndUnmountSafe() {
   assert.match(host.innerHTML, /回复生成异常中断/);
   assert.doesNotMatch(host.innerHTML, /qq:private:stale/);
 
-  // Enter key in search input triggers load
+  // IME composition Enter (isComposing=true or keyCode=229) must NOT trigger premature load
+  let imePrevented = 0;
   host.dispatch("keydown", {
     key: "Enter",
-    preventDefault() {},
+    isComposing: true,
+    keyCode: 13,
+    preventDefault() { imePrevented++; },
+    target: {matches: sel => sel === "[data-audit-q]"},
+  });
+  host.dispatch("keydown", {
+    key: "Enter",
+    isComposing: false,
+    keyCode: 229,
+    preventDefault() { imePrevented++; },
     target: {matches: sel => sel === "[data-audit-q]"},
   });
   await flush();
+  assert.equal(pending.length, 2, "IME composition Enter must not fire audit request");
+  assert.equal(imePrevented, 0, "IME composition Enter must not call preventDefault");
+
+  // Normal Enter key in search input triggers load
+  let normalPrevented = 0;
+  host.dispatch("keydown", {
+    key: "Enter",
+    isComposing: false,
+    keyCode: 13,
+    preventDefault() { normalPrevented++; },
+    target: {matches: sel => sel === "[data-audit-q]"},
+  });
+  await flush();
+  assert.equal(normalPrevented, 1);
   assert.equal(pending.length, 3);
 
   // Unmount mid-flight -> late resolve must not throw!

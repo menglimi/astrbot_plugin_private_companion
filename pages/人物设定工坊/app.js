@@ -1139,7 +1139,10 @@
   $("copy-right").addEventListener("click", () => copySide("right"));
   $("copy-saved-full").addEventListener("click", () => copyText(lastSavedText || leftText(), "已保存的人格全文"));
   $("save").addEventListener("click", saveDraft);
-  $("note").addEventListener("keydown", event => { if (event.key === "Enter") saveDraft(); });
+  $("note").addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter") saveDraft();
+  });
   $("review-sections").addEventListener("input", event => {
     const area = event.target.closest("[data-review-section]");
     if (area) { rightSections[area.dataset.reviewSection] = area.value; paintReviewMetrics(); paintChecklist(); persist(); return; }

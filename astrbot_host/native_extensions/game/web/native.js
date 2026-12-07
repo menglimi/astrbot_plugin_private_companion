@@ -28,7 +28,7 @@
   let partnerMeta = {name: "", avatar_url: ""};
   let activeTheme = "light";
   let emittedFinishedKey = "";
-  let timer = 0;
+  let timer = null;
   let busy = false;
   let selected = null;
   let selectedPiece = null;
@@ -1369,12 +1369,55 @@
     }
   }
 
+  const POLL_INTERVAL_MS = 1800;
+
+  function isPageHidden() {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+
+  function stopPolling() {
+    if (timer !== null) {
+      window.clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function startPolling() {
+    if (!token || timer !== null || isPageHidden()) return;
+    timer = window.setInterval(() => {
+      if (isPageHidden()) {
+        stopPolling();
+        return;
+      }
+      return load();
+    }, POLL_INTERVAL_MS);
+  }
+
+  function handleVisibilityChange() {
+    if (!token) return;
+    if (isPageHidden()) {
+      stopPolling();
+    } else {
+      void load();
+      startPolling();
+    }
+  }
+
   initThemeAndEmbed();
   if (!token) {
     setNotice("对局链接无效", true);
   } else {
     load({quiet: false});
-    timer = window.setInterval(() => load(), 1800);
+    startPolling();
+    document.addEventListener?.("visibilitychange", handleVisibilityChange);
   }
-  window.addEventListener("pagehide", () => window.clearInterval(timer));
+  window.addEventListener("pagehide", () => {
+    stopPolling();
+    document.removeEventListener?.("visibilitychange", handleVisibilityChange);
+  });
+  window.addEventListener("pageshow", event => {
+    if (!token || !event.persisted) return;
+    document.addEventListener?.("visibilitychange", handleVisibilityChange);
+    handleVisibilityChange();
+  });
 })();

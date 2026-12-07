@@ -36,6 +36,7 @@ window.CompanionTour = (() => {
   let promptEl = null;
   let returnFocusEl = null;
   let settleTimers = [];
+  let repositionRaf = null;
 
   const esc = v => String(v ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -50,11 +51,42 @@ window.CompanionTour = (() => {
     return Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
   };
 
+  const rafFn = () => (typeof requestAnimationFrame === "function"
+    ? requestAnimationFrame
+    : (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+      ? window.requestAnimationFrame : null));
+  const cafFn = () => (typeof cancelAnimationFrame === "function"
+    ? cancelAnimationFrame
+    : (typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function"
+      ? window.cancelAnimationFrame : null));
+
   function clearSettleTimers() {
     for (const id of settleTimers) {
       if (typeof clearTimeout === "function") clearTimeout(id);
     }
     settleTimers = [];
+  }
+
+  function cancelRepositionRaf() {
+    if (repositionRaf !== null) {
+      const cancel = cafFn();
+      if (cancel) cancel(repositionRaf);
+      repositionRaf = null;
+    }
+  }
+
+  function scheduleReposition() {
+    if (!active || !layer) return;
+    const raf = rafFn();
+    if (!raf) {
+      repositionCurrent();
+      return;
+    }
+    if (repositionRaf !== null) return;
+    repositionRaf = raf(() => {
+      repositionRaf = null;
+      repositionCurrent();
+    });
   }
 
   function findStepTarget(step) {
@@ -209,6 +241,7 @@ window.CompanionTour = (() => {
   function renderStep() {
     if (!layer || !active) return;
     clearSettleTimers();
+    cancelRepositionRaf();
     const steps = resolveSteps();
     const list = steps.length ? steps : STEPS;
     index = Math.max(0, Math.min(index, list.length - 1));
@@ -234,8 +267,8 @@ window.CompanionTour = (() => {
         </footer>
       </section>`;
     positionCard(target);
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => repositionCurrent());
+    if (rafFn()) {
+      scheduleReposition();
     }
     if (didScroll && typeof setTimeout === "function") {
       settleTimers.push(setTimeout(() => repositionCurrent(), 120));
@@ -255,22 +288,72 @@ window.CompanionTour = (() => {
 
   function onKeydown(event) {
     if (!active) return;
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault?.();
       event.stopPropagation?.();
       stop(true);
       return;
     }
-    if (event.key === "ArrowRight") { event.preventDefault?.(); index++; renderStep(); return; }
-    if (event.key === "ArrowLeft" && index > 0) { event.preventDefault?.(); index--; renderStep(); }
+    if (event.key === "Tab" && typeof layer?.querySelectorAll === "function") {
+      const focusables = Array.from(layer.querySelectorAll(".ctour-card button:not([disabled])"));
+      if (focusables.length > 0 && typeof document !== "undefined") {
+        const currentIdx = focusables.indexOf(document.activeElement);
+        event.preventDefault?.();
+        const nextIdx = event.shiftKey
+          ? (currentIdx <= 0 ? focusables.length - 1 : currentIdx - 1)
+          : (currentIdx < 0 || currentIdx >= focusables.length - 1 ? 0 : currentIdx + 1);
+        focusables[nextIdx]?.focus?.();
+        return;
+      }
+    }
+    const steps = resolveSteps();
+    const list = steps.length ? steps : STEPS;
+    const isLast = index >= list.length - 1;
+    if (event.key === "ArrowRight") {
+      event.preventDefault?.();
+      if (isLast) {
+        stop(true);
+      } else {
+        index++;
+        renderStep();
+      }
+      return;
+    }
+    if (event.key === "ArrowLeft" && index > 0) {
+      event.preventDefault?.();
+      index--;
+      renderStep();
+      return;
+    }
+    if (event.key === "Enter") {
+      const actionEl = event.target?.closest?.("[data-tour-action]")
+        || (typeof document !== "undefined" ? document.activeElement?.closest?.("[data-tour-action]") : null);
+      const action = actionEl?.dataset?.tourAction;
+      if (action) {
+        event.preventDefault?.();
+        if (action === "close" || action === "finish") {
+          stop(true);
+        } else if (action === "prev" && index > 0) {
+          index--;
+          renderStep();
+        } else if (action === "next") {
+          if (isLast) stop(true);
+          else { index++; renderStep(); }
+        }
+      } else if (isLast) {
+        event.preventDefault?.();
+        stop(true);
+      }
+    }
   }
 
   function onResize() {
-    repositionCurrent();
+    scheduleReposition();
   }
 
   function onScroll() {
-    repositionCurrent();
+    scheduleReposition();
   }
 
   function dismissPrompt() {
@@ -280,6 +363,7 @@ window.CompanionTour = (() => {
 
   function stop(markSeen = false) {
     clearSettleTimers();
+    cancelRepositionRaf();
     if (markSeen) storageSet(SEEN_KEY, "1");
     active = false;
     if (layer) {

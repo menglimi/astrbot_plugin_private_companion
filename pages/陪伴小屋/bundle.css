@@ -23422,6 +23422,11 @@ body.room-editing .product-scope{display:none}
   font-size:var(--fs-tiny);
   line-height:1.55;
 }
+.qs-notice.is-warn{
+  border-color:color-mix(in srgb,var(--t-warn) 38%,var(--t-line));
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+}
 .qs-notice.is-error{
   border-color:color-mix(in srgb,var(--t-risk) 42%,var(--t-line));
   background:var(--t-risk-quiet);
@@ -23971,6 +23976,7 @@ body.room-editing .product-scope{display:none}
   right:var(--sp-5);
   bottom:var(--sp-5);
   z-index:75;
+  box-sizing:border-box;
   width:min(calc(100vw - var(--sp-6)),360px);
   display:flex;
   flex-direction:column;
@@ -23980,6 +23986,14 @@ body.room-editing .product-scope{display:none}
   border-radius:var(--r-lg);
   background:var(--t-surface-raised);
   box-shadow:var(--t-shadow-lift);
+}
+@media (max-width: 640px){
+  .ctour-invite{
+    left:var(--sp-3);
+    right:var(--sp-3);
+    width:auto;
+    bottom:calc(76px + env(safe-area-inset-bottom));
+  }
 }
 .ctour-invite-copy{
   display:flex;

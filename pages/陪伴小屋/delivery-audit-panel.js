@@ -315,6 +315,7 @@
 
   function onKeydown(event) {
     if (!state) return;
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && event.target && event.target.matches && event.target.matches("[data-audit-q]")) {
       if (typeof event.preventDefault === "function") event.preventDefault();
       void load();

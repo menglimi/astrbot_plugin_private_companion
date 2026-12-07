@@ -451,3 +451,233 @@ test("CompanionTour 侧栏外观步骤优先聚光 [data-shell-section=\"appeara
   assert.ok(spotHeight > 0 && spotHeight < 100, `聚光高度应紧贴侧栏外观按钮而非整个侧栏: height=${spotHeight}`);
   tour.stop(false);
 });
+
+test("极速开箱向导未绑定时选「群聊活宝」如实提示部分生效，绑定后才报全量生效", async () => {
+  async function runGroupSparkCase({ bound }) {
+    const writes = [];
+    const statusPayload = {
+      step: bound ? "complete" : "binding",
+      ready: bound,
+      binding: { confirmed: bound },
+      model: { provider_id: "claude-main", providers: [{ id: "claude-main", name: "claude-main" }] },
+      profile_summary: { loaded: false },
+      preset_summary: { loaded: false },
+      memory_companion: { state: "unknown" },
+      capabilities: {},
+    };
+    const sandbox = {
+      window: {
+        navigate() {},
+        CompanionProduct: {
+          role: () => (bound
+            ? { role_id: "r1", role_name: "林晚", config_api: "/astrbot_plugin_private_companion/targets/t1/roles/r1/config" }
+            : null),
+          relative: p => p.replace(/^\/astrbot_plugin_private_companion\//, ""),
+          request: async (method, route, body) => {
+            if (route === "setup/status") return statusPayload;
+            if (method === "GET" && (route === "setup/config" || route.endsWith("/config"))) {
+              const sec = body?.sections;
+              if (!bound && sec === "group_participation") {
+                const err = new Error("confirm the core administrator private window first");
+                err.code = "setup_binding_confirmation_required";
+                throw err;
+              }
+              return {
+                sections: {
+                  [sec]: {
+                    edit_token: `tok-${sec}`,
+                    fields: sec === "proactive.contact"
+                      ? { enabled: {}, automatic_enabled: {}, proactive_intensity_preset: {}, max_contacts_24h: {}, quiet_enabled: {} }
+                      : { enable_group_social_context: {}, enable_group_interjection: {} },
+                  },
+                },
+              };
+            }
+            if (method === "POST" && route.endsWith("/configure")) {
+              writes.push(body);
+              return { ok: true };
+            }
+            return { ok: true };
+          },
+        },
+      },
+      crypto: { randomUUID: () => "uuid-group-spark" },
+      Promise, Set, Map, Array, Object, String, Number, RegExp, Math, Date, JSON, Error,
+    };
+    vm.runInNewContext(readPage("quickstart-wizard.js"), sandbox);
+    const api = sandbox.window.CompanionQuickstartWizard;
+    const host = makeEventHost();
+    api.mount(host);
+    await new Promise(r => setImmediate(r));
+    host.fire("click", { target: { closest: s => (s === "[data-qs-step]" ? { dataset: { qsStep: "3" } } : null) } });
+    host.fire("click", { target: { closest: s => (s === "[data-qs-preset]" ? { dataset: { qsPreset: "group_spark" } } : null) } });
+    host.fire("click", { target: { closest: s => (s === "[data-qs-action]" ? { dataset: { qsAction: "apply-preset" } } : null) } });
+    await new Promise(r => setImmediate(r));
+    const step4Html = host.innerHTML;
+    host.fire("click", { target: { closest: s => (s === "[data-qs-step]" ? { dataset: { qsStep: "3" } } : null) } });
+    const step3Html = host.innerHTML;
+    api.unmount();
+    return { writes, step4Html, step3Html };
+  }
+
+  const unbound = await runGroupSparkCase({ bound: false });
+  assert.equal(unbound.writes.length, 1);
+  assert.equal(unbound.writes[0].section, "proactive.contact");
+  assert.match(unbound.step4Html, /class="qs-notice is-warn"/);
+  assert.match(unbound.step4Html, /已保存私聊基础节奏。完成窗口绑定后，可重新应用预设以启用群聊/);
+  assert.doesNotMatch(unbound.step4Html, /已应用「群聊活宝」预设/);
+  assert.doesNotMatch(unbound.step3Html, /qs-preset-badge is-live">已应用/);
+
+  const bound = await runGroupSparkCase({ bound: true });
+  assert.equal(bound.writes.length, 2);
+  assert.deepEqual(bound.writes.map(w => w.section), ["proactive.contact", "group_participation"]);
+  assert.doesNotMatch(bound.step4Html, /class="qs-notice is-warn"/);
+  assert.match(bound.step4Html, /已应用「群聊活宝」预设/);
+  assert.match(bound.step3Html, /qs-preset-badge is-live">已应用/);
+});
+
+test("CompanionTour 375px 避让底栏样式、scroll/resize rAF 合并节流与清理、末步键盘完成", () => {
+  const tourCss = readPage("companion-tour.css");
+  assert.match(
+    tourCss,
+    /@media\s*\(max-width:\s*640px\)\s*\{[\s\S]*?\.ctour-invite\s*\{[\s\S]*?left:\s*var\(--sp-3\)[\s\S]*?right:\s*var\(--sp-3\)[\s\S]*?width:\s*auto[\s\S]*?bottom:\s*calc\(76px\s*\+\s*env\(safe-area-inset-bottom\)\)/,
+    "375px 窄屏 .ctour-invite 必须避让底栏与安全区",
+  );
+
+  let measureCalls = 0;
+  let focusedBack = 0;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  const cancelledRafs = [];
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const storage = new Map();
+  const opener = { isConnected: true, focus() { focusedBack++; } };
+  const targetEl = {
+    getBoundingClientRect: () => {
+      measureCalls++;
+      return { top: 120, bottom: 200, left: 20, right: 200, width: 180, height: 80 };
+    },
+    scrollIntoView() {},
+    closest: () => null,
+    parentElement: null,
+  };
+  const cardEl = { style: {}, dataset: {}, getBoundingClientRect: () => ({ width: 320, height: 180 }) };
+  const spotEl = { style: {}, hidden: false };
+  const backdropEl = { classList: { toggle() {} } };
+  const doc = {
+    activeElement: opener,
+    documentElement: { dataset: { motion: "full" } },
+    body: { appendChild() {} },
+    querySelector: () => targetEl,
+    createElement: () => ({
+      className: "",
+      dataset: {},
+      style: {},
+      innerHTML: "",
+      addEventListener() {},
+      removeEventListener() {},
+      remove() {},
+      querySelector(sel) {
+        if (sel === "[data-tour-card]") return cardEl;
+        if (sel === "[data-tour-spotlight]") return spotEl;
+        if (sel === "[data-tour-backdrop]") return backdropEl;
+        return null;
+      },
+    }),
+    addEventListener(type, fn) { docListeners.set(type, fn); },
+    removeEventListener(type) { docListeners.delete(type); },
+  };
+  const requestAnimationFrame = cb => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  const cancelAnimationFrame = id => {
+    cancelledRafs.push(id);
+    rafQueue.delete(id);
+  };
+  const win = {
+    innerWidth: 375,
+    innerHeight: 812,
+    localStorage: { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v) },
+    matchMedia: () => ({ matches: false }),
+    requestAnimationFrame,
+    cancelAnimationFrame,
+    addEventListener(type, fn) { winListeners.set(type, fn); },
+    removeEventListener(type) { winListeners.delete(type); },
+  };
+  const sandbox = {
+    window: win, document: doc, requestAnimationFrame, cancelAnimationFrame,
+    Object, Array, Number, String, Math, Boolean, setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(readPage("companion-tour.js"), sandbox);
+  const tour = sandbox.window.CompanionTour;
+
+  // Flush initial renderStep rAF
+  assert.equal(tour.start(0), true);
+  for (const [id, cb] of [...rafQueue.entries()]) { rafQueue.delete(id); cb(); }
+
+  // Rapid burst of scroll + resize must coalesce into exactly 1 rAF
+  const beforeBurstMeasures = measureCalls;
+  const beforeBurstRafId = nextRafId;
+  winListeners.get("scroll")();
+  winListeners.get("scroll")();
+  winListeners.get("resize")();
+  winListeners.get("scroll")();
+  winListeners.get("resize")();
+  assert.equal(rafQueue.size, 1, "连续 scroll/resize 必须合并为单帧 rAF");
+  assert.equal(nextRafId - beforeBurstRafId, 1);
+  assert.equal(measureCalls, beforeBurstMeasures, "rAF 执行前不得同步触发布局回流");
+
+  // Run the single coalesced frame
+  for (const [id, cb] of [...rafQueue.entries()]) { rafQueue.delete(id); cb(); }
+  assert.ok(measureCalls > beforeBurstMeasures);
+
+  // Pending rAF must be cancelled on stop()
+  winListeners.get("scroll")();
+  assert.equal(rafQueue.size, 1);
+  const pendingId = [...rafQueue.keys()][0];
+  tour.stop(false);
+  assert.equal(cancelledRafs.includes(pendingId), true, "stop() 必须取消挂起的 rAF");
+  assert.equal(rafQueue.size, 0);
+
+  // Last step: ArrowRight smoothly finishes tour with stop(true)
+  storage.clear();
+  focusedBack = 0;
+  doc.activeElement = opener;
+  assert.equal(tour.start(tour.STEPS.length - 1), true);
+  let prevented = 0;
+  docListeners.get("keydown")({ key: "ArrowRight", preventDefault() { prevented++; } });
+  assert.equal(prevented, 1);
+  assert.equal(tour.isActive(), false, "末步按 ArrowRight 应平滑完成退出");
+  assert.equal(storage.get("companion-v2-tour-seen"), "1");
+  assert.equal(focusedBack, 1);
+
+  // Last step: IME composing Enter is ignored; prev button Enter steps back; finish button Enter finishes
+  storage.clear();
+  assert.equal(tour.start(tour.STEPS.length - 1), true);
+  docListeners.get("keydown")({ key: "Enter", isComposing: true, keyCode: 229, preventDefault() {} });
+  assert.equal(tour.isActive(), true, "输入法组合态 Enter 不得误关导览");
+
+  const prevBtn = { dataset: { tourAction: "prev" }, closest: sel => (sel === "[data-tour-action]" ? prevBtn : null) };
+  docListeners.get("keydown")({ key: "Enter", target: prevBtn, preventDefault() {} });
+  assert.equal(tour.isActive(), true, "聚焦上一步按钮按 Enter 应返回上一步而非退出");
+
+  // Advance back to last step via next button Enter, then finish via finish button Enter
+  const nextBtn = { dataset: { tourAction: "next" }, closest: sel => (sel === "[data-tour-action]" ? nextBtn : null) };
+  docListeners.get("keydown")({ key: "Enter", target: nextBtn, preventDefault() {} });
+  assert.equal(tour.isActive(), true);
+  const finishBtn = { dataset: { tourAction: "finish" }, closest: sel => (sel === "[data-tour-action]" ? finishBtn : null) };
+  docListeners.get("keydown")({ key: "Enter", target: finishBtn, preventDefault() {} });
+  assert.equal(tour.isActive(), false, "末步聚焦完成按钮按 Enter 应平滑调用 stop(true)");
+  assert.equal(storage.get("companion-v2-tour-seen"), "1");
+});
+
+test("Laya 吸底未保存变更条 z-index 保持 <= 14，避免压过浮层与抽屉", () => {
+  const css = readPage("laya-control-center.css");
+  const match = css.match(/\.laya-hub-dirty-bar\s*\{[^}]*z-index\s*:\s*(\d+)/);
+  assert.ok(match, "laya-control-center.css 缺少 .laya-hub-dirty-bar 的数字 z-index 声明");
+  const zIndex = Number(match[1]);
+  assert.ok(zIndex <= 14, `.laya-hub-dirty-bar z-index 应 <= 14，避免遮挡浮层，实际=${zIndex}`);
+});

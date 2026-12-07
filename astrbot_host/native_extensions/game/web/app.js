@@ -2124,6 +2124,7 @@
   document.getElementById("forgetIdentity").addEventListener("click", forgetTrustedIdentity);
   document.getElementById("chatComposer").addEventListener("submit", submitChat);
   chatInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       document.getElementById("chatComposer").requestSubmit();

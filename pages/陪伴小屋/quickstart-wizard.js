@@ -149,6 +149,7 @@ window.CompanionQuickstartWizard = (() => {
       busy: false,
       notice: "",
       bad: false,
+      warn: false,
       setupStatus: null,
       selectedProvider: "",
       selectedFallback: "",
@@ -349,6 +350,7 @@ window.CompanionQuickstartWizard = (() => {
     }
     state.busy = true;
     state.bad = false;
+    state.warn = false;
     state.notice = "正在保存主模型设置…";
     render();
     try {
@@ -381,6 +383,7 @@ window.CompanionQuickstartWizard = (() => {
       state.step = 3;
       state.notice = "已保留现有称呼与角色设置，进入相处预设。";
       state.bad = false;
+      state.warn = false;
       render();
       return;
     }
@@ -388,11 +391,13 @@ window.CompanionQuickstartWizard = (() => {
       state.step = 3;
       state.notice = "角色名与称呼已与现有配置一致，无需重复写入。";
       state.bad = false;
+      state.warn = false;
       render();
       return;
     }
     state.busy = true;
     state.bad = false;
+    state.warn = false;
     state.notice = "正在保存称呼与角色信息…";
     render();
     try {
@@ -486,10 +491,19 @@ window.CompanionQuickstartWizard = (() => {
     }
   }
 
+  function isBindingRequiredError(err) {
+    const text = [err?.code, err?.error, err?.reason, err?.message]
+      .filter(Boolean)
+      .map(v => String(v))
+      .join(" ");
+    return text.includes("setup_binding_confirmation_required");
+  }
+
   async function applyPreset(presetId) {
     if (presetId === KEEP_CURRENT_ID) {
       state.selectedPreset = KEEP_CURRENT_ID;
       state.bad = false;
+      state.warn = false;
       state.notice = "已保留你当前的自定义相处配置，未做任何改动。";
       state.step = 4;
       render();
@@ -500,6 +514,7 @@ window.CompanionQuickstartWizard = (() => {
     state.selectedPreset = preset.id;
     state.busy = true;
     state.bad = false;
+    state.warn = false;
     state.notice = `正在应用「${preset.title}」相处预设…`;
     render();
     try {
@@ -507,11 +522,26 @@ window.CompanionQuickstartWizard = (() => {
       const configBase = role?.config_api
         ? product().relative(role.config_api)
         : "setup/config";
+      const totalSections = preset.patches.length;
       let appliedSections = 0;
+      const unboundSections = [];
       for (const patch of preset.patches) {
-        const readRes = await req("GET", configBase, { sections: patch.section }).catch(() => null);
+        let readErr = null;
+        const readRes = await req("GET", configBase, { sections: patch.section }).catch(err => {
+          readErr = err;
+          return null;
+        });
+        if (readErr && isBindingRequiredError(readErr)) {
+          unboundSections.push(patch.section);
+          continue;
+        }
         const sec = readRes?.sections?.[patch.section];
-        if (!sec?.edit_token) continue;
+        if (!sec?.edit_token) {
+          if (!readErr && !role?.config_api && state.setupStatus?.binding?.confirmed === false && patch.section === "group_participation") {
+            unboundSections.push(patch.section);
+          }
+          continue;
+        }
         // Only send fields that exist in this backend's registered contract.
         const allowed = sec.fields ? Object.keys(sec.fields) : Object.keys(patch.changes);
         const filtered = {};
@@ -519,22 +549,50 @@ window.CompanionQuickstartWizard = (() => {
           if (allowed.includes(k)) filtered[k] = v;
         }
         if (!Object.keys(filtered).length) continue;
-        await req("POST", configBase + "/configure", {
-          section: patch.section,
-          operation_key: opKey(`qs-preset-${preset.id}`),
-          edit_token: sec.edit_token,
-          changes: filtered,
-        });
-        appliedSections++;
+        try {
+          await req("POST", configBase + "/configure", {
+            section: patch.section,
+            operation_key: opKey(`qs-preset-${preset.id}`),
+            edit_token: sec.edit_token,
+            changes: filtered,
+          });
+          appliedSections++;
+        } catch (writeErr) {
+          if (isBindingRequiredError(writeErr)) {
+            unboundSections.push(patch.section);
+            continue;
+          }
+          throw writeErr;
+        }
       }
-      state.appliedPreset = preset.id;
-      state.matchedPreset = preset.id;
-      state.notice = appliedSections
-        ? `已应用「${preset.title}」预设（未改动任何模型选择）。随时可在对应页面微调。`
-        : `已记录「${preset.title}」偏好；待完成窗口绑定后将自动生效。`;
+      if (appliedSections === totalSections && totalSections > 0) {
+        state.appliedPreset = preset.id;
+        state.matchedPreset = preset.id;
+        state.bad = false;
+        state.warn = false;
+        state.notice = `已应用「${preset.title}」预设（未改动任何模型选择）。随时可在对应页面微调。`;
+      } else if (appliedSections > 0) {
+        state.appliedPreset = "";
+        state.matchedPreset = "";
+        state.bad = false;
+        state.warn = true;
+        const groupDeferred = unboundSections.includes("group_participation");
+        state.notice = groupDeferred
+          ? "已保存私聊基础节奏。完成窗口绑定后，可重新应用预设以启用群聊。"
+          : `已保存「${preset.title}」预设中的 ${appliedSections} / ${totalSections} 项。请检查配置后重试。`;
+      } else {
+        state.appliedPreset = "";
+        state.matchedPreset = "";
+        state.bad = false;
+        state.warn = true;
+        state.notice = unboundSections.length
+          ? `「${preset.title}」预设待保存。请先完成窗口绑定，再应用预设。`
+          : `「${preset.title}」预设保存失败。请检查配置后重试。`;
+      }
       state.step = 4;
     } catch (err) {
       state.bad = true;
+      state.warn = false;
       state.notice = err?.reason || err?.message || "应用预设时遇到暂不可写状态，可先进入下一步，稍后在主动联系页微调。";
     } finally {
       state.busy = false;
@@ -735,7 +793,7 @@ window.CompanionQuickstartWizard = (() => {
         const cls = s.id === state.step ? "is-current" : s.id < state.step ? "is-done" : "";
         return `<li class="${cls}"><button type="button" data-qs-step="${s.id}" aria-current="${s.id === state.step ? "step" : "false"}"><i>${s.id < state.step ? "✓" : s.id}</i><span>${esc(s.label)}</span></button></li>`;
       }).join("")}</ol>
-      ${state.notice ? `<div class="qs-notice${state.bad ? " is-error" : ""}" role="status">${esc(state.notice)}</div>` : ""}
+      ${state.notice ? `<div class="qs-notice${state.bad ? " is-error" : state.warn ? " is-warn" : ""}" role="status">${esc(state.notice)}</div>` : ""}
       ${state.loading ? '<p class="qs-loading">正在读取开箱状态…</p>' : stepContentMarkup()}
     </section>`;
   }
@@ -746,6 +804,8 @@ window.CompanionQuickstartWizard = (() => {
     if (stepBtn && !state.busy) {
       state.step = Number(stepBtn.dataset.qsStep) || 1;
       state.notice = "";
+      state.bad = false;
+      state.warn = false;
       render();
       return;
     }
@@ -764,8 +824,8 @@ window.CompanionQuickstartWizard = (() => {
     const actionBtn = t.closest("[data-qs-action]");
     if (!actionBtn) return;
     const action = actionBtn.dataset.qsAction;
-    if (action === "prev" && state.step > 1) { state.step--; state.notice = ""; render(); return; }
-    if (action === "next" && state.step < STEPS.length) { state.step++; state.notice = ""; render(); return; }
+    if (action === "prev" && state.step > 1) { state.step--; state.notice = ""; state.bad = false; state.warn = false; render(); return; }
+    if (action === "next" && state.step < STEPS.length) { state.step++; state.notice = ""; state.bad = false; state.warn = false; render(); return; }
     if (action === "save-model") { void saveStepModel(); return; }
     if (action === "save-persona") { void saveStepPersona(); return; }
     if (action === "apply-preset") { void applyPreset(state.selectedPreset); return; }
