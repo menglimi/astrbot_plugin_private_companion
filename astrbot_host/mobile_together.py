@@ -72,8 +72,10 @@ class MobileTogetherBridge:
                     candidates.add(user_id)
             runtime = getattr(controller, "runtime", None)
             if runtime is not None:
-                for row in runtime.read_all("SELECT value FROM runtime_metadata WHERE key LIKE ?",
-                                            ("host.multi.active:%",)):
+                for row in runtime.read_all(
+                    "SELECT value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                    ("host.multi.active:", "host.multi.active;"),
+                ):
                     try:
                         scope = ScopeRef.restore(json.loads(row["value"]))
                     except (ValueError, TypeError, KeyError):
@@ -264,7 +266,7 @@ class MobileTogetherBridge:
         if operation not in TOGETHER_ACTIONS or type(arguments) is not dict:
             raise TaskError("mobile_together_request_invalid", "the room operation is invalid")
         user_id = self._mobile_user(session_token)
-        resolved = self._target_context(user_id)
+        resolved = await asyncio.to_thread(self._target_context, user_id)
         if resolved is None:
             return {"matched": False}
         session, application, context = resolved
@@ -272,7 +274,7 @@ class MobileTogetherBridge:
         if registry is None or registry.application is not application:
             raise TaskError("mobile_v2_provider_unavailable", "the V2 Together provider is unavailable")
         action = TOGETHER_ACTIONS[operation]
-        declaration = self._admitted(registry, application, context, action)
+        declaration = await asyncio.to_thread(self._admitted, registry, application, context, action)
         if declaration is None:
             raise TaskError("mobile_together_not_authorized", "the current V2 target is not authorized for this room operation")
         if not self._together_status()["enabled"]:
@@ -335,7 +337,9 @@ class MobileTogetherBridge:
         finally:
             MOBILE_ROOM_CALL.reset(marker)
         if response.state != "succeeded":
-            code = self._native_error(registry, response.operation_id) or str(getattr(response, "error_code", "") or "")[:100]
+            code = await asyncio.to_thread(self._native_error, registry, response.operation_id)
+            if not code:
+                code = str(getattr(response, "error_code", "") or "")[:100]
             return {"matched": True, "state": response.state, "effect": response.effect,
                     "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
                     "code": code}
@@ -345,7 +349,7 @@ class MobileTogetherBridge:
         result = metadata.get("result")
         if type(result) is not dict:
             raise TaskError("mobile_together_result_invalid", "the native room provider returned no usable result")
-        self._recheck(session_token, user_id, context, application, registry, declaration)
+        await asyncio.to_thread(self._recheck, session_token, user_id, context, application, registry, declaration)
         return {"matched": True, "state": "succeeded", "effect": response.effect,
                 "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
                 "result": result}

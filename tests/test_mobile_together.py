@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import get_ident
 import types
 from types import SimpleNamespace
 import unittest
@@ -194,6 +195,29 @@ class MobileTogetherBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected["result"]["room"]["url"], "https://room.example/join/ticket")
         self.assertNotIn("ticket_token", json.dumps(projected))
         self.assertEqual(second["state"], "succeeded")
+
+    async def test_target_lookup_and_admission_leave_the_event_loop_before_and_after_dispatch(self):
+        main_thread = get_ident()
+        checks = []
+        lookup = self.bridge._target_context
+
+        def record_lookup(user_id):
+            checks.append(("resolve", get_ident() == main_thread))
+            return lookup(user_id)
+
+        def record_policy(_descriptor, _context, _at):
+            checks.append(("authorize", get_ident() == main_thread))
+
+        with (patch.object(self.bridge, "_target_context", side_effect=record_lookup),
+              patch.object(self.application.external, "admit", side_effect=record_policy)):
+            await self.bridge.invoke("valid-session-token-123456", request_id="request-thread",
+                                     operation="create", arguments={"mode": "call"})
+
+        self.assertEqual(checks, [
+            ("resolve", False), ("authorize", False),
+            ("resolve", True), ("authorize", True),
+            ("resolve", False), ("authorize", False),
+        ])
 
     async def test_operation_requires_stable_request_id_and_current_consent(self):
         with self.assertRaisesRegex(TaskError, "stable request_id"):
