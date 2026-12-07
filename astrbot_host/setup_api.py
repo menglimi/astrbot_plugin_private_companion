@@ -724,6 +724,8 @@ class SetupWebAPI:
 
         profile_summary = {
             "loaded": False,
+            "role_profile_saved": None,
+            "relationship_profile_saved": None,
             "role_name": "",
             "default_nickname": "",
             "avatar_data_url": "",
@@ -752,6 +754,7 @@ class SetupWebAPI:
                 profile_summary["role_name"] = str(role_settings.get("name") or "")
                 profile_summary["avatar_data_url"] = avatar_url
                 profile_summary["has_avatar"] = bool(avatar_url)
+                profile_summary["role_profile_saved"] = self._profile_has_content(role_settings, "knowledge")
                 profile_summary["loaded"] = True
             except Exception:
                 pass
@@ -759,6 +762,7 @@ class SetupWebAPI:
                 rel_status = require(RelationshipProfileManagement(app, ctx).status(operator))
                 rel_settings = rel_status.get("settings") or {}
                 profile_summary["default_nickname"] = str(rel_settings.get("default_nickname") or "")
+                profile_summary["relationship_profile_saved"] = self._profile_has_content(rel_settings, "relationships")
                 profile_summary["loaded"] = True
             except Exception:
                 pass
@@ -830,6 +834,11 @@ class SetupWebAPI:
         profile_summary, preset_summary = self._profile_and_preset_summary(
             session=session, ctx=ctx, username=username,
         )
+        if not state["ready"]:
+            for profile_step, key in (("knowledge", "role_profile_saved"),
+                                      ("relationships", "relationship_profile_saved")):
+                if profile_step in completed and profile_summary.get(key) is False:
+                    completed.remove(profile_step)
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -1672,7 +1681,7 @@ class SetupWebAPI:
 
     async def complete(self):
         try:
-            self._admin()
+            username = self._admin()
             data = await self._body({"step", "skipped"})
             step, skipped = data["step"], data["skipped"]
             if step not in SETUP_STEPS or type(skipped) is not bool:
@@ -1720,16 +1729,48 @@ class SetupWebAPI:
                     if deferred is not None:
                         return self._response(Outcome.success(deferred))
                     raise TaskError(result.failure.code, result.failure.reason)
-            state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
+            if not skipped and step in ("knowledge", "relationships"):
+                async with self.controller._lifecycle_lock:
+                    await self._verify_profile_step(username, step)
+                    state = await asyncio.to_thread(self.progress.complete, step, skipped=False)
+            else:
+                state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
             return self._response(Outcome.success({"completed": state["completed"],
                 "skipped": state["skipped"], "step": step, "skipped_this_step": skipped,
                 "prepared": bool(getattr(self.controller, "runtime", None)
                                   and (getattr(self.controller, "session", None)
                                        or getattr(self.controller, "last_session", None)))}))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_request_invalid", "finish or skip the current setup section")
+
+    @staticmethod
+    def _profile_has_content(settings, step):
+        from companion_v2.role_profile.configuration import CONTROL_FIELDS, FIELD_LIMITS
+        from companion_v2.relationships.profile import FIELD_LIMITS as RELATIONSHIP_FIELDS
+
+        fields = FIELD_LIMITS.keys() - CONTROL_FIELDS if step == "knowledge" else RELATIONSHIP_FIELDS
+        return any(isinstance(settings.get(name), str) and settings[name].strip() for name in fields)
+
+    async def _verify_profile_step(self, username, step):
+        from companion_v2.configuration.management import RelationshipProfileManagement, RoleProfileManagement
+
+        session, context, _instruction = await self._setup_context()
+        role_step = step == "knowledge"
+        manager = RoleProfileManagement if role_step else RelationshipProfileManagement
+        target = "role_profile" if role_step else "relationship_profile"
+        label = "角色档案" if role_step else "熟人卡"
+        code = "setup_profile_empty" if role_step else "setup_relationship_empty"
+
+        def read():
+            operator = self._operator(self.controller, username)
+            return require(manager(session.application, context).status(operator))
+
+        document = await asyncio.to_thread(read)
+        if not self._profile_has_content(document.get("settings") or {}, step):
+            raise TaskError(code, f"请先在「{label}」填写并保存至少一项资料，或选择「暂时跳过」。",
+                            details={"step": step, "target": target})
 
     def _readonly_health_context(self, session, binding: dict):
         """Resolve the confirmed private TaskContext strictly read-only (zero DB writes)."""
@@ -2568,6 +2609,9 @@ class SetupWebAPI:
                                     "the proactive test already started; its result cannot be replayed")
                 if any(step not in saved["completed"] + saved["skipped"] for step in SETUP_STEPS):
                     raise TaskError("setup_steps_incomplete", "complete the guided setup steps first")
+                for step in ("knowledge", "relationships"):
+                    if step in saved["completed"]:
+                        await self._verify_profile_step(username, step)
                 active = await self.controller.start()
                 if active.failure is not None:
                     raise TaskError(active.failure.code, active.failure.reason)
