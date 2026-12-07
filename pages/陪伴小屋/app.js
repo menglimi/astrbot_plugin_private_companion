@@ -5609,7 +5609,7 @@ function extractDedicatedAllFeatureRows({replyPayload,statePayload,memoryPayload
     const replyFields=replyPayload.fields&&typeof replyPayload.fields==='object'?replyPayload.fields:null;
     const metaByField=new Map((window.CompanionReplyPage?.searchEntries?.()||[]).map(item=>[item.field,item]));
     const understandingSections=new Set(['media_permissions','context_image','native_image','image_narration','video_narration','file_understanding','forwards']);
-    const groupDecisionSections=new Set(['wakeup_direct','wakeup_interest','wakeup_members','group_continuation','wakeup_cold_group','wakeup_fatigue','group_air_guard','group_content_safety']);
+    const groupDecisionSections=new Set(['wakeup_direct','wakeup_interest','wakeup_members','group_continuation','group_debounce','wakeup_cold_group','wakeup_fatigue','group_air_guard','group_content_safety']);
     const privateDecisionSections=new Set(['private_debounce','silence_policy','private_closing']);
     for(const [field,rawValue] of Object.entries(replyPayload.settings)){
       if(replyFields&&replyFields[field]?.kind!=='boolean')continue;
@@ -6944,7 +6944,7 @@ function configSearchLocation(entry){
 }
 function replySearchLocation(entry){
   const decisionView=['wakeup_direct','wakeup_interest','wakeup_members'].includes(entry.section)?'response'
-    :['group_continuation','private_debounce','private_reply_decision','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
+    :['group_continuation','group_debounce','private_debounce','private_reply_decision','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
       :['silence_policy','private_closing','group_air_guard','group_content_safety'].includes(entry.section)?'safety':'';
   if(decisionView)return {next:'manage',tab:'decision',decisionView,root:'#decisionReplyWorkspace'};
   const understandingTab={media_permissions:'overview',context_image:'image',native_image:'image',image_narration:'image',

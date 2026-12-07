@@ -830,17 +830,19 @@
     }
   },
   "group_high_intensity_queue": {
-    "description": "群聊高峰合并",
+    "description": "群聊高峰合并（全局安装兜底）",
+    "hint": "设置所有群聊的默认合并方式。也可在「陪伴小屋 → 群聊回应决策 → 参与节奏」按角色或群聊选择预设，保存后下一条群消息生效。",
     "type": "object",
     "items": {
       "enabled": {
-        "description": "在群消息密集时合并短时间内的纯文本",
+        "description": "在群消息密集时合并短时间内的纯文本（全局兜底）",
+        "hint": "若已在陪伴小屋为角色或单个群聊设置了群聊防抖档位，以陪伴小屋设置为准。",
         "type": "bool",
         "default": false
       },
       "merge_scope": {
         "description": "群聊高峰合并范围",
-        "hint": "speaker 按发言人合并，group 同时参考其他群员的发言。",
+        "hint": "speaker 按发言人合并连发，group 在共用聊天窗口内合并多人讨论。",
         "type": "string",
         "options": ["speaker", "group"],
         "default": "speaker"

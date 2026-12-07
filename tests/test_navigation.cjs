@@ -292,7 +292,7 @@ test("understanding configuration search opens the host-owned forward limits", (
 
 test("decision search locations open the tempo and safety tabs that own the field", () => {
   const h = harness();
-  for (const section of ["group_continuation", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"]) {
+  for (const section of ["group_continuation", "group_debounce", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"]) {
     const location = h.run(`replySearchLocation({section:'${section}'})`);
     assert.equal(location.tab, "decision");
     assert.equal(location.decisionView, "tempo");

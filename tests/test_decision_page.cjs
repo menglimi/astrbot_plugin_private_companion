@@ -550,3 +550,49 @@ test("renderPanels rehydrates lucide icons after panel updates and targeted guar
   assert.equal(latest.overviewWrites, panels.get("overview").writes, "final icon hydration is synchronized with latest overview write");
   page.unmount();
 });
+
+test("decision overview and tempo panel render group_debounce summary chips accurately across presets", () => {
+  const view = harness();
+  view.page.mount(view.root, {groupSettingsMarkup: '<section id="decisionReplyWorkspace"></section>'});
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_wakeup_cold_group_enabled: false,
+      group_wakeup_fatigue_limit: 5,
+      group_wakeup_fatigue_decay_minutes: 90,
+      group_wakeup_cooldown_seconds: 90,
+      group_debounce_enabled: true,
+      group_debounce_preset: "standard",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 标准合并/);
+  assert.match(view.panels.get("overview").innerHTML, /<b>群聊防抖<\/b><span>标准合并<\/span>/);
+
+  view.page.setView("tempo");
+  assert.match(view.panels.get("tempo").innerHTML, /<span>群聊防抖<\/span><strong>标准合并<\/strong>/);
+  assert.match(view.current.textContent, /群聊防抖 · 标准合并/);
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_debounce_enabled: true,
+      group_debounce_preset: "speaker_burst",
+      group_burst_enabled: true,
+      group_burst_merge_scope: "speaker",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 活跃群·按发言人/);
+  assert.match(view.panels.get("tempo").innerHTML, /<span>群聊防抖<\/span><strong>活跃群·按发言人<\/strong>/);
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_debounce_enabled: false,
+      group_debounce_preset: "off",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 已关闭/);
+  assert.match(view.panels.get("tempo").innerHTML, /0 秒等待 · 逐条进入回复判定/);
+  view.page.unmount();
+});
