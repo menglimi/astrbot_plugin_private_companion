@@ -17,6 +17,7 @@ from companion_v2.conversation.text_processing import (
     InternalExpressionProtocolFilter,
     ReplyTextPolicy,
     has_tool_call_protocol,
+    has_turn_done_sentinel,
     strip_internal_expression_protocol,
 )
 from companion_v2.sources.privacy import redact_text
@@ -229,6 +230,14 @@ def present_core_reply_message(event, message, *, from_stream=False):
     raw_text = _plain_text(message)
     message = strip_internal_expression_message(message)
     if message is None:
+        # An explicit <pc_turn_done/> sentinel is a valid intentional silence
+        # after a current-session direct send (avoiding provider empty-output retries).
+        if has_turn_done_sentinel(raw_text):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict):
+                core["_turn_done_sentinel"] = True
+                core["silent_suppressed"] = True
+            return None
         # A reply that carried only protocol is an intentional silence, not a
         # failed delivery: record the removal and tell the operator why.
         if has_tool_call_protocol(raw_text):

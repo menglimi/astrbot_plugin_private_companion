@@ -456,10 +456,22 @@ def prepare_core_reply_segmentation(event):
             init_core_voice_segment_prefetch,
         )
         message = capture_core_voice_message(event, message)
-        from .core_reply_idempotency import mark_native_tool_checked, should_drop_native_tool_response
+        from .core_reply_idempotency import (
+            evaluate_completed_turn_suppression,
+            mark_native_tool_checked,
+            should_drop_native_tool_response,
+        )
         already_native_parts = _already_native_parts(event, message)
-        if not already_native_parts and should_drop_native_tool_response(event, message):
-            return None
+        if not already_native_parts:
+            suppress_turn, reaction_only, _reason = evaluate_completed_turn_suppression(event, message)
+            if suppress_turn:
+                if reaction_only:
+                    deliver_reaction = core.get("_deliver_deferred_reaction")
+                    if callable(deliver_reaction):
+                        await deliver_reaction(*args, **kwargs)
+                return None
+            if should_drop_native_tool_response(event, message):
+                return None
         if (prepared.get("channel") == "private" and is_core_reply_stream(event)
                 and not core.get("_buffered_stream_delivering")):
             try:
@@ -529,11 +541,14 @@ def prepare_core_reply_segmentation(event):
         first_text_segment = next((index for index, part in enumerate(parts)
                                    if sent_core_text(part).strip()), 0)
         init_core_voice_segment_prefetch(core, prepared, parts, event=event)
+        group_channel = prepared.get("channel") == "group"
         try:
             for index, part in enumerate(parts):
                 if state["stopped"] or core.get("silent_suppressed"):
                     state["stopped"] = True
                     break
+                if group_channel and should_drop_native_tool_response(event, part):
+                    continue
                 core["voice_segment_index"], core["voice_segment_count"] = index, len(parts)
                 core["outbound_first_text_segment"] = first_text_segment
                 try:
@@ -1733,6 +1748,7 @@ async def send_managed_core_stream(event, generator):
             nonlocal text_sequence, sent_any_text
             if not parts:
                 return
+            from .core_reply_idempotency import evaluate_completed_turn_suppression
             _sync_incremental_voice()
             total_parts = len(parts)
             with managed_core_delivery(event):
@@ -1741,6 +1757,14 @@ async def send_managed_core_stream(event, generator):
                         state["stopped"] = True
                         break
                     chain = MessageChain(chain=[Plain(body)])
+                    suppress_turn, reaction_only, _reason = evaluate_completed_turn_suppression(event, chain)
+                    if suppress_turn:
+                        if reaction_only:
+                            deliver_reaction = core.get("_deliver_deferred_reaction")
+                            if callable(deliver_reaction):
+                                await deliver_reaction()
+                        state["stopped"] = True
+                        break
                     setattr(chain, MARKED, True)
                     is_last_bubble = final and idx == total_parts - 1
                     core["voice_segment_index"] = text_sequence

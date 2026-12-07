@@ -363,6 +363,106 @@ class ReplyDeliveryNetTests(unittest.IsolatedAsyncioTestCase):
         event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"event_ref": "turn-x"}})
         self.assertFalse(should_drop_core_reply_duplicate(event, chain(BODY)))
 
+    # -- TurnDeliveryLedger, decoration subset & sentinel tests ----------
+    def test_tool_with_mention_still_dedupes_plain_final_repeat_while_keeping_new_mention(self):
+        event = DeliveryEvent()
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0})
+        remember_native_tool_message(event, MessageChain(chain=[At(qq="200"), Plain("被点名了，出来一下")]))
+        # Final reply loses At(200) -> still duplicate!
+        self.assertTrue(should_drop_native_tool_duplicate(event, chain("被点名了，出来一下")))
+        # Final reply adds a brand-new At(300) not in tool decorations -> kept!
+        remember_native_tool_message(event, MessageChain(chain=[At(qq="200"), Plain("被点名了，出来一下")]))
+        self.assertFalse(should_drop_native_tool_duplicate(
+            event, MessageChain(chain=[At(qq="300"), Plain("被点名了，出来一下")])))
+
+    def test_turn_delivery_ledger_whitelist_protects_all_legitimate_scenarios(self):
+        from astrbot_host.core_reply_idempotency import (
+            evaluate_completed_turn_suppression, record_turn_delivery,
+        )
+        # 1. Cross-session relay never suppresses current session reply
+        event = DeliveryEvent()
+        event.unified_msg_origin = "qq:GroupMessage:100"
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0})
+        record_turn_delivery(
+            event, tool="relay_send", target_session="qq:FriendMessage:200",
+            current_session="qq:GroupMessage:100", has_text=True, finish_turn=True,
+        )
+        self.assertEqual(evaluate_completed_turn_suppression(event, chain("已帮你转达给对方"))[0], False)
+
+        # 2. Pure media send allows caption
+        event2 = DeliveryEvent()
+        event2.unified_msg_origin = "qq:GroupMessage:100"
+        event2.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0})
+        record_turn_delivery(
+            event2, tool="companion_v2_image_generate", target_session="qq:GroupMessage:100",
+            current_session="qq:GroupMessage:100", modality="media_only", has_media=True, finish_turn=False,
+        )
+        self.assertEqual(evaluate_completed_turn_suppression(event2, chain("刚画好的图"))[0], False)
+
+        # 3. Action-only poke allows reply
+        event3 = DeliveryEvent()
+        event3.unified_msg_origin = "qq:GroupMessage:100"
+        event3.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0})
+        record_turn_delivery(
+            event3, tool="companion_v2_interaction_poke", target_session="qq:GroupMessage:100",
+            current_session="qq:GroupMessage:100", modality="action_only", finish_turn=False,
+        )
+        self.assertEqual(evaluate_completed_turn_suppression(event3, chain("戳了一下"))[0], False)
+
+        # 4. Explicit finish_turn=False allows distinct follow-up
+        event4 = DeliveryEvent()
+        event4.unified_msg_origin = "qq:GroupMessage:100"
+        event4.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0})
+        record_turn_delivery(
+            event4, tool="send_message_to_user", target_session="qq:GroupMessage:100",
+            current_session="qq:GroupMessage:100", has_text=True, has_mention=True,
+            mention_targets=("200",), finish_turn=False,
+        )
+        self.assertEqual(evaluate_completed_turn_suppression(event4, chain("顺便回你刚问的事"))[0], False)
+
+        # 5. Completed current-session mention suppresses reworded final prose, but keeps new @ target / new media / failed send
+        event5 = DeliveryEvent()
+        event5.unified_msg_origin = "qq:GroupMessage:100"
+        state5 = {"prepared": {"channel": "group"}, "send_unknown": 0, "send_failed": 0}
+        event5.set_extra(CORE_REPLY_CONTEXT_EXTRA, state5)
+        record_turn_delivery(
+            event5, tool="send_message_to_user", target_session="qq:GroupMessage:100",
+            current_session="qq:GroupMessage:100", has_text=True, has_mention=True,
+            mention_targets=("200",), text="被点名了，出来一下", finish_turn=True,
+        )
+        suppress, reaction_only, _ = evaluate_completed_turn_suppression(event5, chain("对方，被点名了，出来说两句"))
+        self.assertTrue(suppress)
+        self.assertFalse(reaction_only)
+        # New media is allowed
+        self.assertFalse(evaluate_completed_turn_suppression(event5, chain("附图", Image(file="x.png")))[0])
+        # New @ target outside ledger is allowed
+        self.assertFalse(evaluate_completed_turn_suppression(event5, chain("也叫你", At(qq="300")))[0])
+        # Pending reaction returns reaction_only=True
+        state5["_reaction_reply"] = {"enabled": True, "intent": "smile", "attempted": False}
+        suppress, reaction_only, _ = evaluate_completed_turn_suppression(event5, chain("出来说两句"))
+        self.assertTrue(suppress)
+        self.assertTrue(reaction_only)
+        # Failed or unknown send fails open
+        state5["send_failed"] = 1
+        self.assertFalse(evaluate_completed_turn_suppression(event5, chain("出来说两句"))[0])
+
+    def test_turn_done_sentinel_strips_cleanly_in_static_and_streaming_paths(self):
+        from companion_v2.conversation.text_processing import (
+            InternalExpressionProtocolFilter, has_turn_done_sentinel, strip_internal_expression_protocol,
+        )
+        self.assertTrue(has_turn_done_sentinel("<pc_turn_done/>"))
+        self.assertEqual(strip_internal_expression_protocol("<pc_turn_done/>").strip(), "")
+        self.assertTrue(has_turn_done_sentinel('<pc_meta done="true"/>'))
+        self.assertEqual(strip_internal_expression_protocol('<pc_meta done="true"/>').strip(), "")
+        # Preserved inside markdown code spans
+        code_sample = "示例 `'<pc_turn_done/>'` 保留"
+        self.assertFalse(has_turn_done_sentinel(code_sample))
+        self.assertEqual(strip_internal_expression_protocol(code_sample), code_sample)
+        # Streaming chunk split across boundary
+        filt = InternalExpressionProtocolFilter()
+        out = filt.feed("<pc_tu") + filt.feed("rn_done/>") + filt.finish()
+        self.assertEqual(out, "")
+
 
 if __name__ == "__main__":
     unittest.main()

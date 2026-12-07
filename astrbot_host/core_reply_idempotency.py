@@ -40,6 +40,7 @@ the only reply of a turn:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import logging
 import re
@@ -55,6 +56,10 @@ DELIVERY_NET_KEY = "_delivery_net"
 # tool's visible text, while the final candidate must still be media-free.
 NATIVE_TOOL_KEYS_KEY = "_native_tool_sent_keys"
 NATIVE_TOOL_CHECKED_ATTR = "_companion_v2_native_tool_checked"
+# Structured per-turn record of all confirmed direct-send tool deliveries.
+# Tracks target session, modality, mentions, and finish_turn intent so the
+# final reply gate does not gamble on brittle surface text similarity.
+TURN_DELIVERY_LEDGER_KEY = "_turn_delivery_ledger"
 # The identity the net is bound to.  Kept apart from the net so a missing reset
 # can never make the current turn read another turn's net.
 DELIVERY_TURN_KEY = "_delivery_turn"
@@ -70,6 +75,113 @@ logger = logging.getLogger(__name__)
 _GROUP_TOOL_PROSE = re.compile(r"[\u3400-\u9fff0-9，。！？、,.!? ]+")
 _DEMONSTRATIVE_CLASSIFIER = re.compile(r"([这那])个(?=[\u3400-\u9fff])")
 _PLURAL_PARTICLE = re.compile(r"([两三四五六七八九十2-9][个条张件段位][我你他她]?)都(?=[\u3400-\u9fff])")
+
+
+@dataclass(frozen=True)
+class TurnDeliveryEntry:
+    """One confirmed direct-send / interaction tool delivery inside a turn."""
+
+    tool: str
+    target_session: str
+    is_current_session: bool
+    modality: str = "message"  # "message" | "media_only" | "action_only"
+    has_text: bool = False
+    has_mention: bool = False
+    mention_targets: tuple[str, ...] = ()
+    has_media: bool = False
+    text: str = ""
+    finish_turn: bool = False
+    confirmed: bool = True
+
+
+class TurnDeliveryLedger:
+    """Per-turn structured ledger for direct-send tools."""
+
+    def __init__(self) -> None:
+        self.entries: list[TurnDeliveryEntry] = []
+
+    def record(self, entry: TurnDeliveryEntry) -> None:
+        self.entries.append(entry)
+
+    def has_completed_current_session_turn(self) -> bool:
+        """True when a confirmed current-session text/mention send completed the turn."""
+        return any(
+            entry.confirmed
+            and entry.is_current_session
+            and entry.finish_turn
+            and entry.modality == "message"
+            and (entry.has_text or entry.has_mention)
+            for entry in self.entries
+        )
+
+    def has_current_session_text_or_mention(self) -> bool:
+        return any(
+            entry.confirmed
+            and entry.is_current_session
+            and entry.modality == "message"
+            and (entry.has_text or entry.has_mention)
+            for entry in self.entries
+        )
+
+    def delivered_mention_targets(self) -> frozenset[str]:
+        targets: set[str] = set()
+        for entry in self.entries:
+            if entry.confirmed and entry.is_current_session:
+                targets.update(t for t in entry.mention_targets if t)
+        return frozenset(targets)
+
+
+def get_turn_delivery_ledger(event, *, create: bool = False) -> TurnDeliveryLedger | None:
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(core, dict):
+        return None
+    ledger = core.get(TURN_DELIVERY_LEDGER_KEY)
+    if isinstance(ledger, TurnDeliveryLedger):
+        return ledger
+    if not create:
+        return None
+    ledger = TurnDeliveryLedger()
+    core[TURN_DELIVERY_LEDGER_KEY] = ledger
+    return ledger
+
+
+def record_turn_delivery(
+    event,
+    *,
+    tool: str,
+    target_session: str,
+    current_session: str | None = None,
+    modality: str = "message",
+    has_text: bool = False,
+    has_mention: bool = False,
+    mention_targets: tuple[str, ...] | list[str] = (),
+    has_media: bool = False,
+    text: str = "",
+    finish_turn: bool = False,
+    confirmed: bool = True,
+) -> TurnDeliveryEntry | None:
+    """Append one confirmed tool delivery to the current turn's structured ledger."""
+    ledger = get_turn_delivery_ledger(event, create=True)
+    if ledger is None:
+        return None
+    origin = current_session if current_session is not None else getattr(event, "unified_msg_origin", "")
+    is_current = bool(target_session) and bool(origin) and str(target_session) == str(origin)
+    targets = tuple(str(item).strip() for item in mention_targets if str(item).strip())
+    entry = TurnDeliveryEntry(
+        tool=str(tool),
+        target_session=str(target_session or ""),
+        is_current_session=is_current,
+        modality=str(modality or "message"),
+        has_text=bool(has_text),
+        has_mention=bool(has_mention or targets),
+        mention_targets=targets,
+        has_media=bool(has_media),
+        text=str(text or "").strip(),
+        finish_turn=bool(finish_turn) if is_current else False,
+        confirmed=bool(confirmed),
+    )
+    ledger.record(entry)
+    return entry
 
 
 def begin_core_reply_delivery_turn(event) -> bool:
@@ -95,6 +207,7 @@ def begin_core_reply_delivery_turn(event) -> bool:
     core[DELIVERY_TURN_KEY] = {"event_ref": event_ref, "sequence": sequence,
                                "snapshot": snapshot}
     core.pop(NATIVE_TOOL_KEYS_KEY, None)
+    core.pop(TURN_DELIVERY_LEDGER_KEY, None)
     return True
 
 
@@ -151,6 +264,90 @@ def remember_native_tool_message(event, message) -> None:
         core[NATIVE_TOOL_KEYS_KEY] = keys
 
 
+def _decorations_compatible_for_native_tool(tool_decorations, final_decorations) -> bool:
+    """Allow dropping a final reply that merely lost the tool's @/Reply decoration.
+
+    When the tool sent ``@UserB <text>`` and the final answer repeats ``<text>``
+    with no new mention/quote, ``final_decorations`` is empty (a downgrade of
+    ``tool_decorations``) and must still match. Conversely, if the final reply
+    introduces a NEW ``At`` or ``Reply`` not present in ``tool_decorations``,
+    return False so a newly directed mention/quote is never swallowed.
+    """
+    if tool_decorations == final_decorations:
+        return True
+    if not final_decorations:
+        return True
+    return set(final_decorations).issubset(set(tool_decorations))
+
+
+def _message_has_non_text_media(message) -> bool:
+    if isinstance(message, str):
+        return False
+    for component in getattr(message, "chain", ()) or ():
+        name = getattr(getattr(component, "type", None), "name", None)
+        if name and name not in TEXT_COMPONENTS:
+            return True
+    return False
+
+
+def _message_at_targets(message) -> set[str]:
+    if isinstance(message, str):
+        return set()
+    targets: set[str] = set()
+    for component in getattr(message, "chain", ()) or ():
+        name = getattr(getattr(component, "type", None), "name", None)
+        if name == "At":
+            qq = str(getattr(component, "qq", "") or getattr(component, "account", "") or "").strip()
+            if qq:
+                targets.add(qq)
+    return targets
+
+
+def evaluate_completed_turn_suppression(event, message) -> tuple[bool, bool, str]:
+    """Decide whether a final reply should be suppressed by the TurnDeliveryLedger.
+
+    Returns ``(suppress_text, deliver_reaction_only, reason)``.
+
+    Safety invariants (fail-open whenever any is violated):
+    1. A confirmed current-session text/mention send with ``finish_turn=True``
+       exists in the ledger (cross-session relays, pure media sends, pokes, and
+       explicit ``finish_turn=False`` calls never trigger suppression).
+    2. No failed or unknown send occurred during this turn.
+    3. The final reply carries no new non-text media (Image/Record/Video/File).
+    4. The final reply does not introduce a new ``At`` target outside those
+       already mentioned by the tool in this turn.
+    5. If a reaction sticker intent is pending, suppress only the duplicate
+       prose while signaling ``deliver_reaction_only=True``.
+    """
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(core, dict):
+        return False, False, ""
+    if core.get("send_unknown") or core.get("send_failed"):
+        return False, False, ""
+    ledger = core.get(TURN_DELIVERY_LEDGER_KEY)
+    if not isinstance(ledger, TurnDeliveryLedger) or not ledger.has_completed_current_session_turn():
+        return False, False, ""
+    if _message_has_non_text_media(message):
+        return False, False, ""
+    final_mentions = _message_at_targets(message)
+    delivered_mentions = ledger.delivered_mention_targets()
+    if final_mentions and not final_mentions.issubset(delivered_mentions):
+        return False, False, ""
+    reaction = core.get("_reaction_reply")
+    reaction_pending = bool(
+        isinstance(reaction, dict)
+        and reaction.get("enabled")
+        and reaction.get("intent")
+        and not reaction.get("attempted")
+    )
+    reason = "native_tool_turn_completed_reaction_only" if reaction_pending else "native_tool_turn_completed"
+    logger.info(
+        "[CompanionV2] 本轮同会话直发工具已完结，抑制重复最终回复 reason=%s turn=%s event_ref=%s",
+        reason, _turn_label(core), _event_ref(core),
+    )
+    return True, reaction_pending, reason
+
+
 def should_drop_native_tool_duplicate(event, part) -> bool:
     """Drop the final response when the send tool already delivered that body.
 
@@ -158,7 +355,9 @@ def should_drop_native_tool_duplicate(event, part) -> bool:
     repeat the same message as its final answer.  The tool send and the final
     send are two platform calls; without this check the user sees the same
     bubbles twice. Group replies also recognize minor wording changes in
-    Chinese prose. Decorations must match and the send must be confirmed.
+    Chinese prose. Tool-side mentions that are absent on the plain final reply
+    still match, whereas a newly added mention or quote on the final reply is
+    preserved.
     """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(core, dict) or core.get("send_unknown") or core.get("send_failed"):
@@ -169,7 +368,16 @@ def should_drop_native_tool_duplicate(event, part) -> bool:
     keys = core.get(NATIVE_TOOL_KEYS_KEY)
     if not isinstance(keys, list):
         return False
-    matched = key if key in keys else _matching_group_tool_body(core, key, keys)
+    if key in keys:
+        matched = key
+    else:
+        matched = next(
+            (sent for sent in keys
+             if sent[0] == key[0] and _decorations_compatible_for_native_tool(sent[1], key[1])),
+            None,
+        )
+        if matched is None:
+            matched = _matching_group_tool_body(core, key, keys)
     if matched is None:
         return False
     keys.remove(matched)
@@ -194,7 +402,12 @@ def _matching_group_tool_body(core, key, sent_keys):
 
     body, decorations = key
     normalized = normalize(body)
-    return next((sent for sent in sent_keys if sent[1] == decorations and normalize(sent[0]) == normalized), None)
+    return next(
+        (sent for sent in sent_keys
+         if _decorations_compatible_for_native_tool(sent[1], decorations)
+         and normalize(sent[0]) == normalized),
+        None,
+    )
 
 
 def should_drop_native_tool_response(event, message) -> bool:
