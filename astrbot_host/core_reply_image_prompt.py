@@ -934,7 +934,43 @@ def face_mismatch_turn_hint(user_text: str, *, has_identity_ref: bool = True) ->
     return signal["hint"]
 
 
-def inject_core_image_prompt(session, request, offered, values):
+_IMAGE_REFERENCE_UNSET = object()
+
+
+def prefetch_core_image_reference_material(session, offered, values):
+    """Load prompt reference/wardrobe material off the event loop for inject_core_image_prompt."""
+    actions = tuple(item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS)
+    if not actions or values is None:
+        return None
+    has_edit = "image.edit" in actions
+    has_generate = "image.generate" in actions
+    if not (has_edit or has_generate):
+        return None
+    owner = getattr(session.application.messages, "reference_materials", None)
+    if owner is None:
+        return None
+    try:
+        material = owner.prompt_material(session.context, local_date=_reference_date(session))
+        if has_edit:
+            if isinstance(material, dict) and (
+                material.get("references") or material.get("wardrobe") or material.get("daily_outfit")
+            ):
+                return material
+            return None
+        return text_wardrobe_material(material)
+    except Exception as error:
+        code = getattr(error, "code", "unknown")
+        if isinstance(error, TaskError) and code in _EXPECTED_REFERENCE_DISABLED_CODES:
+            logger.debug("[CompanionV2] 核心生图参考资料按配置关闭 error_type=%s code=%s",
+                         type(error).__name__, code)
+        else:
+            logger.warning("[CompanionV2] 核心生图参考资料暂不可用 error_type=%s code=%s",
+                           type(error).__name__, code)
+        return None
+
+
+def inject_core_image_prompt(session, request, offered, values, *,
+                             precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
     """Keep configuration in system and per-turn hints in the turn suffix."""
     session.state.pop("_image_reference_material", None)
     session.state.pop("_image_face_mismatch", None)
@@ -1045,25 +1081,11 @@ def inject_core_image_prompt(session, request, offered, values):
             + TEXT_WARDROBE_INSTRUCTION
         )
     if has_edit or has_generate:
-        owner = getattr(session.application.messages, "reference_materials", None)
-        if owner is not None:
-            try:
-                material = owner.prompt_material(session.context, local_date=_reference_date(session))
-                if has_edit:
-                    if isinstance(material, dict) and (
-                        material.get("references") or material.get("wardrobe") or material.get("daily_outfit")
-                    ):
-                        session.state["_image_reference_material"] = material
-                else:
-                    text_only = text_wardrobe_material(material)
-                    if text_only is not None:
-                        session.state["_image_reference_material"] = text_only
-            except Exception as error:
-                code = getattr(error, "code", "unknown")
-                if isinstance(error, TaskError) and code in _EXPECTED_REFERENCE_DISABLED_CODES:
-                    logger.debug("[CompanionV2] 核心生图参考资料按配置关闭 error_type=%s code=%s",
-                                 type(error).__name__, code)
-                else:
-                    logger.warning("[CompanionV2] 核心生图参考资料暂不可用 error_type=%s code=%s",
-                                   type(error).__name__, code)
+        if precomputed_reference_material is not _IMAGE_REFERENCE_UNSET:
+            if precomputed_reference_material is not None:
+                session.state["_image_reference_material"] = precomputed_reference_material
+        else:
+            material = prefetch_core_image_reference_material(session, offered, values)
+            if material is not None:
+                session.state["_image_reference_material"] = material
     set_system_instruction(request, "image_output", instruction)

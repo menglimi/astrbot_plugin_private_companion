@@ -6,7 +6,10 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime
 import logging
+import threading
 from threading import get_ident
+import time
+from weakref import WeakKeyDictionary
 
 from companion_v2.capabilities.models import CapabilityAuthorizationState, CapabilityDesiredState
 from companion_v2.capabilities.repositories import CapabilityRepository
@@ -22,6 +25,62 @@ logger = logging.getLogger(__name__)
 IMAGE_EXTENSION = "image"
 IMAGE_CAPABILITIES = ("image.generate", "image.edit", "image.mask_edit")
 GROUP_IMAGE_CAPABILITIES = ("image.generate", "image.edit")
+_IMAGE_ACCESS_CACHE_LOCK = threading.Lock()
+_IMAGE_ACCESS_CACHE_TTL_SECONDS = 30.0
+_IMAGE_ACCESS_CACHE_MAX_ENTRIES = 512
+_IMAGE_ACCESS_VERIFIED: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def clear_image_access_cache() -> None:
+    """Clear verified image-access write-epoch cache (primarily for test isolation)."""
+    with _IMAGE_ACCESS_CACHE_LOCK:
+        _IMAGE_ACCESS_VERIFIED.clear()
+
+
+def _verified_cache_key(runtime: StorageRuntime, context: TaskContext):
+    write_epoch = getattr(runtime, "_write_epoch", None)
+    if type(write_epoch) is not int:
+        return None
+    return (
+        write_epoch,
+        context.scope,
+        context.role_binding.role,
+        context.actor.subject,
+    )
+
+
+def _is_verified_cached(runtime: StorageRuntime, key) -> bool:
+    if key is None:
+        return False
+    now_mono = time.monotonic()
+    with _IMAGE_ACCESS_CACHE_LOCK:
+        bucket = _IMAGE_ACCESS_VERIFIED.get(runtime)
+        if not bucket:
+            return False
+        cached_at = bucket.get(key)
+        if cached_at is not None and (now_mono - cached_at) <= _IMAGE_ACCESS_CACHE_TTL_SECONDS:
+            return True
+        if cached_at is not None:
+            bucket.pop(key, None)
+        return False
+
+
+def _mark_verified_cached(runtime: StorageRuntime, key) -> None:
+    if key is None:
+        return
+    now_mono = time.monotonic()
+    with _IMAGE_ACCESS_CACHE_LOCK:
+        try:
+            bucket = _IMAGE_ACCESS_VERIFIED.get(runtime)
+            if bucket is None:
+                bucket = {}
+                _IMAGE_ACCESS_VERIFIED[runtime] = bucket
+        except TypeError:
+            return
+        if len(bucket) >= _IMAGE_ACCESS_CACHE_MAX_ENTRIES:
+            oldest = next(iter(bucket))
+            bucket.pop(oldest, None)
+        bucket[key] = now_mono
 
 
 def _needs_image_access_write(runtime: StorageRuntime, context: TaskContext, observed_at: datetime) -> bool:
@@ -83,13 +142,18 @@ def ensure_image_access(runtime: StorageRuntime, context: TaskContext, *, observ
     if context.scope.kind not in (ScopeKind.PRIVATE, ScopeKind.GROUP):
         return
     try:
-        # When called outside an active write transaction, probe read-only first
-        # so already-provisioned turns never contend for SQLite's writer lock.
+        # When called outside an active write transaction, check write-epoch cache
+        # and then probe read-only first so steady-state turns never block on SQLite
+        # or contend for the writer lock.
         if getattr(runtime, "_write_owner_thread_id", None) != get_ident():
+            cache_key = _verified_cache_key(runtime, context)
+            if _is_verified_cached(runtime, cache_key):
+                return
             read_snapshot = getattr(runtime, "read_snapshot", None)
             if callable(read_snapshot):
                 with read_snapshot():
                     if not _needs_image_access_write(runtime, context, observed_at):
+                        _mark_verified_cached(runtime, cache_key)
                         return
         with runtime.transaction():
             _ensure_image_access(runtime, context, observed_at)
