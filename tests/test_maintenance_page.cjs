@@ -2146,10 +2146,13 @@ test('system prompt workspace edits one rule, shows risk and restores the built-
   assert.match(h.root.innerHTML, /恢复内置默认/);
   assert.equal(h.requests.some(([method, route]) => method === 'GET' && route === '/config?sections=system.prompts'), true);
 
-  h.root.click('[data-system-prompt]', {systemPrompt: 'voice_drama'});
+  assert.equal(h.page.selectSystemPrompt('voice_drama', {focus: true}), true);
   await flush();
   assert.match(h.root.innerHTML, /自定义 Drama 规则/);
   h.root.input('新的 Drama 规则', '[data-system-prompt-draft]');
+  assert.equal(h.page.selectSystemPrompt('reply_style', {focus: true}), false);
+  assert.match(h.root.innerHTML, /当前提示词有未保存更改/);
+  assert.match(h.root.innerHTML, /新的 Drama 规则/);
   h.root.click('[data-system-prompt-save]');
   await flush();
   const save = h.requests.find(([method, route]) => method === 'POST' && route === '/config/configure');

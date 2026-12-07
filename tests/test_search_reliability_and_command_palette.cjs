@@ -340,6 +340,32 @@ test("cold-start models jump executes waitAndFocusTarget after lazy load", async
   assert.ok(focusedTarget._focused);
 });
 
+test("system prompt results load the maintenance editor and select the matching slot", async () => {
+  const h = loadAppContext({loadLazy: false});
+  const registry = h.win.CompanionSearchRegistry;
+  registry.setCatalog({system_prompts: [{
+    key: "voice_rules", label: "语音标签规则", group: "语音规则", description: "语音标签格式",
+  }]});
+  const entry = registry.collectSettings().find(item => item.group === "system.prompts");
+  assert.ok(entry.aliases.includes("system.prompts.voice_rules"));
+  assert.equal(entry.location.subtab, "system-prompts");
+
+  const workspace = createFakeEl("DIV", {id: "maintenanceWorkspace"});
+  const tasks = [];
+  h.domNodes.set("#maintenanceWorkspace", workspace);
+  h.win.CompanionPanelKit = {assets: {async ensureLazyGroup(group) {
+    assert.equal(group, "maintenance");
+    h.win.CompanionMaintenancePage = {mount() {
+      workspace.querySelector = selector => selector === entry.location.selector ? createFakeEl("BUTTON") : null;
+    }, selectSystemPrompt(key, options) { tasks.push([key, options.focus]); }};
+  }}};
+  h.win.CompanionMaintenancePage = undefined;
+  const result = JSON.stringify({entry, location: entry.location});
+  assert.equal(await h.run(`openSearchSetting(${result})`), true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(tasks, [["voice_rules", true]]);
+});
+
 test("focusTokenTaskElement preserves scroll position inside detail-dialog-settings", () => {
   const h = loadAppContext();
   h.detailDialog.scrollTop = 420;

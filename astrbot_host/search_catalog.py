@@ -13,6 +13,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 CONF_SCHEMA_PATH = PLUGIN_ROOT / "_conf_schema.json"
@@ -420,4 +422,8 @@ def build_search_catalog(controller: Any = None) -> dict[str, Any]:
         "native_extensions": extensions,
         "performance_tuning": performance_tuning_catalog(),
         "builtin_skills": builtin_skills_catalog(),
+        "system_prompts": [
+            {"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
+            for entry in SYSTEM_PROMPT_ENTRIES
+        ],
     }
