@@ -6,7 +6,7 @@ const test=require("node:test");
 const vm=require("node:vm");
 
 const source=fs.readFileSync(path.join(__dirname,"../pages/陪伴小屋/state-page.js"),"utf8");
-function harness(windowKind="none",section="state",feature="presentation") {
+function harness(windowKind="none",section="state",feature="presentation",capabilities) {
   const requests=[],scopes=[],statuses=[];
   const targets=[
     {target_id:"representative",bot_id:"bot-1",scope_kind:"private"},
@@ -18,7 +18,7 @@ function harness(windowKind="none",section="state",feature="presentation") {
     presentation_diagnostics:{typing:{state:"refreshing"},custom_status:{state:"idle"}},
     presentation:{"typing:representative":{state:"accepted"},"presence:bot-1":{state:"accepted"}},
     maintenance:{enabled:true,next_at:"2026-12-02T17:00:00Z",review_due_at:"2026-12-02T16:30:00Z"},
-    contact:{settings:{label:"private-only"}}};
+    contact:{settings:{label:"private-only"}},capability_health:capabilities};
   const bridge={ready:async()=>({pluginName:"astrbot_plugin_private_companion"}),
     apiGet:async route=>{requests.push(route);return {status:"ok",data:status};}};
   const window={CompanionProduct:{hosted:()=>true,scopeKey:()=>`${windowKind}:role-1`,bridgeNow:()=>bridge,
@@ -65,6 +65,24 @@ test("state dashboard shows the review appointment and the routine update",async
   const h=harness("private","state",null);await h.ready;
   assert.match(h.root.innerHTML,/下次例行更新/);
   assert.match(h.root.innerHTML,/复核预约/);
+  h.page.unmount();
+});
+
+test("state dashboard renders known capability states and escapes details",async()=>{
+  const h=harness("private","state",null,[
+    {id:"platform",state:"ready",detail:"已连接"},
+    {id:"laya",state:"degraded",detail:"CUDA <不可用>"},
+    {id:"image",state:"disabled",detail:"已关闭"},
+    {id:"voice",state:"unconfigured",detail:"请配置语音"},
+  ]);
+  await h.ready;
+  assert.match(h.root.innerHTML,/能力状态/);
+  assert.match(h.root.innerHTML,/data-capability-state="ready">正常/);
+  assert.match(h.root.innerHTML,/data-capability-state="degraded">降级/);
+  assert.match(h.root.innerHTML,/data-capability-state="disabled">未启用/);
+  assert.match(h.root.innerHTML,/data-capability-state="unconfigured">待配置/);
+  assert.match(h.root.innerHTML,/CUDA &lt;不可用&gt;/);
+  assert.match(h.root.innerHTML,/data-manage-subtab="laya"/);
   h.page.unmount();
 });
 

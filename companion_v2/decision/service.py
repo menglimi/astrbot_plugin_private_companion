@@ -899,7 +899,8 @@ class LayaDecisionService:
                 return False
         return _onnx_packages_available()
 
-    def status(self) -> dict:
+    def readiness_status(self) -> dict:
+        """Read local configuration and runtime readiness without flushing the ledger."""
         status = self.store.read()
         runtime_status = getattr(self.client_factory, "runtime_status", None)
         if status["mode"] == "local" and callable(runtime_status):
@@ -915,6 +916,10 @@ class LayaDecisionService:
         status["onnx_available"] = self._onnx_available()
         status["endpoint_configured"] = self._endpoint_configured(status)
         status["breaker"] = self.breaker_state()
+        return status
+
+    def status(self) -> dict:
+        status = self.readiness_status()
         status["health_24h"] = self.health_24h()
         return status
 
