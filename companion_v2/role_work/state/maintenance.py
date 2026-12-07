@@ -72,6 +72,7 @@ from ..background_gate import (
     evaluate_state_maintenance_gate,
     is_trivial_phatic_dialogue,
 )
+from .watchdog import StateWatchdog
 
 
 logger = getLogger(__name__)
@@ -490,6 +491,7 @@ class StateMaintenance:
         self.registrations = (TaskRegistration(TaskDefinition(KIND, "role.state", KIND, Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding("role.state", "local", "1", "state-1"),
             timeout_seconds=STATE_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
+        self._watchdog = StateWatchdog(self)
 
     def attach(self, app):
         self.app, self.service, self.tasks, self.gateway = app, app.role_state, app.tasks, app.gateway
@@ -506,6 +508,7 @@ class StateMaintenance:
             now = tasks.now()
             schedule_key = role_schedule_key(context)
             self._last_input_at[schedule_key] = now
+            self._watchdog.note_chat_input(context, event_id, at=now)
             if any(
                 task_id in self._dispatched
                 and not job.get("intervention")
@@ -513,6 +516,14 @@ class StateMaintenance:
                 for task_id, job in tuple(self.pending.items())
             ):
                 self._trailing_refresh_dirty[schedule_key] = now
+
+    def check_stale_watchdog(self, now=None):
+        """Run the activity-gated staleness watchdog for bound roles."""
+        return self._watchdog.check(now)
+
+    def watchdog_stats(self, context=None, *, now=None):
+        """Return read-only 24-hour watchdog recovery statistics."""
+        return self._watchdog.stats(context, now=now)
 
     @staticmethod
     def _is_manual_queued(row):
@@ -2699,6 +2710,12 @@ class StateMaintenance:
                 # A best-effort local observation must never fault the shared host
                 # loop, which treats any escaped exception as a dispatch failure.
                 self.patrol_results[context.key] = {"state": "failed", "code": "state_patrol_failed"}
+        try:
+            self.check_stale_watchdog(now)
+        except Exception as error:
+            if is_supervisor_fencing_error(error):
+                raise
+            logger.warning("[CompanionV2] 状态看门狗巡检异常已隔离 error_type=%s", type(error).__name__)
 
     def cancel_running(self):
         for worker in self.workers.values():

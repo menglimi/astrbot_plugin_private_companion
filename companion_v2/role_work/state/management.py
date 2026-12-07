@@ -16,6 +16,7 @@ from .ownership import role_schedule_key
 from .configuration import (DEFAULTS, GROUP, OWNER, PERMISSIONS, role_target_for,
     sync_window_grants, target_for)
 from .settings_scope import role_preference
+from .watchdog import combined_health_stats
 
 
 class StateManagement:
@@ -119,6 +120,7 @@ class StateManagement:
         local_day = now.astimezone(ZoneInfo(settings["planning_timezone"]))
         day_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
         day_end = day_start + timedelta(days=1)
+        watchdog_stats = combined_health_stats(self.app, self.context, now=now)
         return {"settings": settings,
             "body_scope": {"installation_id": self.context.scope.installation_id,
                 "bot_id": self.context.scope.bot_id, "role_id": self.context.role_binding.role.subject_id,
@@ -135,7 +137,9 @@ class StateManagement:
             "maintenance": {"next_at": schedule["next_at"], "enabled": bool(schedule["enabled"]),
                 "review_due_at": review_due_at,
                 "review_deferred_by_sleep": review_deferred_by_sleep,
-                "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None} if schedule else None,
+                "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None,
+                "watchdog_stats": watchdog_stats} if schedule else None,
+            "watchdog_stats": watchdog_stats,
             "presentation": self.app.presence.results_for(self.context) if self.app.presence else {"state": "preview"},
             "presentation_diagnostics": describe_presentation(self.app, self.context, settings=settings, effective=effective),
             "host_state": self.app.state, "driver_health": self.app.driver_health(now=now)}
