@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
@@ -41,7 +42,14 @@ from .model_settings import configured_fallback_ids, requested_fallback_ids, wri
 from .page_api import read_user_hint_preferences
 from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
-from .setup_state import InvalidSetupProgress, SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
+from .setup_state import (
+    InvalidDeferredPreset,
+    InvalidSetupProgress,
+    SETUP_STEPS,
+    SetupStateStore,
+    SetupStepsIncomplete,
+    normalize_pending_preset_patch,
+)
 from .display_names import display_names
 
 
@@ -384,6 +392,7 @@ class SetupWebAPI:
         from .diagnostic_recipient import DiagnosticRecipientStore
         self.diagnostic_recipient = DiagnosticRecipientStore(controller.data_root)
         self._test_lock = asyncio.Lock()
+        self._preset_lock = asyncio.Lock()
         self._test_task = None
         self._targets_cache = None
         self._targets_cache_at = 0.0
@@ -433,6 +442,7 @@ class SetupWebAPI:
             (PREFIX + "/profile/save", self.save_profile, ["POST"], "Save reviewed setup profile fields"),
             (PREFIX + "/config", self.config_status, ["GET"], "Read settings for the confirmed setup window"),
             (PREFIX + "/config/configure", self.config_configure, ["POST"], "Save settings for the confirmed setup window"),
+            (PREFIX + "/preset/defer", self.defer_preset, ["POST"], "Stage whitelisted preset patches until the core administrator window is confirmed"),
             (PREFIX + "/host/start", self.reconnect_host, ["POST"], "Reconnect a completed Companion V2 setup"),
             (PREFIX + "/prepare", self.prepare, ["POST"], "Prepare the confirmed Companion V2 profile"),
             (PREFIX + "/complete", self.complete, ["POST"], "Record a completed Companion V2 setup section"),
@@ -850,6 +860,8 @@ class SetupWebAPI:
         else:
             step = next((name for name in SETUP_STEPS if name not in completed and name not in skipped),
                         "proactive_test")
+        pending_presets = list(state.get("pending_preset_patches") or ())
+        replayed_presets = list(state.get("replayed_preset_sections") or ())
         return {"step": step,
                 "binding": binding, "binding_confirmed": confirmed, "prepared": prepared,
                 "completed": completed, "skipped": skipped,
@@ -866,6 +878,9 @@ class SetupWebAPI:
                 "capabilities": capabilities,
                 "profile_summary": profile_summary,
                 "preset_summary": preset_summary,
+                "pending_preset_count": len(pending_presets),
+                "pending_preset_sections": [item["section"] for item in pending_presets],
+                "replayed_preset_sections": replayed_presets,
                 "memory_companion": self._memory_companion_document(username=username),
                 "proactive_test": state["proactive_test"], "ready": state["ready"],
                 "finished_at": state.get("finished_at"),
@@ -1190,9 +1205,161 @@ class SetupWebAPI:
             self._upgrade_plan_cache = (_time.monotonic() + UPGRADE_PLAN_CACHE_SECONDS, document)
             return deepcopy(document)
 
-    async def confirm_binding(self):
+    async def defer_preset(self):
+        """Stage strictly allowlisted preset patches until the core window is confirmed."""
         try:
             self._admin()
+            data = await self._body({"patches"}, optional={"preset_id", "replace"})
+            replace = data.get("replace", False)
+            if type(replace) is not bool:
+                raise InvalidDeferredPreset("setup_preset_patch_invalid", "replace must be a boolean")
+            async with self._preset_lock:
+                if data["patches"] == []:
+                    await asyncio.to_thread(self.progress.clear_pending_preset_patches)
+                    return self._response(Outcome.success({
+                        "deferred": False, "deferred_sections": [], "pending_preset_count": 0,
+                        "pending_preset_sections": [],
+                    }))
+                binding = await asyncio.to_thread(self._binding)
+                if binding.get("bound") and not binding.get("pending"):
+                    raise TaskError(
+                        "setup_preset_defer_not_needed",
+                        "save configuration directly after the core administrator window is confirmed",
+                    )
+                state = await asyncio.to_thread(
+                    self.progress.stage_pending_preset_patches,
+                    data["patches"], preset_id=data.get("preset_id", ""), replace=replace,
+                    queued_at=datetime.now(timezone.utc).isoformat(),
+                )
+            pending = state["pending_preset_patches"]
+            deferred_sections = list(dict.fromkeys(
+                item["section"] for item in data["patches"]
+                if isinstance(item, dict) and isinstance(item.get("section"), str)
+            ))
+            return self._response(Outcome.success({
+                "deferred": True,
+                "deferred_sections": deferred_sections,
+                "pending_preset_count": len(pending),
+                "pending_preset_sections": [item["section"] for item in pending],
+            }))
+        except InvalidDeferredPreset as error:
+            return self._error(error.code, str(error))
+        except TaskError as error:
+            return self._error(error.code, str(error))
+        except (ValueError, TypeError, KeyError, OSError, UnicodeError):
+            return self._error("setup_preset_patch_invalid", "the deferred preset patch is invalid")
+
+    async def _replay_pending_preset_patches(self, username: str) -> tuple[list[str], int]:
+        """Serialize replay with new preset selections and recoverable setup writes."""
+        async with self._preset_lock:
+            try:
+                state = await asyncio.to_thread(self.progress.read)
+            except (InvalidSetupProgress, OSError) as error:
+                logger.warning("[CompanionV2] 待绑定预设读取失败 error_type=%s", type(error).__name__)
+                return [], 0
+            pending = state["pending_preset_patches"]
+            if not pending or not username:
+                return [], len(pending)
+            return await self._apply_pending_preset_patches(username, pending)
+
+    async def _apply_pending_preset_patches(self, username: str, pending: list[dict]) -> tuple[list[str], int]:
+        try:
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            if session is None:
+                refresh = getattr(self.controller, "refresh_settings", None)
+                if callable(refresh):
+                    await asyncio.to_thread(refresh)
+                if getattr(self.controller, "settings_error", None) is not None:
+                    return [], len(pending)
+                initializer = getattr(self.controller, "initialize_profile", None)
+                if not callable(initializer):
+                    return [], len(pending)
+                initialized = await initializer()
+                if initialized.failure is not None and initialized.failure.code != "host_must_stop":
+                    return [], len(pending)
+
+            async def _execute_replay():
+                from companion_v2.configuration.models import ConfigurationError
+                from companion_v2.storage.runtime import StorageOpenError
+                from .configuration_api import SECTIONS, setup_session_allows_unstarted
+
+                bound = await asyncio.to_thread(self._binding)
+                route_fields = ("platform_id", "account_id", "participant_id")
+                session_obj, context, _instruction = await self._setup_context()
+
+                def replay_sync():
+                    runtime = getattr(self.controller, "runtime", None)
+                    if runtime is None:
+                        raise TaskError("staging_not_initialized", "initialize the selected V2 role first")
+                    application = session_obj.application
+                    current_binding = self._binding()
+                    if (not current_binding.get("bound") or current_binding.get("pending")
+                            or any(current_binding.get(key) != bound.get(key) for key in route_fields)):
+                        raise TaskError("setup_binding_confirmation_required", "the confirmed private window changed")
+                    operator = dashboard_operator(runtime, username, at=self.controller.now())
+                    allow_unstarted = setup_session_allows_unstarted(self.controller, session_obj)
+                    prepared = []
+                    for raw_item in pending:
+                        item = normalize_pending_preset_patch(raw_item, require_queued_at=True)
+                        section = item["section"]
+                        if section not in self.settings.sections or section not in SECTIONS:
+                            raise TaskError("setup_preset_section_not_allowed", f"section {section} is not allowed")
+                        editor = SECTIONS[section](application, context)
+                        current_status = require(editor.status(operator))
+                        edit_token = current_status.get("edit_token")
+                        fields = current_status.get("fields") or {}
+                        changes = item["changes"]
+                        if not edit_token or set(changes) - fields.keys():
+                            raise TaskError("setup_preset_patch_invalid", f"section {section} is missing deferred fields")
+                        prepared.append((item, editor, edit_token, changes))
+
+                    config_store = getattr(getattr(application, "configuration", None), "store", None)
+                    cfg_tx = (
+                        config_store.transaction()
+                        if (config_store is not None and config_store is not runtime
+                            and callable(getattr(config_store, "transaction", None)))
+                        else nullcontext()
+                    )
+                    replayed: list[str] = []
+                    with runtime.transaction(), cfg_tx:
+                        for item, editor, edit_token, changes in prepared:
+                            op_key = "setup-deferred-preset:" + item["section"] + ":" + digest(
+                                [item["section"], changes, item["queued_at"]]
+                            )[:24]
+                            require(editor.configure(
+                                operator,
+                                {"operation_key": op_key, "edit_token": edit_token, "changes": changes},
+                                allow_unstarted=allow_unstarted,
+                            ))
+                            replayed.append(item["section"])
+                    self.settings._invalidate_section_cache()
+                    updated = self.progress.mark_pending_preset_patches_replayed(replayed, expected=pending)
+                    return replayed, len(updated["pending_preset_patches"])
+
+                try:
+                    return await asyncio.to_thread(replay_sync)
+                except (ConfigurationError, StorageOpenError, InvalidDeferredPreset) as error:
+                    logger.warning(
+                        "[CompanionV2] 待绑定预设重放暂缓 error_type=%s code=%s",
+                        type(error).__name__, getattr(error, "code", ""),
+                    )
+                    return [], len(pending)
+
+            lifecycle_lock = getattr(self.controller, "_lifecycle_lock", None)
+            if lifecycle_lock is not None:
+                async with lifecycle_lock:
+                    return await _execute_replay()
+            return await _execute_replay()
+        except TaskError as error:
+            logger.info("[CompanionV2] 待绑定预设重放等待就绪 code=%s", error.code)
+            return [], len(pending)
+        except Exception as error:
+            logger.warning("[CompanionV2] 待绑定预设重放异常 error_type=%s", type(error).__name__)
+            return [], len(pending)
+
+    async def confirm_binding(self):
+        try:
+            username = self._admin()
             await self._body(set())
             confirm = getattr(self.controller, "confirm_binding", None)
             if not callable(confirm):
@@ -1207,7 +1374,13 @@ class SetupWebAPI:
 
             binding = await asyncio.to_thread(confirm_sync)
             self.invalidate_targets()
-            return self._response(Outcome.success({"binding": binding, "confirmed": True}))
+            replayed_sections, pending_count = await self._replay_pending_preset_patches(username)
+            return self._response(Outcome.success({
+                "binding": binding,
+                "confirmed": True,
+                "pending_preset_count": pending_count,
+                "replayed_preset_sections": replayed_sections,
+            }))
         except TaskError as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError):
@@ -1233,11 +1406,19 @@ class SetupWebAPI:
                     participant_id=data["participant_id"],
                     persona_id=data.get("persona_id", ""),
                 )
-                return result.get("binding") or self._binding(), self._status_document(username=username)
+                return result.get("binding") or self._binding()
 
-            binding, status = await asyncio.to_thread(select_sync)
+            binding = await asyncio.to_thread(select_sync)
             self.invalidate_targets()
-            return self._response(Outcome.success({"binding": binding, "confirmed": True, "status": status}))
+            replayed_sections, pending_count = await self._replay_pending_preset_patches(username)
+            status = await asyncio.to_thread(self._status_document, username=username)
+            return self._response(Outcome.success({
+                "binding": binding,
+                "confirmed": True,
+                "status": status,
+                "pending_preset_count": pending_count,
+                "replayed_preset_sections": replayed_sections,
+            }))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
@@ -1601,6 +1782,7 @@ class SetupWebAPI:
                 # already running. The provider is saved and the current host
                 # keeps serving; it will use the new selection after reload.
                 vision_applied = await self._apply_vision_provider(username, vision_provider_id)
+                await self._replay_pending_preset_patches(username)
                 if complete_step:
                     await asyncio.to_thread(self.progress.complete, "model", skipped=False)
                 return self._response(Outcome.success({"provider_id": provider_id,
@@ -1608,6 +1790,7 @@ class SetupWebAPI:
                     "vision_applied": vision_applied,
                     "status": await asyncio.to_thread(self._status_document, username=username)}))
             vision_applied = await self._apply_vision_provider(username, vision_provider_id)
+            await self._replay_pending_preset_patches(username)
             if complete_step:
                 await asyncio.to_thread(self.progress.complete, "model", skipped=False)
             return self._response(Outcome.success({"provider_id": provider_id,
@@ -1654,7 +1837,7 @@ class SetupWebAPI:
 
     async def prepare(self):
         try:
-            self._admin()
+            username = self._admin()
             await self._body(set())
 
             def check_prepare_sync():
@@ -1672,8 +1855,9 @@ class SetupWebAPI:
             result = await self.controller.initialize_profile()
             if result.failure is not None:
                 raise TaskError(result.failure.code, result.failure.reason)
+            await self._replay_pending_preset_patches(username)
             return self._response(Outcome.success({"prepared": True, "profile": result.unwrap(),
-                                                  "status": await asyncio.to_thread(self._status_document)}))
+                                                  "status": await asyncio.to_thread(self._status_document, username=username)}))
         except TaskError as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError):
