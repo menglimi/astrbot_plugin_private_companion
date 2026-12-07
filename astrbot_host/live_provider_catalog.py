@@ -90,6 +90,31 @@ def _normalize_provider_iterable(raw: Any) -> tuple[Any, ...]:
     return tuple(item for item in values if item is not None)
 
 
+def _is_provider_session_alive(provider: Any) -> bool:
+    """Return False for explicitly terminated providers or closed eager HTTP clients."""
+    if provider is None:
+        return False
+    if getattr(provider, "_terminated", False) is True:
+        return False
+    for attr in ("client", "_client", "session", "_session", "_http_client"):
+        handle = getattr(provider, attr, None)
+        if handle is None:
+            continue
+        if getattr(handle, "closed", False) is True or getattr(handle, "is_closed", False) is True:
+            return False
+    return True
+
+
+def _provider_matches_kind(provider: Any, kind_key: str) -> bool:
+    if kind_key == "rerank":
+        return callable(getattr(provider, "rerank", None))
+    if kind_key == "embedding":
+        return callable(getattr(provider, "get_embedding", None)) or callable(
+            getattr(provider, "get_embeddings", None)
+        )
+    return True
+
+
 def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...], bool]:
     """Return ``(providers, has_live_inventory_source)`` without triggering Core warnings."""
     if context is None:
@@ -111,6 +136,60 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
         getter_names = (f"get_all_{kind_key}_providers", "get_all_providers")
         pm_attrs = (f"{kind_key}_provider_insts",)
 
+    pm = getattr(context, "provider_manager", None)
+    inst_map = getattr(pm, "inst_map", None) if pm is not None else None
+    has_inst_map = isinstance(inst_map, Mapping)
+    live_inst_ids = {id(v) for v in inst_map.values() if v is not None} if has_inst_map else set()
+
+    # Older AstrBot versions (v4.29.x / unpatched v4.30.3) remove reloaded or
+    # disabled rerank/embedding providers from ``provider_manager.inst_map``
+    # while leaving stale references in ``rerank_provider_insts`` /
+    # ``embedding_provider_insts``. Prefer ``inst_map`` as the authoritative
+    # live registry and filter fallback lists against it + session liveness.
+    if kind_key in ("rerank", "embedding"):
+        found_source = has_inst_map
+        results: list[Any] = []
+        seen_ids: set[int] = set()
+
+        def _collect(item: Any, *, from_inst_map: bool = False) -> None:
+            if item is None:
+                return
+            obj_id = id(item)
+            if obj_id in seen_ids:
+                return
+            if from_inst_map and not _provider_matches_kind(item, kind_key):
+                return
+            if not from_inst_map and has_inst_map and obj_id not in live_inst_ids:
+                return
+            if not _is_provider_session_alive(item):
+                return
+            seen_ids.add(obj_id)
+            results.append(item)
+
+        if has_inst_map:
+            for item in inst_map.values():
+                _collect(item, from_inst_map=True)
+
+        for name in getter_names:
+            getter = getattr(context, name, None)
+            if callable(getter):
+                found_source = True
+                try:
+                    items = _normalize_provider_iterable(getter())
+                except Exception:
+                    items = ()
+                for item in items:
+                    _collect(item)
+
+        if pm is not None:
+            for attr in pm_attrs:
+                if hasattr(pm, attr):
+                    found_source = True
+                    for item in _normalize_provider_iterable(getattr(pm, attr, None)):
+                        _collect(item)
+
+        return tuple(results), found_source
+
     found_source = False
     for name in getter_names:
         getter = getattr(context, name, None)
@@ -122,7 +201,6 @@ def _inventory_from_context(context: Any, *, kind: str) -> tuple[tuple[Any, ...]
                 items = ()
             if items:
                 return items, True
-    pm = getattr(context, "provider_manager", None)
     if pm is not None:
         for attr in pm_attrs:
             if hasattr(pm, attr):
