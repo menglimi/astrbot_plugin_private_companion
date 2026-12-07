@@ -35,6 +35,7 @@ VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29"))
 # Only adapters with a native account and participant projection can use these routes.
 SUPPORTED_PLATFORM_NAMES = frozenset((
     "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin",
+    "bilibili",
 ))
 OFFICIAL_PLATFORM_NAMES = frozenset(("qq_official", "qq_official_webhook"))
 _REPORTED_UNVERIFIED = set()
@@ -193,7 +194,7 @@ def event_account_id(event):
     """
     message = getattr(event, "message_obj", None)
     name = event_platform_name(event)
-    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin"}:
+    if official_platform_name(name) or name in {"lark", "weixin_oc", "wechat_native", "telegram", "douyin", "bilibili"}:
         return route_id(event_platform_id(event))
     if name == "aiocqhttp":
         return account_number(getattr(message, "self_id", None))
@@ -225,6 +226,8 @@ def native_user_subject_id(platform_name, sender_id):
         return "telegram-user:" + sender_id
     if platform_name == "douyin":
         return "douyin-user:" + sender_id
+    if platform_name == "bilibili":
+        return "bilibili-user:" + sender_id
     raise ValueError("unsupported native user platform")
 
 

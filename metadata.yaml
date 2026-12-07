@@ -34,4 +34,5 @@ support_platforms:
   - wechat_native
   - telegram
   - douyin
+  - bilibili
 astrbot_version: ">=4.27.2"
