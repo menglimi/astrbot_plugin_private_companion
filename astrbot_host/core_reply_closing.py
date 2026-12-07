@@ -126,12 +126,8 @@ def _settings(application, context, at):
     return private_closing.Settings.from_values(values)
 
 
-def prepare_private_closing_decision(event, prepared, *, application, now=None, recent_dialogue=None):
-    """Return the pre-model closing decision and append its optional guidance.
-
-    The caller merges ``suppress_reply`` with the ordinary decision result and
-    owns the actual default-reply suppression, ledger row and presence cleanup.
-    """
+def _prepare_private_closing_with_recent(event, prepared, *, application, now=None, recent_dialogue=None):
+    """Run the deterministic private closing guard and also return the recent dialogue slice."""
     started = perf_counter()
     result = {
         "status": "skipped", "reason": "not_private", "suppress_reply": False,
@@ -140,45 +136,58 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None, 
         "window_seconds": None, "instruction": "",
     }
     if not isinstance(prepared, dict):
-        return result
+        return result, ()
     if prepared.get("channel") != "private":
         prepared["private_closing"] = result
-        return result
+        return result, ()
     context = prepared.get("context")
     if application is None or not isinstance(context, TaskContext):
         result.update(reason="application_unavailable", elapsed_ms=_elapsed(started))
         prepared["private_closing"] = result
         _log(prepared, result)
-        return result
+        return result, ()
     native = prepared.get("native_input")
     at = getattr(native, "at", None)
     if not isinstance(at, datetime):
         at = now() if callable(now) else datetime.now(timezone.utc)
-    try:
-        settings = _settings(application, context, at)
-    except Exception as error:
-        result.update(reason="settings_unavailable", elapsed_ms=_elapsed(started),
-                      detail=type(error).__name__)
+    runtime = getattr(application, "runtime", None)
+    read_snapshot = getattr(runtime, "read_snapshot", None)
+
+    def _read_inputs():
+        try:
+            settings_val = _settings(application, context, at)
+        except Exception as error:
+            return None, None, ("settings_unavailable", type(error).__name__)
+        if not settings_val.enabled:
+            return settings_val, (), None
+        try:
+            recent_val = _apply_recorded_closing_marker(
+                application,
+                context,
+                recent_dialogue if recent_dialogue is not None
+                else _read_dialogue(application, context, at),
+            )
+        except Exception as error:
+            return settings_val, None, ("history_unavailable", type(error).__name__)
+        return settings_val, recent_val, None
+
+    if callable(read_snapshot):
+        with read_snapshot():
+            settings, recent, failure = _read_inputs()
+    else:
+        settings, recent, failure = _read_inputs()
+    if failure is not None:
+        reason, detail = failure
+        result.update(reason=reason, elapsed_ms=_elapsed(started), detail=detail)
         prepared["private_closing"] = result
         _log(prepared, result)
-        return result
+        return result, ()
     if not settings.enabled:
         result.update(status="ok", reason="disabled", elapsed_ms=_elapsed(started),
                       window_seconds=settings.window_seconds)
         prepared["private_closing"] = result
         _log(prepared, result)
-        return result
-    try:
-        recent = _apply_recorded_closing_marker(
-            application, context, recent_dialogue if recent_dialogue is not None
-            else _read_dialogue(application, context, at),
-        )
-    except Exception as error:
-        result.update(reason="history_unavailable", elapsed_ms=_elapsed(started),
-                      detail=type(error).__name__)
-        prepared["private_closing"] = result
-        _log(prepared, result)
-        return result
+        return result, ()
     text = str(prepared.get("text") or getattr(native, "text", "") or "")
     bundle = prepared.get("laya_turn_bundle")
     decision_kwargs = {"current_text": text, "at": at, "has_media": _has_heavy_content(event)}
@@ -193,7 +202,22 @@ def prepare_private_closing_decision(event, prepared, *, application, now=None, 
             str(prepared.get("prompt_instruction") or "") + "\n\n" + instruction).strip()
     prepared["private_closing"] = result
     _log(prepared, result)
+    return result, recent
+
+
+def prepare_private_closing_decision(event, prepared, *, application, now=None, recent_dialogue=None):
+    """Return the pre-model closing decision and append its optional guidance.
+
+    The caller merges ``suppress_reply`` with the ordinary decision result and
+    owns the actual default-reply suppression, ledger row and presence cleanup.
+    """
+    result, _ = _prepare_private_closing_with_recent(
+        event, prepared, application=application, now=now, recent_dialogue=recent_dialogue,
+    )
     return result
+
+
+_DEFAULT_PREPARE_PRIVATE_CLOSING_DECISION = prepare_private_closing_decision
 
 
 CLOSING_LAYA_MAX_CHARS = 64
@@ -282,8 +306,26 @@ async def prepare_private_closing_decision_async(
     recent_dialogue=None,
 ):
     """Run deterministic closing guard first, then optional Laya semantic check on colloquial endings."""
-    result = prepare_private_closing_decision(
-        event, prepared, application=application, now=now, recent_dialogue=recent_dialogue)
+    if prepare_private_closing_decision is _DEFAULT_PREPARE_PRIVATE_CLOSING_DECISION:
+        result, recent = await asyncio.to_thread(
+            _prepare_private_closing_with_recent,
+            event,
+            prepared,
+            application=application,
+            now=now,
+            recent_dialogue=recent_dialogue,
+        )
+    else:
+        call_kwargs = {"application": application, "now": now}
+        if recent_dialogue is not None:
+            call_kwargs["recent_dialogue"] = recent_dialogue
+        result = await asyncio.to_thread(
+            prepare_private_closing_decision,
+            event,
+            prepared,
+            **call_kwargs,
+        )
+        recent = recent_dialogue if recent_dialogue is not None else ()
     if (
         result.get("status") != "ok"
         or result.get("suppress_reply")
@@ -312,16 +354,6 @@ async def prepare_private_closing_decision_async(
     if service is None:
         return result
     native = prepared.get("native_input")
-    at = getattr(native, "at", None)
-    if not isinstance(at, datetime):
-        at = now() if callable(now) else datetime.now(timezone.utc)
-    try:
-        recent = _apply_recorded_closing_marker(
-            application, context, recent_dialogue if recent_dialogue is not None
-            else _read_dialogue(application, context, at),
-        )
-    except Exception:
-        recent = ()
     text = str(prepared.get("text") or getattr(native, "text", "") or "")
     semantic = await evaluate_closing_laya_semantic(
         text,

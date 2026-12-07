@@ -2212,7 +2212,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 return
             block = (GroupLLMBlock(self.staging.runtime, now=self.staging.now)
                      if getattr(self.staging, "runtime", None) is not None else None)
-            if block is not None and block.status_for_target(target) is not None:
+            if block is not None and await asyncio.to_thread(block.status_for_target, target) is not None:
                 manager = getattr(self, "_group_debounce", None)
                 if manager is not None:
                     manager.observe(str(getattr(target, "target_id", "") or ""), "", eligible=False)
@@ -2876,7 +2876,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if decider is not None and not private_silent and not closing.get("suppress_reply"):
                     decider.note_reply(context_key)
                 try:
-                    model_tag_note = self._harassment_guard().model_tag_instruction(self.staging.runtime)
+                    model_tag_note = await asyncio.to_thread(
+                        self._harassment_guard().model_tag_instruction, self.staging.runtime,
+                    )
                     if model_tag_note:
                         prepared["prompt_instruction"] = (
                             str(prepared.get("prompt_instruction") or "") + "\n\n" + model_tag_note
@@ -4326,9 +4328,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         try:
                             from .astrbot_host.core_reply_closing import record_assistant_closing
                             closing_source = (cleaned + "<pc_closing/>") if removed else raw_text
-                            record_assistant_closing(
-                                self.staging.runtime, prepared_meta.get("context"),
-                                reply_text=closing_source, at=self.staging.now(),
+                            await asyncio.to_thread(
+                                record_assistant_closing,
+                                self.staging.runtime,
+                                prepared_meta.get("context"),
+                                reply_text=closing_source,
+                                at=self.staging.now(),
                                 explicit_closing=True,
                             )
                         except Exception:
@@ -4336,7 +4341,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                     if trailing_meta.boundary in ("push", "harassment"):
                         try:
                             now = self.staging.now()
-                            self._harassment_guard().record_model_tag(
+                            await asyncio.to_thread(
+                                self._harassment_guard().record_model_tag,
                                 self.staging.runtime,
                                 scope=self._harassment_scope(event),
                                 user_id=self._harassment_user(event),

@@ -68,6 +68,12 @@ DAILY_HISTORY_INSTRUCTION = (
     "近期反复出现的可选事项，如果今天缺少具体理由，就根据当下状态和优先事项换个活动或留空。"
 )
 
+WEEKLY_SCHEDULE_INSTRUCTION = (
+    "fixed_weekly_schedule 是系统按本地日期、周次和日历规则确定的当天固定课表/排班，"
+    "这些固定事项会由系统自动写入日历。请勿重复输出、改写、移动或占用这些固定时段，"
+    "只围绕它们规划其余空闲时段的课余/自由安排；若当天没有需要补充的空闲安排，items 可返回空数组。"
+)
+
 
 def mode_instruction(mode: str, *, density: str = PLANNING_DENSITY_SPARSE) -> str:
     """Return the mode-specific planning prompt note, honoring daily planning density."""
@@ -287,6 +293,40 @@ def _normalize_location_enum(raw, *, kind: str) -> str:
     return normalized
 
 
+def _event_window(event):
+    start = datetime.fromisoformat(event["schedule"]["anchor"])
+    return start, start + timedelta(minutes=event["duration_minutes"])
+
+
+def merge_weekly_schedule_items(fixed_items, indexed_model_items, *, fixed_windows, max_items):
+    """Merge deterministic fixed daily entries with non-overlapping model free-time items."""
+    fixed = list(fixed_items)
+    fixed_signatures = {
+        (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
+        for event, _ in fixed
+    }
+    remaining = max(0, int(max_items) - len(fixed))
+    kept_model = []
+    extra_rejected = []
+    for index, pair in indexed_model_items:
+        event, _ = pair
+        sig = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
+        if sig in fixed_signatures:
+            extra_rejected.append({"index": index, "code": "duplicate_plan"})
+            continue
+        m_start, m_end = _event_window(event)
+        if any(m_start < f_end and f_start < m_end for f_start, f_end in fixed_windows):
+            extra_rejected.append({"index": index, "code": "overlaps_fixed_schedule"})
+            continue
+        if len(kept_model) >= remaining:
+            extra_rejected.append({"index": index, "code": "exceeds_max_items"})
+            continue
+        kept_model.append(pair)
+    merged = fixed + kept_model
+    merged.sort(key=lambda pair: (pair[0]["schedule"]["anchor"], pair[0]["duration_minutes"], pair[0]["title"]))
+    return merged, tuple(extra_rejected)
+
+
 def parse_output(text, job, *, outfit=None, exploration_queries=None):
     try:
         data = decode(text)
@@ -315,7 +355,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
     if exploration_queries is not None and isinstance(data.get("exploration_queries"), list):
         from companion_v2.proactive.exploration import sanitize_exploration_queries
         exploration_queries.extend(sanitize_exploration_queries(data["exploration_queries"]))
-    accepted, rejected, seen = [], [], set()
+    accepted, accepted_indexes, rejected, seen = [], [], [], set()
     for index, item in enumerate(data["items"]):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
@@ -344,6 +384,7 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 rejected.append({"index": index, "code": "duplicate_plan"})
                 continue
             seen.add(signature)
+            accepted_indexes.append(index)
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
@@ -352,8 +393,20 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
                 **({"outing_kind": outing_kind} if outing_kind else {})}))
         except (ValueError, TypeError, KeyError, TaskError):
             rejected.append({"index": index, "code": "invalid_plan_item"})
-    if data["items"] and not accepted and any(r["code"] != "duplicate_plan" for r in rejected):
+    fixed_weekly_items = job.get("fixed_weekly_items") or ()
+    if data["items"] and not accepted and not fixed_weekly_items and any(
+        r["code"] != "duplicate_plan" for r in rejected
+    ):
         raise TaskError("planning_output_invalid", "no usable plan item was returned")
+    fixed_windows = job.get("fixed_weekly_windows") or ()
+    if job["mode"] == "daily" and fixed_windows:
+        merged, merge_rejected = merge_weekly_schedule_items(
+            fixed_weekly_items,
+            zip(accepted_indexes, accepted, strict=True),
+            fixed_windows=fixed_windows,
+            max_items=job["settings"]["planning_max_items"],
+        )
+        return merged, tuple(rejected) + merge_rejected
     return accepted, tuple(rejected)
 
 

@@ -14,6 +14,8 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.storage.read_cache import cached_read
+from companion_v2.storage.runtime import table_exists
 
 from .configuration import GROUP
 from .contact_models import ContactIntent
@@ -32,6 +34,14 @@ SLOT_WINDOW = timedelta(minutes=5)
 MORNING_KIND = "morning"
 MARKER_KEYS = frozenset({"kind", "action", "episode_key", "local_date", "window_start",
                          "window_end", "confidence", "source", "samples"})
+_PROFILE_TABLES = frozenset({
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+    "proactive_contacts",
+    "background_deliveries",
+})
+_PROFILE_CACHE_BUCKET_SECONDS = 60
 
 
 
@@ -112,14 +122,17 @@ class WakeContactEvents:
         return value if isinstance(value, Mapping) else {}
 
     def _routine_samples(self, context, at, *, zone, window_days):
-        cutoff = at - timedelta(days=max(1, int(window_days)))
+        window = max(1, int(window_days))
+        cutoff = at - timedelta(days=window)
+        batch_cutoff = stamp(cutoff - timedelta(days=1))
         rows = self.runtime.read_all("""SELECT i.event_json
             FROM conversation_inputs i JOIN conversation_batches b ON b.batch_id = i.batch_id
             WHERE b.origin_key = ? AND i.withdrawn = 0
+              AND b.created_at >= ?
               AND json_extract(i.event_json, '$.received_at') >= ?
-            ORDER BY json_extract(i.event_json, '$.received_at') ASC LIMIT 600""",
-            (context.key, stamp(cutoff)))
-        times_by_day = {}
+            ORDER BY b.created_at DESC LIMIT 600""",
+            (context.key, batch_cutoff, stamp(cutoff)))
+        times_by_day: dict[str, set[datetime]] = {}
         for row in rows:
             try:
                 payload = json.loads(row["event_json"])
@@ -129,8 +142,26 @@ class WakeContactEvents:
             if received.tzinfo is None:
                 continue
             local = received.astimezone(zone)
-            times_by_day.setdefault(local.date().isoformat(), []).append(received)
-        contacts_by_day = self._morning_contacts_by_day(context, zone)
+            times_by_day.setdefault(local.date().isoformat(), set()).add(received)
+        if table_exists(self.runtime, "conversation_native_observations"):
+            native_rows = self.runtime.read_all(
+                """SELECT observed_at FROM conversation_native_observations
+                   WHERE context_key = ? AND kind = 'input'
+                     AND delivery_state = 'input_observed'
+                     AND observed_at >= ? AND observed_at <= ?
+                   ORDER BY observed_at DESC LIMIT 600""",
+                (context.key, stamp(cutoff), stamp(at)),
+            )
+            for row in native_rows:
+                try:
+                    received = datetime.fromisoformat(row["observed_at"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if received.tzinfo is None:
+                    continue
+                local = received.astimezone(zone)
+                times_by_day.setdefault(local.date().isoformat(), set()).add(received)
+        contacts_by_day = self._morning_contacts_by_day(context, zone, at=at, window_days=window)
         samples = []
         for day in sorted(set(times_by_day) | set(contacts_by_day)):
             moments = sorted(times_by_day.get(day, ()))
@@ -151,15 +182,18 @@ class WakeContactEvents:
                 response_delay_minutes=delay))
         return tuple(samples)
 
-    def _morning_contacts_by_day(self, context, zone):
+    def _morning_contacts_by_day(self, context, zone, *, at=None, window_days=35):
+        ref_at = at or self.contacts.tasks.now()
+        cutoff = ref_at - timedelta(days=max(35, int(window_days) + 2))
         rows = self.runtime.read_all("""SELECT c.created_at, c.record_json,
                 (SELECT MAX(d.delivered_at) FROM background_deliveries d
                  WHERE d.owner = 'proactive.contact' AND d.state = 'delivered'
                    AND json_extract(d.request_json, '$.source_ref') = c.contact_id) AS delivered_at
             FROM proactive_contacts c
             WHERE c.origin_key = ?
+              AND c.created_at >= ?
               AND json_extract(c.record_json, '$.automatic_origin.morning_event.kind') = 'morning'
-            ORDER BY c.created_at DESC LIMIT 120""", (context.key,))
+            ORDER BY c.created_at DESC LIMIT 120""", (context.key, stamp(cutoff)))
         found = {}
         for row in rows:
             try:
@@ -191,10 +225,28 @@ class WakeContactEvents:
         zone = ZoneInfo(preferences.values["quiet_timezone"])
         if not preferences.values["routine_learning_enabled"]:
             return estimate((), now=at, zone=zone.key)
-        samples = self._routine_samples(context, at, zone=zone,
-            window_days=preferences.values["routine_window_days"])
-        return estimate(samples, now=at, zone=zone.key,
-                        window_days=preferences.values["routine_window_days"])
+        window_days = preferences.values["routine_window_days"]
+        bucket = int(at.timestamp() // _PROFILE_CACHE_BUCKET_SECONDS)
+        token = getattr(getattr(preferences, "snapshot", None), "resolution_token", None)
+        cache_key = (
+            "wake_events.profile",
+            context.key,
+            token,
+            zone.key,
+            window_days,
+            bucket,
+        )
+        return cached_read(
+            self.runtime,
+            cache_key,
+            _PROFILE_TABLES,
+            lambda: estimate(
+                self._routine_samples(context, at, zone=zone, window_days=window_days),
+                now=at,
+                zone=zone.key,
+                window_days=window_days,
+            ),
+        )
 
     def adjusted_curve(self, context, preferences, at, curve):
         if not preferences.values["morning_chain_enabled"] or not preferences.values["routine_learning_enabled"]:
@@ -212,14 +264,18 @@ class WakeContactEvents:
                 *evidence_from_wakeup_session(wakeup, at=at))
 
     def _morning_contact(self, context, observation, at, interaction, zone):
+        local = at.astimezone(zone)
+        day_start = datetime.combine(local.date(), time.min, tzinfo=zone)
+        day_end = datetime.combine(local.date() + timedelta(days=1), time.min, tzinfo=zone)
         rows = self.runtime.read_all("""SELECT c.contact_id, c.created_at, c.record_json,
                 (SELECT MAX(d.delivered_at) FROM background_deliveries d
                  WHERE d.owner = 'proactive.contact' AND d.state = 'delivered'
                    AND json_extract(d.request_json, '$.source_ref') = c.contact_id) AS delivered_at
             FROM proactive_contacts c
             WHERE c.origin_key = ?
+              AND c.created_at >= ? AND c.created_at < ?
               AND json_extract(c.record_json, '$.automatic_origin.morning_event.kind') = 'morning'
-            ORDER BY c.created_at DESC LIMIT 60""", (context.key,))
+            ORDER BY c.created_at DESC LIMIT 60""", (context.key, stamp(day_start), stamp(day_end)))
         role_sent, nudge_count, last_nudge = None, 0, None
         for row in rows:
             try:
@@ -264,7 +320,7 @@ class WakeContactEvents:
     def _daily_count(self, context, at, zone):
         local = at.astimezone(zone)
         start = datetime.combine(local.date(), time.min, tzinfo=zone)
-        end = start + timedelta(days=1)
+        end = datetime.combine(local.date() + timedelta(days=1), time.min, tzinfo=zone)
         row = self.runtime.read_one("""SELECT COUNT(*) FROM proactive_contacts
             WHERE origin_key = ?
               AND json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'

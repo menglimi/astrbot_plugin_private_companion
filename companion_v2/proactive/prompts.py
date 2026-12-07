@@ -374,9 +374,18 @@ SOURCE_ORIGINS = {
     "reality.location": "reality_location_event",
 }
 DEDUP_INSTRUCTION = (
-    "dedup_candidate 与 last_confirmed_reply 是配置窗口内的已送达去重参考（窗口为 0 时不限时）。"
-    "比较真正表达的事件、动作或请求，不要只看字面：同一件事、同一感受或未决邀约，即使更换比喻、句式、视角或细节修饰也算重述。"
-    "已经收尾的话题先停住，有真实新进展或对方重提再续；重复且找不到独立新切口时 skip。"
+    "标为 dedup_candidate 的主动消息和标为 last_confirmed_reply 的角色回复是已确认送达、落在配置时间窗内的去重参考，时间窗为 0 时不限时。"
+    "其他历史用于理解已回答的事实、话题进展和收尾；去重窗口之外不等于答案失效。"
+    "对照已发消息，先用一句话概括各条真正表达的场景、动作、状态或请求，再比较用户这次会得到什么新内容。"
+    "同一个场景里仍在做同一件事，或反复表达同一种感受、关心和邀约，即使更换比喻、句式、视角或细节修饰，也应视为重述。"
+    "比较话题时看人物、地点、事件等有区分度的锚点，勿把普通寒暄词算作共享锚点。"
+    "即使词面几乎没有重合，只要意思仍是同一件事，也算语义重复。"
+    "重复必须是同一件具体事情、同一事实或仍未解决的同一个邀约；仅用途、领域、情绪、常用词或宽泛主题相同不算重复。"
+    "结合相邻问答判断对方是在接梗、期待后续、转向还是明确结束；不按提过几次、回复字数或固定天数给话题设置禁区。"
+    "已经自然收尾的内容先让它停住，对方重新提起或出现有意义的新进展时再判断是否适合接续。"
+    "有真实新进展或对方重提再续，例如新事实、新观察、新观点或约定的新节点。"
+    "遇到重复就找一个有独立交流价值的切口，找不到时让这一轮留白。"
+    "不能把未确认的发送当作已送达，也不能把未回应推断为已读或拒绝。"
 )
 
 
@@ -388,10 +397,9 @@ def dedup_guidance(preferences, purpose, origin):
     values = preferences.values
     window = values["dedup_weather_window_minutes" if weather else "dedup_sent_window_minutes"]
     cutoff = preferences.observed_at - timedelta(minutes=window) if window else None
-    return (DEDUP_INSTRUCTION + f"主动消息窗口 {window} 分钟；"
-            f"最后一条回复窗口 {values['dedup_last_message_window_minutes']} 分钟；"
-            f"短话题最少共享锚点 {values['dedup_min_shared_tokens']} 个；"
-            f"较长话题最低重叠比例 {values['dedup_min_overlap_ratio']:.2f}。", cutoff)
+    return (DEDUP_INSTRUCTION
+            + f"参考近 {window} 分钟内已发主动消息与近 {values['dedup_last_message_window_minutes']} 分钟内最后一条回复，"
+            + "别重复刚刚已经聊过或被回应过的同一件事。", cutoff)
 REACTION_INSTRUCTION = (
     "发送正文前主动检查图库表情能否让这次表达更生动，不需要等用户明确要求图片。"
     "生活切片（吃饭、路上小发现、新完成的作品）如果图片能替你说出“你看这个”，可以给出 reaction_intent，让画面承担一部分分享；没有合适图时直接说文字也很好，不必为了配图硬找。"

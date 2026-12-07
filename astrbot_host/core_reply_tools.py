@@ -1057,10 +1057,16 @@ class CoreReplyToolSession:
                 call_id = native_call_id(wrapper, action, arguments)
                 if offered.owner in ("calendar", "growth", "relationships", "group"):
                     await self.wait_source()
-                result = executor_for(self.application).local(self, call_id, action, arguments,
-                    lambda identifier: self._command(offered.owner, action, arguments, call_id, identifier))
+                result = await asyncio.to_thread(
+                    executor_for(self.application).local,
+                    self,
+                    call_id,
+                    action,
+                    arguments,
+                    lambda identifier: self._command(offered.owner, action, arguments, call_id, identifier),
+                )
             else:
-                result = self._read(offered.owner, action, arguments)
+                result = await asyncio.to_thread(self._read, offered.owner, action, arguments)
             await self.authorize(wrapper)
             images = result.pop("_images", ())
             if images:
@@ -1098,16 +1104,29 @@ class CoreReplyToolSession:
             return encode({"state": "failed", "effect": "none", "code": "invalid_tool_arguments",
                            "retry_disposition": "input_invalid"})
 
+    def _auto_send_abort_reason(self) -> str | None:
+        if self.state.get("recall_aborted"):
+            return "recall_aborted"
+        if self.state.get("soft_barge_in_aborted"):
+            return "soft_barge_in_aborted"
+        if self.state.get("silent_suppressed"):
+            return "silent_suppressed"
+        if self.state.get("reply_interrupted"):
+            return "reply_interrupted"
+        return None
+
     async def _maybe_auto_send_generated_images(self, action, call_id, result, images):
         """Deliver generated images directly when ``image_delivery_mode == 'auto_send'``.
 
         Every group delivery passes through ``enforce_group_image_review_gate``
         (fail-closed) before touching the platform wire so ``auto_send`` can
-        never bypass group NSFW image review.
+        never bypass group NSFW image review. Also respects unified turn abort
+        predicates (recall / silent / soft-barge-in / interruption) and QQ send
+        pacing + delivery recording hooks.
         """
         from companion_v2.conversation.media.output_settings import effective_settings
         try:
-            prefs = effective_settings(self.application.runtime, self.context)
+            prefs = await asyncio.to_thread(effective_settings, self.application.runtime, self.context)
         except Exception:
             prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
         if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
@@ -1119,15 +1138,25 @@ class CoreReplyToolSession:
         if not callable(send_fn):
             return None
 
+        abort_reason = self._auto_send_abort_reason()
+        if abort_reason is not None:
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["aborted"] = True
+            result["abort_reason"] = abort_reason
+            result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
+            return encode(result)
+
         from astrbot.core.message.components import Image as _AstrImage
         from astrbot.core.message.message_event_result import MessageChain
         from .core_reply import assert_core_reply_connection
+        from .core_reply_idempotency import record_core_reply_delivery
         from .core_reply_image_review_gate import enforce_group_image_review_gate
 
+        encoded_images = await asyncio.to_thread(lambda: [(img, native_image_data(img)) for img in images])
         image_pairs = []
         chain_parts = []
-        for img in images:
-            b64 = native_image_data(img)
+        for img, b64 in encoded_images:
             comp = _AstrImage.fromBase64(b64)
             image_pairs.append((comp, img, b64))
             chain_parts.append(comp)
@@ -1155,6 +1184,27 @@ class CoreReplyToolSession:
             await authorize_delivery()
         assert_core_reply_connection(self.event)
 
+        abort_reason = self._auto_send_abort_reason()
+        if abort_reason is not None:
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["aborted"] = True
+            result["abort_reason"] = abort_reason
+            result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
+            return encode(result)
+
+        pace_qq = self.state.get("_pace_qq_send")
+        if callable(pace_qq):
+            await pace_qq(current_has_record=False)
+            abort_reason = self._auto_send_abort_reason()
+            if abort_reason is not None:
+                result["delivered"] = False
+                result["delivery_mode"] = "auto_send"
+                result["aborted"] = True
+                result["abort_reason"] = abort_reason
+                result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
+                return encode(result)
+
         if "send_attempts" in self.state:
             self.state["send_attempts"] += 1
         try:
@@ -1167,6 +1217,10 @@ class CoreReplyToolSession:
             if "send_failed" in self.state:
                 self.state["send_failed"] += 1
             return None
+        record_qq = self.state.get("_record_qq_send")
+        if callable(record_qq):
+            record_qq(had_record=False)
+        record_core_reply_delivery(self.event, outbound)
         if "send_returns" in self.state:
             self.state["send_returns"] += 1
 

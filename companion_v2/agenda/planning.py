@@ -51,6 +51,7 @@ from . import planning_observation
 from .planning_output import (
     INSTRUCTION,
     INTERVENTION_INSTRUCTION,
+    WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
     mode_instruction,
     parse_output,
@@ -446,6 +447,8 @@ class CalendarPlanning:
             prompt_instruction += (
                 '\n若临近重要日期或兴趣需要做背景功课，可在顶层可选提供 exploration_queries（最多 2 条简短去敏搜索词，不含姓名/电话/邮箱/私密信息）；不需要时省略。'
             )
+        if job["mode"] == "daily" and job["material"].get("fixed_weekly_schedule"):
+            prompt_instruction += "\n" + WEEKLY_SCHEDULE_INSTRUCTION
         if ":review:" in job["slot"]:
             prompt_instruction += ("\n当前是新时段对剩余一天的重新观察：按 now 之后的最新日历与角色状态重新考虑，"
                 "跳过已经过去的时段和已存在安排，不补写旧请求、不补造完成记录。")
