@@ -19,10 +19,21 @@ REFERENCE_ROLES = frozenset({
 
 
 class PreparationError(ValueError):
-    def __init__(self, code: str, field: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        field: str = "",
+        *,
+        status: int = 0,
+        detail: str = "",
+        node_errors: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.field = field
+        self.status = int(status or 0)
+        self.detail = str(detail or "")
+        self.node_errors = dict(node_errors) if isinstance(node_errors, dict) else {}
 
 
 def json_bytes(value: Any) -> bytes:
