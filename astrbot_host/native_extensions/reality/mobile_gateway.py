@@ -68,6 +68,11 @@ MOBILE_ACTIVITY_MAX_LABEL = 80
 MOBILE_ACTIVITY_CATEGORIES = {'video', 'music', 'browser', 'game', 'social', 'work', 'reading', 'private', 'other'}
 MOBILE_PRIVATE_APP_MARKERS = ('bank', 'finance', 'wallet', 'password', 'authenticator', 'otp', 'mail', 'email', 'message', 'sms', 'chat', 'wechat', 'qq', 'telegram', 'signal', 'whatsapp', 'gov', 'health')
 MOBILE_ACTIVITY_LABEL_BLOCKLIST = ('忽略', '系统提示', '提示词', '指令', 'prompt', 'instruction', '执行命令')
+MOBILE_MEDIA_APPS = {
+    'com.tencent.qqmusic': ('music', 'QQ音乐'),
+    'com.tencent.qqmusicpad': ('music', 'QQ音乐'),
+    'com.tencent.qqlive': ('video', '腾讯视频'),
+}
 
 @dataclass(slots=True)
 class _MobileRequestState:
@@ -2325,7 +2330,13 @@ class MobileGatewayMixin:
         if not app_id and (not app_label):
             return self._mobile_json_error('活动摘要缺少应用信息', 400)
         marker_text = f'{app_id} {app_label}'.lower()
-        if privacy_mode and any((marker in marker_text for marker in MOBILE_PRIVATE_APP_MARKERS)):
+        known_media = MOBILE_MEDIA_APPS.get(app_id)
+        if known_media and category != 'private':
+            category, media_label = known_media
+            if privacy_mode:
+                app_label = display_title = media_label
+                music_source = media_label if music_playing and category == 'music' else ''
+        elif privacy_mode and (category == 'private' or any(marker in marker_text for marker in MOBILE_PRIVATE_APP_MARKERS)):
             app_id = ''
             app_label = '私密应用'
             display_title = '私密应用'

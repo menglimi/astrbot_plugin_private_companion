@@ -444,6 +444,27 @@ class RealityHostGlueTests(unittest.IsolatedAsyncioTestCase):
         finally:
             _mobile_request_state.reset(marker)
 
+    async def test_mobile_activity_keeps_known_media_coarse_with_privacy_enabled(self):
+        phone = self.mobile_session()
+        self.runtime.config["mobile"]["activity_enabled"] = True
+        for package, category, label in (
+            ("com.tencent.qqmusic", "music", "QQ音乐"),
+            ("com.tencent.qqlive", "video", "腾讯视频"),
+            ("com.tencent.mobileqq", "private", "私密应用"),
+        ):
+            with self.subTest(package=package):
+                doc, status = await self.mobile_call(phone, self.runtime.mobile_device_activity, {
+                    "consent": True, "app_id": package, "app_label": "QQ",
+                    "display_title": "测试内容", "music_source": "测试曲目", "music_playing": True,
+                })
+                self.assertEqual(status, 200, doc)
+                activity = self.runtime._mobile_activity_snapshot("200", prompt_safe=True)
+                self.assertEqual(activity["category"], category)
+                self.assertEqual(activity["app_label"], label)
+                self.assertEqual(activity["display_title"], label)
+                self.assertEqual(activity["music"]["source"], label if category == "music" else "")
+                self.assertNotIn("app_id", activity)
+
     async def test_reality_page_snapshot_exposes_active_mobile_pairing(self):
         self.mobile_session(name="测试手机")
 
