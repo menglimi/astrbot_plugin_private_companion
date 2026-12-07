@@ -284,15 +284,20 @@ function navigationButton([next,tab,icon,label]){
 /* 「全部功能」浮层的内容：直接复用左栏分组（window.CompanionShell.railGroups），
    再加一组左栏放不下的二级页（用户、群聊）。以前这里读的是 navGroups，
    那是另一套分组和另一套名字。 */
+function isSimplePrivateView(){
+  return product.viewMode?.()==='simple_private';
+}
 function navigationGroups(){
   const groups=[];
-  const rail=window.CompanionShell?.railGroups?.()||[];
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate:isSimplePrivateView()})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
       :['manage',item.id,item.icon,item.label])]);
   }
-  groups.push(['人物与群聊',[['manage','identity-people','users-round','用户'],['manage','identity-groups','messages-square','群聊']]]);
+  const directoryLinks=[['manage','identity-people','users-round','用户']];
+  if(!isSimplePrivateView())directoryLinks.push(['manage','identity-groups','messages-square','群聊']);
+  groups.push(['人物与群聊',directoryLinks]);
   return groups;
 }
 function navigationMarkup(){
@@ -301,7 +306,7 @@ function navigationMarkup(){
   /* 旧列表里还有几项现在既不在左栏也不在上面这一组（例如「家具与能力」），
      保留它们，避免删掉仍然可用的入口。 */
   const extras=navItems.map(([next,tab,icon,label])=>[next,tab,icon,label])
-    .filter(([next,tab])=>!known.has(`${next}:${tab}`));
+    .filter(([next,tab])=>!known.has(`${next}:${tab}`)&&!isCollapsedBySimplePrivate(tab));
   if(extras.length)groups.push(['其他入口',extras]);
   return groups.map(([group,items])=>`<section class="navigation-group"><h2>${group}</h2>${items.map(navigationButton).join('')}</section>`).join('')
     +`<section class="navigation-group"><h2>功能地图</h2>${navigationButton(['manage','all','layout-grid','全部功能地图'])}</section>`;
@@ -1278,6 +1283,7 @@ function updateRoleContext(){
   else if(markup&&host&&!host.hidden)insertRoleContext(host,markup);
 }
 window.addEventListener('companion:scope-changed',()=>{updateRoleContext();refreshStageForScope();void loadRoomLayout();});
+window.addEventListener('companion:view-mode-changed',renderShellNavigation);
 function paintPanel(){
   const host=$('#shellPanel');
   if(!host)return;
@@ -1576,27 +1582,21 @@ function syncStageSpace(){
 
    帧循环与尺寸在这里统一跟随「是否在首页」——放在这里而不是 render()，
    家具选择只调 renderShell()，因此帧循环与页面导航共用这个出口。 */
-function renderShell(){
-  $('#navigationList').innerHTML=navigationMarkup();
+function renderShellNavigation(){
+  const navigationList=$('#navigationList');
+  if(navigationList)navigationList.innerHTML=navigationMarkup();
   const shell=window.CompanionShell;
-  /* 跳转链指的方向要跟着外壳状态走：首页时「主要内容」是右栏与小屋，
-     进了配置分区才是下方面板。此前它固定指向 #main，而 #main 从外壳重排起
-     就一直是 hidden（app.js 的 render 在首页路由把它藏起来），
-     于是键盘用户按下的第一个 Tab 停在「跳到主要内容」，回车却什么都不发生。 */
-  const skipLink=$('.skip-link');
-  if(skipLink)skipLink.setAttribute('href',shell?.section?'#shellPanel':'#shellSide');
-  const sectionLabel=manageTabs.find(([id])=>id===shell?.section)?.[2]
-    ||lifeTabs.find(([id])=>id===shell?.view)?.[2]
-    ||directory.find(item=>item.station===shell?.furniture)?.name
-    ||(shell?.furniture==='wardrobe'?'衣柜陈设':'陪伴小屋');
-  const label=sectionLabel;
-  const breadcrumb=$('#breadcrumb');
-  if(breadcrumb)breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
-  document.title='陪伴小屋';
   const nav=$('#shellNav');
   if(nav){
+    const simplePrivate=isSimplePrivateView();
+    const viewMode=simplePrivate?'simple_private':'full';
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
-    if(!nav.querySelector('[data-shell-section]'))nav.innerHTML=shell?.railHTML()||'';
+    if(!nav.querySelector('[data-shell-section]')||nav.dataset.viewMode!==viewMode){
+      nav.innerHTML=shell?.railHTML({simplePrivate})||'';
+      nav.dataset.viewMode=viewMode;
+      delete nav.dataset.selectionKey;
+      icons(nav);
+    }
     let activeNavLink=null;
     nav.querySelectorAll('[data-shell-section]').forEach(link=>{
       const active=link.dataset.shellSection===shell?.section;
@@ -1628,6 +1628,21 @@ function renderShell(){
       });
     }
   }
+}
+
+function renderShell(){
+  renderShellNavigation();
+  const shell=window.CompanionShell;
+  /* 首页的主要内容在小屋右栏，配置分区的主要内容在面板。 */
+  const skipLink=$('.skip-link');
+  if(skipLink)skipLink.setAttribute('href',shell?.section?'#shellPanel':'#shellSide');
+  const label=manageTabs.find(([id])=>id===shell?.section)?.[2]
+    ||lifeTabs.find(([id])=>id===shell?.view)?.[2]
+    ||directory.find(item=>item.station===shell?.furniture)?.name
+    ||(shell?.furniture==='wardrobe'?'衣柜陈设':'陪伴小屋');
+  const breadcrumb=$('#breadcrumb');
+  if(breadcrumb)breadcrumb.innerHTML=`<span>${shell?.section?'插件配置':'小屋'}</span>${I('chevron-right')}<strong>${label}</strong>`;
+  document.title='陪伴小屋';
   renderHomeEnvironment();
   renderStageBar();
   renderShellSide();

@@ -39,7 +39,7 @@ from .settings import HostControlError
 PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
-OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D",))
+OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
 HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion",))
 DISPLAY_APPEARANCE_VALUES = {
     "theme": frozenset(("courtyard", "dawn", "dusk", "night", "walnut", "contrast")),
@@ -90,7 +90,7 @@ def _valid_display_preferences(value):
     for name, options in DISPLAY_APPEARANCE_VALUES.items():
         if type(appearance[name]) is not str or appearance[name] not in options:
             return False
-    if "liteRoom3D" in value and type(value["liteRoom3D"]) is not bool:
+    if any(type(value[key]) is not bool for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS if key in value):
         return False
     return type(value["followLight"]) is bool and type(value["largeText"]) is bool
 
@@ -565,11 +565,14 @@ class PageWebAPI:
                                           for name in DISPLAY_APPEARANCE_VALUES},
                            "followLight": value["followLight"],
                            "largeText": value["largeText"]}
-            if "liteRoom3D" in value:
-                preferences["liteRoom3D"] = value["liteRoom3D"]
+            preferences.update((key, value[key]) for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS if key in value)
             async with self._display_preferences_lock:
                 def save():
                     rows = self._read_display_preferences()
+                    previous = rows.get(username, {})
+                    for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS - preferences.keys():
+                        if key in previous:
+                            preferences[key] = previous[key]
                     rows[username] = preferences
                     self._write_display_preferences(rows)
 

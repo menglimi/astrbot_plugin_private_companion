@@ -140,21 +140,25 @@ window.CompanionShell = (() => {
     ]],
   ];
 
+  const SIMPLE_PRIVATE_HIDDEN_SECTIONS = Object.freeze([
+    "learning", "phone", "mobile", "perception", "understanding", "decision", "action", "output", "identity-groups",
+  ]);
+
   /* 导航的唯一一份分组数据。左栏和「全部功能」浮层都读它，
      免得两处各维护一套名字（曾经浮层里叫「学习与成长」「资料与备份」，
      左栏叫「学习与反思」「资料与维护」，同一个页面两个名字）。 */
-  function railGroups() {
-    return RAIL_GROUPS.map(([group, items]) => [group, items.map(([id, icon, label, kind]) => ({
-      id, icon, label, view: kind === "view",
-    }))]);
+  function railGroups({simplePrivate = false} = {}) {
+    return RAIL_GROUPS.map(([group, items]) => [group, items
+      .filter(([id]) => !simplePrivate || !SIMPLE_PRIVATE_HIDDEN_SECTIONS.includes(id))
+      .map(([id, icon, label, kind]) => ({id, icon, label, view: kind === "view"}))])
+      .filter(([, items]) => items.length);
   }
 
-  function railHTML() {
-    return RAIL_GROUPS.map(([group, items]) => `
+  function railHTML(options) {
+    return railGroups(options).map(([group, items]) => `
       <div class="shell-nav-group">
         <span class="shell-nav-title">${group}</span>
-        ${items.map(([id, icon, label, kind]) => {
-          const isView = kind === "view";
+        ${items.map(({id, icon, label, view: isView}) => {
           const active = isView ? state.view === id : state.section === id;
           const action = isView ? `data-shell-view="${id}"` : `data-shell-section="${id}"`;
           return `
@@ -168,7 +172,7 @@ window.CompanionShell = (() => {
 
   return {
     $, $$, I,
-    STAGE_STATIONS, VIEWS,
+    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS,
     onChange, emit, paint, railHTML, railGroups,
     selectFurniture, selectSection, selectView, snapshot,
     get furniture() { return state.furniture; },

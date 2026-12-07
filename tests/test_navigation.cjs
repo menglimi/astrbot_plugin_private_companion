@@ -213,6 +213,17 @@ test("task prompts stay inside maintenance while direct links select the interna
   assert.equal(h.window.location.hash, "#manage/maintenance");
 });
 
+test("simple private view keeps private shortcuts and folds group navigation", () => {
+  const h = harness();
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="identity-groups"/);
+  h.run("product.viewMode = () => 'simple_private'");
+  assert.doesNotMatch(h.run("navigationMarkup()"), /data-nav-tab="(?:identity-groups|decision|phone)"/);
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="appearance"/);
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="expression"/);
+  h.run("product.viewMode = () => 'full'");
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="identity-groups"/);
+});
+
 test("maintenance subpage changes keep direct links and browser history", () => {
   const h = harness();
   h.run("navigate('manage','maintenance')");
