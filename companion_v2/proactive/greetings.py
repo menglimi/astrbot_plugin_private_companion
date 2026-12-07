@@ -14,7 +14,7 @@ particular does **not** exempt a message from quiet hours -- a night message is
 only possible where the relationship's quiet hours leave room for it.
 """
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, require, stamp
@@ -42,6 +42,38 @@ def window_bounds(value):
 
 def _minutes(wall):
     return wall.hour * 60 + wall.minute
+
+
+def _local_wall_to_utc(day, wall_time, zone, *, bound="start"):
+    """Anchor a local (date, wall_time) boundary onto the real UTC timeline.
+
+    - Unambiguous local wall times convert directly to their unique UTC instant.
+    - Fall-back repeated wall times (fold=0 earlier than fold=1) anchor window
+      starts at fold=0 (first occurrence) and window ends at fold=1 (second
+      occurrence) so every instant inside the local wall window satisfies
+      ``opened_utc <= at_utc < closed_utc``.
+    - Spring-forward nonexistent gap wall times (fold=0 later than fold=1 in
+      PEP 495 arithmetic) snap to the exact UTC transition instant where local
+      clocks jump forward past ``wall_time``.
+    """
+    base = datetime.combine(day, wall_time, tzinfo=zone)
+    utc0 = base.replace(fold=0).astimezone(timezone.utc)
+    utc1 = base.replace(fold=1).astimezone(timezone.utc)
+    if utc0 == utc1:
+        return utc0
+    if utc0 < utc1:
+        return utc0 if bound == "start" else utc1
+    target_naive = datetime.combine(day, wall_time)
+    lo_s = int(utc1.timestamp())
+    hi_s = int(utc0.timestamp())
+    while lo_s < hi_s:
+        mid_s = (lo_s + hi_s) // 2
+        mid_local = datetime.fromtimestamp(mid_s, tz=zone).replace(tzinfo=None)
+        if mid_local < target_naive:
+            lo_s = mid_s + 1
+        else:
+            hi_s = mid_s
+    return datetime.fromtimestamp(lo_s, tz=timezone.utc)
 
 
 class GreetingContactEvents:
@@ -135,21 +167,17 @@ class GreetingContactEvents:
     def _anchor_slot(self, context, preferences, at):
         if not preferences.values["enable_daily_greetings"] or preferences.reason(ANCHOR_PURPOSE):
             return None
+        at_utc = at.astimezone(timezone.utc)
         zone = self._zone(preferences)
-        local = at.astimezone(zone)
-        day, minute = local.date(), local.hour * 60 + local.minute
+        day = at_utc.astimezone(zone).date()
         for name in DAY_ANCHORS:
             start, end = window_bounds(preferences.values["greeting_" + name.split("_")[0] + "_window"])
-            if not _minutes(start) <= minute < _minutes(end):
+            opened_utc = _local_wall_to_utc(day, start, zone, bound="start")
+            expires_utc = _local_wall_to_utc(day, end, zone, bound="end")
+            if expires_utc <= opened_utc or not opened_utc <= at_utc < expires_utc:
                 continue
-            opened = datetime.combine(day, start, tzinfo=zone)
-            expires = (
-                datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone)
-                if _minutes(end) >= 24 * 60
-                else datetime.combine(day, end, tzinfo=zone)
-            )
             opportunity = Opportunity("greeting-" + digest([context.key, name, day.isoformat()]),
-                context.scope, opened.astimezone(timezone.utc), expires.astimezone(timezone.utc))
+                context.scope, opened_utc, expires_utc)
             marker = {"kind": "day_anchor", "anchor": name, "local_date": day.isoformat(),
                       "timezone": zone.key, "opened_at": stamp(opportunity.opened_at),
                       "expires_at": stamp(opportunity.expires_at)}
@@ -158,39 +186,39 @@ class GreetingContactEvents:
 
     # ---- insomnia night --------------------------------------------------
     def _night(self, preferences, at):
-        """The current night slot: a bounded, evenly divided window around local midnight."""
+        """The current night slot: a bounded, evenly divided UTC-anchored window."""
         limit = preferences.values["insomnia_night_daily_limit"]
         if limit <= 0:
             return None
+        at_utc = at.astimezone(timezone.utc)
         zone = self._zone(preferences)
-        local = at.astimezone(zone)
+        local_day = at_utc.astimezone(zone).date()
         start = local_time(preferences.values["insomnia_night_start"])
         end = local_time(preferences.values["insomnia_night_end"])
         if start == end:
             return None
-        wall = local.time().replace(tzinfo=None)
-        if start < end:
-            if not start <= wall < end:
-                return None
-            night = local.date()
-        elif wall >= start:
-            night = local.date()
-        elif wall < end:
-            night = local.date() - timedelta(days=1)
-        else:
-            return None
-        opened_utc = datetime.combine(night, start, tzinfo=zone).astimezone(timezone.utc)
-        closed_utc = datetime.combine(
-            night + timedelta(days=0 if start < end else 1), end, tzinfo=zone
-        ).astimezone(timezone.utc)
-        if closed_utc <= opened_utc:
-            return None
-        width = (closed_utc - opened_utc) / limit
-        now_utc = at.astimezone(timezone.utc)
-        index = min(limit - 1, max(0, int((now_utc - opened_utc) / width)))
-        return {"night_key": night.isoformat(), "slot": index, "limit": limit, "zone": zone.key,
-                "opened": opened_utc + width * index,
-                "expires": opened_utc + width * (index + 1)}
+        candidate_nights = (local_day,) if start < end else (local_day, local_day - timedelta(days=1))
+        for night in candidate_nights:
+            end_day = night if start < end else night + timedelta(days=1)
+            opened_utc = _local_wall_to_utc(night, start, zone, bound="start")
+            closed_utc = _local_wall_to_utc(end_day, end, zone, bound="end")
+            if closed_utc <= opened_utc or not opened_utc <= at_utc < closed_utc:
+                continue
+            width = (closed_utc - opened_utc) / limit
+            if width <= timedelta(0):
+                continue
+            index = min(limit - 1, max(0, (at_utc - opened_utc) // width))
+            slot_opened = opened_utc + width * index
+            slot_expires = closed_utc if index == limit - 1 else opened_utc + width * (index + 1)
+            return {
+                "night_key": night.isoformat(),
+                "slot": index,
+                "limit": limit,
+                "zone": zone.key,
+                "opened": slot_opened,
+                "expires": slot_expires,
+            }
+        return None
 
     def _insomnia_slot(self, context, preferences, at):
         if not preferences.values["allow_insomnia_night_message"] or preferences.reason(INSOMNIA_PURPOSE):
