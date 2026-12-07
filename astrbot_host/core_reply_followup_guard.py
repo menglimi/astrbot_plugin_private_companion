@@ -38,6 +38,7 @@ import logging
 import math
 import time
 from typing import Any
+import weakref
 
 from companion_v2.decision.prompt import (
     FOLLOWUP_RELATION_CHOICES,
@@ -62,7 +63,10 @@ REPLY_COMPONENT_KINDS = frozenset({"reply"})
 MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "input_audio"})
 DEFAULT_WAIT_TIMEOUT_SECONDS = 180.0
 DEFAULT_HOST_POLL_INTERVAL_SECONDS = 0.05
+GROUP_MULTITARGET_MAX_SPEAKERS = 4
+GROUP_MULTITARGET_EXTRA = "_companion_v2_group_multitarget"
 _MAX_COMPONENT_DEPTH = 6
+_ACTIVE_FOLLOWUP_GUARDS: "weakref.WeakSet[CoreReplyFollowUpGuard]" = weakref.WeakSet()
 
 
 def _attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
@@ -294,14 +298,97 @@ def _default_host_serializes_media() -> bool:
     return callable(getattr(mention_render, "extract_plain_steering_text", None))
 
 
-def runner_can_capture_followup(
+def _event_message_id(event: Any) -> str:
+    if event is None:
+        return ""
+    message_obj = getattr(event, "message_obj", None)
+    raw = getattr(message_obj, "raw_message", None)
+    raw_mid = raw.get("message_id") if isinstance(raw, Mapping) else getattr(raw, "message_id", None)
+    for candidate in (getattr(message_obj, "message_id", None), raw_mid):
+        if candidate is None or isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, int):
+            if candidate != 0:
+                return str(candidate)
+        elif isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return ""
+
+
+def _event_display_name(event: Any, fallback: str = "") -> str:
+    if event is None:
+        return fallback
+    getter = getattr(event, "get_sender_name", None)
+    if callable(getter):
+        try:
+            name = getter()
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        except Exception:
+            pass
+    sender = getattr(getattr(event, "message_obj", None), "sender", None)
+    for attr in ("card", "nickname", "name"):
+        value = getattr(sender, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return fallback
+
+
+def _event_plain_text(event: Any) -> str:
+    if event is None:
+        return ""
+    for candidate in (
+        getattr(event, "message_str", None),
+        getattr(getattr(event, "message_obj", None), "message_str", None),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    parts: list[str] = []
+    for part in _event_messages(event):
+        if _component_kind(part) in {"plain", "text"}:
+            text = _attr_or_key(part, "text", "")
+            if isinstance(text, str) and text.strip():
+                parts.append(text.strip())
+    return " ".join(parts).strip()
+
+
+def _event_quoted_text(event: Any) -> str:
+    for part in _event_messages(event):
+        if _component_kind(part) not in REPLY_COMPONENT_KINDS:
+            continue
+        for attr in ("message_str", "text"):
+            value = _attr_or_key(part, attr, "")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        chain = _attr_or_key(part, "chain")
+        if isinstance(chain, (list, tuple)):
+            bits = []
+            for item in chain:
+                if _component_kind(item) in {"plain", "text"}:
+                    t = _attr_or_key(item, "text", "")
+                    if isinstance(t, str) and t.strip():
+                        bits.append(t.strip())
+            if bits:
+                return " ".join(bits).strip()
+    return ""
+
+
+def _runner_event(runner: Any) -> Any:
+    run_context = getattr(runner, "run_context", None)
+    context = getattr(run_context, "context", None)
+    runner_event = getattr(context, "event", None)
+    if runner_event is None:
+        runner_event = getattr(getattr(runner, "input", None), "event", None)
+    return runner_event
+
+
+def runner_is_live(
     runner: Any,
-    sender_id: str,
     *,
     exclude_event: Any = None,
 ) -> bool:
-    """Mirror AstrBot ``try_capture_follow_up`` eligibility without mutating state."""
-    if runner is None or not sender_id:
+    """Whether a host runner or active turn is currently running on this session."""
+    if runner is None:
         return False
     done_attr = getattr(runner, "done", None)
     if callable(done_attr):
@@ -325,15 +412,8 @@ def runner_can_capture_followup(
         or getattr(runner, "_stop_task", None) is not None
     ):
         return False
-    run_context = getattr(runner, "run_context", None)
-    context = getattr(run_context, "context", None)
-    runner_event = getattr(context, "event", None)
-    if runner_event is None:
-        runner_event = getattr(getattr(runner, "input", None), "event", None)
+    runner_event = _runner_event(runner)
     if runner_event is None or runner_event is exclude_event:
-        return False
-    active_sender_id = event_sender_id(runner_event)
-    if not active_sender_id or active_sender_id != sender_id:
         return False
     getter = getattr(runner_event, "get_extra", None)
     if callable(getter):
@@ -342,6 +422,22 @@ def runner_can_capture_followup(
                 return False
         except Exception:
             pass
+    return True
+
+
+def runner_can_capture_followup(
+    runner: Any,
+    sender_id: str,
+    *,
+    exclude_event: Any = None,
+) -> bool:
+    """Mirror AstrBot ``try_capture_follow_up`` eligibility without mutating state."""
+    if not sender_id or not runner_is_live(runner, exclude_event=exclude_event):
+        return False
+    runner_event = _runner_event(runner)
+    active_sender_id = event_sender_id(runner_event)
+    if not active_sender_id or active_sender_id != sender_id:
+        return False
     return True
 
 
@@ -364,6 +460,15 @@ class _QueuedWaiter:
     owner_task: asyncio.Task[Any] | None
     is_media: bool
     media_kinds: tuple[str, ...]
+    sender_id: str = ""
+    message_id: str = ""
+    display_name: str = ""
+    text: str = ""
+    event_ref: str = ""
+    quoted_text: str = ""
+    channel: str = ""
+    absorbed_by_leader: bool = False
+    recalled: bool = False
 
 
 @dataclass
@@ -409,8 +514,11 @@ class CoreReplyFollowUpGuard:
         else:
             raise TypeError("host_serializes_media must be a bool, callable, or None")
         self._keys: dict[tuple[str, str], _KeyState] = {}
+        self._group_waiters: dict[str, deque[_QueuedWaiter]] = {}
+        self._group_wakes: dict[str, asyncio.Event] = {}
         self._seq = 0
         self._closed = False
+        _ACTIVE_FOLLOWUP_GUARDS.add(self)
 
     def _host_serializes_media(self) -> bool:
         try:
@@ -455,6 +563,29 @@ class CoreReplyFollowUpGuard:
         state.wake = asyncio.Event()
         previous.set()
 
+    def _get_group_wake(self, umo: str) -> asyncio.Event:
+        wake = self._group_wakes.get(umo)
+        if wake is None:
+            wake = asyncio.Event()
+            self._group_wakes[umo] = wake
+        return wake
+
+    def _notify_group(self, umo: str) -> None:
+        if not umo:
+            return
+        previous = self._group_wakes.get(umo)
+        if previous is not None:
+            self._group_wakes[umo] = asyncio.Event()
+            previous.set()
+
+    def _maybe_drop_group_state(self, umo: str) -> None:
+        waiters = self._group_waiters.get(umo)
+        if waiters is not None and not waiters:
+            self._group_waiters.pop(umo, None)
+            previous = self._group_wakes.pop(umo, None)
+            if previous is not None:
+                previous.set()
+
     def _get_or_create_state(self, key: tuple[str, str]) -> _KeyState:
         state = self._keys.get(key)
         if state is None:
@@ -482,8 +613,89 @@ class CoreReplyFollowUpGuard:
         if changed:
             state.active_turns[:] = kept
             self._notify(state)
+            self._notify_group(key[0])
             self._maybe_drop_state(key)
         return changed
+
+    def _group_active_turns(
+        self,
+        umo: str,
+        *,
+        event: Any = None,
+        current_task: asyncio.Task[Any] | None = None,
+    ) -> list[_ActiveTurn]:
+        turns: list[_ActiveTurn] = []
+        for key in tuple(self._keys):
+            if key[0] != umo:
+                continue
+            state = self._keys.get(key)
+            self._prune_finished(key, state)
+            state = self._keys.get(key)
+            if state is None:
+                continue
+            turns.extend(
+                self._other_active_turns(
+                    state,
+                    event=event,
+                    current_task=current_task,
+                )
+            )
+        return turns
+
+    def _resolve_host_runner(self, umo: str) -> Any:
+        agent = getattr(self._host_context, "agent", None)
+        runtimes = getattr(agent, "_runtimes", None)
+        runtime = runtimes.get("astrbot") if isinstance(runtimes, Mapping) else None
+        active_turn = getattr(runtime, "active_turn", None)
+        try:
+            if callable(active_turn):
+                turn = active_turn(umo)
+                runner = getattr(getattr(turn, "session", None), "_runner", None)
+                execution = getattr(getattr(runner, "run_context", None), "context", None)
+                if getattr(execution, "event", None) is not getattr(getattr(turn, "input", None), "event", None):
+                    return None
+                return runner
+            runners = self._active_runners_getter()
+            return runners.get(umo) if isinstance(runners, Mapping) else None
+        except Exception:
+            return None
+
+    def _has_live_host_runner_any_sender(
+        self,
+        umo: str,
+        *,
+        exclude_event: Any = None,
+    ) -> bool:
+        runner = self._resolve_host_runner(umo)
+        return runner_is_live(runner, exclude_event=exclude_event)
+
+    def _live_host_runner_sender(
+        self,
+        umo: str,
+        *,
+        exclude_event: Any = None,
+    ) -> str:
+        runner = self._resolve_host_runner(umo)
+        if not runner_is_live(runner, exclude_event=exclude_event):
+            return ""
+        return event_sender_id(_runner_event(runner))
+
+    def has_active_group_turn(self, event: Any) -> bool:
+        """Whether any speaker currently holds an active turn on this group ``umo``."""
+        if self._closed or event is None:
+            return False
+        umo = event_umo(event)
+        if not umo:
+            return False
+        turns = self._group_active_turns(
+            umo,
+            event=event,
+            current_task=self._current_task(),
+        )
+        return bool(turns) or self._has_live_host_runner_any_sender(
+            umo,
+            exclude_event=event,
+        )
 
     @staticmethod
     def _other_active_turns(
@@ -509,22 +721,7 @@ class CoreReplyFollowUpGuard:
         *,
         exclude_event: Any = None,
     ) -> bool:
-        agent = getattr(self._host_context, "agent", None)
-        runtimes = getattr(agent, "_runtimes", None)
-        runtime = runtimes.get("astrbot") if isinstance(runtimes, Mapping) else None
-        active_turn = getattr(runtime, "active_turn", None)
-        try:
-            if callable(active_turn):
-                turn = active_turn(umo)
-                runner = getattr(getattr(turn, "session", None), "_runner", None)
-                execution = getattr(getattr(runner, "run_context", None), "context", None)
-                if getattr(execution, "event", None) is not getattr(getattr(turn, "input", None), "event", None):
-                    return False
-            else:
-                runners = self._active_runners_getter()
-                runner = runners.get(umo) if isinstance(runners, Mapping) else None
-        except Exception:
-            return False
+        runner = self._resolve_host_runner(umo)
         return runner_can_capture_followup(
             runner,
             sender_id,
@@ -568,6 +765,8 @@ class CoreReplyFollowUpGuard:
         if not umo or not sender_id:
             return False
         key = (umo, sender_id)
+        if self._group_waiters.get(umo):
+            return True
         state = self._keys.get(key)
         self._prune_finished(key, state)
         state = self._keys.get(key)
@@ -635,7 +834,10 @@ class CoreReplyFollowUpGuard:
             except ValueError:
                 pass
             self._notify(state)
+            self._notify_group(turn.key[0])
             self._maybe_drop_state(turn.key)
+        else:
+            self._notify_group(turn.key[0])
         return True
 
     def mark_agent_begin(self, event: Any) -> bool:
@@ -673,6 +875,7 @@ class CoreReplyFollowUpGuard:
                     marked = True
             if key_changed:
                 self._notify(state)
+                self._notify_group(key[0])
         return marked
 
     def finish_turn(self, event: Any) -> bool:
@@ -699,6 +902,500 @@ class CoreReplyFollowUpGuard:
                         removed = True
         return removed
 
+    @staticmethod
+    def _scope_matches_waiter(scope_or_key: Any, umo: str, event: Any) -> bool:
+        if not scope_or_key:
+            return False
+        if isinstance(scope_or_key, str):
+            raw = scope_or_key.strip()
+            if not raw:
+                return False
+            if umo and raw == umo:
+                return True
+            parts = raw.split("|")
+            if len(parts) == 6:
+                _inst, _plat, _bot, _acct, kind_val, native_scope = parts
+                if umo and native_scope and (
+                    umo.endswith(f":{native_scope}") or f":{native_scope}" in umo
+                ):
+                    if kind_val == "group" and "GroupMessage" in umo:
+                        return True
+                    if kind_val == "private" and "FriendMessage" in umo:
+                        return True
+                    if "GroupMessage" not in umo and "FriendMessage" not in umo:
+                        return True
+        else:
+            native_scope = str(getattr(scope_or_key, "native_scope_id", "") or "").strip()
+            kind = getattr(scope_or_key, "kind", None)
+            kind_val = str(getattr(kind, "value", kind) or "").strip()
+            if umo and native_scope and umo.endswith(f":{native_scope}"):
+                if kind_val == "group" and "GroupMessage" in umo:
+                    return True
+                if kind_val == "private" and "FriendMessage" in umo:
+                    return True
+                if not kind_val:
+                    return True
+        try:
+            from .core_reply import CORE_REPLY_CONTEXT_EXTRA, core_reply_recall_scope_key
+
+            target_key = core_reply_recall_scope_key(scope_or_key)
+            getter = getattr(event, "get_extra", None)
+            core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+            prepared = core.get("prepared") if isinstance(core, Mapping) else None
+            if target_key and isinstance(prepared, Mapping):
+                ctx = prepared.get("context")
+                ev_key = (
+                    core_reply_recall_scope_key(getattr(ctx, "scope", None))
+                    or core_reply_recall_scope_key(prepared.get("scope_key"))
+                )
+                if ev_key and ev_key == target_key:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def evict_recalled_message(self, scope_or_key: Any, message_id: Any) -> int:
+        """Evict recalled queued waiters from the guard inbox and mark recalled batch slots."""
+        if self._closed or message_id is None or isinstance(message_id, bool):
+            return 0
+        normalized_mid = str(message_id).strip()
+        if not normalized_mid or normalized_mid == "0":
+            return 0
+
+        evicted = 0
+        # 1. Evict from unified group inbox waiters.
+        for umo in tuple(self._group_waiters):
+            waiters = self._group_waiters.get(umo)
+            if not waiters:
+                continue
+            removed_any = False
+            for waiter in tuple(waiters):
+                w_mid = waiter.message_id or _event_message_id(waiter.event)
+                if w_mid != normalized_mid:
+                    continue
+                if not self._scope_matches_waiter(scope_or_key, umo, waiter.event):
+                    continue
+                waiter.recalled = True
+                try:
+                    waiters.remove(waiter)
+                except ValueError:
+                    pass
+                removed_any = True
+                evicted += 1
+            if removed_any:
+                self._notify_group(umo)
+                self._maybe_drop_group_state(umo)
+
+        # 2. Evict from per-sender private waiters.
+        for key in tuple(self._keys):
+            state = self._keys.get(key)
+            if state is None:
+                continue
+            removed_any = False
+            for waiter in tuple(state.waiters):
+                w_mid = waiter.message_id or _event_message_id(waiter.event)
+                if w_mid != normalized_mid:
+                    continue
+                if not self._scope_matches_waiter(scope_or_key, key[0], waiter.event):
+                    continue
+                waiter.recalled = True
+                try:
+                    state.waiters.remove(waiter)
+                except ValueError:
+                    pass
+                removed_any = True
+                evicted += 1
+            if removed_any:
+                self._notify(state)
+                self._maybe_drop_state(key)
+
+            # 3. Also mark recalled slots inside an active multi-target batch turn.
+            for turn in tuple(state.active_turns):
+                getter = getattr(turn.event, "get_extra", None)
+                bundle = getter(GROUP_MULTITARGET_EXTRA) if callable(getter) else None
+                if not isinstance(bundle, Mapping):
+                    continue
+                if not self._scope_matches_waiter(scope_or_key, key[0], turn.event):
+                    continue
+                for slot in bundle.get("slots") or ():
+                    if not isinstance(slot, dict):
+                        continue
+                    slot_mids = tuple(slot.get("message_ids") or ())
+                    if normalized_mid == slot.get("quote_msg_id") or normalized_mid in slot_mids:
+                        if not slot.get("recalled"):
+                            slot["recalled"] = True
+                            evicted += 1
+        return evicted
+
+    def _drain_group_multitarget_batch(
+        self,
+        umo: str,
+        leader: _QueuedWaiter,
+        waiters: deque[_QueuedWaiter],
+    ) -> tuple[dict[str, Any], ...]:
+        """Collect up to GROUP_MULTITARGET_MAX_SPEAKERS queued non-media speakers into one turn."""
+        if leader.is_media:
+            return ()
+        speaker_order: list[str] = [leader.sender_id]
+        by_speaker: dict[str, list[_QueuedWaiter]] = {leader.sender_id: [leader]}
+        blocked_media_speakers: set[str] = set()
+        absorbed: list[_QueuedWaiter] = []
+
+        for cand in list(waiters):
+            if cand is leader:
+                continue
+            if cand.recalled or cand.absorbed_by_leader or _event_stopped_or_suppressed(cand.event):
+                continue
+            if cand.owner_task is not None and cand.owner_task.done():
+                continue
+            if cand.is_media:
+                # Never merge cross-speaker media/image turns into a multi-target batch;
+                # also keep later text from the same speaker behind their own media turn.
+                blocked_media_speakers.add(cand.sender_id)
+                continue
+            if cand.sender_id in blocked_media_speakers:
+                continue
+            if cand.sender_id not in by_speaker:
+                if len(speaker_order) >= GROUP_MULTITARGET_MAX_SPEAKERS:
+                    continue
+                speaker_order.append(cand.sender_id)
+                by_speaker[cand.sender_id] = [cand]
+                absorbed.append(cand)
+            else:
+                by_speaker[cand.sender_id].append(cand)
+                absorbed.append(cand)
+
+        if len(speaker_order) < 2:
+            return ()
+
+        slots: list[dict[str, Any]] = []
+        for idx, spk in enumerate(speaker_order, start=1):
+            spk_waiters = by_speaker[spk]
+            texts = [w.text for w in spk_waiters if w.text]
+            mids = tuple(dict.fromkeys(w.message_id for w in spk_waiters if w.message_id))
+            quote_msg_id = mids[-1] if mids else ""
+            display_name = next((w.display_name for w in spk_waiters if w.display_name), spk)
+            quoted_text = next((w.quoted_text for w in spk_waiters if w.quoted_text), "")
+            slots.append({
+                "slot": str(idx),
+                "sender_id": spk,
+                "display_name": display_name,
+                "quote_msg_id": quote_msg_id,
+                "message_ids": mids,
+                "text": "\n".join(texts).strip(),
+                "quoted_text": quoted_text,
+                "event_ref": spk_waiters[0].event_ref,
+                "recalled": False,
+            })
+
+        for cand in absorbed:
+            cand.absorbed_by_leader = True
+            try:
+                waiters.remove(cand)
+            except ValueError:
+                pass
+
+        slots_tuple = tuple(slots)
+        bundle = {
+            "slots": slots_tuple,
+            "slot_map": {item["slot"]: item for item in slots_tuple},
+            "speaker_count": len(slots_tuple),
+        }
+        setter = getattr(leader.event, "set_extra", None)
+        if callable(setter):
+            try:
+                setter(GROUP_MULTITARGET_EXTRA, bundle)
+            except Exception:
+                pass
+        return slots_tuple
+
+    async def _enter_group(
+        self,
+        event: Any,
+        *,
+        umo: str,
+        sender_id: str,
+        media_kinds: tuple[str, ...],
+        is_media: bool,
+        current_task: asyncio.Task[Any] | None,
+        event_ref: str,
+        on_turn_done: Callable[[Any, asyncio.Task[Any]], Any] | None,
+        defer_text_behind_active: bool,
+    ) -> dict[str, Any]:
+        """Group-scoped cross-speaker isolation and multi-target inbox inside this guard."""
+        key = (umo, sender_id)
+        serialize_behind_active = is_media or bool(defer_text_behind_active)
+
+        other_group_turns = self._group_active_turns(umo, event=event, current_task=current_task)
+        host_live_any = self._has_live_host_runner_any_sender(umo, exclude_event=event)
+        host_sender = self._live_host_runner_sender(umo, exclude_event=event) if host_live_any else ""
+        same_sender_turns = [t for t in other_group_turns if t.key[1] == sender_id]
+        other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
+        other_speaker_host = bool(host_live_any and (not host_sender or host_sender != sender_id))
+
+        group_waiters = self._group_waiters.get(umo)
+        if group_waiters:
+            for stale in tuple(group_waiters):
+                if (
+                    stale.recalled
+                    or stale.absorbed_by_leader
+                    or (stale.owner_task is not None and stale.owner_task.done())
+                ):
+                    try:
+                        group_waiters.remove(stale)
+                    except ValueError:
+                        pass
+            self._maybe_drop_group_state(umo)
+            group_waiters = self._group_waiters.get(umo)
+
+        has_group_queued = bool(group_waiters)
+        has_unstarted_same_media = any(
+            turn.is_media and not turn.started and not turn.finished
+            for turn in same_sender_turns
+        )
+
+        if serialize_behind_active:
+            should_wait = has_group_queued or bool(other_group_turns) or host_live_any
+        else:
+            should_wait = (
+                has_group_queued
+                or bool(other_speaker_turns)
+                or other_speaker_host
+                or has_unstarted_same_media
+            )
+
+        if not should_wait:
+            had_active = bool(same_sender_turns) or (host_live_any and host_sender == sender_id)
+            self._register_active_turn(
+                key,
+                event,
+                current_task,
+                is_media=is_media,
+                on_turn_done=on_turn_done,
+            )
+            return {
+                "waited": False,
+                "waited_ms": 0,
+                "reason": "immediate",
+                "media_kinds": media_kinds,
+                "had_active_turn": had_active,
+                "multitarget_slots": (),
+            }
+
+        waiters = self._group_waiters.setdefault(umo, deque())
+        queued_ahead = len(waiters)
+        self._seq += 1
+        waiter = _QueuedWaiter(
+            seq=self._seq,
+            event=event,
+            owner_task=current_task,
+            is_media=serialize_behind_active,
+            media_kinds=media_kinds,
+            sender_id=sender_id,
+            message_id=_event_message_id(event),
+            display_name=_event_display_name(event, sender_id),
+            text=_event_plain_text(event),
+            event_ref=event_ref,
+            quoted_text=_event_quoted_text(event),
+            channel="group",
+        )
+        waiters.append(waiter)
+        if is_media:
+            logger.info(
+                "[CompanionV2] 群聊媒体等待前序轮次结束 event_ref=%s media_kinds=%s "
+                "active_turns=%d host_runner=%s queued_ahead=%d",
+                event_ref or "unknown",
+                ",".join(media_kinds),
+                len(other_group_turns),
+                host_live_any,
+                queued_ahead,
+            )
+        else:
+            logger.info(
+                "[CompanionV2] 群聊消息进入跨人隔离队列等待 event_ref=%s "
+                "active_turns=%d host_runner=%s queued_ahead=%d",
+                event_ref or "unknown",
+                len(other_group_turns),
+                host_live_any,
+                queued_ahead,
+            )
+
+        started_at = self._clock()
+        deadline = started_at + self._wait_timeout_seconds
+        reason = "serialized"
+        stopped = False
+        registered = False
+        multitarget_slots: tuple[dict[str, Any], ...] = ()
+
+        try:
+            while True:
+                if self._closed:
+                    reason = "closed"
+                    break
+                if waiter.recalled:
+                    reason = "recalled"
+                    stopped = True
+                    break
+                if waiter.absorbed_by_leader:
+                    reason = "multitarget_batched"
+                    stopped = True
+                    break
+                if _event_stopped_or_suppressed(event):
+                    reason = "stopped"
+                    stopped = True
+                    break
+
+                # Prune dead/evicted waiters ahead so a cancelled task can never starve the queue.
+                while waiters and waiters[0] is not waiter and (
+                    waiters[0].recalled
+                    or waiters[0].absorbed_by_leader
+                    or _event_stopped_or_suppressed(waiters[0].event)
+                    or (waiters[0].owner_task is not None and waiters[0].owner_task.done())
+                ):
+                    waiters.popleft()
+
+                is_head = bool(waiters) and waiters[0] is waiter
+                other_group_turns = self._group_active_turns(
+                    umo,
+                    event=event,
+                    current_task=current_task,
+                )
+                host_live_any = False
+                if is_head:
+                    host_live_any = self._has_live_host_runner_any_sender(
+                        umo,
+                        exclude_event=event,
+                    )
+                    if serialize_behind_active:
+                        if not other_group_turns and not host_live_any:
+                            reason = "prior_turn_finished"
+                            break
+                    else:
+                        if not other_group_turns and not host_live_any:
+                            multitarget_slots = self._drain_group_multitarget_batch(
+                                umo, waiter, waiters,
+                            )
+                            reason = (
+                                "multitarget_batch"
+                                if multitarget_slots
+                                else "prior_turn_finished"
+                            )
+                            break
+                        # Same-sender text queued behind same-sender media that just began.
+                        other_speaker_turns = [t for t in other_group_turns if t.key[1] != sender_id]
+                        host_sender = (
+                            self._live_host_runner_sender(umo, exclude_event=event)
+                            if host_live_any
+                            else ""
+                        )
+                        other_speaker_host = bool(
+                            host_live_any and (not host_sender or host_sender != sender_id)
+                        )
+                        same_sender_turns = [t for t in other_group_turns if t.key[1] == sender_id]
+                        has_unstarted_media = any(
+                            t.is_media and not t.started and not t.finished
+                            for t in same_sender_turns
+                        )
+                        if not other_speaker_turns and not other_speaker_host and not has_unstarted_media:
+                            reason = "prior_media_started"
+                            break
+
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    reason = "timeout"
+                    break
+
+                if is_head and not other_group_turns and host_live_any:
+                    step_timeout = min(remaining, self._host_poll_interval_seconds)
+                else:
+                    step_timeout = remaining
+
+                wake = self._get_group_wake(umo)
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=step_timeout)
+                except asyncio.TimeoutError:
+                    continue
+
+            if not self._closed and not stopped:
+                if reason == "timeout":
+                    self._attach_done_callback(event, current_task, on_turn_done)
+                else:
+                    self._register_active_turn(
+                        key,
+                        event,
+                        current_task,
+                        is_media=is_media,
+                        on_turn_done=on_turn_done,
+                    )
+                    registered = True
+        finally:
+            current_waiters = self._group_waiters.get(umo)
+            if current_waiters is not None:
+                try:
+                    current_waiters.remove(waiter)
+                except ValueError:
+                    pass
+            self._notify_group(umo)
+            self._maybe_drop_group_state(umo)
+
+        waited_ms = round(max(0.0, self._clock() - started_at) * 1000)
+        if reason == "timeout":
+            logger.warning(
+                "[CompanionV2] 群聊跨人隔离等待前序轮次超时，安全放行继续处理 "
+                "event_ref=%s media_kinds=%s waited_ms=%d",
+                event_ref or "unknown",
+                ",".join(media_kinds) or "text",
+                waited_ms,
+            )
+        elif reason == "multitarget_batch":
+            logger.info(
+                "[CompanionV2] 群聊多目标收件箱合并出队 event_ref=%s speakers=%d waited_ms=%d",
+                event_ref or "unknown",
+                len(multitarget_slots),
+                waited_ms,
+            )
+        elif reason == "multitarget_batched":
+            logger.info(
+                "[CompanionV2] 群聊消息已并入多目标批次由队首统一回复 event_ref=%s waited_ms=%d",
+                event_ref or "unknown",
+                waited_ms,
+            )
+        elif reason == "recalled":
+            logger.info(
+                "[CompanionV2] 群聊排队消息已撤回，从隔离队列移除 event_ref=%s waited_ms=%d",
+                event_ref or "unknown",
+                waited_ms,
+            )
+        elif registered:
+            logger.info(
+                "[CompanionV2] 群聊隔离等待结束并进入核心管线 event_ref=%s "
+                "reason=%s media_kinds=%s waited_ms=%d",
+                event_ref or "unknown",
+                reason,
+                ",".join(media_kinds) or "text",
+                waited_ms,
+            )
+
+        current_state = self._keys.get(key)
+        other_after = self._other_active_turns(
+            current_state,
+            event=event,
+            current_task=current_task,
+        )
+        had_active_after = bool(other_after) or self._has_live_host_runner(
+            umo,
+            sender_id,
+            exclude_event=event,
+        )
+        return {
+            "waited": True,
+            "waited_ms": waited_ms,
+            "reason": reason,
+            "media_kinds": media_kinds,
+            "had_active_turn": had_active_after,
+            "multitarget_slots": multitarget_slots,
+        }
+
     async def enter(
         self,
         event: Any,
@@ -708,7 +1405,7 @@ class CoreReplyFollowUpGuard:
         on_turn_done: Callable[[Any, asyncio.Task[Any]], Any] | None = None,
         defer_text_behind_active: bool = False,
     ) -> dict[str, Any]:
-        """Serialize media follow-ups behind active turns and keep arrival order."""
+        """Serialize media follow-ups, isolate group speakers, and keep arrival order."""
         if self._closed:
             return {
                 "waited": False,
@@ -716,6 +1413,7 @@ class CoreReplyFollowUpGuard:
                 "reason": "closed",
                 "media_kinds": (),
                 "had_active_turn": False,
+                "multitarget_slots": (),
             }
         umo = event_umo(event)
         sender_id = event_sender_id(event)
@@ -728,9 +1426,23 @@ class CoreReplyFollowUpGuard:
                 "reason": "unkeyed",
                 "media_kinds": media_kinds,
                 "had_active_turn": False,
+                "multitarget_slots": (),
             }
 
         current_task = self._current_task()
+        if channel == "group":
+            return await self._enter_group(
+                event,
+                umo=umo,
+                sender_id=sender_id,
+                media_kinds=media_kinds,
+                is_media=is_media,
+                current_task=current_task,
+                event_ref=event_ref,
+                on_turn_done=on_turn_done,
+                defer_text_behind_active=defer_text_behind_active,
+            )
+
         serialize_behind_active = is_media or bool(defer_text_behind_active)
         if self._host_serializes_media() and not defer_text_behind_active:
             had_active = self._has_live_host_runner(umo, sender_id, exclude_event=event)
@@ -787,6 +1499,10 @@ class CoreReplyFollowUpGuard:
             owner_task=current_task,
             is_media=serialize_behind_active,
             media_kinds=media_kinds,
+            sender_id=sender_id,
+            message_id=_event_message_id(event),
+            event_ref=event_ref,
+            channel=channel,
         )
         state.waiters.append(waiter)
         if is_media:
@@ -819,6 +1535,10 @@ class CoreReplyFollowUpGuard:
             while True:
                 if self._closed:
                     reason = "closed"
+                    break
+                if waiter.recalled:
+                    reason = "recalled"
+                    stopped = True
                     break
                 if _event_stopped_or_suppressed(event):
                     reason = "stopped"
@@ -973,3 +1693,31 @@ class CoreReplyFollowUpGuard:
             state.active_turns.clear()
             state.waiters.clear()
             self._notify(state)
+        group_wakes = tuple(self._group_wakes.values())
+        self._group_waiters.clear()
+        self._group_wakes.clear()
+        for wake in group_wakes:
+            wake.set()
+
+
+def evict_recalled_followup_waiters(scope_or_key: Any, message_id: Any) -> int:
+    """Evict a recalled message from all active follow-up guards."""
+    total = 0
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        try:
+            total += guard.evict_recalled_message(scope_or_key, message_id)
+        except Exception:
+            pass
+    return total
+
+
+def active_followup_guard_host_contexts() -> tuple[Any, ...]:
+    """Return distinct host contexts attached to active follow-up guards."""
+    contexts: list[Any] = []
+    seen: set[int] = set()
+    for guard in tuple(_ACTIVE_FOLLOWUP_GUARDS):
+        ctx = getattr(guard, "_host_context", None)
+        if ctx is not None and id(ctx) not in seen:
+            seen.add(id(ctx))
+            contexts.append(ctx)
+    return tuple(contexts)

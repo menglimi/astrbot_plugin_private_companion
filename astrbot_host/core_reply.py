@@ -369,6 +369,24 @@ def _active_reply_keys(event: Any, prepared: Any) -> tuple[tuple[str, str], ...]
         normalized = _normalize_platform_message_id(candidate)
         if normalized and normalized not in message_ids:
             message_ids.append(normalized)
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            mt_bundle = getter(GROUP_MULTITARGET_EXTRA)
+            if isinstance(mt_bundle, Mapping):
+                for slot in mt_bundle.get("slots") or ():
+                    if not isinstance(slot, Mapping):
+                        continue
+                    for candidate in (
+                        slot.get("quote_msg_id"),
+                        *(slot.get("message_ids") or ()),
+                    ):
+                        normalized = _normalize_platform_message_id(candidate)
+                        if normalized and normalized not in message_ids:
+                            message_ids.append(normalized)
+        except Exception:
+            pass
     return tuple((scope_key, mid) for mid in message_ids)
 
 
@@ -582,23 +600,141 @@ def _invoke_event_runner_abort(event: Any) -> bool:
 abort_core_reply_runner = _invoke_event_runner_abort
 
 
+def _scope_matches_umo(scope_or_key: Any, umo: str) -> bool:
+    if not scope_or_key or not umo:
+        return False
+    if isinstance(scope_or_key, str):
+        raw = scope_or_key.strip()
+        if raw == umo:
+            return True
+        parts = raw.split("|")
+        if len(parts) == 6:
+            _inst, _plat, _bot, _acct, kind_val, native_scope = parts
+            if native_scope and umo.endswith(f":{native_scope}"):
+                if kind_val == "group" and "GroupMessage" in umo:
+                    return True
+                if kind_val == "private" and "FriendMessage" in umo:
+                    return True
+                if "GroupMessage" not in umo and "FriendMessage" not in umo:
+                    return True
+        return False
+    native_scope = str(getattr(scope_or_key, "native_scope_id", "") or "").strip()
+    kind = getattr(scope_or_key, "kind", None)
+    kind_val = str(getattr(kind, "value", kind) or "").strip()
+    if native_scope and umo.endswith(f":{native_scope}"):
+        if kind_val == "group" and "GroupMessage" in umo:
+            return True
+        if kind_val == "private" and "FriendMessage" in umo:
+            return True
+        if not kind_val:
+            return True
+    return False
+
+
+def _revoke_host_pending_steer(
+    scope_or_key: Any,
+    normalized_mid: str,
+    *,
+    astrbot_context: Any = None,
+) -> int:
+    """Invoke AstrBot's duck-typed steer revocation hooks on live turns/runners for this scope."""
+    revoked = 0
+    seen_targets: set[int] = set()
+    revoked_umos: set[str] = set()
+    contexts: list[Any] = []
+    if astrbot_context is not None:
+        contexts.append(astrbot_context)
+    try:
+        from .core_reply_followup_guard import active_followup_guard_host_contexts
+        for ctx in active_followup_guard_host_contexts():
+            if ctx not in contexts:
+                contexts.append(ctx)
+    except Exception:
+        pass
+    if not contexts:
+        contexts.append(None)
+
+    try:
+        from .astrbot_compat import active_host_runners, active_host_turns
+    except Exception:
+        return 0
+
+    def _try_revoke(target: Any, method_names: tuple[str, ...]) -> bool:
+        nonlocal revoked
+        if target is None or id(target) in seen_targets:
+            return False
+        seen_targets.add(id(target))
+        for method_name in method_names:
+            hook = getattr(target, method_name, None)
+            if not callable(hook):
+                continue
+            try:
+                result = hook(normalized_mid)
+            except Exception:
+                continue
+            if result:
+                revoked += int(result) if type(result) is int else 1
+                logger.info(
+                    "[CompanionV2] 检测到撤回，已撤销宿主在途待处理追发 message_id=%s hook=%s",
+                    normalized_mid, method_name,
+                )
+                return True
+            return False
+        return False
+
+    # Priority 1: AstrBot 4.30+ AgentTurn objects directly (cleans NativeAgentSession._steering + receipt).
+    for ctx in contexts:
+        try:
+            turns = active_host_turns(ctx)
+        except Exception:
+            turns = {}
+        for umo, turn in turns.items():
+            if not _scope_matches_umo(scope_or_key, str(umo)):
+                continue
+            if _try_revoke(turn, ("discard_pending_steer", "revoke_steer")):
+                revoked_umos.add(str(umo))
+                session_runner = getattr(getattr(turn, "session", None), "_runner", None)
+                if session_runner is not None:
+                    seen_targets.add(id(session_runner))
+
+    # Priority 2: Fallback to active runners view (supports direct ToolLoopAgentRunner or legacy runners).
+    for ctx in contexts:
+        try:
+            runners = active_host_runners(ctx)
+        except Exception:
+            runners = None
+        if not isinstance(runners, Mapping):
+            continue
+        for umo in tuple(runners.keys()):
+            umo_str = str(umo)
+            if umo_str in revoked_umos or not _scope_matches_umo(scope_or_key, umo_str):
+                continue
+            try:
+                runner = runners.get(umo)
+            except Exception:
+                continue
+            if _try_revoke(runner, ("discard_pending_steer", "revoke_steer", "discard_pending_follow_up")):
+                revoked_umos.add(umo_str)
+    return revoked
+
+
 def abort_active_core_reply(
     scope_or_key: Any,
     message_id: Any,
     *,
     application: Any = None,
     now: Any = None,
+    astrbot_context: Any = None,
 ) -> int:
-    """Immediately abort any active in-flight core-reply turn for a recalled input."""
+    """Immediately abort active core-reply turns, evict queued inbox entries, and revoke host steers."""
     scope_key = core_reply_recall_scope_key(scope_or_key)
     normalized_mid = _normalize_platform_message_id(message_id)
     if not scope_key or not normalized_mid:
         return 0
     _prune_active_core_replies()
     entries = list(_ACTIVE_CORE_REPLY_EVENTS.get((scope_key, normalized_mid), ()))
-    if not entries:
-        return 0
     aborted = 0
+    silence_blocked_by_settings = False
     seen_ids: set[int] = set()
     for ref, event_id in entries:
         if event_id in seen_ids:
@@ -610,6 +746,7 @@ def abort_active_core_reply(
         getter = getattr(event, "get_extra", None)
         state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
         if not _should_silence_recalled_turn(state, application=application, now=now):
+            silence_blocked_by_settings = True
             continue
         survivor_check = state.get("has_surviving_followups") if isinstance(state, dict) else None
         if callable(survivor_check):
@@ -618,6 +755,25 @@ def abort_active_core_reply(
                     continue
             except Exception:
                 pass
+        try:
+            from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            mt_bundle = getter(GROUP_MULTITARGET_EXTRA) if callable(getter) else None
+            if isinstance(mt_bundle, Mapping) and mt_bundle.get("slots"):
+                mt_matched = False
+                for slot in mt_bundle.get("slots") or ():
+                    if not isinstance(slot, dict):
+                        continue
+                    slot_mids = tuple(slot.get("message_ids") or ())
+                    if normalized_mid == slot.get("quote_msg_id") or normalized_mid in slot_mids:
+                        if not slot.get("recalled"):
+                            slot["recalled"] = True
+                            mt_matched = True
+                if any(isinstance(s, Mapping) and not s.get("recalled") for s in (mt_bundle.get("slots") or ())):
+                    if mt_matched:
+                        aborted += 1
+                    continue
+        except Exception:
+            pass
         if isinstance(state, dict):
             state["recall_aborted"] = True
             state["silent_suppressed"] = True
@@ -641,6 +797,20 @@ def abort_active_core_reply(
         event_ref = (state.get("prepared") or {}).get("event_ref") if isinstance(state, dict) and isinstance(state.get("prepared"), Mapping) else None
         logger.info("[CompanionV2] 检测到撤回，已立即中止进行中的核心回复 event_ref=%s message_id=%s",
                     event_ref, normalized_mid)
+
+    if not silence_blocked_by_settings:
+        try:
+            from .core_reply_followup_guard import evict_recalled_followup_waiters
+            evicted = evict_recalled_followup_waiters(scope_or_key, normalized_mid)
+            if evicted:
+                aborted += evicted
+        except Exception:
+            pass
+        aborted += _revoke_host_pending_steer(
+            scope_or_key,
+            normalized_mid,
+            astrbot_context=astrbot_context,
+        )
     return aborted
 
 
@@ -1133,13 +1303,32 @@ def prepare_core_reply_event(
                 pass
             return True, send_result
 
+        def _resolve_deferred_voice_quote_id(explicit_quote_id: str = "") -> str:
+            prepared_ctx = state.get("prepared")
+            if not isinstance(prepared_ctx, Mapping) or prepared_ctx.get("channel") != "group":
+                return ""
+            outbound_cfg = prepared_ctx.get("outbound_settings")
+            if not isinstance(outbound_cfg, Mapping):
+                return ""
+            if (not outbound_cfg.get("reply_quote_enabled", False)
+                    or not outbound_cfg.get("reply_quote_group_enabled", True)):
+                return ""
+            explicit = str(explicit_quote_id or "").strip()
+            if explicit:
+                return explicit
+            if state.get("_behavior_plan"):
+                return ""
+            return str(prepared_ctx.get("event_id") or "").strip()
+
         async def _send_deferred_media_chain(
             chain: Any,
             *,
             is_voice: bool = False,
             is_reaction: bool = False,
+            quote_msg_id: str = "",
         ) -> bool:
-            from astrbot.core.message.components import Record
+            from astrbot.core.message.components import Record, Reply
+            from astrbot.core.message.message_event_result import MessageChain
             from .core_reply_behavior import observe_core_behavior_delivery
             from .core_reply_idempotency import record_core_reply_delivery
             from .core_reply_media_delivery import (
@@ -1153,6 +1342,14 @@ def prepare_core_reply_event(
                 if is_voice:
                     release_pending_voice_claim(event)
                 return False
+            if is_voice:
+                anchor_id = _resolve_deferred_voice_quote_id(quote_msg_id)
+                raw_items = getattr(chain, "chain", None)
+                if (anchor_id and isinstance(raw_items, (list, tuple))
+                        and not any(isinstance(item, Reply) for item in raw_items)):
+                    derive = getattr(chain, "derive", None)
+                    anchored = [Reply(id=anchor_id), *raw_items]
+                    chain = derive(anchored) if callable(derive) else MessageChain(chain=anchored)
             parts = native_reply_messages(event, chain)
             delivered_any = False
             for part in parts:
@@ -1233,8 +1430,19 @@ def prepare_core_reply_event(
 
             voice_task: asyncio.Task[Any] | None = None
             reaction_task: asyncio.Task[Any] | None = None
+            slot_specs = (
+                tuple(voice_spec.get("slot_specs") or ())
+                if isinstance(voice_spec, Mapping)
+                else ()
+            )
+            use_multitarget_voice = bool(
+                voice_spec is not None
+                and callable(voice_spec.get("renderer"))
+                and len(slot_specs) >= 2
+            )
 
-            if voice_spec is not None and callable(voice_spec.get("renderer")):
+            if voice_spec is not None and callable(voice_spec.get("renderer")) and not use_multitarget_voice:
+                single_quote_override = str(voice_spec.get("quote_msg_id") or "")
                 voice_task = asyncio.create_task(
                     synthesize_deferred_whole_voice(
                         event,
@@ -1247,6 +1455,8 @@ def prepare_core_reply_event(
                         authorize=authorize_delivery,
                     )
                 )
+            else:
+                single_quote_override = ""
             if deliver_reaction:
                 signal = state.get("_private_input_signal")
                 if signal is None or not signal.is_set():
@@ -1255,7 +1465,51 @@ def prepare_core_reply_event(
                     )
 
             try:
-                if voice_task is not None:
+                if use_multitarget_voice:
+                    for slot_index, slot_item in enumerate(slot_specs):
+                        if state.get("silent_suppressed") or state.get("recall_aborted"):
+                            break
+                        try:
+                            slot_chain = await synthesize_deferred_whole_voice(
+                                event,
+                                state["prepared"],
+                                visible_text=slot_item.get("visible_text", ""),
+                                spans=slot_item.get("spans", ()),
+                                singing=bool(slot_item.get("singing", False)),
+                                renderer=voice_spec["renderer"],
+                                delivery=voice_spec.get("delivery"),
+                                authorize=authorize_delivery,
+                                skip_cooldown_claim=(slot_index > 0),
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as error:
+                            release_pending_voice_claim(event)
+                            logger.warning(
+                                "[CompanionV2] 异步多目标分槽语音准备跳过 event_ref=%s slot=%s error_type=%s",
+                                state["prepared"].get("event_ref", "unknown"),
+                                slot_item.get("slot", "-"),
+                                type(error).__name__,
+                            )
+                            slot_chain = None
+                        if slot_chain is not None:
+                            try:
+                                await _send_deferred_media_chain(
+                                    slot_chain,
+                                    is_voice=True,
+                                    quote_msg_id=str(slot_item.get("quote_msg_id") or ""),
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as error:
+                                release_pending_voice_claim(event)
+                                logger.warning(
+                                    "[CompanionV2] 异步多目标分槽语音发送跳过 event_ref=%s slot=%s error_type=%s",
+                                    state["prepared"].get("event_ref", "unknown"),
+                                    slot_item.get("slot", "-"),
+                                    type(error).__name__,
+                                )
+                elif voice_task is not None:
                     try:
                         voice_chain = await voice_task
                     except asyncio.CancelledError:
@@ -1270,7 +1524,11 @@ def prepare_core_reply_event(
                         voice_chain = None
                     if voice_chain is not None:
                         try:
-                            await _send_deferred_media_chain(voice_chain, is_voice=True)
+                            await _send_deferred_media_chain(
+                                voice_chain,
+                                is_voice=True,
+                                quote_msg_id=single_quote_override,
+                            )
                         except asyncio.CancelledError:
                             raise
                         except Exception as error:
@@ -1486,6 +1744,32 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "returned")
                 observe_generated_image_send(image_delivery, part, "returned")
                 notify_sent(sent_core_text(part))
+                if not state.get("_memory_segment_handled_by_seg"):
+                    part_text = sent_core_text(part).strip()
+                    if part_text:
+                        from .core_reply_followup_guard import _event_display_name, event_sender_id
+                        from .core_reply_outbound import record_memory_outgoing_segment
+                        active_route = state.get("_multitarget_active_route")
+                        if isinstance(active_route, Mapping):
+                            seg_sender = str(active_route.get("sender_id") or "") if active_route.get("valid") else ""
+                            seg_name = str(active_route.get("display_name") or "") if active_route.get("valid") else ""
+                            seg_quote = str(active_route.get("quote_msg_id") or "") if active_route.get("valid") else ""
+                        else:
+                            prepared_ctx = state.get("prepared") if isinstance(state.get("prepared"), Mapping) else {}
+                            captured = prepared_ctx.get("native_input")
+                            seg_sender = (
+                                str(getattr(getattr(captured, "principal", None), "native_account_id", "") or "")
+                                or event_sender_id(event)
+                            )
+                            seg_name = _event_display_name(event, "")
+                            seg_quote = str(prepared_ctx.get("event_id") or "")
+                        record_memory_outgoing_segment(
+                            event,
+                            target_sender_id=seg_sender,
+                            target_sender_name=seg_name,
+                            quote_msg_id=seg_quote,
+                            text=part_text,
+                        )
                 try:
                     from .core_reply_reaction_delivery import observe_core_reaction_returned
                     observe_core_reaction_returned(event, part, submit=state.get("media_submit"))

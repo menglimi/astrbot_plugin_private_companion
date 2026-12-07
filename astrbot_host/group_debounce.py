@@ -707,6 +707,23 @@ class GroupDebounce(PrivateDebounce):
                 same_sender = owner_sender and owner_sender == sender_id
                 if same_sender and incoming_priority[0] >= current_priority[0]:
                     incoming_priority = max(current_priority, incoming_priority)
+                elif (not same_sender and current_priority[0] >= 1 and incoming_priority[0] >= 1):
+                    # Both speakers explicitly addressed/@ the bot inside merge_scope="group".
+                    # Never supersede or suppress either explicit mention: route this speaker
+                    # into their own speaker-scoped bucket so both reach the multi-target inbox.
+                    use_group_burst_queue = False
+                    key = self._group_key(target_id, sender_id)
+                    pending = self._pending.get(key)
+                    if pending is None or pending.state in _TERMINAL_STATES:
+                        self._saturated.discard(key)
+                    if key in self._saturated or (pending is not None and pending.force_ready):
+                        return None
+                    if pending is not None and pending.state == "active" and (
+                            len(pending.entries) >= max_inputs
+                            or sum(len(item[1]) + 1 for item in pending.entries) + len(text) > MAX_MERGED_CHARS):
+                        self._saturated.add(key)
+                        self.flush(key)
+                        return None
                 elif incoming_priority < current_priority:
                     if self._closed:
                         return None

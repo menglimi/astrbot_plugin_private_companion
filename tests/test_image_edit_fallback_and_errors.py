@@ -314,7 +314,7 @@ class ImageEditFallbackAndCoreErrorsTests(NativeImageFixture, HostFixture, unitt
 
         session = NS(application=self.app, context=self.context,
                      prepared={"context": self.context, "native_input": NS(text="改这张，把表情换成不高兴", at=NOW)},
-                     state={}, image_locators=(NS(images=()),))
+                     state={}, image_locators=(NS(images=(object(),)),))
         offered = tuple(NS(spec=NS(action=a)) for a in ("image.generate", "image.edit"))
         provider_req = ProviderRequest(prompt="改这张，把表情换成不高兴", system_prompt="人格")
         inject_core_image_prompt(session, provider_req, offered, DEFAULTS)

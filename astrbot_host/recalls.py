@@ -345,6 +345,7 @@ async def receive_notice(controller, event):
                     record.message_id,
                     application=controller.session.application,
                     now=getattr(controller, "now", None),
+                    astrbot_context=getattr(controller, "context", None),
                 )
                 logger.info(
                     "[CompanionV2] 已记录消息撤回 notice=%s scope=%s message_id=%s "

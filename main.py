@@ -808,7 +808,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._finish_private_turn_lifecycle(event)
         finish_core_reply_tracking(event, log_completion=False)
         if isinstance(prepared, dict):
-            phase = "absorbed" if reason == "follow_up_captured" else "failed"
+            phase = "absorbed" if reason in {"follow_up_captured", "multitarget_batched"} else "failed"
             self._observe_core_phase(prepared, phase)
         restore_core_reply_event(event)
         finish_core_reply_presence(event, force=True)
@@ -940,7 +940,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 or getattr(event, "_has_send_oper", False)):
             return
         outcome = await self._enter_core_reply_followup_guard(event, event_ref=event_ref, channel=channel)
-        if outcome.get("reason") == "closed":
+        if outcome.get("reason") in {"closed", "multitarget_batched", "recalled"}:
             suppress_default_reply(event)
 
     @staticmethod
@@ -1914,12 +1914,26 @@ class PrivateCompanionV2StagingPlugin(Star):
 
         def release_followups_on_recall(aborted_event):
             self._finish_private_followup_event(aborted_event, reason="recall_aborted")
+            followup_guard = getattr(self, "_core_followup_guard", None)
+            if followup_guard is not None:
+                followup_guard.finish_turn(aborted_event)
 
         def has_surviving_followups(active_event, recalled_message_id):
             current_state = active_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
             current_prepared = current_state.get("prepared") if isinstance(current_state, dict) else prepared
             if not isinstance(current_prepared, Mapping):
                 return False
+            from .astrbot_host.core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            mt_bundle = active_event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(active_event, "get_extra", None)) else None
+            if isinstance(mt_bundle, Mapping) and mt_bundle.get("slots"):
+                for slot in mt_bundle.get("slots") or ():
+                    if not isinstance(slot, dict):
+                        continue
+                    slot_mids = tuple(slot.get("message_ids") or ())
+                    if recalled_message_id == slot.get("quote_msg_id") or recalled_message_id in slot_mids:
+                        slot["recalled"] = True
+                if any(isinstance(s, Mapping) and not s.get("recalled") for s in (mt_bundle.get("slots") or ())):
+                    return True
             followups = self._private_reply_followups()
             active_lookup = getattr(followups, "active_for_event", None)
             active_window = active_lookup(active_event) if callable(active_lookup) else None
@@ -3101,15 +3115,22 @@ class PrivateCompanionV2StagingPlugin(Star):
             guard_outcome = await self._enter_core_reply_followup_guard(
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
-            if guard_outcome.get("reason") in {"stopped", "closed"}:
-                if guard_outcome.get("reason") == "closed":
+            guard_reason = guard_outcome.get("reason")
+            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled"}:
+                if guard_reason in {"closed", "multitarget_batched", "recalled"}:
                     suppress_default_reply(event)
+                if guard_reason == "recalled":
+                    suppress_recalled_turn_history(event)
                 cleanup_reason = (
-                    "wait_stopped" if guard_outcome.get("reason") == "stopped" else "wait_closed"
+                    "wait_stopped" if guard_reason == "stopped"
+                    else "wait_closed" if guard_reason == "closed"
+                    else guard_reason
                 )
                 self._cleanup_captured_core_followup(
                     event, prepared, event_ref=event_ref, channel=channel, reason=cleanup_reason)
                 return
+            if guard_reason == "multitarget_batch":
+                register_active_core_reply(event, prepared)
             if application is not None:
                 try:
                     from .astrbot_host.core_reply_media import repair_quoted_bot_generated_images
