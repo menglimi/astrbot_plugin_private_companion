@@ -619,12 +619,13 @@ class ProactiveContacts:
             logger.warning("V2 proactive expression capture unavailable: %s", type(error).__name__)
             return None
 
-    def _expression_materials(self, job, contact_id):
+    def _expression_materials(self, job, contact_id, *, on_injection=None):
+        del contact_id
         if self.expression_context is None or job.expression_style is None or job.administrator_test:
             return ()
         try:
             return self.expression_context.contributions(job.expression_style, job.context, self.tasks.now(),
-                policy=expression_settings(self.runtime, job.context), batch_id=contact_id)
+                policy=expression_settings(self.runtime, job.context), on_injection=on_injection)
         except Exception as error:
             logger.warning("V2 proactive expression rules unavailable: %s", type(error).__name__)
             return ()
@@ -2508,6 +2509,11 @@ class ProactiveContacts:
                     "decision_confidence": job.plan["decision_confidence"],
                     "skip_reason": job.plan["skip_reason"]}
             else:
+                if self.expression_context is not None and not job.administrator_test:
+                    try:
+                        self.expression_context.stage_request(request, job.context, batch_id=contact_id, at=at)
+                    except Exception as error:
+                        logger.warning("V2 proactive expression feedback staging failed: %s", type(error).__name__)
                 completion = await self.gateway.generate(run, request)
                 if completion.draft is None:
                     raise ValueError("contact generation requires a final decision or body")
