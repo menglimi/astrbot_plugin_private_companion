@@ -496,7 +496,7 @@ window.CompanionHomeSidebar = (() => {
         : item.state === "proposed" ? "待确认" : start <= now ? "当前计划时段" : "计划安排";
       const tone = end <= now ? "elapsed" : item.state === "proposed" ? "proposed" : start <= now ? "current" : "planned";
       add({key:`calendar:${item.id}:${item.sequence}`, title:text(item.title) || "未命名安排", start, end,
-        detail:text(item.detail), label:`${kind} · ${phase}`, tone, order:1,
+        detail:text(item.detail), label:`${kind} · ${phase}`, tone, order:1, kind:item.kind,
         temporary: item.kind === "user_report" || item.kind === "commitment"});
     }
     for (const item of activities(life)) {
@@ -514,12 +514,31 @@ window.CompanionHomeSidebar = (() => {
         detail:text(item.checkpoint) || text(item.reflection),
         label:active ? "当前活动 · 进行中" : completed ? "已完成" : paused ? "已暂停"
           : late ? "计划时间已过 · 状态待更新" : due ? "待开始 · 计划时间" : "待开始",
-        tone:active ? "active" : completed ? "completed" : paused ? "paused" : late ? "elapsed" : "planned", order:active ? 0 : 2});
+        tone:active ? "active" : completed ? "completed" : paused ? "paused" : late ? "elapsed" : "planned",
+        order:active ? 0 : 2, activityKind:item.kind});
     }
     const sleep = sleepOf(input), plan = state?.sleep_schedule || life?.sleep_schedule;
     if (sleep?.state === "sleeping" && !activities(life).some(item=>item.kind === "sleep" && item.state === "active")) {
       add({key:"body:sleep", title:"睡眠休息", start:stamp(sleep.started_at), end:stamp(sleep.planned_wake_at),
-        label:"当前活动 · 睡眠中 · 活动确认", tone:"active", order:0});
+        label:"当前活动 · 睡眠中 · 活动确认", tone:"active", order:0, activityKind:"sleep"});
+    }
+    const activeSleeps = items.filter(item => item.order === 0 && item.activityKind === "sleep");
+    if (activeSleeps.length) {
+      for (const item of items) {
+        if (item.order !== 1 || item.kind !== "role_plan" || item.tone !== "current") continue;
+        const overlapsActiveSleep = activeSleeps.some(sleepItem => {
+          const sleepStart = sleepItem.start ?? -Infinity;
+          const sleepEnd = sleepItem.end ?? Infinity;
+          const itemStart = item.start ?? -Infinity;
+          const itemEnd = item.end ?? Infinity;
+          return itemStart < sleepEnd && sleepStart < itemEnd;
+        });
+        if (overlapsActiveSleep) {
+          item.tone = "planned";
+          item.sleepDeferred = true;
+          item.label = "角色计划 · 计划时段（睡眠中）";
+        }
+      }
     }
     const nextSleep = stamp(plan?.next_sleep_at);
     if (plan?.enabled && nextSleep != null && nextSleep >= now && sameDay(nextSleep, now, zone)) {
@@ -603,7 +622,7 @@ window.CompanionHomeSidebar = (() => {
       : !complete
         ? {tone:"unknown",kicker:"暂时无法确认",title:state?.occurrences?.partial ? "日程未完整读取" : "日程暂不可读取"}
         : currentItem
-          ? {tone:"current",kicker:currentItem.key?.includes("sleep") ? "" : "进行中",title:currentItem.title}
+          ? {tone:"current",kicker:currentItem.activityKind === "sleep" || currentItem.key?.includes("sleep") ? "" : "进行中",title:currentItem.title}
           : !items.length
             ? {tone:"empty",kicker:"",title:"今天没有安排"}
             : endedCount === items.length
@@ -646,12 +665,12 @@ window.CompanionHomeSidebar = (() => {
             ? `<button type="button" class="home-agenda-detail-more" data-agenda-detail-key="${e(item.key)}" aria-expanded="${detailExpanded}">${detailExpanded ? "收起详情" : "展开全文"}</button>`
             : "")
         : "";
-      return `<li class="home-agenda-row" data-tone="${tone}"${isCurrent ? ' data-current="true" aria-current="time"' : ""}${temporary ? ' data-temporary="true"' : ""} style="--agenda-index:${index}">
+      return `<li class="home-agenda-row" data-tone="${tone}"${isCurrent ? ' data-current="true" aria-current="time"' : ""}${temporary ? ' data-temporary="true"' : ""}${item.sleepDeferred ? ' data-sleep-deferred="true"' : ""} style="--agenda-index:${index}">
         <div class="home-agenda-row-time"><time${item.start == null ? "" : ` datetime="${new Date(item.start).toISOString()}"`}>${e(start)}</time>${end ? `<small>${e(end)}</small>` : ""}</div>
         <span class="home-agenda-row-marker" aria-hidden="true"></span>
         <div class="home-agenda-row-copy">
           <div class="home-agenda-row-heading"><strong>${e(item.title)}</strong>${isCurrent ? `<span class="home-agenda-now-badge">进行中</span>` : ""}${temporary ? `<span class="home-agenda-temp">临时</span>` : ""}</div>
-          ${temporary ? `<small class="home-agenda-row-note">临时插入 · 不在原计划内</small>` : ""}
+          ${temporary ? `<small class="home-agenda-row-note">临时插入 · 不在原计划内</small>` : item.sleepDeferred ? `<small class="home-agenda-row-note">计划时段（睡眠中）</small>` : ""}
           ${detailMarkup}
         </div>
       </li>`;
@@ -659,7 +678,7 @@ window.CompanionHomeSidebar = (() => {
     const sorted = [...items].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity)
       || a.order - b.order || a.key.localeCompare(b.key));
     const focusKey = currentItem?.key || nextItem?.key || "";
-    const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.start ?? ""}`).join("|")}`;
+    const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.sleepDeferred ? "sleep-deferred:" : ""}${item.start ?? ""}`).join("|")}`;
     const list = items.length ? `<details class="home-agenda-list"${scheduleListOpen ? " open" : ""}>
       <summary class="home-agenda-list-head"><span>已结束 <b>${endedCount}</b> / 共 <b>${items.length}</b></span><span class="home-agenda-list-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span></summary>
       <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴" data-agenda-focus-key="${e(focusKey)}">

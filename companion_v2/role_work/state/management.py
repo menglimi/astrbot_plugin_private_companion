@@ -1,6 +1,6 @@
 """Explicit core operations for state, schedules and presentation of one private role."""
 
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
@@ -104,6 +104,17 @@ class StateManagement:
                                              (role_schedule_key(self.context),))
         review_due_at = self.app.state_maintenance.review_status(self.context)["due_at"] if schedule else None
         sleep = self.life.sleep_status(operator, access=access)
+        body_sleep = sleep.get("body_sleep") if isinstance(sleep, dict) else None
+        review_deferred_by_sleep = False
+        if (isinstance(review_due_at, str) and review_due_at
+                and isinstance(body_sleep, dict) and body_sleep.get("state") == "sleeping"):
+            try:
+                due_dt = datetime.fromisoformat(review_due_at)
+                if due_dt.tzinfo is None and now.tzinfo is not None:
+                    due_dt = due_dt.replace(tzinfo=now.tzinfo)
+                review_deferred_by_sleep = due_dt <= now
+            except ValueError:
+                review_deferred_by_sleep = review_due_at <= stamp(now)
         settings["mood_cross_window"] = True
         local_day = now.astimezone(ZoneInfo(settings["planning_timezone"]))
         day_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -123,6 +134,7 @@ class StateManagement:
             **sleep,
             "maintenance": {"next_at": schedule["next_at"], "enabled": bool(schedule["enabled"]),
                 "review_due_at": review_due_at,
+                "review_deferred_by_sleep": review_deferred_by_sleep,
                 "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None} if schedule else None,
             "presentation": self.app.presence.results_for(self.context) if self.app.presence else {"state": "preview"},
             "presentation_diagnostics": describe_presentation(self.app, self.context, settings=settings, effective=effective),

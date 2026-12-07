@@ -3,10 +3,11 @@
 import asyncio
 from dataclasses import replace
 from datetime import datetime, time, timedelta
+import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.models import InboundConversationEvent
-from companion_v2.execution.models import TERMINAL, TaskError, digest, require, stamp
+from companion_v2.execution.models import TERMINAL, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.foundation.worker_reaping import reap_done_workers
@@ -19,6 +20,7 @@ from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal.models import JournalKind, JournalState
 from companion_v2.role_work.journal.triggers import JournalTriggerReceipt
 
+from .body_clock import classify_calendar_alarm as _classify_calendar_alarm
 from .calendar_work import require_window, reserve_routine_slot, routine_for
 from .configuration import GROUP, target_for, values
 from .dream_fragments import (
@@ -39,6 +41,11 @@ from .scheduling import (
 
 _WAKE_RETRY_BACKOFF_SECONDS = (15, 60, 300)
 _DREAM_RECENT_WINDOW = timedelta(hours=24)
+_SLEEP_ALARM_META_PREFIX = "role.life.sleep-alarm.v1:"
+_MIN_ALARM_SLEEP_MINUTES = 90
+_FIXED_ALARM_BUFFER_MINUTES = 45
+_ALARM_QUERY_LOOKAHEAD_MINUTES = 60
+_OVERSLEEP_ALARM_HORIZON_MINUTES = 45
 
 
 class RoleLifeRuntime:
@@ -350,6 +357,188 @@ class RoleLifeRuntime:
             generation=generation, succeeded=True, observed_at=self.app.now()))
         self._revision = snapshot.resolution_token
 
+    def _mark_sleep_alarm_capped(self, activity_id: str, *, alarm_at: datetime, natural_due_at: datetime) -> None:
+        if self.runtime is None or not activity_id:
+            return
+        try:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (
+                        _SLEEP_ALARM_META_PREFIX + activity_id,
+                        encode({
+                            "alarm_capped": True,
+                            "alarm_at": stamp(alarm_at),
+                            "natural_due_at": stamp(natural_due_at),
+                        }),
+                    ),
+                )
+        except Exception:
+            pass
+
+    def is_sleep_alarm_capped(self, activity) -> bool:
+        if activity is None:
+            return False
+        payload = getattr(activity, "payload", None)
+        if isinstance(payload, dict) and payload.get("alarm_capped") is True:
+            return True
+        activity_id = getattr(activity, "activity_id", None)
+        if self.runtime is not None and isinstance(activity_id, str) and activity_id:
+            try:
+                row = self.runtime.read_one(
+                    "SELECT value FROM runtime_metadata WHERE key = ?",
+                    (_SLEEP_ALARM_META_PREFIX + activity_id,),
+                )
+                if row is not None and json.loads(row["value"]).get("alarm_capped") is True:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def calendar_wake_alarm(self, context, started_at: datetime, natural_due_at: datetime) -> datetime | None:
+        ctx = self.context if context is None else context
+        if ctx is None or started_at is None or natural_due_at is None:
+            return None
+        if not started_at < natural_due_at:
+            return None
+        calendar = getattr(self.app, "calendar", None)
+        if calendar is None or not hasattr(calendar, "occurrences"):
+            return None
+        min_wake = started_at + timedelta(minutes=_MIN_ALARM_SLEEP_MINUTES)
+        if min_wake >= natural_due_at:
+            return None
+        query_end = min(
+            natural_due_at + timedelta(minutes=_ALARM_QUERY_LOOKAHEAD_MINUTES),
+            started_at + timedelta(days=2),
+        )
+        try:
+            page = calendar.occurrences(
+                ctx,
+                start=started_at,
+                end=query_end,
+                kinds=("role_plan", "commitment"),
+            )
+        except Exception:
+            return None
+        items = page.get("items") if isinstance(page, dict) else None
+        if not items:
+            return None
+        records = getattr(calendar, "records", None)
+        freq_cache: dict[str, str | None] = {}
+        earliest: datetime | None = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            frequency = item.get("frequency")
+            if frequency is None and records is not None and isinstance(item.get("id"), str):
+                item_id = item["id"]
+                if item_id not in freq_cache:
+                    try:
+                        rec = records.get(ctx, item_id)
+                        freq_cache[item_id] = (
+                            (rec.get("schedule") or {}).get("frequency")
+                            if isinstance(rec, dict) else None
+                        )
+                    except Exception:
+                        freq_cache[item_id] = None
+                frequency = freq_cache[item_id]
+            alarm_kind = _classify_calendar_alarm(item, frequency=frequency)
+            if alarm_kind is None:
+                continue
+            raw_start = item.get("start")
+            if not isinstance(raw_start, str) or not raw_start:
+                continue
+            try:
+                item_start = datetime.fromisoformat(raw_start)
+            except ValueError:
+                continue
+            if item_start.tzinfo is None:
+                continue
+            candidate = (
+                item_start if alarm_kind == "wake"
+                else item_start - timedelta(minutes=_FIXED_ALARM_BUFFER_MINUTES)
+            )
+            if min_wake <= candidate < natural_due_at:
+                if earliest is None or candidate < earliest:
+                    earliest = candidate
+        return earliest
+
+    def sync_active_sleep_alarm(self, context=None, now: datetime | None = None) -> bool:
+        ctx = self.context if context is None else context
+        if ctx is None:
+            return False
+        at = self.app.now() if now is None else now
+        clock = getattr(getattr(self.app, "role_state", None), "body_clock", None)
+        if clock is None:
+            return False
+        changed = False
+        for sleeping in clock.active(ctx, "sleep"):
+            receipt = sleeping.sleep
+            kind = receipt.kind if receipt is not None else "night"
+            if kind != "night" or sleeping.work is None or sleeping.work.due_at is None:
+                continue
+            current_due = sleeping.work.due_at
+            alarm_at = self.calendar_wake_alarm(ctx, sleeping.started_at, current_due)
+            if alarm_at is None:
+                continue
+            tightened = max(at, alarm_at)
+            if tightened >= current_due:
+                if not self.is_sleep_alarm_capped(sleeping):
+                    self._mark_sleep_alarm_capped(sleeping.activity_id, alarm_at=alarm_at, natural_due_at=current_due)
+                continue
+            observed_at = max(at, sleeping.updated_at)
+            base_receipt = receipt or clock._legacy_receipt(sleeping)
+            elapsed = max(0, round((observed_at - sleeping.updated_at).total_seconds()))
+            total_slept = min(172800, base_receipt.slept_seconds + elapsed)
+            alarm_target = max(1, min(1440, round((tightened - sleeping.started_at).total_seconds() / 60)))
+            updated_receipt = replace(
+                base_receipt,
+                slept_seconds=total_slept,
+                target_minutes=min(base_receipt.target_minutes, alarm_target),
+            )
+            updated_work = replace(sleeping.work, due_at=tightened)
+            with self.runtime.transaction():
+                self.app.role_life.transition_activity(
+                    sleeping.activity_id,
+                    owner=sleeping.owner,
+                    expected_revision=sleeping.revision,
+                    state=State.ACTIVE,
+                    operation_id="sleep-alarm-" + digest([sleeping.activity_id, sleeping.revision, stamp(tightened)]),
+                    observed_at=observed_at,
+                    checkpoint="已按日程调整起床闹钟",
+                    work=updated_work,
+                    sleep=updated_receipt,
+                )
+                self._mark_sleep_alarm_capped(sleeping.activity_id, alarm_at=tightened, natural_due_at=current_due)
+            changed = True
+        return changed
+
+    def should_allow_oversleep(self, context, activity, now: datetime | None = None) -> bool:
+        if activity is None:
+            return True
+        if self.is_sleep_alarm_capped(activity):
+            return False
+        work = getattr(activity, "work", None)
+        due_at = getattr(work, "due_at", None) if work is not None else None
+        started_at = getattr(activity, "started_at", None)
+        if started_at is None or due_at is None:
+            return True
+        ctx = self.context if context is None else context
+        if ctx is None:
+            return True
+        horizon = due_at + timedelta(minutes=_OVERSLEEP_ALARM_HORIZON_MINUTES, seconds=1)
+        return self.calendar_wake_alarm(ctx, started_at, horizon) is None
+
+    def _schedule_wake_state_refresh(self, context, at: datetime | None = None) -> bool:
+        sm = getattr(self.app, "state_maintenance", None)
+        if sm is not None and hasattr(sm, "schedule_wake_refresh"):
+            try:
+                return bool(sm.schedule_wake_refresh(context, at))
+            except Exception:
+                return False
+        return False
+
     def start_sleep(self, request_id, minutes, *, label="角色开始一段睡眠", sleep_kind="manual"):
         with self.runtime.transaction():
             return self._start_sleep(request_id, minutes, label=label, sleep_kind=sleep_kind)
@@ -381,11 +570,23 @@ class RoleLifeRuntime:
         profile = clock.profile(self.context, now=now, sleep_enabled=sleep_enabled)
         target = (25 if sleep_kind == "nap" else recommended_sleep_minutes(base_need,
             profile["sleep_debt_minutes"], profile["workload_score"])) if sleep_kind != "manual" else minutes
+        natural_due = now + timedelta(minutes=target)
+        due_at = natural_due
+        alarm_at = None
+        if sleep_kind == "night":
+            alarm_at = self.calendar_wake_alarm(self.context, now, natural_due)
+            if alarm_at is not None and alarm_at < natural_due:
+                due_at = alarm_at
+                target = max(1, min(1440, round((due_at - now).total_seconds() / 60)))
         receipt = sleep_receipt(kind=sleep_kind, base_need_minutes=base_need, target_minutes=target,
             workload_score=profile["workload_score"], sleep_debt_minutes=profile["sleep_debt_minutes"])
-        work = RoleWorkSpec("sleep", self.context.key, request_id, due_at=now + timedelta(minutes=target))
+        work = RoleWorkSpec("sleep", self.context.key, request_id, due_at=due_at)
+        checkpoint = "已按日程设置起床闹钟" if alarm_at is not None and due_at == alarm_at else ""
         saved = self.app.role_life.add_activity(RoleActivity(identifier, self.owner.persona_id,
-            self.context.scope, now, State.ACTIVE, description=label, work=work, sleep=receipt))
+            self.context.scope, now, State.ACTIVE, description=label, checkpoint=checkpoint,
+            work=work, sleep=receipt))
+        if alarm_at is not None and due_at == alarm_at:
+            self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         self.app.notify()
         return saved
 
@@ -439,8 +640,10 @@ class RoleLifeRuntime:
             return a
         if a.work.kind != "sleep" or self.app.now() <= a.started_at:
             raise TaskError("life_sleep_invalid", "sleep must actually have started before waking")
+        now = self.app.now()
         saved = self.app.role_state.body_clock.finish(self.context, a, operation_id=operation_id,
-            observed_at=self.app.now(), checkpoint="已醒来，梦境由独立任务记录")
+            observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
+        self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
         return saved
 
@@ -687,7 +890,10 @@ class RoleLifeRuntime:
                 return
             self.authorize()
             now = self.app.now()
-            self.app.role_state.body_clock.resume_due(self.context, observed_at=now)
+            resumed = self.app.role_state.body_clock.resume_due(self.context, observed_at=now)
+            if any(item.state is State.COMPLETED for item in (resumed or ())):
+                self._schedule_wake_state_refresh(self.context, now)
+            self.sync_active_sleep_alarm(self.context, now)
             for sleeping in self.app.role_state.body_clock.active(self.context, "sleep"):
                 wake_key = self.wake_key(sleeping)
                 if sleeping.work.due_at <= now and self.should_attempt_wake(wake_key, now):
@@ -833,7 +1039,22 @@ class RoleLifeRuntime:
 
     async def _wake_shared_due(self):
         await self.preflight()
-        await asyncio.to_thread(self.app.role_state.body_clock.finish_due, self.context)
+        def _finish():
+            now = self.app.now()
+            clock = self.app.role_state.body_clock
+            due_ids = [
+                a.activity_id for a in clock.active(self.context, "sleep")
+                if a.work is not None and a.work.due_at is not None and a.work.due_at <= now
+            ]
+            clock.finish_due(
+                self.context,
+                allow_oversleep=lambda activity: self.should_allow_oversleep(self.context, activity, now),
+            )
+            if due_ids:
+                still_active = {a.activity_id for a in clock.active(self.context, "sleep")}
+                if any(aid not in still_active for aid in due_ids):
+                    self._schedule_wake_state_refresh(self.context, now)
+        await asyncio.to_thread(_finish)
         self.app.notify()
         return Outcome.success({"state": "sleep_timer_checked"})
 

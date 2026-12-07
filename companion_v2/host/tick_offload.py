@@ -748,6 +748,51 @@ def _routine_uses_defaults(routine: RoleLifeRuntime) -> bool:
     )
 
 
+async def _wake_shared_due_offload(routine: RoleLifeRuntime, sleeping):
+    if not uses_default_method(routine, RoleLifeRuntime, "_wake_shared_due"):
+        result = await routine._wake_shared_due()
+    else:
+        await routine.preflight()
+        now = routine.app.now()
+        body_clock = routine.app.role_state.body_clock
+        allow_fn = getattr(routine, "should_allow_oversleep", None)
+        if callable(allow_fn):
+            def _allow_for(activity):
+                try:
+                    return bool(allow_fn(routine.context, activity, now))
+                except TypeError:
+                    return bool(allow_fn(activity, now))
+            allow_oversleep = _allow_for
+        else:
+            allow_oversleep = True
+
+        def _finish_due():
+            finish_fn = body_clock.finish_due
+            try:
+                sig = inspect.signature(finish_fn)
+                supports_kw = (
+                    "allow_oversleep" in sig.parameters
+                    or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                supports_kw = False
+            if supports_kw:
+                return finish_fn(routine.context, allow_oversleep=allow_oversleep)
+            return finish_fn(routine.context)
+
+        await asyncio.to_thread(_finish_due)
+        routine.app.notify()
+        result = Outcome.success({"state": "sleep_timer_checked"})
+    sm = getattr(routine.app, "state_maintenance", None)
+    if sm is not None and hasattr(sm, "schedule_wake_refresh"):
+        still_sleeping = await asyncio.to_thread(
+            routine.app.role_state.body_clock.active, routine.context, "sleep"
+        )
+        if not still_sleeping:
+            await asyncio.to_thread(sm.schedule_wake_refresh, routine.context, routine.app.now())
+    return result
+
+
 def _scan_life_routine_sync(
     routine: RoleLifeRuntime,
     active_workers: frozenset[str],
@@ -774,11 +819,23 @@ def _scan_life_routine_sync(
             return "ok", (), (), False
         routine.authorize()
         now = routine.app.now()
-        routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        resumed = routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        if any(item.state is LifeState.COMPLETED for item in (resumed or ())):
+            sm = getattr(routine.app, "state_maintenance", None)
+            if sm is not None and hasattr(sm, "schedule_wake_refresh"):
+                sm.schedule_wake_refresh(routine.context, now)
+        sync_fn = getattr(routine, "sync_active_sleep_alarm", None)
+        if callable(sync_fn):
+            try:
+                sync_fn(routine.context, now)
+            except TypeError:
+                sync_fn(now)
         for sleeping in routine.app.role_state.body_clock.active(routine.context, "sleep"):
             wake_key = routine.wake_key(sleeping)
             if sleeping.work.due_at <= now and routine.should_attempt_wake(wake_key, now, active_workers):
-                to_launch.append(("wake", wake_key, routine._wake_shared_due, 30))
+                to_launch.append(
+                    ("wake", wake_key, lambda r=routine, s=sleeping: _wake_shared_due_offload(r, s), 30)
+                )
         active_records = routine.active_activities()
         for activity in active_records:
             if (
@@ -1312,8 +1369,13 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     or context.key in active_worker_keys
                 ):
                     continue
-                deferred_until = sm._sleep_wake_at(context, now)
-                if deferred_until is None and not sm._is_manual_queued(row):
+                manual_queued = sm._is_manual_queued(row)
+                deferred_until = None
+                if not manual_queued:
+                    deferred_until = sm._sleep_wake_at(context, now)
+                if deferred_until is None and not manual_queued:
+                    deferred_until = sm._life_lease_defer_until(context, now)
+                if deferred_until is None and not manual_queued:
                     deferred_until = sm._dialogue_debounce_until(context, now)
                 if deferred_until is not None:
                     if periodic:
@@ -1321,16 +1383,21 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                     continue
                 context, instruction, guard = sm._conversation_anchor((context, instruction, guard), now)
                 sm._clear_preflight(context)
-                idle_reason = sm._idle_skip_reason(context, settings, token, now) if review is None else None
+                idle_reason = (
+                    sm._idle_skip_reason(context, settings, token, now)
+                    if (review is None and not manual_queued)
+                    else None
+                )
                 if idle_reason is not None:
                     skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
+                    next_due = sm._next_periodic_due(context, settings["maintenance_minutes"], now)
                     with sm.runtime.transaction() as connection:
                         connection.execute(
                             """UPDATE role_state_schedules
                             SET next_at = ?, result_json = ?
                             WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
                             (
-                                stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                                stamp(next_due),
                                 encode(skipped),
                                 row["context_key"],
                                 row["next_at"],
@@ -1356,7 +1423,7 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                 if sm.workers or sm.pending or abandoned.is_set():
                     return None, False
                 claim = sm._claim_cycle(row, now, interval=settings["maintenance_minutes"],
-                                        periodic=periodic, review=review)
+                                        periodic=periodic, review=review, context=context)
                 if claim is None:
                     continue
                 claimed_cycle[0] = (row, claim, review)

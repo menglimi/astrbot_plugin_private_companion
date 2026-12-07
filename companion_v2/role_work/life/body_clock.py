@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import timedelta
+import re
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind
@@ -24,6 +25,44 @@ _WORKLOAD_TABLES = frozenset({
     "conversation_native_observations",
 })
 _WORKLOAD_CACHE_BUCKET_SECONDS = 60
+
+_ALARM_SKIP_PREFIXES = ("取消", "跳过", "暂停", "停止", "暂不", "不再")
+_NATURAL_SLEEP_OR_WAKE_RE = re.compile(r"自然醒|睡懒觉|赖床|午睡|午休|补觉|睡前|准备睡|入睡|睡觉")
+_WAKE_ALARM_TITLE_RE = re.compile(
+    r"起床|闹钟|叫醒|早起|醒来|早醒|(?:洗漱.*(?:早|晨)|(?:早|晨).*洗漱)|(?:早.*醒|醒.*早)"
+)
+_FIXED_MORNING_TITLE_RE = re.compile(
+    r"上课|专业课|早八|早课|课程|必修课|选修课|实验课|考试|测验|会议|例会|答辩|值班|上班|通勤"
+)
+
+
+def classify_calendar_alarm(item, *, frequency: str | None = None) -> str | None:
+    """Classify an accepted calendar item as a 'wake' alarm, 'fixed' morning trigger, or None."""
+    if not isinstance(item, dict):
+        return None
+    kind = item.get("kind")
+    state = item.get("state")
+    if kind not in ("role_plan", "commitment") or state != "accepted":
+        return None
+    title = str(item.get("title") or "").strip()
+    if title.startswith(_ALARM_SKIP_PREFIXES):
+        return None
+    natural_wake = bool(_NATURAL_SLEEP_OR_WAKE_RE.search(title))
+    if not natural_wake and _WAKE_ALARM_TITLE_RE.search(title):
+        return "wake"
+    if kind == "commitment":
+        return "fixed"
+    if natural_wake:
+        return None
+    planning = item.get("planning") if isinstance(item.get("planning"), dict) else {}
+    interruptibility = str(planning.get("interruptibility") or item.get("interruptibility") or "").strip().lower()
+    is_fixed_weekly = planning.get("fixed") is True or planning.get("source") == "weekly_schedule"
+    if (is_fixed_weekly
+            or interruptibility == "busy"
+            or (frequency is not None and frequency != "once")
+            or bool(_FIXED_MORNING_TITLE_RE.search(title))):
+        return "fixed"
+    return None
 
 
 class RoleBodyClock:
@@ -335,7 +374,7 @@ class RoleBodyClock:
                 resumed.append(changed)
         return tuple(resumed)
 
-    def finish_due(self, context):
+    def finish_due(self, context, allow_oversleep=True):
         # The caller has checked current role.life.run authority. Dream writing remains window-owned.
         at = self.tasks.now()
         with self.runtime.transaction():
@@ -346,7 +385,8 @@ class RoleBodyClock:
                 elapsed = max(0, round((at - activity.updated_at).total_seconds()))
                 total = min(172800, receipt.slept_seconds + elapsed)
                 debt = self.profile(context, now=at, sleep_enabled=True)["sleep_debt_minutes"]
-                extension = oversleep_extension(activity, sleep_debt_minutes=debt)
+                allow = allow_oversleep(activity) if callable(allow_oversleep) else bool(allow_oversleep)
+                extension = oversleep_extension(activity, sleep_debt_minutes=debt) if allow else 0
                 if extension:
                     slept = replace(receipt, slept_seconds=total, oversleep_minutes=extension)
                     work = replace(activity.work, due_at=activity.work.due_at + timedelta(minutes=extension))

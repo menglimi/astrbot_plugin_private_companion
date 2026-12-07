@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta
 import json
 import logging
+import re
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import encode_prompt
@@ -32,6 +33,7 @@ from companion_v2.role_work.background_prefix import (
     BACKGROUND_ROLE_WORK_TASK_PROMPT,
     split_background_role_instruction,
 )
+from companion_v2.role_work.life.body_clock import classify_calendar_alarm as _classify_calendar_alarm
 from companion_v2.role_work.state.continuity import (
     read_active_life_lease,
 )
@@ -69,6 +71,17 @@ PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SE
 
 
 AUTO_REFINE_DETAILED_MIN_CHARS = 24
+_MEAL_BLOCK_TITLE_RE = re.compile(r"早饭|早餐|午饭|午餐|晚饭|晚餐|食堂|用餐|吃饭")
+_POST_MEAL_TITLE_RE = re.compile(r"饭后|餐后|吃完|用完餐")
+_SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
+
+
+def _is_meal_block(item, series) -> bool:
+    presence = str(item.get("presence") or series.get("presence") or "").strip()
+    if presence == "用餐中":
+        return True
+    title = str(item.get("title") or series.get("title") or "").strip()
+    return bool(_MEAL_BLOCK_TITLE_RE.search(title)) and not bool(_POST_MEAL_TITLE_RE.search(title))
 
 
 def planning_profile(provider, *, max_output_tokens=4096,
@@ -597,6 +610,61 @@ class CalendarPlanning:
                 self.gateway.ledger.discard(completion.call_id)
             raise
 
+    def _active_sleep_suppresses_refine(self, context, item, series, at) -> bool:
+        body_clock = getattr(getattr(self.app, "role_state", None), "body_clock", None)
+        if body_clock is None:
+            return False
+        raw_start = item.get("start")
+        if not isinstance(raw_start, str) or not raw_start:
+            return False
+        try:
+            occ_start = datetime.fromisoformat(raw_start)
+            active_sleeps = body_clock.active(context, "sleep")
+        except Exception:
+            return False
+        if occ_start.tzinfo is None or at.tzinfo is None:
+            return False
+        if not active_sleeps:
+            return False
+        frequency = (series.get("schedule") or {}).get("frequency")
+        if _classify_calendar_alarm(item, frequency=frequency) is not None:
+            return False
+        for sleep in active_sleeps:
+            work = getattr(sleep, "work", None)
+            due_at = getattr(work, "due_at", None) if work is not None else None
+            started_at = getattr(sleep, "started_at", None)
+            if started_at is None or due_at is None:
+                continue
+            if started_at.tzinfo is None or due_at.tzinfo is None:
+                continue
+            if at < due_at and started_at <= occ_start < due_at:
+                return True
+        return False
+
+    def _recently_sated_suppresses_meal_refine(self, context, item, series, at) -> bool:
+        if not _is_meal_block(item, series):
+            return False
+        try:
+            state_record = self.app.role_state.records.get(context, "current")
+        except Exception:
+            return False
+        if not isinstance(state_record, dict):
+            return False
+        values = state_record.get("values")
+        if not isinstance(values, dict) or values.get("hunger_level") not in ("sated", "full"):
+            return False
+        raw_updated = state_record.get("updated_at")
+        if not isinstance(raw_updated, str) or not raw_updated:
+            return False
+        try:
+            updated_at = datetime.fromisoformat(raw_updated)
+        except ValueError:
+            return False
+        if updated_at.tzinfo is None or at.tzinfo is None:
+            return False
+        age = at - updated_at
+        return timedelta(0) <= age <= _SATED_REFINE_SUPPRESS_WINDOW
+
     def _should_auto_refine(self, context, item, series, at):
         """Coalesce automatic per-slot refine calls to sparse, recurring, or event-changed items.
 
@@ -608,6 +676,10 @@ class CalendarPlanning:
         sequence_key = str(item.get("sequence", ""))
         details = series.get("details")
         if isinstance(details, dict) and str(details.get(sequence_key) or "").strip():
+            return False
+        if self._active_sleep_suppresses_refine(context, item, series, at):
+            return False
+        if self._recently_sated_suppresses_meal_refine(context, item, series, at):
             return False
         frequency = (series.get("schedule") or {}).get("frequency")
         if frequency and frequency != "once":
