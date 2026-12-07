@@ -3881,8 +3881,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         if is_internal(event):
             return
         agent_presence_begin(event)
-        from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
-        finalize_core_reply_media_prompt(event, run_context)
+        from .astrbot_host.kv_prefix_drift_guard import verify_agent_begin_system_prefix_invariant
+        verify_agent_begin_system_prefix_invariant(event, run_context)
         from .astrbot_host.core_reply_voice_authoring import prepare_core_voice_authoring
         prepare_core_voice_authoring(event, run_context)
         # One reply per turn: hold a tool round's prose until the turn says which
@@ -4041,6 +4041,16 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
         from .astrbot_host.telegram_request import protect_telegram_request
         protect_telegram_request(event, req)
+
+    # Finalize <companion_reply_presentation> inside on_llm_request before tool sorting
+    # and the KV-Cache drift sentinel so on_agent_begin never mutates messages[0].
+    @filter.on_llm_request(priority=-1000001)
+    async def finalize_companion_core_media_request(self, event: AstrMessageEvent, req):
+        from .astrbot_host.dsh.provenance import is_internal
+        if is_internal(event):
+            return
+        from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_request
+        finalize_core_reply_media_request(event, req)
 
     # Deterministic tool order prevents KV-cache prefix busts on AstrBot <= v4.29.4.
     @filter.on_llm_request(priority=-1000002)
