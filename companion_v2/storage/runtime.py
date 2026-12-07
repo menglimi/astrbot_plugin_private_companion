@@ -341,7 +341,7 @@ def _format_sync_sqlite_caller(*, max_frames: int = 4) -> tuple[str, str]:
     return caller, " <- ".join(frames)
 
 
-def _guard_main_thread_sync_sqlite(operation: str, *, statement: str = "") -> None:
+def _guard_main_thread_sync_sqlite(operation: str) -> None:
     """Detect synchronous SQLite calls executed on the main thread inside a running asyncio loop.
 
     Defaults to ``off`` for zero production runtime overhead. Worker threads
@@ -358,25 +358,18 @@ def _guard_main_thread_sync_sqlite(operation: str, *, statement: str = "") -> No
     except RuntimeError:
         return
     caller, stack_summary = _format_sync_sqlite_caller()
-    sql_suffix = ""
-    if statement:
-        collapsed = " ".join(statement.split())
-        if len(collapsed) > StorageRuntime.SLOW_OPERATION_STATEMENT_CHARS:
-            collapsed = collapsed[:StorageRuntime.SLOW_OPERATION_STATEMENT_CHARS] + "…"
-        sql_suffix = f" sql={collapsed!r}"
     if mode == "raise":
         raise RuntimeError(
             f"Synchronous SQLite '{operation}' called on the main thread while an asyncio "
-            f"event loop is running (caller={caller}{sql_suffix}). "
+            f"event loop is running (caller={caller}). "
             f"Offload via asyncio.to_thread() or read_*_async()."
         )
     logger.warning(
-        "V2 SQLite main-thread sync guard mode=warn operation=%s caller=%s thread=%s stack=%s%s",
+        "V2 SQLite main-thread sync guard mode=warn operation=%s caller=%s thread=%s stack=%s",
         operation,
         caller,
         current_thread().name,
         stack_summary,
-        sql_suffix,
     )
 
 
@@ -1801,7 +1794,7 @@ class StorageRuntime:
             raise
 
     def read_one(self, statement: str, parameters: tuple[object, ...]) -> sqlite3.Row | None:
-        _guard_main_thread_sync_sqlite("read_one", statement=statement)
+        _guard_main_thread_sync_sqlite("read_one")
         started = time.perf_counter()
         lock_acquired = started
         finished = None
@@ -1822,7 +1815,7 @@ class StorageRuntime:
                                         statement=statement)
 
     def read_all(self, statement: str, parameters: tuple[object, ...]) -> tuple[sqlite3.Row, ...]:
-        _guard_main_thread_sync_sqlite("read_all", statement=statement)
+        _guard_main_thread_sync_sqlite("read_all")
         started = time.perf_counter()
         lock_acquired = started
         finished = None

@@ -40,10 +40,6 @@ def window_bounds(value):
     return local_time(start), local_time(end)
 
 
-def _minutes(wall):
-    return wall.hour * 60 + wall.minute
-
-
 def _local_wall_to_utc(day, wall_time, zone, *, bound="start"):
     """Anchor a local (date, wall_time) boundary onto the real UTC timeline.
 

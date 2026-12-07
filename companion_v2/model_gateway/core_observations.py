@@ -65,7 +65,7 @@ def _validate_record(record):
         if type(step) is not dict or set(step) - {"name", "state", "started_at", "finished_at", "elapsed_ms"}:
             raise ValueError("core preparation contains only declared stages and timings")
         stage_name = step.get("name")
-        if stage_name not in DECLARED_PREPARATION_STAGES:
+        if not isinstance(stage_name, str) or stage_name not in DECLARED_PREPARATION_STAGES:
             stage_label = stage_name[:64] if isinstance(stage_name, str) else type(stage_name).__name__
             raise ValueError(f"core preparation contains undeclared stage: {stage_label!r}")
         if (step.get("state") not in {"returned", "failed"}

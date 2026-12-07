@@ -237,6 +237,17 @@ class CorruptHistoryRecordJsonToleranceTests(unittest.TestCase):
                 judge = PersonaJudge(fake_runtime)
                 self.assertIsNone(judge.cached(context, "judge-sig", now, ttl_minutes=60, threshold=60))
 
+        for values in ({"record_json": '{"purpose":[]}'},
+                       {"delivered_at": "invalid"},
+                       {"delivered_at": now.replace(tzinfo=None).isoformat()}):
+            with self.subTest(values=values):
+                fake_row.update(record_json='{"purpose":"chat"}', delivered_at=now.isoformat())
+                fake_row.update(values)
+                self.assertFalse(rhythm.validate_burst(
+                    context, preferences, marker, now + timedelta(seconds=70),
+                    interaction={"contacts_since_last_input": 1},
+                ))
+
     def test_persona_judge_withheld_tolerates_corrupt_record_json_in_real_sqlite(self):
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row

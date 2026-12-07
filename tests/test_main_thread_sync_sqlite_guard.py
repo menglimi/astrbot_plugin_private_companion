@@ -86,7 +86,7 @@ class MainThreadSyncSqliteGuardAsyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("test_main_thread_sync_sqlite_guard.py:", line)
         self.assertIn("helper_sync_read", line)
         self.assertIn("stack=", line)
-        self.assertIn("sql='SELECT 42'", line)
+        self.assertNotIn("SELECT 42", line)
 
     async def test_raise_mode_blocks_sync_entries_on_main_loop_with_caller_details(self) -> None:
         with guard_main_thread_sync_sqlite("raise"):
