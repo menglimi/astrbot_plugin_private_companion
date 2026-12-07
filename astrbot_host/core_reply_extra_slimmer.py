@@ -247,7 +247,7 @@ def split_person_card_static_and_dynamic(
     static_doc: dict[str, Any] = {}
     dynamic_doc: dict[str, Any] = {}
     for key, val in decoded.items():
-        if key in STRIPPED_METADATA_SHELL_KEYS:
+        if key in STRIPPED_METADATA_SHELL_KEYS or key in VOLATILE_PINNED_CONTEXT_KEYS:
             continue
         if key in _VOLATILE_PERSON_CARD_KEYS:
             dynamic_doc[key] = val
@@ -358,17 +358,61 @@ def slim_proactive_inspirations_material(
 
 
 class DailyPinnedHoistCache:
-    """Pin slow-changing blocks (growth/self_review/expression_style/cycle) per (role, scope_kind, local_day).
+    """Pin slow-changing blocks (growth/self_review/person_card_static/relationship_profile) per (role, scope_kind, local_day).
 
     Once pinned for a local day, mid-day background updates are NOT injected into
     Layer-2 ``system_prompt`` until the next local day (or explicit invalidation),
-    preventing mid-day 127k history KV-cache invalidations.
+    preventing mid-day history KV-cache invalidations.  Optional empty-sentinel
+    pinning also locks an initially empty Layer-2 slot so a first mid-day write
+    routes cleanly to Zone C dynamic context instead of shifting the prefix.
     """
 
     def __init__(self, *, max_entries: int = 128) -> None:
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str, str], str] = {}
+        self._empty_pins: dict[tuple[str, str, str, str], None] = {}
         self._max_entries = max(16, int(max_entries))
+
+    def has_non_empty_pin(
+        self,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+    ) -> bool:
+        cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            return cache_key in self._entries
+
+    def is_empty_pinned(
+        self,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+    ) -> bool:
+        cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            return cache_key in self._empty_pins and cache_key not in self._entries
+
+    def pin_empty_sentinel(
+        self,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+    ) -> None:
+        cache_key = (role_key, scope_kind, local_day, section)
+        with self._lock:
+            if cache_key in self._entries:
+                return
+            if cache_key not in self._empty_pins and len(self._empty_pins) >= self._max_entries:
+                oldest = next(iter(self._empty_pins))
+                self._empty_pins.pop(oldest, None)
+            self._empty_pins[cache_key] = None
 
     def get_or_pin(
         self,
@@ -378,16 +422,27 @@ class DailyPinnedHoistCache:
         local_day: str,
         section: str,
         loader,
+        pin_empty: bool = False,
     ) -> str:
         cache_key = (role_key, scope_kind, local_day, section)
         with self._lock:
             cached = self._entries.get(cache_key)
+            if cached is None and pin_empty and cache_key in self._empty_pins:
+                return ""
         if cached is not None:
             return cached
         rendered = str(loader() or "")
         if not rendered:
+            if pin_empty:
+                self.pin_empty_sentinel(
+                    role_key=role_key,
+                    scope_kind=scope_kind,
+                    local_day=local_day,
+                    section=section,
+                )
             return ""
         with self._lock:
+            self._empty_pins.pop(cache_key, None)
             if cache_key not in self._entries:
                 if len(self._entries) >= self._max_entries:
                     oldest = next(iter(self._entries))
@@ -403,8 +458,9 @@ class DailyPinnedHoistCache:
     ) -> int:
         with self._lock:
             if role_key is None and section is None:
-                removed = len(self._entries)
+                removed = len(self._entries) + len(self._empty_pins)
                 self._entries.clear()
+                self._empty_pins.clear()
                 return removed
             targets = [
                 key
@@ -414,7 +470,15 @@ class DailyPinnedHoistCache:
             ]
             for key in targets:
                 self._entries.pop(key, None)
-            return len(targets)
+            empty_targets = [
+                key
+                for key in self._empty_pins
+                if (role_key is None or key[0] == role_key)
+                and (section is None or key[3] == section)
+            ]
+            for key in empty_targets:
+                self._empty_pins.pop(key, None)
+            return len(targets) + len(empty_targets)
 
 
 __all__ = [
