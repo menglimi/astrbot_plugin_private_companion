@@ -2511,7 +2511,10 @@ class ProactiveContacts:
             else:
                 if self.expression_context is not None and not job.administrator_test:
                     try:
-                        self.expression_context.stage_request(request, job.context, batch_id=contact_id, at=at)
+                        await asyncio.to_thread(
+                            self.expression_context.stage_request, request, job.context,
+                            batch_id=contact_id, at=at,
+                        )
                     except Exception as error:
                         logger.warning("V2 proactive expression feedback staging failed: %s", type(error).__name__)
                 completion = await self.gateway.generate(run, request)

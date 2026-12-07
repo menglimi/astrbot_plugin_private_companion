@@ -644,7 +644,6 @@ async def spawn_managed_subprocess_async(
         kwargs["env"] = dict(env)
 
     async def _cleanup_aborted_spawn() -> None:
-        spawned: Any = None
         try:
             spawned = await spawning
             try:
@@ -683,11 +682,9 @@ async def spawn_managed_subprocess_async(
         process = await asyncio.shield(spawning)
     except BaseException:
         cleanup = _track_cleanup_task(asyncio.ensure_future(_cleanup_aborted_spawn()))
-        try:
-            await asyncio.shield(cleanup)
-        finally:
-            if job is not None:
-                job.close()
+        # The cleanup owns the job even if the caller is cancelled again
+        # before the suspended child can be attached.
+        await asyncio.shield(cleanup)
         raise
 
     try:
@@ -696,11 +693,7 @@ async def spawn_managed_subprocess_async(
         )
     except BaseException:
         cleanup = _track_cleanup_task(asyncio.ensure_future(_cleanup_attached(process)))
-        try:
-            await asyncio.shield(cleanup)
-        finally:
-            if job is not None:
-                job.close()
+        await asyncio.shield(cleanup)
         raise
 
     return ManagedAsyncProcess(process=process, job=job)

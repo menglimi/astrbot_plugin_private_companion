@@ -206,9 +206,7 @@ class SpawnManagedSubprocessDoubleCancelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
 
-            # Job handle must already be closed immediately upon exit (no handle leak).
-            self.assertGreaterEqual(fake_job.close_count, 1)
-            self.assertFalse(fake_job.active)
+            self.assertTrue(fake_job.active)
 
             # Release termination gate and verify shielded cleanup still completes cleanly.
             term_release.set()
@@ -217,6 +215,7 @@ class SpawnManagedSubprocessDoubleCancelTests(unittest.IsolatedAsyncioTestCase):
 
         mock_attach.assert_called_once()
         self.assertTrue(fake_proc.killed)
+        self.assertFalse(fake_job.active)
         self.assertEqual(subprocess_kit._BACKGROUND_CLEANUP_TASKS, set())
 
     async def test_double_cancel_before_spawn_resolves_still_reaps_child_and_closes_job(self) -> None:
@@ -232,6 +231,8 @@ class SpawnManagedSubprocessDoubleCancelTests(unittest.IsolatedAsyncioTestCase):
             return fake_proc
 
         async def fake_terminate_tree(process, *, job=None, **_kwargs):
+            self.assertIs(job, fake_job)
+            self.assertTrue(job.active)
             process.kill()
             if job is not None:
                 job.close()
@@ -255,13 +256,14 @@ class SpawnManagedSubprocessDoubleCancelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
 
-            self.assertGreaterEqual(fake_job.close_count, 1)
+            self.assertTrue(fake_job.active)
             # When the underlying OS spawn eventually finishes, shielded cleanup still reaps it.
             spawn_release.set()
             await asyncio.wait_for(term_completed.wait(), timeout=2.0)
             await self._drain_background_cleanups()
 
         self.assertTrue(fake_proc.killed)
+        self.assertFalse(fake_job.active)
         self.assertEqual(subprocess_kit._BACKGROUND_CLEANUP_TASKS, set())
 
     async def test_attach_failure_with_intervening_cancel_shields_teardown_and_closes_job(self) -> None:
@@ -301,12 +303,13 @@ class SpawnManagedSubprocessDoubleCancelTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await task
 
-            self.assertGreaterEqual(fake_job.close_count, 1)
+            self.assertTrue(fake_job.active)
             term_release.set()
             await asyncio.wait_for(term_completed.wait(), timeout=2.0)
             await self._drain_background_cleanups()
 
         self.assertTrue(fake_proc.killed)
+        self.assertFalse(fake_job.active)
         self.assertEqual(subprocess_kit._BACKGROUND_CLEANUP_TASKS, set())
 
 
