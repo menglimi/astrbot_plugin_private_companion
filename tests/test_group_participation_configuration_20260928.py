@@ -17,8 +17,10 @@ from companion_v2.configuration.management import GroupParticipationManagement
 from companion_v2.configuration.models import ConfigLayer, ConfigurationError
 from companion_v2.conversation.participation import (CONFIG_DEFAULTS, CONFIG_GROUP, CONFIG_LIMITS,
                                                      CONFIG_OWNER, MAX_INTERRUPT_TEXT,
+                                                     SLEEP_MUTE_ALLOW_WAKE_MODES,
                                                      GroupParticipationConfigurationOwner,
-                                                     configuration_fields, validate_interrupt_text)
+                                                     configuration_fields, validate_interrupt_text,
+                                                     validate_sleep_mute_allow_wake)
 
 
 class GroupParticipationEditorTests(unittest.TestCase):
@@ -112,6 +114,20 @@ class OwnerWritePathTests(unittest.TestCase):
         _check_interrupt_text({})
         _check_interrupt_text({CONFIG_GROUP + ".enable_group_repeat_follow": self._Item(True)})
 
+    def test_sleep_mute_allow_wake_rejects_unknown_modes_in_validator_and_owner_check(self):
+        from companion_v2.conversation.participation import _check_interrupt_text
+        for mode in SLEEP_MUTE_ALLOW_WAKE_MODES:
+            with self.subTest(mode=mode):
+                self.assertEqual(validate_sleep_mute_allow_wake(mode), mode)
+                _check_interrupt_text({CONFIG_GROUP + ".sleep_mute_group_allow_wake": self._Item(mode)})
+        for bad in ("", "all", "NONE", "urgent", None, True, 1):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(ConfigurationError) as caught:
+                    validate_sleep_mute_allow_wake(bad)
+                self.assertEqual(caught.exception.code, "group_participation_configuration")
+                with self.assertRaises(ConfigurationError):
+                    _check_interrupt_text({CONFIG_GROUP + ".sleep_mute_group_allow_wake": self._Item(bad)})
+
 
 class GroupDefaultsTests(unittest.TestCase):
     """默认值本身也是契约：V1 的默认行为要保持不变。"""
@@ -137,6 +153,10 @@ class GroupDefaultsTests(unittest.TestCase):
                         names.index("group_repeat_trigger_threshold"))
         self.assertLess(names.index("enable_group_interjection"),
                         names.index("group_interject_max_daily"))
+        self.assertLess(names.index("sleep_mute_group_enabled"),
+                        names.index("sleep_mute_group_allow_wake"))
+        self.assertFalse(CONFIG_DEFAULTS["sleep_mute_group_enabled"])
+        self.assertEqual(CONFIG_DEFAULTS["sleep_mute_group_allow_wake"], "none")
 
 
 if __name__ == "__main__":

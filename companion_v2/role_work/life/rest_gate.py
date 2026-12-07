@@ -37,6 +37,7 @@ from datetime import datetime, time, timedelta, timezone
 import json
 import random
 import re
+from typing import Any
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
@@ -50,6 +51,8 @@ from companion_v2.role_work.state.ownership import role_owner
 
 GROUP = "role.life"
 OWNER = "role.life.settings"
+GROUP_SLEEP_MUTE_WAKE_MODES = ("none", "mention", "urgent_mention")
+GROUP_SLEEP_MUTE_REASON = "role_sleeping_group_muted"
 # One durable wait per accepted batch. The value is the same ceiling
 # ``ConversationFlow.accept`` validates and ``deadline_for_deferral`` extends by,
 # so a rest deferral is always expressible and never outlives its own deadline.
@@ -433,6 +436,112 @@ def active_sleep_execution(runtime, context, *, now):
     until = None if wake_at is None else max(0.0, (wake_at - now).total_seconds())
     return {"resting": True, "reason": "sleep_execution", "sleep": activity.activity_id,
             "wake_at": wake_at, "until_seconds": until}
+
+
+def group_sleep_wake_urgency(text, *, turn_intent_bundle=None):
+    """Only actionable requests and urgent signals can interrupt group silence."""
+    score, reason = boundary_score(text, turn_intent_bundle=turn_intent_bundle)
+    if score >= 100 and reason not in {
+        "hard_safety_crisis", "laya_wake_urgent", "explicit_wakeup_request", "urgent_or_explicit_wakeup",
+    }:
+        return 0, reason
+    return score, reason
+
+
+def group_sleep_mute_decision(
+    runtime,
+    context,
+    *,
+    now,
+    mute_enabled: bool,
+    allow_wake: str = "none",
+    mentioned: bool = False,
+    text: str = "",
+    turn_intent_bundle=None,
+) -> dict[str, Any]:
+    """Pure sleep-mute decision for group outbound paths.
+
+    1. First consults ``active_sleep_execution`` so an actively sleeping role is
+       muted automatically and resumes immediately upon natural wake or PAUSED
+       interruption from private chat.
+    2. When automatic sleep is disabled (``sleep_enabled=False``) and the role is
+       not currently in an active interrupted-sleep pause, smoothly falls back to
+       the rest window configured for this group.
+    3. Enforces the three wake tiers: ``none``, ``mention`` (explicit @bot only,
+       excluding @all), and ``urgent_mention`` (explicit @bot plus
+       an urgent request or a request to wake up).
+    """
+    mode = allow_wake if isinstance(allow_wake, str) and allow_wake in GROUP_SLEEP_MUTE_WAKE_MODES else "none"
+    if not mute_enabled:
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": "disabled",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": None,
+            "wake_at": None,
+        }
+    utc_now = normalize_utc(now, field="rest gate time")
+    sleep = active_sleep_execution(runtime, context, now=utc_now)
+    sleep_source: str | None = "sleep_execution" if sleep.get("resting") else None
+    if not sleep.get("resting"):
+        wake_at = sleep.get("wake_at")
+        actively_interrupted = (
+            sleep.get("reason") == "sleep_interrupted"
+            and (wake_at is None or wake_at > utc_now)
+        )
+        if not actively_interrupted:
+            try:
+                life_settings = read_settings(runtime, context)
+            except Exception:
+                life_settings = Settings.from_values(DEFAULTS)
+            if not life_settings.sleep_enabled and life_settings.enable_rest_reply_simulation:
+                fallback_sleep = sleep_context(runtime, context, now=utc_now, settings=life_settings)
+                if fallback_sleep.get("resting"):
+                    sleep = fallback_sleep
+                    sleep_source = fallback_sleep.get("reason") or "rest_window"
+    if not sleep.get("resting"):
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": sleep.get("reason") or "not_sleeping",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": sleep.get("sleep"),
+            "wake_at": sleep.get("wake_at"),
+        }
+    base = {
+        "resting": True,
+        "allow_wake": mode,
+        "sleep_source": sleep_source,
+        "sleep": sleep.get("sleep"),
+        "wake_at": sleep.get("wake_at"),
+    }
+    if mode == "none":
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mode == "mention":
+        if mentioned is True:
+            return {"muted": False, "reason": "sleep_mute_mention_wake", **base}
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mentioned is True:
+        score, boundary_reason = group_sleep_wake_urgency(text, turn_intent_bundle=turn_intent_bundle)
+        if score >= 100:
+            return {
+                "muted": False,
+                "reason": "sleep_mute_urgent_mention_wake",
+                "boundary_score": score,
+                "boundary_reason": boundary_reason,
+                **base,
+            }
+        return {
+            "muted": True,
+            "reason": GROUP_SLEEP_MUTE_REASON,
+            "boundary_score": score,
+            "boundary_reason": boundary_reason,
+            **base,
+        }
+    return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
 
 
 def sleep_context(runtime, context, *, now, settings=None):

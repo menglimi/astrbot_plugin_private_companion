@@ -1549,8 +1549,11 @@ window.CompanionWorkbench = (() => {
           : "")
         + `</div>`
       : "";
+    const titleRow = container.scopeBadge
+      ? `<div class="wb-card-title-row">${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}<span class="wb-scope-pill">${e(container.scopeBadge)}</span></div>`
+      : (titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`);
     const heading = journal ? "" : `<header class="wb-card-head"><div class="wb-card-copy">`
-      + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
+      + `${titleRow}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
       + `${policyMeta}</header>`;
     const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
     const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
@@ -1581,16 +1584,22 @@ window.CompanionWorkbench = (() => {
       + `</div></div></section>`;
   }
 
-   function noticeMarkup(state) {
+   function noticeMarkup(state, restrictionAction = null) {
      /* 未确认保存已经有一个带操作按钮的待核对块；顶部再画同一句失败提示，
         用户会误以为发生了两次保存问题。真正的原因放进待核对块，保留一个入口。 */
      if (!state.notice || state.pending) return "";
     const tone = state.bad ? " is-error" : state.ok ? " is-ok" : "";
+    const extraAction = typeof restrictionAction === "function"
+      ? restrictionAction(state.restrictionCode, state)
+      : (restrictionAction && (!restrictionAction.code || restrictionAction.code === state.restrictionCode)
+        ? restrictionAction : null);
     return `<div class="wb-notice${tone}" role="status" aria-live="polite">`
       + `${icon(state.bad ? "alert-circle" : state.ok ? "check-circle-2" : "info")}`
       + `<span>${e(state.notice)}</span>`
       + (state.restrictionCode?.startsWith("configuration_window_selection_")
         ? `<button type="button" class="button small primary" data-wb-action="pick-window">选择窗口</button>` : "")
+      + (extraAction?.label
+        ? `<button type="button" class="button small" data-wb-action="restriction-secondary">${e(extraAction.label)}</button>` : "")
       + (state.stale ? `<button type="button" class="button small" data-wb-action="reconcile"${state.busy || state.loading || state.pending ? " disabled" : ""}>核对最新配置</button>` : "")
       + (!state.status && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
       + `</div>`;
@@ -1605,10 +1614,10 @@ window.CompanionWorkbench = (() => {
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
       quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
-      prefetch = null, unavailable = "", statusRestriction = null,
+      prefetch = null, unavailable = "", statusRestriction = null, restrictionAction = null,
       audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
       /* 可选补充说明；保存范围始终由后端 scope 和字段 write_layer 确定。 */
-      scopeNote = "", scopeObject = null,
+      scopeNote = "", scopeBadge = "", scopeObject = null,
       /* 有分区的读取键不是 `settings`、保存端点不是 `/configure`、
          令牌字段与重置字段也各有叫法。这些在 spec 里声明，不一处分叉一份内核。
          `resetKey` 默认不发送：只有真的支持恢复继承的分区才声明它，
@@ -1806,7 +1815,7 @@ window.CompanionWorkbench = (() => {
       const layers = Array.isArray(status.layers) && status.layers.length
         ? status.layers : ["installation", "role", "window"];
       return {
-        group, title, note, order: names, fields, layers, groups, scopeNote,
+        group, title, note, order: names, fields, layers, groups, scopeNote, scopeBadge,
         navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
         presentation, embedded: Boolean(embedded), sectionTabPrefix,
@@ -1960,17 +1969,17 @@ window.CompanionWorkbench = (() => {
       const root = mountPoint();
       if (!root) return;
       if (!state.status && !state.loading) {
-        root.innerHTML = noticeMarkup(state);
+        root.innerHTML = noticeMarkup(state, restrictionAction);
         return;
       }
       if (!state.container) {
-        root.innerHTML = `<div class="wb">${noticeMarkup(state)}`
+        root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}`
           + `<p class="wb-notice">${icon("info")}<span>正在读取设置…</span></p></div>`;
         return;
       }
       const wasDrawing = state.drawRails;
       state.resetFields = resets_;
-      root.innerHTML = `<div class="wb">${noticeMarkup(state)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
+      root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
       /* 层轨绘制只做一次：重绘之后不再重播。 */
       if (wasDrawing && state.status) {
         state.drawRails = false;
@@ -2576,6 +2585,13 @@ window.CompanionWorkbench = (() => {
           state.notice = "请先在页面顶部的「会话」中选择窗口。";
           state.bad = false; paint();
         }
+        return;
+      }
+      if (action === "restriction-secondary") {
+        const resolved = typeof restrictionAction === "function"
+          ? restrictionAction(state.restrictionCode, state)
+          : restrictionAction;
+        resolved?.onClick?.(mountPoint(), state);
         return;
       }
       if (action === "reload") { void refresh({force: true}); return; }
@@ -3594,8 +3610,21 @@ window.CompanionWorkbench = (() => {
       }
     }
 
+    function refreshFieldNotes() {
+      const root = mountPoint();
+      if (!root || !state.container || !state.draft) return;
+      for (const [name, item] of Object.entries(state.container.fields || {})) {
+        if (typeof item.note !== "function") continue;
+        const slot = root.querySelector?.(`[data-wb-field-note="${name}"]`);
+        if (slot) {
+          slot.innerHTML = item.note(state.draft[name], state) || "";
+          window.lucide?.createIcons?.({nodes: slot.querySelectorAll?.("[data-lucide]")});
+        }
+      }
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, resetWindowOverrides, stop,
+    const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, resetWindowOverrides, stop,
       start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;

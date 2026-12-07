@@ -2440,13 +2440,24 @@ class PrivateCompanionV2StagingPlugin(Star):
                     )
                     if group_input is not None:
                         group_text, group_addressed = group_input
+                        priority = int(group_addressed)
+                        if group_addressed and account_id is not None:
+                            from .astrbot_host.group_admission import group_trigger_facts
+                            from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
+                            from companion_v2.role_work.life.rest_gate import group_sleep_wake_urgency
+                            if group_trigger_facts(event, account_id)["mentioned"]:
+                                urgency, _reason = group_sleep_wake_urgency(
+                                    group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
+                                )
+                                if urgency >= 100:
+                                    priority = 2
                         group_pending = group_debounce_manager.reserve_group(
                             group_target,
                             group_sender,
                             event,
                             group_text,
                             event_id=event_ref,
-                            priority=int(group_addressed),
+                            priority=priority,
                             policy=resolved_group_policy.policy,
                             high_intensity=high_intensity,
                         )
