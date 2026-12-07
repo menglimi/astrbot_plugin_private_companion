@@ -155,7 +155,7 @@ class ConfigurationService:
                 result = self._snapshot(actor, target, group_id, observed_at)
             return Outcome.success(result)
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def patch(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
@@ -226,7 +226,7 @@ class ConfigurationService:
                 ))
             return Outcome.success(self._receipt(result, replayed=False))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     @staticmethod
     def _normalize_patch(target, definitions, changes, reset_to_inherit=()):
@@ -256,7 +256,7 @@ class ConfigurationService:
                 preview = owner.preview_set(target, definitions, changes=normalized)
                 return Outcome.success(ConfigurationPreview(snapshot, normalized, preview, owner.supports_reset))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def changes_since(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
@@ -282,7 +282,7 @@ class ConfigurationService:
                     target, group_id, sequences, sequences[-1] if sequences else after, len(rows) > limit,
                 ))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     @staticmethod
     def _receipt(data: dict, *, replayed: bool) -> ConfigurationReceipt:
@@ -323,7 +323,7 @@ class ConfigurationService:
                                 core_only=self.registry.group(row["group_id"])[0].core_only)
                 return Outcome.success(self._receipt(json.loads(row["result_json"]), replayed=True))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def report_application(
         self, actor: ResolvedIdentity, *, snapshot: ConfigurationSnapshot, generation: int,
@@ -357,7 +357,7 @@ class ConfigurationService:
                 )
                 return Outcome.success(self._status(current))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def _status(self, snapshot: ConfigurationSnapshot) -> ApplicationStatus:
         consumer = self.store.read_one("SELECT generation FROM configuration_consumers WHERE consumer_id = ?", (snapshot.consumer_id,))
@@ -382,4 +382,4 @@ class ConfigurationService:
             with self.store.read_snapshot():
                 return Outcome.success(self._status(self._snapshot(actor, target, group_id, observed_at)))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
