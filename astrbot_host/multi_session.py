@@ -1392,9 +1392,16 @@ class MultiHostSession:
                     settings = {key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()}
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
+                    from .core_reply_decision import group_admission_pre_gate_active
+                    laya_active = bool(
+                        (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
+                        or group_admission_pre_gate_active(self.application, context)
+                    )
+                    conservative_no_laya = not laya_active
                     try:
                         continuation = participation.admission.continuation_status(context, captured.instruction,
-                            captured.at, settings=settings, event_id=captured.event_id)
+                            captured.at, settings=settings, event_id=captured.event_id,
+                            conservative_without_laya=conservative_no_laya)
                     except Exception as error:
                         raise TaskError("group_continuation_unavailable",
                                         "automatic group follow-up policy could not be verified") from error
@@ -1406,6 +1413,7 @@ class MultiHostSession:
                         instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
                         continuation=continuation, merged_event_ids=merged_event_ids,
+                        conservative_without_laya=conservative_no_laya,
                         **group_bundle_kw, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings

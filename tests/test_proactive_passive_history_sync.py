@@ -138,11 +138,11 @@ class SyncNativeContactHistoryUnitTests(unittest.TestCase):
         self.assertEqual(len(request.contexts), 5)
         self.assertEqual(
             request.contexts[3],
-            {"role": "assistant", "content": "【已送达主动消息 · 2026-12-02T03:29:05+00:00】\n刚练完一段曲子"},
+            {"role": "assistant", "content": "刚练完一段曲子"},
         )
         self.assertEqual(
             request.contexts[4],
-            {"role": "assistant", "content": "【已送达主动消息 · 2026-12-02T03:29:10+00:00】\n[图片]"},
+            {"role": "assistant", "content": "[图片]"},
         )
         # Old proactive message before the last passive reply must NOT be resurrected.
         self.assertNotIn("昨天的主动问候", json.dumps(request.contexts, ensure_ascii=False))
@@ -213,7 +213,7 @@ class SyncNativeContactHistoryUnitTests(unittest.TestCase):
             request.contexts,
             [
                 {"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR},
-                {"role": "assistant", "content": "【已送达主动消息 · 2026-12-02T00:42:22+00:00】\n早安，昨晚休息得还好吗？"},
+                {"role": "assistant", "content": "早安，昨晚休息得还好吗？"},
             ],
         )
         # First turn must be role="user" so Gemini does not pop(0) leading ModelContent
@@ -297,7 +297,7 @@ class SyncNativeContactHistoryUnitTests(unittest.TestCase):
         self.assertEqual(len(request.contexts), 2)
         self.assertEqual(
             request.contexts[-1],
-            {"role": "assistant", "content": "【已送达主动消息 · 2026-12-02T01:05:02+00:00】\n对了，记得带钥匙"},
+            {"role": "assistant", "content": "对了，记得带钥匙"},
         )
 
 
@@ -596,7 +596,7 @@ class MultiHostProactivePassiveSyncTests(MultiFixture, unittest.IsolatedAsyncioT
             request.contexts[2],
             {
                 "role": "assistant",
-                "content": f"【已送达主动消息 · {datetime.fromisoformat(proactive_at).isoformat(timespec='seconds')}】\n刚泡好一杯热茶，你忙完了吗？",
+                "content": "刚泡好一杯热茶，你忙完了吗？",
             },
         )
         payload = json.loads(

@@ -49,6 +49,18 @@ MEDIA_REQUEST_CHOICES = (
 )
 TURN_TONE_CHOICES = ("warm", "neutral", "playful", "stressed", "upset", "distant")
 MEMORY_RECALL_NEED_CHOICES = ("none", "light", "deep")
+TEMPORAL_RECALL_SCOPE_CHOICES = (
+    "none",
+    "recent_moments",
+    "today_morning",
+    "today_noon",
+    "today_afternoon",
+    "today_evening",
+    "today_all",
+    "yesterday",
+    "recent_days",
+    "specific_past",
+)
 STICKER_PREF_SIGNAL_CHOICES = ("none", "opt_out", "opt_in", "explicit_request")
 VOICE_LANG_CHOICES = ("auto", "zh", "ja", "en")
 WAKE_URGENCY_CHOICES = ("normal", "urgent", "quiet_respect")
@@ -110,6 +122,12 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     "media_request": HeadSpec("media_request", MEDIA_REQUEST_CHOICES, "none", "Explicit media modality intent"),
     "turn_tone": HeadSpec("turn_tone", TURN_TONE_CHOICES, "neutral", "Speaker emotional tone"),
     "memory_recall_need": HeadSpec("memory_recall_need", MEMORY_RECALL_NEED_CHOICES, "light", "Memory recall depth"),
+    "temporal_recall_scope": HeadSpec(
+        "temporal_recall_scope",
+        TEMPORAL_RECALL_SCOPE_CHOICES,
+        "none",
+        "Temporal recall window scope",
+    ),
     "sticker_pref_signal": HeadSpec("sticker_pref_signal", STICKER_PREF_SIGNAL_CHOICES, "none", "Sticker preference signal"),
     "voice_lang": HeadSpec("voice_lang", VOICE_LANG_CHOICES, "auto", "Voice reply language hint"),
     "wake_urgency": HeadSpec("wake_urgency", WAKE_URGENCY_CHOICES, "normal", "Rest/sleep wake urgency"),
