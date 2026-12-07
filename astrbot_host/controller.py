@@ -934,6 +934,8 @@ class AstrBotStagingController:
 
     async def stop(self, *, grace_seconds: float = 0.5) -> Outcome[dict[str, Any]]:
         self._accepting = False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         async with self._lifecycle_lock:
             try:
                 async with self._control_lock:
@@ -1343,6 +1345,8 @@ class AstrBotStagingController:
 
     async def terminate(self) -> None:
         self._accepting = False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         try:
             await self.session_topology.close()
             result = await self.stop(grace_seconds=2.0)

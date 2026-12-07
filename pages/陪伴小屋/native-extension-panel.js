@@ -29,6 +29,25 @@ window.CompanionNativeExtensionPanel = (() => {
     return groups;
   }
   const sessions = new Map(), operations = new Map();
+  const EXTENSIONS_CACHE_TTL_MS = 2000;
+  let extensionsInflight = null, extensionsCache = null, extensionsCacheAt = 0;
+  function invalidateExtensionsCache() { extensionsCache = null; extensionsCacheAt = 0; }
+  function fetchExtensions({force = false} = {}) {
+    const now = Date.now();
+    if (!force && extensionsCache && (now - extensionsCacheAt) < EXTENSIONS_CACHE_TTL_MS) {
+      return Promise.resolve(extensionsCache);
+    }
+    if (!force && extensionsInflight) return extensionsInflight;
+    const promise = window.CompanionProduct.request("GET", "extensions").then(result => {
+      extensionsCache = result;
+      extensionsCacheAt = Date.now();
+      return result;
+    }).finally(() => {
+      if (extensionsInflight === promise) extensionsInflight = null;
+    });
+    extensionsInflight = promise;
+    return promise;
+  }
   /* 从外面跳到「现实触及」时，先把「本机语音与叫醒」展开再滚动过去；
      只用于一次性定位，不改变面板自己的展开状态。 */
   let audioFocusPending = false;
@@ -176,7 +195,7 @@ window.CompanionNativeExtensionPanel = (() => {
       this.root.removeEventListener("toggle", this.toggle, true);
       this.root.removeEventListener("submit", this.submit);
     }
-    async load() {
+    async load({force = false} = {}) {
       if (this.busy) return;
       this.managementState = null;
       clearTimeout(this.statusTimer); this.statusTimer = null; this.statusReads = 0;
@@ -184,7 +203,7 @@ window.CompanionNativeExtensionPanel = (() => {
       const title = this.onlyGroup === "mobile" ? "手机端连接" : names[this.name];
       this.root.innerHTML = `<div class="native-extension-empty" role="status"><span class="native-extension-loading"></span>正在读取${escape(title)}设置…</div>`;
       try {
-        const result = await window.CompanionProduct.request("GET", "extensions");
+        const result = await fetchExtensions({force});
         if (!this.current(ticket)) return;
         const record = result?.extensions?.[this.name];
         if (!validRecord(record)) throw {code:"native_settings_unavailable"};
@@ -543,7 +562,7 @@ window.CompanionNativeExtensionPanel = (() => {
       };
       feedback("正在读取…");
       try {
-        const result = await window.CompanionProduct.request("GET", "extensions");
+        const result = await fetchExtensions({force: true});
         if (!this.current(ticket)) return;
         const record = result?.extensions?.[this.name];
         if (!validRecord(record)) throw {code:"native_settings_unavailable"};
@@ -567,6 +586,7 @@ window.CompanionNativeExtensionPanel = (() => {
       }
     }
     receiveManagement(record) {
+      invalidateExtensionsCache();
       if (!validRecord(record)) return;
       const changed = JSON.stringify(this.record.settings) !== JSON.stringify(record.settings);
       let edits = {};
@@ -715,6 +735,7 @@ window.CompanionNativeExtensionPanel = (() => {
         const record = await window.CompanionProduct.request("POST", "extensions/configure", {
           extension_id:this.name, updates, revision:this.record.revision,
         }, {timeoutMs:60000});
+        invalidateExtensionsCache();
         if (!this.current(ticket)) return;
         if (!validRecord(record)) throw {code:"invalid_response"};
         this.record = record; this.draft = clone(record.settings); this.dirty = false;
@@ -741,6 +762,7 @@ window.CompanionNativeExtensionPanel = (() => {
       this.setBusy(true); this.notice(action === "pause" ? "正在暂停模块…" : "正在启用模块…");
       try {
         await product.manageExtension(this.name, action, revision, operations.get(signature));
+        invalidateExtensionsCache();
         operations.delete(signature);
         const result = await product.request("GET", "extensions");
         if (!this.current(ticket)) return;
@@ -768,7 +790,7 @@ window.CompanionNativeExtensionPanel = (() => {
     onClick(event) {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
-      if (button.hasAttribute("data-native-reload")) { this.load(); return; }
+      if (button.hasAttribute("data-native-reload")) { this.load({force: true}); return; }
       if (button.dataset.nativeGroup) { this.group = button.dataset.nativeGroup; this.filter(); return; }
       if (button.dataset.nativeLifecycleAction) { this.lifecycle(button.dataset.nativeLifecycleAction); return; }
       if (button.dataset.mobileTokenAction) { this.mobileToken(button.dataset.mobileTokenAction); return; }
@@ -822,10 +844,11 @@ window.CompanionNativeExtensionPanel = (() => {
         const result = await window.CompanionProduct.request("POST", "extensions/action", {
           extension_id:"reality", action:"mobile_pairing_token", payload:{rotate},
         }, {timeoutMs:60000});
+        invalidateExtensionsCache();
         const value = result?.result?.pairing_token;
         if (configured && !value) throw {code:"native_management_failed"};
         this.mobileTokenNotice = value ? {token:value, running:result?.result?.running === true} : null;
-        await this.load();
+        await this.load({force: true});
         if (!value) {
           const notice = this.root.querySelector("[data-mobile-token-result]");
           if (notice) notice.textContent = result?.result?.running
@@ -1029,7 +1052,7 @@ window.CompanionNativeExtensionPanel = (() => {
     pendingFieldFocus = {extensionId, fieldPath, onlyGroup: targetOnlyGroup};
     return true;
   }
-  return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField,
+  return {mount, unmount, prune, refreshStatus, syncRuntime, conditionMet, focusField, fetchExtensions, invalidateExtensionsCache,
     /* 打开「现实触及」设置时把「本机语音与叫醒」展开并滚到视线内。 */
     focusAudio: () => { audioFocusPending = true; }};
 })();

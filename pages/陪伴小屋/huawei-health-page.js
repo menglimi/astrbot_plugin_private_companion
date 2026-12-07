@@ -10,6 +10,7 @@ window.CompanionHuaweiHealthPage = (() => {
     NEED_CRED: "等待账号密码", NEED_TRUST: "等待信任选择", DONE: "登录成功", FAILED: "登录失败",
   };
   let root = null, status = null, perception = null, perceptionError = "", busy = false, notice = "", generation = 0, pollTimer = null, pollInFlight = false;
+  let cachedStatus = null;
   const draft = {
     account: "", password: "", cookieFields: {}, cookieJson: "", sms: "",
     autoTrust: true, preferAuto: false, visibleFallback: false,
@@ -54,9 +55,17 @@ window.CompanionHuaweiHealthPage = (() => {
     const path = product.role?.()?.perception_native_api;
     return path ? product.relative(path) : "";
   }
-  async function loadPerception(ticket) {
+  async function loadPerception(ticket, {force = false} = {}) {
     const path = perceptionApiPath();
     if (!path) return;
+    if (!force) {
+      const cached = window.CompanionNativePerceptionPage?.cachedStatus?.(path);
+      if (cached?.model?.settings) {
+        perception = cached;
+        perceptionError = "";
+        return;
+      }
+    }
     try {
       const next = await product.request("GET", path);
       if (active(ticket) && path === perceptionApiPath()) {
@@ -84,7 +93,7 @@ window.CompanionHuaweiHealthPage = (() => {
         changes,
       },
     }, {timeoutMs: 15000});
-    if (active(ticket) && path === perceptionApiPath()) await loadPerception(ticket);
+    if (active(ticket) && path === perceptionApiPath()) await loadPerception(ticket, {force: true});
     return true;
   }
   async function ensureHealthPerception(ticket) {
@@ -269,15 +278,28 @@ window.CompanionHuaweiHealthPage = (() => {
   }
   async function load() {
     const ticket = ++generation;
+    if (cachedStatus && !status) {
+      status = cachedStatus;
+      const path = perceptionApiPath();
+      const cachedPerception = path ? window.CompanionNativePerceptionPage?.cachedStatus?.(path) : null;
+      if (cachedPerception?.model?.settings) perception = cachedPerception;
+      render();
+    }
     try {
       const next = await call("GET", "status");
       if (!active(ticket)) return;
       status = next;
+      cachedStatus = next;
       await loadPerception(ticket);
       if (active(ticket)) render();
     } catch (failure) {
       if (!active(ticket)) return;
-      root.innerHTML = `<p class="memory-notice" role="status">${esc(failure.message)}</p><button class="button small" type="button" data-hw-action="status">重新读取</button>`;
+      if (!status) {
+        root.innerHTML = `<p class="memory-notice" role="status">${esc(failure.message)}</p><button class="button small" type="button" data-hw-action="status">重新读取</button>`;
+      } else {
+        notice = failure.message;
+        render();
+      }
     }
   }
   async function run(action, choice = "") {

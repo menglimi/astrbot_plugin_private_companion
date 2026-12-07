@@ -129,6 +129,8 @@ class StateWebAPI:
 
                 result = await asyncio.to_thread(execute_mutation)
                 self._status_cache = None
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

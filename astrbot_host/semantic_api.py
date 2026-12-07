@@ -27,6 +27,7 @@ from companion_v2.storage.semantic import COLLECTION_FILTERS
 from .group_settings import GroupTarget
 from .management_identity import dashboard_operator
 from .media import inspect_image
+from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
 
 PREFIX = "/astrbot_plugin_private_companion/semantic"
 FIELDS = ("name", "description", "visible_text", "tags", "emotions", "intents")
@@ -259,10 +260,67 @@ class SemanticWebAPI:
                                              if effective_reaction_owner is not None else {"totals": {}, "recent": []})
         return result
 
+    def summary_status(self, service, context, *, reaction_owner=None):
+        """Fast indexed-SQL overview summary without loading reaction blobs or thumbnails."""
+        result = service.status()
+        effective_reaction_owner = service.ensure_reaction_catalog(context) if context else reaction_owner
+        scope_kind = (context.scope.kind.value if context
+                      else "group" if effective_reaction_owner is not None else "global")
+        result.update(selection_ready=context is not None,
+                      reaction_ready=effective_reaction_owner is not None,
+                      scope_kind=scope_kind,
+                      settings_scope="installation", catalog={})
+        if effective_reaction_owner is not None or context is not None:
+            slang_owner = service.owner(context) if context is not None else None
+            with service.store.db() as db:
+                for kind, owner in (("reaction", effective_reaction_owner), ("slang", slang_owner)):
+                    if owner is None:
+                        continue
+                    counts = {str(r[0]): r[1] for r in db.execute(
+                        "SELECT enabled, COUNT(*) FROM items WHERE owner=? AND kind=? GROUP BY enabled",
+                        (owner, kind),
+                    )}
+                    embedded = db.execute(
+                        """SELECT COUNT(*) FROM vectors v JOIN items i
+                           ON i.owner=v.owner AND i.kind=v.kind AND i.id=v.id
+                           WHERE v.owner=? AND v.kind=? AND v.model=?
+                           AND v.revision=i.revision AND i.enabled=1""",
+                        (owner, kind, result["model_binding"]),
+                    ).fetchone()[0]
+                    result["catalog"][kind] = {
+                        "enabled": counts.get("1", 0),
+                        "disabled": counts.get("0", 0),
+                        "total": sum(counts.values()),
+                        "embedded": embedded,
+                    }
+                    if kind == "reaction":
+                        stats = db.execute(
+                            """SELECT
+                                 COALESCE(SUM(CASE WHEN json_extract(payload, '$.analysis')='pending' THEN 1 ELSE 0 END), 0),
+                                 COALESCE(SUM(CASE WHEN json_extract(payload, '$.analysis') IN ('analyzed','auto_reviewed','manual','legacy_imported') THEN 1 ELSE 0 END), 0),
+                                 COALESCE(SUM(CASE WHEN json_extract(payload, '$.collection_state')='awaiting_confirmation' AND enabled=0 THEN 1 ELSE 0 END), 0)
+                               FROM items WHERE owner=? AND kind='reaction'""",
+                            (owner,),
+                        ).fetchone()
+                        result["catalog"][kind]["pending"] = stats[0]
+                        result["catalog"][kind]["recognized"] = stats[1]
+                        result["catalog"][kind]["awaiting_confirmation"] = stats[2]
+                        result["catalog"][kind]["manually_disabled"] = max(0, counts.get("0", 0) - stats[2])
+        return result
+
     def _get_sync(self, query_map, username):
         selection = {key: query_map[key] for key in ("target_id", "role_id", "session_id", "global") if key in query_map}
+        summary_only = query_map.get("summary") in ("1", "true")
         service, context = self.resolve(selection, username=username)
         reaction_owner = self.role_reaction_owner(selection, service, context)
+        if summary_only:
+            cache_key = (reaction_owner or "", context.key if context is not None else "global")
+            hit, cached = cache_get(self.controller, "semantic", cache_key)
+            if hit:
+                return cached
+            result = self.summary_status(service, context, reaction_owner=reaction_owner)
+            cache_set(self.controller, "semantic", cache_key, result)
+            return result
         result = self.status(service, context, reaction_owner=reaction_owner)
         if context is not None and hasattr(self.controller.settings, "all_targets"):
             # Global settings requests intentionally carry no target/role.
@@ -314,7 +372,7 @@ class SemanticWebAPI:
         try:
             username = request.username
             query = request.query
-            if set(query.keys()) - {"target_id", "role_id", "session_id", "kind", "after", "id", "global", "collection_filter"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
+            if set(query.keys()) - {"target_id", "role_id", "session_id", "kind", "after", "id", "global", "collection_filter", "summary"} or any(len(query.getlist(k)) != 1 for k in query.keys()):
                 raise ValueError("unexpected or duplicate fields")
             query_map = {key: query[key] for key in query.keys()}
             result = await asyncio.to_thread(self._get_sync, query_map, username)
@@ -849,6 +907,7 @@ class SemanticWebAPI:
             if action == "configure":
                 result = await service.configure(data["changes"], data["revision"])
                 await asyncio.to_thread(self.recheck, selection, service, context, username=username)
+                invalidate_perception_cache(self.controller, "semantic")
                 return self.response({"settings": result})
             if action == "reset_collection_failures":
                 def _reset_sync():
@@ -857,6 +916,7 @@ class SemanticWebAPI:
                                  username=username)
                     return service.reset_collection_failures(reaction_owner)
                 result = await asyncio.to_thread(_reset_sync)
+                invalidate_perception_cache(self.controller, "semantic")
                 return self.response(result)
             is_reaction_action = (action in ("import", "analyze", "confirm_reaction", "reject_reaction",
                                              "batch_confirm_reactions", "batch_reject_reactions",
@@ -937,6 +997,8 @@ class SemanticWebAPI:
                 await asyncio.to_thread(self._clear_reindex_sync, service, context)
                 service.schedule_memory(context)
                 result = {"state": "scheduled", "note": "catalog rebuilds on search; private memory fills in background"}
+            if action != "search":
+                invalidate_perception_cache(self.controller, "semantic")
             return self.response(result)
         except (TaskError, ValueError, TypeError, KeyError, UnicodeError, RecursionError) as error:
             return self.error(error)

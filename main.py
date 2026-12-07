@@ -4579,6 +4579,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             await _run_cleanup("设置测试任务", setup_api.aclose)
 
         try:
+            from .astrbot_host.native_perception_api import NativePerceptionWebAPI
+            await NativePerceptionWebAPI.acancel_prewarm(self.staging)
+        except Exception as error:
+            logger.warning("[CompanionV2] 感知预热任务停机清理失败 error_type=%s", type(error).__name__)
+        try:
             try:
                 async def _flush_laya_ledger() -> None:
                     from companion_v2.decision.service import shutdown_laya_ledger_writer_async
