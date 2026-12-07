@@ -488,7 +488,7 @@ window.CompanionConfigEditors = (() => {
     },
     busy_gate: {
       title: "忙碌时的回复与联系",
-      note: "识别到角色正忙时，私聊回复会短暂顺延，普通主动联系会暂停到忙碌结束并经过缓冲；紧急关键词不等待。",
+      note: "管理忙碌时的私聊回复与主动联系。群聊静默可在下方单独设置。",
       labels: {
         busy_reply_gate_enabled: "启用忙碌处理",
         busy_reply_min_delay_seconds: "私聊回复最短顺延（秒）",
@@ -1090,7 +1090,7 @@ window.CompanionConfigEditors = (() => {
         dream_mixed_themes_enabled: "允许梦境题材轻微混搭，仍要求叙述自然连贯。",
         dream_intimate_theme_enabled: "允许暧昧或亲密的梦境题材；仍是梦的记法，不构成现实事件。",
         dream_afterglow_mode: "决定醒后余韵写得多明显；自动按上下文决定。",
-        enable_rest_reply_simulation: "关闭时休息时段不额外判定，按正常流程回复。",
+        enable_rest_reply_simulation: "仅作用于私聊窗口；关闭时休息时段不额外判定，按正常流程回复。",
         rest_reply_mode: "概率判定按下面的百分比放行；模型判定按边界分与模型分决定。",
         rest_reply_llm_threshold: "评分达到该值就直接叫醒：100 是「快醒/起床/救命」这类明确请求，72 是「在吗/睡了吗/想你」。阈值越低越容易被叫醒；设为 0 关闭这条捷径，概率判定只按百分比放行，模型判定只看模型分。",
         rest_reply_active_windows: "形如 23:00-08:30,12:20-13:40；结束时间早于开始时间视为跨零点。留空表示全天生效。",
@@ -1127,7 +1127,7 @@ window.CompanionConfigEditors = (() => {
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
          fields: ["diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
                   "dream_intimate_theme_enabled", "dream_afterglow_mode"]},
-        {id: "rest", title: "休息时段回复判定", help: "关闭总闸时，下面各项都不起作用，休息时段按正常流程回复。",
+        {id: "rest", title: "私聊休息时段回复判定（仅作用于私聊）", help: "仅作用于私聊窗口：关闭总闸时，下面各项都不起作用，按正常流程回复；如需角色睡着后静默群聊，请使用上方「群聊睡眠静默」。",
          fields: ["enable_rest_reply_simulation", "rest_reply_mode", "rest_reply_probability",
                   "rest_reply_llm_threshold", "rest_reply_active_windows",
                   "rest_reply_awake_grace_minutes"]},
@@ -1345,6 +1345,8 @@ window.CompanionConfigEditors = (() => {
         enable_group_behavior_imitation: "允许自然参与互动",
         enable_group_behavior_feedback: "学习互动对象的反馈",
         group_behavior_guidance: "互动偏好与边界",
+        sleep_mute_group_enabled: "进入睡眠时自动静默群聊",
+        sleep_mute_group_allow_wake: "睡眠静默期间允许破冰",
       },
       helps: {
         enable_group_social_context: "关闭时下面五项氛围参考都不起作用，角色只按对话本身理解群聊。",
@@ -1374,6 +1376,28 @@ window.CompanionConfigEditors = (() => {
         enable_group_behavior_learning: "允许从本群已认证成员的真实发言中学习或修订互动习惯笔记；只做记录与整理，不会直接对外发送消息。",
         enable_group_behavior_imitation: "允许在群聊真实回复中选择已学互动习惯与群内认证对象自然参与互动；只辅助本轮表达，不单独发起发言。",
         enable_group_behavior_feedback: "依据群成员在实际发送后的真实回应评估互动效果，用于修正后续互动习惯；没有回应不会记作欢迎。",
+        sleep_mute_group_enabled: "角色入睡时暂停群聊回复、复读和回应戳一戳，醒来后自动恢复。",
+        sleep_mute_group_allow_wake: "选「完全屏蔽」连 @ 也不回；选「仅允许 @ 我」时有人专门 @ 才回；选「仅 @ 我 且紧急」时只有被 @ 且说急事或救命才唤醒。",
+      },
+      choices: {
+        sleep_mute_group_allow_wake: {
+          none: "完全屏蔽（连 @ 也不回）",
+          mention: "仅允许 @ 我 破冰",
+          urgent_mention: "仅允许 @ 我 且紧急唤醒",
+        },
+      },
+      visibility: {
+        sleep_mute_group_allow_wake: {sleep_mute_group_enabled: true},
+      },
+      searchAliases: {
+        sleep_mute_group_enabled: [
+          "群聊睡眠静默", "睡眠静默群聊", "睡眠一键静默群聊", "睡着屏蔽群聊",
+          "睡眠屏蔽群消息", "睡着不回群", "闭麦静听", "sleep_mute_group_enabled",
+        ],
+        sleep_mute_group_allow_wake: [
+          "群聊睡眠静默", "睡眠静默破冰", "睡着允许@", "睡着紧急唤醒",
+          "sleep_mute_group_allow_wake",
+        ],
       },
       order: ["mention_force_reply_enabled", "enable_group_topic_threads", "group_topic_thread_max",
               "enable_group_social_context", "enable_group_mood_detection",
@@ -1388,7 +1412,8 @@ window.CompanionConfigEditors = (() => {
               "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
               "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds",
               "group_context_max_age_hours", "enable_group_behavior_learning", "enable_group_behavior_imitation",
-              "enable_group_behavior_feedback", "group_behavior_guidance"],
+              "enable_group_behavior_feedback", "group_behavior_guidance",
+              "sleep_mute_group_enabled", "sleep_mute_group_allow_wake"],
       /* 三条链各自独立：氛围参考有一层总闸，插话与跟读各有自己的总闸与预算。
          不分组的话，关掉总闸后调下面的数字会毫无反应，看着像坏了。 */
       sections: [
@@ -1417,6 +1442,8 @@ window.CompanionConfigEditors = (() => {
                   "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds"]},
         {id: "history", title: "群聊上下文", help: "按消息到达或回复送达时间过滤历史；不改变当前消息准入。",
          fields: ["group_context_max_age_hours"]},
+        {id: "sleep_mute", title: "群聊睡眠静默", help: "入睡后暂停群聊互动，醒来后自动恢复。可为单个群聊单独设置。",
+         fields: ["sleep_mute_group_enabled", "sleep_mute_group_allow_wake"]},
       ],
     },
     /* 主动联系全局默认，也是最长的一个分区（174 项 / 24 段）。
@@ -2000,16 +2027,81 @@ window.CompanionConfigEditors = (() => {
     return null;
   }
 
+  function sleepMuteBannerMarkup(enabled, autoSleepEnabled) {
+    if (enabled !== true) return "";
+    if (autoSleepEnabled === true) {
+      return '<div class="wb-sleep-mute-banner is-linked" role="status" data-sleep-mute-status="linked">'
+        + '<span>已关联角色的自动睡眠状态。</span></div>';
+    }
+    if (autoSleepEnabled !== false) return "";
+    return '<div class="wb-sleep-mute-banner is-warn" role="status" data-sleep-mute-status="auto-sleep-off">'
+      + '<span>当前角色的自动入睡已关闭。配置了本群休息时段时，系统会按该时段静默。可前往日记与生活开启自动入睡。</span>'
+      + '<button type="button" class="wb-sleep-mute-jump" data-go="life" data-life-target="diary" data-sleep-schedule-jump>前往睡眠作息 ›</button></div>';
+  }
+
+  function focusSleepMuteCard(scopeRoot) {
+    if (typeof document === "undefined") return false;
+    const container = scopeRoot || document;
+    const card = container.querySelector?.('[data-config-host="group_participation"] [data-wb-card="group_participation"]')
+      || document.querySelector?.('[data-config-host="group_participation"] [data-wb-group="sleep_mute"]')?.closest?.("[data-wb-card]")
+      || document.querySelector?.('[data-wb-group="sleep_mute"]')?.closest?.("[data-wb-card]");
+    if (!card) return false;
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    card.scrollIntoView?.({behavior: reduced ? "auto" : "smooth", block: "center"});
+    card.classList?.remove?.("is-sleep-mute-pulse");
+    void card.offsetWidth;
+    card.classList?.add?.("is-sleep-mute-pulse");
+    const timer = setTimeout(() => card.classList?.remove?.("is-sleep-mute-pulse"), 1500);
+    timer?.unref?.();
+    const control = card.querySelector?.('[data-wb-field="sleep_mute_group_enabled"]');
+    control?.focus?.({preventScroll: true});
+    return true;
+  }
+
+  function dependencyOf(fieldName) {
+    for (const definition of Object.values(spec)) {
+      const rule = definition.visibility?.[fieldName];
+      if (!rule || typeof rule !== "object") continue;
+      const conditions = Object.entries(rule).map(([parentField, expected]) => ({
+        field: parentField,
+        label: definition.labels?.[parentField] || parentField,
+        expected,
+        expectedLabel: expected === true ? "开启"
+          : expected === false ? "关闭"
+            : definition.choices?.[parentField]?.[expected] || String(expected),
+      }));
+      if (conditions.length) {
+        return {field: fieldName, label: definition.labels?.[fieldName] || fieldName, conditions};
+      }
+    }
+    return null;
+  }
+
   /* 一个挂载点承载多个分区；每个分区各持一个工作台实例，
      草稿互不共享，与后端「每分区独立 edit_token」的生效范围保持一致。 */
   function create(kinds, rootProvider, views = {}, endpointOverride = "") {
     const product = window.CompanionProduct;
     const names = (kinds || []).filter(kind => Object.hasOwn(spec, kind));
-    const unavailableKinds = new Set(names.filter(kind => endpointOverride !== SETUP_ENDPOINT
-      && groupOnlyUnavailable(product, kind, endpointOverride)));
+    const kindEndpointOverride = kind => (typeof views?.[kind]?.endpoint === "string" && views[kind].endpoint
+      ? views[kind].endpoint : endpointOverride);
+    const unavailableKinds = new Set(names.filter(kind => {
+      const ov = kindEndpointOverride(kind);
+      return ov !== SETUP_ENDPOINT && groupOnlyUnavailable(product, kind, ov);
+    }));
+    const sharedNames = names.filter(kind => !unavailableKinds.has(kind) && !views?.[kind]?.endpoint);
+    const endpoint = sharedNames.length ? endpointFor(product, endpointOverride, sharedNames) : "";
+    const resolvedEndpoints = new Map();
+    for (const kind of names) {
+      if (unavailableKinds.has(kind)) {
+        resolvedEndpoints.set(kind, endpoint || endpointOverride || "");
+      } else if (views?.[kind]?.endpoint) {
+        resolvedEndpoints.set(kind, endpointFor(product, views[kind].endpoint, [kind]) || "");
+      } else {
+        resolvedEndpoints.set(kind, endpoint || "");
+      }
+    }
     const availableNames = names.filter(kind => !unavailableKinds.has(kind));
-    const endpoint = endpointFor(product, endpointOverride, availableNames);
-    if (!names.length || (!endpoint && availableNames.length)) return null;
+    if (!names.length || (availableNames.length && availableNames.every(kind => !resolvedEndpoints.get(kind)))) return null;
     if (!window.CompanionWorkbench?.create) return null;
     let rolePeople = [];
     /* One page often owns several configuration groups.  The backend accepts a
@@ -2017,12 +2109,13 @@ window.CompanionConfigEditors = (() => {
        workbench its slice instead of making one request per section.  The
        shared promise is lazy: the first mounted editor starts it, all later
        editors reuse the same response. */
-    const canBatchRead = availableNames.length > 1 && typeof product?.request === "function" && availableNames.every(kind =>
-      !spec[kind]?.query && !views?.[kind]?.query);
+    const batchableNames = sharedNames.filter(kind => resolvedEndpoints.get(kind) === endpoint
+      && !spec[kind]?.query && !views?.[kind]?.query);
+    const canBatchRead = batchableNames.length > 1 && Boolean(endpoint) && typeof product?.request === "function";
     let batchRead = null;
     let batchPrimed = false;
     if (canBatchRead) {
-      const sectionNames = availableNames.join(",");
+      const sectionNames = batchableNames.join(",");
       const configBus = endpoint === PREFIX + "config";
       batchRead = () => {
         if (!batchRead.promise) {
@@ -2076,13 +2169,15 @@ window.CompanionConfigEditors = (() => {
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
-        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
+        for (const key of ["title", "note", "scopeNote", "scopeBadge", "restrictionAction", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
+        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields", "visibility", "fieldNotes"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
+      const kindEndpoint = resolvedEndpoints.get(kind) || endpoint;
+      const inBatch = batchRead && batchableNames.includes(kind);
       return window.CompanionWorkbench.create({
       group: kind,
       /* 配置总线复用一条 /config/configure 路由，必须在写请求中带分区名；
@@ -2101,6 +2196,7 @@ window.CompanionConfigEditors = (() => {
       order: current.order,
       /* 补充范围说明；本次保存层由内核按后端字段合同展示。 */
       scopeNote: current.scopeNote || "",
+      scopeBadge: current.scopeBadge || "",
       /* 段落声明同样必须转交：漏传时内核退回单段渲染，分组与依赖说明
          会被静默丢掉——看起来一切正常，只是少了几段。 */
       sections: current.sections || null,
@@ -2120,6 +2216,8 @@ window.CompanionConfigEditors = (() => {
       /* time 控件（值仍是字符串）与跨字段校验同样要转交内核。 */
       inputs: current.inputs || {},
       catalogs: current.catalogs || {},
+      fieldNotes: current.fieldNotes || {},
+      visibility: current.visibility || {},
       rows: current.rows || {},
       /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],
@@ -2127,12 +2225,13 @@ window.CompanionConfigEditors = (() => {
       chipOptions: current.chipOptions || {},
       audit: current.audit || null,
       onStatus: current.onStatus || null,
-      endpoint,
-      scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
+      endpoint: kindEndpoint,
+      scopeKey: kindEndpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
       unavailable: unavailableKinds.has(kind)
         ? "当前角色只有群聊入口，此设置尚无角色默认接口。请在「账号与会话」配置该角色的私聊入口后使用。" : "",
+      restrictionAction: current.restrictionAction || null,
       statusRestriction: status => {
-        if (endpoint === SETUP_ENDPOINT) return "";
+        if (kindEndpoint === SETUP_ENDPOINT) return "";
         if (typeof product?.selection !== "function") return "";
         const fields = status?.fields || {};
         const fieldNames = Object.keys(fields);
@@ -2145,12 +2244,12 @@ window.CompanionConfigEditors = (() => {
         if (!needsWindow) return "";
         const selected = product.selection();
         if (!selected?.target_id) return "configuration_window_selection_required";
-        const boundTarget = endpoint?.match(/\/targets\/([^/]+)\/roles\//)?.[1];
+        const boundTarget = kindEndpoint?.match(/\/targets\/([^/]+)\/roles\//)?.[1];
         return boundTarget && boundTarget !== selected.target_id ? "configuration_window_selection_mismatch" : "";
       },
       /* Multi-section pages share one batched response; a single-section page
          keeps the normal direct read. */
-      prefetch: batchRead && !unavailableKinds.has(kind) ? async () => {
+      prefetch: inBatch && !unavailableKinds.has(kind) ? async () => {
         const payload = await batchRead();
         if (!payload.sections[kind]) throw new Error("batch configuration section is missing");
         return {sections: {[kind]: payload.sections[kind]}};
@@ -2158,7 +2257,7 @@ window.CompanionConfigEditors = (() => {
       /* 每分区各读一次：后端按 sections 过滤，避免一个分区解析失败牵连另一个。 */
       query: Object.hasOwn(current, "query") ? current.query : {sections: kind},
       savePath: current.savePath || "/configure",
-      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (endpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
+      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (kindEndpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
       resetKey: current.resetKey || null,
       mount: () => {
         const root = rootProvider();
@@ -2214,10 +2313,19 @@ window.CompanionConfigEditors = (() => {
            conflict) keep the normal per-section refresh path. */
         if (batchRead && !batchPrimed && !kind) {
           batchPrimed = true;
-          return batchRead().catch(() => null);
+          const nonBatched = instances.filter(instance => !batchableNames.includes(instance.group));
+          return Promise.all([
+            batchRead().catch(() => null),
+            ...nonBatched.map(instance => instance.refresh()),
+          ]);
         }
         return Promise.all(instances.filter(instance => !kind || instance.group === kind)
           .map(instance => instance.refresh()));
+      },
+      refreshFieldNotes(kind) {
+        for (const instance of instances) {
+          if (!kind || instance.group === kind) instance.refreshFieldNotes?.();
+        }
       },
       selectSection(id) { for (const instance of instances) instance.selectSection(id); },
       setVisibleGroups(ids, preferredId, options) {
@@ -2263,7 +2371,7 @@ window.CompanionConfigEditors = (() => {
     });
   }
 
-  return {create, spec, searchEntries, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
+  return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
 
 

@@ -16,12 +16,12 @@ Covers all 8 core scenarios:
    overrides installation).
 7. Private chat deferral and private pokes are completely unaffected.
 8. Smooth fallback to static rest windows when sleep_enabled=False and
-   enable_rest_reply_simulation=True (configured on either the group window or
-   the role's private window).
+   enable_rest_reply_simulation=True for the group window.
 """
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from types import SimpleNamespace as NS
 import unittest
@@ -413,7 +413,7 @@ class GroupSleepMuteTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self._start_role_sleep(minutes=30, request="nap-urgent")
 
         # Ordinary @bot (score 0) and soft wake @bot (score 72) are blocked.
-        for text in ("今天吃什么", "睡了吗"):
+        for text in ("今天吃什么", "睡了吗", "晚安"):
             res = (await self.controller.group_reply_candidate(self._group_event(text, mention="100"))).unwrap()
             self.assertFalse(res["admitted"], text)
             self.assertEqual(res["reason"], "role_sleeping_group_muted")
@@ -461,6 +461,45 @@ class GroupSleepMuteTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     # Scenario 6: True 3-layer inheritance (installation ON + single group OFF)
     # ------------------------------------------------------------------
+    async def test_urgent_mention_keeps_its_owner_through_group_debounce(self):
+        from companion_v2.conversation.group_debounce_settings import GroupDebounceSettings
+
+        self._set_group_participation(
+            self.group_a_context,
+            sleep_mute_group_enabled=True,
+            sleep_mute_group_allow_wake="urgent_mention",
+        )
+        self._start_role_sleep(minutes=30, request="nap-urgent-debounce")
+        urgent = self._group_event("快醒出急事了", sender="201", mention="100")
+        followup = self._group_event("晚安，明天有课吗？", sender="202", mention="100")
+        manager = self.plugin._group_debounce_manager()
+        enqueued = asyncio.Queue()
+        reserve = manager.reserve_group
+
+        def track_reservation(*args, **kwargs):
+            reservation = reserve(*args, **kwargs)
+            enqueued.put_nowait(reservation)
+            return reservation
+
+        with (
+            patch.object(self.controller, "group_debounce_settings_for_event",
+                         return_value=GroupDebounceSettings.from_preset("group_burst")),
+            patch.object(manager, "reserve_group", side_effect=track_reservation),
+            patch.object(self.controller, "group_reply_candidate",
+                         wraps=self.controller.group_reply_candidate) as candidate,
+        ):
+            first = asyncio.create_task(self.plugin.receive_companion_message(urgent))
+            initial = await asyncio.wait_for(enqueued.get(), timeout=2)
+            second = asyncio.create_task(self.plugin.receive_companion_message(followup))
+            coalesced = await asyncio.wait_for(enqueued.get(), timeout=2)
+            self.assertIs(coalesced.pending, initial.pending)
+            self.assertIs(coalesced.pending.owner, urgent)
+            manager.flush(initial.key)
+            await asyncio.gather(first, second)
+        candidate.assert_awaited_once()
+        self.assertIs(candidate.await_args.args[0], urgent)
+        self.assertIsNotNone(urgent.get_extra(CORE_REPLY_CONTEXT_EXTRA))
+
     async def test_06_three_layer_inheritance_installation_on_and_whitelist_group_off(self):
         install_target = ConfigTarget(self.app.runtime.installation_id, ConfigLayer.INSTALLATION)
         self._set_participation(
@@ -553,16 +592,26 @@ class GroupSleepMuteTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
             sleep_mute_group_enabled=True,
             sleep_mute_group_allow_wake="none",
         )
-        # (a) Configure rest window on the role's PRIVATE window (sleep_enabled=False).
+        # A private window's own schedule has no authority in a group.
         self._set_life(
             self.private_context,
             sleep_enabled=False,
             enable_rest_reply_simulation=True,
             rest_reply_active_windows="07:00-09:00",
         )
-        # Inside 07:00-09:00 Asia/Shanghai -> smoothly muted via fallback rest_window!
-        in_window = (await self.controller.group_reply_candidate(
+        private_only = (await self.controller.group_reply_candidate(
             self._group_event("早上八点群消息", mention="100")
+        )).unwrap()
+        self.assertTrue(private_only["admitted"])
+
+        self._set_life(
+            self.group_a_context,
+            enable_rest_reply_simulation=True,
+            rest_reply_active_windows="07:00-09:00",
+        )
+
+        in_window = (await self.controller.group_reply_candidate(
+            self._group_event("本群休息时段内的消息", mention="100")
         )).unwrap()
         self.assertFalse(in_window["admitted"])
         self.assertEqual(in_window["reason"], "role_sleeping_group_muted")

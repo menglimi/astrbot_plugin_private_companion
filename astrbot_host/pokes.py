@@ -376,6 +376,16 @@ def _spawn_context_stream(controller, route, context, instruction, event_key, ha
         task.add_done_callback(applications.discard)
 
 
+def _group_poke_sleep_mute(runtime, context, now):
+    from companion_v2.conversation.participation import group_participation_settings
+    from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
+
+    settings = group_participation_settings(runtime, context)
+    return group_sleep_mute_decision(runtime, context, now=now,
+                                     mute_enabled=settings["sleep_mute_group_enabled"],
+                                     allow_wake=settings["sleep_mute_group_allow_wake"])
+
+
 async def _poke_context_stream(controller, route, context, instruction, event_key, happened_at,
                                delay, poker_label, group_key=None, pending=None):
     try:
@@ -395,18 +405,7 @@ async def _poke_context_stream(controller, route, context, instruction, event_ke
             observed_at = datetime.fromtimestamp(happened_at, timezone.utc)
             now = controller.now()
             if route.kind is ScopeKind.GROUP:
-                from companion_v2.conversation.participation import group_participation_settings
-                from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
-                group_values = group_participation_settings(controller.session.runtime, context)
-                sleep_mute = group_sleep_mute_decision(
-                    controller.session.runtime,
-                    context,
-                    now=now,
-                    mute_enabled=group_values["sleep_mute_group_enabled"],
-                    allow_wake=group_values["sleep_mute_group_allow_wake"],
-                    mentioned=False,
-                    text="",
-                )
+                sleep_mute = await asyncio.to_thread(_group_poke_sleep_mute, controller.session.runtime, context, now)
                 if sleep_mute["muted"]:
                     logger.info(
                         "[CompanionV2][poke-context] 角色睡眠中，群戳一戳流B静默跳过 group=%s source=%s",
@@ -988,21 +987,7 @@ async def receive_poke(controller, event):
             poker_label = _poker_identity(route, event)
             recent_poke_count = _track_recent_poke_count(application, route, now, record=True)
             if route.kind is ScopeKind.GROUP:
-                from companion_v2.conversation.participation import group_participation_settings
-                from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
-                group_values = await asyncio.to_thread(
-                    group_participation_settings, controller.session.runtime, context,
-                )
-                sleep_mute = await asyncio.to_thread(
-                    group_sleep_mute_decision,
-                    controller.session.runtime,
-                    context,
-                    now=now,
-                    mute_enabled=group_values["sleep_mute_group_enabled"],
-                    allow_wake=group_values["sleep_mute_group_allow_wake"],
-                    mentioned=False,
-                    text="",
-                )
+                sleep_mute = await asyncio.to_thread(_group_poke_sleep_mute, controller.session.runtime, context, now)
                 if sleep_mute["muted"]:
                     logger.info(
                         "[CompanionV2] 角色睡眠中，群戳一戳静默记录不回应 group=%s sender=%s source=%s",
