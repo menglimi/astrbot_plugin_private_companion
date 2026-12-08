@@ -37,6 +37,7 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
 from companion_v2.role_work.state.maintenance import KIND as STATE_KIND
 from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE_REVIEW_MAX_MINUTES
+from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_consolidation import (
@@ -123,6 +124,21 @@ def clear_core_reply_tool_caches() -> None:
     try:
         from .image_access import clear_image_access_cache
         clear_image_access_cache()
+    except Exception:
+        pass
+    try:
+        from .game_access import clear_game_access_cache
+        clear_game_access_cache()
+    except Exception:
+        pass
+    try:
+        from companion_v2.conversation.content.provisioning import clear_content_access_cache
+        clear_content_access_cache()
+    except Exception:
+        pass
+    try:
+        from .model_route_material import clear_image_configuration_cache
+        clear_image_configuration_cache()
     except Exception:
         pass
 
@@ -653,8 +669,8 @@ class CoreReplyToolSession:
 
     def _manifest_cache_key(self, *, include_gated_games: bool):
         runtime = getattr(self.application, "runtime", None)
-        write_epoch = getattr(runtime, "_write_epoch", None)
-        if type(write_epoch) is not int:
+        epoch_token = capability_config_epoch_token(runtime)
+        if epoch_token is None:
             return None
         app = self.application
         context = self.context
@@ -709,7 +725,7 @@ class CoreReplyToolSession:
             phone_available,
         )
         return (
-            write_epoch,
+            epoch_token,
             id(app),
             id(tools),
             role_id,
@@ -1681,15 +1697,25 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     if precomputed_image_tools is not _UNSET:
         offered, image_values = precomputed_image_tools
     elif media_enabled:
-        if provision_image_access:
-            # Consent is scoped to the exact AstrBot conversation. A new conversation id
-            # (persona switch, restart, new private session) makes every retained image
-            # capability invisible until it is provisioned for this scope again, so do it
-            # here, on the real event context, before the catalogue is filtered.
-            from .image_access import ensure_image_access
-            ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
-        base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
-        offered, image_values = core_image_tools(session, base_catalog)
+        from .image_access import ensure_image_access, is_chat_image_effectively_enabled
+        chat_image_on = is_chat_image_effectively_enabled(
+            application.runtime,
+            session.context,
+            native_tool_port=getattr(application, "native_tool_port", None),
+        )
+        if not chat_image_on:
+            base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+            offered = tuple(item for item in base_catalog if item.spec.action not in IMAGE_ACTIONS)
+            image_values = None
+        else:
+            if provision_image_access:
+                # Consent is scoped to the exact AstrBot conversation. A new conversation id
+                # (persona switch, restart, new private session) makes every retained image
+                # capability invisible until it is provisioned for this scope again, so do it
+                # here, on the real event context, before the catalogue is filtered.
+                ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
+            base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+            offered, image_values = core_image_tools(session, base_catalog)
     else:
         offered = precomputed_catalog if precomputed_catalog is not None else session.catalog()
         image_values = None
@@ -1798,21 +1824,28 @@ async def inject_core_reply_tools_async(event, req, *, application):
             ensure_content_access(application.runtime, session.context, observed_at=now)
             from .game_access import ensure_game_access
             ensure_game_access(application.runtime, session.context, observed_at=now)
-        if media_enabled and not (
+        from .image_access import ensure_image_access, is_chat_image_effectively_enabled
+        chat_image_on = media_enabled and is_chat_image_effectively_enabled(
+            application.runtime,
+            session.context,
+            native_tool_port=getattr(application, "native_tool_port", None),
+        )
+        if chat_image_on and not (
             isinstance(session.prepared, Mapping) and session.prepared.get("_prewarm_image_access_warmed") is True
         ):
-            from .image_access import ensure_image_access
             ensure_image_access(application.runtime, session.context, observed_at=now)
         base_catalog = session.catalog()
         from .core_reply_image_prompt import (
             core_image_tools,
             prefetch_core_image_reference_material,
         )
-        if media_enabled:
+        if chat_image_on:
             offered, image_values = core_image_tools(session, base_catalog)
+            image_ref_material = prefetch_core_image_reference_material(session, offered, image_values)
         else:
-            offered, image_values = base_catalog, None
-        image_ref_material = prefetch_core_image_reference_material(session, offered, image_values)
+            offered = tuple(item for item in base_catalog if item.spec.action not in IMAGE_ACTIONS) if media_enabled else base_catalog
+            image_values = None
+            image_ref_material = None
         semantic = getattr(application.tools, "semantic", None)
         reaction_inputs = _UNSET
         if semantic is not None and (

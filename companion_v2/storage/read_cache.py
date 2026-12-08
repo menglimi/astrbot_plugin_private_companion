@@ -182,3 +182,69 @@ def cached_read(runtime, key: object, tables: frozenset[str], loader: Callable[[
     if not isinstance(cache, RevisionReadCache):
         return loader()
     return cache.get_or_load(key, tables, loader)
+
+
+# Main-DB tables affecting tool catalogs, capability admission, and access tiers.
+# Deliberately excludes high-frequency ``runtime_metadata`` so routine heartbeats,
+# debounce bookkeeping, and group observation writes never bust steady-state caches.
+CAPABILITY_AND_IDENTITY_TABLES: frozenset[str] = frozenset({
+    "capability_descriptors",
+    "capability_installations",
+    "capability_role_selections",
+    "capability_authorizations",
+    "capability_settings",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "conversation_routes",
+})
+
+# Configuration-store tables governing role/window switches (calendar, image,
+# relay, reminder voice, group sensitive tools). Tracked on ``runtime.configuration_store``
+# because settings live in a separate SQLite database from the main runtime.
+CONFIGURATION_STORE_TABLES: frozenset[str] = frozenset({
+    "configuration_values",
+    "configuration_targets",
+})
+
+
+def capability_config_epoch_token(runtime) -> tuple[object, ...] | None:
+    """Return a dual-DB consistency token covering capability/identity and config tables.
+
+    Uses ``RevisionReadCache.epoch_token`` on both the main runtime and its
+    attached ``configuration_store`` so setting changes in the dedicated
+    configuration DB immediately invalidate tool-catalog and access caches while
+    high-frequency main-DB writes (observations, inbox, ``runtime_metadata``)
+    preserve steady-state cache hits.  Returns ``None`` inside active write
+    transactions or lagged WAL snapshots (fail-open).
+    """
+    if runtime is None:
+        return None
+    read_cache = getattr(runtime, "_read_cache", None)
+    epoch_fn = getattr(read_cache, "epoch_token", None)
+    if callable(epoch_fn):
+        main_token = epoch_fn(CAPABILITY_AND_IDENTITY_TABLES)
+        if main_token is None:
+            return None
+        config_store = getattr(runtime, "configuration_store", None)
+        if config_store is None:
+            config_store = getattr(runtime, "_configuration_store", None)
+        cfg_cache = getattr(config_store, "_read_cache", None) if config_store is not None else None
+        cfg_epoch_fn = getattr(cfg_cache, "epoch_token", None)
+        if callable(cfg_epoch_fn):
+            cfg_token = cfg_epoch_fn(CONFIGURATION_STORE_TABLES)
+            if cfg_token is None:
+                return None
+        else:
+            cfg_token = ()
+        return ("rev", main_token, cfg_token)
+    # Fallback strictly for lightweight unit-test stubs without a RevisionReadCache.
+    write_epoch = getattr(runtime, "_write_epoch", None)
+    if type(write_epoch) is int:
+        return ("legacy", write_epoch)
+    return None

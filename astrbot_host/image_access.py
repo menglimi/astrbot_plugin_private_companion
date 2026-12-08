@@ -17,6 +17,7 @@ from companion_v2.execution.models import TaskContext, digest
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
+from companion_v2.storage.read_cache import capability_config_epoch_token
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -29,24 +30,133 @@ _IMAGE_ACCESS_CACHE_LOCK = threading.Lock()
 _IMAGE_ACCESS_CACHE_TTL_SECONDS = 30.0
 _IMAGE_ACCESS_CACHE_MAX_ENTRIES = 512
 _IMAGE_ACCESS_VERIFIED: WeakKeyDictionary = WeakKeyDictionary()
+_CHAT_IMAGE_ENABLED_CACHE: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def clear_image_access_cache() -> None:
-    """Clear verified image-access write-epoch cache (primarily for test isolation)."""
+    """Clear verified image-access and chat-image short-circuit caches."""
     with _IMAGE_ACCESS_CACHE_LOCK:
         _IMAGE_ACCESS_VERIFIED.clear()
+        _CHAT_IMAGE_ENABLED_CACHE.clear()
 
 
 def _verified_cache_key(runtime: StorageRuntime, context: TaskContext):
-    write_epoch = getattr(runtime, "_write_epoch", None)
-    if type(write_epoch) is not int:
+    token = capability_config_epoch_token(runtime)
+    if token is None:
         return None
     return (
-        write_epoch,
+        token,
         context.scope,
         context.role_binding.role,
         context.actor.subject,
     )
+
+
+def _probe_chat_image_enabled(runtime: StorageRuntime, context: TaskContext, *, native_tool_port=None) -> bool:
+    """Derive effective chat image availability from existing switches with zero new schema bloat.
+
+    Checks (in O(1) once cached by the dual-DB capability/config epoch token):
+    1. Role/installation image output settings (honouring an optional explicit
+       ``chat_image_enabled`` boolean override for smooth migration alongside
+       ``allow_user_requests``, ``trigger_mode != "off"``, ``group_enabled``,
+       and ``request_permission``);
+    2. Native ``image`` installation desired state & role selection;
+    3. Native image extension ``enabled`` flag when ``native_tool_port`` is bound.
+    Fails open (returns ``True``) for lightweight stub runtimes without SQLite tables.
+    """
+    if runtime is None or not callable(getattr(runtime, "read_one", None)):
+        return True
+    try:
+        from companion_v2.conversation.media.output_settings import (
+            effective_settings,
+            image_request_denial,
+        )
+        values = effective_settings(runtime, context)
+        if values.get("chat_image_enabled") is False:
+            return False
+        if image_request_denial(runtime, context, values) is not None:
+            return False
+    except Exception:
+        return True
+    try:
+        repository = CapabilityRepository(runtime)
+        projected = repository.projection(
+            extension_id=IMAGE_EXTENSION,
+            role=context.role_binding.role,
+            scope=context.scope,
+        )
+        if not projected.is_success:
+            return False
+        projection = projected.unwrap()
+        if projection.installation.desired_state is not CapabilityDesiredState.ACTIVE:
+            return False
+        if projection.role_selection is not None and not projection.role_selection.enabled:
+            return False
+    except Exception:
+        return True
+    if native_tool_port is not None:
+        try:
+            from . import model_route_material
+            api = model_route_material._resolve_image_extension_api(native_tool_port)
+            if api is not None and model_route_material._image_configuration(native_tool_port) is None:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def is_chat_image_effectively_enabled(
+    runtime: StorageRuntime,
+    context: TaskContext,
+    *,
+    native_tool_port=None,
+) -> bool:
+    """O(1) cached check returning False when chat image generation is effectively disabled."""
+    if runtime is None or not callable(getattr(runtime, "read_one", None)):
+        return True
+    token = capability_config_epoch_token(runtime)
+    cfg_fp = None
+    if native_tool_port is not None:
+        try:
+            from .model_route_material import image_configuration_fingerprint
+            cfg_fp = image_configuration_fingerprint(native_tool_port)
+        except Exception:
+            cfg_fp = None
+    cache_key = None
+    if token is not None and (native_tool_port is None or cfg_fp is not None):
+        cache_key = (
+            token,
+            context.scope,
+            context.role_binding.role,
+            context.actor.subject,
+            cfg_fp,
+        )
+        with _IMAGE_ACCESS_CACHE_LOCK:
+            bucket = _CHAT_IMAGE_ENABLED_CACHE.get(runtime)
+            if bucket is not None and cache_key in bucket:
+                return bucket[cache_key]
+    read_snapshot = getattr(runtime, "read_snapshot", None)
+    if callable(read_snapshot) and getattr(runtime, "_write_owner_thread_id", None) != get_ident():
+        with read_snapshot():
+            enabled = _probe_chat_image_enabled(runtime, context, native_tool_port=native_tool_port)
+    else:
+        enabled = _probe_chat_image_enabled(runtime, context, native_tool_port=native_tool_port)
+    if cache_key is not None:
+        with _IMAGE_ACCESS_CACHE_LOCK:
+            try:
+                bucket = _CHAT_IMAGE_ENABLED_CACHE.get(runtime)
+                if bucket is None:
+                    bucket = {}
+                    _CHAT_IMAGE_ENABLED_CACHE[runtime] = bucket
+                if len(bucket) >= _IMAGE_ACCESS_CACHE_MAX_ENTRIES:
+                    bucket.pop(next(iter(bucket)), None)
+                bucket[cache_key] = enabled
+            except TypeError:
+                pass
+    return enabled
+
+
+chat_image_enabled = is_chat_image_effectively_enabled
 
 
 def _is_verified_cached(runtime: StorageRuntime, key) -> bool:

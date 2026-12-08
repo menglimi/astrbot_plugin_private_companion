@@ -7,9 +7,67 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from companion_v2.conversation.media.models import MAX_REFERENCE_IMAGES
+
+_IMAGE_CONFIG_CACHE_LOCK = threading.Lock()
+_IMAGE_CONFIG_CACHE_TTL_SECONDS = 5.0
+_IMAGE_CONFIG_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def clear_image_configuration_cache() -> None:
+    """Clear the mtime-keyed public image configuration cache."""
+    with _IMAGE_CONFIG_CACHE_LOCK:
+        _IMAGE_CONFIG_CACHE.clear()
+
+
+def _resolve_image_extension_api(native_tool_port):
+    if native_tool_port is None:
+        return None
+    pending = [native_tool_port]
+    visited = set()
+    while pending:
+        port = pending.pop(0)
+        if id(port) in visited:
+            continue
+        visited.add(id(port))
+        getter = getattr(port, "image_extension_api", None)
+        if callable(getter):
+            api = getter()
+            if api is not None:
+                return api
+        ports = getattr(port, "ports", ())
+        if isinstance(ports, (tuple, list)):
+            pending.extend(ports)
+    return None
+
+
+def _image_config_file_fingerprint(api):
+    """Return a filesystem stat fingerprint for ``api.config.path`` when backed by a real file."""
+    path = getattr(getattr(api, "config", None), "path", None)
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+
+
+def image_configuration_fingerprint(native_tool_port):
+    """Return a lightweight fingerprint for the active image extension config file, or None."""
+    api = _resolve_image_extension_api(native_tool_port)
+    if api is None:
+        return None
+    fp = _image_config_file_fingerprint(api)
+    if fp is None:
+        return None
+    return (id(api), getattr(api, "enabled", True), fp)
 
 KEYWORDS = ("模型", "视觉", "生图", "画图", "语音", "tts", "provider")
 INSTRUCTION = (
@@ -46,25 +104,29 @@ def _entry(provider_id: str, model: str = "") -> dict[str, Any]:
 
 def _image_configuration(native_tool_port):
     """Read the public Image settings once, without exposing credentials."""
-    if native_tool_port is None:
+    api = _resolve_image_extension_api(native_tool_port)
+    if api is None:
         return None
-    pending = [native_tool_port]
-    visited = set()
-    api = None
-    while pending:
-        port = pending.pop(0)
-        if id(port) in visited:
-            continue
-        visited.add(id(port))
-        getter = getattr(port, "image_extension_api", None)
-        if callable(getter):
-            api = getter()
-            if api is not None:
-                break
-        ports = getattr(port, "ports", ())
-        if isinstance(ports, (tuple, list)):
-            pending.extend(ports)
-    output = api.output_configuration() if api is not None else None
+    fp = _image_config_file_fingerprint(api)
+    if fp is not None:
+        cache_key = (getattr(api, "enabled", True), fp)
+        now_mono = time.monotonic()
+        with _IMAGE_CONFIG_CACHE_LOCK:
+            cached = _IMAGE_CONFIG_CACHE.get(api)
+            if (cached is not None
+                    and cached[0] == cache_key
+                    and (now_mono - cached[1]) <= _IMAGE_CONFIG_CACHE_TTL_SECONDS):
+                return cached[2]
+        output = api.output_configuration()
+        settings = output.get("settings") if isinstance(output, dict) else None
+        result = output if isinstance(settings, dict) and settings.get("enabled") is True else None
+        with _IMAGE_CONFIG_CACHE_LOCK:
+            try:
+                _IMAGE_CONFIG_CACHE[api] = (cache_key, now_mono, result)
+            except TypeError:
+                pass
+        return result
+    output = api.output_configuration()
     settings = output.get("settings") if isinstance(output, dict) else None
     return output if isinstance(settings, dict) and settings.get("enabled") is True else None
 
