@@ -384,9 +384,21 @@
   transition:border-color var(--dur-fast),background-color var(--dur-fast);
 }
 .tuning-field.is-overridden{
+  position:relative;
+  padding-left:var(--sp-4);
   border-color:color-mix(in srgb,var(--t-accent) 55%,var(--t-line));
-  border-left:3px solid var(--t-accent);
   background:var(--t-surface);
+}
+.tuning-field.is-overridden::before{
+  content:"";
+  position:absolute;
+  left:var(--sp-1);
+  top:var(--sp-2);
+  bottom:var(--sp-2);
+  width:3px;
+  border-radius:var(--r-pill);
+  background:var(--t-accent);
+  pointer-events:none;
 }
 .tuning-field.is-clamped{
   border-color:color-mix(in srgb,var(--t-warn) 55%,var(--t-line));

@@ -1415,9 +1415,13 @@
   padding:var(--sp-2) var(--sp-3); border-bottom:1px solid var(--line); font-size:var(--fs-body); color:var(--ink); }
 .setup-oneclick-column li:last-child { border-bottom:0; }
 .setup-oneclick-column li small { grid-column:2; color:var(--muted); font-size:var(--fs-micro); }
-.setup-oneclick-column li.is-auto { border-left:2px solid var(--accent); }
-.setup-oneclick-column li.is-review { border-left:2px solid color-mix(in srgb, var(--danger) 55%, var(--line)); }
-.setup-oneclick-column li.is-empty { grid-template-columns:1fr; color:var(--muted); font-size:var(--fs-micro); border-left:0; }
+.setup-oneclick-column li.is-auto,
+.setup-oneclick-column li.is-review { position:relative; padding-left:var(--sp-4); }
+.setup-oneclick-column li.is-auto::before,
+.setup-oneclick-column li.is-review::before { content:""; position:absolute; left:var(--sp-1); top:var(--sp-2); bottom:var(--sp-2); width:2px; border-radius:var(--r-pill); pointer-events:none; }
+.setup-oneclick-column li.is-auto::before { background:var(--accent); }
+.setup-oneclick-column li.is-review::before { background:color-mix(in srgb, var(--danger) 55%, var(--line)); }
+.setup-oneclick-column li.is-empty { grid-template-columns:1fr; color:var(--muted); font-size:var(--fs-micro); }
 .setup-oneclick-chip { padding:0 var(--sp-2); border-radius:var(--r-pill); font-style:normal; font-size:var(--fs-micro); white-space:nowrap; }
 .setup-oneclick-chip.is-auto { color:var(--accent); background:color-mix(in srgb, var(--accent) 12%, transparent); }
 .setup-oneclick-chip.is-review { color:var(--danger); background:color-mix(in srgb, var(--danger) 10%, transparent); }
@@ -1758,16 +1762,27 @@
 .setup-migration-receipt-head span { color: var(--t-text-faint); font-size: var(--fs-micro); }
 .setup-migration-receipt-list { display: grid; gap: var(--sp-1); margin: 0; padding: 0; list-style: none; }
 .setup-migration-receipt-list li {
+  position: relative;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
   align-items: baseline;
   gap: var(--sp-1) var(--sp-2);
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-3) var(--sp-2) var(--sp-4);
   border: 1px solid var(--t-line);
-  border-left-width: 3px;
   border-radius: var(--r-xs);
   background: var(--t-surface);
   animation: setup-migration-receipt-in var(--dur-slow) var(--ease-control, ease) both;
+}
+.setup-migration-receipt-list li::before {
+  content: "";
+  position: absolute;
+  left: var(--sp-1);
+  top: var(--sp-2);
+  bottom: var(--sp-2);
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--t-line-firm);
+  pointer-events: none;
 }
 .setup-migration-receipt-list li:nth-child(2) { animation-delay: 40ms; }
 .setup-migration-receipt-list li:nth-child(3) { animation-delay: 80ms; }
@@ -1788,13 +1803,13 @@
 }
 .setup-migration-receipt-list li span { color: var(--t-text); font-size: var(--fs-tiny); }
 .setup-migration-receipt-list li small { grid-column: 2; color: var(--t-text-faint); font-size: var(--fs-micro); line-height: 1.45; }
-.setup-migration-receipt-list li.is-imported { border-left-color: var(--t-ok); }
+.setup-migration-receipt-list li.is-imported::before { background: var(--t-ok); }
 .setup-migration-receipt-list li.is-imported em { color: var(--t-ok-ink); background: var(--t-ok-quiet); }
-.setup-migration-receipt-list li.is-review { border-left-color: var(--t-warn); }
+.setup-migration-receipt-list li.is-review::before { background: var(--t-warn); }
 .setup-migration-receipt-list li.is-review em { color: var(--t-warn-ink); background: var(--t-warn-quiet); }
-.setup-migration-receipt-list li.is-failed { border-left-color: var(--t-risk); }
+.setup-migration-receipt-list li.is-failed::before { background: var(--t-risk); }
 .setup-migration-receipt-list li.is-failed em { color: var(--t-risk-ink); background: var(--t-risk-quiet); }
-.setup-migration-receipt-list li.is-kept { border-left-color: var(--t-line-firm); }
+.setup-migration-receipt-list li.is-kept::before { background: var(--t-line-firm); }
 @keyframes setup-migration-receipt-in {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }

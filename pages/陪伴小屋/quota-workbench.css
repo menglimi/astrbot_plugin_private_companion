@@ -991,8 +991,22 @@
 }
 
 .qw-sub-item.is-alert {
+  position: relative;
+  padding-left: var(--sp-3);
   border-color: color-mix(in srgb, var(--t-risk) 36%, var(--t-line));
-  border-left: 3px solid var(--t-risk);
+  background: color-mix(in srgb, var(--t-risk-quiet) 26%, var(--t-surface));
+}
+
+.qw-sub-item.is-alert::before {
+  content: "";
+  position: absolute;
+  left: var(--sp-1);
+  top: var(--sp-2);
+  bottom: var(--sp-2);
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--t-risk);
+  pointer-events: none;
 }
 
 .qw-sub-item-head {

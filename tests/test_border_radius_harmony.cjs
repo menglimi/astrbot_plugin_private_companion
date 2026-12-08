@@ -348,11 +348,28 @@ test('全站主界面零写死 px 圆角、零 calc() 幽灵小数、零裸 999p
         }
       }
     }
-    for (const m of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const roundedBaseSelectors = new Set();
+    const parsedFileRules = [];
+    for (const m of css.matchAll(/([^{}@]+)\{([^{}]+)\}/g)) {
       const sel = m[1].replace(/\s+/g, ' ').trim();
       const body = m[2];
       const hasRad = [...body.matchAll(radiusPropRe)].some(r => !/^0(?:px)?$/.test(r[1].trim()));
-      if (hasRad && /border-left\s*:\s*[2-9](?:\.\d+)?px\b/.test(body)) {
+      const sels = sel.split(',').map(s => s.trim()).filter(Boolean);
+      parsedFileRules.push({ sel, sels, body, hasRad });
+      if (hasRad) {
+        for (const s of sels) {
+          roundedBaseSelectors.add(s);
+          const base = s.replace(/(?:\.is-[\w-]+|\[[^\]]+\]|:[\w-]+(?:\([^)]*\))?)+$/, '').trim();
+          if (base) roundedBaseSelectors.add(base);
+        }
+      }
+    }
+    for (const { sel, sels, body, hasRad } of parsedFileRules) {
+      const isRounded = hasRad || sels.some(s => {
+        const base = s.replace(/(?:\.is-[\w-]+|\[[^\]]+\]|:[\w-]+(?:\([^)]*\))?)+$/, '').trim();
+        return roundedBaseSelectors.has(s) || (base && roundedBaseSelectors.has(base));
+      });
+      if (isRounded && (/border-left\s*:\s*[2-9](?:\.\d+)?px\b/.test(body) || /border-left-width\s*:\s*[2-9](?:\.\d+)?px\b/.test(body))) {
         violations.push(`${name}: 圆角 + border-left 裁角反模式 (${sel})`);
       }
       if (/box-shadow\s*:[^;]*\binset\s+[2-9](?:\.\d+)?px\s+0\b/.test(body) && !allowUnroundedInset.has(sel)) {
@@ -360,5 +377,7 @@ test('全站主界面零写死 px 圆角、零 calc() 幽灵小数、零裸 999p
       }
     }
   }
+  const semanticCss = stripComments(readHouseCss('semantic-page.css'));
+  assert.doesNotMatch(semanticCss, /transition\s*:[^;{}]*\ball\b/, 'semantic-page.css 不应使用 transition: all');
   assert.deepEqual(violations, [], '发现圆角规范违规：\n' + violations.join('\n'));
 });

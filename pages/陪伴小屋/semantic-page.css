@@ -47,7 +47,7 @@
   background:var(--t-surface);
   box-shadow:0 1px 3px color-mix(in srgb,var(--t-accent) 3%,transparent);
   cursor:pointer;
-  transition:all 0.25s cubic-bezier(0.4,0,0.2,1);
+  transition:transform 0.25s cubic-bezier(0.4,0,0.2,1),border-color 0.25s cubic-bezier(0.4,0,0.2,1),box-shadow 0.25s cubic-bezier(0.4,0,0.2,1),background-color 0.25s cubic-bezier(0.4,0,0.2,1),opacity 0.25s cubic-bezier(0.4,0,0.2,1);
   overflow:hidden}
 
 .perception-stream-row::before{content:"";position:absolute;top:0;left:0;right:0;height:3px;
@@ -121,7 +121,7 @@
 
 /* 卡片底部箭头 */
 .perception-stream-arrow{position:absolute;right:var(--sp-2);bottom:var(--sp-2);
-  color:var(--t-text-faint);transition:all 0.25s ease}
+  color:var(--t-text-faint);transition:transform 0.25s ease,color 0.25s ease}
 
 .perception-stream-arrow svg{width:16px;height:16px}
 
@@ -161,7 +161,7 @@
   background:var(--t-surface);
   box-shadow:0 1px 3px color-mix(in srgb,var(--t-accent) 3%,transparent);
   cursor:pointer;
-  transition:all 0.25s cubic-bezier(0.4,0,0.2,1);
+  transition:transform 0.25s cubic-bezier(0.4,0,0.2,1),border-color 0.25s cubic-bezier(0.4,0,0.2,1),box-shadow 0.25s cubic-bezier(0.4,0,0.2,1),background-color 0.25s cubic-bezier(0.4,0,0.2,1),opacity 0.25s cubic-bezier(0.4,0,0.2,1);
   overflow:hidden}
 
 /* 大卡片增强样式 */
@@ -254,7 +254,7 @@
 
 /* 卡片底部箭头 */
 .perception-stream-arrow{position:absolute;right:var(--sp-2);bottom:var(--sp-2);
-  color:var(--t-text-faint);transition:all 0.25s ease}
+  color:var(--t-text-faint);transition:transform 0.25s ease,color 0.25s ease}
 
 .perception-stream-arrow svg{width:16px;height:16px}
 
@@ -396,7 +396,7 @@
   border:1px solid var(--t-line);border-radius:var(--r-xs);
   background:var(--t-surface);
   color:var(--t-text-soft);font-size:var(--fs-tiny);
-  transition:all 0.2s ease}
+  transition:border-color 0.2s ease,color 0.2s ease,background-color 0.2s ease}
 
 .perception-balance-contact:hover{border-color:var(--t-ok);
   color:var(--t-ok-ink);
@@ -410,7 +410,7 @@
   padding:var(--sp-2) var(--sp-4);
   border-radius:var(--r-xs);
   font:inherit;font-size:var(--fs-body);font-weight:600;
-  transition:all 0.2s ease}
+  transition:border-color 0.2s ease,color 0.2s ease,background-color 0.2s ease,box-shadow 0.2s ease,transform 0.2s ease}
 
 .perception-balance-test{border:1px solid var(--t-line);
   background:var(--t-surface);color:var(--t-text)}
@@ -1450,9 +1450,11 @@
 .perception-single-jump svg{width:13px;height:13px;flex:none}
 .perception-single-preview{margin:0 0 var(--sp-3)}
 .perception-single-preview[hidden]{display:none}
-.perception-item-preview{border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);padding:var(--sp-4) var(--sp-5);box-shadow:var(--t-shadow)}
-.perception-item-preview.is-alert{border-color:color-mix(in srgb,var(--t-warn) 44%,var(--t-line));border-left:3px solid var(--t-warn);background:color-mix(in srgb,var(--t-warn-quiet) 32%,var(--t-surface))}
-.perception-item-preview.is-alert.is-severe{border-color:color-mix(in srgb,var(--t-risk) 46%,var(--t-line));border-left:3px solid var(--t-risk);background:color-mix(in srgb,var(--t-risk-quiet) 34%,var(--t-surface))}
+.perception-item-preview{position:relative;border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);padding:var(--sp-4) var(--sp-5);box-shadow:var(--t-shadow)}
+.perception-item-preview.is-alert{border-color:color-mix(in srgb,var(--t-warn) 44%,var(--t-line));background:color-mix(in srgb,var(--t-warn-quiet) 32%,var(--t-surface))}
+.perception-item-preview.is-alert::before{content:"";position:absolute;left:var(--sp-2);top:var(--sp-3);bottom:var(--sp-3);width:3px;border-radius:var(--r-pill);background:var(--t-warn);pointer-events:none}
+.perception-item-preview.is-alert.is-severe{border-color:color-mix(in srgb,var(--t-risk) 46%,var(--t-line));background:color-mix(in srgb,var(--t-risk-quiet) 34%,var(--t-surface))}
+.perception-item-preview.is-alert.is-severe::before{background:var(--t-risk)}
 .perception-preview-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--sp-2);margin-bottom:var(--sp-3)}
 .perception-preview-head>div{display:grid;gap:2px;min-width:0}
 .perception-preview-head small{color:var(--t-text-faint);font-size:var(--fs-micro);letter-spacing:.06em}
