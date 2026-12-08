@@ -472,6 +472,315 @@ class CoreReplyToolsetCacheAndPrefetchTests(unittest.IsolatedAsyncioTestCase):
         sess = SimpleNamespace(state={}, application=SimpleNamespace(messages=SimpleNamespace(reference_materials=None)))
         inject_core_image_prompt(sess, req, (), None)
 
+    def test_dual_db_epoch_token_tracks_config_store_and_ignores_runtime_metadata(self):
+        import tempfile
+        from pathlib import Path
+        from companion_v2.storage.read_cache import capability_config_epoch_token
+        from companion_v2.storage.runtime import StorageRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            main_rt = StorageRuntime.open(data_root=root / "main", installation_id="inst-1")
+            cfg_rt = StorageRuntime.open_configuration(data_root=root / "cfg", installation_id="inst-1")
+            main_rt.attach_configuration_store(cfg_rt)
+            try:
+                tok1 = capability_config_epoch_token(main_rt)
+                self.assertIsNotNone(tok1)
+                self.assertEqual(tok1[0], "rev")
+
+                # High-frequency runtime_metadata writes must NOT bust the dual-DB token.
+                with main_rt.transaction() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                        ("heartbeat.tick", "1"),
+                    )
+                tok2 = capability_config_epoch_token(main_rt)
+                self.assertEqual(tok1, tok2, "runtime_metadata write must not invalidate capability/config token")
+
+                # Writing to the separate configuration_store MUST immediately invalidate the token.
+                with cfg_rt.transaction() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO configuration_targets("
+                        "target_key, target_json, revision, updated_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        ("t1", "{}", 1, "2026-12-08T12:00:00Z"),
+                    )
+                tok3 = capability_config_epoch_token(main_rt)
+                self.assertNotEqual(tok2, tok3, "configuration_store write must invalidate dual-DB token")
+
+                # Inside an active write transaction, token must fail open (None).
+                with main_rt.transaction():
+                    self.assertIsNone(capability_config_epoch_token(main_rt))
+
+                # Writing to a capability or identity table in main DB MUST invalidate the token.
+                with main_rt.transaction() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO subject_access_tiers("
+                        "subject_kind, subject_id, tier, revision, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?)",
+                        ("human", "sub-1", "core", 1, "2026-12-08T12:00:00Z"),
+                    )
+                tok4 = capability_config_epoch_token(main_rt)
+                self.assertNotEqual(tok3, tok4, "subject_access_tiers write must invalidate dual-DB token")
+            finally:
+                main_rt.close()
+
+    def test_core_image_tools_never_calls_full_catalog_diagnostics_when_disabled(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tools
+
+        ctx = _make_context(ScopeKind.PRIVATE)
+        diag_calls = [0]
+
+        def _fail_diagnostics(_ctx):
+            diag_calls[0] += 1
+            raise AssertionError("hot path must not invoke catalog_for_with_diagnostics")
+
+        app = SimpleNamespace(
+            runtime=SimpleNamespace(),
+            tasks=SimpleNamespace(now=lambda: NOW),
+            tools=SimpleNamespace(catalog_for_with_diagnostics=_fail_diagnostics),
+            native_tool_port=None,
+        )
+        session = SimpleNamespace(application=app, context=ctx, catalog=lambda: ())
+        with patch("astrbot_host.image_access.provision_private_image_consent", return_value=False):
+            offered, values = core_image_tools(session, ())
+        self.assertEqual(offered, ())
+        self.assertIsNone(values)
+        self.assertEqual(diag_calls[0], 0)
+
+    def test_image_configuration_mtime_cache_reuses_and_invalidates_on_change(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from astrbot_host import model_route_material
+
+        model_route_material.clear_image_configuration_cache()
+        calls = [0]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "image.json"
+            cfg_file.write_text('{"enabled":true}', encoding="utf-8")
+
+            class _FakeApi:
+                enabled = True
+
+                def __init__(self, path: Path):
+                    self.config = SimpleNamespace(path=path)
+
+                def output_configuration(self):
+                    calls[0] += 1
+                    return {"settings": {"enabled": True, "seq": calls[0]}}
+
+            api = _FakeApi(cfg_file)
+            port = SimpleNamespace(image_extension_api=lambda: api)
+
+            first = model_route_material._image_configuration(port)
+            second = model_route_material._image_configuration(port)
+            self.assertEqual(calls[0], 1, "unchanged mtime must hit cache")
+            self.assertEqual(first, second)
+
+            # Mutate file content & bump mtime_ns so cache invalidates immediately.
+            cfg_file.write_text('{"enabled":true,"v":2}', encoding="utf-8")
+            st = os.stat(cfg_file)
+            os.utime(cfg_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            third = model_route_material._image_configuration(port)
+            self.assertEqual(calls[0], 2, "changed mtime must invalidate image config cache")
+            self.assertEqual(third["settings"]["seq"], 2)
+
+    async def test_chat_image_short_circuit_skips_image_probes_when_disabled(self):
+        ctx = _make_context(ScopeKind.PRIVATE)
+        image_spec = ToolSpec(
+            action="image.generate",
+            description="Generate an image",
+            parameters_json='{"type":"object","properties":{"prompt":{"type":"string"}}}',
+        )
+        runtime = SimpleNamespace(_write_epoch=1, _write_owner_thread_id=None, read_one=lambda *a, **kw: None)
+        app = SimpleNamespace(
+            runtime=runtime,
+            messages=SimpleNamespace(reference_materials=None, memory_context=None),
+            state_maintenance=None,
+            phone_actions=None,
+            relay_settings=None,
+            native_tool_port=None,
+            config={},
+            require_running=lambda: None,
+            tasks=SimpleNamespace(now=lambda: NOW),
+        )
+        app.tools = SimpleNamespace(
+            catalog=(),
+            agenda=False,
+            diagnostics=None,
+            memory=None,
+            calendar=None,
+            group_participation=None,
+            group_memory=None,
+            acquaintance=None,
+            weather=None,
+            semantic=None,
+            external=SimpleNamespace(providers={}, catalog_for=lambda _c: (image_spec,)),
+            authoring=None,
+            _memory_is_external=lambda _c: False,
+        )
+        state = {
+            "prepared": {
+                "context": ctx,
+                "event_id": "ev-img-off",
+                "private_tool_profile": "full",
+                "native_input": SimpleNamespace(event_id="ev-img-off", text="hi", at=NOW, images=()),
+            },
+            "authorize": lambda *a, **kw: True,
+        }
+        event = _DummyEvent(state)
+        req = SimpleNamespace(system_prompt="base", func_tool=ToolSet(tools=[]), extra_user_content_parts=[])
+
+        with patch(
+            "astrbot_host.image_access.is_chat_image_effectively_enabled",
+            return_value=False,
+        ), patch(
+            "astrbot_host.image_access.ensure_image_access",
+            side_effect=AssertionError("must not call ensure_image_access when chat image is disabled"),
+        ), patch(
+            "astrbot_host.core_reply_image_prompt.core_image_tools",
+            side_effect=AssertionError("must not call core_image_tools when chat image is disabled"),
+        ), patch(
+            "astrbot_host.core_reply_image_prompt.prefetch_core_image_reference_material",
+            side_effect=AssertionError("must not prefetch references when chat image is disabled"),
+        ):
+            mounted = await inject_core_reply_tools_async(event, req, application=app)
+        self.assertNotIn("image.generate", mounted)
+
+    def test_external_catalog_for_uses_batch_sql_instead_of_n_plus_1(self):
+        import tempfile
+        from pathlib import Path
+        from companion_v2.capabilities.models import (
+            CapabilityAuthorizationState,
+            CapabilityPackageDescriptor,
+        )
+        from companion_v2.capabilities.repositories import CapabilityRepository
+        from companion_v2.conversation.external_tools import (
+            ExtensionToolDescriptor,
+            ExternalToolExecutor,
+            ExternalToolProvider,
+        )
+        from companion_v2.execution.models import ProviderBinding, SideEffect
+        from companion_v2.foundation.outcome import Outcome
+        from companion_v2.storage.runtime import StorageRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = StorageRuntime.open(data_root=Path(tmp) / "ext", installation_id="inst-1")
+            try:
+                ctx = _make_context(ScopeKind.PRIVATE)
+                caps = CapabilityRepository(rt)
+                cap_ids = tuple(f"demo.op_{idx}" for idx in range(25))
+                pkg = CapabilityPackageDescriptor(
+                    extension_id="demo_ext",
+                    package_id="pkg-demo",
+                    publisher_id="pub-demo",
+                    package_version="1.0.0",
+                    artifact_hash="hash-demo",
+                    capabilities=cap_ids,
+                    dataset_owners=("demo.owner",),
+                    furniture=(),
+                )
+                self.assertTrue(caps.register_descriptor(pkg, registered_at=NOW).is_success)
+                self.assertTrue(
+                    caps.acquire(
+                        extension_id="demo_ext",
+                        package_id="pkg-demo",
+                        package_version="1.0.0",
+                        expected_revision=0,
+                        observed_at=NOW,
+                    ).is_success
+                )
+                self.assertTrue(
+                    caps.set_role_enabled(
+                        extension_id="demo_ext",
+                        role=ctx.role_binding.role,
+                        enabled=True,
+                        expected_revision=0,
+                        observed_at=NOW,
+                        bot_id=ctx.scope.bot_id,
+                    ).is_success
+                )
+                for cap_id in cap_ids:
+                    self.assertTrue(
+                        caps.set_authorization(
+                            extension_id="demo_ext",
+                            capability_id=cap_id,
+                            subject=ctx.actor.subject,
+                            scope=ctx.scope,
+                            state=CapabilityAuthorizationState.ACTIVE,
+                            expected_revision=0,
+                            observed_at=NOW,
+                        ).is_success
+                    )
+
+                auth_calls = [0]
+
+                class _TasksStub:
+                    def now(self):
+                        return NOW
+
+                    def authorize_context(self, _ctx, *, action, observed_at):
+                        auth_calls[0] += 1
+                        return Outcome.success(True)
+
+                async def _noop_invoke(_inv):
+                    return None
+
+                providers = []
+                for cap_id in cap_ids:
+                    binding = ProviderBinding(
+                        capability=cap_id, provider="demo_ext", version="1.0.0", generation="gen-1",
+                    )
+                    desc = ExtensionToolDescriptor(
+                        tool=ToolSpec(
+                            cap_id,
+                            f"desc {cap_id}",
+                            '{"type":"object","properties":{},"additionalProperties":false}',
+                        ),
+                        package=pkg,
+                        binding=binding,
+                        source_owner="demo.owner",
+                        side_effect=SideEffect.NONE,
+                        timeout_seconds=10,
+                    )
+                    providers.append(
+                        ExternalToolProvider(
+                            descriptor=desc,
+                            invoke=_noop_invoke,
+                            current_binding=lambda b=binding: b,
+                        )
+                    )
+                svc = ExternalToolExecutor(rt, tuple(providers))
+                svc.tasks = _TasksStub()
+                svc.capabilities = caps
+
+                sql_reads = [0]
+                orig_read_one = rt.read_one
+                orig_read_all = rt.read_all
+
+                def _count_one(*a, **kw):
+                    sql_reads[0] += 1
+                    return orig_read_one(*a, **kw)
+
+                def _count_all(*a, **kw):
+                    sql_reads[0] += 1
+                    return orig_read_all(*a, **kw)
+
+                with patch.object(rt, "read_one", side_effect=_count_one), patch.object(
+                    rt, "read_all", side_effect=_count_all
+                ):
+                    offered = svc.catalog_for(ctx)
+
+                self.assertEqual(len(offered), 25)
+                self.assertEqual(auth_calls[0], 1, "authorize_context must be cached per action")
+                self.assertLessEqual(
+                    sql_reads[0], 8,
+                    f"expected O(1) batch SQL reads for 25 providers, got {sql_reads[0]}",
+                )
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

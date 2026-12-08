@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime
 import logging
+import threading
+from threading import get_ident
+from weakref import WeakKeyDictionary
 
 from companion_v2.capabilities.models import CapabilityAuthorizationState, CapabilityDesiredState
 from companion_v2.capabilities.repositories import CapabilityRepository
@@ -13,6 +16,7 @@ from companion_v2.foundation.refs import ScopeKind, SubjectKind
 from companion_v2.games.native.access import GROUPS
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
+from companion_v2.storage.read_cache import capability_config_epoch_token
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -20,6 +24,15 @@ logger = logging.getLogger(__name__)
 
 GAME_EXTENSION = "game"
 GAME_CAPABILITIES = tuple(sorted(action for actions in GROUPS.values() for action in actions))
+_GAME_ACCESS_CACHE_LOCK = threading.Lock()
+_GAME_ACCESS_CACHE_MAX_ENTRIES = 512
+_GAME_ACCESS_VERIFIED: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def clear_game_access_cache() -> None:
+    """Clear verified game-access dual-DB epoch cache."""
+    with _GAME_ACCESS_CACHE_LOCK:
+        _GAME_ACCESS_VERIFIED.clear()
 
 
 def ensure_game_access(
@@ -41,8 +54,29 @@ def ensure_game_access(
         return False
     role, scope, subject = extracted
     try:
+        cache_key = None
+        if getattr(runtime, "_write_owner_thread_id", None) != get_ident():
+            token = capability_config_epoch_token(runtime)
+            if token is not None:
+                cache_key = (token, scope, role, subject)
+                with _GAME_ACCESS_CACHE_LOCK:
+                    bucket = _GAME_ACCESS_VERIFIED.get(runtime)
+                    if bucket is not None and cache_key in bucket:
+                        return False
         with runtime.read_snapshot():
             if not _needs_provisioning(runtime, role, scope, subject, observed_at):
+                if cache_key is not None:
+                    with _GAME_ACCESS_CACHE_LOCK:
+                        try:
+                            bucket = _GAME_ACCESS_VERIFIED.get(runtime)
+                            if bucket is None:
+                                bucket = set()
+                                _GAME_ACCESS_VERIFIED[runtime] = bucket
+                            if len(bucket) >= _GAME_ACCESS_CACHE_MAX_ENTRIES:
+                                bucket.clear()
+                            bucket.add(cache_key)
+                        except TypeError:
+                            pass
                 return False
         with runtime.transaction():
             return _provision_in_transaction(runtime, role, scope, subject, observed_at)

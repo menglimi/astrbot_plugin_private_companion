@@ -827,6 +827,106 @@ class CapabilityRepository:
         with self._runtime.read_snapshot():
             return self._require_role_enabled(extension_id=extension_id, role=role, bot_id=bot_id)
 
+    def batch_catalog_state(
+        self,
+        *,
+        role: SubjectRef | None,
+        subject: SubjectRef | None,
+        scope: ScopeRef,
+    ) -> dict[str, object] | None:
+        """Load installations, descriptors, role selections, and route consents in 3 SQL queries.
+
+        Returns ``None`` when the caller's role/subject/scope fails installation or kind
+        preconditions so callers fall back to exact per-item validation error paths.
+        """
+        installation_id = getattr(self._runtime, "installation_id", None)
+        if not installation_id or scope.installation_id != installation_id:
+            return None
+        if role is not None and (role.kind is not SubjectKind.BOT or role.installation_id != installation_id):
+            return None
+        if subject is not None and subject.installation_id != installation_id:
+            return None
+
+        installations: dict[str, CapabilityInstallation] = {}
+        descriptors: dict[str, CapabilityPackageDescriptor] = {}
+        inst_rows = self._runtime.read_all(
+            """
+            SELECT i.*,
+                   d.publisher_id AS _desc_publisher_id,
+                   d.artifact_hash AS _desc_artifact_hash,
+                   d.descriptor_json AS _desc_json
+            FROM capability_installations i
+            LEFT JOIN capability_descriptors d
+              ON d.extension_id = i.extension_id
+             AND d.package_id = i.package_id
+             AND d.package_version = i.package_version
+            """,
+            (),
+        )
+        for row in inst_rows:
+            inst = _installation_from_row(row)
+            installations[inst.extension_id] = inst
+            if row["_desc_json"] is not None:
+                descriptors[inst.extension_id] = _descriptor_from_row(
+                    {
+                        "extension_id": row["extension_id"],
+                        "package_id": row["package_id"],
+                        "publisher_id": row["_desc_publisher_id"],
+                        "package_version": row["package_version"],
+                        "artifact_hash": row["_desc_artifact_hash"],
+                        "descriptor_json": row["_desc_json"],
+                    }
+                )
+
+        role_selections: dict[str, CapabilityRoleSelection] = {}
+        if role is not None:
+            role_rows = self._runtime.read_all(
+                """
+                SELECT * FROM capability_role_selections
+                WHERE role_kind = ? AND role_id = ? AND bot_id = ?
+                """,
+                (role.kind.value, role.subject_id, scope.bot_id or ""),
+            )
+            for row in role_rows:
+                selection = _role_from_row(row, installation_id=installation_id)
+                role_selections[selection.extension_id] = selection
+
+        exact_authorizations: dict[tuple[str, str], CapabilityAuthorization] = {}
+        latest_route_authorizations: dict[tuple[str, str], CapabilityAuthorization] = {}
+        if subject is not None:
+            vals = scope_values(scope)
+            conv_id = vals[6]
+            auth_rows = self._runtime.read_all(
+                """
+                SELECT * FROM capability_authorizations
+                WHERE subject_kind = ? AND subject_id = ?
+                  AND installation_id = ? AND platform = ? AND scope_kind = ? AND native_scope_id = ?
+                  AND bot_id = ? AND account_id = ? AND session_id = ?
+                ORDER BY updated_at DESC, revision DESC, state DESC
+                """,
+                (
+                    subject.kind.value,
+                    subject.subject_id,
+                    *vals[:6],
+                    scope.session_id or "",
+                ),
+            )
+            for row in auth_rows:
+                auth = _authorization_from_row(row)
+                key = (auth.extension_id, auth.capability_id)
+                if key not in latest_route_authorizations:
+                    latest_route_authorizations[key] = auth
+                if row["conversation_id"] == conv_id and key not in exact_authorizations:
+                    exact_authorizations[key] = auth
+
+        return {
+            "installations": installations,
+            "descriptors": descriptors,
+            "role_selections": role_selections,
+            "exact_authorizations": exact_authorizations,
+            "latest_route_authorizations": latest_route_authorizations,
+        }
+
     def _require_role_enabled(self, *, extension_id: str, role: SubjectRef, bot_id: str | None) -> Outcome[CapabilityRoleSelection]:
         if role.kind is not SubjectKind.BOT:
             raise ReferenceValidationError("role must be a bot subject")
