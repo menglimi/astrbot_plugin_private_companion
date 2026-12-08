@@ -103,8 +103,34 @@ def wmo_condition_group(weather_code: Any) -> str:
     return "storm"
 
 
+def weather_projection_fields(
+    weather_code: Any,
+    *,
+    code: Any = None,
+) -> dict[str, Any]:
+    """Build canonical WMO ``weather_code``, English ``code``, and ``adverse_level`` fields.
+
+    Reusable across weather materials, tool payloads, and snapshot projections without
+    ever reverse-parsing localized condition text.
+    """
+    normalized = normalize_wmo_weather_code(weather_code)
+    canonical_code = str(code).strip() if isinstance(code, str) and code.strip() else None
+    if normalized is not None:
+        english_code = canonical_code or wmo_condition_group(normalized)
+        return {
+            "weather_code": normalized,
+            "code": english_code,
+            "adverse_level": wmo_adverse_level(normalized),
+        }
+    return {
+        "weather_code": None,
+        "code": canonical_code,
+        "adverse_level": 0,
+    }
+
+
 def normalize_weather_metadata(payload: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Attach authoritative ``weather_code``, ``adverse_level`` (0..3), and ``condition_group``.
+    """Attach authoritative ``weather_code``, English ``code``, ``adverse_level`` (0..3), and ``condition_group``.
 
     Never guesses weather semantics from localized display text.
     """
@@ -113,14 +139,18 @@ def normalize_weather_metadata(payload: Mapping[str, Any] | None) -> dict[str, A
     result = dict(payload)
     code = normalize_wmo_weather_code(result.get("weather_code"))
     if code is not None:
+        group = wmo_condition_group(code)
         result["weather_code"] = code
         result["adverse_level"] = wmo_adverse_level(code)
-        result["condition_group"] = wmo_condition_group(code)
+        result["condition_group"] = group
+        result["code"] = group
     else:
         raw_level = result.get("adverse_level")
         if isinstance(raw_level, int) and not isinstance(raw_level, bool) and 0 <= raw_level <= 3:
             result["adverse_level"] = raw_level
         else:
             result["adverse_level"] = 0
-        result.setdefault("condition_group", "unknown")
+        group = str(result.get("condition_group") or "unknown").strip() or "unknown"
+        result.setdefault("condition_group", group)
+        result.setdefault("code", group)
     return result

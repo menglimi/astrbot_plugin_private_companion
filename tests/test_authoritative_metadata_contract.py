@@ -306,6 +306,45 @@ class AuthoritativeGatewayErrorAndSettingsTests(unittest.IsolatedAsyncioTestCase
         self.assertEqual(mobile_items["allow_prompt_coordinates"]["requires_extensions"], ["world_map"])
         self.assertEqual(mobile_items["amap_reverse_geocode_enabled"]["requires_extensions"], ["world_map"])
 
+    def test_weather_projection_emits_wmo_weather_code_and_english_code(self):
+        from companion_v2.agenda.planning_config import WeatherLocation
+        from companion_v2.agenda.weather_material import planning_weather_material
+        from companion_v2.agenda.weather_tools import WeatherTools
+        from companion_v2.foundation.weather_codes import (
+            normalize_weather_metadata,
+            weather_projection_fields,
+        )
+        from companion_v2.proactive.external_materials import WeatherSnapshot
+
+        proj = weather_projection_fields(63)
+        self.assertEqual(proj, {"weather_code": 63, "code": "rain", "adverse_level": 2})
+
+        norm = normalize_weather_metadata({"condition": "中雨", "weather_code": 63})
+        self.assertEqual(norm["weather_code"], 63)
+        self.assertEqual(norm["code"], "rain")
+        self.assertEqual(norm["condition_group"], "rain")
+
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+        snap = WeatherSnapshot(
+            provider="open-meteo",
+            location="维也纳",
+            observed_at=now,
+            temperature_c=4.5,
+            condition="小雪",
+            humidity_pct=78.0,
+            wind_kph=12.0,
+            alerts=(),
+            weather_code=71,
+        )
+        self.assertEqual(snap.code, "snow")
+        self.assertEqual(snap.adverse_level, 1)
+        loc = WeatherLocation(name="维也纳", latitude=48.2082, longitude=16.3738)
+        mat = planning_weather_material(snap, loc, now)
+        self.assertIsNotNone(mat)
+        self.assertEqual(mat["weather_code"], 71)
+        self.assertEqual(mat["code"], "snow")
+        self.assertTrue(WeatherTools._valid_material(mat))
+
 
 if __name__ == "__main__":
     unittest.main()
