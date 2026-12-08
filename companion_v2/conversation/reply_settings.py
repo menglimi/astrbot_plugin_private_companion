@@ -20,7 +20,7 @@ from .group_debounce_settings import (
 )
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
-from .multimodal_gate import MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
+from .multimodal_gate import MEDIA_GATE_FIELDS, MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
 from .outbound_plan import component_order
 from .passive_cadence import DEFAULTS as PASSIVE_CADENCE_DEFAULTS
 from .passive_cadence import PassiveCadenceSettings
@@ -485,9 +485,10 @@ def validate(values):
         interrupt_mode = values.get("private_interrupt_mode", PRIVATE_INTERRUPT_DEFAULTS["private_interrupt_mode"])
         if interrupt_mode not in PRIVATE_INTERRUPT_MODES:
             raise ValueError("invalid private interrupt mode")
-        gate_engine = values.get("multimodal_gate_engine", MULTIMODAL_GATE_DEFAULTS["multimodal_gate_engine"])
-        if type(gate_engine) is not str or gate_engine not in MULTIMODAL_GATE_ENGINES:
-            raise ValueError("invalid multimodal gate engine")
+        for field, default in MULTIMODAL_GATE_DEFAULTS.items():
+            engine = values.get(field, default)
+            if type(engine) is not str or engine not in MULTIMODAL_GATE_ENGINES:
+                raise ValueError(f"invalid engine for {field}")
         policy = SegmentationPolicy(**{key: values.get(key, default)
                                        for key, default in segmentation_defaults.items()})
         if type(values["streaming"]) is not bool or type(values["part_gap_ms"]) is not int or not 0 <= values["part_gap_ms"] <= 60000:
@@ -746,6 +747,18 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         if rules is not None and rules.value is not True:
             snapshot = replace(snapshot, fields={**snapshot.fields,
                 RULES_FIELD: replace(rules, value=True)})
+        gate = snapshot.fields.get(GROUP + ".multimodal_gate_engine")
+        if gate is not None:
+            media_gates = None
+            for name in MEDIA_GATE_FIELDS:
+                key = GROUP + "." + name
+                current = snapshot.fields.get(key)
+                if current is not None and current.source is None and current.value != gate.value:
+                    if media_gates is None:
+                        media_gates = dict(snapshot.fields)
+                    media_gates[key] = replace(current, value=gate.value)
+            if media_gates is not None:
+                snapshot = replace(snapshot, fields=media_gates)
         key = GROUP + ".voice_probability"
         current = snapshot.fields.get(key)
         if current is not None and current.source is None and target.scope is not None:

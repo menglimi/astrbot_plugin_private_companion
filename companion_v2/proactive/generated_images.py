@@ -45,7 +45,7 @@ class ProactiveImages:
                     purpose=purpose,
                     visual_worthy=visual_worthy,
                     diagnostic=False,
-                    engine=resolve_gate_engine(self.runtime, context),
+                    engine=resolve_gate_engine(self.runtime, context, field="visual_gate_engine"),
                 )
                 if not tier1.allow:
                     raise TaskError("proactive_image_" + tier1.reason,
@@ -92,7 +92,7 @@ class ProactiveImages:
                                thought_text=thought_text, purpose=purpose,
                                visual_worthy=visual_worthy)
             if not diagnostic:
-                engine = resolve_gate_engine(self.runtime, context, override=gate_engine)
+                engine = resolve_gate_engine(self.runtime, context, override=gate_engine, field="visual_gate_engine")
                 gate = await evaluate_visual_scene_gate(
                     thought_text=thought_text,
                     prompt_text=prompt,
