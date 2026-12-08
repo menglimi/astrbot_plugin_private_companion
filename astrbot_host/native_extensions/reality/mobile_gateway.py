@@ -253,6 +253,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         """Write an AMap result only when the target snapshot and grid are still current."""
         if not key or not isinstance(result, dict):
             return False
+        notified_users: list[str] = []
         with self._mobile_state_lock:
             if user_id is not None:
                 current = self._mobile_locations.get(user_id)
@@ -265,15 +266,17 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 if amap_cache_key(current.get('latitude'), current.get('longitude')) != key:
                     return False
                 current['amap'] = dict(result)
-                return True
-            applied = False
-            for current in self._mobile_locations.values():
-                if not isinstance(current, dict) or current.get('amap'):
-                    continue
-                if amap_cache_key(current.get('latitude'), current.get('longitude')) == key:
-                    current['amap'] = dict(result)
-                    applied = True
-            return applied
+                notified_users.append(user_id)
+            else:
+                for uid, current in self._mobile_locations.items():
+                    if not isinstance(current, dict) or current.get('amap'):
+                        continue
+                    if amap_cache_key(current.get('latitude'), current.get('longitude')) == key:
+                        current['amap'] = dict(result)
+                        notified_users.append(uid)
+        for uid in notified_users:
+            self._mobile_broadcast_event(uid, 'location_enriched', self._mobile_location_snapshot(uid))
+        return bool(notified_users)
 
     def _ensure_mobile_amap_task(self, key: str, latitude: Any, longitude: Any) -> asyncio.Task | None:
         """Deduplicate in-flight AMap reverse geocoding per quantized coordinate grid."""
@@ -1632,6 +1635,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     async def mobile_health(self) -> tuple[dict[str, Any], int]:
         """Return a deliberately small liveness response without credentials."""
+        features = {
+            'presence': True,
+            'refresh_token': True,
+            'qr_pairing': True,
+            'qr_redeem': True,
+            'device_management': True,
+            'events_ws': True,
+            'moment': True,
+            'map_proxy': self._mobile_has_map_extension(),
+        }
         return ({
             'ok': True,
             'data': {
@@ -1642,15 +1655,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'owner': 'astrbot_plugin_private_companion',
                 'execution_path': 'v2_native',
                 'gateway_version': PRODUCT_VERSION,
-                'features': {
-                    'presence': True,
-                    'refresh_token': True,
-                    'qr_pairing': True,
-                    'qr_redeem': True,
-                    'device_management': True,
-                    'events_ws': True,
-                    'map_proxy': False,
-                },
+                'features': features,
+                'capabilities': dict(features),
             },
         }, 200)
 
@@ -1714,12 +1720,14 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         # capability status on its next request after pairing succeeds.
         result = await self._mobile_status_response(
             creds['session'], session_token=creds['session_token'], discover_capabilities=False)
+        persona_info = self._mobile_persona_read(user_id)
         result['data']['session_token'] = creds['session_token']
         result['data']['session_expires_at'] = creds['session_expires_at']
         result['data']['refresh_token'] = creds['refresh_token']
         result['data']['refresh_expires_at'] = creds['refresh_expires_at']
         result['data']['device_id'] = creds['device_id']
         result['data']['api_version'] = MOBILE_API_VERSION
+        result['data']['role_name'] = _clean(persona_info.get('bot_name'), 24)
         logger.info('[RealityCompanion] Android 移动端已配对: user=%s device=%s', user_id, creds['device_name'])
         return (result, 200)
 
@@ -2541,7 +2549,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             self._mobile_locations[user_id] = item
         self._mobile_save_persisted_state()
         self._schedule_v2_location_notification(user_id)
-        return ({'ok': True, 'data': self._mobile_location_snapshot(user_id)}, 200)
+        snap = self._mobile_location_snapshot(user_id)
+        self._mobile_broadcast_event(user_id, 'location_enriched', snap)
+        return ({'ok': True, 'data': snap}, 200)
 
     def _mobile_persona_read(self, user_id: str) -> dict[str, Any]:
         """Use this phone's alias and its current V2 persona identity."""
@@ -2550,21 +2560,32 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if alias:
             return {'bot_name': alias, 'source': 'v2_mobile_alias'}
         try:
-            resolved = self.v2_host_api().mobile_target_context(user_id)
-            if resolved is None:
-                return {'bot_name': '', 'source': 'unavailable'}
-            session, application, context = resolved
-            from companion_v2.role_profile.context import ConversationRoleProfileContext
-            profile = ConversationRoleProfileContext(application.runtime).capture(context, self.controller.now())
-            name = profile['fields'].get('name') if profile else ''
-            if not name:
-                personas = getattr(getattr(session, 'bridge', None), 'personas', ())
-                personas = personas.values() if isinstance(personas, dict) else personas
-                persona = next((item for item in personas if item.role == context.role_binding.role), None)
-                name = getattr(persona, 'persona_id', '')
-            return {'bot_name': _mobile_persona_display_name(name, 12), 'source': 'v2_persona'}
+            api = self.v2_host_api()
+            target_fn = getattr(api, 'mobile_target_context', None) if api is not None else None
+            resolved = target_fn(user_id) if callable(target_fn) else None
+            if resolved is not None:
+                session, application, context = resolved
+                from companion_v2.role_profile.context import ConversationRoleProfileContext
+                profile = ConversationRoleProfileContext(application.runtime).capture(context, self.controller.now())
+                name = profile['fields'].get('name') if profile else ''
+                if not name:
+                    personas = getattr(getattr(session, 'bridge', None), 'personas', ())
+                    personas = personas.values() if isinstance(personas, dict) else personas
+                    persona = next((item for item in personas if item.role == context.role_binding.role), None)
+                    name = getattr(persona, 'persona_id', '')
+                if name:
+                    return {'bot_name': _mobile_persona_display_name(name, 12), 'source': 'v2_persona'}
+            reader = getattr(api, 'mobile_persona_read', None) if api is not None else None
+            if callable(reader):
+                host_persona = reader(user_id)
+                if isinstance(host_persona, dict) and _clean(host_persona.get('bot_name'), 12):
+                    return {'bot_name': _clean(host_persona.get('bot_name'), 12), 'source': 'v2_persona'}
         except Exception:
-            return {'bot_name': '', 'source': 'unavailable'}
+            pass
+        fallback_name = _clean(user.get('bot_name'), 12)
+        if fallback_name:
+            return {'bot_name': fallback_name, 'source': 'v2_persona'}
+        return {'bot_name': '', 'source': 'unavailable'}
 
     async def mobile_get_persona(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -2584,6 +2605,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         user = self._user(user_id, create=True)
         user['mobile_bot_name'] = name.strip()
         await asyncio.to_thread(self._save_data_sync)
+        self._mobile_notify_presence_changed(user_id, reason='persona_updated')
         return ({'ok': True, 'bot_name': name.strip(), 'source': 'v2_mobile_alias'}, 200)
 
     async def mobile_device_status(self) -> tuple[dict[str, Any], int]:
@@ -2892,7 +2914,25 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if isinstance(rv1, dict):
                 expires_at = _number(auth.get('expires_at'), now + self._mobile_location_ttl())
                 rv1['retain_until'] = min(now + self._mobile_location_ttl(), expires_at)
-        return ({'ok': True, 'data': self._mobile_location_snapshot(user_id)}, 200)
+            auth['last_seen_at'] = now
+            self._mobile_record_upload(auth, 'location_heartbeat', now)
+        self._mobile_save_persisted_state()
+        snap = self._mobile_location_snapshot(user_id)
+        bus = self._mobile_resolve_extension_bus()
+        if bus is not None and callable(getattr(bus, 'emit_event', None)):
+            try:
+                emitted = bus.emit_event('device.context_updated', {
+                    'user_id': user_id,
+                    'heartbeat': True,
+                    'location': snap,
+                    'ts': now,
+                })
+                if inspect.isawaitable(emitted):
+                    await emitted
+            except Exception:
+                pass
+        self._mobile_broadcast_event(user_id, 'location_enriched', {**snap, 'heartbeat': True})
+        return ({'ok': True, 'data': snap}, 200)
 
     async def mobile_revoke_location(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
@@ -2927,6 +2967,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     self._mobile_refresh_tokens.pop(rt_hash, None)
                     self._mobile_revoked_refresh_hashes.add(rt_hash)
                 if device_id:
+                    self._mobile_purge_device_retry_grace_locked(device_id)
                     for key, item in list(self._mobile_refresh_tokens.items()):
                         if (
                             isinstance(item, dict)
@@ -3060,6 +3101,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('POST', '/location', self.mobile_location),
             ('POST', '/location/heartbeat', self.mobile_location_heartbeat),
             ('POST', '/location/revoke', self.mobile_revoke_location),
+            ('POST', '/moment', self.mobile_moment),
             ('POST', '/device/status', self.mobile_device_status),
             ('POST', '/device/activity', self.mobile_device_activity),
             ('POST', '/telemetry', self.mobile_telemetry),
@@ -3118,6 +3160,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 self._mobile_server_bound_port = int(sockets[0].getsockname()[1])
             except (AttributeError, IndexError, TypeError, ValueError):
                 pass
+        self._mobile_attach_host_event_hooks()
         logger.info('[RealityCompanion] Android 移动端网关已监听: http://%s:%s', self._mobile_host(), self._mobile_server_bound_port)
         return True
 
@@ -3209,6 +3252,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                      ('/location', self.mobile_location, ['POST'], 'Reality Companion mobile location'),
                      ('/location/heartbeat', self.mobile_location_heartbeat, ['POST'], 'Reality Companion mobile location heartbeat'),
                      ('/location/revoke', self.mobile_revoke_location, ['POST'], 'Reality Companion revoke mobile location'),
+                     ('/moment', self.mobile_moment, ['POST'], 'Reality Companion mobile moment'),
                      ('/device/status', self.mobile_device_status, ['POST'], 'Reality Companion mobile device status'),
                      ('/device/activity', self.mobile_device_activity, ['POST'], 'Reality Companion mobile activity summary'),
                      ('/telemetry', self.mobile_telemetry, ['POST'], 'Reality Companion mobile telemetry'),

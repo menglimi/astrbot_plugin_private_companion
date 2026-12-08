@@ -86,6 +86,9 @@ class RealityHostEvents:
         except TaskError:
             return
         user = self.runtime._user(user_id, create=False)
+        notify_ws = getattr(self.runtime, "_mobile_notify_presence_changed", None)
+        if callable(notify_ws):
+            notify_ws(user_id, reason="private_message")
         if user is not None:
             self.schedule(self.runtime._maybe_handle_wakeup_feedback, event, user_id, user,
                           str(getattr(event, "message_str", "") or ""))

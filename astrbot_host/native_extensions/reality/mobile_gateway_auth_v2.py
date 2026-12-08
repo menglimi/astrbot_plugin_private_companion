@@ -8,10 +8,14 @@ map-plugin coupling, and zero natural-language semantic lexicons.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from datetime import datetime, timedelta, timezone
+import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
+import math
 import re
 import secrets
 import socket
@@ -40,6 +44,12 @@ MOBILE_QR_MIN_TTL_SECONDS = 30
 MOBILE_QR_MAX_TTL_SECONDS = 300
 MOBILE_QR_MAX_ACTIVE = 8
 MOBILE_EVENTS_WS_MAX_PER_USER = 8
+MOBILE_REFRESH_RETRY_GRACE_SECONDS = 15.0
+MOBILE_REFRESH_RETRY_GRACE_MAX = 128
+MOBILE_WS_BROADCAST_THROTTLE_SECONDS = 2.0
+MOBILE_WS_STATE_WATCH_INTERVAL_SECONDS = 5.0
+MOBILE_MOMENT_IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
+MOBILE_MOMENT_IDEMPOTENCY_MAX = 256
 
 _IPV4_TAILSCALE_CGNAT = ipaddress.IPv4Network('100.64.0.0/10')
 _IPV4_BENCHMARK_TUN = ipaddress.IPv4Network('198.18.0.0/15')  # RFC 2544 / TUN fake-IP
@@ -70,6 +80,87 @@ def _clean_device_id(value: Any) -> str:
     if not raw:
         return ''
     return re.sub(r'[^a-zA-Z0-9._:-]+', '', raw)[:64]
+
+
+def _clean_retry_nonce(value: Any) -> str:
+    raw = _clean_text(value, 128)
+    if len(raw) < 8:
+        return ''
+    cleaned = re.sub(r'[^a-zA-Z0-9._:-]+', '', raw)[:128]
+    return cleaned if len(cleaned) >= 8 else ''
+
+
+def _haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    earth_radius_km = 6371.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lam = math.radians(lng2 - lng1)
+    a = math.sin(d_phi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(d_lam / 2.0) ** 2
+    return round(2.0 * earth_radius_km * math.asin(min(1.0, math.sqrt(max(0.0, a)))), 2)
+
+
+def _extract_finite_coord(value: Any, low: float, high: float) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) and low <= num <= high else None
+
+
+def _derive_mood_from_axes(axes: Mapping[str, Any]) -> tuple[str, str]:
+    """Derive a neutral mood code and emoji strictly from numeric valence/arousal axes."""
+    valence = _safe_num(axes.get('valence'), 0.0)
+    arousal = _safe_num(axes.get('arousal'), 0.0)
+    if valence >= 0.35:
+        return ('bright_warm', '✨') if arousal >= 0.25 else ('calm_warm', '🌿')
+    if valence <= -0.35:
+        return ('tense', '🌧️') if arousal >= 0.25 else ('melancholy', '🌙')
+    if arousal >= 0.45:
+        return ('focused', '⚡')
+    if arousal <= -0.35:
+        return ('sleepy', '😴')
+    return ('calm_warm', '🌿')
+
+
+def _normalize_presence_weather(raw: Any, *, default_is_night: bool = False) -> dict[str, Any]:
+    """Ensure ``weather`` is always a non-null structured object for mobile clients."""
+    out: dict[str, Any] = {
+        'condition': 'unknown',
+        'label': '',
+        'icon': 'unknown',
+        'temperature_c': None,
+        'is_night': bool(default_is_night),
+    }
+    if not isinstance(raw, Mapping):
+        return out
+    cond = _clean_text(raw.get('condition') or raw.get('code') or raw.get('skycon'), 40)
+    label = _clean_text(raw.get('label') or raw.get('text') or raw.get('summary') or cond, 48)
+    icon = _clean_text(raw.get('icon') or cond, 40)
+    if cond:
+        out['condition'] = cond
+    if label:
+        out['label'] = label
+    if icon:
+        out['icon'] = icon
+    temp_raw = raw.get('temperature_c')
+    if temp_raw is None:
+        temp_raw = raw.get('temp_c') if raw.get('temp_c') is not None else raw.get('temperature')
+    if temp_raw is not None and not isinstance(temp_raw, bool):
+        try:
+            temp_val = float(temp_raw)
+            if math.isfinite(temp_val) and -90.0 <= temp_val <= 70.0:
+                out['temperature_c'] = round(temp_val, 1)
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get('is_night'), bool):
+        out['is_night'] = raw['is_night']
+    wmo = raw.get('weather_code')
+    if isinstance(wmo, int) and not isinstance(wmo, bool):
+        out['weather_code'] = wmo
+    return out
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -392,25 +483,69 @@ class MobileGatewayAuthV2Mixin:
         self._mobile_refresh_tokens: dict[str, dict[str, Any]] = {}
         self._mobile_revoked_refresh_hashes: set[str] = set()
         self._mobile_rotated_refresh_devices: dict[str, str] = {}
+        self._mobile_refresh_retry_grace: dict[str, dict[str, Any]] = {}
         self._mobile_pending_locations: dict[str, dict[str, Any]] = {}
         self._mobile_qr_codes: dict[str, dict[str, Any]] = {}
         self._mobile_event_ws_clients: dict[str, set[Any]] = {}
         self._mobile_event_ws_meta: dict[int, dict[str, Any]] = {}
+        self._mobile_ws_throttle_seconds: float = MOBILE_WS_BROADCAST_THROTTLE_SECONDS
+        self._mobile_ws_last_sent: dict[tuple[str, str], float] = {}
+        self._mobile_ws_pending_payloads: dict[tuple[str, str], dict[str, Any]] = {}
+        self._mobile_ws_throttle_handles: dict[tuple[str, str], Any] = {}
+        self._mobile_ws_presence_handles: dict[str, Any] = {}
+        self._mobile_ws_last_revisions: dict[str, tuple[Any, ...]] = {}
+        self._mobile_ws_watcher_task: asyncio.Task | None = None
+        self._mobile_bus_unsubscribers: list[Any] = []
+        self._mobile_moment_idempotency: dict[tuple[str, str], dict[str, Any]] = {}
+        self._mobile_moment_inflight: set[tuple[str, str]] = set()
         self._mobile_state_disk_protected: bool = False
         self._mobile_state_last_load_error: str = ''
 
+    def _mobile_detach_host_event_hooks(self) -> None:
+        unsubs = list(getattr(self, '_mobile_bus_unsubscribers', ()) or ())
+        self._mobile_bus_unsubscribers = []
+        for unsub in unsubs:
+            try:
+                if callable(unsub):
+                    unsub()
+            except Exception:
+                pass
+        watcher = getattr(self, '_mobile_ws_watcher_task', None)
+        self._mobile_ws_watcher_task = None
+        if isinstance(watcher, asyncio.Task) and not watcher.done():
+            watcher.cancel()
+
     async def _mobile_v2_stop_cleanup(self) -> None:
+        self._mobile_detach_host_event_hooks()
         sockets: list[Any] = []
+        handles: list[Any] = []
         with self._mobile_state_lock:
             for client_set in self._mobile_event_ws_clients.values():
                 sockets.extend(list(client_set))
+            handles.extend(list(self._mobile_ws_throttle_handles.values()))
+            handles.extend(list(self._mobile_ws_presence_handles.values()))
+            self._mobile_ws_throttle_handles.clear()
+            self._mobile_ws_presence_handles.clear()
+            self._mobile_ws_pending_payloads.clear()
+            self._mobile_ws_last_sent.clear()
+            self._mobile_ws_last_revisions.clear()
             self._mobile_event_ws_clients.clear()
             self._mobile_event_ws_meta.clear()
             self._mobile_refresh_tokens.clear()
             self._mobile_revoked_refresh_hashes.clear()
             self._mobile_rotated_refresh_devices.clear()
+            self._mobile_refresh_retry_grace.clear()
             self._mobile_pending_locations.clear()
             self._mobile_qr_codes.clear()
+            self._mobile_moment_idempotency.clear()
+            self._mobile_moment_inflight.clear()
+        for handle in handles:
+            try:
+                cancel = getattr(handle, 'cancel', None)
+                if callable(cancel):
+                    cancel()
+            except Exception:
+                pass
         for ws in sockets:
             try:
                 if not getattr(ws, 'closed', True):
@@ -644,8 +779,41 @@ class MobileGatewayAuthV2Mixin:
         """Gateway v2 canonical alias for ``POST /pair``."""
         return await self.mobile_pair()
 
+    def _mobile_retry_nonce_digest(self, retry_nonce: str, token_hash: str, device_id: str) -> str:
+        """Bind a single-use refresh retry_nonce to its rotated token hash & device_id via HMAC."""
+        secret = self._mobile_pairing_scope_hash() or 'mobile-v2-grace'
+        msg = f'retry-grace:{token_hash}:{device_id}:{retry_nonce}'.encode('utf-8')
+        return hmac.new(secret.encode('utf-8'), msg, hashlib.sha256).hexdigest()
+
+    def _mobile_prune_retry_grace_locked(self, now: float) -> None:
+        for key, entry in list(self._mobile_refresh_retry_grace.items()):
+            if not isinstance(entry, dict) or _safe_num(entry.get('expires_at')) <= now:
+                self._mobile_refresh_retry_grace.pop(key, None)
+        if len(self._mobile_refresh_retry_grace) > MOBILE_REFRESH_RETRY_GRACE_MAX:
+            oldest = sorted(
+                self._mobile_refresh_retry_grace.items(),
+                key=lambda pair: _safe_num(pair[1].get('expires_at')),
+            )[: max(1, len(self._mobile_refresh_retry_grace) - MOBILE_REFRESH_RETRY_GRACE_MAX)]
+            for key, _ in oldest:
+                self._mobile_refresh_retry_grace.pop(key, None)
+
+    def _mobile_purge_device_retry_grace_locked(self, device_id: str) -> None:
+        if not device_id:
+            return
+        for key, entry in list(self._mobile_refresh_retry_grace.items()):
+            if isinstance(entry, dict) and _clean_device_id(entry.get('device_id')) == device_id:
+                self._mobile_refresh_retry_grace.pop(key, None)
+
     async def mobile_auth_refresh(self) -> tuple[dict[str, Any], int]:
-        """Rotate a 30-day sliding refresh token into a fresh session + refresh pair."""
+        """Rotate a 30-day sliding refresh token into a fresh session + refresh pair.
+
+        Supports a strictly scoped, zero-plaintext single-use network-failover
+        retry grace window (<= 15s) ONLY when both non-empty ``retry_nonce`` and
+        non-empty ``device_id`` match the immediately preceding rotation and the
+        child refresh token has not yet been rotated or revoked. Any replay
+        without a matching ``retry_nonce``, after 15s, or a second replay after
+        grace consumption triggers full RFC 6819 device revocation.
+        """
         if self._mobile_runtime_stopped or not self._mobile_enabled():
             return self._mobile_json_error_v2('移动端网关未启用', 503, code='gateway_disabled')
         if self._mobile_pair_rate_limited():
@@ -656,27 +824,58 @@ class MobileGatewayAuthV2Mixin:
             return self._mobile_json_error_v2('刷新令牌无效', 401, code='refresh_token_invalid')
         req_device_id = _clean_device_id(payload.get('device_id'))
         req_device_name = _clean_text(payload.get('device_name'), 100)
+        req_retry_nonce = _clean_retry_nonce(payload.get('retry_nonce') or payload.get('idempotency_key'))
         now = time.time()
         current_pairing_hash = self._mobile_pairing_scope_hash()
         candidate_hash = self._mobile_token_key(raw_refresh)
 
         matched_hash = ''
         matched_entry: dict[str, Any] | None = None
+        grace_match: dict[str, Any] | None = None
         expired_hit = False
         revoked_hit = False
         reused_hit = False
         with self._mobile_state_lock:
+            self._mobile_prune_retry_grace_locked(now)
             reused_device = self._mobile_rotated_refresh_devices.get(candidate_hash, '')
             if reused_device:
-                reused_hit = True
-                # RFC 6819 / OAuth2 reuse detection: revoke all active sessions & refresh tokens for this device.
-                for tok_hash, tok_entry in list(self._mobile_refresh_tokens.items()):
-                    if isinstance(tok_entry, dict) and _clean_device_id(tok_entry.get('device_id')) == reused_device:
-                        self._mobile_refresh_tokens.pop(tok_hash, None)
-                        self._mobile_revoked_refresh_hashes.add(tok_hash)
-                for sess_hash, sess_entry in list(self._mobile_sessions.items()):
-                    if isinstance(sess_entry, dict) and _clean_device_id(sess_entry.get('device_id')) == reused_device:
-                        self._mobile_sessions.pop(sess_hash, None)
+                grace_entry = self._mobile_refresh_retry_grace.get(candidate_hash)
+                grace_ok = False
+                if (
+                    isinstance(grace_entry, dict)
+                    and req_retry_nonce
+                    and req_device_id
+                    and _safe_num(grace_entry.get('expires_at')) >= now
+                    and hmac.compare_digest(req_device_id, _clean_device_id(grace_entry.get('device_id')))
+                    and hmac.compare_digest(req_device_id, reused_device)
+                ):
+                    expected_digest = _clean_text(grace_entry.get('nonce_digest'), 128)
+                    actual_digest = self._mobile_retry_nonce_digest(req_retry_nonce, candidate_hash, req_device_id)
+                    child_hash = _clean_text(grace_entry.get('issued_refresh_hash'), 128)
+                    child_entry = self._mobile_refresh_tokens.get(child_hash) if child_hash else None
+                    if (
+                        expected_digest
+                        and hmac.compare_digest(expected_digest, actual_digest)
+                        and isinstance(child_entry, dict)
+                        and child_entry.get('revoked') is not True
+                        and self._mobile_session_matches_pairing(child_entry, current_pairing_hash)
+                        and _safe_num(child_entry.get('expires_at')) > now
+                    ):
+                        # Single-use: atomically destroy the grace record on hit!
+                        self._mobile_refresh_retry_grace.pop(candidate_hash, None)
+                        grace_match = dict(grace_entry)
+                        grace_ok = True
+                if not grace_ok:
+                    reused_hit = True
+                    self._mobile_purge_device_retry_grace_locked(reused_device)
+                    # RFC 6819 / OAuth2 reuse detection: revoke all active sessions & refresh tokens for this device.
+                    for tok_hash, tok_entry in list(self._mobile_refresh_tokens.items()):
+                        if isinstance(tok_entry, dict) and _clean_device_id(tok_entry.get('device_id')) == reused_device:
+                            self._mobile_refresh_tokens.pop(tok_hash, None)
+                            self._mobile_revoked_refresh_hashes.add(tok_hash)
+                    for sess_hash, sess_entry in list(self._mobile_sessions.items()):
+                        if isinstance(sess_entry, dict) and _clean_device_id(sess_entry.get('device_id')) == reused_device:
+                            self._mobile_sessions.pop(sess_hash, None)
             elif candidate_hash in self._mobile_revoked_refresh_hashes:
                 revoked_hit = True
             else:
@@ -698,6 +897,50 @@ class MobileGatewayAuthV2Mixin:
                         matched_entry = None
                         expired_hit = True
         self._mobile_reconcile_pending_state()
+        if grace_match is not None:
+            user_id = _clean_text(grace_match.get('user_id'), 120)
+            device_id = _clean_device_id(grace_match.get('device_id'))
+            device_name = req_device_name or _clean_text(grace_match.get('device_name'), 100) or '陪伴终端 Android'
+            configured_user = self._mobile_allowed_user_id()
+            if configured_user and user_id != configured_user:
+                return self._mobile_json_error_v2('绑定用户已变更，请重新配对', 401, code='refresh_token_invalid')
+            _host_context, host_err = self._mobile_verify_v2_pairing_user(user_id)
+            if host_err is not None:
+                return host_err
+            superseded_refresh_hash = _clean_text(grace_match.get('issued_refresh_hash'), 128)
+            with self._mobile_state_lock:
+                if superseded_refresh_hash:
+                    self._mobile_refresh_tokens.pop(superseded_refresh_hash, None)
+                    self._mobile_rotated_refresh_devices[superseded_refresh_hash] = device_id
+                for old_sess_hash, old_sess in list(self._mobile_sessions.items()):
+                    if (
+                        isinstance(old_sess, dict)
+                        and _clean_text(old_sess.get('user_id'), 120) == user_id
+                        and _clean_device_id(old_sess.get('device_id')) == device_id
+                    ):
+                        self._mobile_sessions.pop(old_sess_hash, None)
+            # Re-issue fresh credentials without ever storing plaintext tokens in memory or disk.
+            creds = self._mobile_issue_device_credentials(
+                user_id,
+                device_name=device_name,
+                device_id=device_id,
+                now=now,
+            )
+            self._mobile_pair_rate_limited(succeeded=True)
+            return ({
+                'ok': True,
+                'data': {
+                    'api_version': MOBILE_API_VERSION_V2,
+                    'user_id': user_id,
+                    'device_id': creds['device_id'],
+                    'device_name': creds['device_name'],
+                    'session_token': creds['session_token'],
+                    'session_expires_at': creds['session_expires_at'],
+                    'refresh_token': creds['refresh_token'],
+                    'refresh_expires_at': creds['refresh_expires_at'],
+                    'grace_retry': True,
+                },
+            }, 200)
         if reused_hit:
             self._mobile_save_persisted_state(explicit_empty=True)
             return self._mobile_json_error_v2(
@@ -740,6 +983,7 @@ class MobileGatewayAuthV2Mixin:
         with self._mobile_state_lock:
             self._mobile_refresh_tokens.pop(matched_hash, None)
             self._mobile_rotated_refresh_devices[matched_hash] = device_id
+            self._mobile_purge_device_retry_grace_locked(device_id)
             if len(self._mobile_rotated_refresh_devices) > 256:
                 for stale_key in list(self._mobile_rotated_refresh_devices.keys())[:64]:
                     self._mobile_rotated_refresh_devices.pop(stale_key, None)
@@ -757,6 +1001,18 @@ class MobileGatewayAuthV2Mixin:
             device_id=device_id,
             now=now,
         )
+        if req_retry_nonce and req_device_id and hmac.compare_digest(req_device_id, device_id):
+            issued_refresh_hash = self._mobile_token_key(creds['refresh_token'])
+            with self._mobile_state_lock:
+                self._mobile_prune_retry_grace_locked(now)
+                self._mobile_refresh_retry_grace[matched_hash] = {
+                    'user_id': user_id,
+                    'device_id': device_id,
+                    'device_name': device_name,
+                    'nonce_digest': self._mobile_retry_nonce_digest(req_retry_nonce, matched_hash, device_id),
+                    'issued_refresh_hash': issued_refresh_hash,
+                    'expires_at': now + MOBILE_REFRESH_RETRY_GRACE_SECONDS,
+                }
         self._mobile_pair_rate_limited(succeeded=True)
         return ({
             'ok': True,
@@ -782,7 +1038,11 @@ class MobileGatewayAuthV2Mixin:
         self._mobile_reconcile_pending_state()
         self._mobile_cleanup_sessions()
         now = time.time()
-        current_pairing_hash = self._mobile_pairing_scope_hash()
+        current_pairing_hash = (
+            self._mobile_pairing_scope_hash()
+            if callable(getattr(self, '_cfg_str', None))
+            else ''
+        )
         by_device: dict[str, dict[str, Any]] = {}
         with self._mobile_state_lock:
             for token_hash, session in self._mobile_sessions.items():
@@ -924,6 +1184,7 @@ class MobileGatewayAuthV2Mixin:
                     refresh_revoked += 1
                     if uid:
                         affected_users.add(uid)
+            self._mobile_purge_device_retry_grace_locked(target_dev)
             for uid in affected_users:
                 self._mobile_snapshot_owner.session_changed(uid)
                 for ws in list(self._mobile_event_ws_clients.get(uid, ())):
@@ -960,6 +1221,7 @@ class MobileGatewayAuthV2Mixin:
                     affected_users.add(_clean_text(rt.get('user_id'), 120))
             self._mobile_sessions.clear()
             self._mobile_refresh_tokens.clear()
+            self._mobile_refresh_retry_grace.clear()
             self._mobile_qr_codes.clear()
             self._mobile_state_disk_protected = False
             for uid in affected_users:
@@ -1201,6 +1463,44 @@ class MobileGatewayAuthV2Mixin:
             return self._mobile_json_error_v2(str(exc), 400, code='qr_issue_failed')
         return ({'ok': True, 'data': issued}, 200)
 
+    def _mobile_qr_status_lookup(self, *, qr_id: str = '', code: str = '') -> dict[str, Any]:
+        """Inspect status of a minted QR code by ``qr_id`` or raw ``code``."""
+        clean_id = _clean_text(qr_id, 64)
+        clean_code = _clean_text(code, 128)
+        now = time.time()
+        current_pairing_hash = self._mobile_pairing_scope_hash()
+        found: dict[str, Any] | None = None
+        with self._mobile_state_lock:
+            if clean_code:
+                candidate_hash = self._mobile_token_key(clean_code)
+                for stored_hash, entry in self._mobile_qr_codes.items():
+                    if hmac.compare_digest(stored_hash, candidate_hash):
+                        found = dict(entry)
+                        break
+            elif clean_id:
+                for entry in self._mobile_qr_codes.values():
+                    if entry.get('qr_id') == clean_id:
+                        found = dict(entry)
+                        break
+        if found is None:
+            return {'qr_id': clean_id, 'state': 'not_found'}
+        if not self._mobile_session_matches_pairing(found, current_pairing_hash):
+            state = 'invalidated'
+        elif found.get('used'):
+            state = 'claimed'
+        elif _safe_num(found.get('expires_at')) <= now:
+            state = 'expired'
+        else:
+            state = 'pending'
+        return {
+            'qr_id': _clean_text(found.get('qr_id'), 64),
+            'state': state,
+            'expires_at': _safe_num(found.get('expires_at')),
+            'claimed_at': found.get('used_at'),
+            'device_id': _clean_device_id(found.get('claimed_device_id')),
+            'device_name': _clean_text(found.get('claimed_device_name'), 100),
+        }
+
     async def mobile_auth_qr_status(self) -> tuple[dict[str, Any], int]:
         """Inspect status of a minted QR code (``GET /auth/qr-status``)."""
         if self._mobile_runtime_stopped or not self._mobile_enabled():
@@ -1213,41 +1513,8 @@ class MobileGatewayAuthV2Mixin:
         code = _clean_text(payload.get('code'), 128)
         if not qr_id and not code:
             return self._mobile_json_error_v2('缺少 qr_id 或 code 参数', 400, code='qr_id_required')
-        now = time.time()
-        current_pairing_hash = self._mobile_pairing_scope_hash()
-        found: dict[str, Any] | None = None
-        with self._mobile_state_lock:
-            if code:
-                candidate_hash = self._mobile_token_key(code)
-                for stored_hash, entry in self._mobile_qr_codes.items():
-                    if hmac.compare_digest(stored_hash, candidate_hash):
-                        found = dict(entry)
-                        break
-            elif qr_id:
-                for entry in self._mobile_qr_codes.values():
-                    if entry.get('qr_id') == qr_id:
-                        found = dict(entry)
-                        break
-        if found is None:
-            return ({'ok': True, 'data': {'state': 'not_found'}}, 200)
-        if not self._mobile_session_matches_pairing(found, current_pairing_hash):
-            state = 'invalidated'
-        elif found.get('used'):
-            state = 'claimed'
-        elif _safe_num(found.get('expires_at')) <= now:
-            state = 'expired'
-        else:
-            state = 'pending'
-        return ({
-            'ok': True,
-            'data': {
-                'qr_id': _clean_text(found.get('qr_id'), 64),
-                'state': state,
-                'expires_at': _safe_num(found.get('expires_at')),
-                'claimed_at': found.get('used_at'),
-                'device_id': _clean_device_id(found.get('claimed_device_id')),
-            },
-        }, 200)
+        status_data = self._mobile_qr_status_lookup(qr_id=qr_id, code=code)
+        return ({'ok': True, 'data': status_data}, 200)
 
     async def mobile_auth_qr_redeem(self) -> tuple[dict[str, Any], int]:
         """Single-use atomic QR pairing code redemption (``POST /auth/qr-redeem`` / ``/auth/qr-claim``)."""
@@ -1312,6 +1579,7 @@ class MobileGatewayAuthV2Mixin:
         with self._mobile_state_lock:
             if matched_hash in self._mobile_qr_codes:
                 self._mobile_qr_codes[matched_hash]['claimed_device_id'] = creds['device_id']
+                self._mobile_qr_codes[matched_hash]['claimed_device_name'] = creds['device_name']
         self._mobile_pair_rate_limited(succeeded=True)
         result = await self._mobile_status_response(
             creds['session'], session_token=creds['session_token'], discover_capabilities=False,
@@ -1379,42 +1647,397 @@ class MobileGatewayAuthV2Mixin:
         finally:
             _mobile_request_state.reset(ctx_tok)
 
+    def _mobile_resolve_extension_bus(self) -> Any | None:
+        getter = getattr(self, '_mobile_extension_bus', None)
+        if callable(getter):
+            try:
+                bus = getter()
+                if bus is not None:
+                    return bus
+            except Exception:
+                pass
+        for owner in (
+            self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None,
+            getattr(self, 'controller', None),
+        ):
+            if owner is None:
+                continue
+            bus = getattr(owner, 'extension_bus', None)
+            if bus is not None:
+                return bus
+        return None
+
+    def _mobile_has_map_extension(self, api: Any | None = None) -> bool:
+        bus = self._mobile_resolve_extension_bus()
+        if bus is not None:
+            mounts = getattr(bus, 'http_mounts', None)
+            if mounts is not None:
+                for attr in ('has_prefix', 'has_mount'):
+                    fn = getattr(mounts, attr, None)
+                    if callable(fn):
+                        try:
+                            if fn('/map'):
+                                return True
+                        except Exception:
+                            pass
+                entries = getattr(mounts, '_mounts', None) or getattr(mounts, 'mounts', None)
+                if isinstance(entries, Mapping) and any(str(k).startswith('/map') for k in entries):
+                    return True
+            providers = getattr(bus, 'world_globe', None) or getattr(bus, 'globe_providers', None)
+            if providers:
+                try:
+                    if len(providers) > 0:
+                        return True
+                except Exception:
+                    pass
+        if api is not None:
+            caps_fn = getattr(api, 'capabilities', None)
+            if callable(caps_fn):
+                try:
+                    caps = caps_fn()
+                    if isinstance(caps, Mapping) and caps.get('map_proxy') is True:
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _mobile_read_cached_weather(self, application: Any, location_city: str) -> dict[str, Any] | None:
+        """Read already-cached weather from host ports without blocking on external HTTP."""
+        for attr_owner in (application, getattr(application, 'calendar_planning', None), getattr(application, 'daily_outfit', None)):
+            if attr_owner is None:
+                continue
+            port = getattr(attr_owner, 'weather_port', None)
+            if port is None:
+                continue
+            for method_name in ('cached_weather', 'peek', 'get_cached', 'last_weather', 'snapshot'):
+                fn = getattr(port, method_name, None)
+                if not callable(fn):
+                    continue
+                try:
+                    raw = fn(location_city) if location_city else fn()
+                except TypeError:
+                    try:
+                        raw = fn()
+                    except Exception:
+                        continue
+                except Exception:
+                    continue
+                if isinstance(raw, Mapping) and raw:
+                    return dict(raw)
+            cache = getattr(port, '_cache', None) or getattr(port, 'cache', None)
+            if isinstance(cache, Mapping) and cache:
+                entry = cache.get(location_city) if location_city else None
+                if entry is None:
+                    entry = next(iter(cache.values()), None)
+                if isinstance(entry, tuple) and entry:
+                    for item in entry:
+                        if isinstance(item, Mapping):
+                            return dict(item)
+                elif isinstance(entry, Mapping):
+                    inner = entry.get('weather') or entry.get('data') or entry
+                    if isinstance(inner, Mapping):
+                        return dict(inner)
+        return None
+
     async def _mobile_build_presence(self, user_id: str) -> dict[str, Any]:
         now = time.time()
+        at_utc = datetime.fromtimestamp(now, tz=timezone.utc)
         persona = self._mobile_persona_read(user_id)
         role_name = _clean_text(persona.get('bot_name'), 24) if isinstance(persona, dict) else ''
         mood = 'calm_warm'
         mood_label = '平静陪伴中'
         mood_emoji = '🌿'
         tz_name = _clean_text(getattr(self, 'environment_perception_timezone', ''), 80) or 'Asia/Shanghai'
-        weather_out: dict[str, Any] = {
-            'condition': 'unknown',
-            'label': '',
-            'icon': 'unknown',
-            'temperature_c': None,
-            'is_night': False,
-        }
+        local_city = ''
+        room = ''
+        activity = ''
+        short_quote = ''
+        companion_coords: dict[str, float] | None = None
+        world_mode = ''
+        world_name = ''
+        place_name = ''
+        raw_weather: Mapping[str, Any] | None = None
         source = 'defaults'
+        map_available = False
 
+        api = None
         try:
-            api = self.v2_host_api()
-            resolved = (
-                api.mobile_target_context(user_id)
-                if api is not None and callable(getattr(api, 'mobile_target_context', None))
-                else None
-            )
-            if isinstance(resolved, tuple) and len(resolved) == 3:
-                _sess, application, context = resolved
-                source = 'v2_state'
-                role_state = getattr(application, 'role_state', None)
-                if role_state is not None and callable(getattr(role_state, 'current_mood', None)):
-                    mood_info = role_state.current_mood(context)
-                    if isinstance(mood_info, dict):
-                        mood = _clean_text(mood_info.get('mood') or mood, 32) or mood
-                        mood_label = _clean_text(mood_info.get('label') or mood_label, 40) or mood_label
-                        mood_emoji = _clean_text(mood_info.get('emoji') or mood_emoji, 8) or mood_emoji
+            getter = getattr(self, 'v2_host_api', None)
+            api = getter() if callable(getter) else None
         except Exception:
-            pass
+            api = None
+
+        application = None
+        context = None
+        if api is not None:
+            map_available = self._mobile_has_map_extension(api)
+            try:
+                resolved = (
+                    api.mobile_target_context(user_id)
+                    if callable(getattr(api, 'mobile_target_context', None))
+                    else None
+                )
+                if isinstance(resolved, tuple) and len(resolved) == 3:
+                    _sess, application, context = resolved
+                    source = 'v2_state'
+            except Exception:
+                application, context = None, None
+
+            # 1. Optional timezone policy from host API (compatible with both key conventions)
+            tz_getter = getattr(api, 'get_timezone_policy', None)
+            if callable(tz_getter):
+                try:
+                    tz_doc = tz_getter(context=context) if context is not None else tz_getter()
+                except TypeError:
+                    try:
+                        tz_doc = tz_getter()
+                    except Exception:
+                        tz_doc = None
+                except Exception:
+                    tz_doc = None
+                if isinstance(tz_doc, Mapping):
+                    candidate_tz = _clean_text(
+                        tz_doc.get('effective_role_timezone') or tz_doc.get('effective_timezone') or tz_doc.get('timezone'),
+                        80,
+                    )
+                    if candidate_tz:
+                        tz_name = candidate_tz
+
+            # 2. Optional companion mood bridge API
+            mood_getter = getattr(api, 'get_companion_mood', None)
+            if callable(mood_getter):
+                try:
+                    mood_doc = mood_getter(user_id=user_id)
+                except TypeError:
+                    try:
+                        mood_doc = mood_getter(user_id)
+                    except Exception:
+                        mood_doc = None
+                except Exception:
+                    mood_doc = None
+                if isinstance(mood_doc, Mapping):
+                    source = 'v2_state'
+                    m_axes = mood_doc.get('axes') if isinstance(mood_doc.get('axes'), Mapping) else None
+                    if m_axes:
+                        mood, mood_emoji = _derive_mood_from_axes(m_axes)
+                    m_code = _clean_text(mood_doc.get('mood') or mood_doc.get('code'), 32)
+                    m_label = _clean_text(mood_doc.get('label') or mood_doc.get('description') or mood_doc.get('summary'), 60)
+                    m_emoji = _clean_text(mood_doc.get('emoji'), 8)
+                    if m_code:
+                        mood = m_code
+                    if m_label:
+                        mood_label = m_label
+                    if m_emoji:
+                        mood_emoji = m_emoji
+
+            # 3. Direct V2 role_state / calendar / continuity read (never calls nonexistent current_mood!)
+            if application is not None and context is not None:
+                role_state_svc = getattr(application, 'role_state', None)
+                state_settings: Mapping[str, Any] = {}
+                if role_state_svc is not None:
+                    settings_fn = getattr(role_state_svc, 'settings', None)
+                    if callable(settings_fn):
+                        try:
+                            raw_settings = settings_fn(context)
+                            if isinstance(raw_settings, tuple) and raw_settings and isinstance(raw_settings[0], Mapping):
+                                state_settings = raw_settings[0]
+                            elif isinstance(raw_settings, Mapping):
+                                state_settings = raw_settings
+                        except Exception:
+                            state_settings = {}
+                    if state_settings:
+                        cfg_tz = _clean_text(state_settings.get('timezone') or state_settings.get('role_timezone'), 80)
+                        if cfg_tz:
+                            tz_name = cfg_tz
+                        cfg_city = _clean_text(
+                            state_settings.get('weather_location')
+                            or state_settings.get('city')
+                            or state_settings.get('location_city'),
+                            48,
+                        )
+                        if cfg_city:
+                            local_city = cfg_city
+                    read_fn = getattr(role_state_svc, 'read', None)
+                    if callable(read_fn):
+                        raw_state = None
+                        try:
+                            raw_state = read_fn(context, at=at_utc, injection=True)
+                        except TypeError:
+                            try:
+                                raw_state = read_fn(context, at=at_utc)
+                            except TypeError:
+                                try:
+                                    raw_state = read_fn(context)
+                                except Exception:
+                                    raw_state = None
+                            except Exception:
+                                raw_state = None
+                        except Exception:
+                            raw_state = None
+                        if isinstance(raw_state, Mapping):
+                            values = raw_state.get('values') if isinstance(raw_state.get('values'), Mapping) else raw_state
+                            raw_mood = values.get('mood')
+                            if isinstance(raw_mood, Mapping):
+                                axes = raw_mood.get('axes') if isinstance(raw_mood.get('axes'), Mapping) else None
+                                if axes:
+                                    mood, mood_emoji = _derive_mood_from_axes(axes)
+                                m_code = _clean_text(raw_mood.get('mood') or raw_mood.get('code'), 32)
+                                m_desc = _clean_text(raw_mood.get('description') or raw_mood.get('label'), 60)
+                                m_emoji = _clean_text(raw_mood.get('emoji'), 8)
+                                if m_code:
+                                    mood = m_code
+                                if m_desc:
+                                    mood_label = m_desc
+                                if m_emoji:
+                                    mood_emoji = m_emoji
+                            elif isinstance(raw_mood, str) and raw_mood.strip():
+                                mood_label = _clean_text(raw_mood, 60)
+                            loc_text = _clean_text(values.get('location'), 60)
+                            room_cat = _clean_text(values.get('room_category'), 40)
+                            busy_text = _clean_text(values.get('busy'), 60)
+                            if room_cat:
+                                room = room_cat
+                            elif loc_text:
+                                place_name = loc_text
+                            if loc_text and not place_name:
+                                place_name = loc_text
+                            if busy_text and not activity:
+                                activity = busy_text
+                            sleep_exec = raw_state.get('sleep_execution')
+                            if isinstance(sleep_exec, Mapping):
+                                sleep_tz = _clean_text(sleep_exec.get('timezone'), 80)
+                                if sleep_tz:
+                                    tz_name = sleep_tz
+                            lease = raw_state.get('life_lease') or raw_state.get('active_episode')
+                            if isinstance(lease, Mapping):
+                                lease_act = _clean_text(lease.get('activity'), 80)
+                                if lease_act:
+                                    activity = lease_act
+                            state_weather = raw_state.get('weather') or values.get('weather')
+                            if isinstance(state_weather, Mapping):
+                                raw_weather = state_weather
+
+                # Active calendar item provides current real activity when present
+                cal_svc = getattr(application, 'calendar', None)
+                if cal_svc is not None and callable(getattr(cal_svc, 'occurrences', None)):
+                    try:
+                        occ = cal_svc.occurrences(context, start=at_utc - timedelta(hours=2), end=at_utc + timedelta(hours=2))
+                        items = occ.get('items', ()) if isinstance(occ, Mapping) else ()
+                        for item in items:
+                            if not isinstance(item, Mapping):
+                                continue
+                            if _clean_text(item.get('state'), 32) == 'cancelled':
+                                continue
+                            s_raw = _clean_text(item.get('start') or item.get('start_at'), 64)
+                            e_raw = _clean_text(item.get('end') or item.get('end_at'), 64)
+                            try:
+                                s_dt = datetime.fromisoformat(s_raw.replace('Z', '+00:00')) if s_raw else None
+                                e_dt = datetime.fromisoformat(e_raw.replace('Z', '+00:00')) if e_raw else None
+                            except ValueError:
+                                s_dt, e_dt = None, None
+                            if s_dt is not None and e_dt is not None:
+                                if s_dt.tzinfo is None:
+                                    s_dt = s_dt.replace(tzinfo=timezone.utc)
+                                if e_dt.tzinfo is None:
+                                    e_dt = e_dt.replace(tzinfo=timezone.utc)
+                                if s_dt <= at_utc <= e_dt:
+                                    title = _clean_text(item.get('title'), 80)
+                                    if title:
+                                        activity = title
+                                    item_room = _clean_text(item.get('room_category'), 40)
+                                    if item_room and not room:
+                                        room = item_room
+                                    item_loc = _clean_text(item.get('location'), 60)
+                                    if item_loc and not place_name:
+                                        place_name = item_loc
+                                    break
+                    except Exception:
+                        pass
+
+                # Non-blocking cached weather lookup from host weather_port
+                if raw_weather is None:
+                    cached_w = self._mobile_read_cached_weather(application, local_city)
+                    if isinstance(cached_w, Mapping):
+                        raw_weather = cached_w
+                        if not local_city:
+                            local_city = _clean_text(cached_w.get('city') or cached_w.get('location'), 48)
+
+            # 4. Optional continuity snapshot (get_companion_snapshot)
+            snap_fn = getattr(api, 'get_companion_snapshot', None)
+            if callable(snap_fn):
+                try:
+                    snap = snap_fn(context=context, now=at_utc) if context is not None else snap_fn(now=at_utc)
+                except TypeError:
+                    try:
+                        snap = snap_fn()
+                    except Exception:
+                        snap = None
+                except Exception:
+                    snap = None
+                if isinstance(snap, Mapping):
+                    lease = snap.get('life_lease') or snap.get('active_episode')
+                    if isinstance(lease, Mapping) and not activity:
+                        activity = _clean_text(lease.get('activity'), 80)
+                    tz_pol = snap.get('timezone_policy')
+                    if isinstance(tz_pol, Mapping):
+                        snap_tz = _clean_text(
+                            tz_pol.get('effective_role_timezone') or tz_pol.get('effective_timezone'),
+                            80,
+                        )
+                        if snap_tz:
+                            tz_name = snap_tz
+                    if isinstance(snap.get('weather'), Mapping) and raw_weather is None:
+                        raw_weather = snap['weather']
+                    if not local_city:
+                        local_city = _clean_text(snap.get('local_city') or snap.get('city'), 48)
+
+            # 5. Optional world/map telemetry (collect_world_globe) - never blocks or errors when map absent
+            globe_fn = getattr(api, 'collect_world_globe', None)
+            if callable(globe_fn):
+                try:
+                    globe = globe_fn(user_id=user_id)
+                    if inspect.isawaitable(globe):
+                        globe = await asyncio.wait_for(globe, timeout=1.5)
+                except TypeError:
+                    try:
+                        globe = globe_fn()
+                        if inspect.isawaitable(globe):
+                            globe = await asyncio.wait_for(globe, timeout=1.5)
+                    except Exception:
+                        globe = None
+                except Exception:
+                    globe = None
+                if isinstance(globe, Mapping) and (globe.get('available') is True or globe.get('world_mode') or globe.get('place_name') or globe.get('coordinates')):
+                    map_available = True
+                    source = 'map_world' if source == 'defaults' else 'v2_state+map'
+                    world_mode = _clean_text(globe.get('world_mode') or globe.get('mode'), 40)
+                    world_name = _clean_text(globe.get('world_name') or globe.get('world'), 60)
+                    g_place = _clean_text(globe.get('place_name') or globe.get('place'), 60)
+                    if g_place:
+                        place_name = g_place
+                    g_city = _clean_text(globe.get('city') or globe.get('local_city'), 48)
+                    if g_city:
+                        local_city = g_city
+                    g_room = _clean_text(globe.get('room') or globe.get('room_name'), 48)
+                    if g_room:
+                        room = g_room
+                    g_act = _clean_text(globe.get('activity'), 80)
+                    if g_act and not activity:
+                        activity = g_act
+                    g_quote = _clean_text(globe.get('short_quote') or globe.get('quote'), 120)
+                    if g_quote:
+                        short_quote = g_quote
+                    g_tz = _clean_text(globe.get('timezone'), 80)
+                    if g_tz:
+                        tz_name = g_tz
+                    if isinstance(globe.get('weather'), Mapping):
+                        raw_weather = globe['weather']
+                    coords_obj = globe.get('coordinates') or globe.get('companion_coords')
+                    if isinstance(coords_obj, Mapping):
+                        c_lat = _extract_finite_coord(coords_obj.get('lat') if coords_obj.get('lat') is not None else coords_obj.get('latitude'), -90.0, 90.0)
+                        c_lng = _extract_finite_coord(coords_obj.get('lng') if coords_obj.get('lng') is not None else coords_obj.get('longitude'), -180.0, 180.0)
+                        if c_lat is not None and c_lng is not None:
+                            companion_coords = {'lat': c_lat, 'lng': c_lng}
 
         try:
             tz = zoneinfo.ZoneInfo(tz_name)
@@ -1425,9 +2048,11 @@ class MobileGatewayAuthV2Mixin:
             except Exception:
                 tz = timezone.utc
         local_dt = datetime.fromtimestamp(now, tz=tz)
-        weather_out['is_night'] = local_dt.hour < 6 or local_dt.hour >= 19
+        default_is_night = local_dt.hour < 6 or local_dt.hour >= 19
+        weather_out = _normalize_presence_weather(raw_weather, default_is_night=default_is_night)
 
         user_city = ''
+        distance_km: float | None = None
         with self._mobile_state_lock:
             stored_loc = self._mobile_locations.get(user_id)
             raw_loc = dict(stored_loc) if isinstance(stored_loc, dict) else None
@@ -1436,6 +2061,11 @@ class MobileGatewayAuthV2Mixin:
             if received_at and now - received_at <= self._mobile_location_ttl():
                 amap = raw_loc.get('amap') if isinstance(raw_loc.get('amap'), dict) else {}
                 user_city = _clean_text(amap.get('city') or amap.get('province'), 40)
+                if companion_coords is not None:
+                    u_lat = _extract_finite_coord(raw_loc.get('latitude'), -90.0, 90.0)
+                    u_lng = _extract_finite_coord(raw_loc.get('longitude'), -180.0, 180.0)
+                    if u_lat is not None and u_lng is not None:
+                        distance_km = _haversine_km(u_lat, u_lng, companion_coords['lat'], companion_coords['lng'])
 
         together_ext = self.native_extension('together') if callable(getattr(self, 'native_extension', None)) else None
         avatar_url = '/avatar' if together_ext is not None else ''
@@ -1446,21 +2076,21 @@ class MobileGatewayAuthV2Mixin:
             'mood': mood,
             'mood_label': mood_label,
             'mood_emoji': mood_emoji,
-            'local_city': '',
+            'local_city': local_city,
             'timezone': tz_name,
             'local_time_iso': local_dt.isoformat(),
             'local_time_display': local_dt.strftime('%H:%M'),
             'weather': weather_out,
-            'room': None,
-            'activity': '',
-            'short_quote': '',
-            'companion_coords': None,
+            'room': room or '',
+            'activity': activity,
+            'short_quote': short_quote,
+            'companion_coords': companion_coords,
             'user_city': user_city,
-            'distance_km': None,
-            'map_available': False,
-            'world_mode': '',
-            'world_name': '',
-            'place_name': '',
+            'distance_km': distance_km,
+            'map_available': bool(map_available),
+            'world_mode': world_mode if map_available else '',
+            'world_name': world_name if map_available else '',
+            'place_name': place_name,
             'room_available': together_ext is not None,
             'updated_at': now,
             'source': source,
@@ -1474,10 +2104,7 @@ class MobileGatewayAuthV2Mixin:
         data = await self._mobile_build_presence(user_id)
         return ({'ok': True, 'data': data}, 200)
 
-    def _mobile_broadcast_event(self, user_id: str, event_type: str, data: dict[str, Any]) -> int:
-        uid = _clean_text(user_id, 120)
-        if not uid:
-            return 0
+    def _mobile_send_ws_payload_now(self, uid: str, event_type: str, data: dict[str, Any]) -> int:
         with self._mobile_state_lock:
             clients = list(self._mobile_event_ws_clients.get(uid, ()))
         if not clients:
@@ -1513,7 +2140,525 @@ class MobileGatewayAuthV2Mixin:
                 scheduled += 1
             except RuntimeError:
                 break
+        if scheduled > 0:
+            with self._mobile_state_lock:
+                self._mobile_ws_last_sent[(uid, event_type)] = time.monotonic()
         return scheduled
+
+    def _mobile_broadcast_event(
+        self,
+        user_id: str,
+        event_type: str,
+        data: dict[str, Any],
+        *,
+        immediate: bool = False,
+    ) -> int:
+        """Broadcast a WS event to *user_id* with per-(user_id, event_type) trailing-edge throttling."""
+        uid = _clean_text(user_id, 120)
+        ev_type = _clean_text(event_type, 64)
+        if not uid or not ev_type or self._mobile_runtime_stopped:
+            return 0
+        throttle = max(0.0, float(getattr(self, '_mobile_ws_throttle_seconds', MOBILE_WS_BROADCAST_THROTTLE_SECONDS)))
+        key = (uid, ev_type)
+        now_mono = time.monotonic()
+        with self._mobile_state_lock:
+            clients = self._mobile_event_ws_clients.get(uid)
+            if not clients:
+                return 0
+            last_sent = self._mobile_ws_last_sent.get(key, 0.0)
+            elapsed = now_mono - last_sent if last_sent > 0.0 else throttle
+            if immediate or throttle <= 0.0 or (elapsed >= throttle and key not in self._mobile_ws_throttle_handles):
+                existing_handle = self._mobile_ws_throttle_handles.pop(key, None)
+                self._mobile_ws_pending_payloads.pop(key, None)
+                self._mobile_ws_last_sent[key] = now_mono
+                send_now = True
+                delay = 0.0
+            else:
+                self._mobile_ws_pending_payloads[key] = dict(data) if isinstance(data, Mapping) else {}
+                send_now = False
+                existing_handle = None
+                delay = max(0.01, throttle - elapsed) if last_sent > 0.0 else throttle
+                already_scheduled = key in self._mobile_ws_throttle_handles
+        if existing_handle is not None:
+            try:
+                existing_handle.cancel()
+            except Exception:
+                pass
+        if send_now:
+            return self._mobile_send_ws_payload_now(uid, ev_type, dict(data) if isinstance(data, Mapping) else {})
+
+        if already_scheduled:
+            return 0
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+
+        def _flush_trailing() -> None:
+            with self._mobile_state_lock:
+                self._mobile_ws_throttle_handles.pop(key, None)
+                pending = self._mobile_ws_pending_payloads.pop(key, None)
+            if pending is not None and not self._mobile_runtime_stopped:
+                self._mobile_send_ws_payload_now(uid, ev_type, pending)
+
+        handle = loop.call_later(delay, _flush_trailing)
+        with self._mobile_state_lock:
+            self._mobile_ws_throttle_handles[key] = handle
+        return 1
+
+    def _mobile_notify_presence_changed(
+        self,
+        user_id: str | None = None,
+        *,
+        reason: str = '',
+    ) -> int:
+        """Schedule a trailing-edge throttled ``presence_update`` rebuild + WS push."""
+        if self._mobile_runtime_stopped:
+            return 0
+        with self._mobile_state_lock:
+            if user_id:
+                uid = _clean_text(user_id, 120)
+                targets = [uid] if uid and self._mobile_event_ws_clients.get(uid) else []
+            else:
+                targets = [uid for uid, group in self._mobile_event_ws_clients.items() if group]
+        if not targets:
+            return 0
+        throttle = max(0.0, float(getattr(self, '_mobile_ws_throttle_seconds', MOBILE_WS_BROADCAST_THROTTLE_SECONDS)))
+        scheduled = 0
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return 0
+
+        for uid in targets:
+            key = (uid, 'presence_update')
+            now_mono = time.monotonic()
+            with self._mobile_state_lock:
+                if uid in self._mobile_ws_presence_handles:
+                    continue
+                last_sent = self._mobile_ws_last_sent.get(key, 0.0)
+                elapsed = now_mono - last_sent if last_sent > 0.0 else throttle
+                delay = 0.0 if (throttle <= 0.0 or elapsed >= throttle) else max(0.01, throttle - elapsed)
+
+            async def _rebuild_and_push(target_uid: str = uid) -> None:
+                try:
+                    presence = await self._mobile_build_presence(target_uid)
+                    self._mobile_send_ws_payload_now(target_uid, 'presence_update', presence)
+                except Exception:
+                    logger.debug('[RealityCompanion] 推送 presence_update 失败: user=%s reason=%s', target_uid, reason)
+
+            def _trigger(target_uid: str = uid) -> None:
+                with self._mobile_state_lock:
+                    self._mobile_ws_presence_handles.pop(target_uid, None)
+                    has_clients = bool(self._mobile_event_ws_clients.get(target_uid))
+                if not has_clients or self._mobile_runtime_stopped:
+                    return
+                try:
+                    creator = getattr(self, '_create_lifecycle_background_task', None)
+                    if callable(creator):
+                        creator(_rebuild_and_push(target_uid), label='mobile_ws_presence_push')
+                    else:
+                        asyncio.create_task(_rebuild_and_push(target_uid))
+                except RuntimeError:
+                    pass
+
+            if delay <= 0.0:
+                with self._mobile_state_lock:
+                    self._mobile_ws_last_sent[key] = now_mono
+                _trigger(uid)
+            else:
+                handle = loop.call_later(delay, _trigger)
+                with self._mobile_state_lock:
+                    self._mobile_ws_presence_handles[uid] = handle
+            scheduled += 1
+        return scheduled
+
+    def _mobile_attach_host_event_hooks(self) -> None:
+        """Subscribe to host extension bus events (when available) for live WS push."""
+        self._mobile_detach_host_event_hooks()
+        bus = self._mobile_resolve_extension_bus()
+        events_hub = getattr(bus, 'events', None) if bus is not None else None
+        subscribe = getattr(events_hub, 'subscribe', None) if events_hub is not None else None
+        if not callable(subscribe):
+            return
+
+        event_map = (
+            ('role.state_changed', 'presence_update'),
+            ('calendar.changed', 'presence_update'),
+            ('agenda.changed', 'presence_update'),
+            ('world.presence_changed', 'presence_update'),
+            ('chat.message_sent', 'presence_update'),
+            ('device.context_updated', 'location_enriched'),
+            ('room.cobuild_delta', 'room_cobuild_delta'),
+            ('room.proposal_created', 'room_proposal_created'),
+            ('room.proposal_decided', 'room_proposal_decided'),
+            ('indoor.layout_updated', 'indoor_layout_updated'),
+            ('photo.pinned', 'photo_pinned'),
+            ('memory.added', 'memory_added'),
+        )
+        for bus_event, ws_event in event_map:
+            def _make_handler(ev_name: str = bus_event, ws_type: str = ws_event):
+                def _on_event(payload: Any = None) -> None:
+                    data = dict(payload) if isinstance(payload, Mapping) else {}
+                    uid = _clean_text(data.get('user_id'), 120) or self._mobile_allowed_user_id()
+                    if ws_type == 'presence_update':
+                        self._mobile_notify_presence_changed(uid or None, reason=ev_name)
+                    elif uid:
+                        self._mobile_broadcast_event(uid, ws_type, data)
+                return _on_event
+
+            try:
+                token = subscribe(bus_event, _make_handler())
+            except TypeError:
+                try:
+                    token = subscribe(bus_event, _make_handler(), subscriber_id=f'mobile_ws:{bus_event}')
+                except Exception:
+                    continue
+            except Exception:
+                continue
+            if callable(token):
+                self._mobile_bus_unsubscribers.append(token)
+            else:
+                unsub_fn = getattr(events_hub, 'unsubscribe', None)
+                if callable(unsub_fn) and token is not None:
+                    self._mobile_bus_unsubscribers.append(lambda t=token, fn=unsub_fn: fn(t))
+
+    def _mobile_presence_fingerprint(self, user_id: str) -> tuple[Any, ...]:
+        """Lightweight revision signature for state/schedule change detection while WS is connected."""
+        api = None
+        try:
+            getter = getattr(self, 'v2_host_api', None)
+            api = getter() if callable(getter) else None
+        except Exception:
+            api = None
+        if api is None or not callable(getattr(api, 'mobile_target_context', None)):
+            return ()
+        try:
+            resolved = api.mobile_target_context(user_id)
+        except Exception:
+            return ()
+        if not isinstance(resolved, tuple) or len(resolved) != 3:
+            return ()
+        _sess, application, context = resolved
+        state_rev = None
+        active_cal_id = ''
+        role_state_svc = getattr(application, 'role_state', None)
+        if role_state_svc is not None and callable(getattr(role_state_svc, 'read', None)):
+            try:
+                raw_state = role_state_svc.read(context)
+                if isinstance(raw_state, Mapping):
+                    state_rev = (raw_state.get('revision'), raw_state.get('updated_at'))
+            except Exception:
+                pass
+        cal_svc = getattr(application, 'calendar', None)
+        if cal_svc is not None and callable(getattr(cal_svc, 'occurrences', None)):
+            try:
+                at_utc = datetime.now(timezone.utc)
+                occ = cal_svc.occurrences(context, start=at_utc - timedelta(hours=1), end=at_utc + timedelta(hours=1))
+                for item in (occ.get('items', ()) if isinstance(occ, Mapping) else ()):
+                    if isinstance(item, Mapping) and _clean_text(item.get('state'), 32) != 'cancelled':
+                        active_cal_id = f"{item.get('id', '')}:{item.get('title', '')}"
+                        break
+            except Exception:
+                pass
+        return (state_rev, active_cal_id)
+
+    def _mobile_ensure_ws_state_watcher(self) -> None:
+        if self._mobile_runtime_stopped:
+            return
+        existing = getattr(self, '_mobile_ws_watcher_task', None)
+        if isinstance(existing, asyncio.Task) and not existing.done():
+            return
+
+        async def _watch() -> None:
+            try:
+                while not self._mobile_runtime_stopped:
+                    await asyncio.sleep(MOBILE_WS_STATE_WATCH_INTERVAL_SECONDS)
+                    with self._mobile_state_lock:
+                        active_users = [uid for uid, group in self._mobile_event_ws_clients.items() if group]
+                    if not active_users:
+                        return
+                    for uid in active_users:
+                        sig = self._mobile_presence_fingerprint(uid)
+                        if not sig:
+                            continue
+                        prev = self._mobile_ws_last_revisions.get(uid)
+                        self._mobile_ws_last_revisions[uid] = sig
+                        if prev is not None and sig != prev:
+                            self._mobile_notify_presence_changed(uid, reason='state_revision_changed')
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        try:
+            creator = getattr(self, '_create_lifecycle_background_task', None)
+            self._mobile_ws_watcher_task = (
+                creator(_watch(), label='mobile_ws_state_watcher')
+                if callable(creator)
+                else asyncio.create_task(_watch())
+            )
+        except RuntimeError:
+            self._mobile_ws_watcher_task = None
+
+    async def _mobile_deliver_moment_to_chat(
+        self,
+        user_id: str,
+        *,
+        moment_id: str,
+        kind: str,
+        caption: str,
+        has_media: bool,
+        location: Mapping[str, Any] | None,
+        weather_hint: str,
+        received_at: float,
+    ) -> tuple[bool, str]:
+        """Deliver a mobile moment into the verified V2 private chat observation/proactive pipeline."""
+        getter = getattr(self, 'v2_host_api', None)
+        try:
+            api = getter() if callable(getter) else None
+        except Exception:
+            api = None
+        if api is None:
+            return False, 'host_not_ready'
+
+        custom_deliver = getattr(api, 'deliver_mobile_moment', None)
+        if callable(custom_deliver):
+            try:
+                res = custom_deliver(
+                    user_id,
+                    moment_id=moment_id,
+                    kind=kind,
+                    caption=caption,
+                    has_media=has_media,
+                    location=dict(location) if isinstance(location, Mapping) else None,
+                    weather_hint=weather_hint,
+                    received_at=received_at,
+                )
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, Mapping):
+                    delivered = bool(res.get('delivered') or res.get('delivered_to_chat') or res.get('ok'))
+                    return delivered, _clean_text(res.get('reason'), 80) or ('delivered' if delivered else 'rejected')
+                if res is True:
+                    return True, 'delivered'
+            except Exception as exc:
+                logger.debug('[RealityCompanion] deliver_mobile_moment 失败: %s', _clean_text(exc, 160))
+
+        summary_parts: list[str] = []
+        if caption:
+            summary_parts.append(caption)
+        if has_media:
+            summary_parts.append('[附带手机照片]')
+        if isinstance(location, Mapping):
+            loc_label = _clean_text(location.get('label') or location.get('place_name') or location.get('city'), 60)
+            if loc_label:
+                summary_parts.append(f'地点：{loc_label}')
+        if weather_hint:
+            summary_parts.append(f'天气：{weather_hint}')
+        summary_text = f'[手机此刻动态/{kind}] ' + ' · '.join(summary_parts) if summary_parts else f'[手机此刻动态/{kind}]'
+
+        delivered = False
+        reason = 'chat_delivery_unavailable'
+
+        # 1. Record into private chat observations so companion sees it in context immediately.
+        record_fn = getattr(api, 'record_reality_touch_output', None)
+        if callable(record_fn):
+            try:
+                rec = record_fn(
+                    user_id,
+                    summary_text,
+                    source='mobile_moment',
+                    delivered_at=received_at,
+                    operation_key=f'moment:{moment_id}',
+                )
+                if inspect.isawaitable(rec):
+                    rec = await rec
+                if isinstance(rec, Mapping) and (rec.get('recorded') is True or rec.get('ok') is True or rec.get('source_id')):
+                    delivered = True
+                    reason = 'recorded_to_private_chat'
+            except Exception as exc:
+                logger.debug('[RealityCompanion] moment 写入私聊观测失败: %s', _clean_text(exc, 160))
+
+        # 2. Submit proactive conversation opportunity when V2 application & proactive pipeline exist.
+        target_fn = getattr(api, 'mobile_target_context', None)
+        if callable(target_fn):
+            try:
+                resolved = target_fn(user_id)
+                if isinstance(resolved, tuple) and len(resolved) == 3:
+                    _sess, application, context = resolved
+                    proactive = getattr(application, 'proactive', None)
+                    sources = getattr(proactive, 'sources', None) if proactive is not None else None
+                    contact_fn = getattr(proactive, 'contact', None) if proactive is not None else None
+                    if sources is not None and callable(getattr(sources, 'publish', None)) and callable(contact_fn):
+                        from companion_v2.execution.models import digest, encode, require
+                        from companion_v2.foundation.refs import SourceRef, VersionRef
+                        from companion_v2.proactive.models import ContactIntent, EvidenceSnapshot, Opportunity, Thought, ThoughtKind
+                        from companion_v2.sources.models import SourceRecord
+                        at = datetime.fromtimestamp(received_at, tz=timezone.utc)
+                        ref = SourceRef(
+                            'mobile.moment',
+                            f'mobile-moment:{moment_id}',
+                            VersionRef(moment_id, 1),
+                            at,
+                            at + timedelta(minutes=15),
+                        )
+                        src_payload = encode({
+                            'event': 'mobile_moment_shared',
+                            'moment_id': moment_id,
+                            'kind': kind,
+                            'caption': caption,
+                            'has_media': has_media,
+                            'weather_hint': weather_hint,
+                            'received_at': received_at,
+                        })
+                        require(sources.publish(SourceRecord(ref, context.audience, digest(src_payload), src_payload), observed_at=at))
+                        opp = Opportunity(f'mobile-moment-{moment_id}', context.scope, at, at + timedelta(minutes=15))
+                        thought = Thought(
+                            f'mobile-moment-thought-{moment_id}',
+                            opp,
+                            ThoughtKind.CONVERSATION,
+                            f'用户从手机发来一条此刻动态：{summary_text}。请用原人格自然回应这份分享。',
+                            EvidenceSnapshot(context.scope, at, (ref,)),
+                            1.0,
+                        )
+                        contact_res = await contact_fn(
+                            context,
+                            opp,
+                            (ContactIntent('environment', thought),),
+                            selection_seed=opp.opportunity_id,
+                        )
+                        if getattr(contact_res, 'is_success', False):
+                            delivered = True
+                            reason = 'delivered_to_private_chat'
+            except Exception as exc:
+                logger.debug('[RealityCompanion] moment 提交私聊主动回应失败: %s', _clean_text(exc, 160))
+
+        return delivered, reason
+
+    async def mobile_moment(self) -> tuple[dict[str, Any], int]:
+        """Accept a mobile moment (``POST /moment``) with stable IDs, idempotency, map pin, and private chat delivery."""
+        if self._mobile_runtime_stopped or not self._mobile_enabled():
+            return self._mobile_json_error_v2('移动端网关未启用', 503, code='gateway_disabled')
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
+        payload = await self._mobile_request_payload()
+        user_id = _clean_text(auth.get('user_id'), 120)
+        raw_payload = dict(payload) if isinstance(payload, Mapping) else {}
+        kind = _clean_text(raw_payload.get('kind'), 32) or 'moment'
+        caption = _clean_text(raw_payload.get('caption') or raw_payload.get('text'), 1000)
+        media_base64 = str(raw_payload.get('media_base64') or raw_payload.get('image_base64') or '').strip()
+        if not caption and not media_base64:
+            return self._mobile_json_error_v2('动态正文和图片不能同时为空', 400, code='moment_content_required')
+        pin_to_map = bool(raw_payload.get('pin_to_map', True))
+        deliver_to_chat_requested = (not pin_to_map) or (raw_payload.get('deliver_to_chat') is not False)
+        idempotency_key = _clean_text(raw_payload.get('idempotency_key') or raw_payload.get('client_moment_id'), 128)
+        weather_hint = _clean_text(raw_payload.get('weather_hint'), 80)
+        location_obj = raw_payload.get('location') if isinstance(raw_payload.get('location'), Mapping) else None
+
+        now = time.time()
+        idem_cache_key = (user_id, idempotency_key) if idempotency_key else None
+        if idem_cache_key is not None:
+            with self._mobile_state_lock:
+                for k, entry in list(self._mobile_moment_idempotency.items()):
+                    if now - _safe_num(entry.get('received_at')) > MOBILE_MOMENT_IDEMPOTENCY_TTL_SECONDS:
+                        self._mobile_moment_idempotency.pop(k, None)
+                cached = self._mobile_moment_idempotency.get(idem_cache_key)
+                if isinstance(cached, dict):
+                    return ({'ok': True, 'data': {**cached, 'deduplicated': True}}, 200)
+                if idem_cache_key in self._mobile_moment_inflight:
+                    return self._mobile_json_error_v2('相同动态正在处理中，请稍后重试', 409, code='moment_in_flight')
+                self._mobile_moment_inflight.add(idem_cache_key)
+
+        try:
+            moment_id = f'mom_{secrets.token_hex(12)}'
+            received_at = now
+            emitted: dict[str, Any] = {'results': [], 'merged': {}}
+            if pin_to_map:
+                bus = self._mobile_resolve_extension_bus()
+                events_hub = getattr(bus, 'events', None) if bus is not None else None
+                has_subs = callable(getattr(events_hub, 'has_subscribers', None)) and events_hub.has_subscribers('moment.created')
+                if bus is not None and has_subs and callable(getattr(bus, 'emit_event', None)):
+                    event_payload: dict[str, Any] = {
+                        **raw_payload,
+                        'moment_id': moment_id,
+                        'received_at': received_at,
+                        'created_at': received_at,
+                        'user_id': user_id,
+                        'kind': kind,
+                        'caption': caption,
+                        'text': caption,
+                        'pin_to_map': True,
+                        'idempotency_key': idempotency_key,
+                        'payload': raw_payload,
+                    }
+                    if media_base64:
+                        event_payload['media_base64'] = media_base64
+                        event_payload['image_base64'] = media_base64
+                    emitted_res = bus.emit_event('moment.created', event_payload)
+                    if inspect.isawaitable(emitted_res):
+                        emitted_res = await emitted_res
+                    if isinstance(emitted_res, Mapping):
+                        emitted = dict(emitted_res)
+
+            merged = emitted.get('merged') if isinstance(emitted.get('merged'), dict) else {}
+            results = emitted.get('results') if isinstance(emitted.get('results'), list) else []
+            pinned = bool(pin_to_map and (merged.get('pinned') or merged.get('pinned_to_map')))
+            pin_id = str(merged.get('pin_id') or merged.get('map_pin_id') or '') if pinned else ''
+
+            delivered_to_chat = False
+            delivery_reason = 'skipped_by_request'
+            if deliver_to_chat_requested:
+                delivered_to_chat, delivery_reason = await self._mobile_deliver_moment_to_chat(
+                    user_id,
+                    moment_id=moment_id,
+                    kind=kind,
+                    caption=caption,
+                    has_media=bool(media_base64),
+                    location=location_obj,
+                    weather_hint=weather_hint,
+                    received_at=received_at,
+                )
+
+            data: dict[str, Any] = {
+                **merged,
+                'moment_id': moment_id,
+                'received_at': received_at,
+                'idempotency_key': idempotency_key,
+                'deduplicated': False,
+                'delivered_to_chat': delivered_to_chat,
+                'delivery_reason': delivery_reason,
+                'pinned': pinned,
+                'pin_id': pin_id,
+                'pinned_to_map': pinned,
+                'map_pin_id': pin_id,
+                'extension_results': results,
+            }
+            if idem_cache_key is not None:
+                with self._mobile_state_lock:
+                    self._mobile_moment_idempotency[idem_cache_key] = dict(data)
+                    if len(self._mobile_moment_idempotency) > MOBILE_MOMENT_IDEMPOTENCY_MAX:
+                        oldest = sorted(
+                            self._mobile_moment_idempotency.items(),
+                            key=lambda pair: _safe_num(pair[1].get('received_at')),
+                        )[: max(1, len(self._mobile_moment_idempotency) - MOBILE_MOMENT_IDEMPOTENCY_MAX)]
+                        for old_k, _ in oldest:
+                            self._mobile_moment_idempotency.pop(old_k, None)
+            if pinned:
+                self._mobile_broadcast_event(user_id, 'photo_pinned', {
+                    'moment_id': moment_id,
+                    'pin_id': pin_id,
+                    'caption': caption[:120],
+                    'received_at': received_at,
+                })
+            if delivered_to_chat:
+                self._mobile_notify_presence_changed(user_id, reason='moment_delivered')
+            return ({'ok': True, 'data': data}, 200)
+        finally:
+            if idem_cache_key is not None:
+                with self._mobile_state_lock:
+                    self._mobile_moment_inflight.discard(idem_cache_key)
 
     async def _mobile_events_ws_handler(self, aio_request: Any) -> Any:
         if web is None or aiohttp is None:
@@ -1548,6 +2693,7 @@ class MobileGatewayAuthV2Mixin:
                 await evicted_ws.close(code=4000, message=b'too_many_connections')
             except Exception:
                 pass
+        self._mobile_ensure_ws_state_watcher()
 
         try:
             await ws.send_json({
@@ -1555,6 +2701,12 @@ class MobileGatewayAuthV2Mixin:
                 'api_version': MOBILE_API_VERSION_V2,
                 'server_time': time.time(),
             })
+            # Push real presence immediately upon WS connect and seed throttle window.
+            initial_presence = await self._mobile_build_presence(user_id)
+            with self._mobile_state_lock:
+                self._mobile_ws_last_sent[(user_id, 'presence_update')] = time.monotonic()
+            self._mobile_ws_last_revisions[user_id] = self._mobile_presence_fingerprint(user_id)
+            await ws.send_json({'type': 'presence_update', 'data': initial_presence, 'ts': time.time()})
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     raw = msg.data.strip()
@@ -1571,7 +2723,9 @@ class MobileGatewayAuthV2Mixin:
                             await ws.send_json({'type': 'pong', 'server_time': time.time()})
                         elif mtype == 'request_presence':
                             presence = await self._mobile_build_presence(user_id)
-                            await ws.send_json({'type': 'presence_update', 'data': presence})
+                            with self._mobile_state_lock:
+                                self._mobile_ws_last_sent[(user_id, 'presence_update')] = time.monotonic()
+                            await ws.send_json({'type': 'presence_update', 'data': presence, 'ts': time.time()})
                 elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                     break
         except asyncio.CancelledError:
@@ -1585,6 +2739,7 @@ class MobileGatewayAuthV2Mixin:
                     group.discard(ws)
                     if not group:
                         self._mobile_event_ws_clients.pop(user_id, None)
+                        self._mobile_ws_last_revisions.pop(user_id, None)
                 self._mobile_event_ws_meta.pop(id(ws), None)
             try:
                 if not ws.closed:

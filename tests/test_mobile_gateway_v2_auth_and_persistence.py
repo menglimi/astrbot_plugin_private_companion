@@ -446,6 +446,295 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(info_6185['default_url'], 'http://100.64.12.34:6322')
 
+    async def test_refresh_retry_nonce_single_use_grace_and_zero_plaintext(self):
+        gw = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
+        pair_body, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Retry Phone', 'device_id': 'dev_retry_1'},
+        )
+        # /pair also returns role_name symmetrically with /auth/qr-redeem.
+        self.assertEqual(pair_body['data']['role_name'], '小禾')
+        r1 = pair_body['data']['refresh_token']
+        nonce = 'retry-nonce-uuid-0001'
+
+        # 1. First refresh with retry_nonce rotates r1 -> (s2, r2).
+        ref1_body, ref1_st = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r1, 'device_id': 'dev_retry_1', 'retry_nonce': nonce},
+        )
+        self.assertEqual((ref1_st, ref1_body['ok']), (200, True))
+        s2 = ref1_body['data']['session_token']
+        r2 = ref1_body['data']['refresh_token']
+
+        # Zero plaintext invariant: neither s2 nor r2 nor r1 is ever stored in grace memory or disk.
+        grace_dump = json.dumps(gw._mobile_refresh_retry_grace, ensure_ascii=False)
+        self.assertNotIn(s2, grace_dump)
+        self.assertNotIn(r2, grace_dump)
+        self.assertNotIn(r1, grace_dump)
+        self.assertNotIn(nonce, grace_dump)
+        raw_disk = (self.data_dir / MOBILE_STATE_FILENAME).read_text(encoding='utf-8')
+        self.assertNotIn(s2, raw_disk)
+        self.assertNotIn(r2, raw_disk)
+
+        # 2. Single-use failover retry within <= 15s with matching retry_nonce + device_id succeeds!
+        retry_body, retry_st = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r1, 'device_id': 'dev_retry_1', 'retry_nonce': nonce},
+        )
+        self.assertEqual((retry_st, retry_body['ok'], retry_body['data'].get('grace_retry')), (200, True, True))
+        s3 = retry_body['data']['session_token']
+        r3 = retry_body['data']['refresh_token']
+        self.assertNotEqual(s3, s2)
+        self.assertNotEqual(r3, r2)
+        # Re-issued session works and grace entry is destroyed immediately.
+        self.assertEqual(gw._mobile_refresh_retry_grace, {})
+        _, s3_ok = await gw.call(gw.mobile_companion_presence, token=s3)
+        self.assertEqual(s3_ok, 200)
+
+        # 3. Second replay with SAME r1 + SAME retry_nonce triggers RFC 6819 401 and revokes device!
+        second_body, second_st = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r1, 'device_id': 'dev_retry_1', 'retry_nonce': nonce},
+        )
+        self.assertEqual((second_st, second_body['code']), (401, 'refresh_token_reused'))
+        _, s3_after = await gw.call(gw.mobile_companion_presence, token=s3)
+        self.assertEqual(s3_after, 401)
+        _, r3_after = await gw.call(gw.mobile_auth_refresh, payload={'refresh_token': r3, 'device_id': 'dev_retry_1'})
+        self.assertEqual(r3_after, 401)
+
+    async def test_refresh_retry_grace_rejects_wrong_nonce_empty_device_or_expired_window(self):
+        gw = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
+        # Case A: wrong retry_nonce -> 401 refresh_token_reused + revoke.
+        p1, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Phone W', 'device_id': 'dev_wrong_nonce'},
+        )
+        r1 = p1['data']['refresh_token']
+        ref1, st1 = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r1, 'device_id': 'dev_wrong_nonce', 'retry_nonce': 'nonce-valid-12345'},
+        )
+        self.assertEqual(st1, 200)
+        bad_body, bad_st = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r1, 'device_id': 'dev_wrong_nonce', 'retry_nonce': 'nonce-other-99999'},
+        )
+        self.assertEqual((bad_st, bad_body['code']), (401, 'refresh_token_reused'))
+        _, revoked_st = await gw.call(gw.mobile_companion_presence, token=ref1['data']['session_token'])
+        self.assertEqual(revoked_st, 401)
+
+        # Case B: expired (> 15s) -> 401 refresh_token_reused + revoke.
+        p2, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Phone E', 'device_id': 'dev_expired_grace'},
+        )
+        r2_init = p2['data']['refresh_token']
+        ref2, st2 = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r2_init, 'device_id': 'dev_expired_grace', 'retry_nonce': 'nonce-expire-12345'},
+        )
+        self.assertEqual(st2, 200)
+        r2_hash = gw._mobile_token_key(r2_init)
+        gw._mobile_refresh_retry_grace[r2_hash]['expires_at'] = time.time() - 1.0
+        exp_body, exp_st = await gw.call(
+            gw.mobile_auth_refresh,
+            payload={'refresh_token': r2_init, 'device_id': 'dev_expired_grace', 'retry_nonce': 'nonce-expire-12345'},
+        )
+        self.assertEqual((exp_st, exp_body['code']), (401, 'refresh_token_reused'))
+        _, revoked_st2 = await gw.call(gw.mobile_companion_presence, token=ref2['data']['session_token'])
+        self.assertEqual(revoked_st2, 401)
+
+    async def test_presence_reads_real_v2_state_without_current_mood_and_graceful_no_map(self):
+        from datetime import datetime, timedelta, timezone as dt_tz
+        gw = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
+        now_utc = datetime.now(dt_tz.utc)
+
+        class _FakeRoleState:
+            # Deliberately has NO current_mood() method!
+            def settings(self, context):
+                return ({'timezone': 'Asia/Tokyo', 'weather_location': '东京'}, 'tok')
+
+            def read(self, context, at=None, injection=False):
+                return {
+                    'revision': 7,
+                    'values': {
+                        'mood': {'description': '惬意专注', 'axes': {'valence': 0.6, 'arousal': 0.1}},
+                        'location': '钢琴房',
+                        'room_category': '',
+                        'busy': '练琴中',
+                    },
+                    'sleep_execution': {'timezone': 'Asia/Tokyo'},
+                }
+
+        class _FakeCalendar:
+            def occurrences(self, context, start=None, end=None):
+                return {
+                    'items': [{
+                        'id': 'occ-1',
+                        'state': 'accepted',
+                        'title': '练习肖邦练习曲',
+                        'start': (now_utc - timedelta(minutes=15)).isoformat(),
+                        'end': (now_utc + timedelta(minutes=45)).isoformat(),
+                    }]
+                }
+
+        class _FakeWeatherPort:
+            def cached_weather(self, city=''):
+                return {'condition': 'clear', 'label': '晴朗', 'icon': 'clear', 'temperature_c': 21.5, 'weather_code': 0}
+
+        fake_app = NS(
+            role_state=_FakeRoleState(),
+            calendar=_FakeCalendar(),
+            weather_port=_FakeWeatherPort(),
+        )
+        gw._host_api.mobile_target_context = lambda uid: (NS(), fake_app, NS(key=f'ctx-{uid}'))
+
+        p1, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Presence Phone', 'device_id': 'dev_pres_1'},
+        )
+        body, st = await gw.call(gw.mobile_companion_presence, token=p1['data']['session_token'])
+        self.assertEqual((st, body['ok']), (200, True))
+        data = body['data']
+        self.assertEqual(data['mood'], 'calm_warm')
+        self.assertEqual(data['mood_label'], '惬意专注')
+        self.assertEqual(data['timezone'], 'Asia/Tokyo')
+        self.assertEqual(data['local_city'], '东京')
+        self.assertEqual(data['activity'], '练习肖邦练习曲')
+        self.assertEqual(data['place_name'], '钢琴房')
+        self.assertEqual(data['map_available'], False)
+        self.assertEqual(data['room'], '')  # Non-null empty string for old Android clients
+        self.assertIsInstance(data['weather'], dict)
+        self.assertEqual(data['weather']['temperature_c'], 21.5)
+        self.assertEqual(data['weather']['weather_code'], 0)
+
+        # When world globe provider exists, map_available=True + coordinates + distance_km populated.
+        gw._host_api.collect_world_globe = lambda user_id='': {
+            'available': True,
+            'world_mode': 'real',
+            'world_name': '东京圈',
+            'place_name': '自由之丘咖啡馆',
+            'room': '二楼靠窗位',
+            'city': '东京',
+            'coordinates': {'lat': 35.6074, 'lng': 139.6686},
+            'short_quote': '刚点了一杯热拿铁。',
+        }
+        gw._mobile_locations['200'] = {
+            'latitude': 35.6580,
+            'longitude': 139.7016,
+            'received_at': time.time(),
+            'amap': {'city': '东京'},
+        }
+        body2, st2 = await gw.call(gw.mobile_companion_presence, token=p1['data']['session_token'])
+        self.assertEqual((st2, body2['ok']), (200, True))
+        d2 = body2['data']
+        self.assertEqual(d2['map_available'], True)
+        self.assertEqual(d2['room'], '二楼靠窗位')
+        self.assertEqual(d2['world_name'], '东京圈')
+        self.assertEqual(d2['companion_coords'], {'lat': 35.6074, 'lng': 139.6686})
+        self.assertIsNotNone(d2['distance_km'])
+        self.assertGreater(d2['distance_km'], 4.0)
+
+    async def test_ws_broadcast_trailing_edge_throttle_and_moment_idempotency_chat_delivery(self):
+        import asyncio as _asyncio
+        gw = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
+        self.assertGreaterEqual(gw._mobile_ws_throttle_seconds, 1.5)
+        self.assertLessEqual(gw._mobile_ws_throttle_seconds, 3.0)
+        # Speed up throttle for unit test determinism while preserving trailing-edge semantics.
+        gw._mobile_ws_throttle_seconds = 0.08
+
+        sent_frames: list[dict] = []
+
+        class _FakeWs:
+            closed = False
+
+            async def send_str(self, raw: str):
+                sent_frames.append(json.loads(raw))
+
+        ws = _FakeWs()
+        gw._mobile_event_ws_clients['200'] = {ws}
+
+        # Burst of 5 events within throttle window -> 1 immediate + 1 coalesced trailing with seq=5!
+        for seq in range(1, 6):
+            gw._mobile_broadcast_event('200', 'location_enriched', {'seq': seq})
+        await _asyncio.sleep(0.02)
+        self.assertEqual(len(sent_frames), 1)
+        self.assertEqual(sent_frames[0]['data']['seq'], 1)
+        await _asyncio.sleep(0.12)
+        self.assertEqual(len(sent_frames), 2)
+        self.assertEqual(sent_frames[1]['type'], 'location_enriched')
+        self.assertEqual(sent_frames[1]['data']['seq'], 5)
+
+        # POST /moment with pin_to_map=False -> stable moment_id/received_at, real chat delivery, idempotency dedup!
+        recorded_chat: list[dict] = []
+
+        async def _fake_record(user_id, text, **kwargs):
+            recorded_chat.append({'user_id': user_id, 'text': text, **kwargs})
+            return {'recorded': True, 'source_id': 'src-moment-1'}
+
+        gw._host_api.record_reality_touch_output = _fake_record
+        p1, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Moment Phone', 'device_id': 'dev_mom_1'},
+        )
+        tok = p1['data']['session_token']
+
+        m1_body, m1_st = await gw.call(
+            gw.mobile_moment,
+            token=tok,
+            payload={
+                'kind': 'photo',
+                'caption': '地铁口的热美式',
+                'pin_to_map': False,
+                'idempotency_key': 'idem-moment-001',
+            },
+        )
+        self.assertEqual((m1_st, m1_body['ok']), (200, True))
+        m1 = m1_body['data']
+        self.assertTrue(m1['moment_id'].startswith('mom_'))
+        self.assertGreater(m1['received_at'], 0)
+        self.assertEqual(m1['pinned'], False)
+        self.assertEqual(m1['delivered_to_chat'], True)
+        self.assertEqual(m1['deduplicated'], False)
+        self.assertEqual(len(recorded_chat), 1)
+
+        # Retry with same idempotency_key -> deduplicated=True, same moment_id, NO duplicate chat delivery!
+        m2_body, m2_st = await gw.call(
+            gw.mobile_moment,
+            token=tok,
+            payload={
+                'kind': 'photo',
+                'caption': '地铁口的热美式',
+                'pin_to_map': False,
+                'idempotency_key': 'idem-moment-001',
+            },
+        )
+        self.assertEqual((m2_st, m2_body['ok']), (200, True))
+        self.assertEqual(m2_body['data']['moment_id'], m1['moment_id'])
+        self.assertEqual(m2_body['data']['deduplicated'], True)
+        self.assertEqual(len(recorded_chat), 1)
+
+        # POST /location/heartbeat refreshes session last_seen_at, persists state, and broadcasts location_enriched!
+        loc_body, loc_st = await gw.call(
+            gw.mobile_location,
+            token=tok,
+            payload={'latitude': 31.2304, 'longitude': 121.4737, 'captured_at': time.time()},
+        )
+        self.assertEqual((loc_st, loc_body['ok']), (200, True))
+        await _asyncio.sleep(0.12)
+        sent_before_hb = len(sent_frames)
+        hb_body, hb_st = await gw.call(gw.mobile_location_heartbeat, token=tok)
+        self.assertEqual((hb_st, hb_body['ok']), (200, True))
+        await _asyncio.sleep(0.12)
+        self.assertGreater(len(sent_frames), sent_before_hb)
+        self.assertTrue(sent_frames[-1]['data'].get('heartbeat'))
+        await gw._mobile_v2_stop_cleanup()
+
 
 if __name__ == '__main__':
     unittest.main()

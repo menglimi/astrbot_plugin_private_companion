@@ -1152,7 +1152,80 @@ window.CompanionNativeExtensionPanel = (() => {
         if (notice) notice.textContent = "令牌已选中，请复制后粘贴到 Android 配对页面。";
       }
     }
+    stopMobileQrPoll() {
+      if (this.mobileQrPollTimer) {
+        clearTimeout(this.mobileQrPollTimer);
+        this.mobileQrPollTimer = null;
+      }
+      this.mobileQrPollInFlight = false;
+    }
+    startMobileQrPoll() {
+      this.stopMobileQrPoll();
+      const qrId = String(this.mobileQr?.qr_id || "").trim();
+      const qrCode = String(this.mobileQr?.qr_code || "").trim();
+      if (!this.alive || !this.mobileQr || (!qrId && !qrCode)) return;
+      const ticket = this.ticket;
+      const scheduleNext = () => {
+        if (!this.alive || !this.current(ticket) || !this.mobileQr) return;
+        const remaining = Math.ceil((Number(this.mobileQr.expiresAtMs || 0) - Date.now()) / 1000);
+        if (remaining <= 0) return;
+        const timer = setTimeout(pollOnce, 2000);
+        timer?.unref?.();
+        this.mobileQrPollTimer = timer;
+      };
+      const pollOnce = async () => {
+        this.mobileQrPollTimer = null;
+        if (!this.alive || !this.current(ticket) || !this.mobileQr) return;
+        if (typeof document !== "undefined" && document.hidden === true) {
+          scheduleNext();
+          return;
+        }
+        if (this.mobileQrPollInFlight) {
+          scheduleNext();
+          return;
+        }
+        this.mobileQrPollInFlight = true;
+        try {
+          const resp = await window.CompanionProduct.request("POST", "extensions/action", {
+            extension_id: "reality",
+            action: "mobile_qr_status",
+            payload: qrId ? {qr_id: qrId} : {code: qrCode},
+          }, {timeoutMs: 10000});
+          if (!this.alive || !this.current(ticket) || !this.mobileQr) return;
+          const status = resp?.result || {};
+          const state = String(status.state || "").trim().toLowerCase();
+          if (state === "claimed") {
+            const devName = String(status.device_name || "").trim();
+            this.stopMobileQrCountdown();
+            this.mobileQr = null;
+            this.mobileQrMasked = false;
+            this.mobileQrNotice = devName
+              ? `手机「${devName}」已扫码配对成功 ✓，已自动刷新连接列表。`
+              : "手机已扫码配对成功 ✓，已自动刷新连接列表。";
+            this.mobileDeviceNotice = devName ? `新设备「${devName}」已完成扫码配对。` : "新设备已完成扫码配对。";
+            await this.load();
+            return;
+          }
+          if (state === "expired" || state === "invalidated") {
+            this.stopMobileQrCountdown();
+            this.mobileQr.expiresAtMs = Date.now() - 1000;
+            this.mobileQrNotice = state === "invalidated"
+              ? "主配对令牌已变更，当前二维码已失效，请重新生成。"
+              : "二维码已过期，请点击「重新生成二维码」。";
+            this.render();
+            return;
+          }
+        } catch (_) {
+          // Transient polling errors do not disrupt active countdown; retry on next 2s tick.
+        } finally {
+          this.mobileQrPollInFlight = false;
+        }
+        scheduleNext();
+      };
+      scheduleNext();
+    }
     stopMobileQrCountdown() {
+      this.stopMobileQrPoll();
       if (this.mobileQrTimer) {
         clearTimeout(this.mobileQrTimer);
         this.mobileQrTimer = null;
@@ -1171,6 +1244,7 @@ window.CompanionNativeExtensionPanel = (() => {
         if (labelNode) labelNode.textContent = remaining > 0 ? `剩余 ${remaining} 秒 · 扫一次即作废` : "已过期（一次性有效）";
         if (barNode && barNode.style) barNode.style.width = `${Math.max(0, Math.min(100, Math.round((remaining / total) * 100)))}%`;
         if (remaining <= 0) {
+          this.stopMobileQrPoll();
           this.mobileQrNotice = "二维码已过期，请点击「重新生成二维码」。";
           this.render();
           return;
@@ -1184,6 +1258,7 @@ window.CompanionNativeExtensionPanel = (() => {
         const timer = setTimeout(tick, 1000);
         timer?.unref?.();
         this.mobileQrTimer = timer;
+        this.startMobileQrPoll();
       }
     }
     syncMobileQrControls() {
@@ -1254,6 +1329,7 @@ window.CompanionNativeExtensionPanel = (() => {
         const ttl = Number(data.ttl_seconds || data.expires_in) || 120;
         const expiresAtMs = Number(data.expires_at) > 0 ? Number(data.expires_at) * 1000 : Date.now() + ttl * 1000;
         this.mobileQr = {
+          qr_id: String(data.qr_id || ""),
           qr_uri: qrUri,
           qr_code: String(data.code || data.qr_code || ""),
           base_url: String(data.gateway_url || data.base_url || targetUrl),

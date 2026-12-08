@@ -423,6 +423,80 @@ test("本页「查找设置项」搜索「二维码」「扫码」「已配对�
   panel.stop();
 });
 
+test("桌面二维码面板每 2 秒轮询 mobile_qr_status，手机扫码后自动收起二维码并刷新设备列表", async () => {
+  let pollCount = 0;
+  let scheduledPollCallback = null;
+  const scheduledDelays = [];
+  const origSetTimeout = global.setTimeout;
+  const origClearTimeout = global.clearTimeout;
+  const fakeTimers = new Map();
+  let nextTimerId = 1;
+  global.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    scheduledDelays.push(ms);
+    if (ms === 2000) scheduledPollCallback = fn;
+    const handle = {id, unref() {}};
+    fakeTimers.set(id, fn);
+    return handle;
+  };
+  global.clearTimeout = handle => {
+    if (handle && typeof handle === "object") fakeTimers.delete(handle.id);
+  };
+  try {
+    const {panel, root, calls} = mountQrPanel({
+      onRequest: async (method, endpoint, body) => {
+        if (endpoint === "extensions/action" && body?.action === "mobile_qr_code") {
+          return {
+            result: {
+              qr_id: "qr_poll_test_1",
+              uri: "companion://pair?v=2&base=http%3A%2F%2F100.64.0.10%3A6322&code=poll_code_1",
+              code: "poll_code_1",
+              base_url: "http://100.64.0.10:6322",
+              ttl_seconds: 120,
+              expires_at: Math.floor(Date.now() / 1000) + 120,
+            },
+          };
+        }
+        if (endpoint === "extensions/action" && body?.action === "mobile_qr_status") {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return {result: {qr_id: "qr_poll_test_1", state: "pending"}};
+          }
+          return {result: {qr_id: "qr_poll_test_1", state: "claimed", device_id: "dev_new_9", device_name: "Xiaomi 15 Ultra"}};
+        }
+        return undefined;
+      },
+    });
+    await settle(); await settle();
+    await panel.generateMobileQr(root.state.qrGenerateBtn);
+    await settle();
+    assert.ok(panel.mobileQr);
+    assert.equal(panel.mobileQr.qr_id, "qr_poll_test_1");
+    assert.ok(scheduledDelays.includes(2000), "expected 2000ms QR status poll timer");
+    assert.equal(typeof scheduledPollCallback, "function");
+
+    // First poll: pending -> QR stays active and schedules next 2000ms poll.
+    const firstPoll = scheduledPollCallback;
+    scheduledPollCallback = null;
+    await firstPoll();
+    assert.ok(panel.mobileQr, "QR should remain open while pending");
+    assert.equal(typeof scheduledPollCallback, "function");
+
+    // Second poll: claimed -> QR closes automatically with celebratory notice and reloads devices.
+    const loadsBefore = calls.filter(c => c.method === "GET" && c.endpoint === "extensions").length;
+    await scheduledPollCallback();
+    await settle();
+    assert.equal(panel.mobileQr, null, "QR should auto-clear once claimed");
+    assert.match(panel.mobileQrNotice, /Xiaomi 15 Ultra.*配对成功/);
+    const loadsAfter = calls.filter(c => c.method === "GET" && c.endpoint === "extensions").length;
+    assert.ok(loadsAfter > loadsBefore, "expected device list reload after QR claim");
+    panel.stop();
+  } finally {
+    global.setTimeout = origSetTimeout;
+    global.clearTimeout = origClearTimeout;
+  }
+});
+
 test("mobile V2 CSS 严格零 rgba、零硬编码 hex 颜色", () => {
   assert.doesNotMatch(panelCss, /rgba\s*\(/i);
   const startIdx = panelCss.indexOf("/* 移动网关 V2");
