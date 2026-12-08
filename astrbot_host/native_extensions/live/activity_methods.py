@@ -459,9 +459,10 @@ class LiveActivityMethods:
         self._bili_events.append(event)
         self._bili_session_events.append(event)
         await self._write_private_companion_live_event(event)
-        memory_task = asyncio.create_task(self._record_bilibili_ai_live_event(event))
-        self._bilibili_ai_memory_tasks.add(memory_task)
-        memory_task.add_done_callback(self._bilibili_ai_memory_tasks.discard)
+        if self.config.get('bilibili_ai_memory_integration_enabled', False):
+            memory_task = asyncio.create_task(self._record_bilibili_ai_live_event(event))
+            self._bilibili_ai_memory_tasks.add(memory_task)
+            memory_task.add_done_callback(self._bilibili_ai_memory_tasks.discard)
         if self._should_collect_for_auto_reply(event):
             self._bili_pending_reply_events.append(event)
             self._schedule_bili_auto_reply()

@@ -80,6 +80,11 @@ class BilibiliAiMemoryProbeTests(unittest.IsolatedAsyncioTestCase):
             "astrbot_plugin_bilibili_bot": NS(star_cls=NS(memory_api=api))})
         self.assertIs(runtime._get_bilibili_ai_bot_api(), api)
 
+    def test_inactive_plugin_is_ignored_even_when_it_keeps_an_instance(self):
+        runtime = self.live(enabled=True, stars={
+            "astrbot_plugin_bilibili_ai_bot": NS(activated=False, star_cls=NS(memory_api=memory_api()))})
+        self.assertIsNone(runtime._get_bilibili_ai_bot_api())
+
     # ── 探测失败的四种形状 ───────────────────────────────────────
 
     def test_enabled_without_plugin_returns_none(self):
@@ -122,6 +127,25 @@ class BilibiliAiMemoryProbeTests(unittest.IsolatedAsyncioTestCase):
         await runtime._record_bilibili_ai_live_event(self.event())
         api.record_live_event.assert_awaited_once()
         self.assertEqual(api.record_live_event.await_args.kwargs["user_id"], "42")
+
+    async def test_bili_reply_only_recalls_live_scoped_memory_for_the_current_bili_uid(self):
+        api = memory_api()
+        api.recall_user.return_value = {
+            "profile": {"facts": ["private profile fact"]},
+            "memories": [{"text": "public live topic"}],
+        }
+        runtime = self.live(enabled=True, stars={
+            "astrbot_plugin_bilibili_ai_bot": NS(star_cls=NS(memory_api=api))})
+        event = self.event(uid="42")
+        twitch = LiveDanmakuEvent("danmaku", event.username, "Twitch text",
+                                  raw={"platform": "twitch", "user_id": "43"})
+        context = await runtime._build_bili_live_auxiliary_context([event, twitch])
+        api.recall_user.assert_awaited_once_with(
+            "42", event.content, reader_scope="bili_live", memory_limit=3,
+            video_limit=1, exclude_event_ids={event.event_id},
+        )
+        self.assertIn("public live topic", context)
+        self.assertNotIn("private profile fact", context)
 
 
 if __name__ == "__main__":

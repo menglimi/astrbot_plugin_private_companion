@@ -218,9 +218,9 @@
     "default": false
   },
   "bilibili_ai_memory_integration_enabled": {
-    "description": "联动 BiliBot 用户画像与记忆",
+    "description": "联动 BiliBot 直播记忆",
     "type": "bool",
-    "hint": "默认关闭，需手动开启。开启后，同一 AstrBot 中安装 astrbot_plugin_bilibili_ai_bot 1.3.1+ 时，按弹幕事件自带的 B站 UID 精确读取用户画像和相关记忆，并把直播互动写回 BiliBot；未安装时自动跳过",
+    "hint": "默认关闭。开启后按弹幕事件携带的 B站 UID 将所选类型的直播互动写入 BiliBot，支持按直播范围查询的版本还可在直播回应中使用相关记忆。未安装时自动跳过。",
     "default": false
   },
   "bilibili_ai_memory_event_types": {
