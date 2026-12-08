@@ -154,15 +154,15 @@ class Tier1CadenceTelemetryTests(unittest.TestCase):
         self.assertTrue(any("禁止以「刚」「刚才」「刚刚」起头" in item for item in telemetry.directives))
 
     def test_long_recent_average_pulls_soft_target_to_8_22_and_skips_alert(self):
-        long_a = "今天下午在书桌前整理了半天手账本，顺便把之前买的小贴纸按颜色分类摆好了，看着整整齐齐的心情变亮堂了不少，连窗台也顺手擦干净了。"
-        long_b = "楼下的风吹过来带了一点桂花香味，窗帘被掀起来一角，阳光落在桌面边缘的时候突然觉得时间慢下来了，忍不住盯着发了好一会儿呆。"
+        long_a = "今天下午在书桌前整理了半天手账本，顺便把之前买的小贴纸按颜色分类摆好了，看着整整齐齐的心情变亮堂了不少，连窗台也顺手擦干净了，还泡了一杯热腾腾的乌龙茶慢慢喝完，趁着光线正好又翻了几页之前夹着干花的旧笔记本。"
+        long_b = "楼下的风吹过来带了一点桂花香味，窗帘被掀起来一角，阳光落在桌面边缘的时候突然觉得时间慢下来了，忍不住盯着发了好一会儿呆，耳边还能听见远处树叶沙沙作响的轻柔声音，整个人都跟着放松下来不想急着做什么。"
         history = (
             {"owner": GROUP, "delivered_at": "2026-10-01T09:00:00+00:00", "text": "短句一条。"},
             {"owner": GROUP, "delivered_at": "2026-10-01T10:00:00+00:00", "text": long_a},
             {"owner": GROUP, "delivered_at": "2026-10-01T11:00:00+00:00", "text": long_b},
         )
         telemetry = analyze_recent_cadence(history, purpose="chat")
-        self.assertGreater(telemetry.recent_avg_chars, 35.0)
+        self.assertGreater(telemetry.recent_avg_chars, 65.0)
         self.assertEqual(telemetry.consecutive_long_count, 2)
         self.assertEqual(telemetry.soft_target_chars, (8, 22))
         self.assertTrue(any("8–22" in item for item in telemetry.directives))
@@ -512,7 +512,7 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
 
         # Turn 1: clean empty history -> light_question posture.
         long_q_gang = (
-            "刚才路过街角书店的时候发现橱窗换成了秋天主题的陈列，灯光暖融融的特别好看，你平时会逛独立书店吗？"
+            "刚才路过街角书店的时候发现橱窗换成了秋天主题的陈列，灯光暖融融的特别好看，门口还摆了一排银杏叶书签和手绘明信片，我站在外面多看了好一会儿，你平时会逛独立书店吗？"
         )
         self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
             json.dumps({"decision": "send", "text": long_q_gang}, ensure_ascii=False)

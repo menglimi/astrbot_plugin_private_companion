@@ -47,6 +47,11 @@ from companion_v2.foundation.refs import normalize_utc
 from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as ActivityState
 from companion_v2.role_work.state.ownership import role_owner
+from .rest_actions import (
+    DEFAULT_REST_SLEEP_ACTION,
+    REST_SLEEP_ACTIONS,
+    normalize_rest_sleep_action,
+)
 
 
 GROUP = "role.life"
@@ -75,6 +80,7 @@ PREFIX = "role.life.rest_gate.v1:"
 # (``_conf_schema.json`` + ``plugin_bootstrap.py``).
 DEFAULTS = {
     "enable_rest_reply_simulation": False,
+    "rest_sleep_action": DEFAULT_REST_SLEEP_ACTION,
     "rest_reply_mode": "probability",
     "rest_reply_probability": 18,
     "rest_reply_llm_threshold": 65,
@@ -86,7 +92,7 @@ DEFAULTS = {
 BOOLEAN_FIELDS = ("enable_rest_reply_simulation", "enable_rest_backlog_reply")
 INTEGER_FIELDS = ("rest_reply_probability", "rest_reply_llm_threshold",
                   "rest_reply_awake_grace_minutes", "rest_backlog_max_messages")
-TEXT_FIELDS = ("rest_reply_mode", "rest_reply_active_windows")
+TEXT_FIELDS = ("rest_sleep_action", "rest_reply_mode", "rest_reply_active_windows")
 LIMITS = {
     "rest_reply_probability": (0, 100),
     "rest_reply_llm_threshold": (0, 100),
@@ -277,6 +283,7 @@ class Settings:
     rest_reply_awake_grace_minutes: int
     enable_rest_backlog_reply: bool
     rest_backlog_max_messages: int
+    rest_sleep_action: str = DEFAULT_REST_SLEEP_ACTION
     sleep_timezone: str = DEFAULT_TIMEZONE
     sleep_enabled: bool = False
     sleep_time: str = "00:30"
@@ -295,6 +302,11 @@ class Settings:
                                          f"{name} must be an integer from {minimum} to {maximum}")
         if type(self.rest_reply_mode) is not str or self.rest_reply_mode not in MODES:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_mode must be probability or llm")
+        if type(self.rest_sleep_action) is not str or self.rest_sleep_action not in REST_SLEEP_ACTIONS:
+            raise ConfigurationError(
+                "rest_gate_settings_invalid",
+                "rest_sleep_action must be 'defer_15m' or 'hold_until_wake'",
+            )
         if type(self.rest_reply_active_windows) is not str:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_active_windows requires text")
         parse_windows(self.rest_reply_active_windows)
@@ -324,6 +336,10 @@ class Settings:
                 "enable_rest_backlog_reply", DEFAULTS["enable_rest_backlog_reply"]),
             rest_backlog_max_messages=values.get(
                 "rest_backlog_max_messages", DEFAULTS["rest_backlog_max_messages"]),
+            rest_sleep_action=normalize_rest_sleep_action(
+                values.get("rest_sleep_action", DEFAULTS["rest_sleep_action"]),
+                strict=False,
+            ),
             sleep_timezone=str(values.get("sleep_timezone") or DEFAULT_TIMEZONE),
             sleep_enabled=values.get("sleep_enabled", False),
             sleep_time=str(sleep_time) if isinstance(sleep_time, str) and sleep_time.strip() else "00:30",
@@ -372,6 +388,14 @@ def validate_changes(changes, reset=()):
         text = " ".join(str(mode).split()).strip().lower()
         if MODE_ALIASES.get(text, text) not in MODES:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_mode must be probability or llm")
+    if "rest_sleep_action" in normalized:
+        raw_action = normalized["rest_sleep_action"]
+        if type(raw_action) is not str:
+            raise ConfigurationError(
+                "rest_gate_settings_invalid",
+                "rest_sleep_action must be 'defer_15m' or 'hold_until_wake'",
+            )
+        normalized["rest_sleep_action"] = normalize_rest_sleep_action(raw_action, strict=True)
     Settings.from_values({**DEFAULTS, **normalized})
     return changes
 
@@ -379,11 +403,14 @@ def validate_changes(changes, reset=()):
 def read_settings(runtime, context):
     """One window read of this group; unusable stored values fall back to defaults."""
     from .configuration import LifeConfigurationOwner, configuration_fields, target_for, values
+    store = getattr(runtime, "configuration_store", None)
+    if store is None:
+        return Settings.from_values(DEFAULTS)
     try:
-        snapshot = LifeConfigurationOwner(runtime.configuration_store).read(
+        snapshot = LifeConfigurationOwner(store).read(
             target_for(context), configuration_fields())
         return Settings.from_values(values(snapshot))
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, AttributeError):
         return Settings.from_values(DEFAULTS)
 
 

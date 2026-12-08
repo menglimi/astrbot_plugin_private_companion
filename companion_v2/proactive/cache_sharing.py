@@ -1024,16 +1024,30 @@ def apply_cache_sharing(
 ) -> PromptRequest:
     """Attach a sanitized shared prefix and normalized history onto a full proactive ``PromptRequest``.
 
-    Preserves 100% of ``request.context.materials`` and ``request.user_instruction``
-    so proactive capabilities (weather, memory, calendar, cadence, images,
-    reactions, voice, poke) remain completely intact.
+    When ``multi_turn_history`` is non-empty, strips duplicate ``recent_private_dialogue``
+    materials from ``request.context.materials`` so the same private conversation turns
+    are not injected twice while preserving 100% of non-dialogue materials (weather,
+    memory, calendar, cadence, evidence, dedup candidates, images, voice, poke).
     """
     clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
     if not clean_prefix:
         return request
     normalized_turns = normalize_multi_turn_messages(multi_turn_history)
+    updated_context = request.context
+    if normalized_turns and updated_context is not None and updated_context.materials:
+        deduped_materials = tuple(
+            material
+            for material in updated_context.materials
+            if not (
+                material.owner == "conversation.private_history"
+                and material.purpose == "recent_private_dialogue"
+            )
+        )
+        if len(deduped_materials) != len(updated_context.materials):
+            updated_context = replace(updated_context, materials=deduped_materials)
     return replace(
         request,
+        context=updated_context,
         shared_system_prefix=clean_prefix,
         multi_turn_history=normalized_turns,
     )

@@ -69,7 +69,7 @@ class ConversationExpressionStyleContext:
                     "rules_per_turn": rules_per_turn, "payload_chars": payload_chars,
                     "injected": [], "application_enabled": application_enabled,
                     "learning_mode": getattr(policy, "learning_mode", "balanced"),
-                    "style_review_enabled": getattr(policy, "style_review_enabled", True)}
+                    "style_review_enabled": getattr(policy, "style_review_enabled", False)}
         channel = channel or context.scope.kind.value
         if not snapshot["application_enabled"]:
             return snapshot

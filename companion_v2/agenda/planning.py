@@ -42,7 +42,7 @@ from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.versioned_records import owner_key
 from .planning_config import (
-    PLANNING_DENSITY_SPARSE,
+    PLANNING_DENSITY_BALANCED,
     SCHEDULE_MODE_ORCHESTRATED,
     configured_weather_location,
     planning_values,
@@ -55,9 +55,11 @@ from .planning_output import (
     INTERVENTION_INSTRUCTION,
     WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
+    evaluate_daily_plan_quality,
     mode_instruction,
     parse_output,
     planning_schema_hint,
+    themes_similar,
 )
 from .models import AgendaError
 logger = logging.getLogger(__name__)
@@ -71,6 +73,7 @@ PLANNING_PROVIDER_TIMEOUT_SECONDS = PLANNING_BUDGET_SECONDS - PLANNING_MARGIN_SE
 
 
 AUTO_REFINE_DETAILED_MIN_CHARS = 24
+AUTO_REFINE_STALE_PLAN_MINUTES = 90
 _MEAL_BLOCK_TITLE_RE = re.compile(r"早饭|早餐|午饭|午餐|晚饭|晚餐|食堂|用餐|吃饭")
 _POST_MEAL_TITLE_RE = re.compile(r"饭后|餐后|吃完|用完餐")
 _SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
@@ -438,7 +441,7 @@ class CalendarPlanning:
         await self.guard(context, job["instruction"])
         run.validate()
         trigger = BackgroundPromptTrigger(job["slot"], context.actor.principal, context.scope, at)
-        density = job["settings"].get("planning_density", PLANNING_DENSITY_SPARSE)
+        density = job["settings"].get("planning_density", PLANNING_DENSITY_BALANCED)
         mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
@@ -485,8 +488,10 @@ class CalendarPlanning:
             user_instruction=user_guidance,
             role_guard_instruction=job["instruction"])
         schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
+        attempt_no = [0]
 
         def _validate_planning_attempt(attempt_completion):
+            attempt_no[0] += 1
             if attempt_completion.draft is None:
                 err = TaskError("planning_output_invalid", "planning needs a complete result")
                 raise BackgroundValidationError(err, "empty model draft", parsed_json=False)
@@ -513,6 +518,24 @@ class CalendarPlanning:
                 except TaskError:
                     pass
                 raise BackgroundValidationError(error, "; ".join(details), parsed_json=parsed_json) from error
+            if (job["mode"] == "daily"
+                    and attempt_no[0] == 1
+                    and getattr(attempt_completion, "usage_known", False)
+                    and getattr(attempt_completion, "finish_reason", None) != "length"
+                    and (run.task.spec.deadline_at - self.tasks.now()).total_seconds() >= 45):
+                call_row = self.runtime.read_one(
+                    "SELECT position FROM model_calls WHERE call_id = ?",
+                    (attempt_completion.call_id,),
+                )
+                if call_row is None or call_row["position"] == 0:
+                    quality_issues = evaluate_daily_plan_quality(parsed_items, job)
+                    if quality_issues:
+                        feedback = "；".join(quality_issues)
+                        raise BackgroundValidationError(
+                            TaskError("planning_quality_retry", feedback),
+                            feedback,
+                            parsed_json=True,
+                        )
             return parsed_items, parsed_rejected, attempt_outfit, attempt_queries
 
         async def _before_retry():
@@ -574,8 +597,8 @@ class CalendarPlanning:
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
                         data={"sequence": selected["sequence"], "detail": items}, sources=()))
                 else:
+                    cutover = self.tasks.now()
                     if job["refresh_plans"]:
-                        cutover = self.tasks.now()
                         items = [(event, basis) for event, basis in items
                                  if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
                     if job["refresh_plans"] and items:
@@ -587,6 +610,46 @@ class CalendarPlanning:
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
                                 sources=()))
                             replaced += 1
+                    if job["mode"] == "horizon" and items:
+                        zone = ZoneInfo(resolve_planning_timezone(job["settings"]))
+                        deduped_horizon = []
+                        for event, basis in items:
+                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                            duplicate_idx = next(
+                                (idx for idx, (kept_event, _kept_basis) in enumerate(deduped_horizon)
+                                 if datetime.fromisoformat(kept_event["schedule"]["anchor"]).astimezone(zone).date().isoformat() == item_day
+                                 and themes_similar(kept_event["title"], event["title"])),
+                                None,
+                            )
+                            if duplicate_idx is not None:
+                                kept_detail = str(deduped_horizon[duplicate_idx][0].get("detail") or "")
+                                new_detail = str(event.get("detail") or "")
+                                if len(new_detail) >= len(kept_detail):
+                                    deduped_horizon[duplicate_idx] = (event, basis)
+                            else:
+                                deduped_horizon.append((event, basis))
+                        items = deduped_horizon
+                        cancelled_horizon = set()
+                        for event, _basis in items:
+                            item_day = datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(zone).date().isoformat()
+                            for candidate in (job.get("horizon_candidates") or ()):
+                                if candidate["id"] in cancelled_horizon:
+                                    continue
+                                if candidate["local_date"] != item_day:
+                                    continue
+                                if datetime.fromisoformat(candidate["start"]) < cutover:
+                                    continue
+                                if themes_similar(event["title"], candidate["title"]):
+                                    receipts.append(self.app.calendar.command(
+                                        context,
+                                        identifier=candidate["id"],
+                                        action="cancel",
+                                        expected_revision=candidate["revision"],
+                                        operation_key=run.task.task_id + ":horizon-replace:" + candidate["id"],
+                                        sources=(),
+                                    ))
+                                    cancelled_horizon.add(candidate["id"])
+                                    replaced += 1
                     for index, (event, basis) in enumerate(items):
                         identifier = "planned-" + digest([run.task.task_id, index])
                         plan_meta = dict(basis)
@@ -701,6 +764,34 @@ class CalendarPlanning:
         plan_updated = str(series.get("updated_at") or "")
         if not plan_updated:
             return True
+        # Revisit entries generated well ahead of execution so live mood/weather and
+        # preceding-slot continuity can shape the upcoming segment.
+        try:
+            updated_dt = datetime.fromisoformat(plan_updated)
+            if updated_dt.tzinfo is not None and at.tzinfo is not None:
+                if (at - updated_dt) >= timedelta(minutes=AUTO_REFINE_STALE_PLAN_MINUTES):
+                    return True
+        except ValueError:
+            pass
+        # Revisit when an earlier same-day occurrence preceded this segment so
+        # refine can bridge the previous tail into the upcoming slot.
+        raw_start = item.get("start")
+        if isinstance(raw_start, str) and raw_start:
+            try:
+                occ_start = datetime.fromisoformat(raw_start)
+                tz_name = (series.get("schedule") or {}).get("timezone") or "Asia/Shanghai"
+                zone = ZoneInfo(tz_name)
+                local_day = occ_start.astimezone(zone).date()
+                day_start = datetime(local_day.year, local_day.month, local_day.day, tzinfo=zone)
+                if occ_start > day_start:
+                    prior_page = self.app.calendar.occurrences(context, start=day_start, end=occ_start)
+                    for prior in prior_page.get("items") or ():
+                        if (prior.get("id") != item.get("id")
+                                and prior.get("kind") == "role_plan"
+                                and prior.get("state") == "accepted"):
+                            return True
+            except Exception:
+                pass
         # Revisit detailed entries when the role state or activity timing changes.
         try:
             state_record = self.app.role_state.records.get(context, "current")

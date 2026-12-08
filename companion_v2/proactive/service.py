@@ -704,6 +704,69 @@ class ProactiveContacts:
         except Exception:
             return ()
 
+    _DAILY_SCHEDULE_PURPOSES = frozenset({
+        "life", "greeting", "chat", "care", "meal", "affection", "news",
+    })
+
+    def _daily_schedule_context(self, context, at, timezone_name):
+        """Compact prev/current/next daily schedule pulse (at most 3 items) for non-invitation contacts."""
+        if self.calendar is None:
+            return None
+        zone = ZoneInfo(timezone_name)
+        local_date = at.astimezone(zone).date()
+        start = datetime.combine(local_date, time.min, tzinfo=zone)
+        end = datetime.combine(local_date + timedelta(days=1), time.min, tzinfo=zone)
+        try:
+            result = self.calendar.occurrences(context, start=start, end=end, kinds=("role_plan",))
+        except TaskError:
+            return None
+        items = [item for item in result["items"] if item["state"] == "accepted"]
+        if not items:
+            return None
+        prev_item = None
+        curr_item = None
+        next_item = None
+        for item in sorted(items, key=lambda entry: entry["start"]):
+            try:
+                s_dt = datetime.fromisoformat(item["start"])
+                e_dt = datetime.fromisoformat(item["end"])
+            except (TypeError, ValueError):
+                continue
+            if e_dt <= at:
+                prev_item = item
+            elif s_dt <= at < e_dt:
+                if curr_item is None:
+                    curr_item = item
+            elif s_dt > at:
+                if next_item is None:
+                    next_item = item
+                break
+
+        def _compact(slot_name, entry):
+            s_loc = datetime.fromisoformat(entry["start"]).astimezone(zone)
+            e_loc = datetime.fromisoformat(entry["end"]).astimezone(zone)
+            compact = {
+                "slot": slot_name,
+                "title": str(entry.get("title") or "")[:64],
+                "start": s_loc.strftime("%H:%M"),
+                "end": e_loc.strftime("%H:%M"),
+            }
+            detail = str(entry.get("detail") or "").strip()
+            if detail:
+                compact["detail"] = detail[:80]
+            return compact
+
+        selected = []
+        for slot_name, entry in (("previous", prev_item), ("current", curr_item), ("next", next_item)):
+            if entry is not None:
+                selected.append(_compact(slot_name, entry))
+        if not selected:
+            return None
+        return {
+            "date": local_date.isoformat(),
+            "items": selected,
+        }
+
     def _invitation_schedule(self, context, at, timezone_name):
         if self.calendar is None:
             return None
@@ -2340,10 +2403,15 @@ class ProactiveContacts:
                                 else self._recent_life_summary(job.context, at))
                     inv_sched = (self._invitation_schedule(job.context, at, preferences.values["quiet_timezone"])
                                  if job.intent.purpose == "invitation" and not job.administrator_test else None)
-                    return expr_mats, rhythm_snap, r_state, rec_life, inv_sched
+                    daily_sched = (
+                        self._daily_schedule_context(job.context, at, preferences.values["quiet_timezone"])
+                        if job.intent.purpose in self._DAILY_SCHEDULE_PURPOSES and not job.administrator_test
+                        else None
+                    )
+                    return expr_mats, rhythm_snap, r_state, rec_life, inv_sched, daily_sched
 
             (expression_materials, rhythm_snapshot, role_state,
-             recent_life, invitation_schedule) = await asyncio.to_thread(_prepare_post_memory_generate_sync)
+             recent_life, invitation_schedule, daily_schedule) = await asyncio.to_thread(_prepare_post_memory_generate_sync)
             is_official_alert = (
                 source_origin is not None and "official_alert_event" in source_origin
                 or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
@@ -2411,7 +2479,8 @@ class ProactiveContacts:
                 voice_available=voice_available, poke_available=poke_available,
                 memory=memory_materials, expression=expression_materials,
                 rhythm_snapshot=rhythm_snapshot, role_state=role_state, recent_life=recent_life,
-                invitation_schedule=invitation_schedule, annual_calendars=annual_calendars,
+                invitation_schedule=invitation_schedule, daily_schedule=daily_schedule,
+                annual_calendars=annual_calendars,
                 cadence=cadence_payload, prompt_overrides=prompt_overrides)
             stable_extra = "\n".join(text for text in
                 (segmentation.instruction, presentation.instruction) if text)
@@ -2565,7 +2634,7 @@ class ProactiveContacts:
             style_review_on = (
                 await asyncio.to_thread(lambda: expression_settings(self.runtime, job.context).style_review_enabled)
                 if (body is not None and not job.administrator_test and job.expression_style is not None
-                    and job.expression_style.get("style_review_enabled", True) and self.expression_review is not None)
+                    and job.expression_style.get("style_review_enabled", False) and self.expression_review is not None)
                 else False
             )
             review_eligible = bool(style_review_on)
@@ -3295,7 +3364,8 @@ class ProactiveContacts:
             task = require(self.tasks.read(spec.context, spec.task_id))
             receipt = self.operations.get("save-" + spec.task_id)
             if (data.get("decision") in ("send", "skip") and judge.get("state") == "resolved"
-                    and judge.get("model_call_id") and not judge.get("failure")
+                    and (judge.get("model_call_id") or judge.get("prescreen_engine") or judge.get("passthrough"))
+                    and (not judge.get("failure") or judge.get("passthrough"))
                     and task.state in ("running", "cancelling") and task.effect == "unknown"
                     and task.attempt_id == judge.get("attempt_id") and receipt.is_success):
                 saved = receipt.unwrap()
@@ -3491,6 +3561,7 @@ class ProactiveContacts:
                 )
         model_call_id = ""
         prescreen_engine = ""
+        passthrough_failure = None
         if prescreen_verdict is not None and prescreen_verdict.resolved:
             decision = prescreen_verdict.triage
             score = prescreen_verdict.score
@@ -3503,6 +3574,10 @@ class ProactiveContacts:
                 origin is not None and "official_alert_event" in origin
                 or any(record.reference.owner == OFFICIAL_ALERT_SOURCE_OWNER for record in records)
             )
+            passthrough_eligible = (
+                not judge_official_alert
+                and data.get("purpose") != "repair"
+            )
             judge_shared_prefix = (
                 await self._foreground_prefix_for_async(context, role_instruction=batch["role_instruction"])
                 if self._cache_sharing_eligible(
@@ -3513,22 +3588,50 @@ class ProactiveContacts:
                 )
                 else None
             )
-            completion = await self.gateway.generate(
-                run,
-                judge_request(
-                    entry,
-                    prompt_overrides=prompt_overrides,
-                    shared_system_prefix=judge_shared_prefix,
-                ),
-            )
-            if completion.draft is None:
-                raise ValueError("persona judgement requires a final decision")
+            completion = None
             try:
+                completion = await self.gateway.generate(
+                    run,
+                    judge_request(
+                        entry,
+                        prompt_overrides=prompt_overrides,
+                        shared_system_prefix=judge_shared_prefix,
+                    ),
+                )
+                if completion.draft is None:
+                    raise ValueError("persona judgement requires a final decision")
                 decision, score, reason, category, revision = judge_output(completion.draft.text)
-            except (TypeError, ValueError):
-                await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
-                raise
-            model_call_id = completion.call_id
+                model_call_id = completion.call_id
+            except TaskError as error:
+                if (not passthrough_eligible
+                        or error.code in ("supervisor_fenced", "supervisor_generation_conflict",
+                                          "task_cancelled", "contact_judge_unavailable")):
+                    raise
+                logger.warning(
+                    "[CompanionV2] 主动人格自检调用异常，优雅放行正常草稿 task=%s code=%s",
+                    run.task.task_id, error.code,
+                )
+                decision = "send"
+                score = threshold
+                reason = "主动人格自检超时或暂不可用，优雅放行正常草稿"
+                category = None
+                revision = None
+                passthrough_failure = error.code
+            except (TypeError, ValueError) as error:
+                if completion is not None:
+                    await asyncio.to_thread(self.gateway.ledger.discard, completion.call_id)
+                if not passthrough_eligible:
+                    raise
+                logger.warning(
+                    "[CompanionV2] 主动人格自检无可用结果，优雅放行正常草稿 task=%s error=%s",
+                    run.task.task_id, type(error).__name__,
+                )
+                decision = "send"
+                score = threshold
+                reason = "主动人格自检无可用响应，优雅放行正常草稿"
+                category = None
+                revision = None
+                passthrough_failure = "judge_unusable_passthrough"
         # Only waive a borderline ``dangling`` veto during unanswered_afterglow when the
         # judge still rated the draft reasonably well; low-score/incoherent drafts stay dropped.
         afterglow_exempt_floor = max(
@@ -3764,7 +3867,9 @@ class ProactiveContacts:
                                          "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
                                          "category": category, "rewritten": bool(allowed and rewrite_applied),
                                          "attempt_id": run.claim.attempt_id,
-                                         "model_call_id": model_call_id or None, "failure": review_failure,
+                                         "model_call_id": model_call_id or None,
+                                         "failure": review_failure or passthrough_failure,
+                                         **({"passthrough": True} if passthrough_failure else {}),
                                          **({"prescreen_engine": prescreen_engine} if prescreen_engine else {})}
                     document["skip_reason"] = ((post_review_skip_reason or "persona_review") if not allowed else
                                                generation["code"] if not send and generation is not None else None)
@@ -3798,6 +3903,77 @@ class ProactiveContacts:
         # ``push_delivered_contact`` (invoked from ``application._mark_contact_sent``).
         return TaskResult("succeeded", effect="committed", result_ref=contact_id,
                           operation_id=operation.operation_id, receipt_ref=operation.operation_id)
+
+    def release_judged_passthrough(self, origin_key, contact_id, context, *, failure, reason, at):
+        """Gracefully release a normal sealed draft when its judge task expired or had no answer.
+
+        High-risk purposes (official alerts, repair), disabled proactive switches, and
+        duplicate bodies are still withheld safely.
+        """
+        with self.runtime.transaction() as connection:
+            current = connection.execute(
+                "SELECT origin_key, body, payload_hash, record_json FROM proactive_contacts WHERE contact_id = ?",
+                (contact_id,),
+            ).fetchone()
+            if current is None or current["origin_key"] != origin_key:
+                return False
+            try:
+                document = json.loads(current["record_json"])
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(document, dict) or document.get("decision") != "judge_pending":
+                return False
+            body_text = current["body"] or ""
+            origin = document.get("automatic_origin")
+            is_official_alert = isinstance(origin, dict) and "official_alert_event" in origin
+            if not body_text.strip() or is_official_alert or document.get("purpose") == "repair":
+                return False
+            is_admin_test = document.get("administrator_test") is True
+            if not is_admin_test and reminder_voice_marker(origin) is None:
+                pref_res = self.preferences.read(context, observed_at=at)
+                if not pref_res.is_success:
+                    return False
+                prefs = pref_res.unwrap()
+                if prefs.master_disabled() or (origin is not None and prefs.automatic_reason()):
+                    return False
+                matched_dedup = self._duplicate_reason(
+                    context, body_text, prefs, at,
+                    purpose=document.get("purpose"), contact_id=contact_id,
+                    origin=origin or document.get("diagnostic_origin"),
+                    administrator_test=False,
+                )
+                if matched_dedup is not None:
+                    return False
+            existing_judge = document.get("judge") if isinstance(document.get("judge"), dict) else {}
+            document.pop("pending_reaction_intent", None)
+            document.pop("pending_expression_review", None)
+            document.pop("pending_image_prompt", None)
+            document.pop("pending_image_subject_mode", None)
+            document.pop("image_selection_seed", None)
+            document.pop("judge_rewrite_guard", None)
+            document["decision"] = "send"
+            document["skip_reason"] = None
+            document["judge"] = {
+                **existing_judge,
+                "state": "resolved",
+                "decision": "send",
+                "score": 70,
+                "allowed": True,
+                "reason": reason,
+                "failure": failure,
+                "passthrough": True,
+                "cached": False,
+            }
+            connection.execute(
+                "UPDATE proactive_contacts SET record_json = ? WHERE contact_id = ?",
+                (encode(document), contact_id),
+            )
+            self._renew_open_loop_in_tx(connection, origin, at)
+            require(self.delivery.queue(self._part_request(
+                contact_id, context, document, 0, datetime.fromisoformat(document["opened_at"]),
+            )))
+        self.notify()
+        return True
 
     _EMOTIONAL_SPILL_EXCLUDED_PURPOSES = frozenset({
         "news", "official_alert", "reminder", "environment", "repair",
@@ -3866,6 +4042,15 @@ class ProactiveContacts:
             data = json.loads(row["record_json"])
             if data.get("decision") != "send":
                 return None
+            is_private = original.context.scope.kind is ScopeKind.PRIVATE
+            morning_marker = (data.get("automatic_origin") or {}).get("morning_event")
+            if (is_private and isinstance(morning_marker, dict)
+                    and morning_marker.get("action") in ("role_morning", "wake_backlog")):
+                try:
+                    from companion_v2.role_work.life import rest_gate
+                    rest_gate.consume(self.runtime, original.context, now=self.tasks.now())
+                except Exception:
+                    pass
             if data.get("memory_pushed_at"):
                 return ("already_pushed", contact_id)
             body = (row["body"] or "").strip()
@@ -3875,7 +4060,6 @@ class ProactiveContacts:
                     body = voice["speech"].strip()
             if not body:
                 return None
-            is_private = original.context.scope.kind is ScopeKind.PRIVATE
             user_name = resolve_push_user_name(self.runtime, original.context, at=self.tasks.now()) if is_private else ""
             return ("push", original.context, contact_id, body, data.get("purpose"), user_name)
 

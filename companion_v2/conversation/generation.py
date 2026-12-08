@@ -402,7 +402,7 @@ class LocalReplyGenerator:
         base_request = self.messages.request(run)
         from companion_v2.expression.configuration import read_settings as expression_settings
         expression_policy = expression_settings(self.messages.runtime, run.task.spec.context)
-        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", True)
+        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", False)
             and expression_policy.style_review_enabled
             and any(item.purpose == "expression_style_rule" for item in base_request.context.materials))
         streaming_before_style = streaming
@@ -551,7 +551,7 @@ class LocalReplyGenerator:
                                                      max_rules=rule_limit)
         selected_style_ids = frozenset(json.loads(material.payload)["signal_id"]
             for material in request.context.materials if material.purpose == "expression_style_rule")
-        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", True)
+        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", False)
             and expression_policy.style_review_enabled
             and any(item.purpose == "expression_style_rule" for item in request.context.materials))
         if not expression_review:

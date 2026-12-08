@@ -1950,9 +1950,15 @@ class ContactSchedule:
             if row["judge_state"] in QUEUED:
                 spec = json.loads(row["judge_record"])["spec"]
                 context = TaskContext.restore(spec["context"])
-                # A queued judgement past its own deadline can never be claimed.
+                # A queued judgement past its own deadline gracefully passes through normal drafts.
                 if datetime.fromisoformat(spec["deadline_at"]) <= at:
-                    self._withhold(row, "judge_expired", "主动人格判定已过期，未判定的草稿不发送")
+                    if not self.contacts.release_judged_passthrough(
+                        row["origin_key"], row["contact_id"], context,
+                        failure="judge_expired",
+                        reason="主动人格判定已超时过期，优雅放行正常草稿",
+                        at=at,
+                    ):
+                        self._withhold(row, "judge_expired", "主动人格判定已过期，草稿未通过放行检查")
                     continue
                 contact_doc = None
                 if "contact_record" in row.keys() and row["contact_record"]:
@@ -1978,7 +1984,20 @@ class ContactSchedule:
                     continue
                 to_spawn.append((context, task_id))
                 continue
-            self._withhold(row, "judge_unknown", "主动人格判定没有可用结果，未判定的草稿不发送")
+            released = False
+            try:
+                judge_spec = json.loads(row["judge_record"])["spec"]
+                judge_ctx = TaskContext.restore(judge_spec["context"])
+                released = self.contacts.release_judged_passthrough(
+                    row["origin_key"], row["contact_id"], judge_ctx,
+                    failure="judge_unknown",
+                    reason="主动人格判定无可用结果，优雅放行正常草稿",
+                    at=at,
+                )
+            except Exception:
+                released = False
+            if not released:
+                self._withhold(row, "judge_unknown", "主动人格判定没有可用结果，草稿未通过放行检查")
         return tuple(to_spawn)
 
     def _spawn_judges(self, candidates):

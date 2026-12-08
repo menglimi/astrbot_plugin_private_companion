@@ -23,6 +23,11 @@ from companion_v2.diagnostics.extension_readonly import (
     unavailable_proactive_contact_status,
 )
 from companion_v2.diagnostics.readonly_status import read_p6_readonly_status
+from companion_v2.relationships.emotion_event_bridge import (
+    EMOTION_EVENT_CONTRACT_FINGERPRINT,
+    EMOTION_EVENT_SCHEMA_VERSION,
+    shared_emotion_event_bridge,
+)
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .memory_page_api import MemoryPageAPI
 from .integration_catalog import BUNDLED_EXTENSIONS, EXTERNAL_PROVIDERS
@@ -70,6 +75,7 @@ class IntegrationRegistry:
             "product": {"id": PRODUCT_ID, "display_name": PRODUCT_DISPLAY_NAME, "version": PRODUCT_VERSION,
                         "release_channel": "integrated", "direct_replacement": False,
                         "data_policy": "V2 独立运行库；旧版资料尚未迁移。"},
+            "emotion_event_bridge": shared_emotion_event_bridge().contract_info,
             "host": host, "core": core, "extensions": extensions, "providers": providers,
             "discovery": discovery,
             "summary": {"core_count": len(core), "extension_count": len(extensions),

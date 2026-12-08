@@ -14,6 +14,8 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.identity_policy.private_domain import source_ref as restore_source_ref
+from companion_v2.role_work.life import rest_gate
 from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.runtime import table_exists
 
@@ -330,12 +332,115 @@ class WakeContactEvents:
             (context.key, stamp(start), stamp(end)))
         return row[0] if row is not None else 0
 
+    def _read_backlog_prompt(self, context, at):
+        """Render pending rest_backlog entries after wake using authorized source reads."""
+        try:
+            entries = rest_gate.pending(self.runtime, context)
+        except Exception:
+            return (), ""
+        if not entries:
+            return (), ""
+        try:
+            if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
+                return (), ""
+            life_settings = rest_gate.read_settings(self.runtime, context)
+        except Exception:
+            return (), ""
+        if not life_settings.enable_rest_backlog_reply:
+            return (), ""
+        texts = []
+        sources = getattr(self.contacts, "sources", None)
+        for entry in entries:
+            raw_text = None
+            raw_source = entry.get("source")
+            if raw_source is not None and sources is not None:
+                try:
+                    ref = restore_source_ref(raw_source)
+                    checked = sources.validate_reference_for_audience(
+                        ref, recipient=context.actor.subject, observed_at=at,
+                    )
+                    if checked.is_success:
+                        row = self.runtime.read_one(
+                            """SELECT payload_json FROM sources
+                               WHERE source_id = ? AND lineage_id = ? AND source_revision = ?
+                                 AND state = 'active'""",
+                            (ref.source_id, ref.version.lineage_id, ref.version.revision),
+                        )
+                        if row is not None and row["payload_json"]:
+                            decoded = json.loads(row["payload_json"])
+                            if isinstance(decoded, str) and decoded.strip():
+                                raw_text = decoded
+                except Exception:
+                    raw_text = None
+            texts.append(raw_text)
+        rendered = rest_gate.backlog_prompt(
+            entries,
+            texts,
+            timezone=life_settings.sleep_timezone,
+            max_messages=life_settings.max_backlog(),
+        )
+        return entries, rendered
+
+    def _select_wake_backlog(self, context, preferences, at, *, source=None):
+        """Produce a gentle wake-up catch-up contact when held sleep backlog awaits."""
+        entries, backlog_text = self._read_backlog_prompt(context, at)
+        if not entries or not backlog_text:
+            return None
+        reason = preferences.reason("greeting")
+        if reason:
+            return None
+        zone = ZoneInfo(preferences.values["quiet_timezone"])
+        local_date = at.astimezone(zone).date().isoformat()
+        episode_key = "wake-backlog:" + digest([
+            (entry.get("at"), entry.get("sleep"), entry.get("source")) for entry in entries
+        ])
+        opportunity = Opportunity(
+            "morning-" + digest([context.key, "wake_backlog", episode_key]),
+            context.scope,
+            at,
+            at + SLOT_WINDOW,
+        )
+        task_id = self.contacts.task_id(context, opportunity)
+        if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
+                or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+            return None
+        summary = (
+            "你刚睡醒，看到休息期间对方发来、当时没能及时回复的私聊，先自然温柔地打个招呼并补看回应：\n"
+            + backlog_text
+        )
+        thought = Thought(
+            "morning-thought-" + digest([context.key, "wake_backlog", episode_key]),
+            opportunity,
+            ThoughtKind.CONVERSATION,
+            summary,
+            EvidenceSnapshot(context.scope, at, (source,) if source is not None else ()),
+            1.0,
+        )
+        marker = {
+            "kind": MORNING_KIND,
+            "action": "wake_backlog",
+            "episode_key": episode_key,
+            "local_date": local_date,
+            "window_start": stamp(at),
+            "window_end": stamp(at + timedelta(hours=2)),
+            "confidence": 1.0,
+            "source": "rest_backlog",
+            "samples": len(entries),
+        }
+        return opportunity, (ContactIntent("greeting", thought),), marker
+
     def select(self, context, preferences, at, *, source=None, interaction=None):
         self.last_diagnostic = None
         if not preferences.values["morning_chain_enabled"]:
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             self.last_diagnostic = {"reason": "morning_chain_disabled"}
             return None
         if not preferences.values["morning_role_greeting_enabled"] and not preferences.values["morning_nudge_enabled"]:
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             self.last_diagnostic = {"reason": "morning_actions_disabled"}
             return None
         reason = preferences.reason("greeting")
@@ -377,44 +482,62 @@ class WakeContactEvents:
         self.last_diagnostic = {"reason": step.reason, "next_at": step.due_at,
                                 "state": observation.state, "confidence": observation.confidence}
         if step.action == "role_morning" and not preferences.values["morning_role_greeting_enabled"]:
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             self.last_diagnostic = {"reason": "role_morning_disabled", "next_at": step.due_at}
             return None
         if step.action == "wake_nudge" and not preferences.values["morning_nudge_enabled"]:
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             self.last_diagnostic = {"reason": "nudge_disabled", "next_at": step.due_at}
             return None
         if step.action not in ("role_morning", "wake_nudge"):
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             return None
         local_date = at.astimezone(zone).date().isoformat()
         episode_key = (f"morning-role:{local_date}" if step.action == "role_morning"
                        else (observation.episode_key or f"morning-nudge:{local_date}"))
         if step.action == "wake_nudge":
+            nudge_blocked = None
             if observation.state not in AWAKE_STATES:
-                self.last_diagnostic = {"reason": "wake_state_not_confirmed", "state": observation.state}
-                return None
-            if observation.confidence < preferences.values["wake_contact_min_confidence"]:
-                self.last_diagnostic = {"reason": "wake_confidence_below_threshold",
-                                        "confidence": observation.confidence}
-                return None
-            if observation.woke_at is not None and at - observation.woke_at > timedelta(
+                nudge_blocked = {"reason": "wake_state_not_confirmed", "state": observation.state}
+            elif observation.confidence < preferences.values["wake_contact_min_confidence"]:
+                nudge_blocked = {"reason": "wake_confidence_below_threshold",
+                                 "confidence": observation.confidence}
+            elif observation.woke_at is not None and at - observation.woke_at > timedelta(
                     minutes=preferences.values["wake_contact_window_minutes"]):
-                self.last_diagnostic = {"reason": "wake_window_elapsed"}
-                return None
-            if preferences.values["wake_require_device_evidence"] and not any(
+                nudge_blocked = {"reason": "wake_window_elapsed"}
+            elif preferences.values["wake_require_device_evidence"] and not any(
                     item.source.startswith("mobile.") for item in observation.evidence):
-                self.last_diagnostic = {"reason": "device_evidence_required"}
-                return None
-            if self._daily_count(context, at, zone) >= preferences.values["wake_contact_max_daily"]:
-                self.last_diagnostic = {"reason": "wake_daily_cap"}
+                nudge_blocked = {"reason": "device_evidence_required"}
+            elif self._daily_count(context, at, zone) >= preferences.values["wake_contact_max_daily"]:
+                nudge_blocked = {"reason": "wake_daily_cap"}
+            if nudge_blocked is not None:
+                backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+                if backlog_candidate is not None:
+                    return backlog_candidate
+                self.last_diagnostic = nudge_blocked
                 return None
         opportunity = Opportunity("morning-" + digest([context.key, step.action, episode_key]),
             context.scope, at, at + SLOT_WINDOW)
         task_id = self.contacts.task_id(context, opportunity)
         if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
+            backlog_candidate = self._select_wake_backlog(context, preferences, at, source=source)
+            if backlog_candidate is not None:
+                return backlog_candidate
             self.last_diagnostic = {"reason": "slot_already_processed"}
             return None
         summary = MORNING_INSTRUCTION if step.action == "role_morning" else (
             NUDGE_INSTRUCTION + "\n" + intent_summary(observation))
+        if step.action == "role_morning":
+            _, backlog_text = self._read_backlog_prompt(context, at)
+            if backlog_text:
+                summary = summary + "\n" + backlog_text
         thought = Thought("morning-thought-" + digest([context.key, step.action, episode_key]),
             opportunity, ThoughtKind.CONVERSATION, summary,
             EvidenceSnapshot(context.scope, at, (source,) if source is not None else ()), 1.0)
@@ -429,17 +552,25 @@ class WakeContactEvents:
             raise TaskError("contact_morning_invalid", "morning candidate marker is invalid")
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         preferences.require_contact("greeting")
-        if not preferences.values["morning_chain_enabled"]:
-            raise TaskError("contact_morning_disabled", "the morning chain was disabled after selection")
         zone = ZoneInfo(preferences.values["quiet_timezone"])
         local_date = at.astimezone(zone).date().isoformat()
+        action = marker.get("action")
+        if action == "wake_backlog":
+            if marker.get("local_date") != local_date:
+                raise TaskError("contact_morning_changed", "the wake backlog candidate belongs to another local day")
+            if rest_gate.active_sleep_execution(self.runtime, context, now=at)["resting"]:
+                raise TaskError("contact_morning_expired", "the role returned to sleep before wake catch-up")
+            if not rest_gate.pending(self.runtime, context):
+                raise TaskError("contact_morning_superseded", "the held rest backlog was already consumed")
+            return True
+        if not preferences.values["morning_chain_enabled"]:
+            raise TaskError("contact_morning_disabled", "the morning chain was disabled after selection")
         if marker.get("local_date") != local_date:
             raise TaskError("contact_morning_changed", "the morning candidate belongs to another local day")
         profile = self._profile(context, preferences, at)
         window = self._wake_window(preferences, profile, at, zone)
         if stamp(window.start_at) != marker.get("window_start") or stamp(window.end_at) != marker.get("window_end"):
             raise TaskError("contact_morning_changed", "the wake window changed after selection")
-        action = marker.get("action")
         if action == "role_morning":
             if not preferences.values["morning_role_greeting_enabled"]:
                 raise TaskError("contact_morning_disabled", "role morning greeting was disabled")

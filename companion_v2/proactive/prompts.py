@@ -522,8 +522,8 @@ def prompt_sections():
 def request_for(job, records, preferences, history=(), *, last_reply=None, reply_for_dedup=True,
                 reactions_available=False, generated_images_available=False,
                 voice_available=False, poke_available=False, memory=(), expression=(), dialogue=(),
-                rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None, annual_calendars=(),
-                cadence=None, prompt_overrides=None):
+                rhythm_snapshot=None, role_state=None, recent_life=None, invitation_schedule=None,
+                daily_schedule=None, annual_calendars=(), cadence=None, prompt_overrides=None):
     """One proactive prompt; memory is optional material, never a requirement.
 
     The proactive path had no memory entry point at all, so a stored fact (for
@@ -565,6 +565,8 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         contact_intent["recent_life"] = recent_life
     if invitation_schedule is not None and not administrator_test:
         contact_intent["invitation_schedule"] = invitation_schedule
+    if daily_schedule is not None and not administrator_test:
+        contact_intent["daily_schedule"] = daily_schedule
     if cadence is not None and not administrator_test:
         contact_intent["cadence"] = cadence
     materials = [PromptMaterial(GROUP, "contact_intent", json.dumps(contact_intent, ensure_ascii=False))]
@@ -670,11 +672,7 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         effective_template(preferences.values, "expression_prompt") +
         ("\n" + base_length_instruction.format(chars=length) if length and base_length_instruction else "") +
         "\n" + CONTEXT_INSTRUCTION +
-        ("\n主动表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
-         + style + "\n这些开头、称呼、尾音和句式按当前语境选择，是偶尔自然流露的习惯；"
-         "即使参考里写成固定开头，也按表达倾向理解，不要求每次照做。"
-         "结合近期实际发送的消息，优先让这次想说的内容自然开场，不为换花样硬换同义口头禅。"
-         if style else "")
+        ("\n主动表达风格补充（参考倾向，不改事实与来源原意，不必生硬照搬）：" + style if style else "")
     )
     variable_parts = [
         role_expression_suffix,

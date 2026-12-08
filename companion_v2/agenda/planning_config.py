@@ -29,7 +29,7 @@ PLANNING_DENSITIES = (
 DEFAULTS = {
     "schedule_simulation_mode": SCHEDULE_MODE_ORCHESTRATED,
     "planning_enabled": False,
-    "planning_density": PLANNING_DENSITY_SPARSE,
+    "planning_density": PLANNING_DENSITY_BALANCED,
     "planning_timezone": "Asia/Shanghai",
     "planning_horizon_days": 90,
     "planning_refine_minutes": 15,
@@ -127,7 +127,7 @@ def validate_settings(values):
     mode = values.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
     if mode not in SCHEDULE_MODES:
         raise ConfigurationError("schedule_simulation_mode_invalid", "choose a supported schedule simulation mode")
-    density = values.get("planning_density", PLANNING_DENSITY_SPARSE)
+    density = values.get("planning_density", PLANNING_DENSITY_BALANCED)
     if type(density) is not str or density not in PLANNING_DENSITIES:
         raise ConfigurationError("planning_density_invalid", "choose a supported planning density")
     try:
