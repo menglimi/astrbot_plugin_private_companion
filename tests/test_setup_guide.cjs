@@ -614,6 +614,18 @@ test('first-run stages follow the old guide layout with grouped steps, time hint
   assert.match(page.html, /选择插件通用模型/);
 });
 
+test('the ready guide flags confirmed empty profiles and leaves unread profiles alone', async () => {
+  const page = harness({status: {...readyStatus(), profile_summary: {
+    role_profile_saved: false, relationship_profile_saved: null,
+  }}});
+  page.mount();
+  await settle();
+
+  assert.match(page.html, /首次设置已完成/);
+  assert.match(page.html, /角色档案为空/);
+  assert.doesNotMatch(page.html, /关系档案为空/);
+});
+
 test('confirming the core window advances to model without preparing early', async () => {
   const page = harness({status: {step: 'binding', mode: {accounts: 'single', personas: 'single'},
     mode_requires_reload: false, binding: {pending: true, account_id: '100', participant_id: '200'},
