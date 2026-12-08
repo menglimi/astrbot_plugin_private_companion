@@ -290,6 +290,32 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
             "ON proactive_contacts(created_at, contact_id)"
         ),
     ),
+    # Ultra-sparse origin-leading partial index for per-window active judge_pending
+    # lookups (eliminates scanning thousands of historical proactive_contacts rows).
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_origin_judge_pending",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_origin_judge_pending "
+            "ON proactive_contacts(origin_key, created_at DESC, task_id) "
+            "WHERE json_extract(record_json, '$.decision') = 'judge_pending'"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    # --- execution_tasks ----------------------------------------------------
+    # Ultra-sparse partial index covering only active (non-terminal) tasks per
+    # (origin_key, kind), avoiding scans over thousands of historical succeeded/failed rows.
+    HotIndexSpec(
+        table="execution_tasks",
+        name="idx_execution_tasks_origin_kind_active",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_execution_tasks_origin_kind_active "
+            "ON execution_tasks(origin_key, kind, state, next_run_at, task_id) "
+            "WHERE state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
     # --- sources / evidence / agenda_dispatches -----------------------------
     # Eliminates full-table SCAN sources + temp B-tree during cold archival.
     HotIndexSpec(

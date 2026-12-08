@@ -685,6 +685,26 @@ def _archive_cold_sources(
     return deleted
 
 
+def _reclaim_hot_freelist(runtime: Any, *, max_pages: int = 2048) -> int:
+    """Run bounded ``PRAGMA incremental_vacuum`` on the hot DB when auto_vacuum=INCREMENTAL."""
+    freed = 0
+    try:
+        with runtime.connection() as conn:
+            mode_row = conn.execute("PRAGMA auto_vacuum").fetchone()
+            if not mode_row or int(mode_row[0] or 0) != 2:
+                return 0
+            before = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            if before <= 0:
+                return 0
+            step = min(max(1, int(max_pages)), before)
+            conn.execute(f"PRAGMA incremental_vacuum({step})")
+            after = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+            freed = max(0, before - after)
+    except Exception:
+        return 0
+    return freed
+
+
 def archive_cold_history(
     runtime: Any,
     *,
@@ -692,6 +712,7 @@ def archive_cold_history(
     now: datetime | None = None,
     batch_size: int = DEFAULT_ARCHIVE_BATCH_SIZE,
     data_root: str | Path | None = None,
+    reclaim_freelist: bool = True,
 ) -> dict[str, Any]:
     """Archive aged (>ttl_days) rows across the 6 hot tables into ``history-archive.sqlite3``."""
     _ensure_archive_indexes(runtime)
@@ -724,6 +745,7 @@ def archive_cold_history(
         obs_archived + sends_archived + turns_archived
         + proactive_archived + deliveries_archived + sources_archived
     )
+    pages_freed = _reclaim_hot_freelist(runtime) if (reclaim_freelist and total > 0) else 0
     return {
         "archive_path": str(store.path),
         "ttl_days": effective_days,
@@ -735,4 +757,5 @@ def archive_cold_history(
         "background_deliveries_archived": deliveries_archived,
         "sources_archived": sources_archived,
         "total_archived": total,
+        "incremental_vacuum_pages_freed": pages_freed,
     }

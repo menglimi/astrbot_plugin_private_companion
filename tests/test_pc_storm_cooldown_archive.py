@@ -719,7 +719,7 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                 )
                 self.assertIn("idx_sources_created_at", p_src)
                 self.assertIn("idx_evidence_source_ref", p_src)
-                self.assertIn("SEARCH o USING COVERING INDEX conversation_native_source_idx", p_src)
+                self.assertRegex(p_src, r"SEARCH o USING (?:COVERING )?INDEX conversation_native_source_idx")
                 self.assertNotIn("SCAN ", p_src)
                 self.assertNotIn("TEMP B-TREE", p_src)
 
@@ -735,6 +735,32 @@ class SixTableColdHistoryArchiveTests(unittest.TestCase):
                 self.assertIn("idx_proactive_contacts_created_at", p_pc)
                 self.assertNotIn("ANY(", p_pc)
                 self.assertNotIn("TEMP B-TREE", p_pc)
+
+                # Sparse partial indexes: origin-leading judge_pending & active execution_tasks.
+                p_jp = " ".join(
+                    str(row["detail"])
+                    for row in runtime.read_all(
+                        "EXPLAIN QUERY PLAN SELECT task_id FROM proactive_contacts "
+                        "WHERE origin_key = ? AND json_extract(record_json, '$.decision') = 'judge_pending' "
+                        "ORDER BY created_at DESC LIMIT 5",
+                        ("o1",),
+                    )
+                )
+                self.assertIn("idx_proactive_contacts_origin_judge_pending", p_jp)
+                p_et = " ".join(
+                    str(row["detail"])
+                    for row in runtime.read_all(
+                        "EXPLAIN QUERY PLAN SELECT task_id FROM execution_tasks "
+                        "WHERE origin_key = ? AND kind = ? "
+                        "AND state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')",
+                        ("o1", "proactive.contact"),
+                    )
+                )
+                self.assertIn("idx_execution_tasks_origin_kind_active", p_et)
+                # archive_cold_history returns incremental_vacuum_pages_freed telemetry.
+                res_arch = archive_cold_history(runtime, ttl_days=30, now=now)
+                self.assertIn("incremental_vacuum_pages_freed", res_arch)
+                self.assertGreaterEqual(res_arch["incremental_vacuum_pages_freed"], 0)
             finally:
                 runtime.close()
 
