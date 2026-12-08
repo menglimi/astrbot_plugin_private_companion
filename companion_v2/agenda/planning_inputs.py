@@ -366,15 +366,34 @@ def _occupied_role_plan_occurrences(app, context, *, start, end, refresh_ids, ro
     return tuple(intervals), tuple(summaries)
 
 
-def _daily_replacements(app, context, start, end, *, at):
+def _daily_replacements(app, context, start, end, *, at, effective_tz=None):
     replacements = []
+    seen = set()
     for record in app.calendar.records.pending_daily_plans(context, start=start, end=end):
         try:
             app.calendar.access.evidence(context, record["sources"], at=at)
         except TaskError:
             continue
+        seen.add(record["id"])
         replacements.append({"id": record["id"], "revision": record["revision"],
                              "start": record["schedule"]["anchor"]})
+    if isinstance(effective_tz, str) and effective_tz.strip():
+        finder = getattr(app.calendar.records, "in_progress_foreign_timezone_daily_plans", None)
+        if callable(finder):
+            for record in finder(context, at=at, effective_tz=effective_tz):
+                if record["id"] in seen:
+                    continue
+                try:
+                    app.calendar.access.evidence(context, record["sources"], at=at)
+                except TaskError:
+                    continue
+                seen.add(record["id"])
+                replacements.append({
+                    "id": record["id"],
+                    "revision": record["revision"],
+                    "start": record["schedule"]["anchor"],
+                    "foreign_timezone": True,
+                })
     return replacements
 
 
@@ -418,7 +437,10 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         app, context, role_global=role_global, daily_at=daily_at, active_since=active_since,
     )
     replace_daily = mode == "daily" and (role_global or (manual and refresh))
-    refresh_plans = _daily_replacements(app, context, at, end, at=at) if replace_daily else []
+    refresh_plans = (
+        _daily_replacements(app, context, at, end, at=at, effective_tz=effective_tz)
+        if replace_daily else []
+    )
     refresh_ids = {item["id"] for item in refresh_plans}
     occupied_intervals, occupied_summaries = _occupied_role_plan_occurrences(
         app, context, start=local_day_start, end=end, refresh_ids=refresh_ids, role_global=role_global,
@@ -792,7 +814,11 @@ def validate(planner, job, at, *, committed=False):
         dialogue = _intervention_dialogue(app, context, at)
         if _dialogue_fingerprint(dialogue) != job.get("intervention_dialogue_fingerprint"):
             raise TaskError("planning_inputs_changed", "the intervention dialogue changed")
-    daily_at = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))) if job["mode"] == "daily" else None
+    from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+    effective_tz = resolve_role_timezone_policy(
+        app.runtime, context, planning_timezone=resolve_planning_timezone(job["settings"]),
+    ).effective_role_timezone
+    daily_at = job["at"].astimezone(ZoneInfo(effective_tz)) if job["mode"] == "daily" else None
     _, current_calendar_snapshot = calendar_inventory(
         app, context, role_global=job.get("role_global", False),
         daily_at=daily_at, active_since=job.get("calendar_active_since"),
@@ -800,7 +826,7 @@ def validate(planner, job, at, *, committed=False):
     if current_calendar_snapshot != job["calendar_snapshot"]:
         raise TaskError("planning_calendar_changed", "calendar changed while planning")
     if job.get("replace_daily") and _daily_replacements(
-            app, context, job["at"], job["end"], at=at) != job["refresh_plans"]:
+            app, context, job["at"], job["end"], at=at, effective_tz=effective_tz) != job["refresh_plans"]:
         raise TaskError("planning_calendar_changed", "daily plans changed while planning")
     if job["growth_refs"]:
         app.role_growth_context.reader.read(tuple(job["growth_refs"]), context, at)

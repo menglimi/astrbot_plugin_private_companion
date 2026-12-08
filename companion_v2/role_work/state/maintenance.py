@@ -96,6 +96,7 @@ INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
 IDLE_FINGERPRINT_PREFIX = "role.state.idle-fingerprint.v1:"
 IDLE_REFRESH_MAX_MINUTES = 360
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
+STATE_STALE_PREFIX = "role.state.stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
 _REPORTED_USER_SPEECH_PREFIX = "[用户发言] "
@@ -1378,10 +1379,11 @@ class StateMaintenance:
             (active_life_lease["updated_at"], active_life_lease["locked_until"])
             if isinstance(active_life_lease, dict) else None
         )
+        idle_tz = self._idle_timezone(settings, context)
         return digest({
             "settings_token": token,
             "effective_timezone": idle_tz,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
+            "local_day_bucket": _local_day_bucket(now, idle_tz),
             "calendar": calendar_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
@@ -1410,6 +1412,66 @@ class StateMaintenance:
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (self._idle_fingerprint_key(context), encode(payload)))
+
+    def _state_stale_key(self, context):
+        return STATE_STALE_PREFIX + role_schedule_key(context)
+
+    def _read_state_stale(self, context):
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._state_stale_key(context),),
+        )
+        if row is None:
+            return None
+        try:
+            saved = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        return saved if isinstance(saved, dict) and saved.get("state_stale") is True else None
+
+    def _clear_state_stale(self, connection, context, *, through):
+        key = self._state_stale_key(context)
+        row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return
+        try:
+            saved = json.loads(row["value"])
+            marked_at = saved.get("marked_at") if isinstance(saved, dict) else None
+        except (TypeError, ValueError):
+            marked_at = None
+        if not isinstance(marked_at, str) or marked_at <= stamp(through):
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
+
+    def mark_state_stale(self, context, *, reason="timezone_changed", at=None):
+        """Force the next role-state maintenance tick to refresh without idle_no_change skip."""
+        if self.closed or self.runtime is None:
+            return False
+        now = normalize_utc(at, field="state stale time") if at is not None else self.tasks.now()
+        schedule_key = role_schedule_key(context)
+        due_at = stamp(now)
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self._state_stale_key(context), encode({
+                    "state_stale": True,
+                    "reason": str(reason or "state_stale"),
+                    "marked_at": due_at,
+                })),
+            )
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?",
+                (self._idle_fingerprint_key(context),),
+            )
+            connection.execute(
+                """UPDATE role_state_schedules SET next_at = ?
+                WHERE context_key = ? AND enabled = 1 AND next_at > ?""",
+                (due_at, schedule_key, due_at),
+            )
+        self._scan_after = None
+        if self.app is not None:
+            self.app.notify()
+        return True
 
     def _dialogue_stale_key(self, context):
         return DIALOGUE_STALE_PREFIX + role_schedule_key(context)
@@ -1673,6 +1735,8 @@ class StateMaintenance:
 
     def _idle_skip_reason(self, context, settings, token, now):
         """Return ``idle_no_change`` when no dialogue, schedule, condition or body signal moved."""
+        if self._read_state_stale(context) is not None:
+            return None
         if self._read_dialogue_stale(context) is not None:
             return None
         unchanged = self._non_dialogue_environment_unchanged(context, settings, token, now)
@@ -2363,6 +2427,7 @@ class StateMaintenance:
                                             settled_at=job["at"], fingerprint=idle_fp,
                                             env_fingerprint=idle_env_fp)
                 self._clear_dialogue_stale(connection, context, through=job["at"])
+                self._clear_state_stale(connection, context, through=job["at"])
                 review = job["review_appointment"]
                 review_appointment.settle(self.runtime, connection, role_schedule_key(context), review,
                     after_minutes=after_minutes, due=review_appointment.is_due(review, job["at"]),

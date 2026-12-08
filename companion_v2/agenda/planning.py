@@ -475,8 +475,12 @@ class CalendarPlanning:
         if job["refresh_plans"]:
             prompt_instruction += ("\n这份新计划将接替尚未开始的旧自动当天规划。只安排本地当天余下的时段，"
                                    "保留已开始的安排，并避开日历里已有的事项。")
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        effective_tz = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=resolve_planning_timezone(job["settings"]),
+        ).effective_role_timezone
         if job.get("occupied_intervals") or (job.get("free_from") and job["free_from"] > job["at"]):
-            free_from_local = job["free_from"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).isoformat()
+            free_from_local = job["free_from"].astimezone(ZoneInfo(effective_tz)).isoformat()
             prompt_instruction += (
                 f"\n单一时间轴铁律：所有新安排彼此之间及与 today_already_scheduled 严禁时间重叠；"
                 f"当前空闲起点为 {free_from_local}，请从该时刻之后接续安排，绝不重复已结束或进行中的晨间/既有活动。"
@@ -543,6 +547,7 @@ class CalendarPlanning:
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0
+            cancelled_foreign_tz = False
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
@@ -550,7 +555,7 @@ class CalendarPlanning:
                     from companion_v2.proactive.exploration import store_planned_queries
                     store_planned_queries(connection, context, planned_queries, at=job["at"])
                 if outfit:
-                    day = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))).date().isoformat()
+                    day = job["at"].astimezone(ZoneInfo(effective_tz)).date().isoformat()
                     connection.execute(
                         "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
@@ -591,15 +596,18 @@ class CalendarPlanning:
                         items = [(event, basis) for event, basis in items
                                  if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
                     cancelled_ids = set()
-                    if job["refresh_plans"] and items:
+                    if job["refresh_plans"]:
                         for selected in job["refresh_plans"]:
-                            if datetime.fromisoformat(selected["start"]) < cutover:
+                            is_foreign = bool(selected.get("foreign_timezone"))
+                            if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
                                 continue
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
                                 sources=job["sources"]))
                             cancelled_ids.add(selected["id"])
+                            if is_foreign:
+                                cancelled_foreign_tz = True
                             replaced += 1
                     saved_items = []
                     commit_rejected = list(rejected)
@@ -686,6 +694,13 @@ class CalendarPlanning:
                 run.record_operation(run.task.task_id)
             self._set_result(context, {"state": "succeeded", "mode": job["mode"], "task_id": run.task.task_id,
                                        "saved": len(items), "replaced": replaced, "rejected": list(rejected)})
+            if cancelled_foreign_tz:
+                mark_stale = getattr(getattr(self.app, "state_maintenance", None), "mark_state_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, reason="timezone_changed", at=self.tasks.now())
+                    except Exception:
+                        pass
             if job["mode"] in ("refine", "intervention") or (job["mode"] == "daily" and items):
                 mark_cal = getattr(getattr(self.app, "state_maintenance", None), "mark_calendar_changed", None)
                 if callable(mark_cal):

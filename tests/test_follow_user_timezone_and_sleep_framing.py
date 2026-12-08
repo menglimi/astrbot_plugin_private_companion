@@ -519,6 +519,135 @@ class FollowUserTimezoneAndSleepFramingTests(unittest.TestCase):
                             violations.append(f"{path}:{node.lineno}: from {node.module}")
         self.assertEqual(violations, [], "companion_v2/ core domains must have zero astrbot/astrbot_host imports")
 
+    def test_sleep_occurrence_lookback_aligns_with_grace_window_360m(self):
+        from datetime import date
+        from types import SimpleNamespace
+        from companion_v2.role_work.life.scheduling import (
+            project_sleep_occurrence,
+            sleep_due_grace_minutes,
+        )
+
+        # Bedtime 00:30 +08, window=120m, sleep=480m => grace=360m (until 06:30 +08).
+        # Restart / timezone switch back at 02:42 +08 (132m past 00:30) MUST catch up
+        # tonight's sleep rather than skipping 39 hours to the next day.
+        self.assertEqual(sleep_due_grace_minutes(window_minutes=120, sleep_minutes=480), 360)
+        settings = {
+            "sleep_timezone": "Asia/Shanghai",
+            "sleep_time": "00:30",
+            "sleep_variation_minutes": 0,
+            "sleep_window_minutes": 120,
+            "sleep_minutes": 480,
+        }
+        body_clock = SimpleNamespace(night_sleep_covered=lambda *a, **kw: False)
+        now_utc = datetime(2026, 12, 7, 18, 42, tzinfo=timezone.utc)  # 2026-12-08 02:42 +08
+        schedule_day, due = project_sleep_occurrence(body_clock, None, "role-owner-1", settings, now_utc)
+        self.assertEqual(schedule_day, date(2026, 12, 8))
+        self.assertEqual(due, datetime(2026, 12, 7, 16, 30, tzinfo=timezone.utc))
+
+    def test_weekly_alarm_starts_uses_single_source_timezone_policy(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from companion_v2.role_work.life.runtime import RoleLifeRuntime
+        from companion_v2.role_work.life.timezone_policy import RoleTimezonePolicy
+
+        routine = object.__new__(RoleLifeRuntime)
+        routine.runtime = SimpleNamespace()
+        weekly_json = '{"schema": "companion.weekly-schedule.v1", "entries": [{"weekday": 2, "start": "09:00", "end": "11:00", "title": "Piano Practice"}]}'
+        raw_settings = {
+            "calendar_enabled": True,
+            "schedule_simulation_mode": "orchestrated",
+            "planning_timezone": "Europe/Vienna",
+            "planning_weekly_schedule": weekly_json,
+            "planning_annual_calendars": "",
+        }
+        routine.app = SimpleNamespace(
+            role_state=SimpleNamespace(settings=lambda _ctx: (raw_settings, None)),
+        )
+        policy = RoleTimezonePolicy(
+            configured_mode="follow_user",
+            effective_mode="follow_user",
+            mode_explicit=True,
+            user_timezone="Asia/Shanghai",
+            configured_role_timezone="Europe/Vienna",
+            effective_role_timezone="Asia/Shanghai",
+            is_cross_timezone=False,
+        )
+        # Tuesday 2026-12-08 in Asia/Shanghai: 09:00 +08 == 01:00 UTC (NOT 08:00 UTC Vienna!)
+        start = datetime(2026, 12, 7, 23, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        with patch(
+            "companion_v2.role_work.life.timezone_policy.resolve_role_timezone_policy",
+            return_value=policy,
+        ), patch(
+            "companion_v2.role_work.life.runtime.read_perception_values",
+            return_value={"holiday_enabled": False, "holiday_country": "CN"},
+        ):
+            alarms = list(routine._weekly_alarm_starts(SimpleNamespace(), start, end))
+        self.assertEqual(len(alarms), 1)
+        self.assertEqual(alarms[0].astimezone(timezone.utc), datetime(2026, 12, 8, 1, 0, tzinfo=timezone.utc))
+
+    def test_foreign_timezone_in_progress_plan_detected_and_state_stale_blocks_idle_skip(self):
+        import json
+        import tempfile
+        from companion_v2.agenda.records import CalendarRecords
+        from companion_v2.role_work.state.maintenance import StateMaintenance
+        from companion_v2.storage.runtime import StorageRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt, ctx, _group_ctx, _now = _make_runtime_and_contexts(Path(tmp))
+            try:
+                records = CalendarRecords(rt, None)
+                role_key = records.role_key(ctx)
+                # Simulate an in-progress Vienna dinner plan: 02:00-02:50 +08 (18:00-18:50 UTC)
+                plan_doc = {
+                    "id": "planned-vienna-dinner",
+                    "revision": 1,
+                    "kind": "role_plan",
+                    "state": "accepted",
+                    "title": "冬夜热食晚餐",
+                    "duration_minutes": 50,
+                    "schedule": {
+                        "frequency": "once",
+                        "anchor": "2026-12-07T18:00:00+00:00",
+                    },
+                    "exceptions": [],
+                    "sources": [],
+                    "planning": {
+                        "mode": "daily",
+                        "slot": "daily:Europe/Vienna:2026-12-07:settings:abc",
+                    },
+                }
+                with rt.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO calendar_records(owner_key, record_id, revision, record_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (role_key, plan_doc["id"], 1, json.dumps(plan_doc, ensure_ascii=False), "2026-12-07T18:00:00Z"),
+                    )
+                now = datetime(2026, 12, 7, 18, 43, tzinfo=timezone.utc)  # 02:43 +08 (in progress!)
+                foreign = records.in_progress_foreign_timezone_daily_plans(
+                    ctx, at=now, effective_tz="Asia/Shanghai",
+                )
+                self.assertEqual([item["id"] for item in foreign], ["planned-vienna-dinner"])
+                # Under Europe/Vienna itself, it is NOT foreign.
+                same_tz = records.in_progress_foreign_timezone_daily_plans(
+                    ctx, at=now, effective_tz="Europe/Vienna",
+                )
+                self.assertEqual(same_tz, ())
+
+                # Marking state_stale must prevent _idle_skip_reason from returning idle_no_change.
+                maint = object.__new__(StateMaintenance)
+                maint.closed = False
+                maint.runtime = rt
+                maint.app = None
+                maint.tasks = NS(now=lambda: now)
+                self.assertTrue(maint.mark_state_stale(ctx, reason="timezone_changed", at=now))
+                self.assertIsNotNone(maint._read_state_stale(ctx))
+                self.assertIsNone(maint._idle_skip_reason(ctx, {}, "tok", now))
+                with rt.transaction() as conn:
+                    maint._clear_state_stale(conn, ctx, through=now)
+                self.assertIsNone(maint._read_state_stale(ctx))
+            finally:
+                rt.close()
+
 
 if __name__ == "__main__":
     unittest.main()

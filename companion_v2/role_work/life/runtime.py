@@ -401,10 +401,46 @@ class RoleLifeRuntime:
                 self._reconcile_mismatched_active_sleep(settings, now)
                 self._next_sleep_day, self._next_sleep = self._projected_sleep_occurrence(settings, now)
                 self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
+        previous_tz_key = self._effective_tz_key
         require(self.app.configuration.report_application(self.context.actor, snapshot=snapshot,
             generation=generation, succeeded=True, observed_at=now))
         self._revision = snapshot.resolution_token
         self._effective_tz_key = tz_key
+        if previous_tz_key is not None and previous_tz_key != tz_key:
+            self._handle_effective_timezone_switch(settings["timezone"], now)
+
+    def _handle_effective_timezone_switch(self, effective_tz: str, now: datetime) -> None:
+        """Cancel in-progress plans from the old timezone and mark role state stale."""
+        if self.context is None or self.app is None:
+            return
+        calendar = getattr(self.app, "calendar", None)
+        if calendar is not None:
+            records = getattr(calendar, "records", None)
+            finder = getattr(records, "in_progress_foreign_timezone_daily_plans", None)
+            if callable(finder):
+                try:
+                    foreign = finder(self.context, at=now, effective_tz=effective_tz)
+                except Exception:
+                    foreign = ()
+                for item in foreign:
+                    try:
+                        calendar.command(
+                            self.context,
+                            identifier=item["id"],
+                            action="cancel",
+                            expected_revision=item["revision"],
+                            operation_key="tz-switch-cancel:" + effective_tz + ":" + item["id"] + ":" + str(item["revision"]),
+                            sources=item.get("sources") or (),
+                        )
+                    except Exception:
+                        continue
+        maintenance = getattr(self.app, "state_maintenance", None)
+        marker = getattr(maintenance, "mark_state_stale", None)
+        if callable(marker):
+            try:
+                marker(self.context, reason="timezone_changed", at=now)
+            except Exception:
+                pass
 
     def _mark_sleep_alarm_capped(self, activity_id: str, *, alarm_at: datetime, natural_due_at: datetime) -> None:
         if self.runtime is None or not activity_id:
@@ -453,7 +489,11 @@ class RoleLifeRuntime:
         weekly = configured_weekly_schedule(settings["planning_weekly_schedule"])
         if weekly is None:
             return
-        zone = ZoneInfo(resolve_planning_timezone(settings))
+        from .timezone_policy import resolve_role_timezone_policy
+        tz_policy = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=resolve_planning_timezone(settings),
+        )
+        zone = ZoneInfo(tz_policy.effective_role_timezone)
         annual_calendars = configured_annual_calendars(settings["planning_annual_calendars"])
         perception = read_perception_values(self.app, context, start, role_only=True)
         day = start.astimezone(zone).date()
