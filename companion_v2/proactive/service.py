@@ -49,6 +49,7 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.soul_profile import (
     PersonaSoulProfile,
     extract_soul_profile_heuristic,
+    read_soul_profile_enabled,
     should_decoupled_auto_voice,
     should_decoupled_pre_poke as should_soul_profile_pre_poke,
     soul_owner_key,
@@ -480,6 +481,10 @@ class ProactiveContacts:
         if reader is not None and not callable(reader):
             raise ValueError("external memory reader must be callable or None")
         self.external_memory_reader = reader
+
+    def is_soul_profile_enabled(self, context) -> bool:
+        """Return True ONLY when ``role.soul.profile_enabled`` is explicitly enabled (default False)."""
+        return read_soul_profile_enabled(self.configuration, context)
 
     def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
         """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
@@ -2892,7 +2897,11 @@ class ProactiveContacts:
                 # read snapshots cannot promote to write transactions.
                 soul_profile = (
                     self.soul_profile_for(job.context, job.role_instruction)
-                    if (body is not None and not job.administrator_test)
+                    if (
+                        body is not None
+                        and not job.administrator_test
+                        and self.is_soul_profile_enabled(job.context)
+                    )
                     else None
                 )
                 with self.runtime.transaction() as connection:

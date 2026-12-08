@@ -534,6 +534,7 @@ test("全局搜索注册覆盖灵魂预设、六维滑块与世界观时代称�
   const fields = new Set(entries.map(item => item.field));
   for (const requiredField of [
     "soul_presets",
+    "role.soul.profile_enabled",
     "soul_profile.clinginess",
     "soul_profile.tsundere",
     "soul_profile.night_owl",
@@ -549,4 +550,48 @@ test("全局搜索注册覆盖灵魂预设、六维滑块与世界观时代称�
   const clingyEntry = entries.find(item => item.field === "soul_profile.clinginess");
   assert.strictEqual(clingyEntry.location.root, "#soulProfileWorkspace");
   assert.strictEqual(clingyEntry.location.selector, '[data-soul-slider="clinginess"]');
+});
+
+test("灵魂画像行为联动总开关默认关闭（role.soul.profile_enabled = false），显式勾选才提交开启", async () => {
+  const {page, calls} = loadSoulPage({
+    handler: async (method, endpoint, body) => {
+      if (method === "GET" && endpoint === "soul/profile") {
+        return {
+          ...SAMPLE_PROFILE,
+          profile_enabled: false,
+          profile_enabled_field: "role.soul.profile_enabled",
+        };
+      }
+      if (method === "POST" && endpoint === "soul/profile") {
+        return {
+          ...SAMPLE_PROFILE,
+          profile_enabled: Boolean(body.profile_enabled),
+          edit_token: "tok-profile-optin-2",
+        };
+      }
+      return SAMPLE_PROFILE;
+    },
+  });
+  const host = createStubHost();
+  page.mountProfile(host);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(host.innerHTML.includes("data-soul-profile-enabled"), "必须渲染行为联动总开关");
+  assert.ok(host.innerHTML.includes("默认关闭 · 仅预览"), "默认关闭时必须展示显式状态徽标");
+  assert.ok(!host.innerHTML.includes("data-soul-profile-enabled checked"), "总开关默认不可勾选");
+  assert.strictEqual(page.isDirty(), false);
+
+  host.emit("change", {target: {dataset: {soulProfileEnabled: ""}, checked: true}});
+  assert.strictEqual(page.isDirty(), true);
+  assert.ok(host.innerHTML.includes("联动已开启"));
+
+  host.emit("click", {target: {closest: sel => (sel === "[data-soul-profile-action]" ? {dataset: {soulProfileAction: "save"}} : null)}});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const postCall = calls.find(c => c.method === "POST" && c.endpoint === "soul/profile");
+  assert.ok(postCall);
+  assert.strictEqual(postCall.body.profile_enabled, true);
+  page.unmountProfile();
 });

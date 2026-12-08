@@ -718,6 +718,48 @@
   flex-wrap:wrap;
 }
 
+.soul-optin-card{
+  display:flex;
+  align-items:flex-start;
+  gap:var(--sp-3);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface-raised);
+  cursor:pointer;
+}
+
+.soul-optin-card.is-enabled{
+  border-color:color-mix(in srgb, var(--t-ok) 42%, var(--t-line));
+  background:var(--t-ok-quiet);
+}
+
+.soul-optin-card input[type="checkbox"]{
+  margin-top:2px;
+  inline-size:16px;
+  block-size:16px;
+  accent-color:var(--t-accent);
+  flex:0 0 auto;
+}
+
+.soul-optin-copy{
+  display:grid;
+  gap:var(--sp-1);
+  min-width:0;
+}
+
+.soul-optin-copy strong{
+  color:var(--t-text-strong);
+  font-size:var(--fs-small);
+  font-weight:650;
+}
+
+.soul-optin-copy small{
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  line-height:1.55;
+}
+
 @media (prefers-reduced-motion: reduce){
   .soul-preset-item,
   .soul-btn,

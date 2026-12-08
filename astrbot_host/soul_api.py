@@ -23,18 +23,23 @@ from typing import Any
 
 from astrbot.api.web import request
 from companion_v2.configuration.models import ConfigurationError
-from companion_v2.execution.models import TaskError
+from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.role_work.soul_presets import SoulPresetService
 from companion_v2.role_work.soul_profile import (
     DEFAULT_ALLOWANCE_METAPHORS,
+    SOUL_CONFIG_GROUP,
+    SOUL_CONFIG_OWNER,
+    SOUL_PROFILE_ENABLED_FIELD,
     TRAIT_FIELDS,
     VALID_WORLDVIEW_ERAS,
     WORLDVIEW_ERA_LABELS,
     PersonaSoulProfileStore,
     adaptation_for_worldview_era,
     build_soul_extraction_prompt,
+    read_soul_profile_enabled,
+    soul_config_target,
     soul_owner_key,
 )
 
@@ -437,11 +442,14 @@ class SoulWebAPI:
         *,
         revision: int,
         edit_token: str,
+        profile_enabled: bool = False,
         refreshed: bool | None = None,
         needs_refresh: bool | None = None,
     ) -> dict[str, Any]:
         payload = {
             "profile": profile.to_dict(),
+            "profile_enabled": bool(profile_enabled),
+            "profile_enabled_field": SOUL_PROFILE_ENABLED_FIELD,
             "revision": int(revision),
             "edit_token": str(edit_token),
             "style": profile.proactive_style(),
@@ -469,6 +477,40 @@ class SoulWebAPI:
             payload["needs_refresh"] = needs_refresh
         return payload
 
+    def _write_profile_enabled(self, application: Any, context: Any, operator: Any, enabled: bool, now: Any) -> bool:
+        target = soul_config_target(context)
+        configuration = getattr(application, "configuration", None)
+        if target is None or configuration is None:
+            raise ConfigurationError("soul_profile_config_unavailable", "role.soul configuration is unavailable")
+        preview = require(configuration.preview_changes(
+            operator,
+            target=target,
+            group_id=SOUL_CONFIG_GROUP,
+            changes={SOUL_PROFILE_ENABLED_FIELD: bool(enabled)},
+            observed_at=now,
+        ))
+        current_val = bool(preview.snapshot.values.get(SOUL_PROFILE_ENABLED_FIELD, False))
+        if current_val == bool(enabled):
+            return current_val
+        op_id = f"soul-profile-enabled:{digest([target.key, str(preview.snapshot.edit_token), bool(enabled)])[:24]}"
+        operation = OperationRef(
+            op_id,
+            SOUL_CONFIG_OWNER,
+            target.authorization_scope,
+            VersionRef(digest([SOUL_CONFIG_GROUP, target.key]), 1),
+            op_id,
+        )
+        require(configuration.patch(
+            operator,
+            target=target,
+            group_id=SOUL_CONFIG_GROUP,
+            operation=operation,
+            expected_edit_token=preview.snapshot.edit_token,
+            changes={SOUL_PROFILE_ENABLED_FIELD: bool(enabled)},
+            observed_at=now,
+        ))
+        return bool(enabled)
+
     async def get_profile(self):
         from .web_api import outcome_response
         try:
@@ -490,10 +532,12 @@ class SoulWebAPI:
                 profile, revision, edit_token, needs_refresh = store.preview_for_persona(
                     owner_key, persona_text, role_id=effective_role_id, observed_at=now,
                 )
+                profile_enabled = read_soul_profile_enabled(getattr(application, "configuration", None), context)
                 return self._profile_payload(
                     profile,
                     revision=revision,
                     edit_token=edit_token,
+                    profile_enabled=profile_enabled,
                     needs_refresh=needs_refresh,
                 )
 
@@ -507,7 +551,7 @@ class SoulWebAPI:
     async def update_profile(self):
         from .web_api import outcome_response
         try:
-            await self._authenticate()
+            operator = await self._authenticate()
             raw = await request.body()
             data = _parse_json_body(raw)
             target_id = str(data.pop("target_id", "") or "").strip()
@@ -516,6 +560,11 @@ class SoulWebAPI:
             updates = data.get("updates") if isinstance(data.get("updates"), dict) else data
             if not isinstance(updates, dict):
                 raise ValueError("updates must be a JSON object")
+            updates = dict(updates)
+            has_enabled_update = "profile_enabled" in updates
+            next_enabled = updates.pop("profile_enabled", None)
+            if has_enabled_update and type(next_enabled) is not bool:
+                raise ValueError("profile_enabled must be boolean")
 
             def _write():
                 session, application, context = self._resolve_session_and_context_sync(
@@ -535,7 +584,16 @@ class SoulWebAPI:
                     observed_at=now,
                     expected_edit_token=expected_edit_token,
                 )
-                return self._profile_payload(profile, revision=revision, edit_token=edit_token)
+                if has_enabled_update:
+                    profile_enabled = self._write_profile_enabled(application, context, operator, bool(next_enabled), now)
+                else:
+                    profile_enabled = read_soul_profile_enabled(getattr(application, "configuration", None), context)
+                return self._profile_payload(
+                    profile,
+                    revision=revision,
+                    edit_token=edit_token,
+                    profile_enabled=profile_enabled,
+                )
 
             payload = await asyncio.to_thread(_write)
             return outcome_response(Outcome.success(payload))
@@ -566,9 +624,10 @@ class SoulWebAPI:
                 effective_role_id = str(getattr(role_ref, "subject_id", "") or role_id)
                 persona_text = _resolve_persona_text(self.controller, session, context)
                 llm_caller = _build_offline_llm_caller(self.controller, session) if use_llm else None
-                return store, owner_key, effective_role_id, persona_text, llm_caller, application.now()
+                profile_enabled = read_soul_profile_enabled(getattr(application, "configuration", None), context)
+                return store, owner_key, effective_role_id, persona_text, llm_caller, application.now(), profile_enabled
 
-            store, owner_key, effective_role_id, persona_text, llm_caller, now = await asyncio.to_thread(_prepare)
+            store, owner_key, effective_role_id, persona_text, llm_caller, now, profile_enabled = await asyncio.to_thread(_prepare)
             profile, revision, edit_token, refreshed = await store.refresh_from_persona(
                 owner_key,
                 persona_text,
@@ -584,6 +643,7 @@ class SoulWebAPI:
                         profile,
                         revision=revision,
                         edit_token=edit_token,
+                        profile_enabled=profile_enabled,
                         refreshed=refreshed,
                         needs_refresh=False,
                     )

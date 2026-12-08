@@ -789,7 +789,13 @@ class ContactSchedule:
                                        last_contact=last_contact)
         base_interval = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
         interval_sec = self.rhythm.interval_seconds(preferences, unanswered=unanswered)
-        if unanswered > 0 and callable(getattr(self.contacts, "soul_profile_for", None)):
+        soul_enabled_fn = getattr(self.contacts, "is_soul_profile_enabled", None)
+        if (
+            unanswered > 0
+            and callable(soul_enabled_fn)
+            and soul_enabled_fn(context)
+            and callable(getattr(self.contacts, "soul_profile_for", None))
+        ):
             from zoneinfo import ZoneInfo
 
             soul_profile = self.contacts.soul_profile_for(context, batch["role_instruction"])

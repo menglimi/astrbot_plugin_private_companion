@@ -29,7 +29,9 @@ import math
 import re
 from typing import Any
 
-from companion_v2.configuration.models import ConfigurationError
+from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
+from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.execution.models import digest, stamp
 from companion_v2.storage.runtime import table_exists
 
@@ -71,6 +73,10 @@ except ImportError:
 
 
 TABLE_NAME = "persona_soul_profiles"
+SOUL_CONFIG_GROUP = "role.soul"
+SOUL_CONFIG_OWNER = "role.soul.settings"
+SOUL_PROFILE_ENABLED_FIELD = "role.soul.profile_enabled"
+SOUL_CONFIG_DEFAULTS = {"profile_enabled": False}
 VALID_SOURCES = frozenset({"heuristic", "llm", "manual"})
 VALID_WORLDVIEW_ERAS = SOUL_WORLDVIEW_ERAS
 TRAIT_FIELDS = (
@@ -409,14 +415,74 @@ def should_decoupled_pre_poke(
     return _deterministic_sample([contact_seed, "afterglow-pre-poke"]) < chance
 
 
+def soul_configuration_fields() -> tuple[FieldDefinition, ...]:
+    """Configuration fields for the opt-in PersonaSoulProfile behavior gate.
+
+    Explicitly defaults ``role.soul.profile_enabled`` to ``False`` so existing
+    roles keep 100% unchanged proactive cadence, voice, and poke behavior until
+    an operator deliberately opts in.
+    """
+    return (
+        FieldDefinition(
+            SOUL_PROFILE_ENABLED_FIELD,
+            SOUL_CONFIG_GROUP,
+            SOUL_CONFIG_GROUP,
+            ValueKind.BOOLEAN,
+            False,
+            layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW),
+            apply_mode=ApplyMode.IMMEDIATE,
+            owner_id=SOUL_CONFIG_OWNER,
+        ),
+    )
+
+
+class SoulConfigurationOwner(RoleSharedSettingsOwner):
+    owner_id = SOUL_CONFIG_OWNER
+
+    def is_shared(self, field: FieldDefinition) -> bool:
+        return field.group_id == SOUL_CONFIG_GROUP
+
+
+def soul_config_target(context: Any) -> ConfigTarget | None:
+    if context is None:
+        return None
+    scope = getattr(context, "scope", None)
+    binding = getattr(context, "role_binding", None)
+    role = getattr(binding, "role", None)
+    installation_id = getattr(scope, "installation_id", None)
+    if not installation_id or role is None:
+        return None
+    bot_id = getattr(scope, "bot_id", None)
+    return ConfigTarget(installation_id, ConfigLayer.ROLE, role, bot_id=bot_id)
+
+
+def read_soul_profile_enabled(configuration: Any, context: Any) -> bool:
+    """Read ``role.soul.profile_enabled`` strictly read-only (default ``False``)."""
+    target = soul_config_target(context)
+    if configuration is None or target is None:
+        return False
+    store = getattr(configuration, "store", None) or getattr(configuration, "runtime", None)
+    if store is None:
+        return False
+    try:
+        snapshot = SoulConfigurationOwner(store).read(target, soul_configuration_fields())
+        field = snapshot.fields.get(SOUL_PROFILE_ENABLED_FIELD)
+        return bool(field.value) if field is not None else False
+    except Exception:
+        return False
+
+
 def soul_profile_edit_token(
     owner_key: str,
     profile: PersonaSoulProfile | None,
     revision: int,
+    *,
+    profile_enabled: bool | None = None,
 ) -> str:
     """Compute a wall-clock-free optimistic lock token strictly from persisted DB state."""
+    enabled_part: list[Any] = [bool(profile_enabled)] if profile_enabled is not None else []
     if profile is None or int(revision) <= 0:
-        return digest(["soul-profile-edit-token.v1", str(owner_key), 0, "unpersisted"])
+        return digest(["soul-profile-edit-token.v1", str(owner_key), 0, "unpersisted", *enabled_part])
     return digest([
         "soul-profile-edit-token.v1",
         str(owner_key),
@@ -433,6 +499,7 @@ def soul_profile_edit_token(
         profile.persona_hash,
         profile.manual_override_lock,
         profile.source,
+        *enabled_part,
     ])
 
 

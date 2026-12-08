@@ -353,6 +353,38 @@ class PersonaSoulProfileTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
 
 
 class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
+    def _enable_soul_profile(self, app, ctx, *, op_suffix: str = "1"):
+        from companion_v2.execution.models import digest as _digest_opt, require as _require_opt
+        from companion_v2.foundation.refs import OperationRef, VersionRef
+        from companion_v2.role_work.soul_profile import (
+            SOUL_CONFIG_GROUP,
+            SOUL_CONFIG_OWNER,
+            SOUL_PROFILE_ENABLED_FIELD,
+            soul_config_target,
+        )
+        soul_target = soul_config_target(ctx)
+        prev = _require_opt(app.configuration.preview_changes(
+            self.core,
+            target=soul_target,
+            group_id=SOUL_CONFIG_GROUP,
+            changes={SOUL_PROFILE_ENABLED_FIELD: True},
+            observed_at=app.now(),
+        ))
+        op_id = f"test-enable-soul-{op_suffix}"
+        op = OperationRef(
+            op_id, SOUL_CONFIG_OWNER, soul_target.authorization_scope,
+            VersionRef(_digest_opt(["role.soul"]), 1), op_id,
+        )
+        _require_opt(app.configuration.patch(
+            self.core,
+            target=soul_target,
+            group_id=SOUL_CONFIG_GROUP,
+            operation=op,
+            expected_edit_token=prev.snapshot.edit_token,
+            changes={SOUL_PROFILE_ENABLED_FIELD: True},
+            observed_at=app.now(),
+        ))
+
     async def test_decoupled_auto_voice_multilang_and_excludes_serious_purposes(self):
         expressive_soul = PersonaSoulProfile(
             role_id="r", clinginess=0.90, voice_affinity=0.95, poke_affinity=0.95,
@@ -390,6 +422,7 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
         app = await self.enabled()
         self.settings(app, {"enabled": True, "voice_action_enabled": True, "voice_action_cooldown_minutes": 0}).unwrap()
         ctx = self.contact_context()
+        self._enable_soul_profile(app, ctx, op_suffix="auto-voice")
         owner = soul_owner_key(context=ctx)
         app.soul_profiles.save(owner, PersonaSoulProfile(
             role_id=ctx.role_binding.role.subject_id,
@@ -491,12 +524,60 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
             PersonaSoulProfile(role_id="r", night_owl=0.80).night_cadence_multiplier(14), 1.0
         )
 
-        # Verify scheduling.py wires soul_profile_for into unanswered interval calculation!
+        # Verify scheduling.py wires soul_profile_for AND explicit opt-in is_soul_profile_enabled gate!
         import inspect
         from companion_v2.proactive import scheduling as sched_mod
         sched_src = inspect.getsource(sched_mod.ContactSchedule)
+        self.assertIn("is_soul_profile_enabled", sched_src)
         self.assertIn("unanswered_cadence_multiplier", sched_src)
         self.assertIn("night_cadence_multiplier", sched_src)
+
+    async def test_profile_enabled_defaults_false_and_gates_proactive_side_effects(self):
+        from unittest.mock import patch
+        from companion_v2.execution.models import TERMINAL
+        from companion_v2.role_work.soul_profile import SOUL_PROFILE_ENABLED_FIELD
+
+        app = await self.enabled()
+        self.settings(app, {"enabled": True}).unwrap()
+        ctx = self.contact_context()
+        owner = soul_owner_key(context=ctx)
+
+        # 1. Registered in FieldRegistry with default False.
+        field_def = app.configuration.registry.fields.get(SOUL_PROFILE_ENABLED_FIELD)
+        self.assertIsNotNone(field_def)
+        self.assertIs(field_def.default, False)
+        self.assertFalse(app.proactive.is_soul_profile_enabled(ctx))
+
+        # 2. When role.soul.profile_enabled is False (default), proactive contact NEVER invokes
+        # soul_profile_for() and NEVER persists a profile row or alters proactive delivery!
+        called = []
+        orig_fn = app.proactive.soul_profile_for
+
+        def spy_soul_profile_for(context, role_instruction=None):
+            called.append(role_instruction)
+            return orig_fn(context, role_instruction)
+
+        async def reply_chat(_envelope):
+            return answered('{"decision":"send","text":"早呀，今天过得怎么样？"}')
+
+        self.model_behavior = reply_chat
+        opp = self.opportunity("optin-off-opp-1")
+        intent = self.intent(opp, purpose="chat", summary="默认关闭不触发灵魂画像联动")
+        with patch.object(app.proactive, "soul_profile_for", spy_soul_profile_for):
+            out = await app.proactive.contact(
+                ctx, opp, (intent,), role_instruction="粘人爱撒娇的猫娘，喜欢熬夜聊天", selection_seed="optin-off-seed",
+            )
+            self.assertTrue(out.is_success, out.failure)
+            await self.until(
+                lambda: app.runtime.read_one(
+                    "SELECT COUNT(*) FROM execution_tasks WHERE lane = 'background' AND state NOT IN ("
+                    + ",".join("?" for _ in TERMINAL) + ")",
+                    tuple(TERMINAL),
+                )[0] == 0
+            )
+
+        self.assertEqual(called, [], "soul_profile_for() must NOT run while role.soul.profile_enabled is False")
+        self.assertIsNone(app.soul_profiles.get(owner))
 
         # 2. Verify decoupled pre-poke helper triggers on unanswered >= 1 and skips unanswered == 0 / repair.
         poke_soul = PersonaSoulProfile(role_id="r", clinginess=0.90, poke_affinity=0.95)
@@ -523,6 +604,11 @@ class ProactiveSoulWiringTests(ContactFixture, unittest.IsolatedAsyncioTestCase)
         self.settings(app, {"enabled": True}).unwrap()
         ctx = self.contact_context()
         owner = soul_owner_key(context=ctx)
+
+        # Explicitly enable opt-in role.soul.profile_enabled = True to test active proactive resolution.
+        self.assertFalse(app.proactive.is_soul_profile_enabled(ctx))
+        self._enable_soul_profile(app, ctx, op_suffix="validation-batch")
+        self.assertTrue(app.proactive.is_soul_profile_enabled(ctx))
 
         # Ensure brand-new / empty soul profile row (first proactive contact on fresh DB).
         self.assertIsNone(app.soul_profiles.get(owner))
