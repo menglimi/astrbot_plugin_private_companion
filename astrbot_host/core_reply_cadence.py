@@ -536,6 +536,128 @@ def passive_cadence_status(*, data_root=None, router=None) -> dict[str, Any]:
     }
 
 
+async def prefetch_core_reply_passive_cadence_io(
+    event: Any,
+    req: Any = None,
+    *,
+    application: Any = None,
+    now=None,
+    jev_timeout_seconds: float = DEFAULT_JEV_TIMEOUT_SECONDS,
+    llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Pure read-only cadence IO prefetch (never mutates ``event``, ``req``, or ``state``)."""
+    started = perf_counter()
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if hasattr(event, "get_extra") else None
+    if not isinstance(state, Mapping):
+        return None
+    prepared = state.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return None
+    if state.get("_passive_cadence_prepared") is prepared and isinstance(state.get("_passive_cadence_result"), dict):
+        return None
+    group_admission = prepared.get("group_admission") or {}
+    if prepared.get("channel") == "group" and group_admission.get("reason") == "repeat":
+        return {
+            "status": "skipped", "reason": "group_repeat",
+            "triggered": False, "cue": None, "engine": "auto_jev",
+            "engine_used": "none", "posture": None, "reasons": (), "elapsed_ms": _elapsed_ms(started),
+        }
+
+    context = prepared.get("context")
+    native = prepared.get("native_input")
+    at = getattr(native, "at", None)
+    if not isinstance(at, datetime):
+        at = now() if callable(now) else datetime.now(timezone.utc)
+    channel = "group" if prepared.get("channel") == "group" else "private"
+    event_id = prepared.get("event_id") or getattr(native, "event_id", None)
+    current_user_text = _resolve_current_user_text(event, prepared, req)
+
+    def _load_sync():
+        cfg = _read_cadence_settings_sync(application, context, prepared, at)
+        if not cfg.enabled:
+            return cfg, (), (), []
+        assistant_turns, user_turns, dialogue_view = _read_recent_turns_sync(
+            application, context, event_id, at, channel=channel,
+        )
+        return cfg, assistant_turns, user_turns, dialogue_view
+
+    settings, assistant_turns, user_turns, dialogue_view = await asyncio.to_thread(_load_sync)
+    if not settings.enabled:
+        return {
+            "status": "disabled", "reason": "disabled",
+            "triggered": False, "cue": None, "engine": settings.engine,
+            "engine_used": "none", "posture": None, "reasons": (), "elapsed_ms": _elapsed_ms(started),
+        }
+
+    if not assistant_turns and req is not None:
+        assistant_turns, user_turns, dialogue_view = _turns_from_request_contexts(req)
+
+    signals = detect_passive_cadence_streaks(
+        assistant_turns,
+        current_user_text=current_user_text,
+        recent_user_turns=user_turns,
+    )
+
+    if not signals.needs_posture_check:
+        return {
+            "status": "ok",
+            "triggered": False,
+            "cue": None,
+            "engine": settings.engine,
+            "engine_used": "none",
+            "posture": None,
+            "reasons": (),
+            "inspected_turns": signals.inspected_assistant_turns,
+            "elapsed_ms": _elapsed_ms(started),
+        }
+
+    posture: str | None = None
+    engine_used = "rules_only"
+    routed_task_kind = ""
+    if settings.engine in ("auto_jev", "llm"):
+        bundled_posture = _posture_from_turn_intent_bundle(event, prepared, signals=signals)
+        if bundled_posture is not None:
+            posture = bundled_posture
+            engine_used = "laya_bundle"
+    if posture is None and settings.engine == "auto_jev":
+        posture = await _classify_posture_via_jev(
+            application,
+            context,
+            channel=channel,
+            current_user_text=current_user_text,
+            recent_dialogue=dialogue_view,
+            event_ref=prepared.get("event_ref") or prepared.get("turn_id"),
+            timeout_seconds=jev_timeout_seconds,
+        )
+        engine_used = "jev" if posture is not None else "rules_fallback"
+    elif posture is None and settings.engine == "llm":
+        posture, routed_task_kind = await _classify_posture_via_routed_llm(
+            application,
+            context,
+            channel=channel,
+            current_user_text=current_user_text,
+            recent_dialogue=dialogue_view,
+            at=at,
+            timeout_seconds=llm_timeout_seconds,
+        )
+        engine_used = "llm" if posture is not None else "rules_fallback"
+
+    cue = compose_cadence_cue(signals, posture=posture)
+    effective_reasons = signals.effective_reasons(posture)
+    return {
+        "status": "ok",
+        "triggered": bool(cue),
+        "cue": cue,
+        "engine": settings.engine,
+        "engine_used": engine_used,
+        "routed_task_kind": routed_task_kind or None,
+        "posture": posture,
+        "reasons": effective_reasons,
+        "inspected_turns": signals.inspected_assistant_turns,
+        "elapsed_ms": _elapsed_ms(started),
+    }
+
+
 async def prepare_core_reply_passive_cadence(
     event: Any,
     req: Any = None,
@@ -544,6 +666,7 @@ async def prepare_core_reply_passive_cadence(
     now=None,
     jev_timeout_seconds: float = DEFAULT_JEV_TIMEOUT_SECONDS,
     llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS,
+    prefetched: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate Tier 1 streaks (+ optional Tier 2 posture) and set ``_turn_notes['passive_cadence']``."""
     started = perf_counter()
@@ -573,6 +696,21 @@ async def prepare_core_reply_passive_cadence(
         cached = state["_passive_cadence_result"]
         notes["passive_cadence"] = str(cached.get("cue") or "")
         return cached
+
+    if isinstance(prefetched, dict):
+        result = prefetched
+        cue = result.get("cue")
+        notes["passive_cadence"] = str(cue or "")
+        state["_passive_cadence_prepared"] = prepared
+        state["_passive_cadence_result"] = result
+        channel = "group" if prepared.get("channel") == "group" else "private"
+        if cue:
+            logger.info(
+                "[CompanionV2] 日常防单调节奏触发 event_ref=%s channel=%s engine=%s used=%s posture=%s reasons=%s elapsed_ms=%s",
+                prepared.get("event_ref"), channel, result.get("engine"), result.get("engine_used"),
+                result.get("posture") or "-", ",".join(result.get("reasons") or ()) or "-", result.get("elapsed_ms"),
+            )
+        return result
 
     group_admission = prepared.get("group_admission") or {}
     if prepared.get("channel") == "group" and group_admission.get("reason") == "repeat":

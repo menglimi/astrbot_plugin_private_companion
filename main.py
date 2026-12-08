@@ -68,6 +68,11 @@ from .astrbot_host.core_reply_tools import (
     inject_core_turn_notes,
     prepare_group_turn_notes,
 )
+from .astrbot_host.core_reply_prefetch import (
+    prefetch_core_reply_hotpath_io,
+    resolve_perception_prefetch,
+    unwrap_prefetch,
+)
 from .astrbot_host.core_reply_preparation import measure_core_preparation
 from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
 from .astrbot_host.core_reply_decision import prepare_core_reply_decision
@@ -3398,9 +3403,29 @@ class PrivateCompanionV2StagingPlugin(Star):
                 inject_core_reply_prompt(event, req)
             mark_core_reply_inflight(event)
             application = getattr(getattr(self.staging, "session", None), "application", None)
+            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+            if not internal_report:
+                self._observe_core_phase(prepared, "running")
+                classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
+            # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
+            # no 300ms tool skip timeout, no detached orphan tasks).
+            prefetched = await prefetch_core_reply_hotpath_io(
+                event,
+                req,
+                prepared,
+                application=application,
+                native_context=getattr(self.staging, "context", None),
+                now=self.staging.now,
+                cache=state,
+                internal_report=internal_report,
+            )
+            # Stage 2: Strictly serial, deterministic Apply preserving original block order
+            # and KV-cache prefix byte identity across turns.
             try:
                 await attach_v2_relationship_authority_async(
-                    event, req, prepared, application=application, now=self.staging.now, cache=state)
+                    event, req, prepared, application=application, now=self.staging.now, cache=state,
+                    prefetched_profile=unwrap_prefetch(prefetched.relationship),
+                )
             except Exception as error:
                 logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
@@ -3409,17 +3434,19 @@ class PrivateCompanionV2StagingPlugin(Star):
                 try:
                     await inject_core_reply_perception_context(
                         event, req, native_context=getattr(self.staging, "context", None),
-                        application=application)
+                        application=application,
+                        prefetched=resolve_perception_prefetch(prefetched, prepared=prepared, req=req),
+                    )
                 except Exception as error:
                     logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
                 return
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
-            self._observe_core_phase(prepared, "running")
-            classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
             if application is not None:
                 try:
                     with measure_core_preparation(event, "tool_injection", now=self.staging.now):
-                        await inject_core_reply_tools_async(event, req, application=application)
+                        await inject_core_reply_tools_async(
+                            event, req, application=application,
+                            prefetched=unwrap_prefetch(prefetched.tools),
+                        )
                 except Exception as error:
                     logger.warning("[CompanionV2] V2 工具暂不可用，保留 AstrBot 核心工具 error_type=%s",
                                    type(error).__name__)
@@ -3427,14 +3454,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             try:
                 with measure_core_preparation(event, "passive_cadence", now=self.staging.now):
                     await prepare_core_reply_passive_cadence(
-                        event, req, application=application, now=self.staging.now)
+                        event, req, application=application, now=self.staging.now,
+                        prefetched=unwrap_prefetch(prefetched.passive_cadence),
+                    )
             except Exception as error:
                 logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
             if prepared.get("channel") == "group":
                 try:
                     with measure_core_preparation(event, "group_turn_notes", now=self.staging.now):
-                        await prepare_group_turn_notes(event, prepared, application=application, now=self.staging.now)
+                        await prepare_group_turn_notes(
+                            event, prepared, application=application, now=self.staging.now,
+                            prefetched=unwrap_prefetch(prefetched.group_turn_notes),
+                        )
                 except Exception as error:
                     logger.warning("[CompanionV2] 群聊轮次语境提醒暂不可用 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
@@ -3450,7 +3482,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 with measure_core_preparation(event, "perception_injection", now=self.staging.now):
                     await inject_core_reply_perception_context(
                         event, req, native_context=getattr(self.staging, "context", None),
-                        application=application)
+                        application=application,
+                        prefetched=resolve_perception_prefetch(prefetched, prepared=prepared, req=req),
+                    )
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)

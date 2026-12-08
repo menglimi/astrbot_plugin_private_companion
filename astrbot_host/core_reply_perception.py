@@ -1342,15 +1342,27 @@ def _fallback_timeline_from_contacts(contacts, now):
     return {"before_input": entries, "after_input": [], "current_inputs": []}
 
 
-def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, existing_contacts, perception_values, now):
+def _catchup_confirmed_contacts(
+    application,
+    turn_ctx,
+    original,
+    prepared,
+    existing_contacts,
+    perception_values,
+    now,
+    *,
+    mutate_prepared: bool = True,
+    return_parts: bool = False,
+):
     """Re-read receipts when preparation missed history or the input boundary moved."""
     owner = getattr(application, "background_history", None)
+    initial_parts = tuple(prepared.get("native_contact_parts", ()))
     if (owner is None or getattr(getattr(turn_ctx, "scope", None), "kind", None) not in (ScopeKind.PRIVATE, ScopeKind.GROUP)
             or int(perception_values.get("sent_history_round_limit", 8) or 0) <= 0):
-        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+        return (existing_contacts, set(initial_parts), initial_parts) if return_parts else (existing_contacts, set(initial_parts))
     initial_at = _parse_iso_moment(getattr(original, "at", None) or getattr(original, "received_at", None))
     if initial_at is None or now is None:
-        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+        return (existing_contacts, set(initial_parts), initial_parts) if return_parts else (existing_contacts, set(initial_parts))
     initial_cutoff = min(initial_at, now)
     latest_input = initial_at
     for item in prepared.get("debounced_inputs", ()) or ():
@@ -1365,7 +1377,7 @@ def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, exist
     if (effective_cutoff <= initial_cutoff
             and prepared.get("native_contact_parts")
             and not (is_group and not existing_contacts)):
-        return existing_contacts, set(prepared.get("native_contact_parts", ()))
+        return (existing_contacts, set(initial_parts), initial_parts) if return_parts else (existing_contacts, set(initial_parts))
 
     from companion_v2.conversation.perception_settings import sent_history_options
     from companion_v2.sources.dependencies import validation_batch
@@ -1418,8 +1430,11 @@ def _catchup_confirmed_contacts(application, turn_ctx, original, prepared, exist
             if pair not in eligible:
                 eligible.add(pair)
                 extra_parts.append(pair)
-    if isinstance(prepared, dict) and len(extra_parts) != len(prepared.get("native_contact_parts", ())):
-        prepared["native_contact_parts"] = tuple(extra_parts)
+    updated_parts = tuple(extra_parts)
+    if mutate_prepared and isinstance(prepared, dict) and len(updated_parts) != len(prepared.get("native_contact_parts", ())):
+        prepared["native_contact_parts"] = updated_parts
+    if return_parts:
+        return tuple(contacts), eligible, updated_parts
     return tuple(contacts), eligible
 
 
@@ -1563,10 +1578,12 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
             turn_ctx = prepared.get("context")
             perception_values = read_perception_values(application, turn_ctx, now)
             contacts, parts_set = base_contacts, eligible_parts
+            updated_native_contact_parts = tuple(prepared.get("native_contact_parts", ()))
             catchup_error = None
             try:
-                contacts, parts_set = _catchup_confirmed_contacts(
+                contacts, parts_set, updated_native_contact_parts = _catchup_confirmed_contacts(
                     application, turn_ctx, original, prepared, contacts, perception_values, now,
+                    mutate_prepared=False, return_parts=True,
                 )
             except Exception as err:
                 catchup_error = err
@@ -1583,6 +1600,7 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
                 "now": now,
                 "contacts": contacts,
                 "eligible_parts": parts_set,
+                "native_contact_parts": updated_native_contact_parts,
                 "catchup_error": catchup_error,
                 "reply_budget": reply_budget,
                 "private_context": private_ctx,
@@ -1696,6 +1714,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 now = bundle["now"]
                 contacts = bundle["contacts"]
                 eligible_parts = bundle["eligible_parts"]
+                updated_parts = bundle.get("native_contact_parts")
+                if (isinstance(prepared, dict) and isinstance(updated_parts, tuple)
+                        and len(updated_parts) != len(prepared.get("native_contact_parts", ()))):
+                    prepared["native_contact_parts"] = updated_parts
                 if bundle.get("catchup_error") is not None:
                     logger.warning(
                         "[CompanionV2] 主动消息补采降级 error_type=%s",
