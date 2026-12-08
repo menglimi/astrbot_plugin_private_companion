@@ -480,7 +480,10 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                     return answered(json.dumps(payload, ensure_ascii=False))
 
                 self.model_behavior = decide
-                with patch.object(PhoneSession, "observe", side_effect=lambda _: paid if client.tap.called else checkout):
+                def observe(step, **_options):
+                    return replace(paid if client.tap.called else checkout, step=step)
+
+                with patch.object(PhoneSession, "observe", side_effect=observe):
                     task_id = service.create(context, f"测试点单第 {index} 笔", shopping=True)["task_id"]
                     if automatic:
                         await self.until(lambda: service._read(task_id).step >= 2)
@@ -540,7 +543,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         client.tap.side_effect = tap
         screenshot = image_bytes("blue", size=(200, 400))
 
-        def observe(step):
+        def observe(step, **_options):
             return PhoneObservation(step, 200, 400, current, "meituan", len(screenshot), screenshot)
 
         async def decide(envelope):
