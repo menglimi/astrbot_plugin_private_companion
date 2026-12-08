@@ -2558,5 +2558,238 @@ class CepV1ResilienceFixesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled_count, 20)
 
 
+class CepV1PrimitivesAndProjectionTests(unittest.IsolatedAsyncioTestCase):
+    """CEP v1 minimal 3 primitives, proactive signal consumption, and structured projections."""
+
+    def test_capabilities_expose_minimal_3_primitives_and_forbid_push_role_state(self):
+        controller, _host_ctx, api = _make_stub_controller()
+        # Never expose push_role_state to prevent dual-brain feedback loops.
+        self.assertFalse(hasattr(api, "push_role_state"))
+        caps = api.capabilities()
+        self.assertEqual(
+            caps["cep_primitives"],
+            [
+                "record_external_album_image",
+                "submit_extension_media_moment",
+                "sync_room_state",
+            ],
+        )
+        self.assertFalse(caps["amap_proxy"])
+        self.assertEqual(caps["readonly_context_api_version"], "companion.readonly-context.v1")
+        # When reality extension has an AMap key, amap_proxy flips to True.
+        controller.reality_extension = NS(config={"amap_api_key": "test-amap-key"})
+        self.assertTrue(api.capabilities()["amap_proxy"])
+
+    def test_snapshot_projection_structured_fields_and_dual_key_timezone_policy(self):
+        from companion_v2.role_work.state.snapshot_projection import (
+            _project_calendar_occurrence,
+            project_role_state,
+            read_timezone_policy_projection,
+        )
+
+        projected = project_role_state(
+            {
+                "revision": 7,
+                "updated_at": "2026-12-08T01:00:00Z",
+                "values": {
+                    "location": "维也纳公寓琴房",
+                    "room_category": "music_room",
+                    "outing_kind": "indoor_home",
+                    "busy": "练琴",
+                    "energy": 82,
+                },
+            }
+        )
+        self.assertIsNotNone(projected)
+        self.assertEqual(projected["room_category"], "music_room")
+        self.assertEqual(projected["outing_kind"], "indoor_home")
+
+        occ_tuple = _project_calendar_occurrence(
+            {
+                "id": "occ-1",
+                "kind": "role_plan",
+                "state": "accepted",
+                "title": "散步买咖啡",
+                "activity_kind": "outing",
+                "room_category": "cafe",
+                "outing_kind": "neighborhood_walk",
+                "location": "街角咖啡馆",
+                "start": "2026-12-08T02:00:00Z",
+                "end": "2026-12-08T02:45:00Z",
+            },
+            observed_at=datetime(2026, 12, 8, 2, 10, tzinfo=timezone.utc),
+        )
+        self.assertIsNotNone(occ_tuple)
+        _s, _e, occ = occ_tuple
+        self.assertEqual(occ["activity_kind"], "outing")
+        self.assertEqual(occ["room_category"], "cafe")
+        self.assertEqual(occ["outing_kind"], "neighborhood_walk")
+        self.assertEqual(occ["location"], "街角咖啡馆")
+
+        import sys
+        import types
+
+        fake_policy = NS(
+            document=lambda: {
+                "timezone_mode": "follow_user",
+                "configured_mode": "follow_user",
+                "user_timezone": "Asia/Shanghai",
+                "configured_role_timezone": "Europe/Vienna",
+                "effective_role_timezone": "Asia/Shanghai",
+                "is_cross_timezone": False,
+            }
+        )
+        fake_mod = types.ModuleType("companion_v2.role_work.life.timezone_policy")
+        fake_mod.resolve_role_timezone_policy = lambda *_a, **_kw: fake_policy
+        with patch.dict(sys.modules, {"companion_v2.role_work.life.timezone_policy": fake_mod}):
+            tz_proj = read_timezone_policy_projection(NS(), NS(), NS())
+        self.assertEqual(tz_proj["effective_role_timezone"], "Asia/Shanghai")
+        self.assertEqual(tz_proj["effective_timezone"], "Asia/Shanghai")
+        self.assertEqual(tz_proj["timezone_mode"], "follow_user")
+        self.assertEqual(tz_proj["mode"], "follow_user")
+
+        # Fallback path when timezone_policy module is absent still emits dual keys.
+        with patch.dict(sys.modules, {"companion_v2.role_work.life.timezone_policy": None}):
+            tz_fallback = read_timezone_policy_projection(NS(), NS(), NS())
+        self.assertEqual(tz_fallback["effective_role_timezone"], "Asia/Shanghai")
+        self.assertEqual(tz_fallback["effective_timezone"], "Asia/Shanghai")
+        self.assertEqual(tz_fallback["timezone_mode"], "fixed")
+        self.assertEqual(tz_fallback["mode"], "fixed")
+
+    def test_sync_room_state_optimistic_revision_and_album_media_primitives(self):
+        from companion_v2.storage.runtime import StorageRuntime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp) / "data", installation_id="inst-cep-prim")
+            try:
+                now = datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)
+                ctx = NS(
+                    scope=NS(
+                        installation_id="inst-cep-prim",
+                        platform="qq",
+                        kind=ScopeKind.PRIVATE,
+                        native_scope_id="u-1",
+                        bot_id="bot-1",
+                        account_id="acc-1",
+                        conversation_id="conv-1",
+                        session_id="sess-1",
+                    ),
+                    actor=NS(subject=NS(subject_id="u-1")),
+                    role_binding=NS(role=NS(subject_id="role-demo")),
+                    key="ctx-cep-prim",
+                )
+                enqueued = []
+                fake_schedule = NS(
+                    enqueue_extension_proactive_signal=lambda sig, context=None, now=None: (enqueued.append(sig) or True),
+                )
+                app = NS(
+                    runtime=runtime,
+                    tasks=NS(now=lambda: now),
+                    contact_schedule=fake_schedule,
+                )
+                controller, _host_ctx, api = _make_stub_controller()
+                controller.session = NS(application=app, profile=NS(target=ctx))
+                controller.runtime = runtime
+
+                # 1. sync_room_state get / apply / revision conflict
+                r0 = api.sync_room_state("get", context=ctx)
+                self.assertTrue(r0["ok"])
+                self.assertEqual(r0["state"]["revision"], 0)
+
+                r1 = api.sync_room_state(
+                    "apply",
+                    {"expected_revision": 0, "house_style": "nordic_loft", "room_layout": {"studio": {"x": 1}}},
+                    context=ctx,
+                )
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["state"]["revision"], 1)
+                self.assertEqual(r1["state"]["house_style"], "nordic_loft")
+
+                r_conflict = api.sync_room_state(
+                    "apply",
+                    {"expected_revision": 0, "house_style": "stale"},
+                    context=ctx,
+                )
+                self.assertFalse(r_conflict["ok"])
+                self.assertEqual(r_conflict["error"], "revision_conflict")
+
+                # 2. record_external_album_image with valid 256x256 PNG bytes
+                from io import BytesIO
+                from PIL import Image as PILImage
+                buf = BytesIO()
+                PILImage.new("RGB", (256, 256), color=(120, 160, 200)).save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+                alb = api.record_external_album_image(
+                    {"image_bytes": png_bytes, "prompt": "街角咖啡馆自拍", "source_plugin": "ext_demo"},
+                    context=ctx,
+                )
+                self.assertTrue(alb["ok"], alb)
+                self.assertTrue(alb.get("image_id"))
+
+                # 3. submit_extension_media_moment (proactive & active_chat)
+                pro = api.submit_extension_media_moment(
+                    {"caption": "路过书店拍了张照片", "place_name": "街角书店", "source_plugin": "ext_demo"},
+                    mode="proactive",
+                    context=ctx,
+                )
+                self.assertTrue(pro["ok"])
+                self.assertTrue(pro["queued"])
+                self.assertEqual(len(enqueued), 1)
+                self.assertEqual(enqueued[0]["place_name"], "街角书店")
+
+                act = api.submit_extension_media_moment(
+                    {"caption": "给你看看刚拍的", "source_plugin": "ext_demo"},
+                    mode="active_chat",
+                    context=ctx,
+                )
+                self.assertTrue(act["ok"])
+                self.assertFalse(act["queued"])
+            finally:
+                runtime.close()
+
+    def test_contact_schedule_extension_proactive_signal_dedup_ttl_and_consume(self):
+        from companion_v2.proactive.scheduling import ContactSchedule
+
+        sched = object.__new__(ContactSchedule)
+        now = datetime(2026, 12, 8, 4, 0, tzinfo=timezone.utc)
+        sched.tasks = NS(now=lambda: now)
+        sched._extension_proactive_signals = []
+        sched._extension_proactive_consumed_ids = {}
+        ctx = NS(key="ctx-a", role_binding=NS(role=NS(subject_id="role-a")))
+        other_ctx = NS(key="ctx-b", role_binding=NS(role=NS(subject_id="role-b")))
+
+        ok1 = sched.enqueue_extension_proactive_signal(
+            {"signal_id": "sig-1", "caption": "在公园散步", "ttl_seconds": 120},
+            context=ctx,
+            now=now,
+        )
+        ok_dup = sched.enqueue_extension_proactive_signal(
+            {"signal_id": "sig-1", "caption": "在公园散步", "ttl_seconds": 120},
+            context=ctx,
+            now=now,
+        )
+        self.assertTrue(ok1)
+        self.assertFalse(ok_dup)
+
+        # Scoped to ctx-a; ctx-b must not pick it up.
+        self.assertIsNone(sched._select_extension_proactive_signal(other_ctx, now))
+        selected = sched._select_extension_proactive_signal(ctx, now)
+        self.assertIsNotNone(selected)
+        self.assertEqual(selected["_signal_id"], "sig-1")
+
+        # Consume prevents re-firing and re-enqueuing.
+        self.assertTrue(sched.consume_extension_proactive_signal("sig-1", now=now))
+        self.assertIsNone(sched._select_extension_proactive_signal(ctx, now))
+        self.assertFalse(
+            sched.enqueue_extension_proactive_signal({"signal_id": "sig-1", "caption": "重发"}, context=ctx, now=now)
+        )
+
+        # Expired signals are automatically pruned.
+        self.assertTrue(
+            sched.enqueue_extension_proactive_signal({"signal_id": "sig-ttl", "caption": "短暂消息", "ttl_seconds": 60}, context=ctx, now=now)
+        )
+        self.assertIsNone(sched._select_extension_proactive_signal(ctx, now + timedelta(seconds=61)))
+
+
 if __name__ == "__main__":
     unittest.main()

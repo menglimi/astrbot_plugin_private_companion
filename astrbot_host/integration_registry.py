@@ -1001,10 +1001,304 @@ class UnifiedCompanionExtensionAPI:
         return await self._memory_page.read_photo(
             target_plugin_id=target_plugin_id, photo_ref=photo_ref)
 
+    def _amap_proxy_available(self) -> bool:
+        """Report whether the host's native reality extension currently has an AMap key."""
+        try:
+            reality = getattr(self.controller, "reality_extension", None)
+            if reality is None:
+                native_port = getattr(getattr(getattr(self.controller, "session", None), "application", None), "native_tool_port", None)
+                getter = getattr(native_port, "reality_extension_api", None)
+                if callable(getter):
+                    reality = getter()
+            cfg = getattr(reality, "config", None)
+            if isinstance(cfg, dict):
+                amap_key = str(cfg.get("amap_api_key") or cfg.get("amap_key") or "").strip()
+                if amap_key:
+                    return True
+        except Exception:
+            pass
+        return False
+
     def capabilities(self):
-        return {"api_version": self.api_version, "product_id": PRODUCT_ID,
-                "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
-                "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready"}
+        return {
+            "api_version": self.api_version,
+            "product_id": PRODUCT_ID,
+            "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
+            "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
+            "readonly_context_api_version": self.readonly_context_api_version,
+            "amap_proxy": self._amap_proxy_available(),
+            "cep_primitives": [
+                "record_external_album_image",
+                "submit_extension_media_moment",
+                "sync_room_state",
+            ],
+        }
+
+    def record_external_album_image(
+        self,
+        payload,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """CEP v1 primitive #1: persist an extension-generated image into the role's album."""
+        import base64
+        from pathlib import Path
+        from companion_v2.conversation.media.external_generated_album import (
+            allowed_origin_keys,
+            record_external_generated_image,
+        )
+
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "error": "lifecycle_stopped"}
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "invalid_payload"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=str(user_id or payload.get("user_id") or "").strip(),
+            role_id=str(role_id or payload.get("role_id") or "").strip(),
+        )
+        if runtime is None or target_ctx is None:
+            return {"ok": False, "error": "target_unavailable"}
+
+        raw_bytes = payload.get("content") or payload.get("image_bytes")
+        if raw_bytes is None and isinstance(payload.get("image_base64"), str) and payload["image_base64"].strip():
+            try:
+                b64 = payload["image_base64"].strip()
+                if "," in b64 and b64.lower().startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception:
+                return {"ok": False, "error": "invalid_image_base64"}
+        if raw_bytes is None and isinstance(payload.get("image_path"), str) and payload["image_path"].strip():
+            try:
+                img_path = Path(payload["image_path"].strip())
+                if img_path.is_file() and img_path.stat().st_size <= 20 * 1024 * 1024:
+                    raw_bytes = img_path.read_bytes()
+            except OSError:
+                return {"ok": False, "error": "image_path_unreadable"}
+        if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+            return {"ok": False, "error": "missing_image_bytes"}
+
+        origin_key = str(getattr(target_ctx, "key", "") or "").strip()
+        if not origin_key or ":" in origin_key:
+            return {"ok": False, "error": "invalid_origin_key"}
+        try:
+            extra_keys = allowed_origin_keys(runtime, target_ctx)
+        except Exception:
+            extra_keys = ()
+        try:
+            result = record_external_generated_image(
+                runtime,
+                origin_key=origin_key,
+                content=bytes(raw_bytes),
+                created_at=payload.get("created_at"),
+                tool_name=str(payload.get("tool_name") or payload.get("action") or "extension.album"),
+                prompt=str(payload.get("prompt") or payload.get("caption") or ""),
+                model=str(payload.get("model") or ""),
+                size=str(payload.get("size") or ""),
+                source_plugin=str(payload.get("source_plugin") or payload.get("plugin_id") or ""),
+                extra_origin_keys=extra_keys,
+            )
+        except Exception as error:
+            return {"ok": False, "error": str(error)[:160]}
+        return {"ok": True, **result}
+
+    def submit_extension_media_moment(
+        self,
+        payload,
+        *,
+        mode: str = "proactive",
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """CEP v1 primitive #2: route an extension media/photo moment through unified gates.
+
+        ``mode="proactive"`` submits a bounded candidate signal into ``ContactSchedule``
+        (subject to quiet hours, sleep gate, rhythm budget, and judge pipeline).
+        ``mode="active_chat"`` emits a bounded active-chat media moment event for immediate
+        foreground delivery handling when the user is actively interacting.
+        """
+        from datetime import datetime, timezone
+        from companion_v2.execution.models import digest
+
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "error": "lifecycle_stopped"}
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "invalid_payload"}
+        normalized_mode = str(mode or "proactive").strip().lower()
+        if normalized_mode not in ("proactive", "active_chat"):
+            return {"ok": False, "error": "invalid_mode"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=str(user_id or payload.get("user_id") or "").strip(),
+            role_id=str(role_id or payload.get("role_id") or "").strip(),
+        )
+        if target_ctx is None:
+            return {"ok": False, "error": "target_unavailable"}
+
+        album_result = None
+        if payload.get("record_album") is True and any(
+            payload.get(k) for k in ("content", "image_bytes", "image_base64", "image_path")
+        ):
+            album_result = self.record_external_album_image(payload, context=target_ctx)
+
+        now = (
+            app.tasks.now()
+            if app is not None and getattr(app, "tasks", None) is not None
+            else datetime.now(timezone.utc)
+        )
+        source_plugin = str(payload.get("source_plugin") or payload.get("plugin_id") or "extension").strip()[:80]
+        caption = str(payload.get("caption") or payload.get("summary") or payload.get("text") or "").strip()[:600]
+        place_name = str(payload.get("place_name") or payload.get("location") or "").strip()[:160]
+        signal_id = str(payload.get("event_id") or payload.get("signal_id") or "").strip()[:120]
+        if not signal_id:
+            signal_id = "ext-media-" + digest([source_plugin, normalized_mode, place_name, caption, now.isoformat()])[:16]
+        signal = {
+            "signal_id": signal_id,
+            "source_plugin": source_plugin,
+            "kind": str(payload.get("kind") or "media_moment").strip()[:64],
+            "mode": normalized_mode,
+            "role_id": self._context_role_id(target_ctx),
+            "user_id": self._context_user_id(target_ctx),
+            "caption": caption,
+            "place_name": place_name,
+            "image_id": album_result.get("image_id") if isinstance(album_result, dict) and album_result.get("ok") else payload.get("image_id"),
+            "image_path": str(payload.get("image_path") or "").strip()[:512] or None,
+            "created_at": now.isoformat(),
+            "ttl_seconds": max(60, min(7200, int(payload.get("ttl_seconds") or 1800))),
+        }
+
+        queued = False
+        if normalized_mode == "proactive":
+            schedule = getattr(app, "contact_schedule", None) if app is not None else None
+            enqueue_fn = getattr(schedule, "enqueue_extension_proactive_signal", None)
+            if callable(enqueue_fn):
+                queued = bool(enqueue_fn(signal, context=target_ctx, now=now))
+        self.emit_event_nowait(
+            f"extension.media_moment.{normalized_mode}",
+            {**signal, "queued": queued},
+        )
+        return {
+            "ok": True,
+            "mode": normalized_mode,
+            "signal_id": signal_id,
+            "queued": queued,
+            "album": album_result,
+        }
+
+    def sync_room_state(
+        self,
+        op: str = "get",
+        payload=None,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """CEP v1 primitive #3: unified bidirectional room-sync contract (companion.room-sync.v1).
+
+        Replaces fragmented ``get/apply_room_sync`` and ``get/patch_cottage_room_layout``
+        pairs with a single optimistic-revision state document scoped by ``role_id``.
+        """
+        from datetime import datetime, timezone
+        import json as _json
+        from companion_v2.execution.models import encode as _encode
+
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "error": "lifecycle_stopped"}
+        normalized_op = str(op or "get").strip().lower()
+        if normalized_op not in ("get", "apply"):
+            return {"ok": False, "error": "invalid_op"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=user_id,
+            role_id=role_id,
+        )
+        if runtime is None or target_ctx is None:
+            return {"ok": False, "error": "target_unavailable"}
+
+        target_role_id = self._context_role_id(target_ctx) or "default"
+        meta_key = f"extension.room-sync.v1:{target_role_id}"
+        current: dict[str, Any] = {
+            "schema": "companion.room-sync.v1",
+            "role_id": target_role_id,
+            "revision": 0,
+            "updated_at": None,
+            "house_style": None,
+            "room_layout": {},
+            "furniture": {},
+            "metadata": {},
+        }
+        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        if row is not None:
+            try:
+                loaded = _json.loads(row["value"])
+                if isinstance(loaded, dict):
+                    current.update(loaded)
+            except (TypeError, ValueError):
+                pass
+        if normalized_op == "get":
+            return {"ok": True, "state": current}
+
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "invalid_payload"}
+        expected_rev = payload.get("expected_revision")
+        if expected_rev is not None and (type(expected_rev) is not int or expected_rev != current.get("revision", 0)):
+            return {"ok": False, "error": "revision_conflict", "state": current}
+
+        now = (
+            app.tasks.now()
+            if app is not None and getattr(app, "tasks", None) is not None
+            else datetime.now(timezone.utc)
+        )
+        updated = dict(current)
+        if "house_style" in payload:
+            hs = payload.get("house_style")
+            updated["house_style"] = str(hs).strip()[:120] if isinstance(hs, str) and hs.strip() else None
+        if isinstance(payload.get("room_layout"), dict):
+            merged_layout = dict(updated.get("room_layout") or {})
+            merged_layout.update(payload["room_layout"])
+            updated["room_layout"] = merged_layout
+        if isinstance(payload.get("furniture"), dict):
+            merged_furn = dict(updated.get("furniture") or {})
+            merged_furn.update(payload["furniture"])
+            updated["furniture"] = merged_furn
+        if isinstance(payload.get("metadata"), dict):
+            merged_meta = dict(updated.get("metadata") or {})
+            merged_meta.update(payload["metadata"])
+            updated["metadata"] = merged_meta
+        updated["revision"] = int(current.get("revision") or 0) + 1
+        updated["updated_at"] = now.isoformat()
+        updated["source_plugin"] = str(payload.get("source_plugin") or payload.get("plugin_id") or "").strip()[:80]
+        encoded = _encode(updated)
+        if len(encoded.encode("utf-8")) > 65536:
+            return {"ok": False, "error": "room_state_too_large"}
+        with runtime.transaction() as conn:
+            conn.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (meta_key, encoded),
+            )
+        self.emit_event_nowait("room.state_synced", {"role_id": target_role_id, "revision": updated["revision"]})
+        return {"ok": True, "state": updated}
 
     @staticmethod
     def _is_private_context(cand: Any) -> bool:
@@ -1218,6 +1512,7 @@ class UnifiedCompanionExtensionAPI:
             read_last_dream_projection,
             read_local_weather_projection,
             read_role_state_projection,
+            read_timezone_policy_projection,
             read_today_calendar_projection,
         )
 
@@ -1231,6 +1526,7 @@ class UnifiedCompanionExtensionAPI:
             "role_id": None,
             "role_name": None,
             "role_state": None,
+            "timezone_policy": None,
             "active_calendar_item": None,
             "today_calendar_items": [],
             "weather": None,
@@ -1281,6 +1577,7 @@ class UnifiedCompanionExtensionAPI:
         daily_outfit = read_daily_outfit_projection(app, runtime, target_ctx, now=observed_at)
         body_clock = read_body_clock_projection(app, runtime, target_ctx, now=observed_at)
         last_dream = read_last_dream_projection(app, runtime, target_ctx, now=observed_at)
+        timezone_policy = read_timezone_policy_projection(app, runtime, target_ctx)
         canonical_role_id = self._context_role_id(target_ctx) or None
         role_name = self._resolve_role_display_name(runtime, target_ctx)
 
@@ -1303,6 +1600,7 @@ class UnifiedCompanionExtensionAPI:
             "role_id": canonical_role_id,
             "role_name": role_name,
             "role_state": role_state,
+            "timezone_policy": timezone_policy,
             "active_calendar_item": active_calendar_item,
             "today_calendar_items": today_calendar_items,
             "weather": weather,
