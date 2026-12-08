@@ -171,7 +171,7 @@ class CoreReplyPrompt:
     section_snapshots: tuple[dict, ...] = ()
 
 
-_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "message_count", "last_seen", "active_days", "contexts"})
 
 
 def _compact_calendar_payload(payload):
@@ -320,7 +320,14 @@ def _window_static_contract_features(application, context, settings, at) -> dict
 
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
-        if legacy_owner is None:
+        mem_ctx_owner = getattr(getattr(application, "messages", None), "memory_context", None)
+        mem_delegated = False
+        if mem_ctx_owner is not None and callable(getattr(mem_ctx_owner, "delegated", None)):
+            try:
+                mem_delegated = bool(mem_ctx_owner.delegated(context))
+            except TypeError:
+                mem_delegated = bool(mem_ctx_owner.delegated())
+        if legacy_owner is None or mem_delegated:
             features["legacy_memory"] = False
         else:
             try:
@@ -957,7 +964,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     "person_card",
                     lambda card=static_card: _material_section(
                         "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,),
-                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS | _VOLATILE_PERSON_CARD_KEYS,
                     ),
                     delta_section_name="person_card_static_delta",
                     has_owner=True,
@@ -969,7 +976,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                         "person_card_static",
                         lambda card=static_card: _material_section(
                             "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,),
-                            extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                            extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS | _VOLATILE_PERSON_CARD_KEYS,
                         ),
                         delta_section_name="person_card_static_delta",
                         has_owner=True,
@@ -1246,10 +1253,11 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
-        optional("legacy_memory", lambda: _material_section("迁入的历史资料",
-            LEGACY_MEMORY_INSTRUCTION,
-            _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     perception_settings()["calendar_timezone"])))
+        if not mem_delegated:
+            optional("legacy_memory", lambda: _material_section("迁入的历史资料",
+                LEGACY_MEMORY_INSTRUCTION,
+                _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
+                                         perception_settings()["calendar_timezone"])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))

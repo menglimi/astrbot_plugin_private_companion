@@ -40,7 +40,7 @@ STRIPPED_METADATA_SHELL_KEYS = frozenset({
 # Layer-2 blocks keeps system_prompt SHA-256 byte-identical across turns.
 VOLATILE_PINNED_CONTEXT_KEYS = frozenset({"context_at", "captured_at"})
 
-_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "message_count", "last_seen", "active_days", "contexts"})
 _SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
 _MAX_INSPIRATIONS_IN_CHAT = 1
 _MAX_INSPIRATION_CHARS = 240
@@ -252,7 +252,14 @@ def split_person_card_static_and_dynamic(
         if key in _VOLATILE_PERSON_CARD_KEYS:
             dynamic_doc[key] = val
         else:
-            static_doc[key] = val
+            # Recursively strip nested volatile counters (e.g. total.msg_count / groups.*.msg_count)
+            # from the static Zone A portion so incrementing message counts never bust KV-cache.
+            cleaned_val = strip_metadata_shells(
+                val,
+                extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS | _VOLATILE_PERSON_CARD_KEYS,
+            )
+            if cleaned_val != {} or val == {}:
+                static_doc[key] = cleaned_val
 
     static_mat = (
         replace(material, payload=encode(static_doc))

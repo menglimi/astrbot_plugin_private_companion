@@ -814,26 +814,28 @@ def _identity_reference_guidance(material, reference_limit=None):
     return _identity_reference_guidance_static(reference_limit)
 
 
+_ATTACHMENT_GUIDANCE_STATIC = (
+    "当本轮用户随消息附了图，且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”时，"
+    "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
+    "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
+    "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
+    "额度允许时再按顺序追加 reference_ids 的 identity；"
+    "不要用 reference_indices=[] 把本轮附图排除。"
+    "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
+    "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
+    "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
+)
+
+
 def _attachment_guidance(session):
-    """Name this turn's direct attachments so the model cannot silently drop them."""
+    """Name only this turn's dynamic attachment count/indices; static rules live in Zone A."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator
     locators = getattr(session, "image_locators", ()) or ()
     count = sum(1 for item in locators if isinstance(item, NativeImageLocator) or hasattr(item, "images"))
     if count == 0:
         return ""
     indices = "0" if count == 1 else f"0 到 {count - 1}"
-    return (
-        f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
-        "如果这轮要改图、且用户指着附图说“这个/这张/改这张/换表情/照这个/同款/按这张来”，"
-        "必须调用改图工具（image.edit），不要误走从零生成（image.generate）；仅基于附图直接改图可只传 prompt，"
-        "需要精确挑图或叠加角色身份时，附图就是改图依据：reference_indices 选中对应序号，"
-        "reference_roles 先写附图用途（scene、style、pose、outfit 等），"
-        "额度允许时再按顺序追加 reference_ids 的 identity；"
-        "不要用 reference_indices=[] 把本轮附图排除。"
-        "模仿附图姿势时，必须实际上传该图并赋予 pose，同时保留 identity；"
-        "不能只把姿势写成文字后省略附图，prompt 要按顺序写明图一姿势、图二身份等用途。"
-        "只有用户没有指向附图时，才用 reference_indices=[] 只选已存素材。"
-    )
+    return f"本轮用户随消息附了 {count} 张图（按顺序对应 reference_indices 的 {indices}）。"
 
 
 _FACE_MISMATCH_RE = re.compile(
@@ -986,6 +988,7 @@ def inject_core_image_prompt(session, request, offered, values):
             "简短说明需要图片参考，不猜素材 ID。\n"
             + IMAGE_REFERENCE_INSTRUCTION + "\n"
             + _identity_reference_guidance_static(reference_limit) + "\n"
+            + _ATTACHMENT_GUIDANCE_STATIC + "\n"
             + DAILY_OUTFIT_REFERENCE_INSTRUCTION
         )
     elif has_generate:

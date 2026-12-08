@@ -381,6 +381,140 @@ class ThreeZonePrefixLockTests(unittest.TestCase):
         self.assertEqual(len(set(sys_hashes)), 1)
         self.assertEqual(len(set(tool_hashes)), 1)
 
+    def test_hoists_group_behavior_native_image_skips_delegated_legacy_and_strips_nested_msg_count(self):
+        from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
+        from companion_v2.conversation.foreground import ContextContribution, ContributionState
+        from astrbot_host.core_reply_perception import _structured_background, build_static_contract
+        from astrbot_host.core_reply_image_prompt import (
+            _ATTACHMENT_GUIDANCE_STATIC,
+            _attachment_guidance,
+            inject_core_image_prompt,
+        )
+        from astrbot_host.core_reply_extra_slimmer import split_person_card_static_and_dynamic
+        from astrbot_host.core_reply_context import build_core_reply_prompt
+
+        # 1. Group static contract hoists GROUP_BEHAVIOR_INSTRUCTION into Zone A
+        #    and _structured_background strips it from materials[0].content.behavior.
+        contract, hoisted_rules, channel = build_static_contract(ScopeKind.GROUP)
+        self.assertEqual(channel, "group")
+        self.assertIn(GROUP_BEHAVIOR_INSTRUCTION.strip(), contract)
+        prepared_group = {
+            "prompt_context_instruction": "BG",
+            "prompt_context_blocks": [
+                {
+                    "title": "群聊参与参考",
+                    "instruction": "STATIC_PARTICIPATION_INSTR",
+                    "materials": [
+                        {
+                            "kind": "group_participation_facts",
+                            "content": {
+                                "current_speaker": "u1",
+                                "behavior": GROUP_BEHAVIOR_INSTRUCTION + '\n{"habits":[]}',
+                            },
+                        }
+                    ],
+                }
+            ],
+        }
+        bg = _structured_background(
+            prepared_group,
+            "BG",
+            hoisted_rules=hoisted_rules,
+            hoisted_channel="group",
+        )
+        mat_content = bg["sections"][0]["materials"][0]["content"]
+        self.assertNotIn("【群聊互动习惯】", mat_content["behavior"])
+        self.assertIn('{"habits":[]}', mat_content["behavior"])
+
+        # 2. <companion_v2_native_image> attachment static guidance hoisted to Zone A;
+        #    per-turn note carries only dynamic count/indices (<60 chars).
+        fake_session = NS(
+            state={},
+            image_locators=(NS(images=[b"img1"]),),
+            prepared={"native_input": NS(text="按这张来", images=[b"img1"])},
+            application=NS(messages=NS(reference_materials=None), native_tool_port=None),
+            context=_private_context(),
+        )
+        turn_attachment = _attachment_guidance(fake_session)
+        self.assertIn("附了 1 张图", turn_attachment)
+        self.assertLess(len(turn_attachment), 80)
+        self.assertNotIn("reference_indices=[]", turn_attachment)
+        from companion_v2.conversation.media.output_settings import DEFAULTS as IMAGE_OUTPUT_DEFAULTS
+        req_img = NS(system_prompt="SYS")
+        offered = (NS(spec=NS(action="image.edit")),)
+        inject_core_image_prompt(
+            fake_session,
+            req_img,
+            offered,
+            {
+                **IMAGE_OUTPUT_DEFAULTS,
+                "enabled": True,
+                "allow_user_requests": True,
+                "trigger_mode": "always",
+                "image_delivery_mode": "auto_send",
+                "subject_mode": "auto",
+            },
+        )
+        self.assertIn(_ATTACHMENT_GUIDANCE_STATIC, req_img.system_prompt)
+        self.assertLess(len(fake_session.state["_turn_notes"]["image"]), 120)
+
+        # 3. #1272 residual: nested incrementing msg_count / message_count stripped from Zone A person_card_static.
+        card_mat = ContextContribution(
+            contribution_id="pc-nested",
+            owner="acquaintance",
+            purpose="person_card",
+            state=ContributionState.READY,
+            payload=json.dumps({
+                "nickname": "阿晨",
+                "msg_count": 42,
+                "total": {"msg_count": 100, "active_days": 12, "note": "熟人"},
+                "groups": {"g1": {"message_count": 58, "role": "朋友"}},
+            }, ensure_ascii=False),
+        )
+        static_mat, dynamic_mat = split_person_card_static_and_dynamic(card_mat)
+        self.assertIsNotNone(static_mat)
+        self.assertIsNotNone(dynamic_mat)
+        self.assertNotIn("msg_count", static_mat.payload)
+        self.assertNotIn("message_count", static_mat.payload)
+        self.assertNotIn("active_days", static_mat.payload)
+        parsed_static = json.loads(static_mat.payload)
+        self.assertEqual(parsed_static["total"]["note"], "熟人")
+        self.assertEqual(parsed_static["groups"]["g1"]["role"], "朋友")
+
+        # 4. #1272 residual: mem_delegated=True skips legacy_memory query and Zone A feature flag.
+        legacy_called = []
+
+        class _DelegatedMem:
+            def delegated(self, _ctx=None):
+                return True
+
+        class _LegacyGuard:
+            def query(self, *a, **kw):
+                legacy_called.append(True)
+                return ()
+
+        app_del = NS(
+            runtime=None,
+            messages=NS(
+                acquaintance=NS(card_contribution=lambda *_a, **_kw: None),
+                memory_context=_DelegatedMem(),
+            ),
+            memory=NS(
+                query=NS(legacy=_LegacyGuard()),
+                writer=NS(access=NS(policy_for=lambda _c: NS(automatic_context=True, context_items=3))),
+            ),
+            perception_settings=NS(capture=lambda *_a: {"settings": _stub_settings()}),
+            router=NS(profiles={}),
+        )
+        built_del = build_core_reply_prompt(
+            app_del,
+            _private_context(),
+            NS(text="你好", event_id="ev-del"),
+            at=datetime(2026, 12, 8, 2, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(legacy_called, [])
+        self.assertFalse((built_del.static_contract_features or {}).get("legacy_memory", True))
+
 
 if __name__ == "__main__":
     unittest.main()

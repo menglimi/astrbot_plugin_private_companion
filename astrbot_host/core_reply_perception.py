@@ -37,6 +37,7 @@ from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
 from companion_v2.conversation.life_context import LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
+from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
 from companion_v2.conversation.media.understanding import ASTRBOT_ANIMATED_IMAGE_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.participation_prompts import (
@@ -157,6 +158,8 @@ _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
 _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     GROUP_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
+    GROUP_BEHAVIOR_INSTRUCTION,
+    GROUP_BEHAVIOR_INSTRUCTION.strip(),
 )), key=len, reverse=True))
 
 _STATIC_CONTRACT_HEADER = "【陪伴上下文静态规则】下列规则固定适用于 <companion_v2_context> 中对应的动态事实块，后续轮次不再重复："
@@ -201,6 +204,7 @@ _GROUP_RULE_ENTRIES = (
     ("group_core", GROUP_INSTRUCTION),
     ("private_group_context", PRIVATE_GROUP_CONTEXT_INSTRUCTION),
     ("group_core", STATIC_GROUP_PARTICIPATION_RULES),
+    ("group_core", GROUP_BEHAVIOR_INSTRUCTION.strip()),
 )
 _COMMON_STATIC_CONTRACT = "\n".join(
     (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag != "role_state_feeling_only"))
@@ -1450,9 +1454,27 @@ def _structured_background(prepared, turn_context, private_context=None, *,
     for block in blocks:
         section = dict(block)
         if hoisted_channel == "group" and section.get("title") == "群聊参与参考" and "materials" in section:
-            # STATIC_GROUP_PARTICIPATION_RULES is already in cached system_prompt;
-            # keep only the compact per-turn JSON facts in <companion_v2_context>.
+            # STATIC_GROUP_PARTICIPATION_RULES and GROUP_BEHAVIOR_INSTRUCTION are
+            # already in cached system_prompt; keep only compact dynamic facts in Zone C.
             section.pop("instruction", None)
+            cleaned_group_materials = []
+            for mat in section["materials"]:
+                if (isinstance(mat, Mapping)
+                        and isinstance(mat.get("content"), Mapping)
+                        and isinstance(mat["content"].get("behavior"), str)):
+                    raw_behavior = mat["content"]["behavior"]
+                    stripped_behavior = _strip_hoisted_rules(
+                        raw_behavior,
+                        (GROUP_BEHAVIOR_INSTRUCTION, GROUP_BEHAVIOR_INSTRUCTION.strip(), *hoisted_rules),
+                    )
+                    new_content = dict(mat["content"])
+                    if stripped_behavior:
+                        new_content["behavior"] = stripped_behavior
+                    else:
+                        new_content.pop("behavior", None)
+                    mat = dict(mat, content=new_content)
+                cleaned_group_materials.append(mat)
+            section["materials"] = cleaned_group_materials
         elif section.get("title") == "群聊参与参考" and isinstance(section.get("instruction"), str):
             from .core_reply_decision import group_admission_settled
             if group_admission_settled(prepared):
