@@ -6,6 +6,7 @@ from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
+from companion_v2.role_work.state.watchdog import combined_health_stats
 
 from .configuration import GROUP, PURPOSES, target_for
 from .preferences import ContactPreferences
@@ -57,7 +58,8 @@ class ContactManagement:
                 "automatic_allowed": automatic_reason is None, "automatic_reason": automatic_reason,
                 "model_registered": registered, "readonly_fields": []},
             "purposes": purposes, "host_state": self.app.state,
-            "driver_health": self.app.driver_health(now=now)}
+            "driver_health": self.app.driver_health(now=now),
+            "watchdog_stats": combined_health_stats(self.app, self.context, now=now)}
 
     @outcome
     def status(self, operator):
