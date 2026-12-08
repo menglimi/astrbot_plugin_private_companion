@@ -13,6 +13,7 @@ from companion_v2.agenda.planning import KIND, CalendarPlanning, planning_profil
 from companion_v2.agenda.planning_config import configured_annual_calendars, planning_values
 from companion_v2.agenda.planning_inputs import capture, validate, MATERIAL_CHARS, planning_calendar_context
 from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, parse_output
+from companion_v2.agenda.planning import _is_meal_block
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.configuration.owners import SparseConfigurationOwner
@@ -118,6 +119,17 @@ class PlanningOutputTests(unittest.TestCase):
         items, rejected = parse_output(text, self.job())
         self.assertEqual([i[0]["title"] for i in items], ["读下一小节", "散步"])
         self.assertEqual(rejected, ({"index": 1, "code": "invalid_plan_item"},))
+
+    def test_activity_kind_overrides_title_and_keeps_legacy_plans_readable(self):
+        items, rejected = parse_output(json.dumps({"items": [
+            output(title="食堂门口发呆", activity_kind="post-meal"),
+            output(title="去吃午饭", activity_kind={"unknown": True}),
+        ]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(items[0][1]["activity_kind"], "post_meal")
+        self.assertNotIn("activity_kind", items[1][1])
+        for expected, (item, planning) in zip((False, True), items):
+            self.assertEqual(_is_meal_block({**item, "planning": planning}, {}), expected)
 
     def test_no_identity_or_unknown_parent_or_naive_time_enters_calendar(self):
         for changes in ({"owner": "forged"}, {"goal_id": "unknown"}, {"parent_id": "unknown"},
