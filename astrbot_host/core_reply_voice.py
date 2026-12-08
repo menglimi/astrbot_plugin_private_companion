@@ -13,7 +13,7 @@ from astrbot.core.message.message_event_result import MessageChain
 from companion_v2.conversation.multimodal_gate import (
     evaluate_voice_delivery_gate,
     evaluate_voice_turn_gate,
-    normalize_gate_engine,
+    resolve_gate_engine,
 )
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
 from companion_v2.conversation.voice_reply import (
@@ -128,10 +128,11 @@ def apply_multimodal_voice_gate(prepared):
         return None
     laya_decision = prepared.get("laya_decision")
     turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    engine = resolve_gate_engine(prepared=prepared, field="voice_gate_engine")
     marker = (
         id(laya_decision) if isinstance(laya_decision, Mapping) else None,
         id(turn_bundle) if turn_bundle is not None else None,
-        prepared.get("multimodal_gate_engine"),
+        engine,
     )
     if prepared.get("_voice_multimodal_gate_marker") == marker:
         return prepared.get("voice_multimodal_gate")
@@ -140,7 +141,6 @@ def apply_multimodal_voice_gate(prepared):
     if not isinstance(static_policy, VoiceReplyPolicy) and not isinstance(active_policy, VoiceReplyPolicy):
         return None
     user_text = _prepared_user_text(prepared)
-    engine = normalize_gate_engine(prepared.get("multimodal_gate_engine"))
     explicit_flag = bool(prepared.get("voice_explicit_request"))
     primary_mention = bool(prepared.get("voice_primary_mention"))
     random_flip = bool(prepared.get("voice_random_flip"))
@@ -1171,7 +1171,7 @@ def _evaluate_core_voice_gate(
     mapping = prepared if isinstance(prepared, Mapping) else {}
     resolved_user_text = _prepared_user_text(prepared) if user_text is None else user_text
     resolved_engine = (
-        normalize_gate_engine(mapping.get("multimodal_gate_engine"))
+        resolve_gate_engine(prepared=mapping, field="voice_gate_engine")
         if engine is None
         else engine
     )

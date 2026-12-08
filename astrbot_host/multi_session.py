@@ -32,6 +32,7 @@ from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.conversation.content.authoring_tasks import authoring_profiles
 from companion_v2.conversation.delivery import DeliveryReceipt, LocalSender
 from companion_v2.conversation.messages import REPLY_KIND
+from companion_v2.conversation.multimodal_gate import MULTIMODAL_GATE_DEFAULTS, resolve_gate_engine
 from companion_v2.conversation.pokes import poke_reply_profile
 from companion_v2.conversation.participation import group_participation_settings
 from companion_v2.conversation.group_timing import strip_address_markers
@@ -1738,6 +1739,7 @@ class MultiHostSession:
                 private_tool_groups = None
                 captured_voice_policy, voice_settings_available = None, False
                 captured_outbound_settings = None
+                gate_engines = MULTIMODAL_GATE_DEFAULTS
                 astrbot_animated_image_understanding_enabled = False
                 forward_adaptation_enabled = True
                 if not group_admission or group_admission.get("reason") != "repeat":
@@ -1788,10 +1790,10 @@ class MultiHostSession:
                             segmentation_settings["private_interrupt_mode"] = raw_interrupt_mode
                         else:
                             segmentation_settings["private_interrupt_mode"] = "text_only"
-                        from companion_v2.conversation.multimodal_gate import normalize_gate_engine
-                        multimodal_gate_engine = normalize_gate_engine(
-                            snapshot.values.get(GROUP + ".multimodal_gate_engine", "auto_jev")
-                        )
+                        gate_settings = {name: snapshot.values.get(GROUP + "." + name)
+                                         for name in MULTIMODAL_GATE_DEFAULTS}
+                        gate_engines = {name: resolve_gate_engine(prepared=gate_settings, field=name)
+                                        for name in MULTIMODAL_GATE_DEFAULTS}
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -2062,10 +2064,6 @@ class MultiHostSession:
                 voice_explicit_request = False
                 voice_random_flip = False
                 voice_multimodal_gate = None
-                try:
-                    multimodal_gate_engine
-                except NameError:
-                    multimodal_gate_engine = "auto_jev"
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
                     from companion_v2.conversation.multimodal_gate import (
@@ -2127,7 +2125,7 @@ class MultiHostSession:
                                 policy=candidate,
                                 primary_mention=primary_mention,
                                 turn_intent_bundle=laya_turn_bundle,
-                                engine=multimodal_gate_engine,
+                                engine=gate_engines["voice_gate_engine"],
                                 random_flip=voice_random_flip,
                             )
                             voice_multimodal_gate = gate.to_dict()
@@ -2234,7 +2232,7 @@ class MultiHostSession:
                     "voice_explicit_request": voice_explicit_request,
                     "voice_random_flip": voice_random_flip,
                     "voice_multimodal_gate": voice_multimodal_gate,
-                    "multimodal_gate_engine": multimodal_gate_engine,
+                    **gate_engines,
                     "voice_provider_instruction": voice_direction,
                     "voice_provider_is_breeze": voice_provider_is_breeze,
                     "reaction_reply_enabled": reaction_reply_enabled,

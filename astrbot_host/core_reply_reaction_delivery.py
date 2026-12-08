@@ -123,7 +123,7 @@ def inject_core_reaction_instruction(event, request, semantic, turn_id):
     enabled = capable and semantic.reaction_available(context, turn_id)
     user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
     app = getattr(semantic, "app", None)
-    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+    engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared, field="sticker_gate_engine")
     turn_gate = evaluate_sticker_turn_gate(
         user_text=user_text,
         laya_decision=prepared.get("laya_decision"),
@@ -276,7 +276,7 @@ async def _retrieve_core_reaction_image(event, reaction, *, authorize, delivery_
         await authorize()
         prepared = core["prepared"]
         app = getattr(semantic, "app", None)
-        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared)
+        engine = resolve_gate_engine(getattr(app, "runtime", None), context, prepared=prepared, field="sticker_gate_engine")
         gate = await evaluate_sticker_gate(
             user_text=reaction.get("user_text") or getattr(prepared.get("native_input"), "text", "") or prepared.get("text", ""),
             reply_text=reaction.get("reply_text", ""),

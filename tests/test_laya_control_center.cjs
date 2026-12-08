@@ -1263,7 +1263,7 @@ test("index.html wires laya-control-center.js directly before decision-page.js a
     "laya-control-center.js",
   ]) {
     const escaped = script.replace(".", "\\.");
-    const m = fullAssets.match(new RegExp(`<script\\s+defer\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
+    const m = indexHtml.match(new RegExp(`<script\\s+defer\\s+src="${escaped}\\?v=([0-9a-f]{12})"><\\/script>`));
     assert.ok(m, `${script} must use 12-char content hash ?v= in index.html`);
     assert.equal(m[1], manifest.files[script].slice(0, 12), `${script} hash must match page-build.json`);
   }

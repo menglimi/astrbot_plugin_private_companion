@@ -264,6 +264,9 @@ window.CompanionLayaControlCenter = (() => {
         judge_enabled: true,
         passive_cadence_engine: "auto_jev",
         multimodal_gate_engine: "auto_jev",
+        voice_gate_engine: "auto_jev",
+        sticker_gate_engine: "auto_jev",
+        visual_gate_engine: "auto_jev",
         "qq_pre_reply_reaction.picker_mode": "auto_jev",
         proactive_cadence_engine: "auto_jev",
         qzone_gate_engine: "auto_jev",
@@ -284,6 +287,9 @@ window.CompanionLayaControlCenter = (() => {
         judge_enabled: true,
         passive_cadence_engine: "llm",
         multimodal_gate_engine: "llm",
+        voice_gate_engine: "llm",
+        sticker_gate_engine: "llm",
+        visual_gate_engine: "llm",
         "qq_pre_reply_reaction.picker_mode": "static",
         proactive_cadence_engine: "llm",
         qzone_gate_engine: "llm",
@@ -304,6 +310,9 @@ window.CompanionLayaControlCenter = (() => {
         judge_enabled: false,
         passive_cadence_engine: "rules_only",
         multimodal_gate_engine: "rules_only",
+        voice_gate_engine: "rules_only",
+        sticker_gate_engine: "rules_only",
+        visual_gate_engine: "rules_only",
         "qq_pre_reply_reaction.picker_mode": "static",
         proactive_cadence_engine: "rules_only",
         qzone_gate_engine: "rules_only",
@@ -313,6 +322,7 @@ window.CompanionLayaControlCenter = (() => {
     },
   ]);
 
+  const MEDIA_GATE_FIELDS = new Set(["voice_gate_engine", "sticker_gate_engine", "visual_gate_engine"]);
   const SWITCH_GROUPS = Object.freeze([
     {
       id: "dialogue",
@@ -394,7 +404,40 @@ window.CompanionLayaControlCenter = (() => {
           kind: "three_mode",
           options: THREE_MODE_OPTIONS,
           title: "语音 / 表情包 / 配图触发门控",
-          description: "在合成语音、发表情包或附带配图前快速判断当下语境是否合适。",
+          description: "使用同一个引擎判断语音、表情包和配图的触发时机。",
+          jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+        },
+        {
+          id: "voice_gate_engine",
+          source: "reply",
+          field: "voice_gate_engine",
+          scopeType: "reply_both",
+          kind: "three_mode",
+          options: THREE_MODE_OPTIONS,
+          title: "语音触发门控",
+          description: "在合成语音前判断当下语境是否合适。",
+          jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+        },
+        {
+          id: "sticker_gate_engine",
+          source: "reply",
+          field: "sticker_gate_engine",
+          scopeType: "reply_both",
+          kind: "three_mode",
+          options: THREE_MODE_OPTIONS,
+          title: "表情包触发门控",
+          description: "在检索、复核并发送表情包前判断当下语境是否合适。",
+          jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
+        },
+        {
+          id: "visual_gate_engine",
+          source: "reply",
+          field: "visual_gate_engine",
+          scopeType: "reply_both",
+          kind: "three_mode",
+          options: THREE_MODE_OPTIONS,
+          title: "配图触发门控",
+          description: "在主动配图或生图前判断语义场景是否值得出图。",
           jump: { next: "manage", tab: "expression", subtab: "voice", label: "语音与触发" },
         },
         {
@@ -871,6 +914,9 @@ window.CompanionLayaControlCenter = (() => {
         sourcePhase = activeReplySnap?.phase || "loading";
         baseSettings = activeReplySnap?.settings || null;
         sourceReason = activeReplySnap?.reason || "";
+        const splitGates = !baseSettings || [...MEDIA_GATE_FIELDS].some(field => Object.hasOwn(baseSettings, field));
+        if (spec.id === "multimodal_gate_engine" && splitGates) continue;
+        if (MEDIA_GATE_FIELDS.has(spec.id) && !splitGates) continue;
       } else if (spec.source === "harassment") {
         if (scopeKind && scopeKind !== "private") {
           result[spec.id] = {
@@ -2330,6 +2376,7 @@ window.CompanionLayaControlCenter = (() => {
     const meta = layaSummaryMeta(state.snapshots.laya);
     const autoGates = buildAutoGatesState(state.snapshots);
     const availableEntries = ALL_SWITCHES.map(spec => resolved[spec.id]).filter(item => item?.status === "available");
+    const switchCount = Object.keys(resolved).length;
     const dirtyCount = availableEntries.filter(item => item.dirty).length;
     const failedCount = state.failedChanges ? Object.keys(state.failedChanges).length : 0;
     const disabled = state.busy || state.loading;
@@ -2348,6 +2395,7 @@ window.CompanionLayaControlCenter = (() => {
     const groupsHtml = SWITCH_GROUPS.map(group => {
       const itemsHtml = group.switches.map(spec => {
         const entry = resolved[spec.id];
+        if (!entry) return "";
         const layerBadge = `<span class="laya-hub-layer-badge is-${esc(entry.layerInfo.tone)}" data-laya-hub-layer="${esc(entry.layerInfo.id)}" title="${esc(entry.layerInfo.hint)}">${esc(entry.layerInfo.label)}</span>`;
         const parentBadge = entry.parentWarning
           ? renderJumpButton(entry.parentWarning.jump, entry.parentWarning.label, "laya-hub-parent-warn")
@@ -2412,7 +2460,7 @@ window.CompanionLayaControlCenter = (() => {
           <div class="laya-hub-hero-copy">
             <span class="laya-hub-eyebrow">统一语义决策调度</span>
             <h2>Laya 决策控制中心</h2>
-            <p>集中管理全站 ${ALL_SWITCHES.length} 项模块决策开关与 6 项内置联动门控；分层写入更清晰，支持零副作用实时试测。</p>
+            <p>集中管理全站 ${switchCount} 项模块决策开关与 6 项内置联动门控；分层写入更清晰，支持零副作用实时试测。</p>
           </div>
           <div class="laya-hub-hero-actions">
             ${meta.loaded ? `<label class="laya-hub-master" title="切换全局 Laya 决策总开关">
@@ -2432,7 +2480,7 @@ window.CompanionLayaControlCenter = (() => {
           <span class="laya-hub-status-chip is-${esc(meta.tone)}" data-laya-hub-status-chip>${icon("activity")}<b>${esc(meta.stateLabel)}</b></span>
           <span class="laya-hub-status-chip">接入方式：<b>${esc(meta.modeLabel)}</b></span>
           <span class="laya-hub-status-chip">当前模型：<b>${esc(meta.modelLabel)}</b></span>
-          <span class="laya-hub-status-chip">本页可控：<b>${availableEntries.length} / ${ALL_SWITCHES.length} 项</b></span>
+          <span class="laya-hub-status-chip">本页可控：<b>${availableEntries.length} / ${switchCount} 项</b></span>
           <span class="laya-hub-status-chip ${presetBadgeTone}" data-laya-hub-preset-badge>${esc(presetBadgeText)}</span>
         </div>
         ${renderHealthPulse(meta)}

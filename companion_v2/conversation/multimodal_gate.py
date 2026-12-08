@@ -43,7 +43,9 @@ logger = logging.getLogger(__name__)
 
 MULTIMODAL_GATE_ENGINES = frozenset({"auto_jev", "llm", "rules_only"})
 DEFAULT_MULTIMODAL_GATE_ENGINE = "auto_jev"
-MULTIMODAL_GATE_DEFAULTS = {"multimodal_gate_engine": DEFAULT_MULTIMODAL_GATE_ENGINE}
+_LEGACY_GATE_FIELD = "multimodal_gate_engine"
+MEDIA_GATE_FIELDS = ("voice_gate_engine", "sticker_gate_engine", "visual_gate_engine")
+MULTIMODAL_GATE_DEFAULTS = dict.fromkeys((_LEGACY_GATE_FIELD, *MEDIA_GATE_FIELDS), DEFAULT_MULTIMODAL_GATE_ENGINE)
 MULTIMODAL_GATE_LABELS = {
     "auto_jev": "自动优先 Laya JEV",
     "llm": "轻量 LLM 辅助",
@@ -258,27 +260,31 @@ class GateDecision:
         return payload
 
 
-def normalize_gate_engine(value: Any) -> str:
+def _configured_gate_engine(value: Any) -> str | None:
     if type(value) is str:
         cleaned = value.strip().lower()
         if cleaned in MULTIMODAL_GATE_ENGINES:
             return cleaned
-    return DEFAULT_MULTIMODAL_GATE_ENGINE
+    return None
 
 
-def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=None) -> str:
-    """Resolve ``multimodal_gate_engine`` safely with silent fallback to ``auto_jev``."""
-    if type(override) is str and override.strip().lower() in MULTIMODAL_GATE_ENGINES:
-        return override.strip().lower()
+def normalize_gate_engine(value: Any) -> str:
+    return _configured_gate_engine(value) or DEFAULT_MULTIMODAL_GATE_ENGINE
+
+
+def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=None,
+                        field: str | None = None) -> str:
+    """Resolve the channel's engine with the shared setting as its fallback."""
+    if engine := _configured_gate_engine(override):
+        return engine
+    names = (field, _LEGACY_GATE_FIELD) if field in MEDIA_GATE_FIELDS else (_LEGACY_GATE_FIELD,)
     if isinstance(prepared, Mapping):
-        direct = prepared.get("multimodal_gate_engine")
-        if type(direct) is str and direct.strip().lower() in MULTIMODAL_GATE_ENGINES:
-            return direct.strip().lower()
-        pres = prepared.get("presentation_settings")
-        if isinstance(pres, Mapping):
-            nested = pres.get("multimodal_gate_engine")
-            if type(nested) is str and nested.strip().lower() in MULTIMODAL_GATE_ENGINES:
-                return nested.strip().lower()
+        presentation = prepared.get("presentation_settings")
+        for name in names:
+            if engine := _configured_gate_engine(prepared.get(name)):
+                return engine
+            if isinstance(presentation, Mapping) and (engine := _configured_gate_engine(presentation.get(name))):
+                return engine
     if runtime is not None and context is not None:
         try:
             from companion_v2.configuration.registry import FieldDefinition, ValueKind
@@ -290,19 +296,23 @@ def resolve_gate_engine(runtime=None, context=None, *, prepared=None, override=N
                 target_for,
             )
 
-            field = FieldDefinition(
-                GROUP + ".multimodal_gate_engine",
-                GROUP,
-                GROUP,
-                ValueKind.TEXT,
-                DEFAULT_MULTIMODAL_GATE_ENGINE,
-                layers=CONFIGURATION_LAYERS,
-                owner_id=OWNER,
+            fields = tuple(
+                FieldDefinition(
+                    GROUP + "." + name,
+                    GROUP,
+                    GROUP,
+                    ValueKind.TEXT,
+                    DEFAULT_MULTIMODAL_GATE_ENGINE,
+                    layers=CONFIGURATION_LAYERS,
+                    owner_id=OWNER,
+                )
+                for name in names
             )
-            snapshot = ReplyConfigurationOwner(runtime).read(target_for(context), (field,))
-            effective = snapshot.fields.get(field.field_id)
-            if effective is not None:
-                return normalize_gate_engine(effective.value)
+            snapshot = ReplyConfigurationOwner(runtime).read(target_for(context), fields)
+            for name in names:
+                effective = snapshot.fields.get(GROUP + "." + name)
+                if effective is not None and (engine := _configured_gate_engine(effective.value)):
+                    return engine
         except Exception:
             pass
     return DEFAULT_MULTIMODAL_GATE_ENGINE
