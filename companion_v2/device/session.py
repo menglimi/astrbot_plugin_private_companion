@@ -137,7 +137,8 @@ class PhoneObservation:
                 lines.append("当前没有可读文本节点。")
         for item in shown:
             tag = "可点" if item.clickable else "只读"
-            lines.append(f"[{item.index}] {tag} {item.label!r} 中心={item.center} 包={item.package.split('.')[-1]}")
+            state = "，已选" if item.checked or item.selected else ""
+            lines.append(f"[{item.index}] {tag}{state} {item.label!r} 中心={item.center} 包={item.package.split('.')[-1]}")
         return "\n".join(lines)
 
 

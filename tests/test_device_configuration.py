@@ -41,6 +41,7 @@ class PhoneConfigurationTests(unittest.TestCase):
         values = {key.removeprefix(GROUP + "."): item.value for key, item in snapshot.fields.items()}
         self.assertFalse(values["enabled"])
         self.assertEqual(values["max_steps"], 4)
+        self.assertEqual(values["payment_confirmation"], "always")
         self.assertEqual(values["allowed_actions"], "launch,tap_text,tap,swipe,type,key,wait_text,done,fail")
 
     def test_a_write_round_trips_and_parses_into_settings(self):
@@ -49,6 +50,7 @@ class PhoneConfigurationTests(unittest.TestCase):
             GROUP + ".adb_path": "C:/Android/platform-tools/adb.exe",
             GROUP + ".serial": "192.168.1.23:37123",
             GROUP + ".unicode_input": "adbkeyboard",
+            GROUP + ".payment_confirmation": "assistant_decides",
             GROUP + ".allowed_actions": "launch,tap_text,type,done,fail",
             GROUP + ".allowed_subjects": "u-1",
         }
@@ -60,6 +62,7 @@ class PhoneConfigurationTests(unittest.TestCase):
         self.assertTrue(settings.enabled)
         self.assertEqual(settings.allowed, ("launch", "tap_text", "type", "done", "fail"))
         self.assertEqual(settings.allowed_subjects, ("u-1",))
+        self.assertEqual(settings.payment_confirmation, "assistant_decides")
         self.assertTrue(settings.permits(SimpleNamespace(actor=SimpleNamespace(
             subject=SimpleNamespace(subject_id="u-1")))))
 
@@ -72,6 +75,11 @@ class PhoneConfigurationTests(unittest.TestCase):
             validate({**base, "allowed_actions": "launch,shell,done,fail"})
         with self.assertRaises(ConfigurationError):
             validate({**base, "unicode_input": "ime"})
+        with self.assertRaises(ConfigurationError):
+            self.owner.write(self.target, self.fields, changes={GROUP + ".payment_confirmation": "invalid"},
+                             reset=(), expected_revision=0, observed_at=NOW)
+        self.assertEqual(self.owner.read(self.target, self.fields).fields[GROUP + ".payment_confirmation"].value,
+                         "always")
 
     def test_reader_uses_the_role_target_and_returns_settings(self):
         fields = self.fields
@@ -94,17 +102,20 @@ class PhoneConfigurationTests(unittest.TestCase):
         root = tempfile.mkdtemp(prefix="phone-fallback-test-")
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         (Path(root) / "phone.json").write_text(json.dumps({
-            "enabled": True, "allowed": ["launch", "done", "fail"]}), encoding="utf-8")
+            "enabled": True, "serial": "legacy-device", "allowed": ["launch", "done", "fail"]}), encoding="utf-8")
 
         class FakeConfiguration:
-            def __init__(self, explicit):
+            def __init__(self, explicit, payment=None):
                 self.explicit = explicit
+                self.payment = payment
 
             def read(self, actor, *, target, group_id, observed_at):
                 values = {field.field_id: EffectiveValue(field.default, None, False, 0)
                           for field in fields}
                 if self.explicit:
                     values[GROUP + ".enabled"] = EffectiveValue(False, target, True, 1)
+                if self.payment:
+                    values[GROUP + ".payment_confirmation"] = EffectiveValue(self.payment, target, True, 1)
                 return Outcome.success(SimpleNamespace(fields=values))
 
         context = SimpleNamespace(actor=object(), role_binding=SimpleNamespace(role=ROLE),
@@ -113,6 +124,10 @@ class PhoneConfigurationTests(unittest.TestCase):
                         .read(context, NOW).enabled)
         self.assertFalse(PhoneSettingsReader(FakeConfiguration(True), fallback_root=root)
                          .read(context, NOW).enabled)
+        payment_only = PhoneSettingsReader(FakeConfiguration(False, "never"), fallback_root=root).read(context, NOW)
+        self.assertTrue(payment_only.enabled)
+        self.assertEqual(payment_only.serial, "legacy-device")
+        self.assertEqual(payment_only.payment_confirmation, "never")
 
     def test_verified_aliases_fill_missing_fields_without_resurrecting_a_reset(self):
         alias = replace(self.target, role=replace(ROLE, subject_id="旧人格"))
@@ -149,6 +164,9 @@ class PhoneJsonBootstrapTests(unittest.TestCase):
         settings = load_settings(root)
         self.assertTrue(settings.enabled)
         self.assertEqual(settings.allowed, ("launch", "done", "fail"))
+        self.assertEqual(settings.payment_confirmation, "always")
+        (Path(root) / "phone.json").write_text('{"payment_confirmation": "never"}', encoding="utf-8")
+        self.assertEqual(load_settings(root).payment_confirmation, "never")
 
 
 if __name__ == "__main__":

@@ -165,6 +165,19 @@ class AdbClientTests(unittest.TestCase):
         self.assertEqual(client.shell("wm", "size"), "Physical size: 1080x2400\n")
         self.assertEqual(client.serial, "SER123")
 
+    def test_status_bar_height_reads_only_the_phone_display_and_visible_inset(self):
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "dumpsys", "window", "displays")] = (
+            "  Display: mDisplayId=30\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,70] visible=true\n"
+            "  Display: mDisplayId=0\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,101] visible=true\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,210] visible=false\n"
+            "    InsetsSource type=TYPE_TOP_GESTURES frame=[0,0][1080,95] visible=true\n")
+        client = self.client(fake)
+        self.assertEqual(client.status_bar_height(1080, 2340), 101)
+        self.assertIsNone(client.status_bar_height(720, 1600))
+
     def test_multiple_devices_without_serial_are_refused(self):
         class TwoDevices(FakeAdb):
             def __call__(self, args, timeout):

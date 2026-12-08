@@ -36,7 +36,15 @@ KEY_EVENTS = frozenset({
     "TAB", "WAKEUP", "VOLUME_UP", "VOLUME_DOWN", "MUTE",
 })
 _DEVICES_HEADER = "List of devices attached"
+_WINDOW_DISPLAY = re.compile(r"^[ \t]*Display:[ \t]*mDisplayId=(\d+)\b[^\r\n]*", re.M)
+_WINDOW_FOCUS = re.compile(r"^[ \t]*mCurrentFocus=Window\{[^}\r\n]+?\s+([^ }\r\n]+)\}", re.M)
+_ACTIVITY_PACKAGE = re.compile(r"([A-Za-z0-9_.]+)/[A-Za-z0-9_.$]+")
 _BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+_STATUS_BAR_INSET = re.compile(
+    r"\b(?:mType|type)=(?:statusBars|ITYPE_STATUS_BAR|TYPE_STATUS_BAR|TYPE_TOP_BAR)\b"
+    r"[^\r\n{}]*?\b(?:mFrame|frame)=\[(\d+),\s*(\d+)\]\s*\[(\d+),\s*(\d+)\]"
+    r"[^\r\n{}]*?\b(?:mVisible|visible)=true\b"
+)
 
 
 class AdbError(RuntimeError):
@@ -69,6 +77,8 @@ class UiElement:
     enabled: bool
     bounds: tuple[int, int, int, int]
     index: int = 0
+    checked: bool = False
+    selected: bool = False
 
     @property
     def label(self) -> str:
@@ -203,6 +213,8 @@ def parse_ui_hierarchy(document: str) -> tuple[UiElement, ...]:
             clickable=node.attrib.get("clickable") == "true",
             enabled=node.attrib.get("enabled") != "false",
             bounds=bounds, index=len(elements),
+            checked=node.attrib.get("checked") == "true",
+            selected=node.attrib.get("selected") == "true",
         ))
     return tuple(elements)
 
@@ -326,6 +338,35 @@ class AdbClient:
             raise AdbError("adb_screen_unknown", "the device did not report its screen size")
         self._screen_size = (int(match.group(1)), int(match.group(2)))
         return self._screen_size
+
+    def status_bar_height(self, width: int, height: int) -> int | None:
+        """Read the visible status bar's top inset on the default Android display."""
+        try:
+            output = self.shell("dumpsys", "window", "displays", timeout=5)
+        except AdbError:
+            return None
+        displays = _WINDOW_DISPLAY.split(output)
+        default_display = next((body for number, body in zip(displays[1::2], displays[2::2])
+                                if number == "0"), "")
+        candidates = {
+            bottom for left, top, right, bottom in
+            (tuple(map(int, frame)) for frame in _STATUS_BAR_INSET.findall(default_display))
+            if (left, top, right) == (0, 0, width) and 0 < bottom <= height // 8
+        }
+        return candidates.pop() if len(candidates) == 1 else None
+
+    def foreground_package(self) -> str:
+        """Read the Android package whose window currently has input focus."""
+        focus = _WINDOW_FOCUS.search(self.shell("dumpsys", "window", "windows", timeout=5))
+        if focus is None:
+            displays = _WINDOW_DISPLAY.split(self.shell("dumpsys", "window", "displays", timeout=5))
+            default_display = next((body for number, body in zip(displays[1::2], displays[2::2])
+                                    if number == "0"), "")
+            focus = _WINDOW_FOCUS.search(default_display)
+        activity = _ACTIVITY_PACKAGE.fullmatch(focus[1]) if focus else None
+        if activity is None:
+            raise AdbError("adb_foreground_unknown", "the focused Android app could not be identified")
+        return activity[1]
 
     def screenshot(self) -> bytes:
         """Return one PNG original; never a path the caller can swap afterwards."""

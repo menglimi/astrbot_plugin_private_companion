@@ -224,7 +224,7 @@ PHONE_TASK_INSTRUCTION = (
     "只是问进度时沿用回执。工具返回 phone_busy 时只解释当前占用，避免同一轮重复登记或承诺继续重试。"
     "phone_revision_unavailable 表示当前私聊已没有待改任务。phone_checkout_in_progress 表示需要先核对原订单的付款结果。"
     "结账暂停后的「继续」「改一对一配送」「记得用红包」都是当前订单的接续请求，设置 resume_checkout=true，"
-    "保留原订单和最新要求。结账设置改动后需要新的订单截图，付款应按新回执单独回复「确认支付」。"
+    "保留原订单和最新要求。结账设置改动后会重新核对。若新回执请求确认，用户可单独回复「确认支付」。"
     "单独要求唤醒手机或解锁时，登记普通手机任务，shopping 和 resume_checkout 都设为 false。"
     "若工具返回 phone_checkout_unavailable，说明当前私聊没有可接续订单，按回执准确回应。"
     "收到「点击极速支付」等说法时，按现有结账和确认状态处理；需要新回执时先接续订单，只有后台回执能确认是否实际支付。"
@@ -234,7 +234,7 @@ PHONE_TASK_INSTRUCTION = (
 PHONE_TASK_SPEC = ToolSpec(
     "phone.task.start",
     "登记当前私聊交办的手机任务，由后台逐步执行。登记回执为 queued。"
-    "点餐、购买等任务须设置 shopping=true，付款前会在原私聊发送订单明细和截图。"
+    "点餐、购买等任务用 shopping=true，付款按角色的付款确认方式处理。用户要求先确认时写入 goal。"
     "变更本私聊正在执行的同一任务时设置 revise_current=true。"
     "仅从当前结账页接续时设置 resume_checkout=true。",
     encode({"type": "object", "properties": {

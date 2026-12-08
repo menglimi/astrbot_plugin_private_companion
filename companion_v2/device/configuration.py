@@ -29,9 +29,11 @@ from .adb import AdbClient, discover_adb
 GROUP = "device.phone"
 OWNER = "device.phone.settings"
 SETTINGS_FILE = "phone.json"
+PAYMENT_FIELD = GROUP + ".payment_confirmation"
 DEFAULT_MAX_STEPS = 4
 MAX_STEPS = 20
 UNICODE_INPUTS = ("off", "adbkeyboard")
+PAYMENT_CONFIRMATIONS = ("always", "assistant_decides", "never")
 DEFAULT_ALLOWED = "launch,tap_text,tap,swipe,type,key,wait_text,done,fail"
 
 DEFAULTS = {
@@ -42,12 +44,14 @@ DEFAULTS = {
     "max_steps": DEFAULT_MAX_STEPS,
     "unicode_input": "off",
     "ime_restore_seconds": 30,
+    "payment_confirmation": "always",
     "allowed_actions": DEFAULT_ALLOWED,
     "allowed_subjects": "",
 }
 LIMITS = {"max_steps": (1, MAX_STEPS), "ime_restore_seconds": (5, 120)}
 TEXT_LIMITS = {"adb_path": 4096, "serial": 256, "connect": 256,
-               "allowed_actions": 512, "allowed_subjects": 1024, "unicode_input": 16}
+               "allowed_actions": 512, "allowed_subjects": 1024, "unicode_input": 16,
+               "payment_confirmation": 24}
 
 
 def _actions(value: str) -> tuple[str, ...]:
@@ -81,6 +85,8 @@ def validate(values):
             raise ConfigurationError("device_phone_configuration_invalid", f"{name} must be a bounded string")
     if values["unicode_input"] not in UNICODE_INPUTS:
         raise ConfigurationError("device_phone_configuration_invalid", "unicode_input must be off or adbkeyboard")
+    if values["payment_confirmation"] not in PAYMENT_CONFIRMATIONS:
+        raise ConfigurationError("device_phone_configuration_invalid", "payment_confirmation is not declared")
     for name, (low, high) in LIMITS.items():
         value = values[name]
         if type(value) is not int or not low <= value <= high:
@@ -125,6 +131,7 @@ def settings_from_values(values) -> "PhoneSettings":
         allowed_subjects=_subjects(values["allowed_subjects"]),
         unicode_input=values["unicode_input"],
         ime_restore_seconds=values["ime_restore_seconds"],
+        payment_confirmation=values["payment_confirmation"],
     )
 
 
@@ -139,6 +146,7 @@ class PhoneSettings:
     allowed_subjects: tuple[str, ...] = ()
     unicode_input: str = "off"
     ime_restore_seconds: int = 30
+    payment_confirmation: str = "always"
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -161,6 +169,8 @@ class PhoneSettings:
             raise ValueError("phone settings unicode_input must be off or adbkeyboard")
         if type(self.ime_restore_seconds) is not int or not 5 <= self.ime_restore_seconds <= 120:
             raise ValueError("phone settings ime_restore_seconds must be between 5 and 120")
+        if type(self.payment_confirmation) is not str or self.payment_confirmation not in PAYMENT_CONFIRMATIONS:
+            raise ValueError("phone settings payment_confirmation must be declared")
 
     def permits(self, context) -> bool:
         if not self.allowed_subjects:
@@ -254,7 +264,8 @@ class PhoneSettingsReader:
     ``fallback_root`` keeps an installation that already has ``phone.json``
     working until the page saves the group once: a snapshot whose phone fields
     all come from defaults has no explicit source, so the bootstrap file wins.
-    After the first saved value the configuration is authoritative.
+    A standalone payment preference can override the file before the role
+    saves its phone connection and operation settings.
     """
 
     def __init__(self, configuration, *, fallback_root: str | Path | None = None):
@@ -282,9 +293,13 @@ class PhoneSettingsReader:
     def read_with_source(self, actor, target, at):
         snapshot = require(self.configuration.read(actor, target=target, group_id=GROUP, observed_at=at))
         if (self.fallback_root is not None and (self.fallback_root / SETTINGS_FILE).is_file()
-                and all(field.source is None for field in snapshot.fields.values())):
+                and all(field.source is None for key, field in snapshot.fields.items() if key != PAYMENT_FIELD)):
             try:
-                return load_settings(self.fallback_root), SETTINGS_FILE
+                legacy = load_settings(self.fallback_root)
+                payment = snapshot.fields[PAYMENT_FIELD]
+                if payment.source is not None:
+                    legacy = replace(legacy, payment_confirmation=payment.value)
+                return legacy, SETTINGS_FILE
             except ValueError:
                 pass
         values = {key.removeprefix(GROUP + "."): field.value for key, field in snapshot.fields.items()}
@@ -304,7 +319,7 @@ def load_settings(root: str | Path) -> PhoneSettings:
     if type(payload) is not dict:
         raise ValueError("phone.json must contain one object")
     allowed_keys = {"enabled", "adb", "serial", "connect", "max_steps", "allowed", "allowed_subjects",
-                    "unicode_input", "ime_restore_seconds"}
+                    "unicode_input", "ime_restore_seconds", "payment_confirmation"}
     unknown = set(payload) - allowed_keys
     if unknown:
         raise ValueError("phone.json contains unknown fields: " + ", ".join(sorted(unknown)))
@@ -324,9 +339,10 @@ def load_settings(root: str | Path) -> PhoneSettings:
         allowed_subjects=tuple(subjects),
         unicode_input=payload.get("unicode_input", "off"),
         ime_restore_seconds=payload.get("ime_restore_seconds", 30),
+        payment_confirmation=payload.get("payment_confirmation", "always"),
     )
 
 
-__all__ = ["DEFAULTS", "GROUP", "OWNER", "PhoneConfigurationOwner", "PhoneSettings",
+__all__ = ["DEFAULTS", "GROUP", "OWNER", "PAYMENT_CONFIRMATIONS", "PhoneConfigurationOwner", "PhoneSettings",
            "PhoneSettingsReader", "configuration_fields", "load_settings", "settings_from_values",
            "target_for", "validate"]

@@ -389,6 +389,8 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         service._settings_reader = Mock()
         service._settings_reader.read.return_value = settings
         client = Mock()
+        client.status_bar_height.return_value = 30
+        client.foreground_package.return_value = "test.takeout"
         service._client_factory = lambda settings: client
         screen = image_bytes("blue", size=(200, 400))
         node = UiElement(label, "", "test.takeout", "android.widget.Button", True, True, (80, 325, 180, 375), 1)
@@ -454,6 +456,57 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
     async def test_checkout_notice_and_single_approved_tap(self):
         await self.checkout(label="极速支付", quick_approval=True)
 
+    async def check_payment_strategy(self, policy, decisions):
+        app = (await self.start()).application
+        service, context, client, observation = self.phone_fixture(app)
+        service._settings_reader.read.return_value = PhoneSettings(
+            enabled=True, serial="test-device", payment_confirmation=policy)
+        client.foreground_package.return_value = "test.takeout"
+        decision = {"kind": "confirm_checkout", "merchant": "测试饮品店", "item": "红茶拿铁 × 1",
+                    "options": "中杯、少冰", "amount": "13.50", "address_hint": "测试小区",
+                    "button": {"kind": "tap_text", "text": "提交订单"}}
+        button = UiElement("提交订单", "", "test.takeout", "android.widget.Button", True, True,
+                           (80, 325, 180, 375))
+        checkout = replace(observation, elements=(button,))
+        paid = replace(observation, elements=(replace(button, text="支付成功"),))
+        for index, (confirmation, automatic) in enumerate(decisions, 1):
+            with self.subTest(policy=policy, confirmation=confirmation):
+                client.reset_mock()
+                payload = {**decision}
+                if confirmation is not None:
+                    payload["confirmation"] = confirmation
+
+                async def decide(envelope):
+                    return answered(json.dumps(payload, ensure_ascii=False))
+
+                self.model_behavior = decide
+                with patch.object(PhoneSession, "observe", side_effect=lambda _: paid if client.tap.called else checkout):
+                    task_id = service.create(context, f"测试点单第 {index} 笔", shopping=True)["task_id"]
+                    if automatic:
+                        await self.until(lambda: service._read(task_id).step >= 2)
+                        client.tap.assert_called_once_with(*button.center)
+                        history = service._read(task_id).history
+                        self.assertEqual(history[0]["code"], "phone_checkout_auto_approved")
+                        self.clock.advance(timedelta(seconds=10))
+                        app.notify()
+                        await self.until(lambda: service._read(task_id).state == "done")
+                        self.assertEqual(service.status(context, task_id)["code"], "phone_order_paid")
+                    else:
+                        await self.until(lambda: service._read(task_id).state == "awaiting_confirmation")
+                        client.tap.assert_not_called()
+                        self.assertIn("确认支付", service.status(context, task_id)["notice"])
+                        self.assertTrue(service.cancel(task_id))
+                self.clock.advance(timedelta(seconds=1))
+
+    async def test_always_waits_even_when_the_model_chooses_automatic(self):
+        await self.check_payment_strategy("always", [("automatic", False)])
+
+    async def test_assistant_decides_supports_both_choices(self):
+        await self.check_payment_strategy("assistant_decides", [("user", False), ("automatic", True)])
+
+    async def test_never_honors_a_per_order_request_for_confirmation(self):
+        await self.check_payment_strategy("never", [("user", False), (None, True)])
+
     async def meituan_checkout_with_cutlery(self, *, paid):
         app = (await self.start()).application
         context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
@@ -462,6 +515,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         service._settings_reader = Mock()
         service._settings_reader.read.return_value = PhoneSettings(enabled=True, serial="test-device")
         client = Mock()
+        client.foreground_package.return_value = "com.sankuai.meituan"
         service._client_factory = lambda settings: client
 
         def control(label, bounds, enabled=True):

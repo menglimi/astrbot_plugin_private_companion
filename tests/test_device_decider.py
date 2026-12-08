@@ -5,11 +5,14 @@ from __future__ import annotations
 from dataclasses import replace
 from io import BytesIO
 import unittest
+from unittest.mock import Mock
 
 from PIL import Image, ImageDraw
 
 from companion_v2.device.adb import AdbClient, UiElement
-from companion_v2.device.checkout import checkout_boundary, checkout_frame
+from companion_v2.device.checkout import (
+    CheckoutDecision, checkout_boundary, checkout_frame, checkout_matches, checkout_semantic_proof,
+)
 from companion_v2.device.decider import (
     DecisionError, ModelPhoneDecider, decision_prompt, parse_decision,
 )
@@ -62,6 +65,49 @@ class ParseDecisionTests(unittest.TestCase):
         self.assertEqual(checkout_frame(snapshot(), form=True), initial)
         ImageDraw.Draw(image).rectangle((5, 325, 60, 375), fill="red")
         self.assertNotEqual(checkout_frame(snapshot(), form=True), initial)
+
+    def test_checkout_recheck_uses_readable_details_and_crops_the_verified_status_bar(self):
+        package = "test.takeout"
+        fields = ("测试饮品店", "红茶拿铁 × 1", "中杯、少冰", "测试小区", "应付 ¥13.50", "提交订单")
+        nodes = tuple(UiElement(label, "", package, "android.widget.TextView", True, True,
+                                (10, 95 + index * 42, 100, 125 + index * 42))
+                      for index, label in enumerate(fields))
+        decision = CheckoutDecision(fields[0], fields[1], fields[2], "13.50", fields[3],
+                                    PhoneAction("tap_text", text=fields[5]))
+        position = nodes[-1].center
+        image = Image.new("RGB", (200, 400), "white")
+
+        def snapshot(elements=nodes):
+            buffer = BytesIO()
+            image.save(buffer, format="PNG")
+            data = buffer.getvalue()
+            return PhoneObservation(0, 200, 400, elements, "", len(data), data)
+
+        client = Mock()
+        client.status_bar_height.return_value = 40
+        client.foreground_package.return_value = package
+        frame = checkout_frame(snapshot(), form=True, status_bar_height=40)
+        proof = checkout_semantic_proof(snapshot(), decision, position, status_bar_height=40)
+        self.assertTrue(proof)
+        checkout = {"position": list(position), "frame": frame, "form_frame": True,
+                    "status_bar_height": 40, "payment_package": package}
+        semantic = {**checkout, "semantic_proof": proof}
+
+        ImageDraw.Draw(image).rectangle((10, 15, 150, 39), fill="yellow")
+        self.assertTrue(checkout_matches(snapshot(), client, checkout, decision))
+        ImageDraw.Draw(image).rectangle((110, 70, 150, 80), fill="yellow")
+        self.assertFalse(checkout_matches(snapshot(), client, checkout, decision))
+        self.assertTrue(checkout_matches(snapshot(), client, semantic, decision))
+        for index, changes in (
+            (0, {"text": "其他商家"}), (1, {"text": "红茶拿铁 × 2"}), (2, {"selected": True}),
+            (3, {"text": "其他地址"}), (4, {"text": "应付 ¥113.50"}), (5, {"enabled": False}),
+        ):
+            with self.subTest(changes=changes):
+                changed = list(nodes)
+                changed[index] = replace(changed[index], **changes)
+                self.assertFalse(checkout_matches(snapshot(tuple(changed)), client, semantic, decision))
+        client.foreground_package.return_value = "test.some_other_app"
+        self.assertFalse(checkout_matches(snapshot(), client, semantic, decision))
 
 
 class PromptTests(unittest.TestCase):
