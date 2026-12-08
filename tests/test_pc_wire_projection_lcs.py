@@ -617,6 +617,117 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         for later_len in payload_lens[1:]:
             self.assertLess(later_len, payload_lens[0] * 0.65)
 
+    def test_list_diff_awake_minutes_bucketing_extension_context_and_activity_pruning(self):
+        from astrbot_host.core_reply_zone_c_delta import (
+            ZoneCStateFingerprintTracker,
+            canonical_fingerprint,
+            prune_expired_zone_c_noise,
+        )
+
+        # 1. awake_minutes 15-minute bucketing prevents 1-minute drift (1478 -> 1479).
+        s1 = {"values": {"awake_minutes": 1478, "energy": 80, "detail": "很长的状态说明" * 20}}
+        s2 = {"values": {"awake_minutes": 1479, "energy": 80, "detail": "很长的状态说明" * 20}}
+        s3 = {"values": {"awake_minutes": 1490, "energy": 80, "detail": "很长的状态说明" * 20}}
+        self.assertEqual(canonical_fingerprint(s1), canonical_fingerprint(s2))
+        self.assertNotEqual(canonical_fingerprint(s1), canonical_fingerprint(s3))
+
+        # 2. Recursive list diff on materials emits compact _list_delta instead of full 2KB dump.
+        sec_base = {
+            "title": "角色当前状态",
+            "materials": [
+                {
+                    "kind": "role_state",
+                    "content": {
+                        "mood": "平静",
+                        "energy": 80,
+                        "simulation": {"sleep_execution": {"awake_minutes": 1478}},
+                        "long_description": "维也纳冬日午后在琴房慢练肖邦夜曲，窗外微凉。" * 15,
+                    },
+                }
+            ],
+        }
+        sec_changed = {
+            "title": "角色当前状态",
+            "materials": [
+                {
+                    "kind": "role_state",
+                    "content": {
+                        "mood": "平静",
+                        "energy": 76,
+                        "simulation": {"sleep_execution": {"awake_minutes": 1479}},
+                        "long_description": "维也纳冬日午后在琴房慢练肖邦夜曲，窗外微凉。" * 15,
+                    },
+                }
+            ],
+        }
+        delta, is_smaller = compute_json_delta(sec_base, sec_changed)
+        self.assertTrue(is_smaller)
+        self.assertIn("materials", delta)
+        self.assertIn("_list_delta", delta["materials"])
+        self.assertEqual(delta["materials"]["_list_delta"][0]["changes"]["content"]["energy"], 76)
+        self.assertNotIn("awake_minutes", str(delta))
+
+        # 3. extension_context & group slow sections delta-tracked; expired completed activities + empty shells pruned.
+        now = datetime(2026, 12, 8, 6, 0, tzinfo=timezone.utc)
+        tracker = ZoneCStateFingerprintTracker()
+        base_details = {
+            "conversation": {"current_local_time": {"iso": "2026-12-08T14:00:00+08:00"}},
+            "extension_context": {"summary": "在公寓琴房练琴" * 10, "room": "琴房"},
+            "companion_background": {
+                "sections": [
+                    {
+                        "title": "角色当前状态",
+                        "materials": [
+                            {
+                                "kind": "role_state",
+                                "content": {
+                                    "energy": 80,
+                                    "daily_outfit": {},
+                                    "weather_alerts": [],
+                                    "activities": [
+                                        {"id": "a1", "status": "completed", "end_at": "2026-12-08T01:00:00Z", "title": "早餐"},
+                                        {"id": "a2", "status": "completed", "end_at": "2026-12-08T03:00:00Z", "title": "午休"},
+                                        {"id": "a3", "status": "completed", "end_at": "2026-12-08T04:00:00Z", "title": "散步"},
+                                        {"id": "a4", "status": "active", "end_at": "2026-12-08T07:00:00Z", "title": "练琴"},
+                                    ],
+                                    "long_note": "今天精力还不错。" * 25,
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "title": "群公共记忆",
+                        "materials": [{"kind": "group_mem", "content": {"summary": "群友约定周末一起看演出" * 15}}],
+                    },
+                ]
+            },
+        }
+        pruned = prune_expired_zone_c_noise(base_details, now=now)
+        role_content = pruned["companion_background"]["sections"][0]["materials"][0]["content"]
+        self.assertEqual(len(role_content["activities"]), 2)
+        self.assertEqual(role_content["completed_activities_omitted"], 2)
+        self.assertNotIn("daily_outfit", role_content)
+        self.assertNotIn("weather_alerts", role_content)
+
+        out1, m1 = tracker.slim_details(
+            base_details, window_key="win-delta-ext", conversation_cid="cid-1", turn_ref="t1", host_history_len=2, now=now,
+        )
+        self.assertEqual(m1["mode"], "keyframe")
+        self.assertEqual(len(out1["companion_background"]["sections"][0]["materials"][0]["content"]["activities"]), 2)
+
+        # Turn 2: energy changes 80 -> 75, extension_context & 群公共记忆 unchanged -> delta_since triggers!
+        turn2_details = json.loads(json.dumps(base_details))
+        turn2_details["companion_background"]["sections"][0]["materials"][0]["content"]["energy"] = 75
+        out2, m2 = tracker.slim_details(
+            turn2_details, window_key="win-delta-ext", conversation_cid="cid-1", turn_ref="t2", host_history_len=4,
+            now=now + timedelta(minutes=2),
+        )
+        self.assertEqual(m2["mode"], "delta")
+        self.assertIn("extension_context", out2.get("state_unchanged", {}).get("refs", {}))
+        self.assertIn("群公共记忆", out2.get("state_unchanged", {}).get("refs", {}))
+        self.assertEqual(out2["companion_background"]["sections"][0]["delta_since"], "14:00")
+        self.assertGreater(m2["saved_chars"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

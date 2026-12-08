@@ -49,7 +49,18 @@ DELTA_ELIGIBLE_BACKGROUND_TITLES: frozenset[str] = frozenset({
     "窗口在场",
     "相处背景",
     "表达习惯参考",
+    "群公共记忆",
+    "群聊参与参考",
+    "群成员与近期互动",
+    "当前相识资料",
 })
+
+# Slow-changing top-level fields in Zone C details.
+_DELTA_ELIGIBLE_TOP_FIELDS: tuple[str, ...] = (
+    "expression_guidance",
+    "world_location",
+    "extension_context",
+)
 
 # Volatile envelope timestamp keys ignored during semantic equality fingerprinting.
 _VOLATILE_FINGERPRINT_KEYS: frozenset[str] = frozenset({
@@ -62,19 +73,50 @@ _VOLATILE_FINGERPRINT_KEYS: frozenset[str] = frozenset({
     "snapshot_at",
 })
 
+# Monotonically ticking minute counters bucketed to 15-minute intervals so
+# 1-minute increments (e.g. awake_minutes 1478 -> 1479) do not invalidate fingerprints.
+_MINUTE_BUCKET_KEYS: frozenset[str] = frozenset({
+    "awake_minutes",
+    "slept_minutes",
+    "sleep_elapsed_minutes",
+})
+_MINUTE_BUCKET_SIZE = 15
+
 _DEFAULT_MAX_WINDOWS = 256
 _DEFAULT_MAX_DELTA_STREAK = 6
 _DEFAULT_MAX_DELTA_AGE_SECONDS = 1800.0
 _DELTA_SAVINGS_RATIO_THRESHOLD = 0.72
+_COMPLETED_ACTIVITY_STATUSES: frozenset[str] = frozenset({
+    "completed", "done", "ended", "finished", "past", "skipped", "cancelled",
+})
+_PRUNABLE_EMPTY_SHELL_KEYS: frozenset[str] = frozenset({
+    "activities",
+    "daily_outfit",
+    "weather_alerts",
+    "reminders",
+    "inspirations",
+    "active_life_lease",
+})
+
+
+def _bucket_minute_counter(value: Any) -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return value
+    return (int(value) // _MINUTE_BUCKET_SIZE) * _MINUTE_BUCKET_SIZE
 
 
 def _strip_volatile_for_fingerprint(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {
-            str(k): _strip_volatile_for_fingerprint(v)
-            for k, v in value.items()
-            if str(k) not in _VOLATILE_FINGERPRINT_KEYS
-        }
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str in _VOLATILE_FINGERPRINT_KEYS:
+                continue
+            if key_str in _MINUTE_BUCKET_KEYS:
+                out[key_str] = _bucket_minute_counter(v)
+            else:
+                out[key_str] = _strip_volatile_for_fingerprint(v)
+        return out
     if isinstance(value, list):
         return [_strip_volatile_for_fingerprint(item) for item in value]
     if isinstance(value, tuple):
@@ -102,6 +144,7 @@ def canonical_fingerprint(value: Any) -> str:
 _LIVE_ANCHOR_SECTIONS: frozenset[str] = frozenset({
     "角色当前状态",
     "world_location",
+    "extension_context",
 })
 
 
@@ -149,8 +192,104 @@ def _extract_compact_facts(value: Any, *, max_items: int = 4, max_val_chars: int
     return facts
 
 
+def _parse_iso_dt_safe(raw: Any) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _prune_role_state_content(content: Mapping[str, Any], *, now: datetime) -> dict[str, Any]:
+    """Prune expired completed activities and empty optional shells from a role_state payload."""
+    out = dict(content)
+    activities = out.get("activities")
+    if isinstance(activities, list) and activities:
+        kept_active: list[Any] = []
+        completed_items: list[tuple[str, Any]] = []
+        for item in activities:
+            if not isinstance(item, Mapping):
+                kept_active.append(item)
+                continue
+            status = str(item.get("status") or item.get("state") or "").strip().casefold()
+            end_raw = item.get("end_at") or item.get("ended_at") or item.get("end")
+            end_dt = _parse_iso_dt_safe(end_raw)
+            is_expired = (
+                status in _COMPLETED_ACTIVITY_STATUSES
+                or (end_dt is not None and end_dt <= now)
+            )
+            if is_expired:
+                completed_items.append((str(end_raw or ""), item))
+            else:
+                kept_active.append(item)
+        if len(completed_items) > 1:
+            completed_items.sort(key=lambda pair: pair[0])
+            kept_active.append(completed_items[-1][1])
+            out["activities"] = kept_active
+            out["completed_activities_omitted"] = len(completed_items) - 1
+    for shell_key in _PRUNABLE_EMPTY_SHELL_KEYS:
+        val = out.get(shell_key)
+        if val is None or val == {} or val == []:
+            out.pop(shell_key, None)
+    return out
+
+
+def prune_expired_zone_c_noise(details: Mapping[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """Return a copy of *details* with expired completed activities and empty shells pruned."""
+    if not isinstance(details, Mapping):
+        return details  # type: ignore[return-value]
+    bg = details.get("companion_background")
+    if not isinstance(bg, Mapping) or not isinstance(bg.get("sections"), list):
+        return dict(details)
+    ref_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    changed = False
+    new_sections: list[Any] = []
+    for section in bg["sections"]:
+        if (
+            isinstance(section, Mapping)
+            and section.get("title") in ("角色当前状态", "角色生活")
+            and isinstance(section.get("materials"), list)
+        ):
+            new_mats: list[Any] = []
+            sec_changed = False
+            for mat in section["materials"]:
+                if isinstance(mat, Mapping) and isinstance(mat.get("content"), Mapping):
+                    pruned_content = _prune_role_state_content(mat["content"], now=ref_now)
+                    if pruned_content != mat["content"]:
+                        new_mats.append(dict(mat, content=pruned_content))
+                        sec_changed = True
+                        continue
+                new_mats.append(mat)
+            if sec_changed:
+                new_sections.append(dict(section, materials=new_mats))
+                changed = True
+                continue
+        new_sections.append(section)
+    if not changed:
+        return dict(details)
+    out = dict(details)
+    out["companion_background"] = dict(bg, sections=new_sections)
+    return out
+
+
+def _list_item_identity(item: Any) -> str | None:
+    if not isinstance(item, Mapping):
+        return None
+    for key in ("id", "ref", "provider_id", "kind", "title"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return f"{key}:{val.strip()}"
+    return None
+
+
 def compute_json_delta(baseline: Any, current: Any) -> tuple[Any, bool]:
-    """Compute a recursive lossless diff between *baseline* and *current*.
+    """Compute a recursive lossless diff (including lists of dicts) between *baseline* and *current*.
 
     Returns ``(delta, is_smaller)`` where ``is_smaller`` is ``True`` only when
     encoding the delta is materially smaller than emitting *current* in full.
@@ -158,21 +297,88 @@ def compute_json_delta(baseline: Any, current: Any) -> tuple[Any, bool]:
     if not isinstance(baseline, Mapping) or not isinstance(current, Mapping):
         return current, False
 
+    def _diff_sequence(old_seq: list[Any], new_seq: list[Any]) -> Any:
+        if not new_seq:
+            return new_seq
+        if len(old_seq) == len(new_seq):
+            item_deltas: list[dict[str, Any]] = []
+            for idx, (old_item, new_item) in enumerate(zip(old_seq, new_seq)):
+                if canonical_fingerprint(old_item) == canonical_fingerprint(new_item):
+                    continue
+                if isinstance(old_item, Mapping) and isinstance(new_item, Mapping):
+                    nested = _diff_mapping(old_item, new_item)
+                    if nested:
+                        entry: dict[str, Any] = {"_idx": idx, "changes": nested}
+                        ident = _list_item_identity(new_item)
+                        if ident:
+                            entry["_id"] = ident
+                        item_deltas.append(entry)
+                elif isinstance(old_item, list) and isinstance(new_item, list):
+                    nested_list = _diff_sequence(old_item, new_item)
+                    item_deltas.append({"_idx": idx, "changes": nested_list})
+                else:
+                    item_deltas.append({"_idx": idx, "_replace": new_item})
+            if not item_deltas:
+                return None
+            candidate = {"_list_delta": item_deltas, "_len": len(new_seq)}
+            if len(canonical_json(candidate)) < len(canonical_json(new_seq)):
+                return candidate
+            return new_seq
+        # Different lengths: attempt keyed matching when every item has a unique identity.
+        old_ids = [_list_item_identity(item) for item in old_seq]
+        new_ids = [_list_item_identity(item) for item in new_seq]
+        if (
+            all(old_ids)
+            and all(new_ids)
+            and len(set(old_ids)) == len(old_ids)
+            and len(set(new_ids)) == len(new_ids)
+        ):
+            old_map = dict(zip(old_ids, old_seq))
+            keyed_deltas: list[dict[str, Any]] = []
+            for idx, (ident, new_item) in enumerate(zip(new_ids, new_seq)):
+                old_item = old_map.get(ident)
+                if old_item is None:
+                    keyed_deltas.append({"_idx": idx, "_id": ident, "_added": new_item})
+                elif canonical_fingerprint(old_item) != canonical_fingerprint(new_item):
+                    if isinstance(old_item, Mapping) and isinstance(new_item, Mapping):
+                        nested = _diff_mapping(old_item, new_item)
+                        if nested:
+                            keyed_deltas.append({"_idx": idx, "_id": ident, "changes": nested})
+                    else:
+                        keyed_deltas.append({"_idx": idx, "_id": ident, "_replace": new_item})
+            removed_ids = [ident for ident in old_ids if ident not in set(new_ids)]
+            candidate = {"_list_delta": keyed_deltas, "_len": len(new_seq)}
+            if removed_ids:
+                candidate["_removed_ids"] = removed_ids
+            if len(canonical_json(candidate)) < len(canonical_json(new_seq)):
+                return candidate
+        return new_seq
+
     def _diff_mapping(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
         changes: dict[str, Any] = {}
         for key, new_val in new.items():
-            if str(key) in _VOLATILE_FINGERPRINT_KEYS:
+            key_str = str(key)
+            if key_str in _VOLATILE_FINGERPRINT_KEYS:
                 continue
             if key not in old:
                 changes[key] = new_val
                 continue
             old_val = old[key]
+            if key_str in _MINUTE_BUCKET_KEYS:
+                if _bucket_minute_counter(old_val) == _bucket_minute_counter(new_val):
+                    continue
+                changes[key] = new_val
+                continue
             if canonical_fingerprint(old_val) == canonical_fingerprint(new_val):
                 continue
             if isinstance(old_val, Mapping) and isinstance(new_val, Mapping):
                 nested = _diff_mapping(old_val, new_val)
                 if nested:
                     changes[key] = nested
+            elif isinstance(old_val, list) and isinstance(new_val, list):
+                seq_delta = _diff_sequence(old_val, new_val)
+                if seq_delta is not None:
+                    changes[key] = seq_delta
             else:
                 changes[key] = new_val
         removed = [
@@ -272,7 +478,7 @@ class ZoneCStateFingerprintTracker:
                 bg_sections[title] = (fp, sec_dict, facts)
 
         top_fields: dict[str, tuple[str, Any, dict[str, Any]]] = {}
-        for key in ("expression_guidance", "world_location"):
+        for key in _DELTA_ELIGIBLE_TOP_FIELDS:
             if key in details and details[key]:
                 val = details[key]
                 top_fields[key] = (
@@ -311,6 +517,7 @@ class ZoneCStateFingerprintTracker:
             return details, {"mode": "bypass", "saved_chars": 0}
 
         current_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        details = prune_expired_zone_c_noise(details, now=current_now)
         hhmm, local_day = self._local_hhmm_and_day(details, current_now)
         bg_now, top_now = self._extract_slow_snapshot(details)
         if not bg_now and not top_now:
@@ -422,8 +629,8 @@ class ZoneCStateFingerprintTracker:
             else:
                 slimmed.pop("companion_background", None)
 
-        # Top-level slow keys: expression_guidance, world_location
-        for key in ("expression_guidance", "world_location"):
+        # Top-level slow keys: expression_guidance, world_location, extension_context
+        for key in _DELTA_ELIGIBLE_TOP_FIELDS:
             if key in top_now and key in base_top:
                 cur_fp, cur_val, _ = top_now[key]
                 base_fp, base_val, base_facts = base_top[key]
