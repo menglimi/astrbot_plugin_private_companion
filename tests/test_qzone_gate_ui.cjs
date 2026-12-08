@@ -100,6 +100,25 @@ test("QZone config spec exposes 空间动态与评论智能门控 with 3 exact m
   assert.ok(switches && switches.fields.includes("qzone_gate_engine"));
 });
 
+test("the QQ Zone and image panels place existing backend settings in their editable sections", () => {
+  const { win } = loadEditorsAndSearch();
+  const spec = win.CompanionConfigEditors.spec;
+  const life = spec.qzone.sections.find(section => section.id === "life");
+  for (const field of ["life_publish_style_preset", "life_publish_length_rhythm",
+    "life_publish_allow_photo_only", "life_publish_respect_sleep"]) {
+    assert.ok(life.fields.includes(field));
+    assert.ok(spec.qzone.labels[field]);
+  }
+  assert.deepEqual(Object.keys(spec.qzone.choices.life_publish_style_preset), ["natural_feed", "minimal_photo", "classic_diary"]);
+  assert.deepEqual(Object.keys(spec.qzone.choices.life_publish_length_rhythm), ["varied", "short", "medium", "long"]);
+
+  const image = spec["image.output"];
+  const triggers = image.sections.find(section => section.id === "triggers");
+  assert.ok(triggers.fields.includes("image_delivery_mode"));
+  assert.ok(triggers.fields.includes("inspect_generated_image"));
+  assert.deepEqual(Object.keys(image.choices.image_delivery_mode), ["auto_send", "model_review"]);
+});
+
 test("Global search indexes 空间动态与评论智能门控 and routes to #qzoneConfigWorkspace", () => {
   const { ctx } = loadEditorsAndSearch();
   for (const query of ["空间动态与评论智能门控", "空间门控", "防小作文", "评论分流", "qzone_gate_engine"]) {
