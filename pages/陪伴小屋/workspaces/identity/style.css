@@ -565,6 +565,16 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 .member-block-mark, .member-section-mark, .member-view-mark { flex: none; width: 8px; height: 8px; margin-right: 18px; border-radius: 999px; background: var(--coral); box-shadow: 9px 0 0 color-mix(in srgb, var(--gold) 78%, var(--surface)), 18px 0 0 color-mix(in srgb, var(--teal) 70%, var(--surface)); }
 .member-block-body { display: grid; gap: 14px; padding: 16px; }
 .member-block-note { margin: 0; color: var(--quiet); font-size: 11.5px; line-height: 1.6; }
+.member-core-sync-note {
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--teal) 26%, var(--line));
+  border-radius: var(--r-sm, 8px);
+  background: var(--teal-soft);
+  color: var(--teal);
+  font-size: var(--fs-tiny, 13px);
+  line-height: 1.55;
+}
 /* 概览条：每个分区顶部的「标题 + 说明 / 三格关键指标」 */
 .member-view-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, .8fr); gap: 18px; align-items: center; border: 1px solid var(--line-strong); border-radius: 12px; padding: 15px 17px; background: var(--surface); box-shadow: var(--shadow); }
 .member-view-heading { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 12px; align-items: start; min-width: 0; }

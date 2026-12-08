@@ -7,8 +7,11 @@ window.CompanionStateMaintenance = (() => {
   const modes={basic:"基础三阶段",six_phase:"六阶段"};
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
   const stateInjectionModes={full:"完整状态（含数值与时间线 · 默认）",feeling_only:"仅带当前感受（省略数值与数值说明）"};
+  const stateProjectionStyles={structured:"结构化字段（经典）",embodied_prose:"第一人称体感短语（推荐）"};
+  const presencePriorities={custom_first:"自定义短状态优先（推荐）",online_first:"在线状态优先"};
   const replyCycleHintModes={default:"保留默认（角色阶段偏好 + 内置阶段建议）",phase_preference:"仅用角色阶段偏好（省略内置阶段建议）",off:"关闭额外阶段建议（仅保留当前感受）"};
-  const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
+  const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）· 推荐",full_day:"充实全天（6–10 项）"};
+  const COMMON_TIMEZONES=["Asia/Shanghai","Asia/Tokyo","Asia/Hong_Kong","Asia/Taipei","Asia/Singapore","Europe/London","America/New_York","America/Los_Angeles","UTC"];
   const backgroundGateEngines={auto_jev:"自动优先 Laya JEV",llm:"轻量 LLM 辅助",rules_only:"仅本地规则"};
   const initialization={natural:"自然定位",unknown:"暂不定位",first_day:"从第 1 天开始"};
   const applicability={applicable:"指定当前周期日",not_applicable:"该角色不适用",unknown:"保持尚未确定",auto:"交回角色判断"};
@@ -39,6 +42,8 @@ window.CompanionStateMaintenance = (() => {
       help:"控制普通私聊读取角色状态的方式：完整状态含数值与时间线；仅带当前感受只注入清醒/休息状态、主观心情、体感与有效症状，自动省略情绪与睡眠数值及说明，不影响阅读记录与日记。"},
     proactive_state_injection_mode:{label:"主动联系状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制主动联系读取角色状态的方式：仅带当前感受自动省略精力、四轴情绪数值与睡眠压力数值，后台状态维护仍使用完整数值。"},
+    state_projection_style:{label:"状态融入对话的方式",type:"select",choices:stateProjectionStyles,
+      help:"「结构化字段」沿用经典属性表；「第一人称体感短语」把状态压成 1–2 句自然内心体感，告别播报数值的机械味。"},
     calendar_enabled:{label:"启用角色日程",type:"boolean"},
     home_show_energy:{label:"能量",type:"boolean"},
     home_show_health:{label:"健康",type:"boolean"},
@@ -59,7 +64,7 @@ window.CompanionStateMaintenance = (() => {
     planning_enabled:{label:"启用自动规划",type:"boolean"},
     planning_density:{label:"日程密度",type:"select",choices:planningDensities,help:"控制每日自动规划的充实程度（简约留白 / 均衡日常 / 充实全天）。"},
     planning_outfit_prompt_enabled:{label:"当日规划生成穿搭提示词",type:"boolean"},
-    planning_timezone:{label:"规划时区",type:"text"},
+    planning_timezone:{label:"角色统一时区",type:"text"},
     planning_horizon_days:{label:"长期规划范围（天）",type:"number",max:366},
     planning_refine_minutes:{label:"提前细化时间（分钟）",type:"number",max:1440},
     planning_max_items:{label:"每次最多安排（项）",type:"number",max:32},
@@ -107,6 +112,8 @@ window.CompanionStateMaintenance = (() => {
     typing_enabled:{label:"启用正在输入提示",type:"boolean"},
     typing_refresh_seconds:{label:"输入提示刷新间隔（秒）",type:"number",min:1,max:10},
     presence_enabled:{label:"启用 QQ 自定义短状态",type:"boolean"},
+    online_status_enabled:{label:"启用 QQ 在线状态",type:"boolean"},
+    presence_priority:{label:"展示优先策略",type:"select",choices:presencePriorities},
     ...Object.fromEntries(Object.entries(phases).map(([key,label])=>["cycle_"+key+"_days",{label:label+"天数",type:"number",max:30}])),
     /* 六阶段的能量、氛围词与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
        氛围词上限 80 字，提示词上限 512 字，三者均在「生理期参数 → 阶段表达」视图中渲染。*/
@@ -120,7 +127,7 @@ window.CompanionStateMaintenance = (() => {
      前六项是开关与模式，接着六项是阶段天数。新字段一律追加在第十二位之后，
      否则「阶段时长」那一块会串到别的字段上。 */
   const groups={home:["enabled","maintenance_grant_scope","background_gate_engine","maintenance_minutes",
-      "reply_state_injection_mode","proactive_state_injection_mode",
+      "reply_state_injection_mode","proactive_state_injection_mode","state_projection_style",
       "maintenance_dialogue_lookback_days","maintenance_dialogue_limit","maintenance_dialogue_max_chars",
       ...Object.keys(homeFeatures).flatMap(name=>[
       name+"_enabled","home_show_"+name,...(homeFeatures[name].special?["home_only_special_"+name]:[])])],
@@ -393,6 +400,8 @@ window.CompanionStateMaintenance = (() => {
       const field=definitions[name];let value=values[name];
       if(name==="maintenance_grant_scope"&&value===undefined)value="role";
       if((name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&value===undefined)value="full";
+      if(name==="state_projection_style"&&(value===undefined||value===""))value="structured";
+      if(name==="presence_priority"&&(value===undefined||value===""))value="custom_first";
       if(name==="reply_cycle_hint_mode"&&value===undefined)value="default";
       if(name==="background_gate_engine"&&(value===undefined||value===""))value="auto_jev";
       if(name==="planning_density"&&value===undefined)value="sparse";
@@ -464,6 +473,8 @@ window.CompanionStateMaintenance = (() => {
     const rawVal=values[name];
     const value=name==="planning_density"&&(rawVal===undefined||rawVal==="")?"sparse"
       :(name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&(rawVal===undefined||rawVal==="")?"full"
+      :name==="state_projection_style"&&(rawVal===undefined||rawVal==="")?"structured"
+      :name==="presence_priority"&&(rawVal===undefined||rawVal==="")?"custom_first"
       :name==="reply_cycle_hint_mode"&&(rawVal===undefined||rawVal==="")?"default"
       :name==="background_gate_engine"&&(rawVal===undefined||rawVal==="")?"auto_jev"
       :name==="maintenance_dialogue_lookback_days"&&rawVal===undefined?3
@@ -570,8 +581,17 @@ window.CompanionStateMaintenance = (() => {
   }
   function form(draft,e) {
     const values=draft.values;
-    if(draft.kind==="settings")return configGroup(1,"展示开关","关闭后不再请求对应展示；授权未通过时不会发送。",
-      ["typing_enabled","presence_enabled","typing_refresh_seconds"].map(name=>configField(name,values,e,{tile:name==="typing_refresh_seconds",help:name==="typing_refresh_seconds"?"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。":""})).join(""));
+    if(draft.kind==="settings"){
+      const hasWindowTyping=Object.hasOwn(values,"typing_enabled");
+      const rows=[];
+      if(hasWindowTyping)rows.push(configField("typing_enabled",values,e,{help:"仅对当前私聊窗口生效；从收到消息并通过身份校验开始，持续到最后一条分段发送结束。"}));
+      rows.push(
+        configField("presence_enabled",values,e,{help:"按角色保存；把角色的公开短文案显示为 QQ 自定义短状态。"}),
+        configField("online_status_enabled",values,e,{help:"按角色保存；按角色模拟状态同步 QQ 在线／隐身（不自动切换离开或忙碌）。"}),
+        `<div class="state-config-grid">${configField("presence_priority",values,e,{tile:true,help:"与自定义短状态共用同一路展示，同一时刻只报一种；日程写了公开文案时以日程为准，其余时段按此策略生效。"})}${hasWindowTyping?configField("typing_refresh_seconds",values,e,{tile:true,help:"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。"}):""}</div>`,
+      );
+      return configGroup(1,"展示开关","关闭后不再请求对应展示；授权未通过时不会发送。",rows.join(""));
+    }
     if(draft.kind==="home") {
       return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含后台状态与日记预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
         +configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
@@ -580,7 +600,7 @@ window.CompanionStateMaintenance = (() => {
         +configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则仅走 0ms 本地过滤。"})
         +configField("maintenance_minutes",values,e,{title:"更新间隔（分钟）",help:"1–1440 分钟；保存后用于后续维护安排。"}))
         +configGroup(2,"前台状态注入模式","后台状态维护仍始终保留完整数值与时间线；这里分别控制普通私聊与主动联系带入提示词的方式，阅读记录与日记由生活设置独立控制。",
-          `<div class="state-config-grid">${configField("reply_state_injection_mode",values,e,{tile:true,help:"普通私聊：仅带当前感受会省略四轴情绪、睡眠压力与周期时间线数值及对应说明。"})}${configField("proactive_state_injection_mode",values,e,{tile:true,help:"主动联系：仅带当前感受会省略精力、情绪四轴与睡眠压力数值，只保留主观感受。"})}</div>`)
+          `<div class="state-config-grid">${configField("reply_state_injection_mode",values,e,{tile:true,help:"普通私聊：仅带当前感受会省略四轴情绪、睡眠压力与周期时间线数值及对应说明。"})}${configField("proactive_state_injection_mode",values,e,{tile:true,help:"主动联系：仅带当前感受会省略精力、情绪四轴与睡眠压力数值，只保留主观感受。"})}${configField("state_projection_style",values,e,{tile:true,help:"第一人称体感短语将状态压成自然内心体感，经典结构化字段保留完整属性表。"})}</div>`)
         +configGroup(3,"状态模拟与首页展示","状态模拟开关控制后台是否更新这一项；首页展示只控制小屋首页是否显示，状态详情仍可查看。睡眠状态模拟与按角色作息自动入睡是两个独立开关。",
           `<div class="state-home-display-summary"><span data-state-home-count>${Object.keys(homeFeatures).filter(name=>values[name+"_enabled"]&&values["home_show_"+name]).length} 项允许展示</span><small>特殊状态依据已有记录判断</small></div><div class="state-home-feature-list">${Object.entries(homeFeatures).map(([name,spec])=>{
             const special="home_only_special_"+name,id="state-config-"+special;
@@ -594,7 +614,11 @@ window.CompanionStateMaintenance = (() => {
       +configGroup(2,"状态表达预算","限制状态感受注入的维度数与字符上限；设为 0 表示跟随上方表达强度档位默认，超过安全上限会自动收敛。",
         `<div class="state-config-grid">${configField("humanized_state_max_facets",values,e,{tile:true,help:(()=>{const c=Number(values.humanized_state_max_facets??0);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:0,8));return eff===0?`你的设置 0 项 · 安全上限 8 项 · 实际生效：跟随强度档位默认`:`你的设置 ${c} 项 · 安全上限 8 项 · 实际生效 ${eff} 项`;})()})}${configField("humanized_state_max_chars",values,e,{tile:true,help:(()=>{const c=Number(values.humanized_state_max_chars??0);const eff=Math.max(0,Math.min(Number.isFinite(c)?c:0,1200));return eff===0?`你的设置 0 字 · 安全上限 1200 字 · 实际生效：跟随强度档位默认`:`你的设置 ${c} 字 · 安全上限 1200 字 · 实际生效 ${eff} 字`;})()})}</div>`)
       +configGroup(3,"精力模拟引导","引导精力的模拟倾向，不直接设定数值；留空使用默认表现，最多 512 字。",configField("energy_expression_prompt",values,e));
-    if(draft.kind==="datetime")return configGroup(1,"角色当地时间","小屋时钟、今日安排与日程规划共用这个时区。",configField("planning_timezone",values,e,{title:"小屋与日程时区",tile:true,help:"使用 IANA 时区名称，例如 Asia/Shanghai 或 Asia/Tokyo。"}));
+    if(draft.kind==="datetime"){
+      const tzList=`<datalist id="state-timezone-presets">${COMMON_TIMEZONES.map(tz=>`<option value="${tz}"></option>`).join("")}</datalist>`;
+      const tzField=configField("planning_timezone",values,e,{title:"角色统一时区",tile:true,help:"小屋时钟、今日安排、日程规划与生活作息默认共用此时区（IANA 时区名称，例如 Asia/Shanghai 或 Asia/Tokyo）。"}).replace('data-state-field="planning_timezone"','data-state-field="planning_timezone" list="state-timezone-presets"');
+      return configGroup(1,"角色当地时间","小屋时钟、今日安排与日程规划共用这一处时区设置，无需在多个页面重复填写。",tzField+tzList);
+    }
     if(draft.kind==="planning") {
       const modes={
         continuous:["连续日程（HDSI）","收到消息时，围绕已接受的角色计划自然回应；自动编排暂停。"],
@@ -609,7 +633,7 @@ window.CompanionStateMaintenance = (() => {
           <fieldset class="state-planning-mode-options"><legend>选择一种模式</legend>${modeChoices}</fieldset>
           ${configField("planning_enabled",values,e,{help:"仅在「日程编排」模式下自动生成计划。"})}
           ${configField("planning_outfit_prompt_enabled",values,e,{help:"结合日程与天气，为本窗的聊天和自拍生成可复用的当天穿搭。"})}`)}
-        ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度、日程密度与细化节奏。",`<div class="state-config-grid">${["planning_density","planning_timezone","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true,help:name==="planning_density"?"控制每日自动规划的充实程度；简约留白沿用原有节奏，均衡与充实全天会生成更完整的日间时段。":""})).join("")}</div>`)}
+        ${configGroup(2,"编排范围","这些参数决定计划覆盖的时间跨度、日程密度与细化节奏。",`<div class="state-config-grid">${["planning_density","planning_horizon_days","planning_refine_minutes","planning_max_items"].map(name=>configField(name,values,e,{tile:true,help:name==="planning_density"?"控制每日自动规划的充实程度；推荐「均衡日常」，简约留白沿用旧版节奏，充实全天生成完整日间生活流。":name==="planning_max_items"?"作为自动编排的充实度参考上限，配合日程密度一起起作用。":""})).join("")}</div><p class="state-planning-note">日程时区统一跟随「角色当地时间（当前：${e(values.planning_timezone||"Asia/Shanghai")}）」，无需在此重复填写。</p>`)}
         ${configGroup(3,"年度日历","按年份填写节假日、调休与节气；不填写时沿用默认日历。",annualCalendarFields(values,e))}
         ${window.CompanionWeeklySchedule?configGroup(4,"固定课表与排班","自动编排会先排入当天的课程和班次，再安排空余时间。",window.CompanionWeeklySchedule.markup(draft,e)):""}
         ${configGroup(5,"生活偏好","为规划提供方向，角色仍可结合当下对话自行调整。",configField("planning_prompt",values,e,{help:"最多 4096 字，留空使用默认规划。自动规划需先启用角色日程并选择「日程编排」。"}))}
@@ -802,7 +826,8 @@ window.CompanionStateMaintenance = (() => {
     "health","hunger","cycle","mood","datetime","planning","weather","intensity","patrol","home",
   ];
   const SEARCH_FIELD_ALIASES={
-    planning_timezone:["规划时区","日程时区","小屋时区"],
+    planning_timezone:["规划时区","日程时区","小屋时区","角色统一时区","时区设置"],
+    state_projection_style:["状态投影","体感短语","第一人称体感","状态融入对话","结构化字段"],
     planning_weekly_schedule:["课表","课程表","固定排班","节次模板","单双周","逐日覆盖","临时停课","换班"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],

@@ -110,6 +110,559 @@ window.CompanionQuickstartWizard = (() => {
 
   const KEEP_CURRENT_ID = "keep_current";
 
+  /* 顶层声明式「经典原味 ↔ 灵动升级」一键体验预设：
+     纯声明式配方，不引入全局开关；确认前逐组拉取实时配置计算纯中文差异，
+     逐组携带 edit_token / role_edit_token 乐观锁安全落盘，并支持一键撤销。 */
+  const EXPERIENCE_PRESETS = Object.freeze([
+    Object.freeze({
+      id: "classic_original",
+      icon: "🌿",
+      title: "经典原味",
+      badge: "熟悉稳健",
+      tagline: "完全沿用经典互动节奏与表达风格，随时可无缝切换",
+      summary: "采用标准群聊防抖、温和提示空气护栏、经典消息引用、保留动作括号、睡眠延后 15 分钟、自然适中篇幅、关闭话题漂移与结构化状态。",
+      highlights: ["标准防抖 + 温和提示护栏", "经典引用 + 保留动作括号", "睡眠延后 15 分钟 · 结构化状态"],
+      patches: Object.freeze([
+        Object.freeze({
+          group: "conversation.presentation",
+          changes: Object.freeze({
+            group_debounce_preset: "standard",
+            group_air_guard_mode: "prompt_hint",
+            reply_quote_policy: "classic",
+            strip_action_brackets_enabled: false,
+            reply_length_preference: "balanced",
+            attention_drift_level: "off",
+          }),
+        }),
+        Object.freeze({
+          group: "life",
+          changes: Object.freeze({
+            rest_sleep_action: "defer_15m",
+          }),
+        }),
+        Object.freeze({
+          group: "role.state",
+          changes: Object.freeze({
+            planning_density: "sparse",
+            state_projection_style: "structured",
+          }),
+        }),
+      ]),
+    }),
+    Object.freeze({
+      id: "natural_upgraded",
+      icon: "✨",
+      title: "灵动升级",
+      badge: "推荐体验",
+      tagline: "更懂读空气、更自然接话、更像住在身边的真实伙伴",
+      summary: "一键开启智能情景防抖（裸图等图说）、硬节奏防话痨、智能距离引用、自动清理动作戏括号、真睡到醒再补看、轻微话题联想、均衡充实日常与自然体感短语。",
+      highlights: ["情景防抖 + 硬节奏防话痨", "智能距离引用 + 清理动作括号", "真睡到醒补看 + 均衡日常 + 体感短语"],
+      patches: Object.freeze([
+        Object.freeze({
+          group: "conversation.presentation",
+          changes: Object.freeze({
+            group_debounce_preset: "smart_natural",
+            group_air_guard_mode: "hard_debt",
+            reply_quote_policy: "smart_gap",
+            strip_action_brackets_enabled: true,
+            reply_length_preference: "balanced",
+            attention_drift_level: "subtle",
+          }),
+        }),
+        Object.freeze({
+          group: "life",
+          changes: Object.freeze({
+            rest_sleep_action: "hold_until_wake",
+          }),
+        }),
+        Object.freeze({
+          group: "role.state",
+          changes: Object.freeze({
+            planning_density: "balanced",
+            state_projection_style: "embodied_prose",
+          }),
+        }),
+      ]),
+    }),
+  ]);
+
+  const EXPERIENCE_GROUP_LABELS = Object.freeze({
+    "conversation.presentation": "对话与表达节奏",
+    life: "作息与睡眠策略",
+    "role.state": "日程与状态融入",
+  });
+
+  const EXPERIENCE_FIELD_LABELS = Object.freeze({
+    group_debounce_preset: "群聊防抖预设档位",
+    group_air_guard_mode: "空气护栏约束方式",
+    reply_quote_policy: "消息引用触发策略",
+    strip_action_brackets_enabled: "自动清理动作戏括号",
+    reply_length_preference: "回复篇幅倾向",
+    attention_drift_level: "话题联想活泼度",
+    rest_sleep_action: "睡着后收到消息怎么处理",
+    planning_density: "每日日程安排密度",
+    state_projection_style: "状态融入对话的方式",
+  });
+
+  const EXPERIENCE_VALUE_LABELS = Object.freeze({
+    group_debounce_preset: Object.freeze({
+      off: "关闭防抖",
+      standard: "标准合并（经典）",
+      smart_natural: "智能自然（情景防抖）",
+      speaker_burst: "按发言人防抖",
+      group_burst: "同题合并防抖",
+      custom: "高级自定义",
+    }),
+    group_air_guard_mode: Object.freeze({
+      prompt_hint: "温和提示（经典）",
+      hard_debt: "硬节奏防话痨",
+    }),
+    reply_quote_policy: Object.freeze({
+      classic: "经典固定",
+      smart_gap: "智能距离引用",
+    }),
+    reply_length_preference: Object.freeze({
+      concise: "简短聊天感",
+      balanced: "自然适中",
+      detailed: "细致展开",
+      custom: "自定义",
+    }),
+    attention_drift_level: Object.freeze({
+      off: "关闭（稳重直答）",
+      subtle: "轻微联想",
+      lively: "活泼吐槽",
+    }),
+    rest_sleep_action: Object.freeze({
+      defer_15m: "延后 15 分钟（经典）",
+      hold_until_wake: "真睡到醒再补看",
+    }),
+    planning_density: Object.freeze({
+      sparse: "简约留白（1–3 项）",
+      balanced: "均衡日常（4–6 项）",
+      full_day: "充实全天（6–10 项）",
+    }),
+    state_projection_style: Object.freeze({
+      structured: "结构化字段（经典）",
+      embodied_prose: "第一人称体感短语",
+    }),
+  });
+
+  /* 三层渐进式视图字段归属声明（与 #1160 CompanionConfigTiers 对齐）。 */
+  const EXPERIENCE_FIELD_TIERS = Object.freeze({
+    "conversation.presentation": Object.freeze({
+      reply_length_preference: "core",
+      max_segments: "core",
+      group_debounce_preset: "advanced",
+      group_air_guard_mode: "advanced",
+      reply_quote_policy: "advanced",
+      strip_action_brackets_enabled: "advanced",
+      attention_drift_level: "advanced",
+    }),
+    "image.output": Object.freeze({
+      chat_image_enabled: "core",
+    }),
+    life: Object.freeze({
+      timezone_mode: "core",
+      timezone: "core",
+      rest_sleep_action: "advanced",
+      sleep_timezone: "expert",
+    }),
+    "proactive.contact": Object.freeze({
+      quiet_timezone: "expert",
+    }),
+    "role.state": Object.freeze({
+      planning_timezone: "core",
+      planning_density: "advanced",
+      state_projection_style: "expert",
+    }),
+  });
+
+  let lastExperienceUndo = null;
+
+  function formatExperienceValue(field, value) {
+    if (typeof value === "boolean") return value ? "开启" : "关闭";
+    if (value == null || value === "") return "默认设置";
+    const dict = EXPERIENCE_VALUE_LABELS[field];
+    if (dict && Object.hasOwn(dict, String(value))) return dict[String(value)];
+    return "自定义档位";
+  }
+
+  function unwrapEnvelope(response) {
+    if (!response || typeof response !== "object") return response;
+    if ((response.status === "ok" || response.status === "error") && response.data !== undefined) {
+      if (response.status === "error") {
+        throw Object.assign(new Error(response.data?.code || response.message || "request_failed"), {
+          code: response.data?.code || "",
+          reason: response.data?.reason || response.message || "",
+        });
+      }
+      return response.data;
+    }
+    return response;
+  }
+
+  function roleRoutesForExperience() {
+    const p = product();
+    const role = p?.role?.() || {};
+    const rel = path => {
+      if (typeof path !== "string" || !path) return "";
+      if (typeof p?.relative === "function") return p.relative(path);
+      return path.replace(/^\/astrbot_plugin_private_companion\//, "").replace(/^\/+/, "");
+    };
+    return {
+      reply: rel(role.reply_api),
+      config: rel(role.config_api) || "setup/config",
+      state: rel(role.state_api),
+    };
+  }
+
+  async function readExperienceGroup(group, routes) {
+    if (group === "conversation.presentation") {
+      if (!routes.reply) return { available: false, settings: {}, fields: null, token: "" };
+      const raw = unwrapEnvelope(await req("GET", routes.reply));
+      return {
+        available: true,
+        settings: raw?.settings || {},
+        fields: raw?.fields || null,
+        token: typeof raw?.edit_token === "string" ? raw.edit_token : "",
+      };
+    }
+    if (group === "life") {
+      if (!routes.config) return { available: false, settings: {}, fields: null, token: "" };
+      const raw = unwrapEnvelope(await req("GET", routes.config, { sections: "life" }));
+      const sec = raw?.sections?.life || null;
+      return {
+        available: Boolean(sec),
+        settings: sec?.settings || {},
+        fields: sec?.fields || null,
+        token: typeof sec?.edit_token === "string" ? sec.edit_token : "",
+      };
+    }
+    if (group === "role.state") {
+      if (!routes.state) return { available: false, settings: {}, fields: null, token: "" };
+      const raw = unwrapEnvelope(await req("GET", routes.state));
+      return {
+        available: Boolean(raw?.settings),
+        settings: raw?.settings || {},
+        fields: null,
+        token: typeof raw?.role_edit_token === "string" ? raw.role_edit_token : "",
+      };
+    }
+    return { available: false, settings: {}, fields: null, token: "" };
+  }
+
+  async function readExperienceLiveState() {
+    const routes = roleRoutesForExperience();
+    const groups = ["conversation.presentation", "life", "role.state"];
+    const entries = await Promise.all(groups.map(async group => {
+      try {
+        return [group, await readExperienceGroup(group, routes)];
+      } catch {
+        return [group, { available: false, settings: {}, fields: null, token: "" }];
+      }
+    }));
+    return { routes, groups: Object.fromEntries(entries) };
+  }
+
+  function computeExperienceDiff(preset, liveState) {
+    if (!preset) return { groups: [], totalChanges: 0, includesTrueSleep: false };
+    const resultGroups = [];
+    let totalChanges = 0;
+    let includesTrueSleep = false;
+    for (const patch of preset.patches) {
+      const live = liveState?.groups?.[patch.group] || { available: false, settings: {}, fields: null, token: "" };
+      const allowed = live.fields && typeof live.fields === "object"
+        ? new Set(Object.keys(live.fields))
+        : null;
+      const rows = [];
+      const changes = {};
+      const previous = {};
+      for (const [key, nextVal] of Object.entries(patch.changes)) {
+        if (allowed && !allowed.has(key)) continue;
+        if (patch.group === "role.state" && live.available && !Object.hasOwn(live.settings, key)
+            && key === "state_projection_style") {
+          continue;
+        }
+        const curVal = Object.hasOwn(live.settings, key) ? live.settings[key] : undefined;
+        if (curVal === nextVal) continue;
+        changes[key] = nextVal;
+        previous[key] = curVal;
+        if (key === "rest_sleep_action" && nextVal === "hold_until_wake") includesTrueSleep = true;
+        rows.push({
+          field: key,
+          label: EXPERIENCE_FIELD_LABELS[key] || "体验选项",
+          before: formatExperienceValue(key, curVal),
+          after: formatExperienceValue(key, nextVal),
+        });
+      }
+      if (rows.length) {
+        totalChanges += rows.length;
+        resultGroups.push({
+          group: patch.group,
+          groupLabel: EXPERIENCE_GROUP_LABELS[patch.group] || "配置分组",
+          available: live.available && Boolean(live.token),
+          token: live.token,
+          changes,
+          previous,
+          rows,
+        });
+      }
+    }
+    return { groups: resultGroups, totalChanges, includesTrueSleep };
+  }
+
+  async function writeExperienceGroup(group, routes, token, changes, opPrefix) {
+    if (group === "conversation.presentation") {
+      const res = unwrapEnvelope(await req("POST", routes.reply + "/configure", {
+        operation_key: opKey(opPrefix),
+        edit_token: token,
+        changes,
+      }));
+      return typeof res?.status?.edit_token === "string" ? res.status.edit_token
+        : typeof res?.edit_token === "string" ? res.edit_token : "";
+    }
+    if (group === "life") {
+      const res = unwrapEnvelope(await req("POST", routes.config + "/configure", {
+        section: "life",
+        operation_key: opKey(opPrefix),
+        edit_token: token,
+        changes,
+      }));
+      return typeof res?.status?.sections?.life?.edit_token === "string" ? res.status.sections.life.edit_token : "";
+    }
+    if (group === "role.state") {
+      const res = unwrapEnvelope(await req("POST", routes.state, {
+        action: "configure_role",
+        operation_key: opKey(opPrefix),
+        role_edit_token: token,
+        changes,
+      }));
+      return typeof res?.status?.role_edit_token === "string" ? res.status.role_edit_token
+        : typeof res?.role_edit_token === "string" ? res.role_edit_token : "";
+    }
+    return "";
+  }
+
+  async function applyExperiencePreset(presetId, { liveState = null } = {}) {
+    const preset = EXPERIENCE_PRESETS.find(item => item.id === presetId);
+    if (!preset) return { ok: false, message: "未找到对应的体验预设。" };
+    const snapshot = liveState || await readExperienceLiveState();
+    const diff = computeExperienceDiff(preset, snapshot);
+    if (!diff.totalChanges) {
+      return { ok: true, appliedCount: 0, message: `当前配置已与「${preset.title}」一致，无需改动。` };
+    }
+    const undoEntries = [];
+    const savedGroups = [];
+    let appliedCount = 0;
+    for (const item of diff.groups) {
+      if (!item.available || !item.token) continue;
+      try {
+        let postToken = await writeExperienceGroup(
+          item.group, snapshot.routes, item.token, item.changes, `exp-${preset.id}-${item.group}`,
+        );
+        if (!postToken) {
+          const reread = await readExperienceGroup(item.group, snapshot.routes).catch(() => null);
+          postToken = reread?.token || "";
+        }
+        const prevClean = {};
+        for (const [k, v] of Object.entries(item.previous)) {
+          if (v !== undefined) prevClean[k] = v;
+        }
+        if (Object.keys(prevClean).length) {
+          undoEntries.push({
+            group: item.group,
+            groupLabel: item.groupLabel,
+            expectedToken: postToken,
+            previous: prevClean,
+          });
+        }
+        savedGroups.push(item.groupLabel);
+        appliedCount += item.rows.length;
+      } catch (err) {
+        if (undoEntries.length) {
+          lastExperienceUndo = { presetId: preset.id, presetLabel: preset.title, entries: undoEntries, appliedAt: Date.now() };
+        }
+        const savedText = savedGroups.length ? `已保存「${savedGroups.join("、")}」；` : "";
+        return {
+          ok: false,
+          appliedCount,
+          conflict: true,
+          message: `${savedText}保存「${item.groupLabel}」时遇到版本冲突或暂不可写，请刷新后再试。`,
+          error: err,
+        };
+      }
+    }
+    if (!appliedCount) {
+      return {
+        ok: false,
+        appliedCount: 0,
+        message: "当前角色配置令牌尚未就绪，请先绑定私聊窗口或刷新后重试。",
+      };
+    }
+    if (undoEntries.length) {
+      lastExperienceUndo = { presetId: preset.id, presetLabel: preset.title, entries: undoEntries, appliedAt: Date.now() };
+    }
+    return {
+      ok: true,
+      appliedCount,
+      savedGroups,
+      message: `已切换至「${preset.title}」（更新 ${appliedCount} 项配置），随时可一键撤销或单独微调。`,
+    };
+  }
+
+  async function undoLastExperiencePreset() {
+    if (!lastExperienceUndo || !lastExperienceUndo.entries?.length) {
+      return { ok: false, message: "当前没有可撤销的体验预设切换记录。" };
+    }
+    const snap = lastExperienceUndo;
+    const routes = roleRoutesForExperience();
+    const restoredGroups = [];
+    const skippedGroups = [];
+    for (const entry of snap.entries) {
+      const live = await readExperienceGroup(entry.group, routes).catch(() => null);
+      if (!live?.available || !live.token) {
+        skippedGroups.push(entry.groupLabel);
+        continue;
+      }
+      if (entry.expectedToken && live.token !== entry.expectedToken) {
+        skippedGroups.push(`${entry.groupLabel}（期间已被单独修改，已保护跳过）`);
+        continue;
+      }
+      try {
+        await writeExperienceGroup(entry.group, routes, live.token, entry.previous, `exp-undo-${entry.group}`);
+        restoredGroups.push(entry.groupLabel);
+      } catch {
+        skippedGroups.push(entry.groupLabel);
+      }
+    }
+    lastExperienceUndo = null;
+    if (restoredGroups.length && !skippedGroups.length) {
+      return { ok: true, restoredGroups, skippedGroups, message: `已撤销「${snap.presetLabel}」切换，恢复了「${restoredGroups.join("、")}」。` };
+    }
+    if (restoredGroups.length) {
+      return { ok: true, restoredGroups, skippedGroups, message: `已恢复「${restoredGroups.join("、")}」；未覆盖：${skippedGroups.join("、")}。` };
+    }
+    return { ok: false, restoredGroups, skippedGroups, message: `未能撤销：${skippedGroups.join("、")}。` };
+  }
+
+  function getLastExperienceUndo() {
+    return lastExperienceUndo ? { ...lastExperienceUndo } : null;
+  }
+
+  function experienceDiffDialogMarkup(preset, diff) {
+    const groupsMarkup = diff.groups.length
+      ? diff.groups.map(group => `<section class="qs-exp-diff-group">
+          <h4>${esc(group.groupLabel)}${group.available ? "" : '<span class="qs-exp-tag-muted">当前只读</span>'}</h4>
+          <ul class="qs-exp-diff-list">${group.rows.map(row => `<li>
+            <span class="qs-exp-diff-label">${esc(row.label)}</span>
+            <span class="qs-exp-diff-val"><em>${esc(row.before)}</em><span aria-hidden="true">→</span><strong>${esc(row.after)}</strong></span>
+          </li>`).join("")}</ul>
+        </section>`).join("")
+      : `<p class="qs-exp-empty">当前各项设置已与「${esc(preset.title)}」完全一致，无需重复写入。</p>`;
+    const sleepNote = diff.includesTrueSleep
+      ? `<p class="qs-exp-sleep-note" role="note">提示：开启「真睡到醒再补看」后，她夜里真正入睡时不会 15 分钟强行回复，而是自然醒来后再温柔补看；若希望夜里也尽快回复，可在确认后单独把「睡着后收到消息怎么处理」改回「延后 15 分钟」。</p>`
+      : "";
+    const canApply = diff.groups.some(g => g.available);
+    return `<form class="qs-exp-dialog-form" method="dialog">
+      <header class="qs-exp-dialog-head">
+        <div>
+          <span class="qs-kicker">${preset.icon} 体验预设确认</span>
+          <h3 id="qsExpDialogTitle">切换到「${esc(preset.title)}」</h3>
+        </div>
+        <button type="button" class="button small" data-exp-close aria-label="关闭弹窗">关闭</button>
+      </header>
+      <div class="qs-exp-dialog-body">
+        <p class="qs-exp-dialog-lead">${esc(preset.summary)}</p>
+        ${sleepNote}
+        ${groupsMarkup}
+        <p class="qs-exp-dialog-status" data-exp-status role="status" hidden></p>
+      </div>
+      <footer class="qs-exp-dialog-actions">
+        <button type="button" class="button" data-exp-close>取消</button>
+        <button type="button" class="button primary" data-exp-confirm ${canApply ? "" : "disabled"}>${diff.totalChanges ? `确认应用（共 ${diff.totalChanges} 项变更）` : "已是当前配置"}</button>
+      </footer>
+    </form>`;
+  }
+
+  async function openExperiencePresetDialog(presetId, { onApplied = null } = {}) {
+    const preset = EXPERIENCE_PRESETS.find(item => item.id === presetId);
+    if (!preset) return { ok: false, message: "未找到对应的体验预设。" };
+    const liveState = await readExperienceLiveState();
+    const diff = computeExperienceDiff(preset, liveState);
+    if (typeof document?.createElement !== "function" || !document.body) {
+      const res = await applyExperiencePreset(presetId, { liveState });
+      if (res.ok && typeof onApplied === "function") onApplied(res);
+      return res;
+    }
+    const probe = document.createElement("dialog");
+    if (typeof probe.showModal !== "function") {
+      const res = await applyExperiencePreset(presetId, { liveState });
+      if (res.ok && typeof onApplied === "function") onApplied(res);
+      return res;
+    }
+    return new Promise(resolve => {
+      const dialog = probe;
+      dialog.className = "qs-exp-dialog";
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-labelledby", "qsExpDialogTitle");
+      dialog.innerHTML = experienceDiffDialogMarkup(preset, diff);
+      document.body.append(dialog);
+
+      let busyDialog = false;
+      let settled = false;
+      const finish = payload => {
+        if (settled) return;
+        settled = true;
+        try { if (dialog.open) dialog.close(); } catch {}
+        dialog.remove();
+        resolve(payload);
+      };
+      dialog.addEventListener("cancel", event => {
+        event.preventDefault();
+        if (!busyDialog) finish({ ok: false, cancelled: true });
+      });
+      dialog.addEventListener("click", async event => {
+        if (event.target === dialog && !busyDialog && typeof dialog.getBoundingClientRect === "function") {
+          const box = dialog.getBoundingClientRect();
+          if (event.clientX < box.left || event.clientX > box.right
+              || event.clientY < box.top || event.clientY > box.bottom) {
+            finish({ ok: false, cancelled: true });
+            return;
+          }
+        }
+        if (event.target.closest?.("[data-exp-close]") && !busyDialog) {
+          finish({ ok: false, cancelled: true });
+          return;
+        }
+        const confirmBtn = event.target.closest?.("[data-exp-confirm]");
+        if (!confirmBtn || busyDialog) return;
+        busyDialog = true;
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "正在安全落盘…";
+        const statusEl = dialog.querySelector?.("[data-exp-status]");
+        if (statusEl) {
+          statusEl.hidden = false;
+          statusEl.textContent = "正在逐组校验版本锁并保存…";
+        }
+        const res = await applyExperiencePreset(presetId, { liveState });
+        busyDialog = false;
+        if (res.ok) {
+          if (typeof onApplied === "function") onApplied(res);
+          finish(res);
+        } else {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "重试应用";
+          if (statusEl) {
+            statusEl.hidden = false;
+            statusEl.classList?.add?.("is-error");
+            statusEl.textContent = res.message || "保存未完成，请稍后重试。";
+          }
+        }
+      });
+      dialog.showModal();
+    });
+  }
+
   const STEPS = [
     { id: 1, key: "model", label: "主模型", title: "第 1 步 · 确认陪伴主模型" },
     { id: 2, key: "persona", label: "角色与称呼", title: "第 2 步 · 角色名与对你的称呼" },
@@ -805,6 +1358,27 @@ window.CompanionQuickstartWizard = (() => {
           ? `已选「<strong>${esc(active.title)}</strong>」：${esc(active.summary)}`
           : "已选「<strong>保留当前自定义配置</strong>」：点击下方按钮将直接进入下一步，不改动任何现有参数。"}</p>
         ${presetChangesMarkup(active)}
+        <section class="qs-exp-section" data-qs-experience-presets aria-label="互动质感一键预设">
+          <div class="qs-exp-head">
+            <div>
+              <h4>互动质感 · 一键切换体验（可选）</h4>
+              <p>不增加任何复杂总开关：点选后先以纯中文逐项对比前后变化，确认后逐组带版本锁保存，且支持一键撤销。</p>
+            </div>
+          </div>
+          <div class="qs-exp-grid">${EXPERIENCE_PRESETS.map(exp => `<button type="button" class="qs-exp-card${exp.id === "natural_upgraded" ? " is-featured" : ""}" data-qs-exp-preset="${esc(exp.id)}" ${state.busy ? "disabled" : ""}>
+            <div class="qs-preset-top">
+              <span class="qs-preset-icon" aria-hidden="true">${exp.icon}</span>
+              <strong>${esc(exp.title)}</strong>
+              <span class="qs-preset-badge${exp.id === "natural_upgraded" ? " is-live" : ""}">${esc(exp.badge)}</span>
+            </div>
+            <p class="qs-preset-tagline">${esc(exp.tagline)}</p>
+            <ul class="qs-preset-points">${exp.highlights.map(h => `<li>${esc(h)}</li>`).join("")}</ul>
+          </button>`).join("")}</div>
+          ${lastExperienceUndo ? `<div class="qs-exp-undo" role="status">
+            <span>已应用「<strong>${esc(lastExperienceUndo.presetLabel)}</strong>」体验预设</span>
+            <button type="button" class="button small" data-qs-exp-undo ${state.busy ? "disabled" : ""}>一键撤销还原</button>
+          </div>` : ""}
+        </section>
         <div class="qs-actions">
           <button type="button" class="button" data-qs-action="prev" ${state.busy ? "disabled" : ""}>上一步</button>
           <button type="button" class="button primary" data-qs-action="apply-preset" ${state.busy ? "disabled" : ""}>${state.busy ? "应用中…" : (active ? `应用「${active.title}」并继续` : "保留当前配置并继续")}</button>
@@ -876,6 +1450,31 @@ window.CompanionQuickstartWizard = (() => {
       state.bad = false;
       state.warn = false;
       render();
+      return;
+    }
+    const expBtn = t.closest("[data-qs-exp-preset]");
+    if (expBtn && !state.busy) {
+      void openExperiencePresetDialog(expBtn.dataset.qsExpPreset, {
+        onApplied: res => {
+          state.bad = false;
+          state.warn = false;
+          state.notice = res.message || "";
+          render();
+        },
+      });
+      return;
+    }
+    if (t.closest("[data-qs-exp-undo]") && !state.busy) {
+      state.busy = true;
+      state.notice = "正在校验各组版本锁并撤销上次体验切换…";
+      render();
+      void undoLastExperiencePreset().then(res => {
+        state.busy = false;
+        state.bad = !res.ok;
+        state.warn = Boolean(res.skippedGroups?.length);
+        state.notice = res.message || "";
+        render();
+      });
       return;
     }
     const presetBtn = t.closest("[data-qs-preset]");
@@ -965,5 +1564,22 @@ window.CompanionQuickstartWizard = (() => {
     void loadInitial();
   }
 
-  return { mount, unmount, PRESETS, STEPS, KEEP_CURRENT_ID, _detectMatchedPreset: detectMatchedPreset };
+  return {
+    mount,
+    unmount,
+    PRESETS,
+    EXPERIENCE_PRESETS,
+    EXPERIENCE_GROUP_LABELS,
+    EXPERIENCE_FIELD_LABELS,
+    EXPERIENCE_VALUE_LABELS,
+    EXPERIENCE_FIELD_TIERS,
+    STEPS,
+    KEEP_CURRENT_ID,
+    _detectMatchedPreset: detectMatchedPreset,
+    computeExperienceDiff,
+    openExperiencePresetDialog,
+    applyExperiencePreset,
+    undoLastExperiencePreset,
+    getLastExperienceUndo,
+  };
 })();

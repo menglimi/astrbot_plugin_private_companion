@@ -835,19 +835,114 @@ aside {
   box-shadow: var(--shadow);
 }
 
+.life-tz-override {
+  margin: 10px 0 0;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm, 8px);
+  background: var(--surface-muted);
+}
+.life-tz-override summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  cursor: pointer;
+  list-style: none;
+  font-size: 13px;
+  color: var(--muted);
+}
+.life-tz-override summary::-webkit-details-marker { display: none; }
+.life-tz-override summary small {
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 600;
+}
+.life-tz-override[open] summary { border-bottom: 1px solid var(--line); }
+.life-tz-override-body { padding: 12px; }
+
 dialog {
-  width: min(660px, calc(100% - 28px));
-  max-height: 90dvh;
-  padding: 22px 24px;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(86dvh, 720px);
+  padding: 0;
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-lg, 12px);
+  border-radius: var(--r-xl, 16px);
   color: var(--ink);
   background: var(--surface);
-  overflow-y: auto;
+  overflow: hidden;
   box-shadow: var(--shadow-lift, var(--shadow));
 }
-dialog::backdrop { background: var(--backdrop); }
-.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+dialog::backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(4px);
+}
+.life-modal-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(86dvh, 720px);
+}
+.life-modal-head {
+  flex: none;
+  padding: 16px 22px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.life-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 22px 18px;
+  display: grid;
+  gap: 12px;
+}
+.life-modal-body label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.life-modal-body input,
+.life-modal-body textarea,
+.life-modal-body select {
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm, 8px);
+  background: var(--surface-raised, var(--surface));
+  color: var(--ink);
+  font-weight: 400;
+}
+.life-modal-body textarea {
+  resize: vertical;
+  min-height: 180px;
+  line-height: 1.65;
+}
+#dialog-error {
+  padding: 9px 12px;
+  border-radius: var(--r-sm, 8px);
+  border: 1px solid color-mix(in srgb, var(--danger) 36%, var(--line));
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+}
+.dialog-actions {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 22px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--surface-muted);
+}
 
 @media (max-width: 760px) {
   main { padding: 14px 14px 20px; }
@@ -878,7 +973,8 @@ dialog::backdrop { background: var(--backdrop); }
   .config-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .section-head { flex-wrap: wrap; }
   .activity { padding: 14px 15px; }
-  dialog { padding: 18px; }
+  dialog { width: min(640px, calc(100vw - 20px)); }
+  .life-modal-head, .life-modal-body, .dialog-actions { padding-left: 16px; padding-right: 16px; }
   .tabs button { padding: 6px 9px; font-size: 12.5px; }
 }
 @media (max-width: 350px) {
@@ -953,7 +1049,8 @@ main > *:nth-child(n+4) { animation-delay: .10s; }
 details[open] #config-form,
 details[open] .sleep-overview-body { animation: rise .28s both; }
 .tabs button { transition: color .2s, background .2s, border-color .2s, box-shadow .2s; }
-dialog[open] { animation: rise .25s both; }
+@keyframes modalPop { from { opacity: 0; transform: translateY(10px) scale(.98); } to { opacity: 1; transform: none; } }
+dialog[open] { animation: modalPop .22s cubic-bezier(.2, .8, .2, 1) both; }
 dialog::backdrop { animation: fade .25s both; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { animation-duration: .06s !important; }

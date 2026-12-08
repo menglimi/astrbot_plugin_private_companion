@@ -24,9 +24,29 @@ window.CompanionReplyPage = (() => {
     group_debounce_preset: {
       off: "关闭防抖 · 逐条响应",
       standard: "标准合并 · 推荐（默认）",
+      smart_natural: "智能自然 · 情景防抖（推荐）",
       speaker_burst: "活跃群 · 按发言人防抖",
       group_burst: "活跃群 · 同题合并",
       custom: "高级自定义",
+    },
+    group_air_guard_mode: {
+      prompt_hint: "温和提示（经典）",
+      hard_debt: "硬节奏防话痨（推荐）",
+    },
+    reply_quote_policy: {
+      classic: "经典固定",
+      smart_gap: "智能距离引用（推荐）",
+    },
+    reply_length_preference: {
+      concise: "简短聊天感",
+      balanced: "自然适中（默认）",
+      detailed: "细致展开",
+      custom: "自定义",
+    },
+    attention_drift_level: {
+      off: "关闭（稳重直答）",
+      subtle: "轻微联想（推荐）",
+      lively: "活泼吐槽",
     },
     group_burst_merge_scope: {
       speaker: "按发言人合并",
@@ -91,6 +111,9 @@ window.CompanionReplyPage = (() => {
       image_position: "图片位置", prompt: "模型分段提示词", split_words: "分段标记词",
       match_width_variants: "兼容全角与半角标点", rule_regex: "分段正则表达式",
       prompt_style_mode: "提示词风格",
+      reply_length_preference: "回复篇幅倾向",
+      strip_action_brackets_enabled: "自动清理动作戏括号",
+      attention_drift_level: "话题联想活泼度",
       enable_humanized_expression: "追加拟人表达提示",
       humanized_expression_prompt: "额外表达提示正文",
       style_prompt: "表达风格提示词",
@@ -136,6 +159,7 @@ window.CompanionReplyPage = (() => {
       group_wakeup_short_text_wait_ms: "短消息合并等待（毫秒）",
       group_wakeup_log_limit: "近期判定记录上限",
       group_air_guard_enabled: "启用空气护栏",
+      group_air_guard_mode: "空气护栏约束方式",
       group_high_intensity_enabled: "启用高强度硬收口",
       recall_silence_enabled: "启用撤回沉默",
       private_closing_guard_enabled: "启用私聊收尾沉默",
@@ -209,7 +233,7 @@ window.CompanionReplyPage = (() => {
       file_understanding_prompt: "文件阅读偏好",
       forward_message_adaptation_enabled: "合并转发消息改写",
       component_order: "消息组件顺序",
-      reply_quote_enabled: "引用触发消息", reply_quote_group_enabled: "群聊中引用",
+      reply_quote_enabled: "引用触发消息", reply_quote_policy: "消息引用触发策略", reply_quote_group_enabled: "群聊中引用",
       reply_quote_first_part_only: "只在第一段引用", reply_quote_skip_chars: "短回复字数门槛",
       reply_mention_speaker_enabled: "群聊回复时 @ 发言者",
       voice_enabled: "启用语音", voice_trigger_mode: "触发方式", voice_generation_mode: "朗读内容",
@@ -240,7 +264,7 @@ window.CompanionReplyPage = (() => {
       llm_controlled: "使用独立一行的分段标记，普通换行不会自动拆分。",
       threshold: "规则分段只处理总字数不超过此值的回复；模型明确标出的边界仍会保留。规则补充分段始终开启。",
       min_segment_chars: "规则拆出的短片段会并入相邻消息；“嗯”“哈哈”等短回应也会合并。",
-      max_segments: "模型边界与规则分段共用此上限；超出时合并相邻消息并保留全部正文。",
+      max_segments: "单次回复最多拆成几条气泡发出。超过上限会自动合并气泡，不会删减字数；想让角色每次少说一点，请调整「回复篇幅倾向」。",
       part_gap_mode: "固定间隔沿用当前数值；随机间隔在范围内稳定抽取；按长度调节会让较长段落多停留一会儿。",
       part_gap_ms: "固定模式下每条分段之间等待的时间；0 表示不等待。",
       part_gap_min_ms: "随机模式的最短等待时间。",
@@ -253,6 +277,9 @@ window.CompanionReplyPage = (() => {
       match_width_variants: "词列表模式下，把常见全角、半角标点视为同一分段标记。",
       rule_regex: "分段方式选择“正则表达式”时使用；支持服务端正则语法，最多 512 字。",
       style_prompt: "补充此对象的日常表达偏好；留空时不增加额外风格要求。",
+      reply_length_preference: "控制日常闲聊每次大概说多少：简短聊天感（1–2 句短话）、自然适中（随话题自然伸缩）、细致展开（充分描写与解释）、自定义（交由下方提示词与人设控制）。遇到正经提问会自动放宽，绝不硬截断。",
+      strip_action_brackets_enabled: "开启后在发送前自动清理括号内的舞台动作旁白，让说话更像真实聊天；颜文字、引号内正文与常规编号会被安全保留。",
+      attention_drift_level: "关闭时稳重直答；「轻微联想」或「活泼吐槽」在聊到有趣细节时会偶尔先顺嘴接一句再自然拐回正题，正经提问绝不跑偏。",
       prompt_style_mode: "自由不追加通用风格提示；引导给出简短方向；约束使用详细风格提示。当前人格、你填写的表达偏好、任务格式和事实权限边界不受此项削弱。默认自由。",
       enable_humanized_expression: "勾选后，下面的额外表达提示会与所选风格叠加；自由模式下关闭即可移除这段提示。",
       humanized_expression_prompt: "最多 4000 字。约束模式使用此正文；留空使用内置默认文本。勾选“追加拟人表达提示”后，在自由或引导模式也会额外注入。本对象与群聊各自保存。",
@@ -274,6 +301,7 @@ window.CompanionReplyPage = (() => {
       forward_message_adaptation_enabled: "关闭后不展开合并转发中的节点内容、媒体和阅读提示。",
       component_order: "用上下箭头调整顺序；留空时使用平台与回复组件的自然顺序。",
       reply_quote_enabled: "仅引用本轮已固定的触发消息；不会搜索或引用其他会话。",
+      reply_quote_policy: "「经典固定」按原有开关决定是否引用；「智能距离引用」紧挨上一条且响应快时直接接话，隔开 2 条以上或本轮耗时较长时自动补引用框，告别句句引用与插话错位。",
       reply_quote_group_enabled: "关闭后只影响群聊，不改变私聊引用设置。",
       reply_quote_first_part_only: "开启后，拆成多段时只在第一段附上引用。",
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
@@ -341,6 +369,7 @@ window.CompanionReplyPage = (() => {
       group_wakeup_short_text_wait_ms: "短文本触发后等待后续消息再判断；0 表示不等待。",
       group_wakeup_log_limit: "回复工作台最多读取的近期群聊判定记录数，不改变参与规则。",
       group_air_guard_enabled: "开启后将近期连续回复与礼貌收尾次数作为群聊提示参考，不机械截断回复。",
+      group_air_guard_mode: "「温和提示」只在提示词里提醒角色少插话；「硬节奏防话痨」在未点名时按群活跃度自然潜水，聊多先还话债闭嘴几轮，不抢嘴且零额外模型消耗。",
       group_high_intensity_enabled: "达到下方窗口轮数后，未点名、非直接接续的群消息本轮直接旁听；明确 @、直呼角色和有效接续仍可回应。沿用空气护栏的窗口、轮数和冷却，不另设旧版收口期合并队列。",
       recall_silence_enabled: "触发消息被撤回时，取消尚未发出的回复并停止输入状态。关闭后仍记录撤回、仍让来源失效，但不再因撤回取消本轮回复；已经发出的消息无法收回。",
       private_closing_guard_enabled: "开启后，对方只是道晚安、道别、感谢或简短应声，而角色上一轮已经收尾时，本轮不再调用模型回复，避免互相道晚安。带问题、请求、图片或新内容的消息不静默。",
@@ -350,7 +379,7 @@ window.CompanionReplyPage = (() => {
       private_reply_decision_wait_seconds: "判断对方话没说完时可额外等待 1–90 秒。",
       private_reply_decision_max_silent_per_hour: "接话判断连续静默两次后，下次走普通回复流程。",
       group_debounce_enabled: "总开关：开启后合并短时间内连发的纯文本群消息；关闭则逐条进入回复判定，零等待直通。",
-      group_debounce_preset: "群聊答疑默认合并短时间内的同题提问。可指定其他预设，或用「高级自定义」调整等待时间。",
+      group_debounce_preset: "群聊默认合并短时间内的同题提问；选择「智能自然」时，安静群轻等 2 秒、热闹群多看 4.5 秒，裸图多等 4 秒等图说，纯表情包不拖慢节奏，被 @ 时 1.8 秒快响应。",
       group_debounce_min_ms: "同一人连发较长文本时等待合并的最短时间（默认 800 毫秒，范围 200–5000）。",
       group_debounce_max_ms: "同一人连发极短文本时等待合并的最长时间（默认 1600 毫秒，范围 200–8000，须不小于最短等待）。",
       group_debounce_total_ms: "从第一条消息算起，最多等这么久就必须放行回复（默认 3000 毫秒，范围 500–15000，须不小于最长等待）。",
@@ -361,7 +390,7 @@ window.CompanionReplyPage = (() => {
       group_burst_merge_seconds: "高峰刷屏期合并连发消息的等待时长（默认 6 秒，范围 4–8）。",
       group_burst_max_messages: "高峰期单轮最多合并多少条消息，达到上限立刻放行不继续死等（默认 8 条，范围 2–16）。",
       private_debounce_enabled: "开启后，短时间内连发的多条文字、引用回复与图片会自然收齐为一轮再回复；首字发出前追发也会自动合并，不拆成两轮答复。语音、视频、文件与命令仍立即处理。",
-      private_debounce_preset: "新手直接选预设即可，默认推荐「平衡·推荐」：兼顾约 1.2 秒快速回应、等待期后台预热与首字前自动合并；只有选「高级自定义」时才需要手动填写下方毫秒数。",
+      private_debounce_preset: "新手直接选预设即可，默认推荐「平衡·推荐」：兼顾约 1.2 秒快速回应、等待期后台预热与首字前自动合并，且单发裸图无文字时自动多等至少 4 秒等你补图说；只有选「高级自定义」时才需要手动填写下方毫秒数。",
       private_debounce_semantic_mode: "对方把一句话拆成几条连发时，于收到消息瞬间在后台并行判断是否说完，不额外拖慢完整消息。「复用 Laya 决策模型」结合近两轮对话理解「？」等短回复，无需额外部署；「本地 ONNX 小模型」独立于 Laya 运行，需在 AstrBot 插件配置「私聊语义防抖」填写模型目录并安装依赖。延长等待仍受「单轮总上限」限制（默认 10 秒）。",
       private_debounce_semantic_enabled: "旧版布尔兼容项；请优先通过「语义补话判断」选择关闭、复用 Laya 或本地 ONNX 模型。",
       private_debounce_min_ms: "完整句子的基础等待时间；与最长静默相同时使用固定等待，推荐 900–1800 毫秒。",
@@ -415,12 +444,14 @@ window.CompanionReplyPage = (() => {
     /* 段落只影响阅读顺序：整张卡共用一个编辑令牌、一次保存。 */
     sections: [
       {id: "segment", title: "分段回复", help: "",
-       fields: ["enabled", "streaming", "streaming_mode", "llm_controlled", "rule_mode", "split_words",
-                "match_width_variants", "rule_regex", "threshold", "min_segment_chars", "max_segments", "prompt",
+       fields: ["enabled", "streaming", "streaming_mode", "max_segments", "llm_controlled", "rule_mode", "split_words",
+                "match_width_variants", "rule_regex", "threshold", "min_segment_chars", "prompt",
                 "part_gap_mode", "part_gap_ms", "part_gap_min_ms", "part_gap_max_ms", "part_gap_log_base",
                 "t2i_segmentation_mode"]},
       {id: "style", title: "说话方式与表达形式", help: "",
-       fields: ["prompt_style_mode", "style_prompt", "enable_humanized_expression", "humanized_expression_prompt",
+       fields: ["reply_length_preference", "prompt_style_mode", "style_prompt",
+                "strip_action_brackets_enabled", "attention_drift_level",
+                "enable_humanized_expression", "humanized_expression_prompt",
                 "passive_cadence_enabled", "passive_cadence_engine"]},
       {id: "cleanup", title: "文字整理", help: "",
        fields: ["content_cleanup_enabled", "content_cleanup_mode", "content_cleanup_scope",
@@ -463,7 +494,7 @@ window.CompanionReplyPage = (() => {
       {id: "silence_policy", title: "沉默策略", help: "统一管理哪些情况允许自动沉默；具体窗口与阈值仍在下方各分区调整。忙碌与休息闸门使用下方独立设置，它们只延期、不取消。Laya 的 wait/silent 与未点名群聊旁听仍由决策和群聊参与设置控制。",
        fields: ["recall_silence_enabled", "private_closing_guard_enabled", "group_air_guard_enabled"]},
       {id: "group_air_guard", title: "空气护栏 · 细则", help: "按连续回复轮数与冷却时长防止群聊过度接话，明确点名始终可回应。",
-       fields: ["group_high_intensity_enabled", "group_air_guard_window_seconds", "group_air_guard_max_bot_replies",
+       fields: ["group_air_guard_mode", "group_high_intensity_enabled", "group_air_guard_window_seconds", "group_air_guard_max_bot_replies",
                 "group_air_guard_cooldown_seconds", "group_air_guard_polite_loop_limit"]},
       {id: "private_closing", title: "私聊收尾 · 细则", help: "在收尾时间窗内避免互相道晚安或重复告别。",
        fields: ["private_closing_guard_window_seconds",
@@ -517,7 +548,7 @@ window.CompanionReplyPage = (() => {
        fields: ["voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
                 "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id"]},
       {id: "components", title: "引用与消息组件", help: "",
-       fields: ["component_order", "reply_quote_enabled", "reply_quote_group_enabled",
+       fields: ["component_order", "reply_quote_enabled", "reply_quote_policy", "reply_quote_group_enabled",
                  "reply_quote_first_part_only", "reply_quote_skip_chars", "reply_mention_speaker_enabled",
                  "image_position"]},
       {id: "checks", title: "发送前检查", help: "",
@@ -525,7 +556,8 @@ window.CompanionReplyPage = (() => {
                 "enable_forbidden_word_recall", "recall_forbidden_words",
                 "recall_forbidden_scope", "recall_forbidden_word_case_sensitive", "reply_diagnostic_limit"]},
     ],
-    segmentedChoices: ["rule_mode", "part_gap_mode", "streaming_mode", "prompt_style_mode", "t2i_segmentation_mode"],
+    segmentedChoices: ["rule_mode", "part_gap_mode", "streaming_mode", "prompt_style_mode", "t2i_segmentation_mode",
+                       "reply_length_preference", "group_air_guard_mode", "reply_quote_policy", "attention_drift_level"],
     inputs: {
       content_cleanup_scope: "chips",
       private_tool_groups: "chips",
@@ -548,6 +580,7 @@ window.CompanionReplyPage = (() => {
         hideInput: true},
     },
     visibility: {
+      reply_quote_policy: {reply_quote_enabled: true},
       passive_cadence_engine: {passive_cadence_enabled: true},
       private_tool_groups: {private_tool_profile: "custom"},
       streaming_mode: {streaming: true},
@@ -605,6 +638,24 @@ window.CompanionReplyPage = (() => {
       private_image_self_recognition_hint: 3, video_self_recognition_hint: 3,
       framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
+      reply_length_preference: [
+        "回复篇幅", "回复太长", "回复简短", "字数控制", "短话", "小作文", "精简回复",
+      ],
+      max_segments: [
+        "最多消息数", "气泡条数", "拆成几条", "分条上限",
+      ],
+      group_air_guard_mode: [
+        "防话痨", "硬节奏", "轮次欠债", "空气护栏约束", "温和提示",
+      ],
+      reply_quote_policy: [
+        "智能引用", "按距离引用", "楼层引用", "消息引用策略",
+      ],
+      strip_action_brackets_enabled: [
+        "清理括号", "去括号", "动作戏括号", "戏腔净化", "保留颜文字",
+      ],
+      attention_drift_level: [
+        "话题联想", "注意力漂移", "接梗吐槽", "活泼度",
+      ],
       model_failure_notice: [
         "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
       ],
@@ -925,13 +976,24 @@ window.CompanionReplyPage = (() => {
     const lede = enabled
       ? `${boundary}，按「${rule}」规则切分，${streamingLabel}；最多 ${maxSegments} 条。`
       : "整段回复会作为一条消息发送；需要更自然的聊天节奏时再打开。";
+    const lengthPref = draft.reply_length_preference
+      ? choiceText("reply_length_preference", draft.reply_length_preference)
+      : "";
     const chips = [
       ["状态", enabled ? "已开启" : "已关闭"],
       ["接收", streaming ? "流式" : "完整"],
-      ["切分", draft.llm_controlled ? "模型 + 规则" : "仅规则"],
+      lengthPref ? ["篇幅", lengthPref] : ["切分", draft.llm_controlled ? "模型 + 规则" : "仅规则"],
       ["上限", `最多 ${maxSegments} 条`],
     ].map(([label, value]) => `<span class="text-chip"><small>${e(label)}</small>`
       + `<strong>${e(value)}</strong></span>`).join("");
+    const undoSnap = window.CompanionQuickstartWizard?.getLastExperienceUndo?.() || null;
+    const expStrip = `<div class="text-exp-strip" data-experience-preset-bar role="region" aria-label="互动质感一键切换">`
+      + `<div class="text-exp-copy"><strong>互动质感一键预设</strong><small>点选后先看纯中文前后差异再确认，逐组版本锁安全保存，随时一键撤销。</small></div>`
+      + `<div class="text-exp-actions">`
+      + `<button type="button" class="button small" data-experience-preset="classic_original">🌿 经典原味</button>`
+      + `<button type="button" class="button small primary" data-experience-preset="natural_upgraded">✨ 灵动升级（推荐）</button>`
+      + (undoSnap ? `<button type="button" class="button small" data-experience-undo>撤销刚才的「${e(undoSnap.presetLabel)}」</button>` : "")
+      + `</div></div>`;
     return `<section class="text-hero${enabled ? "" : " is-off"}" data-text-hero>`
       + `<div class="text-hero-copy"><p class="text-hero-kicker">TEXT / 分段回复</p>`
       + `<h2>${e(title)}</h2><p class="text-hero-lede">${e(lede)}</p>`
@@ -939,7 +1001,8 @@ window.CompanionReplyPage = (() => {
       + `<div class="text-hero-actions">`
       + `<button type="button" class="button small" data-text-preview>${icon("play")}立即预览</button>`
       + `<button type="button" class="button small" data-text-jump="segment">${icon("sliders-horizontal")}调整分段规则</button>`
-      + `</div><p class="text-hero-hint">间隔：${e(spacing)}；预览会按当前草稿离线计算，不调用模型。</p></div></section>`;
+      + `</div><p class="text-hero-hint">间隔：${e(spacing)}；预览会按当前草稿离线计算，不调用模型。</p></div></section>`
+      + expStrip;
 
   }
   let root = null, instance = null, version = 0, route = null, activeSections = spec.sections;
@@ -1147,6 +1210,14 @@ window.CompanionReplyPage = (() => {
       tone: "ok", iconName: "sparkles",
       text: "标准合并 · 推荐（默认）：基础等待 0.8–1.6 秒（总上限 3 秒）合并同一人的连发，最多 16 条，适合大多数普通群。",
     },
+    smart_natural: {
+      min_ms: 2000, max_ms: 4500, total_ms: 10000,
+      burst_enabled: false, burst_merge_scope: "group",
+      burst_window_seconds: 10, burst_rate_threshold: 4,
+      burst_merge_seconds: 6, burst_max_messages: 8,
+      tone: "ok", iconName: "sparkles",
+      text: "智能自然 · 推荐：安静群轻等 2 秒、热闹群多看 4.5 秒，裸图多等 4 秒等图说，纯表情包不拖慢节奏，被 @ 时 1.8 秒快响应。",
+    },
     speaker_burst: {
       min_ms: 800, max_ms: 1600, total_ms: 3000,
       burst_enabled: true, burst_merge_scope: "speaker",
@@ -1189,6 +1260,10 @@ window.CompanionReplyPage = (() => {
     const burstMerge = Number(draft.group_burst_merge_seconds ?? 6);
     const burstMax = Number(draft.group_burst_max_messages ?? 8);
     if (!burstOn) {
+      if (draft.group_debounce_preset === "smart_natural"
+          || (minMs === 2000 && maxMs === 4500 && totalMs === 10000)) {
+        return "smart_natural";
+      }
       return minMs === 800 && maxMs === 1600 && totalMs === 3000 ? "standard" : "custom";
     }
     if (minMs === 800 && maxMs === 1600 && totalMs === 3000
@@ -1237,6 +1312,13 @@ window.CompanionReplyPage = (() => {
     const burstRate = Number(d.group_burst_rate_threshold ?? 4);
     const burstMerge = Number(d.group_burst_merge_seconds ?? 6);
     const burstMax = Number(d.group_burst_max_messages ?? 8);
+    if (preset === "smart_natural") {
+      return {
+        tone: "ok",
+        iconName: "sparkles",
+        text: GROUP_DEBOUNCE_PRESETS.smart_natural.text,
+      };
+    }
     const title = choices.group_debounce_preset[preset] || "标准合并 · 推荐（默认）";
     if (!burstOn) {
       return {
@@ -2328,6 +2410,21 @@ window.CompanionReplyPage = (() => {
       const target = root?.querySelector?.(`[data-wb-group="${voiceJump}"]`);
       const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
       target?.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "start"});
+      return;
+    }
+    const expPreset = event.target.closest("[data-experience-preset]")?.dataset.experiencePreset;
+    if (expPreset && typeof window.CompanionQuickstartWizard?.openExperiencePresetDialog === "function") {
+      void window.CompanionQuickstartWizard.openExperiencePresetDialog(expPreset, {
+        onApplied: () => { instance?.refresh?.(); renderTextHero(); },
+      });
+      return;
+    }
+    if (event.target.closest("[data-experience-undo]")
+        && typeof window.CompanionQuickstartWizard?.undoLastExperiencePreset === "function") {
+      void window.CompanionQuickstartWizard.undoLastExperiencePreset().then(() => {
+        instance?.refresh?.();
+        renderTextHero();
+      });
       return;
     }
     const textJump = event.target.closest("[data-text-jump]")?.dataset.textJump;

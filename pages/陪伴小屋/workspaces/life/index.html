@@ -100,12 +100,13 @@
       <form id="config-form">
         <div class="config-grid">
           <label class="check"><input id="enabled" type="checkbox">启用生活日程总开关</label>
-          <label>日记时区<input id="timezone" type="text" value="Asia/Shanghai" required></label>
+          <label>角色时区模式<select id="timezone_mode"><option value="follow_user">跟随用户（同频陪伴）</option><option value="role_city">独立角色城市（异地时区）</option></select></label>
+          <label>角色统一时区<input id="timezone" type="text" list="life-timezone-presets" value="Asia/Shanghai" required>
+            <small class="muted">日记、作息与日程默认统一使用此时区。</small></label>
           <label class="check"><input id="diary_enabled" type="checkbox">每天写日记</label>
           <label>日记时间<input id="diary_time" type="time" value="23:50" required></label>
           <label class="check"><input id="sleep_enabled" type="checkbox">按角色作息自动入睡</label>
           <label>入睡时间<input id="sleep_time" type="time" value="00:30" required></label>
-          <label>入睡时区<input id="sleep_timezone" type="text" value="Asia/Shanghai" required></label>
           <label>自然浮动上限（分钟）<input id="sleep_variation_minutes" type="number" min="0" max="120" value="20" required>
             <small class="muted">实际入睡时刻沿近期趋势逐日平缓变化，同一天保持一致。</small></label>
           <label>入睡观察窗口（分钟）<input id="sleep_window_minutes" type="number" min="0" max="360" value="120" required></label>
@@ -114,6 +115,23 @@
           <label class="check"><input id="reading_share_in_group" type="checkbox">允许在群聊及其他窗口提及已读书目摘要</label>
           <label class="check"><input id="derive_enabled" type="checkbox">正文保存后提取摘要与梦境碎片</label>
         </div>
+        <datalist id="life-timezone-presets">
+          <option value="Asia/Shanghai"></option>
+          <option value="Asia/Tokyo"></option>
+          <option value="Asia/Hong_Kong"></option>
+          <option value="Asia/Taipei"></option>
+          <option value="Asia/Singapore"></option>
+          <option value="Europe/London"></option>
+          <option value="America/New_York"></option>
+          <option value="America/Los_Angeles"></option>
+          <option value="UTC"></option>
+        </datalist>
+        <details class="life-tz-override" id="sleep-timezone-override">
+          <summary><span>独立作息时区（可选，默认跟随上方角色统一时区）</span><small>单独覆盖</small></summary>
+          <div class="life-tz-override-body">
+            <label>作息独立时区<input id="sleep_timezone" type="text" list="life-timezone-presets" value="Asia/Shanghai" required></label>
+          </div>
+        </details>
         <div class="form-footer"><p class="muted">自动入睡需同时开启生活日程总开关和「按角色作息自动入睡」，并有已授权的私聊执行窗口；角色状态页的睡眠状态模拟是另一项设置。作息按角色共享。</p>
           <button class="primary" type="submit">保存设置</button></div>
       </form>
@@ -153,16 +171,19 @@
       </form>
     </section>
   </main>
-  <dialog id="editor" aria-labelledby="dialog-title">
-    <form id="editor-form"><div class="section-head"><h2 id="dialog-title">编辑</h2><button id="close-dialog" class="quiet" type="button" aria-label="关闭">关闭</button></div>
-      <p id="dialog-description" class="muted"></p>
-      <label id="title-field">标题<input id="text-title" maxlength="160"></label>
-      <label id="body-field">正文<textarea id="text-body" rows="12"></textarea></label>
-      <label id="glow-field">醒后余韵<textarea id="text-glow" rows="3"></textarea></label>
-      <label id="minutes-field">睡眠时长（分钟）<input id="minutes" type="number" min="1" max="1440" value="480"></label>
-      <label id="retry-field">书写记录<select id="dream-retry"><option value="">首次记录</option></select></label>
-      <p id="dialog-error" role="alert" hidden></p>
-      <div class="dialog-actions"><button id="dialog-submit" class="primary" type="submit">确认</button></div>
+  <dialog id="editor" class="life-modal" aria-labelledby="dialog-title" aria-modal="true">
+    <form id="editor-form" class="life-modal-form">
+      <div class="section-head life-modal-head"><h2 id="dialog-title">编辑</h2><button id="close-dialog" class="quiet" type="button" aria-label="关闭">关闭</button></div>
+      <div class="life-modal-body">
+        <p id="dialog-description" class="muted"></p>
+        <label id="title-field">标题<input id="text-title" maxlength="160" placeholder="例如：书名或章节标题"></label>
+        <label id="body-field">正文<textarea id="text-body" rows="12" placeholder="粘贴或输入完整原文，较长内容会自动切分为连续阅读片段…"></textarea></label>
+        <label id="glow-field">醒后余韵<textarea id="text-glow" rows="3"></textarea></label>
+        <label id="minutes-field">睡眠时长（分钟）<input id="minutes" type="number" min="1" max="1440" value="480"></label>
+        <label id="retry-field">书写记录<select id="dream-retry"><option value="">首次记录</option></select></label>
+        <p id="dialog-error" role="alert" hidden></p>
+      </div>
+      <div class="dialog-actions"><button id="cancel-dialog" class="secondary" type="button">取消</button><button id="dialog-submit" class="primary" type="submit">确认</button></div>
     </form>
   </dialog>
 </body>

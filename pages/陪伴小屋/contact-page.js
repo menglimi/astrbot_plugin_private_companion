@@ -1173,7 +1173,10 @@ window.CompanionContactPage = (() => {
         ${fieldBlock("免打扰 · 外圈", [
           toggle("quiet_enabled", "启用免打扰时段", "免打扰只决定「现在不开口」，不改动已登记的日程。"),
           timeRow("quiet_start", "开始", "quiet_end", "结束", span && span.from > span.to ? "跨午夜：" + hm(span.from) + " 至次日 " + hm(span.to) : "", {muted: !quietOn}),
-          textRow("quiet_timezone", "时区", "Asia/Shanghai", "环上游标与免打扰判定都用这个时区。"),
+          `<details class="ct-tz-override" data-contact-tz-override>
+            <summary><span>时区默认跟随角色统一设置（当前：${e(value("quiet_timezone") || "Asia/Shanghai")}）</span><small>单独覆盖</small></summary>
+            <div class="ct-tz-override-body">${textRow("quiet_timezone", "免打扰独立时区", "Asia/Shanghai", "环上游标与免打扰判定都用这个时区；一般只需在角色统一时区调整。")}</div>
+          </details>`,
         ], "is-ring-quiet")}
       </div></div>
     <div class="ct-rest">

@@ -1506,6 +1506,151 @@ window.CompanionProduct = (() => {
       api:kind==="designer"?"/"+HOST+"/persona-designer":kind==="identity"?catalog?.acquaintance_api
         :workspaceApi(kind)};
   }
+  let activeWorkspaceModal = null;
+  function openWorkspaceFormModal(spec) {
+    if (!spec || typeof spec !== "object" || typeof document?.createElement !== "function" || !document.body) {
+      return Promise.resolve(null);
+    }
+    const probe = document.createElement("dialog");
+    if (typeof probe.showModal !== "function") return Promise.resolve(null);
+    if (activeWorkspaceModal) {
+      try { activeWorkspaceModal.close("cancel"); } catch {}
+      activeWorkspaceModal.remove();
+      activeWorkspaceModal = null;
+    }
+    return new Promise(resolve => {
+      const dialog = probe;
+      dialog.id = "workspaceFormDialog";
+      dialog.className = "workspace-host-modal";
+      dialog.setAttribute("aria-modal", "true");
+      dialog.setAttribute("aria-labelledby", "workspaceFormModalTitle");
+      if (spec.danger) dialog.dataset.intent = "danger";
+
+      const form = document.createElement("form");
+      form.className = "workspace-host-modal-form";
+
+      const head = document.createElement("header");
+      head.className = "workspace-host-modal-head";
+      const title = document.createElement("h3");
+      title.id = "workspaceFormModalTitle";
+      title.textContent = String(spec.title || "编辑");
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "button small";
+      closeBtn.textContent = "关闭";
+      closeBtn.setAttribute("aria-label", "关闭弹窗");
+      head.append(title, closeBtn);
+
+      const body = document.createElement("div");
+      body.className = "workspace-host-modal-body";
+      if (spec.description) {
+        const desc = document.createElement("p");
+        desc.className = "workspace-host-modal-desc";
+        desc.textContent = String(spec.description);
+        body.append(desc);
+      }
+
+      const controls = new Map();
+      let firstControl = null;
+      const fields = Array.isArray(spec.fields) ? spec.fields : [];
+      for (const item of fields) {
+        const name = String(item?.name || "");
+        if (!name) continue;
+        const label = document.createElement("label");
+        label.className = "workspace-host-modal-field";
+        const span = document.createElement("span");
+        span.textContent = String(item.label || "");
+        let control;
+        if (item.kind === "textarea") {
+          control = document.createElement("textarea");
+          control.rows = Number(item.rows) || 10;
+        } else if (item.kind === "select") {
+          control = document.createElement("select");
+          for (const opt of Array.isArray(item.options) ? item.options : []) {
+            const optionEl = document.createElement("option");
+            optionEl.value = String(opt?.value ?? "");
+            optionEl.textContent = String(opt?.label ?? "");
+            control.append(optionEl);
+          }
+        } else {
+          control = document.createElement("input");
+          control.type = item.kind === "number" ? "number" : "text";
+          if (item.maxLength) control.maxLength = Number(item.maxLength);
+          if (item.min != null) control.min = String(item.min);
+          if (item.max != null) control.max = String(item.max);
+        }
+        control.name = name;
+        control.value = String(item.value ?? "");
+        if (item.placeholder) control.placeholder = String(item.placeholder);
+        if (item.required) control.required = true;
+        label.append(span, control);
+        body.append(label);
+        controls.set(name, control);
+        if (!firstControl) firstControl = control;
+      }
+
+      const errorEl = document.createElement("p");
+      errorEl.className = "workspace-host-modal-error";
+      errorEl.setAttribute("role", "alert");
+      errorEl.hidden = true;
+      body.append(errorEl);
+
+      const foot = document.createElement("footer");
+      foot.className = "workspace-host-modal-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "button";
+      cancelBtn.textContent = String(spec.cancelText || "取消");
+      const submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = spec.danger ? "button danger" : "button primary";
+      submitBtn.textContent = String(spec.submitText || "确认");
+      foot.append(cancelBtn, submitBtn);
+
+      form.append(head, body, foot);
+      dialog.append(form);
+      document.body.append(dialog);
+      activeWorkspaceModal = dialog;
+
+      let settled = false;
+      const finish = (submitted, values = {}) => {
+        if (settled) return;
+        settled = true;
+        if (activeWorkspaceModal === dialog) activeWorkspaceModal = null;
+        try { if (dialog.open) dialog.close(submitted ? "submit" : "cancel"); } catch {}
+        dialog.remove();
+        resolve({submitted, values});
+      };
+
+      closeBtn.addEventListener("click", () => finish(false));
+      cancelBtn.addEventListener("click", () => finish(false));
+      dialog.addEventListener("cancel", event => { event.preventDefault(); finish(false); });
+      dialog.addEventListener("click", event => {
+        if (event.target !== dialog || typeof dialog.getBoundingClientRect !== "function") return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right
+            || event.clientY < rect.top || event.clientY > rect.bottom) finish(false);
+      });
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        const values = {};
+        for (const [name, control] of controls.entries()) {
+          values[name] = control.value;
+          if (control.required && !String(control.value || "").trim()) {
+            errorEl.textContent = "请完整填写必填项后再确认。";
+            errorEl.hidden = false;
+            control.focus?.();
+            return;
+          }
+        }
+        finish(true, values);
+      });
+
+      dialog.showModal();
+      (firstControl || submitBtn).focus?.({preventScroll: true});
+    });
+  }
+
   let pendingWorkshopHandoff = null;
   function sendWorkspaceContext(owner, context) {
     let handoff = null;
@@ -1517,6 +1662,7 @@ window.CompanionProduct = (() => {
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
+        modalForm:typeof document?.createElement==="function",
         selection:{...selected},member_edit:context.member_edit||null,
         handoff,
         display:{role_name:roleLabel(),account_name:accountLabel(roleTarget()||{}),subject_name:subjectLabel(target()),scope_kind:context.scope_kind,
@@ -1659,6 +1805,15 @@ window.CompanionProduct = (() => {
       try{ confirmed=(await window.CompanionConfirm(message.request))===true; }
       catch(error){ code=error?.code||"host_confirm_failed"; }
       send({kind:"confirm-result",requestId:message.requestId,confirmed,code});
+      return;
+    }
+    if(message.kind==="modal-form"){
+      const result=await openWorkspaceFormModal(message.request);
+      if(!result){
+        send({kind:"modal-form-result",requestId:message.requestId,submitted:false,code:"host_modal_unavailable"});
+        return;
+      }
+      send({kind:"modal-form-result",requestId:message.requestId,submitted:result.submitted,values:result.values||{}});
       return;
     }
     if(message.kind==="designer-mode"){

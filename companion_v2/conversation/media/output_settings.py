@@ -106,6 +106,8 @@ def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None, e
 
 
 DEFAULTS = {
+    # 对话生图总开关：关闭后对话热路径零开销短路，兼容旧安装默认开启。
+    "chat_image_enabled": True,
     # 默认走规则引导：明确的图片请求会追加直接调用提示，工具目录保持稳定。
     "allow_user_requests": True, "trigger_mode": "rules",
     "group_enabled": True, "request_permission": "everyone",
@@ -173,6 +175,8 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         current = self.read(target, fields)
         values = {key.rsplit(".", 1)[-1]: item.value for key, item in current.fields.items()}
         values.update({key.rsplit(".", 1)[-1]: value for key, value in kwargs["changes"].items()})
+        if type(values.get("chat_image_enabled", True)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "chat_image_enabled must be boolean")
         for key, choices in CHOICES.items():
             if values.get(key) not in choices:
                 raise TaskError("image_output_configuration_invalid", "invalid image preference")
@@ -234,6 +238,9 @@ def image_request_denial(runtime, context, values):
     helper: the policy below governs requests made in a conversation, not the
     role's own proactive image workflow.
     """
+    if values.get("chat_image_enabled") is False:
+        return ("chat_image_disabled",
+                "chat image generation is disabled for this role")
     if not values.get("allow_user_requests") or values.get("trigger_mode") == "off":
         return ("image_requests_disabled",
                 "image requests are disabled for this role")

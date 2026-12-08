@@ -165,6 +165,7 @@ window.CompanionStateEditor = (() => {
           :key==="planning_density"?"sparse"
           :key===weeklyField?""
           :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
+          :key==="state_projection_style"?"structured"
           :key==="reply_cycle_hint_mode"?"default"
           :key==="background_gate_engine"?"auto_jev"
           :undefined;
@@ -479,7 +480,11 @@ window.CompanionStateEditor = (() => {
       const title=maintenance?.titles[kind]||"QQ 展示设置";
       const tokenReady=typeof (kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token)==="string";
       const kindFields=kind==="settings"||kind==="align"?[]:(maintenance?.fields(kind)||[]);
-      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
+      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>{
+        const raw=status.settings?.[key];
+        const fallback=key==="planning_density"?"sparse":key==="state_projection_style"?"structured":raw;
+        return !maintenance.validField(key,raw===undefined?fallback:raw);
+      });
       const unavailable=!tokenReady||(kind==="settings"?!editableFields(kind).every(key=>key==="typing_refresh_seconds"?Number.isInteger(status.settings?.[key])&&status.settings[key]>=1&&status.settings[key]<=10:key==="presence_priority"?(status.settings?.[key]===undefined||validPresencePriority(status.settings[key])):typeof status.settings?.[key]==="boolean")
         :kind==="align"?!maintenance.canAlign(status):!kindFields.length||invalidFields.length>0);
       const unavailableReason=!unavailable?"":!tokenReady?"角色编辑令牌尚未就绪，请先读取或刷新当前角色状态"

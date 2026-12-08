@@ -104,7 +104,7 @@
     }
   }
   const booleanFields = ["enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "reading_share_in_group", "derive_enabled"];
-  const configFields = [...booleanFields, "timezone", "diary_time", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
+  const configFields = [...booleanFields, "timezone_mode", "timezone", "diary_time", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
   const date = value => value ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
   const kind = item => item.kind === "dream" ? "梦境" : "日记";
   const display = () => bridge?.getContext?.()?.display || {};
@@ -151,6 +151,7 @@
     busy = value;
     document.querySelectorAll("button, select").forEach(b => { b.disabled = value; });
     $("close-dialog").disabled = false;
+    if ($("cancel-dialog")) $("cancel-dialog").disabled = false;
     $("newer").disabled = value || datePage === 0; $("older").disabled = value || !state?.next_date;
     $("more-activities").disabled = value || !nextActivityCursorForTab();
     $("first-activities").disabled = value || !activeActivityCursor();
@@ -159,7 +160,7 @@
     ["write-diary", "start-sleep"].forEach(id => { $(id).disabled = value || !state?.config.enabled || state?.host_state !== "running"; });
     /* 配置没读到（state 为 null）时别让用户对着能点的表单白点：整组禁用，
        具体原因由 load() 的提示给出，刷新成功后自动恢复。 */
-    $("config-form").querySelectorAll("input, button").forEach(el => { el.disabled = value || !state; });
+    $("config-form").querySelectorAll("input, select, button").forEach(el => { el.disabled = value || !state; });
     if ($("refresh")) $("refresh").disabled = value || loading;
   }
   async function api(method, body) {
@@ -383,9 +384,22 @@
     renderSleepPlan();
     if (!dirty) configFields.forEach(k => {
       const input = $(k);
+      if (!input) return;
       if (booleanFields.includes(k)) { const next = Boolean(state.config[k]); if (input.checked !== next) input.checked = next; }
-      else { const next = String(state.config[k] ?? ""); if (String(input.value ?? "") !== next) input.value = state.config[k]; }
+      else {
+        const raw = k === "timezone_mode"
+          ? (state?.sleep_schedule?.timezone_mode ?? state?.config?.timezone_mode ?? "follow_user")
+          : (state.config[k] ?? "");
+        const next = String(raw);
+        if (String(input.value ?? "") !== next) input.value = next;
+      }
     });
+    const sleepTzDetails = $("sleep-timezone-override");
+    if (sleepTzDetails && !dirty) {
+      const tz = String(state.config.timezone ?? "");
+      const sleepTz = String(state.config.sleep_timezone ?? "");
+      if (sleepTz && tz && sleepTz !== tz) sleepTzDetails.open = true;
+    }
     renderArchive(background); renderActivities(background); renderReceipts(background); controls(busy);
     if (state.failure_code) notice(errors[state.failure_code] || "生活日程已暂停，请检查执行权限与设置。", true);
   }
@@ -440,11 +454,58 @@
       }
     }
   }
-  function open(action, item = null) {
-    dialogAction = action; dialogItem = item;
+  function dialogSpecFor(action, item = null) {
     const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境" };
-    $("dialog-title").textContent = titles[action];
-    $("dialog-description").textContent = { withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也会停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。" }[action] || "确认当前记录后保存。";
+    const descriptions = {
+      withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。",
+      remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也会停止使用，删除后无法恢复。",
+      delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。",
+      wake: "确认醒来后，会独立记录这段睡眠的梦境。",
+      add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。",
+    };
+    const fields = [];
+    if (action === "add_text") {
+      fields.push({name: "title", label: "标题", kind: "text", maxLength: 160, required: true, value: "", placeholder: "例如：书名或章节标题"});
+      fields.push({name: "text", label: "正文", kind: "textarea", rows: 12, required: true, value: "", placeholder: "粘贴或输入完整原文，较长内容会自动切分为连续阅读片段…"});
+    } else if (["edit", "restore"].includes(action)) {
+      fields.push({name: "body", label: "正文", kind: "textarea", rows: 12, required: item?.kind !== "dream", value: item?.body || ""});
+      if (item?.kind === "dream") fields.push({name: "afterglow", label: "醒后余韵", kind: "textarea", rows: 3, required: false, value: item?.afterglow || ""});
+    } else if (action === "sleep") {
+      fields.push({name: "minutes", label: "睡眠时长（分钟）", kind: "number", min: 1, max: 1440, required: true, value: String(state?.config?.sleep_minutes ?? 480)});
+    } else if (action === "dream") {
+      const retrySelect = $("dream-retry");
+      const options = [...(retrySelect?.children || [])].map(opt => ({value: opt.value ?? "", label: opt.textContent ?? ""}));
+      fields.push({name: "retry_of", label: "书写记录", kind: "select", required: false, value: "", options: options.length ? options : [{value: "", label: "首次记录"}]});
+    }
+    return {
+      action,
+      title: titles[action] || "编辑",
+      description: descriptions[action] || "确认当前记录后保存。",
+      submitText: action === "add_text" ? "收存原文" : "确认",
+      cancelText: "取消",
+      danger: ["delete", "withdraw", "remove"].includes(action),
+      fields,
+    };
+  }
+  async function open(action, item = null) {
+    dialogAction = action; dialogItem = item;
+    const spec = dialogSpecFor(action, item);
+    if (typeof bridge?.openFormDialog === "function") {
+      const hostResult = await bridge.openFormDialog(spec);
+      if (hostResult !== null) {
+        if (!hostResult.submitted) return;
+        const values = hostResult.values || {};
+        const args = {};
+        if (action === "add_text") { args.title = values.title || ""; args.text = values.text || ""; }
+        if (["edit", "restore"].includes(action)) { args.body = values.body || ""; args.afterglow = item?.kind === "dream" ? (values.afterglow || "") : ""; }
+        if (action === "sleep") args.minutes = Number(values.minutes);
+        if (action === "dream" && String(values.retry_of || "").trim()) args.retry_of = String(values.retry_of).trim();
+        await send(action, args, item);
+        return;
+      }
+    }
+    $("dialog-title").textContent = spec.title;
+    $("dialog-description").textContent = spec.description;
     $("title-field").hidden = action !== "add_text";
     $("body-field").hidden = !["add_text", "edit", "restore"].includes(action);
     $("glow-field").hidden = !["edit", "restore"].includes(action) || item?.kind !== "dream";
@@ -453,6 +514,10 @@
     $("text-title").required = action === "add_text"; $("text-body").required = action === "add_text" || (["edit", "restore"].includes(action) && item?.kind !== "dream");
     $("minutes").value = state.config.sleep_minutes; $("dialog-error").hidden = true;
     $("editor").showModal();
+    const firstInput = action === "add_text" ? $("text-title")
+      : ["edit", "restore"].includes(action) ? $("text-body")
+      : action === "sleep" ? $("minutes") : null;
+    firstInput?.focus?.({preventScroll: true});
   }
   $("sleep-overview")?.addEventListener?.("toggle", () => {
     if (!settingSleepOverview) sleepOverviewUserToggled = true;
@@ -463,7 +528,14 @@
     syncSleepOverviewForTab(tab);
     controls(busy);
   }));
-  $("config-form").addEventListener("input", () => { dirty = true; });
+  $("config-form").addEventListener("input", e => {
+    dirty = true;
+    if (e?.target === $("timezone") && $("sleep_timezone")) {
+      const override = $("sleep-timezone-override");
+      if (!override?.open) $("sleep_timezone").value = $("timezone").value;
+    }
+  });
+  $("config-form").addEventListener("change", () => { dirty = true; });
   $("config-form").addEventListener("submit", e => {
     e.preventDefault();
     /* 状态没读到时 state 仍是 null：这里以前会直接读 state.edit_token 抛错，
@@ -471,7 +543,12 @@
     if (!state) { $("settings").open = true; notice("配置尚未读取成功，请先点「刷新记录」重试后再保存。", true); return; }
     try {
       const changes = {};
-      configFields.forEach(k => { changes[k] = booleanFields.includes(k) ? $(k).checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number($(k).value) : $(k).value; });
+      configFields.forEach(k => {
+        const input = $(k);
+        if (!input) return;
+        if (k === "timezone_mode" && !Object.hasOwn(state.config || {}, "timezone_mode") && !(state?.sleep_schedule && Object.hasOwn(state.sleep_schedule, "timezone_mode"))) return;
+        changes[k] = booleanFields.includes(k) ? input.checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number(input.value) : input.value;
+      });
       send("configure", { changes, edit_token: state.edit_token });
     } catch (error) { notice(error?.message || "保存失败，请刷新后重试。", true); }
   });
@@ -485,6 +562,12 @@
   });
   $("retry-form").addEventListener("submit", e => { e.preventDefault(); send("diary", { local_date: $("retry-date").value, retry_of: $("retry-id").value.trim() }); });
   $("close-dialog").addEventListener("click", () => $("editor").close());
+  $("cancel-dialog")?.addEventListener?.("click", () => $("editor").close());
+  $("editor").addEventListener("click", event => {
+    if (event.target !== $("editor") || typeof $("editor").getBoundingClientRect !== "function") return;
+    const box = $("editor").getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) $("editor").close();
+  });
   $("refresh").addEventListener("click", () => load(false, false, true));
   async function hostControl(action) {
     if (busy || !bridge) return;

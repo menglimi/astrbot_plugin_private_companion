@@ -647,19 +647,20 @@
     ], state.authorization?.identity_tier || person.identity_tier));
     const factsBlock = block("关系设定", "");
     if (core) {
-      factsBlock.body.append(facts([
-        ["对用户的称呼", profile.default_nickname], ["关系定位", profile.role_relation],
-        ["性别", profile.user_gender], ["生日/纪念日", profile.user_birthday],
-        ["职业", profile.user_occupation], ["相处方式", profile.interaction], ["其他补充", profile.extra],
-      ]));
-    } else {
-      const naming = element("div", undefined, "member-fields");
-      for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
-        naming.append(field(state, "profile", name, fieldLabels[name]));
-      factsBlock.body.append(naming,
-        field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
-        field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
+      const syncHint = element(
+        "p",
+        "此处与陪伴小屋「与我的关系」共享同一份资料，保存后双向同步。",
+        "member-core-sync-note",
+      );
+      syncHint.setAttribute("role", "note");
+      factsBlock.body.append(syncHint);
     }
+    const naming = element("div", undefined, "member-fields");
+    for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
+      naming.append(field(state, "profile", name, fieldLabels[name]));
+    factsBlock.body.append(naming,
+      field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
+      field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
     pane.append(factsBlock.root);
     return pane;
   }
@@ -1732,7 +1733,7 @@
     }
     panel.append(body);
     if (canConfigure && (state.pendingSave || state.pane === "contact" || state.pane === "reply"
-        || state.pane === "relationship" && !isCore
+        || state.pane === "relationship"
         || [...state.dirty].some(token => token.startsWith("person.") || token.startsWith("person_learning.")))) {
       panel.append(savebar(state));
     }

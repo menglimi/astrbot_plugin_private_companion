@@ -155,5 +155,40 @@
   color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.5}
 .qq-legend b{color:var(--t-text-soft);font-weight:650}
 
+/* 互动质感一键预设条（经典原味 ↔ 灵动升级） */
+.text-exp-strip{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  margin-top:var(--sp-3);
+  padding:var(--sp-3) var(--sp-4);
+  border:1px solid color-mix(in srgb,var(--t-accent) 22%,var(--t-line));
+  border-radius:var(--r-md);
+  background:color-mix(in srgb,var(--t-accent-quiet) 32%,var(--t-surface));
+}
+.text-exp-copy{
+  display:grid;
+  gap:var(--sp-1);
+  min-width:0;
+  flex:1 1 240px;
+}
+.text-exp-copy strong{
+  font-size:var(--fs-body);
+  color:var(--t-text-strong);
+}
+.text-exp-copy small{
+  font-size:var(--fs-micro);
+  color:var(--t-text-soft);
+  line-height:1.55;
+}
+.text-exp-actions{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  gap:var(--sp-2);
+}
+
 /* 分段页的预览按原顺序放在配置下方，不沿用回复页「有预览就两栏」的布局。 */
 #replyWorkspace.expression-text-focus:has(> [data-reply-part="preview"]:not([hidden])){display:block}

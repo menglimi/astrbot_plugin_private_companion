@@ -559,20 +559,240 @@
   border-top:1px solid var(--t-line);
 }
 
+/* === 顶层「经典原味 ↔ 灵动升级」一键体验预设区 & 纯中文差异弹窗 === */
+.qs-exp-section{
+  display:grid;
+  gap:var(--sp-3);
+  padding:var(--sp-4);
+  border:1px solid color-mix(in srgb,var(--t-accent) 20%,var(--t-line));
+  border-radius:var(--r-md);
+  background:color-mix(in srgb,var(--t-accent-quiet) 22%,var(--t-surface));
+}
+.qs-exp-head h4{
+  margin:0;
+  font-size:var(--fs-body);
+  color:var(--t-text-strong);
+}
+.qs-exp-head p{
+  margin:var(--sp-1) 0 0;
+  font-size:var(--fs-micro);
+  color:var(--t-text-soft);
+  line-height:1.55;
+}
+.qs-exp-grid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:var(--sp-3);
+}
+.qs-exp-card{
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:var(--sp-2);
+  padding:var(--sp-4);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface);
+  text-align:left;
+  cursor:pointer;
+  transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease,transform var(--dur-fast) ease,box-shadow var(--dur-fast) ease;
+}
+.qs-exp-card:hover:not(:disabled){
+  border-color:var(--t-accent);
+  transform:translateY(-1px);
+  box-shadow:var(--t-shadow);
+}
+.qs-exp-card.is-featured{
+  border-color:color-mix(in srgb,var(--t-accent) 36%,var(--t-line));
+  background:color-mix(in srgb,var(--t-accent-quiet) 36%,var(--t-surface));
+}
+.qs-exp-undo{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  flex-wrap:wrap;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-ok) 32%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-ok-quiet);
+  color:var(--t-ok-ink);
+  font-size:var(--fs-tiny);
+}
+
+.qs-exp-dialog{
+  position:fixed;
+  inset:0;
+  margin:auto;
+  width:min(620px,calc(100vw - var(--sp-6)));
+  max-height:min(86dvh,720px);
+  padding:0;
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-xl);
+  background:var(--t-surface-raised);
+  color:var(--t-text);
+  box-shadow:var(--t-shadow-lift);
+  overflow:hidden;
+}
+.qs-exp-dialog[open]{
+  display:flex;
+  flex-direction:column;
+}
+.qs-exp-dialog::backdrop{
+  background:var(--scrim);
+  backdrop-filter:blur(4px);
+}
+.qs-exp-dialog-form{
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  max-height:min(86dvh,720px);
+}
+.qs-exp-dialog-head{
+  flex:none;
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  padding:var(--sp-4) var(--sp-5);
+  border-bottom:1px solid var(--t-line);
+  background:var(--t-surface);
+}
+.qs-exp-dialog-head h3{
+  margin:var(--sp-2) 0 0;
+  font-size:var(--fs-title);
+  color:var(--t-text-strong);
+}
+.qs-exp-dialog-body{
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  display:grid;
+  gap:var(--sp-3);
+  padding:var(--sp-4) var(--sp-5);
+}
+.qs-exp-dialog-lead{
+  margin:0;
+  font-size:var(--fs-tiny);
+  line-height:1.65;
+  color:var(--t-text-soft);
+}
+.qs-exp-sleep-note{
+  margin:0;
+  padding:var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-warn) 38%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+  font-size:var(--fs-tiny);
+  line-height:1.6;
+}
+.qs-exp-diff-group{
+  display:grid;
+  gap:var(--sp-2);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface);
+}
+.qs-exp-diff-group h4{
+  margin:0;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  font-size:var(--fs-tiny);
+  color:var(--t-text-strong);
+}
+.qs-exp-tag-muted{
+  padding:calc(var(--sp-1) * .5) var(--sp-2);
+  border-radius:var(--r-pill);
+  border:1px solid var(--t-line);
+  background:var(--t-surface-soft);
+  color:var(--t-text-faint);
+  font-size:var(--fs-micro);
+}
+.qs-exp-diff-list{
+  list-style:none;
+  margin:0;
+  padding:0;
+  display:grid;
+  gap:var(--sp-2);
+}
+.qs-exp-diff-list li{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+  padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+  font-size:var(--fs-tiny);
+}
+.qs-exp-diff-label{
+  color:var(--t-text);
+  font-weight:600;
+}
+.qs-exp-diff-val{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-2);
+  color:var(--t-text-soft);
+}
+.qs-exp-diff-val em{
+  font-style:normal;
+  color:var(--t-text-faint);
+}
+.qs-exp-diff-val strong{
+  color:var(--t-accent-ink);
+}
+.qs-exp-empty{
+  margin:0;
+  padding:var(--sp-3);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+  font-size:var(--fs-tiny);
+}
+.qs-exp-dialog-status{
+  margin:0;
+  padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  font-size:var(--fs-tiny);
+}
+.qs-exp-dialog-status.is-error{
+  background:var(--t-risk-quiet);
+  color:var(--t-risk-ink);
+}
+.qs-exp-dialog-actions{
+  flex:none;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:var(--sp-2);
+  padding:var(--sp-3) var(--sp-5);
+  border-top:1px solid var(--t-line);
+  background:var(--t-surface-soft);
+}
+
 @media (max-width: 720px){
   .qs-shell{padding:var(--sp-4)}
   .qs-stepper{grid-template-columns:repeat(2,minmax(0,1fr))}
   .qs-live-facts{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .qs-preset-grid,.qs-eco-grid{grid-template-columns:minmax(0,1fr)}
+  .qs-preset-grid,.qs-eco-grid,.qs-exp-grid{grid-template-columns:minmax(0,1fr)}
   .qs-identity-card{align-items:flex-start}
 }
 :root[data-motion="off"] .qs-progress-rail i,
 :root[data-motion="off"] .qs-preset-card,
+:root[data-motion="off"] .qs-exp-card,
 :root[data-motion="off"] .qs-keep-card,
 :root[data-motion="off"] .qs-eco-card,
 :root[data-motion="off"] .qs-stepper li button,
 :root[data-motion="off"] .qs-field select,
 :root[data-motion="off"] .qs-field input{transition:none;transform:none}
 @media (prefers-reduced-motion: reduce){
-  .qs-progress-rail i,.qs-preset-card,.qs-keep-card,.qs-eco-card,.qs-stepper li button,.qs-field select,.qs-field input{transition:none;transform:none}
+  .qs-progress-rail i,.qs-preset-card,.qs-exp-card,.qs-keep-card,.qs-eco-card,.qs-stepper li button,.qs-field select,.qs-field input{transition:none;transform:none}
 }

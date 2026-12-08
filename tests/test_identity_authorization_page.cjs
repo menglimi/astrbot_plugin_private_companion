@@ -1254,7 +1254,7 @@ test("熟人卡只管理互动记忆，人工关系资料独立呈现", async ()
   assert.deepEqual(JSON.parse(JSON.stringify(reset.body.sections.person.reset_to_inherit)), ["acquaintance_enabled"]);
 });
 
-test("核心用户的人工关系资料只读，普通成员在独立页签编辑", async () => {
+test("核心用户与普通成员均可在人工关系资料页签就地编辑并保存", async () => {
   const fields = Object.fromEntries(["default_nickname", "user_gender", "user_birthday", "user_occupation",
     "role_relation", "interaction", "extra"].map(name => [name, {kind: "text", maximum_chars: 900}]));
   const profile = {edit_token: "profile-edit-1", fields, settings: {default_nickname: "小屋主人",
@@ -1263,13 +1263,25 @@ test("核心用户的人工关系资料只读，普通成员在独立页签编�
   const memberSettings = {"subject-1": {sections: {profile}}};
   const core = {...status("subject-1", []), identity_tier: "core"};
   const h = harness({persons: [person("subject-1", "阿澈", {identity_tier: "core"})], memberSettings,
-    authorizations: {"subject-1": core}});
+    authorizations: {"subject-1": core},
+    post: request => ({sections: {profile: {...profile,
+      edit_token: "profile-edit-1b", settings: {...profile.settings, ...request.body.sections.profile.changes}}}})});
   let detail = await open(h, "阿澈", "人工关系资料");
   assert.doesNotMatch(flat(detail), /核心用户的关系资料在自我页编辑/);
   assert.equal(findControl(detail, "熟人卡"), null);
-  assert.match(flat(detail), /已经确认的相处方式/);
-  assert.equal(findInput(detail, "对用户的称呼"), null);
-  assert.doesNotMatch(flat(detail), /保存资料/);
+  assert.match(flat(detail), /此处与陪伴小屋「与我的关系」共享同一份资料，保存后双向同步/);
+  const coreNickname = findInput(detail, "对用户的称呼");
+  assert.ok(coreNickname, "核心用户应可直接编辑人工关系资料");
+  assert.equal(coreNickname.value, "小屋主人");
+  coreNickname.value = "阿澈大人";
+  coreNickname.handlers.input();
+  assert.match(flat(detail), /保存资料/);
+  findControl(detail, "保存资料").handlers.click();
+  await h.send(request => request.method === "POST");
+  const coreSaved = h.requests.find(request => request.method === "POST");
+  assert.equal(coreSaved.route, "acquaintance/settings");
+  assert.equal(coreSaved.body.sections.profile.edit_token, "profile-edit-1");
+  assert.deepEqual(JSON.parse(JSON.stringify(coreSaved.body.sections.profile.changes)), {default_nickname: "阿澈大人"});
 
   const regular = {...person("subject-2", "阿澈的朋友"), subject_id: "subject-2", native_account_id: "subject-2"};
   const regularProfile = {...profile, edit_token: "profile-edit-2"};
@@ -1279,6 +1291,7 @@ test("核心用户的人工关系资料只读，普通成员在独立页签编�
     post: request => ({sections: {profile: {...regularProfile,
       edit_token: "profile-edit-3", settings: {...regularProfile.settings, ...request.body.sections.profile.changes}}}})});
   detail = await open(other, "阿澈的朋友", "人工关系资料");
+  assert.doesNotMatch(flat(detail), /此处与陪伴小屋「与我的关系」共享同一份资料/);
   const nickname = findInput(detail, "对用户的称呼");
   assert.ok(nickname);
   nickname.value = "阿澈的小伙伴";

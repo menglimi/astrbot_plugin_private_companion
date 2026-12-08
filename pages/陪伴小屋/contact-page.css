@@ -1785,6 +1785,25 @@
   }
 }
 
+/* 免打扰时区默认跟随角色统一时区，仅按需展开独立覆盖 */
+.ct-tz-override{
+  margin-top:var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.ct-tz-override summary{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);
+  padding:var(--sp-2) var(--sp-3);cursor:pointer;list-style:none;
+  font-size:var(--fs-tiny);color:var(--t-text-soft);
+}
+.ct-tz-override summary::-webkit-details-marker{display:none}
+.ct-tz-override summary small{
+  flex:none;color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;
+}
+.ct-tz-override[open] summary{border-bottom:1px solid var(--t-line)}
+.ct-tz-override-body{padding:var(--sp-3)}
+
 /* ===== 减弱动效 =====
    压时长到瞬时，而不是 animation:none——
    关掉动画会让依赖 transitionend 的逻辑永远不结算。

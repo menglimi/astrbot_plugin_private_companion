@@ -16,7 +16,7 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map(),pendingModals=new Map();let count=0,context=null,readyResolve,draftHandler=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
   const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
@@ -116,6 +116,10 @@
       const item=pendingConfirms.get(message.requestId);pendingConfirms.delete(message.requestId);
       item.resolve(message.code?null:message.confirmed===true);return;
     }
+    if(message.kind==="modal-form-result"&&pendingModals.has(message.requestId)){
+      const item=pendingModals.get(message.requestId);pendingModals.delete(message.requestId);
+      item.resolve(message.code?null:{submitted:message.submitted===true,values:message.values||{}});return;
+    }
     if(message.kind!=="response"||!pending.has(message.requestId))return;
     const item=pending.get(message.requestId);pending.delete(message.requestId);clearTimeout(item.timer);
     if(message.ok)item.resolve(message.data);else item.reject(Object.assign(new Error(message.error),
@@ -139,8 +143,16 @@
     pendingConfirms.set(requestId,{resolve});
     send({kind:"confirm",requestId,request});
   });}
+  /* 宿主顶层居中模态表单：避免自增高工作区 iframe 里的 <dialog> 沉到长列表底部。 */
+  function hostFormDialog(request){return new Promise(resolve=>{
+    if(!context||context.modalForm!==true){resolve(null);return;}
+    const requestId="modal-form-"+(++count);
+    pendingModals.set(requestId,{resolve});
+    send({kind:"modal-form",requestId,request});
+  });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
     confirm:request=>hostConfirm(request),
+    openFormDialog:request=>hostFormDialog(request),
     registerDraftHandler:handler=>{draftHandler=handler;},
     reportDraft:metadata=>send({kind:"draft-state",draft:metadata}),
     apiGet:(path,body,options)=>request("GET",path,body,options),

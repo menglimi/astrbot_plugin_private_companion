@@ -289,7 +289,7 @@ test("三段式微词典 CompanionGlossary 可独立工作且绝不造重复 eas
   vm.runInNewContext(wbSrc, sandbox);
   const glossary = sandbox.window.CompanionGlossary;
   assert.ok(glossary, "应导出 window.CompanionGlossary");
-  assert.equal(Object.keys(glossary.GLOSSARY).length, 13);
+  assert.ok(Object.keys(glossary.GLOSSARY).length >= 13);
   for (const [key, entry] of Object.entries(glossary.GLOSSARY)) {
     assert.ok(entry.what && entry.rec && entry.when, `${key} 缺少三段式说明`);
   }

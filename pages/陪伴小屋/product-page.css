@@ -194,6 +194,120 @@ body.room-editing .product-scope{display:none}
   background:var(--t-warn-quiet);color:var(--t-warn-ink);
 }
 
+/* 工作区顶层居中模态窗（书籍原文导入等表单由宿主直接挂 Top Layer，绝不沉底） */
+.workspace-host-modal{
+  position:fixed;
+  inset:0;
+  margin:auto;
+  width:min(640px,calc(100vw - var(--sp-6)));
+  max-height:min(86dvh,720px);
+  padding:0;
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-xl);
+  background:var(--t-surface-raised);
+  color:var(--t-text);
+  box-shadow:var(--t-shadow-lift);
+  overflow:hidden;
+}
+.workspace-host-modal[open]{
+  display:flex;
+  flex-direction:column;
+  animation:workspaceModalPop var(--dur-fast) ease both;
+}
+.workspace-host-modal::backdrop{
+  background:var(--scrim);
+  backdrop-filter:blur(4px);
+}
+@keyframes workspaceModalPop{
+  from{opacity:0;transform:translateY(var(--sp-2)) scale(.98)}
+  to{opacity:1;transform:none}
+}
+.workspace-host-modal-form{
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  max-height:min(86dvh,720px);
+}
+.workspace-host-modal-head{
+  flex:none;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  padding:var(--sp-4) var(--sp-5);
+  border-bottom:1px solid var(--t-line);
+  background:var(--t-surface);
+}
+.workspace-host-modal-head h3{
+  margin:0;
+  font-size:var(--fs-title);
+  color:var(--t-text-strong);
+}
+.workspace-host-modal-body{
+  flex:1 1 auto;
+  min-height:0;
+  overflow-y:auto;
+  display:grid;
+  gap:var(--sp-3);
+  padding:var(--sp-4) var(--sp-5);
+}
+.workspace-host-modal-desc{
+  margin:0;
+  font-size:var(--fs-tiny);
+  line-height:1.6;
+  color:var(--t-text-soft);
+}
+.workspace-host-modal-field{
+  display:grid;
+  gap:var(--sp-1);
+}
+.workspace-host-modal-field span{
+  font-size:var(--fs-tiny);
+  font-weight:600;
+  color:var(--t-text-strong);
+}
+.workspace-host-modal-field input,
+.workspace-host-modal-field textarea,
+.workspace-host-modal-field select{
+  width:100%;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-sm);
+  background:var(--t-surface);
+  color:var(--t-text);
+  font:inherit;
+  font-size:var(--fs-body);
+  line-height:1.6;
+}
+.workspace-host-modal-field textarea{
+  min-height:180px;
+  resize:vertical;
+}
+.workspace-host-modal-field :is(input,textarea,select):focus-visible{
+  outline:2px solid var(--t-focus);
+  outline-offset:1px;
+  border-color:var(--t-accent);
+}
+.workspace-host-modal-error{
+  margin:0;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb,var(--t-risk) 38%,var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-risk-quiet);
+  color:var(--t-risk-ink);
+  font-size:var(--fs-tiny);
+}
+.workspace-host-modal-actions{
+  flex:none;
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:var(--sp-2);
+  padding:var(--sp-3) var(--sp-5);
+  border-top:1px solid var(--t-line);
+  background:var(--t-surface-soft);
+}
+
 @media(prefers-reduced-motion:reduce){
-  .furniture-brief-tile{transition:none}
+  .furniture-brief-tile,.workspace-host-modal[open]{transition:none;animation:none}
 }
