@@ -24,6 +24,7 @@ from companion_v2.execution.runner import CAPACITY_REFUSALS, ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.model_gateway.service import BackgroundValidationError
 from companion_v2.sources.privacy import redact_text
 
 from .adb import AdbClient, AdbError
@@ -43,6 +44,7 @@ KIND = "phone.act"
 OWNER = "device.phone"
 NOTICE_OWNER = "phone.notice"
 logger = logging.getLogger(__name__)
+REVISED_TASK = "phone_task_revised"
 QUEUE_PREFIX = "phone.task.v1:"
 MAX_TASKS = 32
 MAX_GOAL_CHARS = 500
@@ -52,7 +54,7 @@ STEP_DELAY_SECONDS = 6.0
 REPLAY_SETTLE_SECONDS = 1.5
 TASK_LIFETIME_SECONDS = 7200
 NOTICE_LIFETIME = timedelta(minutes=5)
-ROLE_INSTRUCTION = "保持原人格。这是你自己在用手机完成一件事，不是回复用户，也不对用户说话。"
+ROLE_INSTRUCTION = "按手机动作协议输出一个 JSON 对象。用角色口吻写 done 或 fail 的 reason。"
 SCREEN_CAPTURE_ERRORS = {
     "adb_screen_off": "手机处于息屏状态。请点亮后再查看。",
     "adb_unlock_required": "手机处于锁屏状态。请解锁后再查看。",
@@ -147,6 +149,7 @@ class PhoneActionService:
         self.pending: dict[str, PhoneTaskRecord] = {}
         self._workers: dict[str, asyncio.Task] = {}
         self._settled_steps = set()
+        self._observing_steps: set[str] = set()
         self.runner = None
         self.tasks = self.gateway = self.app = None
         self._closed = False
@@ -210,11 +213,15 @@ class PhoneActionService:
                 continue
         return tuple(records)
 
-    def _save(self, record: PhoneTaskRecord) -> None:
+    def _save(self, record: PhoneTaskRecord) -> bool:
         value = json.dumps(record.document(), ensure_ascii=False, sort_keys=True)
         with self.runtime.transaction() as connection:
-            connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (self._key(record.task_id), value))
+            cursor = connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                WHERE json_extract(runtime_metadata.value, '$.outcome') IS NOT ?
+                   OR json_extract(excluded.value, '$.outcome') IS ?""",
+                (self._key(record.task_id), value, REVISED_TASK, REVISED_TASK))
+            return cursor.rowcount == 1
 
     # -- creation ------------------------------------------------------
 
@@ -223,9 +230,9 @@ class PhoneActionService:
             raise TaskError("phone_screen_request_invalid", "a screen read needs its original message ID")
         return self.create(context, question, max_steps=1, screen_request_id=request_id)
 
-    def create(self, context: TaskContext, goal: str, *, delay_minutes: int = 0,
+    def create(self, context: TaskContext, goal: str, *, delay_minutes: int | None = None,
                max_steps: int | None = None, shopping: bool = False, resume_checkout: bool = False,
-               screen_request_id: str = "") -> dict:
+               screen_request_id: str = "", revise_current: bool = False) -> dict:
         if context.scope.kind is not ScopeKind.PRIVATE or context.audience.recipients != (context.actor.subject,):
             raise TaskError("phone_private_required", "a phone task belongs to one private window")
         goal = (goal or "").strip()
@@ -239,7 +246,8 @@ class PhoneActionService:
         steps = settings.max_steps if max_steps is None else int(max_steps)
         if not 1 <= steps <= settings.max_steps:
             raise TaskError("phone_steps_invalid", "requested steps exceed the configured budget")
-        if not 0 <= int(delay_minutes) <= 1440:
+        delay = int(delay_minutes or 0)
+        if not 0 <= delay <= 1440:
             raise TaskError("phone_delay_invalid", "phone task delay must be within one day")
         now = self.tasks.now() if self.tasks is not None else datetime.now().astimezone()
         if self.tasks is not None:
@@ -252,8 +260,8 @@ class PhoneActionService:
         record = PhoneTaskRecord(
             identifier, json.dumps(json.loads(encode(context)), ensure_ascii=False, sort_keys=True),
             goal, "active", 0, steps, (), stamp(now),
-            stamp(now + timedelta(minutes=int(delay_minutes))),
-            stamp(now + timedelta(minutes=int(delay_minutes), seconds=TASK_LIFETIME_SECONDS)),
+            stamp(now + timedelta(minutes=delay)),
+            stamp(now + timedelta(minutes=delay, seconds=TASK_LIFETIME_SECONDS)),
             shopping=shopping or resume_checkout, resume_checkout=resume_checkout, screen_read=screen_read)
         with self.runtime.transaction():
             prior = self._read(identifier) if screen_read else None
@@ -261,14 +269,21 @@ class PhoneActionService:
                 record = prior
             else:
                 records = tuple(item for item in self._records() if datetime.fromisoformat(item.expires_at) > now)
+                revised_task_id = ""
+                if revise_current:
+                    record, revised_task_id = self._revise_current(
+                        record, context, records, keep_delay=delay_minutes is None,
+                        max_steps=settings.max_steps if max_steps is None else None,
+                    )
                 previous = None
-                if resume_checkout:
+                if resume_checkout and not revise_current:
                     previous = next((item for item in records if item.shopping
                                      and context.same_window(TaskContext.restore(json.loads(item.context_json)))), None)
                 if any(item.state == "active" or (item.state == "awaiting_confirmation"
-                       and item is not previous and not screen_read) for item in records):
+                       and item is not previous and not screen_read)
+                       for item in records if item.task_id != revised_task_id):
                     raise TaskError("phone_busy", "the phone already has an active task or checkout")
-                if resume_checkout:
+                if resume_checkout and not revise_current:
                     if previous is None or previous.state not in ("awaiting_confirmation", "failed"):
                         raise TaskError("phone_checkout_unavailable", "没有可从当前结账页接续的手机订单。")
                     if previous.state == "awaiting_confirmation":
@@ -276,8 +291,38 @@ class PhoneActionService:
                                            outcome="phone_checkout_revised"))
                 self._save(record)
         self.notify()
-        return {"task_id": identifier, "state": record.state, "goal": record.goal, "max_steps": record.max_steps,
-                "starts_at": record.next_at}
+        result = {"task_id": record.task_id, "state": record.state, "goal": record.goal,
+                  "max_steps": record.max_steps, "starts_at": record.next_at}
+        if revise_current:
+            result["revised"] = True
+        return result
+
+    def _revise_current(self, draft, context, records, *, keep_delay, max_steps):
+        previous = next((item for item in records
+                         if item.state in ("active", "awaiting_confirmation") and not item.screen_read
+                         and context.same_window(TaskContext.restore(json.loads(item.context_json)))), None)
+        if previous is None:
+            raise TaskError("phone_revision_unavailable", "当前私聊没有待修改的手机任务。")
+        checkout = previous.checkout or {}
+        action_started = previous.history and previous.history[-1].get("code") == "phone_action_started"
+        if (checkout.get("payment_started_at") or checkout.get("meituan_stage")
+                or (checkout.get("approved") and action_started)):
+            raise TaskError("phone_checkout_in_progress", "原订单已进入付款核对，请先等核对结果。")
+
+        next_at = draft.next_at
+        expires_at = draft.expires_at
+        if keep_delay and previous.step == 0 and previous.next_at > next_at:
+            next_at = previous.next_at
+            expires_at = previous.expires_at
+        updated = replace(
+            draft, task_id="phone-" + digest([previous.task_id, draft.task_id, "revision"])[:32],
+            shopping=previous.shopping or draft.shopping,
+            next_at=next_at, expires_at=expires_at,
+            max_steps=min(previous.max_steps, max_steps) if max_steps is not None else draft.max_steps,
+        )
+        self._save(replace(previous, state="cancelled", checkout=None, notice="", notice_at="",
+                           outcome=REVISED_TASK))
+        return updated, previous.task_id
 
     def cancel(self, task_id: str) -> bool:
         record = self._read(task_id)
@@ -457,7 +502,8 @@ class PhoneActionService:
                              notice="上一步手机操作的结果未确认，请查看手机上的实际进度。")
                 continue
             inflight = replace(record, inflight_at=stamp(now))
-            self._save(inflight)
+            if not self._save(inflight):
+                continue
             identifier = "phone-step-" + digest([record.task_id, record.step])[:32]
             spec = TaskSpec(identifier, TaskContext.restore(json.loads(record.context_json)), KIND,
                             identifier, identifier, now, now + timedelta(seconds=STEP_TIMEOUT_SECONDS))
@@ -533,8 +579,14 @@ class PhoneActionService:
         if record is None:
             raise TaskError("phone_task_unavailable", "the prepared phone step is no longer held")
         stored = self._read(record.task_id)
-        if (stored is None or stored.state == "cancelled"
-                or (spec.task_id not in self._settled_steps
+        # An ADB call already in progress owns the device until that call returns.
+        # Superseded decisions still cannot cross the action boundary below.
+        draining = (stored is not None and stored.outcome == REVISED_TASK and stored.step == record.step
+                    and (spec.task_id in self._observing_steps or (
+                        len(stored.history) > len(record.history)
+                        and stored.history[-1].get("code") == "phone_action_started")))
+        if (stored is None or (stored.state == "cancelled" and not draining)
+                or (spec.task_id not in self._settled_steps and not draining
                     and (stored.state != "active" or stored.step != record.step))):
             raise TaskError("phone_task_changed", "the phone task changed before its step ran")
         settings = self.settings(spec.context)
@@ -545,13 +597,17 @@ class PhoneActionService:
         require(self.tasks.check_context_access(spec.context, action=KIND, observed_at=at))
         return True
 
+    def _require_active_step(self, record):
+        current = self._read(record.task_id)
+        if current is None or current.state != "active" or current.step != record.step:
+            raise TaskError("phone_task_changed", "the phone task changed before its step ran")
+        return current
+
     async def generate(self, run):
         record = self.pending.get(run.task.task_id)
         if record is None:
             raise TaskError("phone_task_unavailable", "the prepared phone step is no longer held")
-        stored = self._read(record.task_id)
-        if stored is None or stored.state != "active" or stored.step != record.step:
-            raise TaskError("phone_task_changed", "the phone task changed before its step ran")
+        stored = self._require_active_step(record)
         settings = self.settings(run.task.spec.context)
         if not settings.enabled:
             raise TaskError("phone_disabled", "the phone channel was disabled before this step")
@@ -568,6 +624,8 @@ class PhoneActionService:
                                ime=settings.unicode_input,
                                ime_restore_seconds=settings.ime_restore_seconds)
         at = self.tasks.now()
+        self._require_active_step(stored)
+        self._observing_steps.add(run.task.task_id)
         try:
             if stored.screen_read:
                 observation = await asyncio.to_thread(session.observe, stored.step, read_only=True)
@@ -583,6 +641,9 @@ class PhoneActionService:
                           else "读取手机画面失败，请检查手机。")
             self._finish(stored, state="failed", code=error.code, notice=notice)
             raise TaskError(error.code, str(error)) from error
+        finally:
+            self._observing_steps.discard(run.task.task_id)
+        self._require_active_step(stored)
         if stored.screen_read:
             return await self._describe_screen(run, stored, observation, at)
         if stored.checkout:
@@ -619,7 +680,13 @@ class PhoneActionService:
             "\n本轮允许的动作：" + ", ".join(sorted(allowed)) +
             "\n\n" + decision_prompt(stored.goal, observation, history, screenshot_attached=image is not None))
         try:
-            completion = await self.gateway.generate(run, request)
+            action = await self._generate_decision(
+                run, request, lambda text: parse_decision(text, checkout=stored.shopping),
+            )
+        except DecisionError as error:
+            self._finish(stored, state="failed", code=error.code,
+                         notice="视觉模型没能给出有效的下一步。这一步没有执行，手机留在当前页面。")
+            raise TaskError(error.code, str(error)) from error
         except TaskError as error:
             if error.code == "phone_model_rate_limited":
                 self._finish(stored, state="failed", code=error.code,
@@ -628,12 +695,6 @@ class PhoneActionService:
                 self._finish(stored, state="failed", code="phone_model_failed",
                              notice="手机视觉决策失败，本次操作已暂停。")
             raise
-        text = completion.draft.text if completion.draft is not None else ""
-        try:
-            action = parse_decision(text, checkout=stored.shopping)
-        except DecisionError as error:
-            self._finish(stored, state="failed", code="phone_decision_invalid", notice="手机操作决策格式出错，当前页面已保留。")
-            raise TaskError("phone_decision_invalid", str(error)) from error
         if isinstance(action, CheckoutDecision):
             return await self._offer_checkout(run, stored, observation, action, settings)
         if action.kind not in settings.allowed:
@@ -664,6 +725,22 @@ class PhoneActionService:
         return await self._execute(run, stored, observation, session, action,
                                    skill_tap=screen.tap(observation, action) if screen else None)
 
+    async def _generate_decision(self, run, request, parse):
+        def validate(completion):
+            text = completion.draft.text if completion.draft is not None else ""
+            try:
+                return parse(text)
+            except DecisionError as error:
+                detail = str(error)
+                if detail.startswith("phone action contains unknown fields"):
+                    detail = "只填写所选动作需要的字段和协议允许的可选字段"
+                feedback = ("上一次动作格式校验失败。按同一画面重发，手机尚未执行这一步。"
+                            "只给一个 kind 动作对象，使用英文双引号和整数坐标。校验提示：" + detail)
+                raise BackgroundValidationError(error, feedback) from error
+
+        _, decision = await self.gateway.generate_with_validation_retry(run, request, validate)
+        return decision
+
     @staticmethod
     def _prompt_request(run, at, image, instruction):
         context = run.task.spec.context
@@ -680,8 +757,18 @@ class PhoneActionService:
             raise TaskError("phone_screen_image_unavailable", "the current screen image is unavailable")
         request = self._prompt_request(run, at, image, SCREEN_READ_INSTRUCTION +
             f"\ngoal: {record.goal}\n\nobservation:\n{observation.prompt_text(annotated=False)}")
+
+        def parse_screen(text):
+            result = parse_decision(text)
+            if result.kind not in ("done", "fail") or not result.reason:
+                raise DecisionError("phone_screen_result_invalid", "读屏只允许 done 或 fail，并填写 reason")
+            return result
+
         try:
-            completion = await self.gateway.generate(run, request)
+            result = await self._generate_decision(run, request, parse_screen)
+        except DecisionError as error:
+            self._finish(record, state="failed", code=error.code, notice="视觉模型未返回可用的手机画面解读。")
+            raise TaskError(error.code, str(error)) from error
         except TaskError as error:
             if error.code in ("model_capability_mismatch", "model_provider_unavailable", "model_task_unregistered"):
                 notice = "已取得手机画面。请在「模型与连接」为手机操作配置支持图片输入的模型。"
@@ -691,13 +778,6 @@ class PhoneActionService:
                 notice = "已取得手机画面，视觉模型这次未能返回解读。"
             self._finish(record, state="failed", code=error.code, notice=notice)
             raise
-        try:
-            result = parse_decision(completion.draft.text if completion.draft is not None else "")
-            if result.kind not in ("done", "fail") or not result.reason:
-                raise DecisionError("phone_screen_result_invalid", "a screen read needs an answer or a reason")
-        except DecisionError as error:
-            self._finish(record, state="failed", code=error.code, notice="视觉模型未返回可用的手机画面解读。")
-            raise TaskError(error.code, str(error)) from error
         answer = redact_text(result.reason)
         ok = result.kind == "done"
         step = PhoneStep(1, PhoneAction(result.kind), ok, answer, "" if ok else "phone_screen_unclear",
@@ -728,12 +808,14 @@ class PhoneActionService:
         # between the tap and the receipt, the step stays inflight and the
         # scheduler retires the whole task as an unknown action instead of
         # repeating a side effect nobody observed.
-        run.begin_effect()
         started = stamp(self.tasks.now())
         pending_step = PhoneStep(stored.step + 1, action, False, "动作已开始，结果未记录",
                                  "phone_action_started", observation.screenshot_sha256,
                                  started_at=started)
-        self._save(replace(stored, history=(*stored.history, pending_step.document())))
+        with self.runtime.transaction():
+            self._require_active_step(stored)
+            run.begin_effect()
+            self._save(replace(stored, history=(*stored.history, pending_step.document())))
         try:
             if (action.kind == "tap_text" and checkout_visible(observation)
                     and tap_position(observation, action) is None):
@@ -781,11 +863,12 @@ class PhoneActionService:
             if not began:
                 run.begin_effect()
             run.record_operation(run.task.task_id)
-            self._save(record)
-            if learn:
+            saved = self._save(record)
+            if saved and learn:
                 self.skills.remember(run.task.spec.context, record.goal, record.shopping, record.history, at)
             self._settled_steps.add(run.task.task_id)
-        self._queue_notice(record, at)
+        if saved:
+            self._queue_notice(record, at)
         return TaskResult("succeeded", "committed", result_ref=record.task_id,
                           operation_id=run.task.task_id, receipt_ref=run.task.task_id)
 
@@ -907,8 +990,8 @@ class PhoneActionService:
         at = self.tasks.now()
         finished = replace(record, state=state, inflight_at="", checkout=None, outcome=code,
                            notice=notice, notice_at=stamp(at) if notice else "")
-        self._save(finished)
-        self._queue_notice(finished, at)
+        if self._save(finished):
+            self._queue_notice(finished, at)
 
 
 def _history_step(item: dict) -> PhoneStep:

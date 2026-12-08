@@ -28,7 +28,8 @@ class ParseDecisionTests(unittest.TestCase):
         self.assertEqual(action.kind, "done")
 
     def test_rejects_non_json_and_unknown_fields(self):
-        for text in ("looks good", '{"action":"tap"}', '{"action":"shell","text":"rm -rf /"}'):
+        for text in ("looks good", '{"action":"tap"}', '{"action":"shell","text":"rm -rf /"}',
+                     '{"kind":"done","kind":"tap","x":30,"y":40}'):
             with self.assertRaises(DecisionError) as caught:
                 parse_decision(text)
             self.assertEqual(caught.exception.code, "phone_decision_invalid")

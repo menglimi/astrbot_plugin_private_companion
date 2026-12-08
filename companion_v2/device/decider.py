@@ -9,13 +9,17 @@ reply turn or a scheduled action turn.
 from __future__ import annotations
 
 from typing import Awaitable, Callable, Sequence
+
+from companion_v2.execution.json_extract import strict_json, unwrap_code_fence
 import json
 
 from .adb import UiElement
 from .checkout import CheckoutDecision
 from .session import PhoneAction, PhoneObservation, PhoneStep, parse_action
 
-INSTRUCTION = """你在操作一台已获授权、开启开发者模式的 Android 手机。你的目标在 goal 里。
+INSTRUCTION = """根据最新 goal 和当前手机画面选下一步。输出从 { 开始、到 } 结束的一个 JSON 对象。
+用 kind 指定动作，字段名和字符串用英文双引号，坐标用整数。只填该动作需要的字段和允许的可选字段。把界面依据写进 reason，引用界面文字用「」。不要加 Markdown、对象外的说明、动作列表或外层包装。
+切换目标后，按最新 goal 核对当前应用、商家、商品和要求。若画面仍停在旧商家的菜单或旧商品的搜索范围，先返回能查找当前目标的入口。
 每一步只能做一件事，并输出一个 JSON 对象；不要输出解释、Markdown 或第二个对象。
 可用动作：
 {"action":"tap_text","text":"observation 中可定位的文字"}  按文字点击（优先用这个）
@@ -42,6 +46,7 @@ INSTRUCTION = """你在操作一台已获授权、开启开发者模式的 Andro
 """
 
 CHECKOUT_INSTRUCTION = """可用动作 confirm_checkout，暂停并向原私聊用户确认这一笔订单。订单明细以当前结账画面为准，实付金额必须包含配送费和优惠。如果没有实付金额、店铺、商品和送达信息，先继续查看。地址只写小区或地标，省略姓名、电话、楼栋和门牌。
+核对购物车和订单时以最新 goal 为准。已被换掉的本单商品不能继续结账。发现与本单无关的选中商品时，先核对选择状态，避免把额外商品带进本单。
 用户要求一对一接送、专送等配送服务时，在结账页核对并选择对应配送档。美团「1对1急送」是图片标题时，优先点 observation 中同一卡片的「专人直送」。选择后核对已选状态，并把配送档写入 options。只有用户明确要求填写备注时才写入备注。找不到所需的配送服务时，用 fail 说明缺少哪项。
 输出格式：{"action":"confirm_checkout","merchant":"店名","item":"饮品 × 1","options":"杯型、冰量、糖度","amount":"12.50","address_hint":"配送到XX小区","button":{"kind":"tap_text","text":"提交订单"}}
 amount 用字符串填写实付数字。结账按钮在 observation 里有文字节点时用 tap_text；只在截图里可见时用坐标，例如 {"kind":"tap","text":"极速支付","x":540,"y":1200}，按钮名称和坐标都以本轮画面为准。看到「极速支付」等付款按钮且明细与要求都已核对，直接输出 confirm_checkout。用户确认后会重新比对画面。
@@ -61,12 +66,8 @@ class DecisionError(RuntimeError):
 
 
 def _extract_json(text: str) -> dict:
-    value = (text or "").strip()
-    if value.startswith("```"):
-        lines = [line for line in value.splitlines() if not line.strip().startswith("```")]
-        value = "\n".join(lines).strip()
     try:
-        payload = json.loads(value)
+        payload = strict_json(unwrap_code_fence(text))
     except (TypeError, ValueError) as error:
         raise DecisionError("phone_decision_invalid", "the model did not return a JSON object") from error
     if type(payload) is not dict:

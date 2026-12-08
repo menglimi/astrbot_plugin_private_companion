@@ -301,8 +301,10 @@ class ModelGatewayTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
         self.responses["fallback"] = ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref="fallback:unavailable")
 
         async def primary(envelope):
-            if "上一次回复无法解析" not in envelope.original.instruction:
+            if "上一次输出无法解析" not in envelope.original.user_instruction:
                 return invalid
+            self.assertEqual(envelope.original.instruction, request.instruction)
+            self.assertIn("使用本轮允许的一个 kind", envelope.original.user_instruction)
             return ProviderResponse("generated", ModelDraft(action, ()), Amount(15, 40), "primary:repaired")
 
         self.responses["primary"] = primary
