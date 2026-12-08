@@ -11,7 +11,7 @@ import sys
 import types
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 
 def _ensure_astrbot_stubs():
@@ -74,7 +74,7 @@ from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_context import build_core_reply_prompt
 from astrbot_host.core_reply_mobile import location_scene_snapshot
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
-from astrbot_host.native_extensions.reality import mobile_gateway
+from astrbot_host.native_extensions.reality import amap_geocode, mobile_gateway
 from astrbot_host.native_extensions.reality.host_delivery import RealityHostDelivery, _location_changed
 from astrbot_host.native_extensions.reality.mobile_gateway import (
     MobileGatewayMixin, _MobileRequestState, _mobile_request_state,
@@ -181,6 +181,41 @@ class _GatewayHarness(MobileGatewayMixin):
             if not pending:
                 return
             await asyncio.gather(*pending, return_exceptions=True)
+
+
+class AmapCoordinateConversionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reverse_geocoder_uses_converted_gps_coordinates(self):
+        cases = (
+            ({"status": "1", "locations": "116.397900,39.908100"}, "116.397900,39.908100"),
+            ({"status": "0", "info": "SERVICE_NOT_AVAILABLE"}, "116.391000,39.907000"),
+            ({"status": "1", "locations": "nan,100"}, "116.391000,39.907000"),
+            (asyncio.TimeoutError(), "116.391000,39.907000"),
+        )
+        for conversion, expected_location in cases:
+            with self.subTest(conversion=conversion):
+                def http_response(payload):
+                    response = MagicMock(status=200, json=AsyncMock(return_value=payload))
+                    context = MagicMock()
+                    context.__aenter__.return_value = response
+                    return context
+
+                geocode = {"status": "1", "regeocode": {"addressComponent": {"district": "东城区"}}}
+                session = MagicMock()
+                conversion_result = conversion if isinstance(conversion, Exception) else http_response(conversion)
+                session.get.side_effect = [conversion_result, http_response(geocode)]
+                session_scope = MagicMock()
+                session_scope.__aenter__.return_value = session
+                with patch.object(amap_geocode.aiohttp, "ClientSession", return_value=session_scope):
+                    result = await amap_geocode.reverse_geocode(39.907, 116.391, api_key="test-key")
+
+                self.assertEqual(result["district"], "东城区")
+                convert_call, geocode_call = session.get.call_args_list
+                self.assertEqual(convert_call.args, (amap_geocode.AMAP_COORDINATE_CONVERT_URL,))
+                self.assertEqual(convert_call.kwargs["params"]["locations"], "116.391000,39.907000")
+                self.assertEqual(convert_call.kwargs["params"]["coordsys"], "gps")
+                self.assertEqual(geocode_call.args, (amap_geocode.AMAP_REVERSE_GEOCODE_URL,))
+                self.assertEqual(geocode_call.kwargs["params"]["location"], expected_location)
+                self.assertNotIn("coordsys", geocode_call.kwargs["params"])
 
 
 class MobileLocationEnrichmentConcurrencyTests(unittest.IsolatedAsyncioTestCase):

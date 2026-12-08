@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -40,27 +41,29 @@ class HuaweiHealthWebAPI:
             (PREFIX + "/refresh", self.refresh, ["POST"], "Refresh Huawei health summary"),
         ]
 
-    def _authorize(self):
+    @staticmethod
+    def _authorize(runtime, username, at):
+        operator = dashboard_operator(runtime, username, at=at)
+        require(ObjectAccessPolicy(runtime).feature_access(
+            operator,
+            scope=ScopeRef(runtime.installation_id, "companion", ScopeKind.SYSTEM, "page.management"),
+            action="memory.manage", observed_at=at,
+        ))
+
+    async def _service(self):
         controller = self.controller
         if controller._terminated:
             raise TaskError("staging_host_terminated", "plugin is stopped")
         username = request.username
         if type(username) is not str or not username.strip() or username.startswith("api_key:"):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-        if controller.runtime is None:
+        runtime = controller.runtime
+        if runtime is None:
             raise TaskError("staging_not_initialized", "load the V2 profile first")
-        operator = dashboard_operator(controller.runtime, username, at=controller.now())
-        require(ObjectAccessPolicy(controller.runtime).feature_access(
-            operator,
-            scope=ScopeRef(controller.runtime.installation_id, "companion", ScopeKind.SYSTEM,
-                           "page.management"),
-            action="memory.manage", observed_at=controller.now(),
-        ))
-        return operator
-
-    async def _service(self):
-        self._authorize()
-        return await ensure_huawei_health_service(self.controller, logger=logger)
+        await asyncio.to_thread(self._authorize, runtime, username, controller.now())
+        if controller._terminated or controller.runtime is not runtime:
+            raise TaskError("staging_host_terminated", "plugin changed while resolving dashboard access")
+        return await ensure_huawei_health_service(controller, logger=logger)
 
     @staticmethod
     def _selected_scope(body):

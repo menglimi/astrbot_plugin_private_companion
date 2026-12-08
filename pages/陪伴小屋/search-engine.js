@@ -2348,7 +2348,8 @@
           field: key,
           label: prompt.label,
           help: prompt.description || "",
-          aliases: [key, `system.prompts.${key}`, `系统提示词 ${prompt.label}`],
+          aliases: [key, `system.prompts.${key}`, `系统提示词 ${prompt.label}`,
+            ...(Array.isArray(prompt.aliases) ? prompt.aliases : [])],
           location: {
             next: "manage", tab: "maintenance", subtab: "system-prompts", root: "#maintenanceWorkspace",
             selector: `[data-maint-view="system-prompts"]:not([hidden]) .maint-prompt-task[data-system-prompt="${key}"]`,

@@ -345,9 +345,11 @@ test("system prompt results load the maintenance editor and select the matching 
   const registry = h.win.CompanionSearchRegistry;
   registry.setCatalog({system_prompts: [{
     key: "voice_rules", label: "语音标签规则", group: "语音规则", description: "语音标签格式",
+    aliases: ["pc_tts", "朗读标签"],
   }]});
   const entry = registry.collectSettings().find(item => item.group === "system.prompts");
   assert.ok(entry.aliases.includes("system.prompts.voice_rules"));
+  assert.ok(entry.aliases.includes("pc_tts"));
   assert.equal(entry.location.subtab, "system-prompts");
 
   const workspace = createFakeEl("DIV", {id: "maintenanceWorkspace"});

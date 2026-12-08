@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+from concurrent.futures import Future
 from datetime import date, datetime, time, timedelta, timezone
 from threading import Lock
 from time import monotonic
@@ -61,20 +62,40 @@ class NativePerceptionWebAPI:
         self._weather_lock = asyncio.Lock()
         self._status_cache = None
         self._status_cache_lock = Lock()
+        self._status_inflight = {}
 
     def _status_cached(self, app, context, operator, at, *, layer):
-        key = (layer, context.key, str(getattr(operator, "subject", "")),
-               getattr(operator, "binding_id", ""), getattr(operator, "binding_revision", 0),
-               getattr(app.runtime, "write_epoch", 0))
+        runtime = app.runtime
+        epoch = getattr(runtime, "write_epoch", 0)
+        key = (runtime, epoch, layer, context.key, operator.subject,
+               operator.binding_id, operator.binding_revision)
         now = monotonic()
         with self._status_cache_lock:
             cached = self._status_cache
             if cached is not None and cached[0] == key and cached[1] > now:
                 return cached[2]
-        result = self._status(app, context, operator, at, layer=layer)
-        with self._status_cache_lock:
-            self._status_cache = (key, monotonic() + PERCEPTION_STATUS_CACHE_SECONDS, result)
-        return result
+            pending = self._status_inflight.get(key)
+            if pending is None:
+                leader = True
+                pending = self._status_inflight[key] = Future()
+            else:
+                leader = False
+        if not leader:
+            return pending.result()
+
+        try:
+            result = self._status(app, context, operator, at, layer=layer)
+            with self._status_cache_lock:
+                if epoch == getattr(runtime, "write_epoch", 0):
+                    self._status_cache = (key, monotonic() + PERCEPTION_STATUS_CACHE_SECONDS, result)
+            pending.set_result(result)
+            return result
+        except BaseException as error:
+            pending.set_exception(error)
+            raise
+        finally:
+            with self._status_cache_lock:
+                self._status_inflight.pop(key, None)
 
     def routes(self):
         return [(PREFIX, self.status, ["GET"], "Read native perception settings"),

@@ -23753,6 +23753,18 @@ body.room-editing .product-scope{display:none}
   font-size:var(--fs-micro);
   color:var(--t-text-faint);
 }
+.qs-preset-changes summary{
+  cursor:pointer;
+  color:var(--t-text-strong);
+  width:fit-content;
+}
+.qs-preset-changes :is(ul,p){
+  margin:var(--sp-2) 0 0;
+}
+.qs-preset-changes ul{
+  padding-inline-start:1.25em;
+  overflow-wrap:anywhere;
+}
 .qs-preset-preview{
   margin:0;
   padding:var(--sp-3) var(--sp-4);

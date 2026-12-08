@@ -1375,20 +1375,26 @@ window.CompanionProduct = (() => {
     script.src=source;
     script.async=true;
     return new Promise((resolve,reject)=>{
+      const finish=(error, html)=>{
+        clearTimeout(timer);
+        script.onload=null;
+        script.onerror=null;
+        script.remove();
+        if(error)reject(error);
+        else resolve(html);
+      };
+      const fail=(code)=>{
+        const error=new Error("workspace bundle request failed");
+        error.workspaceCode=code;
+        finish(error);
+      };
+      const timer=setTimeout(()=>fail("bundle_request_timeout"),8000);
       script.onload=()=>{
         const html=window.CompanionWorkspaceBundle?.[name];
-        if(typeof html==="string")resolve(html);
-        else {
-          const error=new Error("workspace bundle missing");
-          error.workspaceCode="bundle_missing";
-          reject(error);
-        }
+        if(typeof html==="string")finish(null,html);
+        else fail("bundle_missing");
       };
-      script.onerror=()=>{
-        const error=new Error("workspace bundle request failed");
-        error.workspaceCode="bundle_request_failed";
-        reject(error);
-      };
+      script.onerror=()=>fail("bundle_request_failed");
       document.head.appendChild(script);
     });
   }
@@ -1405,6 +1411,8 @@ window.CompanionProduct = (() => {
       return "工作区资源地址缺少访问授权。请重新打开陪伴小屋后重试；已有数据不受影响。";
     if(error?.workspaceAfterRefresh)
       return "授权已刷新，但工作区资源仍无法读取。请刷新插件页后重试；若仍失败，请检查 AstrBot 插件资源加载日志。已有数据不受影响。";
+    if(error?.workspaceCode==="bundle_request_timeout")
+      return "工作区资源下载超时。请检查控制台连接后重试。";
     if(error?.workspaceCode==="bundle_missing")
       return "工作区资源已返回，但内容不完整。请刷新插件页；若仍失败，请重新构建并加载插件包。已有数据不受影响。";
     return "工作区资源无法读取，请刷新插件页后重试；已有数据不受影响。";
@@ -1455,7 +1463,7 @@ window.CompanionProduct = (() => {
       try { return await requestWorkspaceBundle(name,source); }
       catch(error) {
         if(!new URL(source,window.location.href).searchParams.has("asset_token")) {
-          error.workspaceCode="bundle_missing_token";
+          if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
           throw error;
         }
         const refreshedSource=await refreshWorkspaceAssetUrl(source);

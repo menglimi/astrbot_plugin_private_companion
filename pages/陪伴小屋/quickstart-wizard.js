@@ -126,6 +126,20 @@ window.CompanionQuickstartWizard = (() => {
     custom: "自定义",
   };
 
+  const PRESET_FIELD_LABELS = {
+    enabled: "主动联系",
+    automatic_enabled: "自动主动联系",
+    proactive_intensity_preset: "联系节奏",
+    max_contacts_24h: "每日联系上限",
+    quiet_enabled: "夜间免打扰",
+    quiet_start: "免打扰开始",
+    quiet_end: "免打扰结束",
+    enable_daily_greetings: "日常问候",
+    enable_proactive_burst: "自然连发",
+    enable_group_social_context: "群聊氛围观察",
+    enable_group_interjection: "群聊主动插话",
+  };
+
   const product = () => window.CompanionProduct;
   const req = (method, route, body) => {
     const p = product();
@@ -628,6 +642,31 @@ window.CompanionQuickstartWizard = (() => {
     }
   }
 
+  function presetChangesMarkup(preset) {
+    if (!preset || !state.presetLoaded) return "";
+    const valueLabel = (key, value) => typeof value === "boolean" ? (value ? "开启" : "关闭")
+      : key === "proactive_intensity_preset" ? (INTENSITY_LABELS[value] || "其他")
+      : key === "max_contacts_24h" ? `${value} 次/天` : value;
+    const rows = [];
+    let hasUnread = false;
+    for (const {section, changes} of preset.patches) {
+      const current = (section === "group_participation" ? state.liveGroup : state.liveProactive) || {};
+      for (const [key, next] of Object.entries(changes)) {
+        if (!Object.hasOwn(current, key) || current[key] == null) {
+          hasUnread = true;
+          continue;
+        }
+        if (current[key] === next) continue;
+        rows.push(`<li>${esc(PRESET_FIELD_LABELS[key])}：${esc(valueLabel(key, current[key]))} → ${esc(valueLabel(key, next))}</li>`);
+      }
+    }
+    const note = hasUnread ? '<p>部分参数暂无当前值，应用时会重新读取。</p>' : "";
+    const changes = rows.length ? `<ul>${rows.join("")}</ul>` : hasUnread ? "" : "<p>当前配置与这套预设一致。</p>";
+    return `<details class="qs-preset-preview qs-preset-changes" data-qs-preset-changes>
+      <summary>查看预计参数变更</summary>${changes}${note}
+    </details>`;
+  }
+
   function liveConfigSummaryMarkup() {
     if (!state.presetLoaded || !state.liveProactive) return "";
     const p = state.liveProactive;
@@ -765,6 +804,7 @@ window.CompanionQuickstartWizard = (() => {
         <p class="qs-preset-preview">${active
           ? `已选「<strong>${esc(active.title)}</strong>」：${esc(active.summary)}`
           : "已选「<strong>保留当前自定义配置</strong>」：点击下方按钮将直接进入下一步，不改动任何现有参数。"}</p>
+        ${presetChangesMarkup(active)}
         <div class="qs-actions">
           <button type="button" class="button" data-qs-action="prev" ${state.busy ? "disabled" : ""}>上一步</button>
           <button type="button" class="button primary" data-qs-action="apply-preset" ${state.busy ? "disabled" : ""}>${state.busy ? "应用中…" : (active ? `应用「${active.title}」并继续` : "保留当前配置并继续")}</button>

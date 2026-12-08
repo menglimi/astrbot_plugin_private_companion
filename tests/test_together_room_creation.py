@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 from astrbot_host.native_extensions import together_room_execution
 from astrbot_host.native_extensions.together.rooms_methods import TogetherRoomsMethods
+from astrbot_host.native_extensions.together.server import TogetherRoomServer, web
 from astrbot_host.native_extensions.together.settings_methods import TogetherSettingsMethods
 from companion_v2.conversation.external_tools import ExternalToolInvocation
 from companion_v2.execution.models import TaskContext, encode
@@ -66,6 +67,33 @@ class DashboardRoomOffloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["data"]["browser_opened"])
         self.assertEqual(len(lookup_threads), 1)
         self.assertNotEqual(lookup_threads[0], loop_thread)
+
+
+    async def test_novel_import_checks_permission_off_loop_before_accessing_library(self):
+        loop_thread = get_ident()
+        lookup_threads = []
+        room = SimpleNamespace(room_id="room", resume_token="resume")
+
+        def denied(candidate):
+            self.assertIs(candidate, room)
+            lookup_threads.append(get_ident())
+            return False
+
+        library = AsyncMock()
+        plugin = SimpleNamespace(
+            rooms={"room": room}, novel_import_allowed=denied, _novel_library_for_async=library,
+        )
+        server = TogetherRoomServer(plugin, host="127.0.0.1", port=6321, web_root=Path("."))
+        request = SimpleNamespace(
+            headers={"X-Together-Room": "room", "X-Together-Resume": "resume"},
+            multipart=AsyncMock(),
+        )
+        with self.assertRaises(web.HTTPForbidden):
+            await server._import_novel(request)
+        self.assertEqual(len(lookup_threads), 1)
+        self.assertNotEqual(lookup_threads[0], loop_thread)
+        library.assert_not_awaited()
+        request.multipart.assert_not_awaited()
 
 
 class FakePlugin:

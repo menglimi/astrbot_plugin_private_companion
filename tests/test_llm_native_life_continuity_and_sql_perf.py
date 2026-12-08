@@ -427,6 +427,16 @@ class Pillar2ScheduleDedupAndSlimmerTests(StateFixture, unittest.IsolatedAsyncio
             ["活动3", "活动4"],
         )
 
+    def test_extension_capabilities_work_with_older_host_facades_without_termination_state(self):
+        from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+
+        registry = object.__new__(UnifiedCompanionExtensionAPI)
+        registry.controller = NS()
+        result = registry.capabilities()
+
+        self.assertEqual(result["lifecycle_state"], "ready")
+        self.assertEqual(result["api_version"], registry.api_version)
+
     def test_get_companion_snapshot_refuses_blind_fallback_on_multi_role_host(self):
         from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 

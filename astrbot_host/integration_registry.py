@@ -517,7 +517,7 @@ class UnifiedCompanionExtensionAPI:
     def capabilities(self):
         return {"api_version": self.api_version, "product_id": PRODUCT_ID,
                 "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
-                "lifecycle_state": "stopped" if self.controller._terminated else "ready"}
+                "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready"}
 
     def get_companion_snapshot(self, *, context=None, now=None):
         """Expose active continuity snapshot (life_lease / active_episode) for external world bridges."""
