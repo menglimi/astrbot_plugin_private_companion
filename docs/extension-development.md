@@ -6,7 +6,12 @@
 
 第三方扩展以独立 AstrBot 插件运行，使用 AstrBot 支持的 Star 生命周期及宿主 API。陪伴插件不要求第三方继承其内部类、写入其 SQLite 表或复制内置模块目录。
 
-目前本文覆盖的稳定第三方接口是 `extension_api` 上的外部记忆 Provider，版本为 `companion.external-memory.v1`。应先检查版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Game、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口。
+目前本文覆盖的稳定第三方接口包括：
+
+- 外部记忆 Provider：位于 `extension_api`，版本标识 `memory_provider_api_version == "companion.external-memory.v1"`；
+- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`。
+
+应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Game、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口。
 
 ## 获取并注册记忆 Provider
 
@@ -76,6 +81,20 @@ async def terminate(self):
 保持默认 `handles_model_memory=False` 时，Provider 用于补充自动召回，陪伴插件原有记忆上下文和工具仍保持可用。
 
 仅当第三方插件已自行负责模型侧记忆上下文注入及模型工具读写时，才设为 `handles_model_memory=True`。这会把模型侧记忆归属交给该 Provider；停用或注销后宿主会恢复原有归属。不要仅为了接收日记写入或展示统计而开启此选项。
+
+## 只读角色上下文与主动投递状态
+
+当第三方插件需要判断角色当前是否空闲、睡眠、处于免打扰时段或配额内，或需要轮询自己发起的主动联系是否已完成投递时，应优先检查 `extension_api.readonly_context_api_version == "companion.readonly-context.v1"`，调用以下只读异步方法，不要直接读取内部模块或查询 `proactive_contacts` / `background_deliveries` 等 SQLite 表：
+
+- `await api.get_role_context_snapshot(user_id, *, purpose="chat", now=None)`：
+  - 严格校验 `user_id` 对应已激活私聊窗口，在独立只读事务中于事件循环外执行，返回结构 `schema == "companion.role-context-snapshot.v1"`（目标不可用或宿主已停用时返回 `None`）。
+  - 包含有界的角色状态（`role_state`、`sleep_execution`、`life_lease`、`schedule_mode`、`calendar_items`、`active_activities`、`recent_life`、`role_profile`、`recent_self_utterances`）与主动联系策略状态（`proactive_status`：忙碌状态、免打扰、日预算、距上次用户发言分钟数、未回应暂停与 `share_channel_available`）。
+  - 出于隐私与边界约束，**不包含**用户私聊历史正文、原始人设系统提示词或内部数据库句柄。
+- `await api.get_proactive_contact_status(user_id, contact_id)`：
+  - 仅允许查询归属该 `user_id` 私聊窗口 `origin_key` 的 `contact_id`，返回 `schema == "companion.proactive-contact-status.v1"`，字段限定为 `contact_id`、`status`（`pending` / `delivered` / `skipped` / `failed` / `not_found` / `unavailable`）、`delivered`、`reason`、`delivery_state`、`judge_decision`、`delivered_at`。
+  - 跨用户探针统一返回 `not_found`；不返回消息正文或原始记录 JSON。
+
+角色活动与操作权威始终保留在宿主内，第三方扩展不应绕过宿主直接向 `role_life` 写入未经宿主发起的 `RoleActivity` 记录。
 
 ## 版本兼容与发布
 

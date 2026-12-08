@@ -16,6 +16,12 @@ from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, shared_memory_provider_registry)
+from companion_v2.diagnostics.extension_readonly import (
+    READONLY_CONTEXT_API_VERSION,
+    read_proactive_contact_status,
+    read_role_context_snapshot,
+    unavailable_proactive_contact_status,
+)
 from companion_v2.diagnostics.readonly_status import read_p6_readonly_status
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .memory_page_api import MemoryPageAPI
@@ -238,6 +244,7 @@ class UnifiedCompanionExtensionAPI:
     """Public extension facade; conversation/operation authority stays in the host."""
     api_version = "companion.product.v1"
     memory_provider_api_version = PROVIDER_API_VERSION
+    readonly_context_api_version = READONLY_CONTEXT_API_VERSION
 
     def __init__(self, controller, *, claim=False):
         self.controller = controller
@@ -547,6 +554,69 @@ class UnifiedCompanionExtensionAPI:
         """True when an active ``life_lease`` guards against external presence/room overrides."""
         snap = self.get_companion_snapshot(context=context, now=now)
         return snap.get("life_lease") is not None
+
+    def _verified_private_target(self, user_id):
+        if getattr(self.controller, "_terminated", False):
+            return None
+        if type(user_id) is not str or not user_id.strip() or len(user_id) > 160:
+            return None
+        uid = user_id.strip()
+        try:
+            resolved = self.mobile_target_context(uid)
+        except Exception:
+            return None
+        if not isinstance(resolved, tuple) or len(resolved) != 3:
+            return None
+        _session, application, context = resolved
+        scope = getattr(context, "scope", None)
+        actor = getattr(context, "actor", None)
+        principal = getattr(actor, "principal", None)
+        if (application is None
+                or getattr(scope, "kind", None) is None
+                or getattr(scope.kind, "value", None) != "private"
+                or getattr(scope, "native_scope_id", None) != uid
+                or getattr(principal, "native_account_id", None) != uid):
+            return None
+        return application, context
+
+    async def get_role_context_snapshot(self, user_id: str, *, purpose: str = "chat", now=None):
+        """Return a bounded, privacy-safe read-only role & proactive policy snapshot.
+
+        Executed off the event loop inside a read-only snapshot. Never exposes
+        raw private chat transcripts, raw persona instructions, or write authority.
+        """
+        import asyncio
+
+        resolved = self._verified_private_target(user_id)
+        if resolved is None:
+            return None
+        application, context = resolved
+        runtime = getattr(application, "runtime", None)
+        run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
+        if callable(run_async):
+            return await run_async(read_role_context_snapshot, application, context, purpose=purpose, now=now)
+        return await asyncio.to_thread(read_role_context_snapshot, application, context, purpose=purpose, now=now)
+
+    async def get_proactive_contact_status(self, user_id: str, contact_id: str):
+        """Return bounded delivery status for one proactive contact owned by ``user_id``.
+
+        Scoped strictly to the verified private target's ``origin_key`` so a caller
+        cannot probe another window's contact IDs or read raw message bodies.
+        """
+        import asyncio
+
+        resolved = self._verified_private_target(user_id)
+        if resolved is None:
+            return unavailable_proactive_contact_status(contact_id, status="unavailable", reason="target_unavailable")
+        application, context = resolved
+        runtime = getattr(application, "runtime", None)
+        origin_key = str(getattr(context, "key", "") or "")
+        run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
+        if callable(run_async):
+            return await run_async(read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id)
+        return await asyncio.to_thread(
+            read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id
+        )
 
     def room_furniture_catalog(self):
         manifest = self.manifest()
