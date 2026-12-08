@@ -527,6 +527,9 @@ window.CompanionModelsPage = (() => {
         effective_provider_id: String(raw.effective_provider_id || raw.provider_id || ""),
         effective_fallback_provider_id: fallbackText(raw.effective_fallback_provider_ids
           ?? (raw.effective_fallback_provider_id || raw.fallback_provider_id)),
+        /* null 表示留空：不写 temperature，沿用 Provider 默认。 */
+        conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
+        background_temperature_locked: raw.background_temperature_locked === true,
         editable: raw.editable === true,
       };
     }
@@ -538,6 +541,8 @@ window.CompanionModelsPage = (() => {
       fallback_provider_id: inferredFb,
       effective_provider_id: inferred,
       effective_fallback_provider_id: inferredFb === inferred ? "" : inferredFb,
+      conversation_temperature: null,
+      background_temperature_locked: false,
       editable: false,
     };
   }
@@ -546,10 +551,27 @@ window.CompanionModelsPage = (() => {
     if (!g.editable || !s.globalDraft) return false;
     return s.globalDraft.provider_id !== g.provider_id || s.globalDraft.fallback_provider_id !== g.fallback_provider_id;
   }
+  /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
+     否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
+  const temperatureDraft = value => {
+    const text = String(value ?? "").trim();
+    if (text === "" || text === "-1") return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
+  };
+  /* 温度卡有自己的未保存状态：只改温度时不该让"全局默认"那张卡也亮起来。 */
+  function temperatureDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature
+      || Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked;
+  }
   function syncGlobalDraft(s, force = false) {
     const g = globalDefaultsInfo(s);
-    if (force || !s.globalDraft || !globalDefaultsDirty(s)) {
-      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s))) {
+      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
     }
   }
   function setStatus(s, data) { s.status = validateStatus(normalize(data));
@@ -1246,7 +1268,9 @@ window.CompanionModelsPage = (() => {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
     const providers = (s.status.providers || []).filter(p => (p.capabilities || []).includes("text"));
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
     const chain = supportsFallbackChain(s);
@@ -1303,6 +1327,81 @@ window.CompanionModelsPage = (() => {
       ${hardCollide ? '<div class="model-alert" role="alert">全局备用模型不能与全局主模型相同，请更换备用模型或选择「不使用全局备用模型」。</div>' : ""}
       ${softCollide ? '<div class="model-alert" role="alert">所选全局备用模型与当前生效的主模型相同，建议选择其他模型作为备用。</div>' : ""}
       ${s.globalNotice ? `<div class="model-notice ${s.globalBad ? "error" : ""}" role="status">${esc(s.globalNotice)}</div>` : ""}
+    </section>`;
+  }
+  /* 滑动条与数字框是同一个值的两个入口：拖的时候只改草稿并镜像到另一个，
+     不整页重绘——否则拖动过程中元素被替换，手指会掉出滑块。 */
+  function syncTemperatureInputs(s) {
+    const draft = s?.globalDraft;
+    if (!draft) return;
+    const text = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const numeric = temperatureDraft(text);
+    const range = root?.querySelector?.("[data-temp-range]");
+    const number = root?.querySelector?.('[data-global-default-field="conversation_temperature"]');
+    if (range && numeric !== null && String(range.value) !== String(numeric)) range.value = String(numeric);
+    if (number && number.value !== text) number.value = text;
+  }
+  /* 温度是进阶旋钮：单独一张卡片，开关在左，说明在下。
+     默认全部关闭——不填就等于完全不碰 Provider 的温度。 */
+  function temperatureCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = temperatureDirty(s);
+    const value = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const lockedOn = Boolean(draft.background_temperature_locked);
+    const summary = lockedOn ? "后台任务固定 temperature=0" : "后台任务不写温度，沿用 Provider 默认";
+    const conversation = temperatureDraft(value) === null
+      ? "对话不写温度，沿用 Provider 默认" : `对话按 ${temperatureDraft(value)} 发送`;
+    return `<section class="model-global-card model-temp-card" aria-label="模型温度高级设置">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 温度<span class="st">${dirty
+            ? '<span class="model-tag a">有未保存改动</span>'
+            : '<span class="model-tag g">跟随 Provider 默认</span>'}</span></div>
+          <h3>温度</h3>
+          <p class="model-global-desc">温度决定模型输出的随机程度：越低越稳定、越可复现，越高越发散。
+          这台实例当前：${esc(summary)}，${esc(conversation)}。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-temp-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-temp-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存温度"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-temp-list">
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-global-default-field="background_temperature_locked" aria-label="后台任务温度锁 0"
+          ${lockedOn ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label>
+          <span class="model-cap">后台任务温度锁 0 <em>记忆总结、角色状态、日程规划、JSON 抽取这类结构化请求固定发送 temperature=0，减少格式抖动导致的解析失败。默认关闭。</em></span></div>
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-conversation-temperature-switch aria-label="启用对话温度"
+          ${temperatureDraft(value) === null ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
+          <div class="model-temp-body">
+            <span class="model-cap">对话温度 <em>只作用于对话回复。</em></span>
+            <div class="model-laya-slider-row">
+              <div class="model-laya-range-wrap">
+                <input type="range" class="model-laya-range" min="0" max="2" step="0.05" data-temp-range
+                  aria-label="对话温度滑动条" value="${esc(value === "" ? "0.75" : value)}"
+                  ${locked || temperatureDraft(value) === null ? "disabled" : ""}>
+                <div class="model-laya-range-scale" aria-hidden="true"><span>0 更稳定</span>
+                  <span class="is-rec">0.6–0.9 推荐</span><span>2 更发散</span></div>
+              </div>
+              <span class="model-unit"><input type="number" step="0.05" min="0" max="2"
+                data-global-default-field="conversation_temperature" aria-label="对话温度数值"
+                value="${esc(value)}" placeholder="0.75"
+                ${locked || temperatureDraft(value) === null ? "disabled" : ""}></span>
+            </div>
+          </div></div>
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>后台任务温度锁 0</i>${lockedOn ? "已开启" : "已关闭"}</span>
+        <span class="model-global-ro-item"><i>对话温度</i>${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span>
+      </div>`}
+      <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
+        <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
+        只有确实想调输出风格（更稳定 / 更随机）时才需要打开。Provider 配置里的「自定义请求体参数」优先级更高，会把这里的值覆盖掉。</small></div>
     </section>`;
   }
   function fallbackPills(value, primary, empty, hover) {
@@ -1828,8 +1927,12 @@ window.CompanionModelsPage = (() => {
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
     const g = globalDefaultsInfo(s);
-    if (!g.editable || s.globalBusy || s.loading || s.denied || !globalDefaultsDirty(s)) return;
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    /* 两张卡共用同一个保存接口，所以"有没有改动"要合并判断。 */
+    if (!g.editable || s.globalBusy || s.loading || s.denied) return;
+    if (!globalDefaultsDirty(s) && !temperatureDirty(s)) return;
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
     if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
       s.globalNotice = "全局备用模型不能与全局主模型相同，请更换备用模型或清空。";
@@ -1844,6 +1947,9 @@ window.CompanionModelsPage = (() => {
         ...(supportsFallbackChain(s)
           ? {fallback_provider_ids: fallbackList(draft.fallback_provider_id)}
           : {fallback_provider_id: draft.fallback_provider_id}),
+        /* 留空/无效一律按"沿用 Provider 默认"清除，避免把 NaN 送进配置。 */
+        conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
+        background_temperature_locked: Boolean(draft.background_temperature_locked),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -2102,12 +2208,33 @@ window.CompanionModelsPage = (() => {
     }
     /* The policy pane owns toggles and selects, so it gets every input event. */
     if (s.sub === "pol") { event.type === "change" ? ruleChange(s, event) : ruleInput(s, event); return; }
+    if (target.matches("[data-temp-range]")) {
+      if (s.globalBusy) return;
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
+      s.globalDraft.conversation_temperature = String(target.value);
+      s.globalNotice = ""; s.globalBad = false;
+      syncTemperatureInputs(s);
+      /* 松手（change）才重绘，拖动过程保持 DOM 不变。 */
+      if (event.type === "change") render();
+      return;
+    }
     if (target.matches("[data-global-default-field]")) {
       if (s.globalBusy) return;
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-      s.globalDraft[target.dataset.globalDefaultField] = target.value;
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
+      /* 开关读 checked，其余读 value：两者混用会把 false 写成字符串 "on"。
+         布尔字段按字段名判断，不依赖 DOM 的 type（测试替身与自定义元素都未必给）。 */
+      const field = target.dataset.globalDefaultField;
+      const isSwitch = field === "background_temperature_locked" || target.type === "checkbox";
+      s.globalDraft[field] = isSwitch ? Boolean(target.checked) : target.value;
       s.globalNotice = ""; s.globalBad = false;
+      /* 数字输入逐键重绘会把焦点和光标弄丢：打字时只更新草稿并镜像到滑块，失焦（change）再重绘。 */
+      if (field === "conversation_temperature" && event.type === "input") { syncTemperatureInputs(s); return; }
       render(); return;
     }
     if (target.matches("[data-follow-task]")) {
@@ -2238,6 +2365,27 @@ window.CompanionModelsPage = (() => {
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) { syncGlobalDraft(s, true); s.globalNotice = ""; s.globalBad = false; render(); return; }
+    /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型。 */
+    if (event.target.closest("[data-temp-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-temp-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      s.globalDraft.conversation_temperature = g.conversation_temperature === null ? "" : String(g.conversation_temperature);
+      s.globalDraft.background_temperature_locked = g.background_temperature_locked;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 对话温度的开关只切换"要不要写这个键"，数值留在输入框里不丢。 */
+    if (event.target.closest("[data-conversation-temperature-switch]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      if (event.target.checked) {
+        const kept = s.globalDraft.conversation_temperature == null ? "" : String(s.globalDraft.conversation_temperature);
+        s.globalDraft.conversation_temperature = temperatureDraft(kept) === null ? "0.75" : kept;
+      } else {
+        s.globalDraft.conversation_temperature = "";
+      }
+      render(); return;
+    }
     if (event.target.closest("[data-follow-matrix-toggle]")) {
       s.followMatrixOpen = !s.followMatrixOpen;
       s.followMatrixDraft = s.followMatrixOpen ? seedFollowMatrixDraft(s) : {};
@@ -4924,7 +5072,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -5963,6 +6111,16 @@ window.CompanionModelsPage = (() => {
       const g = globalDefaultsInfo(s);
       if (s.globalDraft.provider_id !== g.provider_id) changed.push('陪伴通用模型 · 全局主模型提供方');
       if (s.globalDraft.fallback_provider_id !== g.fallback_provider_id) changed.push('陪伴通用模型 · 全局备用模型提供方');
+    }
+    /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
+    if (temperatureDirty(s)) {
+      const g = globalDefaultsInfo(s);
+      if (temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature) {
+        changed.push('陪伴通用模型 · 对话温度');
+      }
+      if (Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked) {
+        changed.push('陪伴通用模型 · 后台任务温度锁 0');
+      }
     }
     for (const task of snapshot(s)) {
       const draft = s.drafts.get(task.kind);

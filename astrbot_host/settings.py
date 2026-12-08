@@ -64,6 +64,17 @@ def _boolean(value: object) -> bool:
     return value
 
 
+def _temperature(value: object) -> float | None:
+    """对话温度 0–2；空值或 -1 表示不写这个键，沿用 provider 默认。"""
+    if value is None or value == "" or value == -1 or value == "-1":
+        return None
+    if type(value) not in (int, float) or isinstance(value, bool):
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid temperature")
+    if not 0.0 <= float(value) <= 2.0:
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid temperature")
+    return float(value)
+
+
 def _policy_values(policy_type, section: dict[str, Any]) -> dict[str, Any]:
     """Keep only fields this policy understands.
 
@@ -152,6 +163,8 @@ class HostSettings:
     limits: SupervisorLimits
     budget_soft: BudgetSoftPolicy = BudgetSoftPolicy()
     streaming: bool = False
+    conversation_temperature: float | None = None
+    background_temperature_locked: bool = False
     segmentation: SegmentationPolicy = SegmentationPolicy()
     voice_reply_enabled: bool = False
     voice_singsing_enabled: bool = False
@@ -251,6 +264,8 @@ class HostSettings:
             ),
             output_parameter=output_parameter,
             streaming=_boolean(model.get("streaming", False)),
+            conversation_temperature=_temperature(model.get("conversation_temperature", None)),
+            background_temperature_locked=_boolean(model.get("background_temperature_locked", False)),
             segmentation=segmentation,
             voice_reply_enabled=_boolean(voice_section.get("enabled", False)),
             voice_singsing_enabled=_boolean(voice_section.get("singsing_enabled", False)),

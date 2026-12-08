@@ -35,6 +35,10 @@ class TextProviderSettings:
     maximum_input_estimate: int = 131072
     output_parameter: str = "max_tokens"
     streaming: bool = False
+    # 对话温度：None 表示不写这个键、沿用 provider 默认。
+    conversation_temperature: float | None = None
+    # 后台结构化任务是否锁 temperature=0；默认关，关掉时后台任务也不写这个键。
+    background_temperature_locked: bool = False
 
     def __post_init__(self):
         if (type(self.provider_id) is not str or not self.provider_id.strip()
@@ -52,6 +56,13 @@ class TextProviderSettings:
             raise ValueError("model provider output parameter is invalid")
         if type(self.streaming) is not bool:
             raise ValueError("model provider streaming switch is invalid")
+        if self.conversation_temperature is not None and (
+                type(self.conversation_temperature) not in (int, float)
+                or isinstance(self.conversation_temperature, bool)
+                or not 0.0 <= float(self.conversation_temperature) <= 2.0):
+            raise ValueError("model provider conversation temperature is invalid")
+        if type(self.background_temperature_locked) is not bool:
+            raise ValueError("model provider background temperature switch is invalid")
 
 
 class TextVideoProvider:
@@ -261,7 +272,9 @@ def assemble_providers(context, *, bridge, native_types, primary_id, additional=
                     function_tool_type=native_types.function_tool, tool_set_type=native_types.tool_set,
                     tariff=settings.tariff, maximum_output_tokens=settings.maximum_output_tokens,
                     maximum_input_estimate=settings.maximum_input_estimate, output_parameter=settings.output_parameter,
-                    streaming=settings.streaming, tariff_resolver=tariff_resolver)
+                    streaming=settings.streaming, tariff_resolver=tariff_resolver,
+                    conversation_temperature=settings.conversation_temperature,
+                    background_temperature_locked=settings.background_temperature_locked)
                 adapter = attach_native_video(context, bridge=bridge, native_types=native_types,
                                               text=adapter, settings=settings)
             if adapter.native is not native:

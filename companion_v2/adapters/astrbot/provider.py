@@ -437,7 +437,8 @@ class AstrBotTextProvider:
     def __init__(self, context, *, bridge, binding, provider_id, version, provider_type,
                  function_tool_type, tool_set_type, tariff: UsageTariff, maximum_output_tokens=4096,
                  maximum_input_estimate=131072, output_parameter="max_tokens", streaming=False,
-                 tariff_resolver=None):
+                 tariff_resolver=None, conversation_temperature=None,
+                 background_temperature_locked=False):
         check_version(version)
         if output_parameter not in ("max_tokens", "max_completion_tokens"):
             raise ValueError("output token parameter must be selected explicitly")
@@ -524,6 +525,15 @@ class AstrBotTextProvider:
         if streaming and self.kind == "openai" and not callable(getattr(self.native, "_query_stream", None)):
             raise ValueError("the verified native provider has no streaming transport")
         self.streaming = streaming
+        if conversation_temperature is not None and (
+                type(conversation_temperature) not in (int, float)
+                or isinstance(conversation_temperature, bool)
+                or not 0.0 <= float(conversation_temperature) <= 2.0):
+            raise ValueError("conversation temperature is outside 0..2")
+        if type(background_temperature_locked) is not bool:
+            raise ValueError("background temperature switch must be an explicit boolean")
+        self.conversation_temperature = None if conversation_temperature is None else float(conversation_temperature)
+        self.background_temperature_locked = background_temperature_locked
         self.maximum_output_tokens, self.maximum_input_estimate = maximum_output_tokens, maximum_input_estimate
         extra = self.config.get("custom_extra_body", {})
         if not isinstance(extra, dict) or RESERVED_EXTRA & extra.keys():
@@ -908,6 +918,17 @@ class AstrBotTextProvider:
             return False
         return extract_error_status_code(error) in (400, 404, 422)
 
+    def _request_temperature(self, output_format):
+        """这一轮实际写进 payload 的 temperature；None 表示不写这个键。
+
+        后台结构化任务默认**不写**（模型页的「温度锁 0」默认关闭）；开启后锁 0。
+        对话按模型页的设置值来，留空则完全沿用 provider 默认——插件的 provider
+        配置 ``custom_extra_body`` 仍然可以覆盖同键，那个旋钮始终留给人。
+        """
+        if output_format != "conversation":
+            return 0.0 if self.background_temperature_locked else None
+        return self.conversation_temperature
+
     async def generate(self, envelope):
         receipt = "astrbot-model-" + uuid4().hex
         observed = []
@@ -1109,12 +1130,21 @@ class AstrBotTextProvider:
                         if image_materials(payload["messages"]) != image_materials(wire.messages):
                             raise ValueError("native preparation changed original images or their coverage and attribution")
                     payload[self.output_key] = envelope.max_output_tokens
+                # 后台结构化任务锁 0 换取解析稳定性；对话用模型页设置的温度，
+                # 留空则不写这个键（沿用 provider 默认）。
+                temperature = self._request_temperature(envelope.original.output_format)
+                if temperature is not None:
+                    payload["temperature"] = temperature
             else:
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
                 payload = {"model": envelope.model_override or self.model,
                            "messages": deepcopy(_gemini_messages(wire.messages)),
                            "max_tokens": envelope.max_output_tokens}
+                # 同上：后台结构化任务锁 0，对话不写这个键时沿用 provider 默认。
+                temperature = self._request_temperature(envelope.original.output_format)
+                if temperature is not None:
+                    payload["temperature"] = temperature
             gemini_json_mime = None
             if self.kind == "openai_responses":
                 text_format = responses_text_format(envelope.original)
