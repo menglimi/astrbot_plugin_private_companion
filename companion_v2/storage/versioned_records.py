@@ -9,6 +9,24 @@ from companion_v2.storage.repositories import OperationRepository
 from .state_schema import RECORD_TABLES
 
 
+_SCHEDULE_CURSOR_PREFIX = "schedule:"
+
+
+def encode_schedule_cursor(record):
+    anchor = str(((record.get("schedule") or {}).get("anchor")) or "")
+    return f"{_SCHEDULE_CURSOR_PREFIX}{anchor}|{record['id']}"
+
+
+def decode_schedule_cursor(cursor):
+    if not cursor or not cursor.startswith(_SCHEDULE_CURSOR_PREFIX):
+        return None
+    body = cursor[len(_SCHEDULE_CURSOR_PREFIX):]
+    if "|" not in body:
+        return None
+    anchor, record_id = body.split("|", 1)
+    return anchor, record_id
+
+
 def owner_key(context):
     # Stable ownership survives binding revisions; access still validates the current binding.
     return digest([context.scope, context.role_binding.role, context.actor.subject])
@@ -33,26 +51,61 @@ class VersionedRecords:
             (storage_key or self.owner_key(context), identifier))
         return json.loads(row["record_json"]) if row else None
 
-    def list(self, context, *, after_id="", limit=100, storage_key=None, kinds=None, active_since=None):
+    def list(self, context, *, after_id="", limit=100, storage_key=None, kinds=None, active_since=None,
+             active_until=None, include_cancelled=True, order_by="id"):
         if type(limit) is not int or not 1 <= limit <= 100 or type(after_id) is not str:
             raise TaskError("record_page_invalid", "invalid record page")
-        values, parameters = ["owner_key = ?", "record_id > ?"], [storage_key or self.owner_key(context), after_id]
+        if order_by not in ("id", "schedule"):
+            raise TaskError("record_page_invalid", "invalid record ordering")
+        owner = storage_key or self.owner_key(context)
+        values, parameters = ["owner_key = ?"], [owner]
+        if order_by == "schedule":
+            anchor_expr = "COALESCE(json_extract(record_json, '$.schedule.anchor'), '')"
+            if after_id:
+                decoded = decode_schedule_cursor(after_id)
+                if decoded is not None:
+                    cursor_anchor, cursor_id = decoded
+                else:
+                    found = self.get(context, after_id, storage_key=owner)
+                    cursor_anchor = str(((found.get("schedule") or {}).get("anchor")) or "") if found else ""
+                    cursor_id = after_id
+                values.append(f"({anchor_expr} > ? OR ({anchor_expr} = ? AND record_id > ?))")
+                parameters.extend((cursor_anchor, cursor_anchor, cursor_id))
+        else:
+            values.append("record_id > ?")
+            parameters.append(after_id)
         if kinds is not None:
             kinds = tuple(kinds)
             if not kinds or any(type(kind) is not str or not kind for kind in kinds):
                 raise TaskError("record_page_invalid", "invalid record kind filter")
             values.append("json_extract(record_json, '$.kind') IN (" + ", ".join("?" for _ in kinds) + ")")
             parameters.extend(kinds)
+        if not include_cancelled or active_since is not None:
+            values.append("COALESCE(json_extract(record_json, '$.state'), '') != 'cancelled'")
         if active_since is not None:
             # Recurrence and moved one-off events must still go through Schedule.
-            values.append("""json_extract(record_json, '$.state') != 'cancelled' AND (
+            since_iso = stamp(active_since)
+            values.append("""(
                 json_extract(record_json, '$.schedule.frequency') != 'once'
                 OR json_extract(record_json, '$.schedule.anchor') >= ?
-                OR EXISTS (SELECT 1 FROM json_each(record_json, '$.exceptions') WHERE value >= ?))""")
-            parameters.extend((stamp(active_since), stamp(active_since)))
+                OR EXISTS (SELECT 1 FROM json_each(record_json, '$.exceptions')
+                           WHERE value IS NOT NULL AND value >= ?))""")
+            parameters.extend((since_iso, since_iso))
+        if active_until is not None:
+            until_iso = stamp(active_until)
+            values.append("""(
+                json_extract(record_json, '$.schedule.frequency') != 'once'
+                OR json_extract(record_json, '$.schedule.anchor') < ?
+                OR EXISTS (SELECT 1 FROM json_each(record_json, '$.exceptions')
+                           WHERE value IS NOT NULL AND value < ?))""")
+            parameters.extend((until_iso, until_iso))
+        order_clause = (
+            "COALESCE(json_extract(record_json, '$.schedule.anchor'), '') ASC, record_id ASC"
+            if order_by == "schedule" else "record_id"
+        )
         parameters.append(limit)
         return tuple(json.loads(row["record_json"]) for row in self.runtime.read_all(
-            f"SELECT record_json FROM {self.domain}_records WHERE {' AND '.join(values)} ORDER BY record_id LIMIT ?",
+            f"SELECT record_json FROM {self.domain}_records WHERE {' AND '.join(values)} ORDER BY {order_clause} LIMIT ?",
             tuple(parameters)))
 
     def version(self, context, identifier, revision, *, storage_key=None):

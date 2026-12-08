@@ -417,9 +417,13 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         refreshed = await self.plan(app, context, slot="manual-refresh", manual=True, refresh=True)
         self.assertEqual(refreshed["state"], "succeeded", refreshed)
         self.assertEqual(refreshed["replaced"], 1)
-        items = app.calendar.inventory(context)["items"]
-        prior = next(item for item in items if item["id"] == old["id"])
-        current = next(item for item in items if item["id"] != old["id"])
+        active_items = app.calendar.inventory(context)["items"]
+        self.assertEqual(len(active_items), 1)
+        self.assertNotEqual(active_items[0]["id"], old["id"])
+        self.assertEqual(active_items[0]["state"], "accepted")
+        all_items = app.calendar.inventory(context, include_cancelled=True)["items"]
+        prior = next(item for item in all_items if item["id"] == old["id"])
+        current = next(item for item in all_items if item["id"] != old["id"])
         self.assertEqual(prior["state"], "cancelled")
         self.assertEqual(current["state"], "accepted")
 
@@ -562,10 +566,19 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         step = next(i for i in app.calendar.inventory(context)["items"] if i["id"] != long["id"])
         self.assertEqual(step["planning"]["goal"], {"growth_id": "watercolor", "revision": 3})
         self.assertEqual(step["planning"]["parent"], {"id": long["id"], "revision": 1})
+        self.assertEqual(long["sources"], [])
+        self.assertEqual(step["sources"], [])
+        self.assertTrue(any(hint["source_id"] == source.source_id for hint in step["planning"]["reference_hints"]))
+        # Conversation-scoped commitments still retain revocable source bindings.
+        app.calendar.command(context, identifier="private-commit", action="create", expected_revision=0,
+            operation_key="private-commit", data=calendar_data(kind="commitment", title="一起去画画"),
+            sources=(source,))
         self.revoke_source(app, source)
-        self.assertEqual(app.calendar.inventory(context)["items"], [])
+        remaining = app.calendar.inventory(context)
+        self.assertEqual({item["id"] for item in remaining["items"]}, {long["id"], step["id"]})
+        self.assertEqual(remaining["skipped"], 1)
         with self.assertRaises(TaskError):
-            app.calendar.read(context, step["id"])
+            app.calendar.read(context, "private-commit")
 
     async def test_refines_only_current_period_and_skips_expired_slots(self):
         app, context, _ = await self.ready()
