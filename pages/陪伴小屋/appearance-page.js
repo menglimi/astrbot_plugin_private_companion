@@ -106,7 +106,8 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             liteRoom3D: false, simplePrivate: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
+             liteRoom3D: false, simplePrivate: false, systemReduced: false,
+             memoryCompanionHintDismissed: false, wikiNoticeDismissed: true, notice: "" };
   }
 
   /* 读当前外观。product 还没就绪时（宿主注入比页面脚本晚）用默认值，
@@ -131,6 +132,10 @@ window.CompanionAppearancePage = (() => {
     const hintState = window.CompanionMemoryCompanionHint?.current?.();
     if (hintState && typeof hintState.hint_dismissed === "boolean") {
       next.memoryCompanionHintDismissed = hintState.hint_dismissed;
+    }
+    const wikiDismissed = window.CompanionWikiNotice?.isDismissed?.();
+    if (typeof wikiDismissed === "boolean") {
+      next.wikiNoticeDismissed = wikiDismissed;
     }
     next.ready = !!current;
     return next;
@@ -227,6 +232,7 @@ window.CompanionAppearancePage = (() => {
 
   function hintsSection() {
     const showHint = !state.memoryCompanionHintDismissed;
+    const showWikiNotice = !state.wikiNoticeDismissed;
     return `<div class="ap-surface ap-guidance-panel" aria-label="导览与提醒">
       <div class="ap-assist-grid">
       <div class="ap-switch-row static">
@@ -239,6 +245,12 @@ window.CompanionAppearancePage = (() => {
           <small>未安装或未启用配合记忆插件时，在陪伴小屋首页顶部提醒你补齐长期记忆。</small></span>
         <span class="ap-switch${showHint ? " on" : ""}" role="switch" tabindex="0"
           aria-checked="${showHint}" data-ap-hint="memoryCompanion" aria-label="显示「我会牢牢记住你」记忆搭档安装提醒"></span>
+      </label>
+      <label class="ap-switch-row">
+        <span><b>首次打开时显示插件 Wiki 阅读提示</b>
+          <small>阅读确认后不再自动弹出；重新开启后，下次打开陪伴小屋将再次提醒阅读文档（vue.syuan.org）。</small></span>
+        <span class="ap-switch${showWikiNotice ? " on" : ""}" role="switch" tabindex="0"
+          aria-checked="${showWikiNotice}" data-ap-hint="wikiNotice" aria-label="首次打开时显示插件 Wiki 阅读提示"></span>
       </label>
       </div>
     </div>`;
@@ -478,30 +490,33 @@ window.CompanionAppearancePage = (() => {
       return;
     }
     const hintSwitch = target.closest("[data-ap-hint]");
-    if (hintSwitch && hintSwitch.dataset.apHint === "memoryCompanion") {
-      const nextDismissed = !state.memoryCompanionHintDismissed;
-      const hintApi = window.CompanionMemoryCompanionHint;
+    if (hintSwitch && (hintSwitch.dataset.apHint === "memoryCompanion" || hintSwitch.dataset.apHint === "wikiNotice")) {
+      const hintKey = hintSwitch.dataset.apHint;
+      const isWiki = hintKey === "wikiNotice";
+      const stateKey = isWiki ? "wikiNoticeDismissed" : "memoryCompanionHintDismissed";
+      const nextDismissed = !state[stateKey];
+      const hintApi = isWiki ? window.CompanionWikiNotice : window.CompanionMemoryCompanionHint;
       const api = product();
       const savePromise = typeof hintApi?.setDismissed === "function"
         ? hintApi.setDismissed(nextDismissed)
         : typeof api?.request === "function"
-        ? api.request("POST", "page/hint-preferences", {key: "memoryCompanion", dismissed: nextDismissed})
-          .then(res => Boolean(res?.dismissedHints?.memoryCompanion ?? nextDismissed))
+        ? api.request("POST", "page/hint-preferences", {key: hintKey, dismissed: nextDismissed})
+          .then(res => Boolean(res?.dismissedHints?.[hintKey] ?? nextDismissed))
         : null;
       if (!savePromise) {
         state.notice = "页面连接尚未就绪，请稍后重新读取提示偏好。";
         render();
         return;
       }
-      state.memoryCompanionHintDismissed = nextDismissed;
+      state[stateKey] = nextDismissed;
       setSwitch(hintSwitch, !nextDismissed);
       void savePromise.then(saved => {
         if (!state) return;
-        state.memoryCompanionHintDismissed = Boolean(saved);
-        setSwitch(hintSwitch, !state.memoryCompanionHintDismissed);
+        state[stateKey] = Boolean(saved);
+        setSwitch(hintSwitch, !state[stateKey]);
       }).catch(() => {
         if (!state) return;
-        state.memoryCompanionHintDismissed = !nextDismissed;
+        state[stateKey] = !nextDismissed;
         state.notice = "提示偏好保存未完成，请检查连接后重试。";
         render();
       });
@@ -519,20 +534,36 @@ window.CompanionAppearancePage = (() => {
 
   function syncHintPreference(ticket) {
     const hintApi = window.CompanionMemoryCompanionHint;
+    const wikiApi = window.CompanionWikiNotice;
     const api = product();
-    const loader = typeof hintApi?.load === "function"
+    const mcLoader = typeof hintApi?.load === "function"
       ? hintApi.load().then(info => (info && typeof info.hint_dismissed === "boolean" ? info.hint_dismissed : null))
       : typeof api?.request === "function"
       ? api.request("GET", "page/hint-preferences").then(res => (typeof res?.dismissedHints?.memoryCompanion === "boolean"
         ? res.dismissedHints.memoryCompanion : null))
       : null;
-    if (!loader) return;
-    void loader.then(dismissed => {
-      if (dismissed === null || ticket !== version || !root || !state) return;
-      state.memoryCompanionHintDismissed = dismissed;
-      const node = root.querySelector?.("[data-ap-hint='memoryCompanion']");
-      if (node) setSwitch(node, !dismissed);
-    }).catch(() => {});
+    if (mcLoader) {
+      void mcLoader.then(dismissed => {
+        if (dismissed === null || ticket !== version || !root || !state) return;
+        state.memoryCompanionHintDismissed = dismissed;
+        const node = root.querySelector?.("[data-ap-hint='memoryCompanion']");
+        if (node) setSwitch(node, !dismissed);
+      }).catch(() => {});
+    }
+    const wikiLoader = typeof wikiApi?.load === "function"
+      ? wikiApi.load().then(info => (typeof info?.dismissed === "boolean" ? info.dismissed : null))
+      : typeof api?.request === "function"
+      ? api.request("GET", "page/hint-preferences").then(res => (typeof res?.dismissedHints?.wikiNotice === "boolean"
+        ? res.dismissedHints.wikiNotice : null))
+      : null;
+    if (wikiLoader) {
+      void wikiLoader.then(dismissed => {
+        if (dismissed === null || ticket !== version || !root || !state) return;
+        state.wikiNoticeDismissed = dismissed;
+        const node = root.querySelector?.("[data-ap-hint='wikiNotice']");
+        if (node) setSwitch(node, !dismissed);
+      }).catch(() => {});
+    }
   }
 
   function syncViewMode() {
@@ -634,6 +665,17 @@ window.CompanionAppearancePage = (() => {
       help: "控制是否在记忆与管理面板中展示记忆搭档扩展的引导提示条。",
       aliases: ["记忆搭档提醒", "我会牢牢记住你", "提示与引导", "memoryCompanion"],
       location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="memoryCompanion"]' },
+    },
+    {
+      group: "appearance.surface",
+      groupTitle: "外观与设置 · 提示与引导",
+      section: "hints",
+      sectionTitle: "插件 Wiki 阅读提示",
+      field: "appearance_wiki_notice",
+      label: "首次打开时显示插件 Wiki 阅读提示（vue.syuan.org）",
+      help: "控制下次打开陪伴小屋时是否再次弹出 10 秒插件 Wiki 阅读提示。",
+      aliases: ["Wiki 提示", "文档提示", "使用前阅读", "二次开发提示", "wikiNotice"],
+      location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: '[data-ap-hint="wikiNotice"]' },
     },
   ]);
 

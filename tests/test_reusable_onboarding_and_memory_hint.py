@@ -15,7 +15,12 @@ from astrbot_host.binding_store import PendingBinding, write_binding
 from astrbot_host.bootstrap_provider import active_chat_provider_info, text_provider_catalog
 from astrbot_host.controller import AstrBotStagingController
 from astrbot_host.multi_controller import AstrBotMultiController
-from astrbot_host.page_api import DISPLAY_PREFERENCES_FILE, PageWebAPI
+from astrbot_host.page_api import (
+    DISPLAY_PREFERENCES_FILE,
+    HINT_PREFERENCE_KEYS,
+    PageWebAPI,
+    read_user_hint_preferences,
+)
 from astrbot_host.setup_api import SetupWebAPI
 from astrbot_host.setup_state import SCHEMA_VERSION, SetupStateStore
 from companion_v2.adapters.astrbot.memory_owner import (
@@ -170,6 +175,7 @@ class MemoryCompanionPageApiTests(unittest.IsolatedAsyncioTestCase):
         saved = await self.call(self.api.save_hint_preferences, {"key": "memoryCompanion", "dismissed": True})
         self.assertEqual(saved["status"], "ok", saved)
         self.assertTrue(saved["data"]["dismissedHints"]["memoryCompanion"])
+        self.assertFalse(saved["data"]["dismissedHints"]["wikiNotice"])
 
         # Display preferences must remain intact and identical.
         restored_display = await self.call(self.api.display_preferences)
@@ -206,6 +212,127 @@ class MemoryCompanionPageApiTests(unittest.IsolatedAsyncioTestCase):
         invalid = await self.call(self.api.save_hint_preferences, {"key": "unknownHint", "dismissed": True})
         self.assertEqual(invalid["status"], "error")
         self.assertEqual(invalid["data"]["code"], "hint_preferences_invalid")
+
+        non_bool = await self.call(self.api.save_hint_preferences, {"key": "wikiNotice", "dismissed": "true"})
+        self.assertEqual(non_bool["status"], "error")
+        self.assertEqual(non_bool["data"]["code"], "hint_preferences_invalid")
+
+        extra_field = await self.call(
+            self.api.save_hint_preferences,
+            {"key": "wikiNotice", "dismissed": True, "extra": False},
+        )
+        self.assertEqual(extra_field["status"], "error")
+        self.assertEqual(extra_field["data"]["code"], "hint_preferences_invalid")
+
+    async def test_wiki_notice_fresh_install_upgrade_dismiss_reload_and_restore(self):
+        self.assertEqual(HINT_PREFERENCE_KEYS, frozenset(("memoryCompanion", "wikiNotice")))
+
+        # 1. Fresh install (no preferences file yet): both hints default to False.
+        fresh = await self.call(self.api.hint_preferences)
+        self.assertEqual(fresh["status"], "ok", fresh)
+        self.assertEqual(
+            fresh["data"]["dismissedHints"],
+            {"memoryCompanion": False, "wikiNotice": False},
+        )
+        self.assertEqual(
+            read_user_hint_preferences(self.controller.data_root, "administrator"),
+            {"memoryCompanion": False, "wikiNotice": False},
+        )
+
+        # 2. Upgrade from an older version that only stored display preferences (no "hints" block).
+        display_prefs = {
+            "appearance": {"theme": "courtyard", "density": "standard", "radius": "standard",
+                           "typeScale": "m", "motion": "full"},
+            "followLight": True,
+            "largeText": False,
+        }
+        path = Path(self.directory.name) / DISPLAY_PREFERENCES_FILE
+        path.write_text(
+            json.dumps({"version": 1, "users": {"administrator": display_prefs}}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        upgraded_no_hints = await self.call(PageWebAPI(self.controller).hint_preferences)
+        self.assertEqual(upgraded_no_hints["status"], "ok", upgraded_no_hints)
+        self.assertEqual(
+            upgraded_no_hints["data"]["dismissedHints"],
+            {"memoryCompanion": False, "wikiNotice": False},
+        )
+
+        # 3. Upgrade from an older version with pre-existing memoryCompanion=True and no wikiNotice key.
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "users": {"administrator": display_prefs},
+                    "hints": {"administrator": {"memoryCompanion": True}},
+                },
+                ensure_ascii=False,
+            ) + "\n",
+            encoding="utf-8",
+        )
+        upgraded = await self.call(PageWebAPI(self.controller).hint_preferences)
+        self.assertEqual(upgraded["status"], "ok", upgraded)
+        self.assertEqual(
+            upgraded["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": False},
+        )
+        self.assertEqual(
+            read_user_hint_preferences(self.controller.data_root, "administrator"),
+            {"memoryCompanion": True, "wikiNotice": False},
+        )
+
+        # Saving display preferences before dismissing wikiNotice keeps wikiNotice=False.
+        self.assertEqual((await self.call(self.api.save_display_preferences, display_prefs))["status"], "ok")
+        after_display_save = await self.call(PageWebAPI(self.controller).hint_preferences)
+        self.assertEqual(
+            after_display_save["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": False},
+        )
+
+        # 4. Dismiss wikiNotice and verify persistence across reload (new PageWebAPI instance)
+        #    while preserving memoryCompanion, display preferences, and per-user isolation.
+        dismissed = await self.call(self.api.save_hint_preferences, {"key": "wikiNotice", "dismissed": True})
+        self.assertEqual(dismissed["status"], "ok", dismissed)
+        self.assertEqual(
+            dismissed["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": True},
+        )
+
+        reloaded = await self.call(PageWebAPI(self.controller).hint_preferences)
+        self.assertEqual(reloaded["status"], "ok", reloaded)
+        self.assertEqual(
+            reloaded["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": True},
+        )
+        self.assertEqual(
+            read_user_hint_preferences(self.controller.data_root, "administrator"),
+            {"memoryCompanion": True, "wikiNotice": True},
+        )
+
+        other_user = await self.call(PageWebAPI(self.controller).hint_preferences, username="second-admin")
+        self.assertEqual(
+            other_user["data"]["dismissedHints"],
+            {"memoryCompanion": False, "wikiNotice": False},
+        )
+        reloaded_display = await self.call(PageWebAPI(self.controller).display_preferences)
+        self.assertEqual(reloaded_display["data"]["preferences"], display_prefs)
+
+        raw = path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertFalse(raw.endswith(b"\r\n"))
+
+        # 5. Restore/reset wikiNotice back to False without affecting memoryCompanion.
+        restored = await self.call(self.api.save_hint_preferences, {"key": "wikiNotice", "dismissed": False})
+        self.assertEqual(restored["status"], "ok", restored)
+        self.assertEqual(
+            restored["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": False},
+        )
+        after_restore = await self.call(PageWebAPI(self.controller).hint_preferences)
+        self.assertEqual(
+            after_restore["data"]["dismissedHints"],
+            {"memoryCompanion": True, "wikiNotice": False},
+        )
 
 
 class SetupStateV4Tests(unittest.TestCase):

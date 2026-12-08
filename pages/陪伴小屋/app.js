@@ -592,13 +592,16 @@ function integrationStateCopy(id){
   return ({connected:['原生拓展已运行',''],assembled:['已装配 · 等待运行','amber'],unassembled:['待装配','gray'],degraded:['状态待检查','amber'],installed:['已安装 · 尚未加载','amber'],missing:['未安装','gray']})[provider.integration_state]||['状态未知','amber'];
 }
 async function probeHost(){
+  const wikiNoticeTask=typeof product.whenBridgeReady==='function'
+    ?product.whenBridgeReady().then(()=>window.CompanionWikiNotice?.checkAndOpen?.()).catch(()=>null)
+    :null;
   await product.connect(onProductChanged);
   void window.CompanionBrandIcon?.load?.({force:true});
   /* 旧版配置识别不应要求用户先找到「开始使用」。接入主页面后先只读检查；
      需要迁移时用统一弹窗把用户直接带到接续页，确认仍由用户主动完成。 */
-  void window.CompanionSetup?.promptUpgradeAtStartup?.(async upgrade=>{
+  void Promise.resolve(wikiNoticeTask).catch(()=>null).then(()=>window.CompanionSetup?.promptUpgradeAtStartup?.(async upgrade=>{
     await window.CompanionSetup.continueUpgrade(upgrade);
-  }).catch(error=>{
+  })).catch(error=>{
     toast(error?.message||'配置接续失败，请在「开始使用」页查看状态后重试。');
     navigate('manage','setup');
   });
@@ -9131,6 +9134,7 @@ $('#globalSearch').addEventListener('compositionstart',()=>{isSearchComposing=tr
 $('#globalSearch').addEventListener('input',event=>{if(isSearchComposing||event.isComposing)return;searchExpandedAll=false;scheduleSearchRender();});
 $('#globalSearch').addEventListener('compositionend',()=>{isSearchComposing=false;clearTimeout(searchRenderTimer);searchRenderTimer=0;searchExpandedAll=false;renderSearch();});
 document.addEventListener('keydown',event=>{
+  if(window.CompanionWikiNotice?.isOpen?.()||$('#wikiNoticeDialog')?.open)return;
   if(arrangementDraft&&handleRoomEditorKey(event))return;
   const personaTab=event.target.closest?.('[role="tab"][data-persona-recreation]');
   if(personaTab&&['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){

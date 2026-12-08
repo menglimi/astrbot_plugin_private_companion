@@ -58,7 +58,7 @@ function createServer(state) {
         return;
       }
       if (endpoint === "page/hint-preferences") {
-        res.end(JSON.stringify({ status: "ok", data: { dismissedHints: { memoryCompanion: false } } }));
+        res.end(JSON.stringify({ status: "ok", data: { dismissedHints: { memoryCompanion: false, wikiNotice: true } } }));
         return;
       }
       if (endpoint === "brand-icon/meta") {

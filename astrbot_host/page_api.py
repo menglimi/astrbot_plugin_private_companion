@@ -40,7 +40,7 @@ PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
 OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
-HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion",))
+HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion", "wikiNotice"))
 DISPLAY_APPEARANCE_VALUES = {
     "theme": frozenset(("courtyard", "dawn", "dusk", "night", "walnut", "contrast")),
     "density": frozenset(("compact", "standard", "roomy")),

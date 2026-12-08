@@ -52,8 +52,16 @@
     last_outcome: "stranger_notice_sent", target_state: "addable", target_id: null,
   };
 
-  /* 添加成功后，服务端下一次读取会把这行投影成 added；夹具照此记账。 */
-  const state = { strangerAdded: false };
+  /* 添加成功后，服务端下一次读取会把这行投影成 added；夹具照此记账。
+     hint-preferences 默认将 wikiNotice 设为 true（不遮挡嵌套确认框回归），
+     可通过查询串 ?wikiNotice=0 覆盖为未读状态以端到端验证首次 Wiki 提示弹窗。 */
+  const params = typeof location !== "undefined" ? new URLSearchParams(location.search || "") : null;
+  const wikiNoticeQuery = params ? params.get("wikiNotice") : null;
+  const wikiNoticeDismissed = wikiNoticeQuery !== "0" && wikiNoticeQuery !== "false";
+  const state = {
+    strangerAdded: false,
+    dismissedHints: { memoryCompanion: false, wikiNotice: wikiNoticeDismissed },
+  };
 
   window.AstrBotPluginPage = {
     ready: async () => ({ pluginName: host }),
@@ -79,6 +87,8 @@
             summary: { connected_count: 0, extension_ready_count: 0, unassembled_extension_count: 0, provider_count: 0 } };
         case "page/display-preferences":
           return { preferences: {} };
+        case "page/hint-preferences":
+          return { dismissedHints: { ...state.dismissedHints } };
         case "acquaintance":
           return directory();
         case "acquaintance/strangers":
@@ -96,6 +106,12 @@
     },
     apiPost: async (path, body) => {
       requests.push({ method: "POST", path, body: body && JSON.parse(JSON.stringify(body)) });
+      if (path === "page/hint-preferences" && body && typeof body.key === "string"
+          && Object.prototype.hasOwnProperty.call(state.dismissedHints, body.key)
+          && typeof body.dismissed === "boolean") {
+        state.dismissedHints[body.key] = body.dismissed;
+        return { dismissedHints: { ...state.dismissedHints } };
+      }
       if (path === "acquaintance/stranger-target") {
         state.strangerAdded = true;
         return { state: "added", target_id: "private-fixture-stranger", saved: true,
