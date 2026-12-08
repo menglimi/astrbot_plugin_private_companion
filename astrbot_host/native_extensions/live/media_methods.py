@@ -5,6 +5,26 @@ from .common import *
 class LiveMediaMethods:
 
     def _get_bilibili_ai_bot_api(self):
+        """BiliBot 的 memory API；联动关闭或插件未安装时返回 None。
+
+        修复前这里固定返回 None，而 ``bilibili_ai_memory_integration_enabled``
+        没有任何分支读取，于是配置写着「默认开启」、状态面板永远显示
+        「等待插件」，装了插件也不会连上。现在由开关把关并真的去探测。
+        """
+        if not bool(self.config.get('bilibili_ai_memory_integration_enabled', False)):
+            return None
+        getter = getattr(getattr(self, 'context', None), 'get_registered_star', None)
+        if not callable(getter):
+            return None
+        for name in ('astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
+            try:
+                metadata = getter(name)
+            except Exception:
+                continue
+            instance = getattr(metadata, 'star_cls', None) if metadata is not None else None
+            api = getattr(instance, 'memory_api', None) if instance is not None else None
+            if api is not None and callable(getattr(api, 'record_live_event', None)):
+                return api
         return None
 
     def _bilibili_ai_live_session_id(self) -> str:
