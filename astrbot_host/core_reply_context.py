@@ -798,7 +798,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
         settings = {name: snapshot.values[GROUP + "." + name]
                     for name in ("style_prompt", "prompt_style_mode", "enable_humanized_expression",
-                                 "humanized_expression_prompt")}
+                                 "humanized_expression_prompt", "reply_length_preference",
+                                 "attention_drift_level")
+                    if (GROUP + "." + name) in snapshot.values}
         instruction = text_policy(settings).instruction
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
 

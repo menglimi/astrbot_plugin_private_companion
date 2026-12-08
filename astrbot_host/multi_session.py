@@ -1454,8 +1454,24 @@ class MultiHostSession:
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
                     addressed = facts["mentioned"] or facts["native_wakeup"] or reason == "direct_word"
-                    if reason and not addressed and not group_high_intensity.allows(reason, closeout):
-                        reason = ""
+                    if reason and not addressed:
+                        air_decision = participation.evaluate_air_guard(
+                            context,
+                            captured.instruction,
+                            at=captured.at,
+                            settings=settings,
+                            reason=reason,
+                            addressed=addressed,
+                            event_id=captured.event_id,
+                            closeout=closeout,
+                        )
+                        if not air_decision.allowed:
+                            logger.info(
+                                "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
+                                reason, air_decision.reason, air_decision.debt_turns,
+                                air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                            )
+                            reason = ""
                     if reason:
                         gate_air = participation.air_settings(settings)
                         # Issue #836: an explicit mention or host wakeup is the

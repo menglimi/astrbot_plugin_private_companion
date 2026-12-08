@@ -47,6 +47,45 @@ def conversation_owner(context):
                       ensure_ascii=False, separators=(",", ":"))
 
 
+def _media_only_observation_text(native_input) -> str:
+    """Build a compact structured placeholder for media-only inputs (#1276).
+
+    Returns ``""`` when the input has neither text nor images/audios/videos/forwards,
+    preserving the original empty-input skip behavior.
+    """
+    images = tuple(getattr(native_input, "images", ()) or ())
+    audios = tuple(getattr(native_input, "audios", ()) or ())
+    videos = tuple(getattr(native_input, "videos", ()) or ())
+    forwards = tuple(getattr(native_input, "forwards", ()) or ())
+    if not (images or audios or videos or forwards):
+        return ""
+    tokens: list[str] = []
+    summaries: list[str] = []
+    for label, items in (
+        ("图片", images),
+        ("语音", audios),
+        ("视频", videos),
+        ("转发", forwards),
+    ):
+        if not items:
+            continue
+        tokens.append(f"[{label}]" if len(items) == 1 else f"[{label}×{len(items)}]")
+        for item in items:
+            for attr in ("summary", "transcript", "caption", "description", "text"):
+                val = getattr(item, attr, None)
+                if isinstance(val, str) and val.strip():
+                    cleaned = " ".join(val.split()).strip()[:160]
+                    if cleaned and cleaned not in summaries:
+                        summaries.append(cleaned)
+                    break
+    header = " ".join(tokens)
+    if summaries:
+        detail = "；".join(summaries)
+        combined = f"{header} {detail}".strip()
+        return combined[:400]
+    return header
+
+
 def observations_available(runtime):
     return table_exists(runtime, TABLE)
 
@@ -208,7 +247,10 @@ class NativeConversationObservations:
         self.messages.recalls.check(context.scope, native_input.event_id,
                                    context.actor.principal.native_account_id)
         from .native_turns import NativeConversationTurns
-        if not native_input.text.strip():
+        effective_text = native_input.text.strip()
+        if not effective_text:
+            effective_text = _media_only_observation_text(native_input)
+        if not effective_text:
             NativeConversationTurns(self.runtime).admit(context, native_input, turn_id, None)
             return None
         defer_feedback = (
@@ -218,7 +260,7 @@ class NativeConversationObservations:
         )
         identifier = "core-input-" + digest([context.scope, context.role_binding.role,
                                              context.actor.subject, native_input.event_id])
-        reference = self._record(context, identifier, turn_id, native_input.event_id, native_input.text,
+        reference = self._record(context, identifier, turn_id, native_input.event_id, effective_text,
                                  native_input.at, kind="input", state="input_observed",
                                  awareness_enabled=self._awareness_enabled(context),
                                  peer_count=self._peer_count(context, native_input.at),

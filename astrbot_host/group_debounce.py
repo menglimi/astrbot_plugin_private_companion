@@ -14,8 +14,11 @@ from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids, offici
 from companion_v2.conversation.group_debounce_settings import (
     DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
     GroupDebounceSettings,
+    GroupDebounceTurnContext,
+    GroupDebounceWaitPlan,
     from_legacy_host_config as group_debounce_from_host_config,
     infer_preset as infer_group_debounce_preset,
+    resolve_group_debounce_timing_policy,
 )
 from companion_v2.conversation.group_questions import question_signal
 from companion_v2.conversation.group_timing import clean_group_text
@@ -139,6 +142,7 @@ class ResolvedGroupDebouncePolicy:
     preset: str
     policy: Policy | None
     high_intensity: GroupHighIntensityQueueConfig
+    settings: GroupDebounceSettings | None = None
 
 
 @dataclass(frozen=True)
@@ -416,6 +420,38 @@ class GroupDebounce(PrivateDebounce):
             preset=resolved_settings.preset,
             policy=resolved_settings.base_policy(),
             high_intensity=high_intensity,
+            settings=resolved_settings,
+        )
+
+    @staticmethod
+    def plan_situational_wait(
+        settings: GroupDebounceSettings,
+        *,
+        is_active_group: bool = False,
+        is_followup: bool = False,
+        is_same_speaker_followup: bool = False,
+        is_speaker_change_followup: bool = False,
+        is_bare_image_without_text: bool = False,
+        is_pure_sticker: bool = False,
+        is_mentioned: bool = False,
+        elapsed_seconds: float = 0.0,
+        current_remaining_seconds: float = 0.0,
+    ) -> GroupDebounceWaitPlan:
+        """Compute wait budget through ``GROUP_DEBOUNCE_TIMING_REGISTRY``."""
+        timing = resolve_group_debounce_timing_policy(settings.preset)
+        return timing.plan_wait(
+            settings,
+            GroupDebounceTurnContext(
+                is_active_group=is_active_group,
+                is_followup=is_followup,
+                is_same_speaker_followup=is_same_speaker_followup,
+                is_speaker_change_followup=is_speaker_change_followup,
+                is_bare_image_without_text=is_bare_image_without_text,
+                is_pure_sticker=is_pure_sticker,
+                is_mentioned=is_mentioned,
+                elapsed_seconds=elapsed_seconds,
+                current_remaining_seconds=current_remaining_seconds,
+            ),
         )
 
     def flush_target(self, target_id: str) -> None:

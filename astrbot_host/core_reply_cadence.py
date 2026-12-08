@@ -623,6 +623,7 @@ async def prepare_core_reply_passive_cadence(
         assistant_turns,
         current_user_text=current_user_text,
         recent_user_turns=user_turns,
+        reply_length_preference=settings.reply_length_preference,
     )
 
     if not signals.needs_posture_check:

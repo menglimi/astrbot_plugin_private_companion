@@ -141,7 +141,7 @@ APPLICABILITY_FIELDS = frozenset({
 })
 MAX_KEYWORDS = 8
 MAX_KEYWORD_CHARS = 32
-MAX_SIGNALS_PER_RUN = 12
+MAX_SIGNALS_PER_RUN = 7
 MAX_SUMMARY_CHARS = 500
 MAX_OBSERVATION_CHARS = 800
 MAX_PROPOSAL_CHARS = 1200
@@ -164,7 +164,7 @@ LEARNING_SIGNAL_TOKENS = 400
 LEARNING_SUMMARY_TOKENS = 150
 LEARNING_ANSWER_SHARE = (2, 3)
 CHARS_PER_TOKEN = (9, 5)
-MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": 12}
+MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": MAX_SIGNALS_PER_RUN}
 
 
 def signal_limit(mode, max_output_tokens):
@@ -667,6 +667,41 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
                        tuple(references), expression)
 
 
+def _recover_truncated_learning_json(raw_text: str) -> dict[str, object] | None:
+    """Salvage complete ``signals`` items from a truncated expression-learning JSON response."""
+    decoder = json.JSONDecoder()
+    summary = ""
+    summary_match = re.search(r'"summary"\s*:\s*', raw_text)
+    if summary_match is not None:
+        try:
+            parsed_summary, _ = decoder.raw_decode(raw_text, summary_match.end())
+            if isinstance(parsed_summary, str):
+                summary = parsed_summary
+        except json.JSONDecodeError:
+            pass
+    signals_match = re.search(r'"signals"\s*:\s*\[', raw_text)
+    if signals_match is None:
+        return None
+    pos = signals_match.end()
+    length = len(raw_text)
+    recovered: list[object] = []
+    while pos < length:
+        while pos < length and raw_text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= length or raw_text[pos] == "]":
+            break
+        try:
+            item, end_pos = decoder.raw_decode(raw_text, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(item, Mapping):
+            recovered.append(dict(item))
+        pos = end_pos
+    if not recovered:
+        return None
+    return {"summary": summary, "signals": recovered}
+
+
 def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], default_channels=None,
                  limit: int = MAX_SIGNALS_PER_RUN,
                  tolerate_invalid_signals: bool = False) -> ExpressionLearningOutput:
@@ -683,10 +718,10 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     runs), each candidate is validated independently so valid signals in the
     same batch are preserved while invalid ones are recorded in
     ``rejected_signals`` (and minor formatting overshoots such as extra
-    advisory keys, overlong summaries, or duplicated valid evidence handles are
-    normalized rather than discarding the entire paid completion); if a
-    non-empty batch produces zero valid signals, the first concrete parse
-    failure is raised with its exact field path.
+    advisory keys, overlong summaries, duplicated valid evidence handles, or
+    tail-truncated JSON arrays are recovered rather than discarding the entire
+    paid completion); if a non-empty batch produces zero valid signals, the
+    first concrete parse failure is raised with its exact field path.
     """
     if type(raw) is str:
         value = raw.strip()
@@ -697,7 +732,11 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
         try:
             raw = json.loads(value)
         except json.JSONDecodeError as error:
-            raise ExpressionOutputParseError("invalid_json", field_path="$") from error
+            recovered = _recover_truncated_learning_json(value) if tolerate_invalid_signals else None
+            if recovered is None:
+                raise ExpressionOutputParseError("invalid_json", field_path="$") from error
+            logger.info("[CompanionV2] 表达学习 JSON 截断容错恢复 salvaged_signals=%d", len(recovered["signals"]))
+            raw = recovered
     if not isinstance(raw, Mapping):
         raise ExpressionOutputParseError("invalid_shape", field_path="$")
     if tolerate_invalid_signals:

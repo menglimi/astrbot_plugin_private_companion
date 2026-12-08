@@ -1,13 +1,14 @@
 """Apply captured V2 group reply decorations at AstrBot's send boundary."""
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 import logging
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
 
 from companion_v2.adapters.astrbot.native import NativeConversationInput
-from companion_v2.conversation.outbound_plan import outbound_plan
+from companion_v2.conversation.outbound_plan import outbound_plan, resolve_reply_quote_policy
 from companion_v2.delivery.components import order_rank
 from companion_v2.execution.models import TaskError
 from .core_reply import sent_core_text
@@ -46,7 +47,43 @@ def _derive(message, chain):
     return derive(chain) if callable(derive) else MessageChain(chain=chain)
 
 
-def prepare_core_reply_outbound_message(event, prepared, message, *, segment_index=0):
+def _response_latency_seconds(prepared, *, now: datetime | None = None) -> float | None:
+    """Elapsed seconds since the triggering inbound message was received."""
+    explicit = prepared.get("response_latency_seconds")
+    if isinstance(explicit, (int, float)) and not isinstance(explicit, bool) and explicit >= 0:
+        return float(explicit)
+    captured = prepared.get("native_input")
+    received_at = getattr(captured, "at", None)
+    if not isinstance(received_at, datetime) or received_at.tzinfo is None:
+        return None
+    current = now if isinstance(now, datetime) and now.tzinfo is not None else datetime.now(timezone.utc)
+    return max(0.0, (current - received_at).total_seconds())
+
+
+def _target_distance(event, prepared, core) -> int | None:
+    """Count of intervening group messages after the quoted target, when known."""
+    explicit = prepared.get("reply_target_distance")
+    if type(explicit) is int and explicit >= 0:
+        return explicit
+    if isinstance(core, Mapping):
+        intervening = core.get("intervening_group_messages")
+        if type(intervening) is int and intervening >= 0:
+            return intervening
+    from .group_debounce import read_group_burst_context
+    burst = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
+    if isinstance(burst, (list, tuple)) and len(burst) > 0:
+        return len(burst)
+    return 0 if prepared.get("channel") == "group" else None
+
+
+def prepare_core_reply_outbound_message(
+    event,
+    prepared,
+    message,
+    *,
+    segment_index=0,
+    now: datetime | None = None,
+):
     """Attach the sealed quote/@ plan and honor explicit component order."""
     if (not isinstance(prepared, Mapping) or getattr(message, "type", None) in CONTROL_TYPES):
         return message
@@ -71,6 +108,8 @@ def prepare_core_reply_outbound_message(event, prepared, message, *, segment_ind
             # quote or ping the unrelated member who happened to open the turn.
             settings = {**settings, "reply_quote_enabled": False, "reply_mention_speaker_enabled": False}
         native_ids = getattr(getattr(event, "platform_meta", None), "name", "") == "wechat_native"
+        target_distance = _target_distance(event, prepared, core)
+        latency_seconds = _response_latency_seconds(prepared, now=now)
         # The persisted OutboundPlan is a OneBot-number contract. WeChat's
         # original event owns opaque IDs; add its headers only at this native
         # send boundary instead of changing the shared storage contract.
@@ -83,6 +122,8 @@ def prepare_core_reply_outbound_message(event, prepared, message, *, segment_ind
             first_text_sequence=max(1, int(first_text_segment) + 1),
             text=text,
             inputs=_trusted_inputs(prepared),
+            target_distance=target_distance,
+            response_latency_seconds=latency_seconds,
         )
     except TaskError:
         raise
@@ -93,10 +134,15 @@ def prepare_core_reply_outbound_message(event, prepared, message, *, segment_ind
     inputs = _trusted_inputs(prepared)
     if (native_ids and inputs and prepared.get("channel") == "group" and text.strip()
             and (segment_index == first_text_segment or not settings.get("reply_quote_first_part_only", True))):
-        threshold = settings.get("reply_quote_skip_chars", 0)
-        if (settings.get("reply_quote_enabled", False) and settings.get("reply_quote_group_enabled", True)
-                and (not threshold or len("".join(text.split())) > threshold)):
-            native_quote = inputs[0][0]
+        if settings.get("reply_quote_enabled", False) and settings.get("reply_quote_group_enabled", True):
+            policy = resolve_reply_quote_policy(settings.get("reply_quote_policy"))
+            native_quote = policy.resolve(
+                settings,
+                text=text,
+                target_id=str(inputs[0][0] or ""),
+                target_distance=target_distance,
+                response_latency_seconds=latency_seconds,
+            )
         if settings.get("reply_mention_speaker_enabled", False):
             native_mentions = (inputs[0][1],)
     quote_id = native_quote or (plan.quote if plan else "")

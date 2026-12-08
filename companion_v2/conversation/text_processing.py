@@ -6,6 +6,9 @@ import json
 import logging
 import re
 from time import monotonic
+from types import MappingProxyType
+from typing import Protocol
+import unicodedata
 
 import regex
 
@@ -1089,6 +1092,231 @@ def _cleanup_scopes(value):
     return frozenset(selected)
 
 
+_BRACKET_PAIRS = {"(": ")", "（": "）"}
+_QUOTE_PAIRS = {
+    '"': '"',
+    "'": "'",
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+    "『": "』",
+}
+_STRUCTURAL_PROTECTED_CHARS = frozenset(":：=+/\\《》%@#&<>|$")
+_SENTENCE_BOUNDARY_CHARS = frozenset("。！？!?…~～\n\r\t ")
+_MAX_ACTION_BRACKET_INNER_CHARS = 40
+_KAOMOJI_SYMBOL_RATIO_THRESHOLD = 0.35
+
+
+def _is_han_char(ch: str) -> bool:
+    code = ord(ch)
+    return (
+        0x4E00 <= code <= 0x9FFF
+        or 0x3400 <= code <= 0x4DBF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
+def _quoted_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Locate balanced quotation spans so quoted speech is never altered."""
+    spans: list[tuple[int, int]] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        opener = text[idx]
+        closer = _QUOTE_PAIRS.get(opener)
+        if closer is None:
+            idx += 1
+            continue
+        end = text.find(closer, idx + 1)
+        if end == -1:
+            idx += 1
+            continue
+        spans.append((idx, end + 1))
+        idx = end + 1
+    return tuple(spans)
+
+
+def _non_bracket_protected_ranges(text, statements=()):
+    """Protected spans excluding outer ``()``/``（）`` so structural bracket cleanup can inspect them.
+
+    Preserves code blocks, inline code, URLs, protocol tags, grounded ``statements``,
+    quotes (``""`` / ``“”`` / ``''`` / ``‘’`` / ``「」`` / ``『』``), and book/square brackets.
+    """
+    literals = tuple(match.span() for match in _LITERALS.finditer(text))
+    markdown_text = "".join(re.sub(r"\S", "x", chunk) if protected else chunk
+                            for chunk, protected in _chunks(text, literals))
+    ranges = list(protected_ranges(markdown_text, explicit=True)) + list(control_token_ranges(text))
+    ranges.extend(literals)
+    for statement in statements:
+        if not statement:
+            continue
+        start = 0
+        while (start := text.find(statement, start)) >= 0:
+            ranges.append((start, start + len(statement)))
+            start += len(statement)
+    non_paren_pairs = {k: v for k, v in _PAIRS.items() if k not in ("(", "（")}
+    fixed = _merged(ranges)
+    stack, index, escaped = [], 0, False
+    for offset, char in enumerate(text):
+        while index < len(fixed) and offset >= fixed[index][1]:
+            index += 1
+        if index < len(fixed) and fixed[index][0] <= offset < fixed[index][1]:
+            continue
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if stack and char == non_paren_pairs[stack[-1][1]]:
+            start, _ = stack.pop()
+            if not stack:
+                ranges.append((start, offset + 1))
+        elif stack and stack[-1][1] in ('"', "“"):
+            continue
+        elif char in non_paren_pairs:
+            stack.append((offset, char))
+    if stack:
+        ranges.append((stack[0][0], len(text)))
+    return _merged(ranges)
+
+
+def _overlaps_any(start: int, end: int, ranges: tuple[tuple[int, int], ...]) -> bool:
+    return any(a < end and b > start for a, b in ranges)
+
+
+def _is_structural_stage_direction_body(inner: str) -> bool:
+    """Pure syntactic/Unicode-category predicate (ZERO hardcoded emotion/action wordlists).
+
+    Protects:
+    - Kaomoji / non-Han emoticons (0 Han chars, or symbol/punctuation ratio >= 0.35,
+      or non-Han/non-space ratio >= 0.50).
+    - Numbers / indices / timestamps / math / book titles / key-value notes
+      (any digit/number category Nd/No, Latin letters, or ``:：=+/\\《》%@#&<>|$``).
+    """
+    stripped = inner.strip()
+    if not stripped or len(stripped) > _MAX_ACTION_BRACKET_INNER_CHARS or "\n" in stripped or "\r" in stripped:
+        return False
+    # Reject nested brackets inside the candidate body.
+    if any(ch in "()（）" for ch in stripped):
+        return False
+    han_count = 0
+    symbol_punct_count = 0
+    non_space_count = 0
+    for ch in stripped:
+        if ch.isspace():
+            continue
+        non_space_count += 1
+        if ch in _STRUCTURAL_PROTECTED_CHARS:
+            return False
+        cat = unicodedata.category(ch)
+        if cat in ("Nd", "No", "Nl"):
+            return False
+        if _is_han_char(ch):
+            han_count += 1
+        elif cat and cat[0] in ("S", "P", "M"):
+            symbol_punct_count += 1
+        else:
+            # ASCII/Latin/Greek/Cyrillic/Kana/Hangul letter -> protect non-Han text & kaomoji
+            return False
+    if non_space_count == 0 or han_count == 0:
+        return False
+    if symbol_punct_count >= 2 and (symbol_punct_count / non_space_count) >= _KAOMOJI_SYMBOL_RATIO_THRESHOLD:
+        return False
+    if (non_space_count - han_count) / non_space_count >= 0.5:
+        return False
+    return True
+
+
+def _has_structural_boundary(text: str, start: int, end: int) -> bool:
+    """True when the bracket sits at a line/sentence/edge boundary (not mid-clause appositive)."""
+    left_boundary = start == 0 or text[start - 1] in _SENTENCE_BOUNDARY_CHARS
+    right_boundary = end == len(text) or text[end] in _SENTENCE_BOUNDARY_CHARS
+    return left_boundary or right_boundary
+
+
+def strip_structural_action_brackets(
+    text: str,
+    *,
+    protected_ranges: tuple[tuple[int, int], ...] = (),
+) -> str:
+    """Strip standalone stage-direction brackets via pure syntax rules (0 wordlists)."""
+    if type(text) is not str or not text:
+        return text
+    if "(" not in text and "（" not in text:
+        return text
+    guarded = tuple(protected_ranges) + _quoted_spans(text)
+    removals: list[tuple[int, int]] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        opener = text[idx]
+        closer = _BRACKET_PAIRS.get(opener)
+        if closer is None:
+            idx += 1
+            continue
+        end = text.find(closer, idx + 1)
+        if end == -1:
+            idx += 1
+            continue
+        span_end = end + 1
+        inner = text[idx + 1:end]
+        if (
+            not _overlaps_any(idx, span_end, guarded)
+            and _has_structural_boundary(text, idx, span_end)
+            and _is_structural_stage_direction_body(inner)
+        ):
+            removals.append((idx, span_end))
+            idx = span_end
+        else:
+            idx += 1
+    if not removals:
+        return text
+    out: list[str] = []
+    cursor = 0
+    for start, end in removals:
+        out.append(text[cursor:start])
+        # When removing a bracket right after fullwidth sentence punctuation, also
+        # consume one horizontal space that only existed to separate the bracket.
+        if start > 0 and text[start - 1] in "。！？…～" and end < length and text[end] in " \t":
+            end += 1
+        cursor = end
+    out.append(text[cursor:])
+    rebuilt = "".join(out)
+    # Collapse horizontal spaces introduced right at removal boundaries without altering newlines.
+    rebuilt = re.sub(r"[ \t]{2,}", " ", rebuilt)
+    rebuilt = "\n".join(line.strip(" \t") for line in rebuilt.split("\n"))
+    rebuilt = rebuilt.strip()
+    return rebuilt if rebuilt else text
+
+
+class BracketCleanupPolicy(Protocol):
+    """Boundary policy for optional stage-direction bracket cleanup."""
+
+    def clean(self, text: str, *, protected_ranges: tuple[tuple[int, int], ...] = ()) -> str: ...
+
+
+class NoOpBracketCleanupPolicy:
+    def clean(self, text: str, *, protected_ranges: tuple[tuple[int, int], ...] = ()) -> str:
+        return text
+
+
+class StructuralActionBracketCleanupPolicy:
+    def clean(self, text: str, *, protected_ranges: tuple[tuple[int, int], ...] = ()) -> str:
+        return strip_structural_action_brackets(text, protected_ranges=protected_ranges)
+
+
+BRACKET_CLEANUP_REGISTRY: MappingProxyType[bool, BracketCleanupPolicy] = MappingProxyType({
+    False: NoOpBracketCleanupPolicy(),
+    True: StructuralActionBracketCleanupPolicy(),
+})
+
+
+def resolve_bracket_cleanup_policy(enabled: bool) -> BracketCleanupPolicy:
+    """Resolve bracket cleanup strategy from ``BRACKET_CLEANUP_REGISTRY``."""
+    return BRACKET_CLEANUP_REGISTRY.get(bool(enabled), BRACKET_CLEANUP_REGISTRY[False])
+
+
 @dataclass(frozen=True)
 class ReplyTextPolicy:
     # New windows inherit the presentation cleanup rules.  A stored False
@@ -1107,6 +1335,9 @@ class ReplyTextPolicy:
     recall_forbidden_words: str = "[]"
     recall_forbidden_scope: str = "bot_and_group"
     recall_forbidden_word_case_sensitive: bool = False
+    strip_action_brackets_enabled: bool = False
+    reply_length_preference: str = humanized_expression.DEFAULT_REPLY_LENGTH_PREFERENCE
+    attention_drift_level: str = humanized_expression.DEFAULT_ATTENTION_DRIFT_LEVEL
     style_prompt: str = ""
     prompt_style_mode: str = humanized_expression.DEFAULT_PROMPT_STYLE
     enable_humanized_expression: bool = False
@@ -1116,12 +1347,17 @@ class ReplyTextPolicy:
         if any(type(value) is not bool for value in (self.content_cleanup_enabled, self.content_replacement_enabled,
                                                      self.framework_error_guard_enabled, self.enable_forbidden_word_recall,
                                                      self.recall_forbidden_word_case_sensitive,
+                                                     self.strip_action_brackets_enabled,
                                                      self.enable_humanized_expression)):
             raise ValueError("presentation switches must be boolean")
         if self.recall_forbidden_scope not in FORBIDDEN_WORD_SCOPES:
             raise ValueError("forbidden word scope is invalid")
         if self.prompt_style_mode not in humanized_expression.PROMPT_STYLE_MODES:
             raise ValueError("prompt style mode is invalid")
+        if self.reply_length_preference not in humanized_expression.REPLY_LENGTH_PREFERENCES:
+            raise ValueError("reply length preference is invalid")
+        if self.attention_drift_level not in humanized_expression.ATTENTION_DRIFT_LEVELS:
+            raise ValueError("attention drift level is invalid")
         if type(self.style_prompt) is not str or len(self.style_prompt) > MAX_STYLE_PROMPT:
             raise ValueError("style prompt must be bounded text")
         for fallback_name, fallback_value in (
@@ -1206,6 +1442,12 @@ class ReplyTextPolicy:
             humanized = self.humanized.instruction
             if humanized:
                 blocks.append(humanized)
+        length_guidance = humanized_expression.reply_length_instruction(self.reply_length_preference)
+        if length_guidance:
+            blocks.append(length_guidance)
+        drift_guidance = humanized_expression.attention_drift_instruction(self.attention_drift_level)
+        if drift_guidance:
+            blocks.append(drift_guidance)
         return "\n".join(blocks)
 
     @property
@@ -1281,13 +1523,14 @@ class ReplyTextPolicy:
         return text
 
     def clean_parts(self, parts, *, statements=()):
-        if not self.content_cleanup_enabled:
+        if not self.content_cleanup_enabled and not self.strip_action_brackets_enabled:
             return tuple(parts)
         original = "".join(parts)
         if len(original) > MAX_TEXT:
             raise ValueError("presentation needs bounded text")
         ranges = literal_ranges(original, statements)
-        scopes = self.cleanup_scopes
+        bracket_policy = resolve_bracket_cleanup_policy(self.strip_action_brackets_enabled)
+        scopes = self.cleanup_scopes if self.content_cleanup_enabled else frozenset()
         deadline = monotonic() + REGEX_SECONDS
         regex_timed_out = [False]
         result, cursor = [], 0
@@ -1295,24 +1538,31 @@ class ReplyTextPolicy:
             end = cursor + len(part)
             local = tuple((max(a, cursor) - cursor, min(b, end) - cursor)
                           for a, b in ranges if a < end and b > cursor)
-            chunks = list(_chunks(part, local))
-            first = next((index for index, (_, protected) in enumerate(chunks) if not protected), None)
-            last = next((index for index in range(len(chunks) - 1, -1, -1)
-                         if not chunks[index][1]), None)
-            offset = 0
-            for index, (chunk, protected) in enumerate(chunks):
-                left_edge, right_edge = offset == 0, offset + len(chunk) == len(part)
-                offset += len(chunk)
-                if protected or regex_timed_out[0]:
-                    continue
-                chunks[index] = (self._clean_scoped(
-                    chunk, deadline, scopes,
-                    left_edge=left_edge, right_edge=right_edge,
-                    allow_leading=index == first and left_edge,
-                    allow_trailing=index == last and right_edge,
-                    _timeout_flag=regex_timed_out,
-                ), False)
-            result.append("".join(chunk for chunk, _ in chunks))
+            if self.content_cleanup_enabled:
+                chunks = list(_chunks(part, local))
+                first = next((index for index, (_, protected) in enumerate(chunks) if not protected), None)
+                last = next((index for index in range(len(chunks) - 1, -1, -1)
+                             if not chunks[index][1]), None)
+                offset = 0
+                for index, (chunk, protected) in enumerate(chunks):
+                    left_edge, right_edge = offset == 0, offset + len(chunk) == len(part)
+                    offset += len(chunk)
+                    if protected or regex_timed_out[0]:
+                        continue
+                    chunks[index] = (self._clean_scoped(
+                        chunk, deadline, scopes,
+                        left_edge=left_edge, right_edge=right_edge,
+                        allow_leading=index == first and left_edge,
+                        allow_trailing=index == last and right_edge,
+                        _timeout_flag=regex_timed_out,
+                    ), False)
+                cleaned_part = "".join(chunk for chunk, _ in chunks)
+            else:
+                cleaned_part = part
+            if self.strip_action_brackets_enabled:
+                part_protected = _non_bracket_protected_ranges(cleaned_part, statements)
+                cleaned_part = bracket_policy.clean(cleaned_part, protected_ranges=part_protected)
+            result.append(cleaned_part)
             cursor = end
         return tuple(result)
 
@@ -1427,6 +1677,11 @@ class ReplyTextPolicy:
 
 
 TEXT_DEFAULTS = asdict(ReplyTextPolicy())
+OPTIONAL_TEXT_FIELDS = frozenset((
+    "strip_action_brackets_enabled",
+    "reply_length_preference",
+    "attention_drift_level",
+))
 OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
                            if key.startswith(("content_cleanup_", "content_replacement"))) + (
     "framework_error_guard_enabled",
@@ -1436,6 +1691,7 @@ OUTPUT_TEXT_FIELDS = tuple(key for key in TEXT_DEFAULTS
     "recall_forbidden_words",
     "recall_forbidden_scope",
     "recall_forbidden_word_case_sensitive",
+    "strip_action_brackets_enabled",
 )
 
 

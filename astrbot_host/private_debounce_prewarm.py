@@ -112,7 +112,10 @@ def _build_expression_preferences_block(reply_snapshot: Any) -> str | None:
                 "prompt_style_mode",
                 "enable_humanized_expression",
                 "humanized_expression_prompt",
+                "reply_length_preference",
+                "attention_drift_level",
             )
+            if (REPLY_SETTINGS_GROUP + "." + name) in values
         }
         instruction = text_policy(settings).instruction
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
