@@ -405,7 +405,7 @@ class WakeContactEvents:
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
             return None
         summary = (
-            "你刚睡醒，看到休息期间对方发来、当时没能及时回复的私聊，先自然温柔地打个招呼并补看回应：\n"
+            "角色刚睡醒，可顺着当下刚醒来时的自然神态与自身口吻先打声招呼，再顺手接住这些留言（不必逐条机械盘点）：\n"
             + backlog_text
         )
         thought = Thought(

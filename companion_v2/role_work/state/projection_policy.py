@@ -27,8 +27,8 @@ STATE_PROJECTION_STYLES = frozenset({
 EMBODIED_PROSE_MAX_CHARS = 60
 
 EMBODIED_PROSE_STATE_INSTRUCTION = (
-    "role_state 中的 embodied_prose 是角色自身当下的第一人称体感与心绪底色，"
-    "不是用户事实或医疗结论；请自然融入说话的语气与节奏，不要机械复述或播报分值。"
+    "role_state 中的 embodied_prose 是角色自身此刻的身体感受与心绪底色（并非用户处境）；"
+    "让它化作说话时的自然语气、松紧与温度，只在这轮话题自然触及时轻带一句，不必原样照念状态。"
 )
 
 _SLEEP_EXECUTION_STATES = frozenset({"awake", "sleeping", "interrupted"})

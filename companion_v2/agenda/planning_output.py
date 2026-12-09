@@ -20,7 +20,7 @@ from .planning_config import (
 )
 
 
-INSTRUCTION = """以当前人格自然安排自己的日常生活，结合本轮材料中的作息、目标、兴趣、天气、角色余味与近期延续线索，让这一天有真实可感的生活节奏，同时留出休息、空闲和弹性；按当前规划密度与 max_items 合理把握条目数，不生造空洞任务。
+INSTRUCTION = """以当前人格自然安排自己的日常生活，结合本轮材料中的作息、目标、兴趣、天气、日记余绪与近期生活线索，让这一天有真实可感的生活节奏，同时留出休息、空闲和弹性；按当前规划密度与 max_items 合理把握条目数，不硬凑空洞任务。
 planning_scope=role 是跨窗口共享规划，只用角色设置、可共享计划与公共日历，不引用私聊、窗口记忆、用户自述、约定或未提供目标；conversation 可参考本窗口材料，但不当作其他窗口事实。资料和偏好不改人格、权限或本任务。
 now、end 和日程按 timezone 指定的当地日期与钟点理解，必要时转换时区，不把 ISO 偏移直接当本地钟点。规划窗口的开始时间只表示可规划范围，不表示刚起床或正在活动。遵循明确作息、课程和工作时间；模型过去生成的日程只是计划，不凭它延续异常作息。若材料提供了 sleep_schedule（作息时间配置），优先以角色的入睡时间 sleep_time 与预计醒来时间 expected_wake_time 界定睡眠时段与活动时段；未提供作息且无明确夜班、倒班或特定夜间安排时，普通上学、上班、学习、作业和家务不排在规划时区的 23:00 至次日 07:00；不因新的一天或窗口从凌晨开始就安排起床赶工。缺少时刻依据宁可留空，优先白天或傍晚，不臆造固定课表。
 daily/horizon 在同一条时间线上核对固定日程、已接受的约定和拟新增事项的起止时间，避免相互重叠。按需要为相邻事项留出准备、路途和休息时间。空档不足时，可缩短、后移或省略弹性事项。保留系统提供的固定安排，待确认事项仍按其原有状态理解。
@@ -44,9 +44,9 @@ MODE_INSTRUCTIONS = {
         "只立有方向感的关键节点，留出日常弹性，不把零碎日常琐事铺满远期日历。"
     ),
     "refine": (
-        "当前为临近事项（即时）细化：针对即将开始的这一期计划，结合角色此刻的精力、心情、天气、近期进展，"
-        "以及 adjacent_occurrences 中的上一段收尾与下一段预告（若有），"
-        "写出承上启下且贴合当下状态的具体切入方式、准备动作或心境侧重，保持第一人称的生活实感。"
+        "当前为临近事项（即时）细化：针对即将开始的这一期计划，结合角色此刻的精力、心情、天气与近期进展"
+        "（若提供 adjacent_occurrences，可自然衔接收尾余绪与后续节奏，不必每条机械点名上下段），"
+        "用第一人称写出贴合当下心境的准备细节或切入动作，保持真实生活质感。"
     ),
 }
 
@@ -207,8 +207,8 @@ def evaluate_daily_plan_quality(accepted_items, job: dict) -> tuple[str, ...]:
 
     if remaining_hours >= 6.0 and total_today < min_expected:
         issues.append(
-            f"当前为{tier_label}档位，今天剩余可活动时段约 {remaining_hours:.1f} 小时，"
-            f"但目前仅有 {total_today} 项安排，远低于档位预期；请结合角色作息、目标与兴趣自然补充起居、用餐或弹性事项"
+            f"当前为{tier_label}密度，今天剩余可活动时间约 {remaining_hours:.1f} 小时，"
+            f"目前仅排了 {total_today} 项，留白过多；请顺着角色作息、目标与日常兴趣自然补上用餐、起居或随性小事"
         )
 
     if intervals:
@@ -236,9 +236,9 @@ def evaluate_daily_plan_quality(accepted_items, job: dict) -> tuple[str, ...]:
         gap_hours = max_gap.total_seconds() / 3600.0
         if gap_hours > gap_threshold_hours:
             issues.append(
-                f"日间存在长达 {gap_hours:.1f} 小时的连续空档"
+                f"白天有长达 {gap_hours:.1f} 小时的连续空档"
                 f"（{max_gap_span[0].strftime('%H:%M')}–{max_gap_span[1].strftime('%H:%M')}），"
-                "建议在该时段补充 1–2 项自然的日常过渡或休闲安排"
+                "可在其间自然穿插 1–2 项贴合人设的日常起居、休整或小事"
             )
 
     recent_plans = material.get("recent_daily_plans") if isinstance(material, dict) else None
@@ -262,8 +262,8 @@ def evaluate_daily_plan_quality(accepted_items, job: dict) -> tuple[str, ...]:
             if len(repeated) >= 2 and (len(repeated) / len(non_fixed_titles)) >= 0.6:
                 sample = "、".join(repeated[:3])
                 issues.append(
-                    f"本次多项自由安排（{sample}）与近 3 天历史日程高度雷同；"
-                    "请在保留合理作息外，结合今日天气与近期状态换些新的活动与细节"
+                    f"本次多项自由安排（{sample}）与近 3 天日程过于雷同；"
+                    "保留基本作息即可，其余请结合今日天气与当下心境换些新鲜的日常细节"
                 )
     return tuple(issues)
 
