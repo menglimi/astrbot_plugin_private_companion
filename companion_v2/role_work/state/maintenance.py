@@ -1228,7 +1228,7 @@ class StateMaintenance:
                 if changed:
                     appointment = review_appointment.reschedule(connection, key, appointment,
                         after_minutes=after_minutes, at=self.tasks.now())
-        timezone = self._idle_timezone(settings)
+        timezone = self._idle_timezone(settings, context)
         due_at = appointment["due_at"]
         local = datetime.fromisoformat(due_at).astimezone(ZoneInfo(timezone)) if due_at else None
         if changed:
@@ -1383,7 +1383,6 @@ class StateMaintenance:
         return digest({
             "settings_token": token,
             "effective_timezone": idle_tz,
-            "local_day_bucket": _local_day_bucket(now, idle_tz),
             "calendar": calendar_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
@@ -1402,7 +1401,7 @@ class StateMaintenance:
         )
         return digest({
             "env_fingerprint": env_fp,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
         })
 
     def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint, env_fingerprint=None):
@@ -1679,7 +1678,7 @@ class StateMaintenance:
         )
         current_fp = digest({
             "env_fingerprint": current_env_fp,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
         })
         if current_fp == saved.get("fingerprint"):
             return record, elapsed_minutes
@@ -2418,7 +2417,7 @@ class StateMaintenance:
                     active_life_lease=job.get("active_life_lease"))
                 idle_fp = digest({
                     "env_fingerprint": idle_env_fp,
-                    "local_day_bucket": _local_day_bucket(job["at"], self._idle_timezone(job["settings"])),
+                    "local_day_bucket": _local_day_bucket(job["at"], self._idle_timezone(job["settings"], context)),
                 })
                 committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
                 if type(committed_revision) is not int:

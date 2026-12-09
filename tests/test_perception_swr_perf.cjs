@@ -768,6 +768,7 @@ test("paintPanel() parks and reuses exact #perceptionOverviewWorkspace DOM node 
     destroyQzoneAlbumAutoLoader() {},
     unmountSetupGuide() {},
     currentNavigationHref: () => `#${shellState.section || "home"}`,
+    pruneStrayConfigTierShells() {},
     guarded(_label, fn) { fn(); },
     icons() { iconsCalls += 1; },
     mountPanelWorkspaces() {
@@ -989,6 +990,7 @@ test("exact shell.selectSection sequence (paintPanel('decision') -> render() -> 
     destroyQzoneAlbumAutoLoader() {},
     unmountSetupGuide() {},
     currentNavigationHref: () => `#${shellState.section || "home"}`,
+    pruneStrayConfigTierShells() {},
     guarded(_label, fn) { fn(); },
     icons() { iconsCalls += 1; },
     mountPanelWorkspaces() {
@@ -1236,6 +1238,7 @@ test("companion:scope-changed with identical scopeKey preserves cachedPerception
     destroyQzoneAlbumAutoLoader() {},
     unmountSetupGuide() {},
     currentNavigationHref: () => `#${shellState.section || "home"}`,
+    pruneStrayConfigTierShells() {},
     guarded(_label, fn) { fn(); },
     icons() {},
     mountPanelWorkspaces() {

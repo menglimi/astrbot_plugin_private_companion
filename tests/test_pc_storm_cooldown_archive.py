@@ -395,7 +395,7 @@ class BackgroundDispatchAndJudgeRaceTests(unittest.IsolatedAsyncioTestCase):
                 )
                 maint._calendar = lambda _c, _now, start=None: {"items": []}
                 maint._skills = lambda _c, _now: ((), (), ())
-                maint._idle_timezone = lambda _s: "Asia/Shanghai"
+                maint._idle_timezone = lambda _settings, _context: "Asia/Shanghai"
 
                 env_fp = maint._idle_env_fingerprint(ctx, settings, "tok-1", t_morning)
                 old_fp = digest({"env_fingerprint": env_fp, "local_day_bucket": _local_day_bucket(t_morning, "Asia/Shanghai")})

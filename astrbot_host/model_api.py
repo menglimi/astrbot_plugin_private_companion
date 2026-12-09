@@ -2203,7 +2203,7 @@ class ModelWebAPI:
 
     def _voice_projection(self, session, operator):
         status = require(ReplyManagement(session.application, session.profile.target,
-            layer=ConfigLayer.ROLE).status(operator))
+            layer=ConfigLayer.ROLE).status(operator, settings_only=True))
         settings = status["settings"]
         effective_settings = settings
         active_channel = ""
@@ -2213,7 +2213,7 @@ class ModelWebAPI:
             active_channel = scope_kind.value
             try:
                 window_status = require(ReplyManagement(
-                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator))
+                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator, settings_only=True))
                 if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
                     effective_settings = window_status["settings"]
             except Exception:

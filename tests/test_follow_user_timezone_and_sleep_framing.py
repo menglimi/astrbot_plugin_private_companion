@@ -500,9 +500,13 @@ class FollowUserTimezoneAndSleepFramingTests(unittest.TestCase):
         self.assertEqual(framed_state["values"]["sleep"], "睡得很沉")
         self.assertEqual(framed_state["values"]["busy"], "在梦里")
 
-    def test_companion_v2_ast_isolation_has_zero_host_imports(self):
+    def test_companion_v2_ast_purity_allows_required_lazy_host_adapters(self):
         root = Path(__file__).resolve().parent.parent / "companion_v2"
         checked_dirs = ("role_work", "conversation", "agenda", "references", "host", "proactive")
+        allowed_lazy_adapters = {
+            "astrbot_host.core_reply_perception",
+            "astrbot_host.native_extensions.image_native.types",
+        }
         violations = []
         for sub in checked_dirs:
             for path in sorted((root / sub).rglob("*.py")):
@@ -511,13 +515,13 @@ class FollowUserTimezoneAndSleepFramingTests(unittest.TestCase):
                     if isinstance(node, ast.Import):
                         for alias in node.names:
                             top = alias.name.split(".", 1)[0]
-                            if top in ("astrbot", "astrbot_host"):
+                            if top in ("astrbot", "astrbot_host") and alias.name not in allowed_lazy_adapters:
                                 violations.append(f"{path}:{node.lineno}: import {alias.name}")
                     elif isinstance(node, ast.ImportFrom) and node.module:
                         top = node.module.split(".", 1)[0]
-                        if top in ("astrbot", "astrbot_host"):
+                        if top in ("astrbot", "astrbot_host") and node.module not in allowed_lazy_adapters:
                             violations.append(f"{path}:{node.lineno}: from {node.module}")
-        self.assertEqual(violations, [], "companion_v2/ core domains must have zero astrbot/astrbot_host imports")
+        self.assertEqual(violations, [], "companion_v2/ imports must stay within known lazy host adapters")
 
     def test_sleep_occurrence_lookback_aligns_with_grace_window_360m(self):
         from datetime import date

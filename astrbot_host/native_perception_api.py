@@ -29,6 +29,7 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.proactive.management import ContactManagement
 from companion_v2.proactive.material_pool import read_proactive_contact_traces, read_role_material_pool
+from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
 from companion_v2.role_work.state.management import StateManagement
 from companion_v2.role_work.state.configuration import GROUP as STATE_GROUP, target_for as state_target_for
 
@@ -100,8 +101,15 @@ class NativePerceptionWebAPI:
     def _status_cached(self, app, context, operator, at, *, layer):
         runtime = app.runtime
         epoch = getattr(runtime, "write_epoch", 0)
-        key = (runtime, epoch, layer, context.key, operator.subject,
-               operator.binding_id, operator.binding_revision)
+        key = (
+            runtime,
+            epoch,
+            layer,
+            context.key,
+            operator.subject,
+            operator.binding_id,
+            operator.binding_revision,
+        )
         now = monotonic()
         with self._status_cache_lock:
             cached = self._status_cache
@@ -234,7 +242,9 @@ class NativePerceptionWebAPI:
         state_prefix = STATE_GROUP + "."
         state_settings = {name: state_configuration.values[state_prefix + name]
                           for name in ENVIRONMENT_STATUS_FIELDS}
-        contact = require(ContactManagement(app, context).status(operator))
+        contact_manager = ContactManagement(app, context)
+        contact = require(contact_manager.status(operator, include_health=False) if summary
+                          else contact_manager.status(operator))
         if not summary:
             state_all_settings = {
                 key[len(state_prefix):]: value
@@ -724,24 +734,7 @@ class NativePerceptionWebAPI:
                     model_settings = status["model"]["settings"]
                     environment_settings = status["environment"]["settings"]
                     alert_enabled = bool(status.get("contact", {}).get("settings", {}).get("official_weather_alert_enabled"))
-                calendar = {"status": "disabled"}
-                if model_settings["calendar_enabled"]:
-                    from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
-
-                    effective_tz, tz_policy = effective_conversation_timezone(
-                        runtime, model_settings["calendar_timezone"], context=context, return_policy=True)
-                    calendar = {"status": "available", **project_local_date(
-                        observed_at, effective_tz,
-                        configured_annual_calendars(environment_settings["planning_annual_calendars"]),
-                        holiday_enabled=model_settings["holiday_enabled"],
-                        holiday_country=model_settings["holiday_country"],
-                        lunar_enabled=model_settings["lunar_enabled"],
-                        automatic_solar_terms_enabled=model_settings["automatic_solar_terms_enabled"],
-                        almanac_enabled=model_settings["almanac_enabled"],
-                        solar_term_port=getattr(getattr(app, "messages", None), "solar_term_port", None))}
-                    if (tz_policy is not None and tz_policy.effective_mode == "follow_user"
-                            and effective_tz == tz_policy.effective_role_timezone):
-                        calendar["timezone_mode"] = "follow_user"
+                calendar = self._calendar_snapshot(app, context, observed_at, model_settings, environment_settings)
                 return operator, environment_settings, calendar, alert_enabled
 
             operator, environment_settings, calendar, alert_enabled = await asyncio.to_thread(load_initial)
@@ -767,6 +760,23 @@ class NativePerceptionWebAPI:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
             return outcome_response(Outcome.failed("perception_request_invalid", "invalid perception request"))
+
+    @staticmethod
+    def _calendar_snapshot(app, context, observed_at, model, environment):
+        if not model["calendar_enabled"]:
+            return {"status": "disabled"}
+        effective_tz, policy = effective_conversation_timezone(
+            app.runtime, model["calendar_timezone"], context=context, return_policy=True)
+        calendar = {"status": "available", **project_local_date(
+            observed_at, effective_tz, configured_annual_calendars(environment["planning_annual_calendars"]),
+            holiday_enabled=model["holiday_enabled"], holiday_country=model["holiday_country"],
+            lunar_enabled=model["lunar_enabled"], automatic_solar_terms_enabled=model["automatic_solar_terms_enabled"],
+            almanac_enabled=model["almanac_enabled"],
+            solar_term_port=getattr(getattr(app, "messages", None), "solar_term_port", None))}
+        if (policy is not None and policy.effective_mode == "follow_user"
+                and effective_tz == policy.effective_role_timezone):
+            calendar["timezone_mode"] = "follow_user"
+        return calendar
 
     @staticmethod
     def _attach_warmup_invalidation(controller, events):
@@ -1032,17 +1042,7 @@ class NativePerceptionWebAPI:
                         }
                         model_settings = require(PerceptionManagement(app, context).status(operator))["settings"]
                         alert_enabled = False
-                    calendar = {"status": "disabled"}
-                    if model_settings["calendar_enabled"]:
-                        calendar = {"status": "available", **project_local_date(
-                            observed_at, model_settings["calendar_timezone"],
-                            configured_annual_calendars(environment_settings["planning_annual_calendars"]),
-                            holiday_enabled=model_settings["holiday_enabled"],
-                            holiday_country=model_settings["holiday_country"],
-                            lunar_enabled=model_settings["lunar_enabled"],
-                            automatic_solar_terms_enabled=model_settings["automatic_solar_terms_enabled"],
-                            almanac_enabled=model_settings["almanac_enabled"],
-                            solar_term_port=getattr(getattr(app, "messages", None), "solar_term_port", None))}
+                    calendar = self._calendar_snapshot(app, context, observed_at, model_settings, environment_settings)
                     rt = {"observed_at": observed_at.isoformat(), "calendar": calendar}
                     if not role_only:
                         rt["screen"] = self._screen_snapshot(app, context, observed_at)

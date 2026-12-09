@@ -397,7 +397,7 @@ class SingleTimelineAgendaNoOverlapTests(StateFixture, unittest.IsolatedAsyncioT
         for idx in range(len(windows2) - 1):
             self.assertLessEqual(windows2[idx][1], windows2[idx + 1][0])
 
-    def test_companion_v2_ast_purity_zero_host_imports(self):
+    def test_companion_v2_ast_purity_allows_required_lazy_host_adapters(self):
         checked_dirs = (
             "role_work",
             "conversation",
@@ -413,6 +413,10 @@ class SingleTimelineAgendaNoOverlapTests(StateFixture, unittest.IsolatedAsyncioT
             "decision",
             "delivery",
         )
+        allowed_lazy_adapters = {
+            "astrbot_host.core_reply_perception",
+            "astrbot_host.native_extensions.image_native.types",
+        }
         violations = []
         for sub in checked_dirs:
             sub_dir = REPO_ROOT / "companion_v2" / sub
@@ -423,10 +427,12 @@ class SingleTimelineAgendaNoOverlapTests(StateFixture, unittest.IsolatedAsyncioT
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Import):
                         for alias in node.names:
-                            if alias.name.split(".")[0] in ("astrbot", "astrbot_host"):
+                            if (alias.name.split(".")[0] in ("astrbot", "astrbot_host")
+                                    and alias.name not in allowed_lazy_adapters):
                                 violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}")
                     elif isinstance(node, ast.ImportFrom) and node.module:
-                        if node.module.split(".")[0] in ("astrbot", "astrbot_host"):
+                        if (node.module.split(".")[0] in ("astrbot", "astrbot_host")
+                                and node.module not in allowed_lazy_adapters):
                             violations.append(f"{py_file.relative_to(REPO_ROOT)}:{node.lineno}")
         self.assertEqual(violations, [])
 

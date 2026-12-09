@@ -58,6 +58,7 @@ from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.sources.dependencies import validation_batch
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.system_prompts.context import SystemPromptContext
 from companion_v2.storage.repositories import OperationRepository
 
@@ -1338,54 +1339,66 @@ class ProactiveContacts:
                 excluded_tasks.add(exclude_task_id[:-5])
             else:
                 excluded_tasks.add(exclude_task_id + "-plan")
+        excluded_tasks = tuple(sorted(excluded_tasks))
 
-        # 1. Recent confirmed proactive delivery (measured from actual delivery time).
-        delivered_sql = """SELECT 1 FROM proactive_contacts c
+        # Cache timestamps so advancing the clock does not invalidate the lookup.
+        delivered_sql = """SELECT d.delivered_at AS at FROM proactive_contacts c
             JOIN background_deliveries d
               ON json_extract(d.request_json, '$.source_ref') = c.contact_id
             WHERE c.origin_key = ? AND d.owner = ?
               AND d.state = 'delivered'
-              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-              AND d.delivered_at > ? AND d.delivered_at <= ?"""
-        delivered_params = [context.key, GROUP, cutoff, now_stamp]
+              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0"""
+        delivered_params = [context.key, GROUP]
         if exclude_contact_id:
             delivered_sql += " AND c.contact_id != ?"
             delivered_params.append(exclude_contact_id)
         if excluded_tasks:
             excl_placeholders = ",".join("?" for _ in excluded_tasks)
             delivered_sql += f" AND c.task_id NOT IN ({excl_placeholders})"
-            delivered_params.extend(sorted(excluded_tasks))
-        delivered_sql += " LIMIT 1"
-        if self.runtime.read_one(delivered_sql, tuple(delivered_params)) is not None:
-            return True
+            delivered_params.extend(excluded_tasks)
+        latest_delivery = cached_read(
+            self.runtime,
+            ("proactive.cooldown_delivery", context.key, exclude_contact_id, excluded_tasks),
+            frozenset({"proactive_contacts", "background_deliveries"}),
+            lambda: self.runtime.read_one(delivered_sql + " ORDER BY d.delivered_at DESC LIMIT 1",
+                                          tuple(delivered_params)),
+        )
+        delivery_at = latest_delivery["at"] if latest_delivery is not None else None
+        if delivery_at is not None and delivery_at > cutoff:
+            if delivery_at <= now_stamp:
+                return True
+            # A future delivery can coexist with an earlier, eligible one.
+            if self.runtime.read_one(delivered_sql + " AND d.delivered_at > ? AND d.delivered_at <= ? LIMIT 1",
+                                     (*delivered_params, cutoff, now_stamp)) is not None:
+                return True
 
         # 2. Recent proactive attempt task (excluding diagnostic admin tests and skipped drafts unless include_skips=True).
         diag_like = f"{DIAGNOSTIC_TASK_PREFIX}%"
         if include_skips:
-            task_sql = "SELECT 1 FROM execution_tasks WHERE origin_key = ? AND kind = ? AND task_id NOT LIKE ? AND created_at > ?"
-            task_params = [context.key, CONTACT_KIND, diag_like, cutoff]
-            if excluded_tasks:
-                excl_placeholders = ",".join("?" for _ in excluded_tasks)
-                task_sql += f" AND task_id NOT IN ({excl_placeholders})"
-                task_params.extend(sorted(excluded_tasks))
-            task_sql += " LIMIT 1"
-            return self.runtime.read_one(task_sql, tuple(task_params)) is not None
-
-        task_sql = """SELECT 1 FROM execution_tasks t
-            LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
-            WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ? AND t.created_at > ?
-              AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
-              AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'"""
-        task_params = [context.key, CONTACT_KIND, diag_like, cutoff]
-        if exclude_contact_id:
-            task_sql += " AND COALESCE(c.contact_id, '') != ?"
-            task_params.append(exclude_contact_id)
+            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
+                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?"""
+            task_params = [context.key, CONTACT_KIND, diag_like]
+        else:
+            task_sql = """SELECT t.created_at AS at FROM execution_tasks t
+                LEFT JOIN proactive_contacts c ON c.task_id = t.task_id
+                WHERE t.origin_key = ? AND t.kind = ? AND t.task_id NOT LIKE ?
+                  AND COALESCE(json_extract(c.record_json, '$.administrator_test'), 0) = 0
+                  AND COALESCE(json_extract(c.record_json, '$.decision'), 'send') != 'skip'"""
+            task_params = [context.key, CONTACT_KIND, diag_like]
+            if exclude_contact_id:
+                task_sql += " AND COALESCE(c.contact_id, '') != ?"
+                task_params.append(exclude_contact_id)
         if excluded_tasks:
             excl_placeholders = ",".join("?" for _ in excluded_tasks)
             task_sql += f" AND t.task_id NOT IN ({excl_placeholders})"
-            task_params.extend(sorted(excluded_tasks))
-        task_sql += " LIMIT 1"
-        return self.runtime.read_one(task_sql, tuple(task_params)) is not None
+            task_params.extend(excluded_tasks)
+        latest_task = cached_read(
+            self.runtime,
+            ("proactive.cooldown_task", context.key, include_skips, exclude_contact_id, excluded_tasks),
+            frozenset({"execution_tasks", "proactive_contacts"}),
+            lambda: self.runtime.read_one(task_sql + " ORDER BY t.created_at DESC LIMIT 1", tuple(task_params)),
+        )
+        return latest_task is not None and latest_task["at"] > cutoff
 
     def other_contact_sent_since(self, context, created_at, at, *, exclude_contact_id, cooldown):
         """True if another proactive contact delivered or won dispatch within ``cooldown``."""
