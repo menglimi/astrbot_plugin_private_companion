@@ -327,11 +327,13 @@ def parse_output(raw, *, allowed_evidence, default_channels=None, limit=learning
                  tolerate_invalid_signals=True):
     """Bridge the candidate contract onto this service's error vocabulary.
 
-    ``limit`` is the count the dispatched request actually asked for; it stays a
-    hard cap here, so an answer wider than its own schema is refused instead of
-    accepted up to the product maximum. When ``tolerate_invalid_signals`` is
-    enabled, valid candidates in the same batch are retained while invalid ones
-    are filtered out with exact parse sub-reasons and field paths.
+    ``limit`` is the count the dispatched request actually asked for. When
+    ``tolerate_invalid_signals`` is enabled (the default for live runs), valid
+    candidates in the same batch are retained while invalid ones are filtered
+    out with exact parse sub-reasons and field paths, and over-limit batches
+    are logged and truncated to keep the first ``min(limit, MAX_SIGNALS_PER_RUN)``
+    valid candidates instead of discarding the entire completion. When
+    ``tolerate_invalid_signals`` is ``False``, ``limit`` stays a hard cap.
     """
     try:
         return learning.parse_output(raw, allowed_evidence=allowed_evidence,

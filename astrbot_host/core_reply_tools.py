@@ -1074,10 +1074,10 @@ class CoreReplyToolSession:
                     auto_outcome = await self._maybe_auto_send_generated_images(action, call_id, result, images)
                     if auto_outcome is not None:
                         return auto_outcome
-                    from .core_reply_image_delivery import offer_generated_images
+                    from .core_reply_image_delivery import offer_generated_images_async
                     artifact_ids = result.get("artifact_ids", ())
                     if len(artifact_ids) == len(images):
-                        offer_generated_images(self, native_tool_name(action), call_id, artifact_ids)
+                        await offer_generated_images_async(self, native_tool_name(action), call_id, artifact_ids)
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
                     *(ImageContent(type="image", data=native_image_data(image), mimeType=image.descriptor.mime_type)
                       for image in images)])
@@ -1216,6 +1216,9 @@ class CoreReplyToolSession:
         if send_result is False:
             if "send_failed" in self.state:
                 self.state["send_failed"] += 1
+            failed_artifacts = [aid for aid in (result.get("artifact_ids") or ()) if aid]
+            if failed_artifacts:
+                self.state.setdefault("_auto_send_failed_artifacts", set()).update(failed_artifacts)
             return None
         record_qq = self.state.get("_record_qq_send")
         if callable(record_qq):

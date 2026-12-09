@@ -256,8 +256,14 @@ class DerivedLimitTests(unittest.TestCase):
     def test_the_service_reports_an_over_limit_output_as_its_own_error(self):
         with self.assertRaises(TaskError) as caught:
             parse_output(json.dumps(learning_payload(2), ensure_ascii=False),
-                         allowed_evidence={"input:a", "input:b"}, limit=1)
+                         allowed_evidence={"input:a", "input:b"}, limit=1,
+                         tolerate_invalid_signals=False)
         self.assertEqual(caught.exception.code, "expression_output_invalid")
+        with self.assertLogs("companion_v2.expression.learning", level="WARNING"):
+            truncated = parse_output(json.dumps(learning_payload(2), ensure_ascii=False),
+                                     allowed_evidence={"input:a", "input:b"}, limit=1)
+        self.assertEqual(len(truncated.signals), 1)
+        self.assertEqual(truncated.truncated_signals, 1)
 
     def test_a_wider_limit_never_raises_the_product_cap(self):
         # ``limit`` narrows the ask; it must never widen the per-run maximum, or
@@ -440,18 +446,19 @@ class GroupLearningCommitPipelineTests(GroupFixture, unittest.IsolatedAsyncioTes
         self.assertEqual((status["retry_epoch"], status["retry_limit"]), (len(RETRY_WAITS), len(RETRY_WAITS)))
         self.assertEqual(self.calls, 1 + len(RETRY_WAITS), "a stopped signature spends no model call")
 
-    async def test_an_output_over_the_dispatched_limit_is_refused(self):
+    async def test_an_output_over_the_dispatched_limit_is_truncated_and_committed(self):
         app = await self.start_host()
         self.settings({"group_daily_batch_limit": 6})
         context = await self.seed(5)
 
         self.behavior = self.over_limit
-        report = await self.learn(app, context)
+        with self.assertLogs("companion_v2.expression.learning", level="WARNING") as logs:
+            report = await self.learn(app, context)
 
-        self.assertEqual(report["state"], "failed", report)
-        self.assertEqual(report["code"], "expression_output_invalid")
+        self.assertEqual(report["state"], "succeeded", report)
         rows = app.runtime.read_all("SELECT signal_id FROM expression_style_signals", ())
-        self.assertFalse(rows, "an over-limit answer must not commit any candidate")
+        self.assertTrue(rows, "an over-limit answer should retain valid signals up to the dispatched cap")
+        self.assertIn("超出单轮上限", "\n".join(logs.output))
 
 
 class PrivateLearningCursorPipelineTests(MultiFixture, unittest.IsolatedAsyncioTestCase):

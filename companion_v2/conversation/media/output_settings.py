@@ -118,6 +118,7 @@ DEFAULTS = {
     "prompt_format": "traditional", "style": "realistic", "style_prompt": "",
     "negative_mode": "safe_default", "negative_prompt": "",
     "image_delivery_mode": "auto_send", "inspect_generated_image": False,
+    "pending_image_auto_fallback": True,
     "text2img_fixed_prompt": "clean composition, environmental storytelling",
     "selfie_fixed_prompt": "stable facial features, natural selfie framing",
     "edit_fixed_prompt": "preserve unedited pixels, no unrelated redesign",
@@ -185,6 +186,8 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
             value = values.get(key, DEFAULTS[key])
             if type(value) is not int or not minimum <= value <= maximum:
                 raise TaskError("image_output_configuration_invalid", "invalid enrichment budget")
+        if type(values.get("pending_image_auto_fallback", True)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "invalid pending_image_auto_fallback preference")
         provider_id = values.get("enrichment_provider_id", "")
         if type(provider_id) is not str or type(values.get("enrichment_enabled")) is not bool:
             raise TaskError("image_output_configuration_invalid", "invalid enrichment provider preference")
