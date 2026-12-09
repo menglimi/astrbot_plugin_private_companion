@@ -170,10 +170,10 @@ def has_reply_body(chain):
                else not isinstance(component, (At, AtAll, Reply)) for component in chain)
 
 
-def strip_internal_expression_message(message):
+def strip_internal_expression_message(message, *, preserve_reply_target=False):
     """Remove private reaction metadata even when normal presentation is skipped."""
     if isinstance(message, str):
-        cleaned = strip_internal_expression_protocol(message)
+        cleaned = strip_internal_expression_protocol(message, preserve_reply_target=preserve_reply_target)
         if cleaned == message:
             return message
         return cleaned if cleaned.strip() else None
@@ -192,7 +192,7 @@ def strip_internal_expression_message(message):
             text.append(chain[index].text)
             index += 1
         source = "".join(text)
-        cleaned = strip_internal_expression_protocol(source)
+        cleaned = strip_internal_expression_protocol(source, preserve_reply_target=preserve_reply_target)
         changed = changed or cleaned != source
         if cleaned.strip():
             if cleaned == source:

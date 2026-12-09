@@ -259,6 +259,7 @@ _CONTROL_LITERAL_LT = r"(?:<|＜)"
 _CONTROL_LITERAL_GT = r"(?:>|＞)"
 _CONTROL_ESCAPED_LT = r"(?:&lt;|&#0*60;|&#x0*3c;)"
 _CONTROL_ESCAPED_GT = r"(?:&gt;|&#0*62;|&#x0*3e;)"
+REPLY_TARGET_TAG_NAME = r"p[\s._-]*c{1,2}[\s._-]*reply"
 _CONTROL_TAG_SPECS = (
     ("pc_reaction_expression", True, ()),
     ("pc_meta", True, ()),
@@ -269,6 +270,7 @@ _CONTROL_TAG_SPECS = (
     ("pc_instr", True, ()),
     ("personality_sync", True, ()),
     ("tts", False, ("pc_tts",)),
+    ("pc_reply", False, ()),
     ("thinking", False, ()),
     # The host itself injects <system_reminder> blocks and keeps them as
     # first-class conversation content:
@@ -304,6 +306,8 @@ def _control_family_pattern(name, aliases):
         return REACTION_EXPRESSION_TAG_NAME
     if name == "tts":
         return VOICE_TAG_NAME_PATTERN
+    if name == "pc_reply":
+        return REPLY_TARGET_TAG_NAME
     return "|".join(re.escape(item) for item in (name, *aliases))
 
 
@@ -591,7 +595,7 @@ def _clean_control_segment(segment, rules, *, truncate):
     return segment
 
 
-def strip_paired_control_blocks(text, *, exclude=("tts",), preserve_code_spans=True, truncate=True):
+def strip_paired_control_blocks(text, *, exclude=("tts", "pc_reply"), preserve_code_spans=True, truncate=True):
     """Remove paired plugin control tags without eating downstream sentinels.
 
     Complete and escaped pairs, excess orphan closers, and truncate-authorized
@@ -707,7 +711,7 @@ def strip_trailing_meta_protocol(text):
         return text
     if "meta" not in text.casefold():
         return text
-    cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reaction_expression", "pc_member_safety",
+    cleaned = strip_paired_control_blocks(text, exclude=("tts", "pc_reply", "pc_reaction_expression", "pc_member_safety",
                                                          "personality_sync", "thinking", "system_reminder",
                                                          "think", "timer", "private_companion_context",
                                                          "core_memory", "reference_data"))
@@ -733,6 +737,7 @@ def has_internal_trailing_protocol(text):
         or "noreply" in folded
         or "boundary" in folded
         or "harassment" in folded
+        or "reply" in folded
     )
 
 
@@ -823,7 +828,84 @@ def strip_leaked_reply_envelope(text):
     return cleaned
 
 
-def strip_internal_expression_protocol(text):
+
+
+_REPLY_TARGET_TAG_RE = re.compile(
+    rf"(?<!<){_CONTROL_LITERAL_LT}\s*(?P<close>/)?\s*(?P<name>{REPLY_TARGET_TAG_NAME})"
+    rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>]*?)(?P<self>/)?\s*{_CONTROL_LITERAL_GT}",
+    re.IGNORECASE | re.DOTALL,
+)
+_REPLY_TARGET_ATTR_RE = re.compile(
+    r"""(?i)\b(?P<key>slot|to|quote)\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<bare>[^\s"'=<>`/]+))"""
+)
+
+
+def parse_reply_target_attrs(attrs):
+    """Extract normalized ``slot`` / ``to`` / ``quote`` attributes from a ``<pc_reply>`` tag."""
+    if type(attrs) is not str or not attrs.strip():
+        return {}
+    parsed = {}
+    for match in _REPLY_TARGET_ATTR_RE.finditer(attrs):
+        key = (match.group("key") or "").casefold()
+        value = match.group("dq")
+        if value is None:
+            value = match.group("sq")
+        if value is None:
+            value = match.group("bare") or ""
+        cleaned = value.strip()
+        if key and cleaned:
+            parsed[key] = cleaned
+    return parsed
+
+
+def split_reply_target_blocks(text):
+    """Split non-streaming reply text into ordered ``(attrs_or_none, body)`` target blocks.
+
+    Tags inside Markdown code spans stay untouched. When no ``<pc_reply>`` tag is
+    present outside code spans, returns ``[{"attrs": None, "text": text}]``.
+    """
+    if type(text) is not str or not text or "reply" not in text.casefold():
+        return [{"attrs": None, "text": text}] if type(text) is str else []
+    masked, restore = _mask_control_code_spans(text)
+    matches = list(_REPLY_TARGET_TAG_RE.finditer(masked))
+    if not matches:
+        return [{"attrs": None, "text": text}]
+    blocks = []
+    current_attrs = None
+    cursor = 0
+    for match in matches:
+        chunk = masked[cursor:match.start()]
+        if chunk:
+            restored = _restore_control_code_spans(chunk, restore)
+            if restored.strip():
+                blocks.append({"attrs": current_attrs, "text": restored})
+        is_close = bool(match.group("close"))
+        is_self = bool(match.group("self"))
+        if is_close:
+            current_attrs = None
+        elif not is_self:
+            current_attrs = parse_reply_target_attrs(match.group("attrs") or "")
+        cursor = match.end()
+    tail = masked[cursor:]
+    if tail:
+        restored = _restore_control_code_spans(tail, restore)
+        if restored.strip():
+            blocks.append({"attrs": current_attrs, "text": restored})
+    return blocks
+
+
+def strip_reply_target_protocol(text):
+    """Unwrap ``<pc_reply ...>``/``</pc_reply>`` wrapper tags while preserving inner prose."""
+    if type(text) is not str or not text or "reply" not in text.casefold():
+        return text
+    masked, restore = _mask_control_code_spans(text)
+    if _REPLY_TARGET_TAG_RE.search(masked) is None:
+        return text
+    cleaned = _REPLY_TARGET_TAG_RE.sub("", masked)
+    return _restore_control_code_spans(cleaned, restore)
+
+
+def strip_internal_expression_protocol(text, *, preserve_reply_target=False):
     """Remove internal control blocks and unparsed tool-call syntax."""
     if type(text) is str and "end" in text:
         literals = []
@@ -839,7 +921,10 @@ def strip_internal_expression_protocol(text):
     cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
     cleaned = strip_trailing_meta_protocol(cleaned)
     cleaned = strip_turn_done_protocol(cleaned)
-    return strip_leaked_reply_envelope(strip_boundary_flag_protocol(strip_closing_protocol(cleaned)))
+    cleaned = strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
+    if preserve_reply_target:
+        return strip_leaked_reply_envelope(cleaned)
+    return strip_leaked_reply_envelope(strip_reply_target_protocol(cleaned))
 
 
 def _partial_protocol_match(pattern, text):
@@ -858,6 +943,7 @@ _STREAM_CONTROL_TAG_NAME = (
     rf"|{TURN_DONE_TAG_NAME}"
     rf"|{BOUNDARY_FLAG_TAG_NAME}"
     rf"|{VOICE_TAG_NAME_PATTERN}"
+    rf"|{REPLY_TARGET_TAG_NAME}"
     rf"|{_STREAM_META_TAG_NAME}"
     rf"|{_STREAM_MEMBER_SAFETY_TAG_NAME}"
     rf"|{_STREAM_PERSONALITY_SYNC_TAG_NAME}"
@@ -902,6 +988,8 @@ def _classify_stream_tag(raw_name):
     normalized = re.sub(r"[\s._-]+", "", str(raw_name or "").casefold())
     if canonical_voice_tag(raw_name) in {"pc_tts", "tts"}:
         return "voice", "pc_tts", VOICE_TAG_NAME_PATTERN
+    if normalized in {"pcreply", "pccreply"}:
+        return "reply_target", "pc_reply", REPLY_TARGET_TAG_NAME
     if normalized in {"pcclosing", "pccclosing"}:
         return "closing", "pc_closing", CLOSING_TAG_NAME
     if normalized in {"pcturndone", "pccturndone", "pcnoreply", "pccnoreply"}:
@@ -934,7 +1022,7 @@ class InternalExpressionProtocolFilter:
     never leak partial fragments while visible prose flushes immediately.
     """
 
-    def __init__(self, *, on_block=None, preserve_voice_tags=False):
+    def __init__(self, *, on_block=None, preserve_voice_tags=False, preserve_reply_target_tags=False):
         self._pending = ""
         self._inside_block = False
         self._block_name = ""
@@ -943,16 +1031,20 @@ class InternalExpressionProtocolFilter:
         self._block_close_pattern = None
         self._on_block = on_block
         self._preserve_voice_tags = bool(preserve_voice_tags)
+        self._preserve_reply_target_tags = bool(preserve_reply_target_tags)
         self._visible_chunks = []
         self._visible_len = 0
         self._voice_open = None
         self._voice_spans = []
         self._voice_singing = False
+        self._reply_target_open = None
 
-    def _emit_visible(self, visible_out, text):
+    def _emit_visible(self, visible_out, text, events=None):
         if not text:
             return
         visible_out.append(text)
+        if events is not None:
+            events.append(("text", text))
         self._visible_chunks.append(text)
         self._visible_len += len(text)
         if self._voice_open is not None:
@@ -1004,12 +1096,13 @@ class InternalExpressionProtocolFilter:
                 ))
         return tuple(spans)
 
-    def feed(self, text):
+    def _feed_internal(self, text, *, collect_events=False):
         if type(text) is not str or not text:
-            return ""
+            return ("", []) if collect_events else ""
         buffer = self._pending + text
         self._pending = ""
         visible = []
+        events = [] if collect_events else None
         while buffer:
             if self._inside_block:
                 closing = _partial_protocol_match(self._block_close_pattern, buffer)
@@ -1032,9 +1125,9 @@ class InternalExpressionProtocolFilter:
 
             match = _partial_protocol_match(_STREAM_CONTROL_TAG_PROTOCOL, buffer)
             if match is None:
-                self._emit_visible(visible, buffer)
+                self._emit_visible(visible, buffer, events)
                 break
-            self._emit_visible(visible, buffer[:match.start()])
+            self._emit_visible(visible, buffer[:match.start()], events)
             if match.partial:
                 self._pending = buffer[match.start():]
                 break
@@ -1048,7 +1141,7 @@ class InternalExpressionProtocolFilter:
 
             if kind == "voice":
                 if self._preserve_voice_tags:
-                    self._emit_visible(visible, raw_tag)
+                    self._emit_visible(visible, raw_tag, events)
                 elif is_close:
                     self._close_active_voice()
                 elif not is_self:
@@ -1059,6 +1152,20 @@ class InternalExpressionProtocolFilter:
                         "singing": bool(_STREAM_STYLE_SING.search(attrs)),
                         "chunks": [],
                     }
+                continue
+
+            if kind == "reply_target":
+                if self._preserve_reply_target_tags:
+                    self._emit_visible(visible, raw_tag, events)
+                elif is_close:
+                    self._reply_target_open = None
+                    if events is not None:
+                        events.append(("target_close", None))
+                elif not is_self:
+                    parsed_attrs = parse_reply_target_attrs(attrs)
+                    self._reply_target_open = parsed_attrs
+                    if events is not None:
+                        events.append(("target_open", parsed_attrs))
                 continue
 
             if kind == "closing":
@@ -1079,7 +1186,16 @@ class InternalExpressionProtocolFilter:
             self._block_attrs = attrs
             self._block_open_raw = raw_tag
             self._block_close_pattern = _stream_close_pattern(close_family)
-        return "".join(visible)
+        joined = "".join(visible)
+        return (joined, events) if collect_events else joined
+
+    def feed(self, text):
+        return self._feed_internal(text, collect_events=False)
+
+    def feed_routed(self, text):
+        """Return ordered ``('target_open', attrs) | ('text', chunk) | ('target_close', None)`` events."""
+        _joined, events = self._feed_internal(text, collect_events=True)
+        return events
 
     def flush_segment(self):
         """Flush safe pending plain text before an inline non-text component without ending the stream."""
@@ -1093,6 +1209,10 @@ class InternalExpressionProtocolFilter:
         self._emit_visible(visible, pending)
         return "".join(visible)
 
+    def flush_segment_routed(self):
+        text = self.flush_segment()
+        return [("text", text)] if text else []
+
     def finish(self):
         """End the stream, preserving sentinels trapped in an unclosed protocol tail."""
         pending = self._pending
@@ -1103,6 +1223,7 @@ class InternalExpressionProtocolFilter:
         self._block_attrs = ""
         self._block_open_raw = ""
         self._block_close_pattern = None
+        self._reply_target_open = None
         self._close_active_voice()
         if not pending:
             return ""
@@ -1117,6 +1238,16 @@ class InternalExpressionProtocolFilter:
             self._visible_chunks.append(recovered)
             self._visible_len += len(recovered)
         return recovered
+
+    def finish_routed(self):
+        was_open = self._reply_target_open is not None
+        recovered = self.finish()
+        events = []
+        if recovered:
+            events.append(("text", recovered))
+        if was_open:
+            events.append(("target_close", None))
+        return events
 
 
 _CLEANUP_SCOPE_ALIASES = {

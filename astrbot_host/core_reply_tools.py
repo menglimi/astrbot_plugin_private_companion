@@ -1514,10 +1514,41 @@ async def inject_core_reply_tools_async(event, req, *, application):
     return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
 
 
-async def prepare_group_turn_notes(event, prepared, *, application, now):
-    """Populate group-only ephemeral user turn notes (burst peer context & joke boundary).
+def format_group_multitarget_turn_note(slots) -> str:
+    """Render concise Zone C multi-target slot routing instructions (0 bytes in system_prompt)."""
+    active_slots = [
+        item for item in (slots or ())
+        if isinstance(item, Mapping) and not item.get("recalled")
+    ]
+    if not active_slots:
+        return ""
+    lines = [
+        "<companion_v2_group_multitarget>",
+        f"本轮群聊同时收到 {len(active_slots)} 位成员的消息，请按槽位分别回应，不要把给不同人的内容揉进同一段：",
+    ]
+    for item in active_slots:
+        slot_id = str(item.get("slot") or "").strip()
+        speaker = str(item.get("display_name") or item.get("sender_id") or f"成员{slot_id}").strip()
+        text = " ".join(str(item.get("text") or "").split())[:500]
+        quoted = " ".join(str(item.get("quoted_text") or "").split())[:160]
+        if quoted:
+            lines.append(f'- [slot="{slot_id}"] 发言人：{speaker}（引用：{quoted}）｜内容：{text}')
+        else:
+            lines.append(f'- [slot="{slot_id}"] 发言人：{speaker}｜内容：{text}')
+    lines.extend([
+        "输出协议（严格遵守）：",
+        '- 给某位成员的回复必须完整包裹在对应槽位标签内：<pc_reply slot="1">...</pc_reply>、<pc_reply slot="2">...</pc_reply>',
+        "- 每个 <pc_reply> 块只写给该槽位发言人的自然回复；系统会自动分条并精准引用对应原消息，标签本身不会展示给群友。",
+        "- 只使用上面列出的 slot 编号，不要编造槽位编号或输出原始账号/消息 ID。",
+        "</companion_v2_group_multitarget>",
+    ])
+    return "\n".join(lines)
 
-    Both notes ride ``_turn_notes`` -> ``extra_user_content_parts`` as temporary
+
+async def prepare_group_turn_notes(event, prepared, *, application, now):
+    """Populate group-only ephemeral user turn notes (burst peer context, joke boundary, multitarget).
+
+    All notes ride ``_turn_notes`` -> ``extra_user_content_parts`` as temporary
     parts so the system prompt prefix remains KV-cache identical across turns.
     """
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -1532,6 +1563,7 @@ async def prepare_group_turn_notes(event, prepared, *, application, now):
         notes = {}
         state["_turn_notes"] = notes
 
+    from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
     from .group_debounce import format_group_burst_context, read_group_burst_context
 
     burst_records = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
@@ -1546,6 +1578,32 @@ async def prepare_group_turn_notes(event, prepared, *, application, now):
             ])
 
         notes["group_burst_context"] = await asyncio.to_thread(current_burst)
+
+    notes["group_multitarget"] = ""
+    multitarget_bundle = event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    if isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots"):
+        raw_slots = tuple(multitarget_bundle.get("slots") or ())
+        if recalls is not None:
+            def _filter_multitarget_slots():
+                kept = []
+                for item in raw_slots:
+                    if not isinstance(item, dict) or item.get("recalled"):
+                        continue
+                    mids = tuple(item.get("message_ids") or ())
+                    if not mids and item.get("quote_msg_id"):
+                        mids = (item["quote_msg_id"],)
+                    spk = str(item.get("sender_id") or "")
+                    if mids and spk and all(recalls.recalled(scope, mid, spk) for mid in mids):
+                        item["recalled"] = True
+                        continue
+                    kept.append(item)
+                return kept
+
+            surviving_slots = await asyncio.to_thread(_filter_multitarget_slots)
+        else:
+            surviving_slots = [item for item in raw_slots if isinstance(item, Mapping) and not item.get("recalled")]
+        if surviving_slots:
+            notes["group_multitarget"] = format_group_multitarget_turn_note(surviving_slots)
 
     runtime = getattr(application, "runtime", None) if application is not None else None
     principal = getattr(getattr(context, "actor", None), "principal", None)
@@ -1583,7 +1641,15 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("voice", "reactions", "image", "passive_cadence", "group_burst_context", "group_joke_boundary"):
+    for name in (
+        "voice",
+        "reactions",
+        "image",
+        "passive_cadence",
+        "group_burst_context",
+        "group_joke_boundary",
+        "group_multitarget",
+    ):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 
