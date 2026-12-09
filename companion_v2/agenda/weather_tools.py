@@ -80,7 +80,7 @@ class WeatherTools:
             return False
         required = {"basis", "provider", "role_location", "observed_at", "valid_until",
                     "condition", "temperature_c", "humidity_pct", "wind_kph"}
-        if not required <= set(material) or set(material) - required - {"weather_code"}:
+        if not required <= set(material) or set(material) - required - {"weather_code", "adverse_level"}:
             return False
         if (material["basis"] != "external_current_observation"
                 or material["provider"] not in SUPPORTED_PROVIDERS
@@ -97,8 +97,9 @@ class WeatherTools:
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)
                     or value < minimum or maximum is not None and value > maximum):
                 return False
-        if "weather_code" in material and type(material["weather_code"]) is not int:
-            return False
+        for key, maximum in (("weather_code", 99), ("adverse_level", 3)):
+            if key in material and (type(material[key]) is not int or not 0 <= material[key] <= maximum):
+                return False
         try:
             observed = datetime.fromisoformat(material["observed_at"])
             valid_until = datetime.fromisoformat(material["valid_until"])

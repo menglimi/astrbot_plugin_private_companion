@@ -56,6 +56,7 @@ from .planning_output import (
     WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
     mode_instruction,
+    normalize_activity_kind,
     parse_output,
     planning_schema_hint,
 )
@@ -77,6 +78,12 @@ _SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
 
 
 def _is_meal_block(item, series) -> bool:
+    for entry in (item, series):
+        planning = entry.get("planning")
+        if isinstance(planning, dict):
+            kind = normalize_activity_kind(planning.get("activity_kind"))
+            if kind:
+                return kind == "meal"
     presence = str(item.get("presence") or series.get("presence") or "").strip()
     if presence == "用餐中":
         return True
@@ -553,8 +560,9 @@ class CalendarPlanning:
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
                             planning_meta = {"mode": "intervention", "slot": job["slot"]}
-                            if change.get("interruptibility"):
-                                planning_meta["interruptibility"] = change["interruptibility"]
+                            for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
+                                if field in change:
+                                    planning_meta[field] = change[field]
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
                                 data=change["data"], sources=job["sources"],

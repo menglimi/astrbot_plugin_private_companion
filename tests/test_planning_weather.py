@@ -40,6 +40,9 @@ class WeatherContractTests(unittest.TestCase):
         self.assertEqual(snapshot.location, LOCATION.name)
         self.assertEqual(snapshot.condition, "小雨")
         self.assertEqual(snapshot.observed_at.utcoffset(), timedelta(0))
+        self.assertEqual(snapshot.adverse_level, 1)
+        material = planning_weather_material(snapshot, LOCATION, snapshot.observed_at)
+        self.assertEqual((material["weather_code"], material["adverse_level"]), (61, 1))
         with self.assertRaises(ValueError):
             normalize_open_meteo({"utc_offset_seconds": 3600,
                 "current": {"time": "2026-09-21T09:15", "weather_code": 61}}, LOCATION)
@@ -61,7 +64,9 @@ class WeatherContractTests(unittest.TestCase):
     def test_supported_qweather_observations_are_usable_and_unknown_providers_are_rejected(self):
         qweather = WeatherSnapshot("qweather", LOCATION.name, NOW, 20, "晴", 40, 8, ())
         unknown = WeatherSnapshot("other-source", LOCATION.name, NOW, 20, "晴", 40, 8, ())
-        self.assertEqual(planning_weather_material(qweather, LOCATION, NOW)["provider"], "qweather")
+        material = planning_weather_material(qweather, LOCATION, NOW)
+        self.assertEqual(material["provider"], "qweather")
+        self.assertNotIn("adverse_level", material)
         self.assertIsNone(planning_weather_material(unknown, LOCATION, NOW))
 
     def test_configured_freshness_window_narrows_inside_the_structural_ceiling(self):

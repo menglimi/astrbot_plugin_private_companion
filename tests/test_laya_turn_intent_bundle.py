@@ -728,6 +728,9 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
             resolve_relay_permission_intent("可以啊但不要转告他"),
             (False, True),
         )
+        self.assertEqual(resolve_relay_permission_intent("可以！"), (True, False))
+        self.assertEqual(resolve_relay_permission_intent("你是想转告给谁？"), (False, False))
+        self.assertEqual(resolve_relay_permission_intent("刚才他说「可以」"), (False, False))
 
         # End-to-end process_private_receipts honors bundle attached on event
         with TemporaryDirectory(prefix="pc-pr57-relay-") as directory:

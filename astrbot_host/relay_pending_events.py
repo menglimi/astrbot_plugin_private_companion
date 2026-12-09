@@ -144,7 +144,7 @@ def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tu
     When a Laya ``TurnIntentBundle`` evaluated ``host_tool_hint``, trust
     ``relay_confirm`` / ``relay_reject`` authoritatively (preventing
     concessive rejections like "可以啊但不要转告他" from matching both).
-    Offline fallback also enforces mutual exclusion with rejection precedence.
+    Offline fallback recognizes the approval answer requested by the prompt.
     """
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
     if (bundle is not None and bundle.is_laya_bundle
@@ -157,8 +157,8 @@ def resolve_relay_permission_intent(text: str, *, turn_intent_bundle=None) -> tu
     rejected = any(token in text for token in ("不要", "不用", "不行", "不可以", "拒绝", "别转", "算了"))
     if rejected:
         return False, True
-    confirmed = any(token in text for token in ("可以", "同意", "好", "行", "转告", "带回去", "转发"))
-    return confirmed, False
+    answer = text.strip().rstrip("。！？!?；;，,.").strip()
+    return answer == "可以", False
 
 
 async def process_private_receipts(controller, event, target, *, turn_intent_bundle=None):
