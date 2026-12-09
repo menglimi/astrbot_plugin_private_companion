@@ -82,8 +82,18 @@ class QzoneWebAPI:
         command, failed = await self._parse_command()
         if failed is not None:
             return failed
+
+        def _configure_and_adopt(access, service, at, operator):
+            result = access.configure(operator, command, at)
+            adopt = getattr(service, "adopt_configuration", None)
+            if callable(adopt):
+                adopt(access.context, at)
+            return result
+
         return await self._run(
-            lambda access, service, at, operator: asyncio.to_thread(access.configure, operator, command, at),
+            lambda access, service, at, operator: asyncio.to_thread(
+                _configure_and_adopt, access, service, at, operator,
+            ),
             action="capability.consent.set",
             pass_operator=True,
         )
@@ -348,7 +358,7 @@ class QzoneWebAPI:
 
         credential_fn = service.transport.credential
         account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
-        if account_id and self._accepts_kwarg(credential_fn, "self_id"):
+        if account_id.isdecimal() and self._accepts_kwarg(credential_fn, "self_id"):
             credential = await credential_fn(self_id=account_id)
         else:
             credential = await credential_fn()

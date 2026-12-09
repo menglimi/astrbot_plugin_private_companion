@@ -82,8 +82,20 @@ class DiagnosticService:
         if messages is not None and messages.tasks is not tasks:
             raise ValueError("message diagnostics must share the original supervisor")
         self.messages = messages
+        # Optional read-only local capability probes injected by the host adapter
+        # or domain assembly without coupling diagnostics core to host I/O.
+        self._capability_probes: dict[str, Callable[[DiagnosticContext, DiagnosticQuery], dict | None]] = {}
         # Short-lived original reports, capped in memory; never a background cache.
         self._reports: OrderedDict[str, DiagnosticReport] = OrderedDict()
+
+    def register_capability_probe(
+        self,
+        extension_id: str,
+        probe: Callable[[DiagnosticContext, DiagnosticQuery], dict | None],
+    ) -> None:
+        if not isinstance(extension_id, str) or not extension_id or not callable(probe):
+            raise ValueError("capability probe requires a non-empty extension_id and callable")
+        self._capability_probes[extension_id] = probe
 
     def current(self, context: DiagnosticContext, *, private: bool = True) -> datetime:
         now = normalize_utc(self.now(), field="diagnostic clock")
@@ -129,7 +141,16 @@ class DiagnosticService:
                         role=context.role_binding.role, scope=context.scope, observed_at=now)
         if result.failure:
             if result.failure.code == "capability_not_installed":
-                return CheckStatus.NOT_APPLICABLE, result.failure.code, {"package_selection": "absent"}, context.scope, "absent"
+                absent_details = {"package_selection": "absent"}
+                probe = self._capability_probes.get(query.extension_id)
+                if probe is not None:
+                    try:
+                        observed = probe(context, query)
+                    except Exception:
+                        observed = None
+                    if isinstance(observed, dict) and isinstance(observed.get("details"), dict):
+                        absent_details.update(observed["details"])
+                return CheckStatus.NOT_APPLICABLE, result.failure.code, absent_details, context.scope, fingerprint(absent_details)
             require(result)
         projection = result.unwrap()
         installation, role, settings = projection.installation, projection.role_selection, projection.settings
@@ -144,6 +165,26 @@ class DiagnosticService:
                 require(consent)
             details["consent"] = consent.failure.code if consent.failure else "active"
             details["consent_revision"] = consent.value.revision if consent.value else None
+        probe = self._capability_probes.get(query.extension_id)
+        if probe is not None:
+            try:
+                observed = probe(context, query)
+            except Exception:
+                observed = None
+            if isinstance(observed, dict):
+                status_map = {
+                    "pass": CheckStatus.PASS,
+                    "warn": CheckStatus.WARN,
+                    "fail": CheckStatus.FAIL,
+                    "unknown": CheckStatus.UNKNOWN,
+                    "not_applicable": CheckStatus.NOT_APPLICABLE,
+                }
+                extra = observed.get("details")
+                if isinstance(extra, dict):
+                    details.update(extra)
+                status = status_map.get(str(observed.get("status", "unknown")).lower(), CheckStatus.UNKNOWN)
+                code = str(observed.get("code") or "capability_runtime_observed")
+                return status, code, details, context.scope, fingerprint(details)
         return CheckStatus.UNKNOWN, "capability_runtime_unobserved", details, context.scope, fingerprint(details)
 
     def _storage(self, context: DiagnosticContext, query: DiagnosticQuery, now: datetime):

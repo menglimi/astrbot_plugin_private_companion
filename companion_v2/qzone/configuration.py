@@ -259,6 +259,11 @@ def target_for(context):
                         context.role_binding.role, context.scope)
 
 
+def role_target_for(context):
+    return ConfigTarget(context.scope.installation_id, ConfigLayer.ROLE,
+                        context.role_binding.role, bot_id=context.scope.bot_id)
+
+
 class QzoneConfigurationOwner(RoleSharedSettingsOwner):
     """The Zone account belongs to the role, so every field is role-shared.
 
@@ -291,14 +296,72 @@ class QzoneSettings:
 
     def __init__(self, configuration):
         self.configuration = configuration
+        self.generation: int | None = None
+
+    def start(self) -> int:
+        """Register the active runtime consumer generation for ``qzone`` settings."""
+        row = self.configuration.store.read_one(
+            "SELECT generation FROM configuration_consumers WHERE consumer_id = ?",
+            (GROUP,),
+        )
+        self.generation = self.configuration.start_consumer(
+            GROUP, expected_generation=row["generation"] if row else 0,
+        )
+        return self.generation
+
+    def is_started(self) -> bool:
+        """Whether this process currently owns the active ``qzone`` consumer generation."""
+        active = getattr(self.configuration, "_active_generations", None)
+        return (
+            self.generation is not None
+            and isinstance(active, dict)
+            and active.get(GROUP) == self.generation
+        )
 
     def read(self, context, at):
         snapshot = require(self.configuration.read(context.actor, target=target_for(context),
                                                    group_id=GROUP, observed_at=at))
         return validate({key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()})
 
+    def adopt(self, context, at) -> bool:
+        """Idempotently attest adoption of the current window and role ``qzone`` snapshots.
+
+        Must be called outside read-only snapshots. Performs a fast read check
+        first so steady-state turns never contend for SQLite's writer lock.
+        """
+        if not self.is_started():
+            return False
+        adopted_any = False
+        for target in (role_target_for(context), target_for(context)):
+            outcome = self.configuration.read(
+                context.actor, target=target, group_id=GROUP, observed_at=at,
+            )
+            if not outcome.is_success:
+                continue
+            snapshot = outcome.unwrap()
+            row = self.configuration.store.read_one(
+                """SELECT a.state, a.resolution_token, a.generation
+                   FROM configuration_applications a
+                   JOIN configuration_consumers c
+                     ON c.consumer_id = a.consumer_id AND c.generation = a.generation
+                   WHERE a.target_key = ? AND a.group_id = ? AND a.consumer_id = ?""",
+                (snapshot.target.key, GROUP, GROUP),
+            )
+            if (row is not None and row["generation"] == self.generation
+                    and row["state"] == "applied"
+                    and row["resolution_token"] == snapshot.resolution_token):
+                continue
+            reported = self.configuration.report_application(
+                context.actor, snapshot=snapshot, generation=self.generation,
+                succeeded=True, observed_at=at,
+            )
+            if reported.is_success:
+                adopted_any = True
+        return adopted_any
+
 
 __all__ = ["BOOLEAN_FIELDS", "DEFAULTS", "FIELD_METADATA", "GATE_ENGINES", "GATE_ENGINE_SET", "GROUP", "INTEGER_FIELDS",
            "LIFE_PUBLISH_LENGTH_RHYTHMS", "LIFE_PUBLISH_STYLE_PRESETS",
            "LIFE_PUBLISH_STYLE_PROMPT_MAX_CHARS", "LIMITS", "OWNER",
-           "QzoneConfigurationOwner", "QzoneSettings", "configuration_fields", "target_for", "validate"]
+           "QzoneConfigurationOwner", "QzoneSettings", "configuration_fields", "role_target_for",
+           "target_for", "validate"]

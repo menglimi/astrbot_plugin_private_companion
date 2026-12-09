@@ -212,6 +212,19 @@ class QzoneService:
     def configuration(self, context, at):
         return self.settings.read(context, at)
 
+    def start_consumer(self):
+        starter = getattr(self.settings, "start", None)
+        return starter() if callable(starter) else None
+
+    def adopt_configuration(self, context, at) -> bool:
+        adopter = getattr(self.settings, "adopt", None)
+        if not callable(adopter):
+            return False
+        try:
+            return bool(adopter(context, at))
+        except Exception:
+            return False
+
     def state(self, context):
         return self.store.read(owner_key(context))
 
@@ -336,13 +349,16 @@ class QzoneService:
         with self.runtime.transaction():
             return self.store.write(owner, transform(self.store.read(owner)), at=at)
 
-    async def _credential(self, context, at):
+    async def _credential(self, context, at, *, refresh: bool = False):
         account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
         try:
             credential_fn = self.transport.credential
-            if account_id and _accepts_kwarg(credential_fn, "self_id"):
-                return await credential_fn(self_id=account_id)
-            return await credential_fn()
+            kwargs = {}
+            if refresh and _accepts_kwarg(credential_fn, "refresh"):
+                kwargs["refresh"] = True
+            if account_id.isdecimal() and _accepts_kwarg(credential_fn, "self_id"):
+                kwargs["self_id"] = account_id
+            return await credential_fn(**kwargs)
         except TaskError as error:
             recoverable = (
                 P.missing_credential_reason(str(error))
@@ -350,11 +366,41 @@ class QzoneService:
             )
             self._update_state(
                 context,
-                lambda current: note_failure(current, reason=str(error), source="credential", at=at,
-                                             recoverable=recoverable),
+                lambda current: note_failure(
+                    current,
+                    reason=P.redact_secret_text(str(error), limit=200),
+                    source="credential",
+                    at=at,
+                    recoverable=recoverable,
+                ),
                 at=at,
             )
             raise
+
+    @staticmethod
+    def _credential_identity(credential):
+        if credential is None:
+            return ()
+        return (
+            getattr(credential, "uin", 0),
+            getattr(credential, "secret", ""),
+            getattr(credential, "g_tk", 0),
+            getattr(credential, "header", ""),
+        )
+
+    def _note_transport_auth_failure(self, context, reason: str) -> None:
+        notifier = getattr(self.transport, "note_auth_failure", None)
+        if not callable(notifier):
+            return
+        redacted = P.redact_secret_text(reason, limit=160)
+        account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+        try:
+            if account_id.isdecimal() and _accepts_kwarg(notifier, "self_id"):
+                notifier(redacted, self_id=account_id)
+            else:
+                notifier(redacted)
+        except Exception:
+            pass
 
     def _guard_public_text(self, context, text: str, *, allow_empty: bool = False) -> None:
         """Hard programmatic egress gate blocking internal/private leaks before any QZone POST."""
@@ -418,36 +464,104 @@ class QzoneService:
         self._update_state(context, clear_failure, at=at)
 
     def _failure(self, context, at, *, reason, source):
+        redacted = P.redact_secret_text(reason, limit=200)
         self._update_state(
             context,
-            lambda current: note_failure(current, reason=reason, source=source, at=at),
+            lambda current: note_failure(current, reason=redacted, source=source, at=at),
             at=at,
         )
 
-    def _answer(self, outcome, context, at, *, source):
-        """Turn one transport answer into a payload, or into an explicit refusal."""
+    @staticmethod
+    def _classify_outcome(outcome):
+        """Classify one transport answer without mutating state."""
         if outcome.delivery_unknown:
-            raise TaskError("qzone_delivery_unknown", "QQ 空间的回复没有到达，结果未知；不会自动重发")
+            return None, "delivery_unknown", ""
         if not outcome.ok or not outcome.text.strip():
-            reason = outcome.error or f"QQ 空间返回 HTTP {outcome.status}"
-            if P.looks_like_auth_failure(reason):
-                self._failure(context, at, reason=reason, source=source)
-                raise TaskError("qzone_auth_blocked", f"{reason}（已暂停，请刷新凭据）")
-            raise TaskError("qzone_operation_failed", reason[:200])
+            raw_reason = outcome.error or f"QQ 空间返回 HTTP {outcome.status}"
+            reason = P.redact_secret_text(raw_reason, limit=200)
+            if P.is_auth_failure_status(outcome.status) or P.looks_like_auth_failure(raw_reason):
+                return None, "auth", reason
+            return None, "error", reason
         payload = feed_reader.decode_payload(outcome.text)
         code = P.response_code(payload)
         if code not in (0, "0"):
-            message = str(payload.get("message") or payload.get("msg") or code)[:200]
-            if P.looks_like_auth_failure(message):
-                self._failure(context, at, reason=message, source=source)
-                raise TaskError("qzone_auth_blocked", f"{message}（已暂停，请刷新凭据）")
-            raise TaskError("qzone_operation_failed", message)
+            raw_message = str(payload.get("message") or payload.get("msg") or code)
+            reason = P.redact_secret_text(raw_message, limit=200)
+            if P.is_auth_failure_code(code) or P.looks_like_auth_failure(raw_message, f"code={code}"):
+                return payload, "auth", reason
+            return payload, "error", reason
+        return payload, "ok", ""
+
+    def _answer(self, outcome, context, at, *, source):
+        """Turn one transport answer into a payload, or into an explicit refusal."""
+        payload, kind, reason = self._classify_outcome(outcome)
+        if kind == "delivery_unknown":
+            raise TaskError("qzone_delivery_unknown", "QQ 空间的回复没有到达，结果未知；不会自动重发")
+        if kind == "auth":
+            self._note_transport_auth_failure(context, reason)
+            self._failure(context, at, reason=reason, source=source)
+            raise TaskError("qzone_auth_blocked", f"{reason}（已暂停，请刷新凭据）")
+        if kind == "error":
+            raise TaskError("qzone_operation_failed", reason[:200])
         return payload
 
+    async def _try_silent_refresh(self, context, at, current_credential):
+        """Request one fresh session snapshot after an explicit auth rejection (401/403/-3000)."""
+        credential_fn = getattr(self.transport, "credential", None)
+        if not callable(credential_fn):
+            return None
+        kwargs = {}
+        if _accepts_kwarg(credential_fn, "refresh"):
+            kwargs["refresh"] = True
+        account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+        if account_id.isdecimal() and _accepts_kwarg(credential_fn, "self_id"):
+            kwargs["self_id"] = account_id
+        try:
+            refreshed = await credential_fn(**kwargs)
+        except Exception:
+            return None
+        if refreshed is None or self._credential_identity(refreshed) == self._credential_identity(current_credential):
+            return None
+        return refreshed
+
+    async def _send_and_answer(self, context, at, credential, request_builder, *,
+                               timeout, source, delivery_unknown_message="QQ 空间的回复没有到达，结果未知；不会自动重发",
+                               on_unknown=None):
+        """Send one signed request; on explicit auth rejection, silently refresh once and retry."""
+        outcome = await self.transport.send(request_builder(credential), timeout=timeout)
+        if outcome.delivery_unknown:
+            if callable(on_unknown):
+                on_unknown()
+            raise TaskError("qzone_delivery_unknown", delivery_unknown_message)
+        payload, kind, reason = self._classify_outcome(outcome)
+        if kind == "ok":
+            return payload, credential
+        if kind == "error":
+            raise TaskError("qzone_operation_failed", reason[:200])
+        refreshed = await self._try_silent_refresh(context, at, credential)
+        if refreshed is not None:
+            retry_outcome = await self.transport.send(request_builder(refreshed), timeout=timeout)
+            if retry_outcome.delivery_unknown:
+                if callable(on_unknown):
+                    on_unknown()
+                raise TaskError("qzone_delivery_unknown", delivery_unknown_message)
+            retry_payload, retry_kind, retry_reason = self._classify_outcome(retry_outcome)
+            if retry_kind == "ok":
+                return retry_payload, refreshed
+            if retry_kind == "error":
+                raise TaskError("qzone_operation_failed", retry_reason[:200])
+            reason = retry_reason or reason
+        self._note_transport_auth_failure(context, reason)
+        self._failure(context, at, reason=reason, source=source)
+        raise TaskError("qzone_auth_blocked", f"{reason}（已暂停，请刷新凭据）")
+
     async def _recent_posts(self, credential, *, uin, num, at, context, source):
-        outcome = await self.transport.send(P.feed_request(credential, uin=uin, num=num), timeout=READ_TIMEOUT)
-        payload = self._answer(outcome, context, at, source=source)
-        return feed_reader.posts_from_msglist(payload, my_uin=credential.uin, limit=num)
+        payload, active_cred = await self._send_and_answer(
+            context, at, credential,
+            lambda cred: P.feed_request(cred, uin=uin, num=num),
+            timeout=READ_TIMEOUT, source=source,
+        )
+        return feed_reader.posts_from_msglist(payload, my_uin=active_cred.uin, limit=num)
 
     def _reserve(self, context, *, action, operation_key, parameters, at):
         key = digest([context.key, action, operation_key])
@@ -474,6 +588,7 @@ class QzoneService:
                    media_budget_seconds=None, media_max_concurrency=None):
         """Read the Zone: one person's timeline or the friend timeline, bounded."""
         at = self.now()
+        self.adopt_configuration(context, at)
         settings = self._settings_gate(context, at)
         self._require_capability(context, READ_ACTION)
         credential = await self._credential(context, at)
@@ -505,7 +620,15 @@ class QzoneService:
     async def _friends(self, credential, limit, *, at, context):
         """The H5 index carries the tickets; the legacy list covers what it misses."""
         posts = ()
+        auth_reason = ""
         index = await self.transport.send(P.h5_index_request(credential), timeout=READ_TIMEOUT)
+        if not index.ok and P.is_auth_failure_status(index.status):
+            refreshed = await self._try_silent_refresh(context, at, credential)
+            if refreshed is not None:
+                credential = refreshed
+                index = await self.transport.send(P.h5_index_request(credential), timeout=READ_TIMEOUT)
+            if not index.ok and P.is_auth_failure_status(index.status):
+                auth_reason = P.redact_secret_text(index.error or f"QQ 空间返回 HTTP {index.status}", limit=200)
         if index.ok and index.text.strip():
             posts = feed_reader.posts_from_html(index.text, my_uin=credential.uin, limit=limit)
             token = P.qzonetoken_from_index(index.text)
@@ -516,14 +639,43 @@ class QzoneService:
             return posts
         outcome = await self.transport.send(P.friends_feed_request(credential, page=1, count=max(10, limit)),
                                             timeout=READ_TIMEOUT)
-        if outcome.ok and outcome.text.strip():
+        kind = ""
+        reason = ""
+        payload = None
+        if not outcome.delivery_unknown:
             try:
-                more = feed_reader.posts_from_legacy_feed(feed_reader.decode_payload(outcome.text),
-                                                          my_uin=credential.uin, limit=limit)
+                payload, kind, reason = self._classify_outcome(outcome)
+            except TaskError:
+                payload, kind, reason = None, "error", ""
+        if kind == "auth":
+            refreshed = await self._try_silent_refresh(context, at, credential)
+            if refreshed is not None:
+                credential = refreshed
+                outcome = await self.transport.send(
+                    P.friends_feed_request(credential, page=1, count=max(10, limit)),
+                    timeout=READ_TIMEOUT,
+                )
+                if not outcome.delivery_unknown:
+                    try:
+                        payload, kind, reason = self._classify_outcome(outcome)
+                    except TaskError:
+                        payload, kind, reason = None, "error", ""
+        if kind == "auth" and not posts:
+            final_reason = reason or auth_reason or "QQ 空间登录凭据已失效"
+            self._note_transport_auth_failure(context, final_reason)
+            self._failure(context, at, reason=final_reason, source="feed.friends")
+            raise TaskError("qzone_auth_blocked", f"{final_reason}（已暂停，请刷新凭据）")
+        if payload is not None and kind == "ok":
+            try:
+                more = feed_reader.posts_from_legacy_feed(payload, my_uin=credential.uin, limit=limit)
             except TaskError:
                 more = ()
             seen = {(post.author_uin, post.post_id) for post in posts}
             posts = (*posts, *(post for post in more if (post.author_uin, post.post_id) not in seen))
+        elif auth_reason and not posts:
+            self._note_transport_auth_failure(context, auth_reason)
+            self._failure(context, at, reason=auth_reason, source="feed.friends")
+            raise TaskError("qzone_auth_blocked", f"{auth_reason}（已暂停，请刷新凭据）")
         return posts[:limit]
 
     async def _items_with_comments(self, credential, posts, references, limit, at, context,
@@ -625,6 +777,7 @@ class QzoneService:
 
     async def like(self, context, *, post_ref, operation_key):
         at = self.now()
+        self.adopt_configuration(context, at)
         settings = self._settings_gate(context, at)
         self._require_capability(context, LIKE_ACTION)
         reason = action_reason(self.state(context), settings, kind=LIKE, at=at, day=local_day(at))
@@ -642,11 +795,13 @@ class QzoneService:
         if replayed:
             return {"status": "replayed", "verified": True, "message": "这次点赞此前已经确认完成",
                     "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
-        outcome = await self.transport.send(P.like_request(credential, reference.post), timeout=WRITE_TIMEOUT)
-        if outcome.delivery_unknown:
-            self._unknown(operation, at)
-            raise TaskError("qzone_delivery_unknown", "点赞请求的结果未知；不会自动重发，请刷新空间确认")
-        self._answer(outcome, context, at, source="post.like")
+        _payload, credential = await self._send_and_answer(
+            context, at, credential,
+            lambda cred: P.like_request(cred, reference.post),
+            timeout=WRITE_TIMEOUT, source="post.like",
+            delivery_unknown_message="点赞请求的结果未知；不会自动重发，请刷新空间确认",
+            on_unknown=lambda: self._unknown(operation, at),
+        )
         verified = await self._verify_like(credential, reference.post, at=at, context=context)
         self._complete(operation, at)
         self.references.mark_used(reference, LIKE)
@@ -676,6 +831,7 @@ class QzoneService:
 
     async def comment(self, context, *, post_ref, text, operation_key):
         at = self.now()
+        self.adopt_configuration(context, at)
         settings = self._settings_gate(context, at)
         self._require_capability(context, COMMENT_ACTION)
         reason = action_reason(self.state(context), settings, kind=COMMENT, at=at, day=local_day(at))
@@ -691,12 +847,13 @@ class QzoneService:
         if replayed:
             return {"status": "replayed", "message": "这次回复此前已经确认完成",
                     "operation_id": operation.operation_id, "receipt_ref": operation.operation_id}
-        outcome = await self.transport.send(P.comment_request(credential, reference.post, body),
-                                            timeout=WRITE_TIMEOUT)
-        if outcome.delivery_unknown:
-            self._unknown(operation, at)
-            raise TaskError("qzone_delivery_unknown", "回复的结果未知；不会自动重发，请刷新空间确认")
-        self._answer(outcome, context, at, source="post.comment")
+        await self._send_and_answer(
+            context, at, credential,
+            lambda cred: P.comment_request(cred, reference.post, body),
+            timeout=WRITE_TIMEOUT, source="post.comment",
+            delivery_unknown_message="回复的结果未知；不会自动重发，请刷新空间确认",
+            on_unknown=lambda: self._unknown(operation, at),
+        )
         self._complete(operation, at)
         self.references.mark_used(reference, COMMENT)
         self._update_state(context, lambda current: note_action(current, kind=COMMENT, at=at), at=at)
@@ -772,6 +929,7 @@ class QzoneService:
         the decision, configured gates and the resulting public operation.
         """
         at = self.now()
+        self.adopt_configuration(context, at)
         settings = self._settings_gate(context, at)
         resolved_tz = timezone_name or await asyncio.to_thread(self.role_timezone, context)
         if automatic_life:
@@ -862,9 +1020,13 @@ class QzoneService:
             try:
                 token = credential.qzonetoken or await self.transport.qzonetoken(credential)
                 for image in images:
-                    answer = await self.transport.send(P.upload_image_request(credential, image, qzonetoken=token),
-                                                       timeout=WRITE_TIMEOUT)
-                    payload = self._answer(answer, context, at, source="image.upload")
+                    payload, credential = await self._send_and_answer(
+                        context, at, credential,
+                        lambda cred, img=image, tok=token: P.upload_image_request(
+                            cred, img, qzonetoken=(cred.qzonetoken or tok),
+                        ),
+                        timeout=WRITE_TIMEOUT, source="image.upload",
+                    )
                     uploaded.append(P.uploaded_image(payload))
             except BaseException:
                 # The reservation covers the whole upload+publish operation.
@@ -896,21 +1058,22 @@ class QzoneService:
                     self._drop_suggestion(context, operation, proposal)
                 return result
         try:
-            outcome = await self.transport.send(P.publish_request(credential, body, uploaded), timeout=WRITE_TIMEOUT)
-        except BaseException:
-            self._unknown(operation, at)
-            raise
-        if outcome.delivery_unknown:
-            self._unknown(operation, at)
-            raise TaskError("qzone_delivery_unknown", "说说是否发出未知；不会自动重发，请到空间确认后再决定")
-        try:
-            payload = self._answer(outcome, context, at, source="post.publish")
+            payload, credential = await self._send_and_answer(
+                context, at, credential,
+                lambda cred: P.publish_request(cred, body, uploaded),
+                timeout=WRITE_TIMEOUT, source="post.publish",
+                delivery_unknown_message="说说是否发出未知；不会自动重发，请到空间确认后再决定",
+                on_unknown=lambda: self._unknown(operation, at),
+            )
         except TaskError as error:
             # A known failure means the question was never asked in public, so the
             # suggestion must not stay open. An unknown result keeps it: the post
             # may well be out there.
             if proposal is not None and error.code != "qzone_delivery_unknown":
                 self._drop_suggestion(context, operation, proposal)
+            raise
+        except BaseException:
+            self._unknown(operation, at)
             raise
         published_id = str(payload.get("tid") or payload.get("id") or "")
         verified = await self._verify_publish(credential, body, at=at, context=context,
