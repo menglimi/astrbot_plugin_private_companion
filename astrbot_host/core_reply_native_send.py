@@ -25,8 +25,10 @@ from .core_reply_media_delivery import native_reply_messages, native_wire_messag
 
 
 class _CurrentReplyContext:
-    def __init__(self, original, tool, arguments):
+    def __init__(self, original, tool, arguments, *, finish_turn=None):
         self._original, self._tool, self._arguments = original, tool, arguments
+        self._explicit_finish_turn = finish_turn if isinstance(finish_turn, bool) else None
+        self.delivered_plain = False
         self.error = None
 
     def __getattr__(self, name):
@@ -157,6 +159,9 @@ class _CurrentReplyContext:
             except Exception:
                 pass
         attempts[key] = "returned"
+        self.delivered_plain = bool(returned and not image_only and message_chain.get_plain_text().strip())
+        if self._explicit_finish_turn is not None:
+            state["_last_native_send_finish_turn"] = self._explicit_finish_turn
         # AstrBot also registers the raw tool text after this call. Keep the
         # presented body so a matching final result remains deduplicated.
         _remember_sent_text(tool._event, message_chain)
@@ -191,17 +196,41 @@ class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
     def __init__(self, original, event, state, submit):
+        params = deepcopy(original.parameters)
+        props = params.get("properties") if isinstance(params, dict) else None
+        host_supports_end_turn = isinstance(props, dict) and "end_turn" in props
         description = original.description
         if state["prepared"].get("channel") == "group":
             description += ("\n日常聊天与纯文字解释直接写在最终回复。"
                             "需要投递媒体或单独发送进度时，可使用此工具。")
         description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
                         "已经答完整时可以直接结束，避免换几个字再说一遍。")
+        if host_supports_end_turn:
+            description += ("若向当前会话发送后本轮已答完整，可传入 end_turn=true 直接结束"
+                            "（或仅输出 <pc_turn_done/> 静默结束）；"
+                            "若还需在最终回复补充独立新内容请传 end_turn=false。")
+        else:
+            description += ("无须补充新内容时仅输出 <pc_turn_done/> 静默结束；"
+                            "若还需在最终回复补充独立新内容，请显式传入 finish_turn=false。")
+            if isinstance(params, dict):
+                props = params.setdefault("properties", {})
+                if isinstance(props, dict) and "finish_turn" not in props:
+                    props["finish_turn"] = {
+                        "type": "boolean",
+                        "description": (
+                            "Optional. When sending text or mention_user to the current session, "
+                            "defaults to true (this turn is complete; emit <pc_turn_done/> afterwards). "
+                            "Set to false only when sending pure media or an interim notice and you still need "
+                            "to send distinct follow-up information in the final reply."
+                        ),
+                    }
         super().__init__(name=original.name, description=description,
-                         parameters=deepcopy(original.parameters), active=original.active,
+                         parameters=params, active=original.active,
                          handler_module_path=original.handler_module_path)
         self._original, self._event, self._state = original, event, state
         self._prepared, self._origin, self._submit = state["prepared"], event.unified_msg_origin, submit
+        self._host_supports_end_turn = host_supports_end_turn
+        self._turn_control_param = "end_turn" if host_supports_end_turn else "finish_turn"
 
     def assert_current(self):
         if (self._event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self._state
@@ -231,17 +260,45 @@ class CurrentReplySendTool(SendMessageToUserTool):
                 raise TaskError("core_reply_tool_target_changed", "native reply tools require the current session") from None
             if str(target) != self._origin:
                 raise TaskError("core_reply_tool_target_changed", "native reply tools require the current session")
+        raw_finish_turn = kwargs.pop("finish_turn", None)
+        raw_end_turn = kwargs.get("end_turn", None)
+        finish_turn = raw_finish_turn if isinstance(raw_finish_turn, bool) else None
+        end_turn = raw_end_turn if isinstance(raw_end_turn, bool) else None
+        effective_finish_turn = end_turn if end_turn is not None else finish_turn
+        if self._host_supports_end_turn:
+            if end_turn is None and finish_turn is not None:
+                kwargs["end_turn"] = finish_turn
+            elif "end_turn" in kwargs and end_turn is None:
+                kwargs.pop("end_turn", None)
+        else:
+            kwargs.pop("end_turn", None)
         # Copy only the two per-call context objects. Shared Context and tool
         # instances remain untouched, including during concurrent tool calls.
         local = copy(context)
         local.context = copy(context.context)
-        sender = _CurrentReplyContext(context.context.context, self, deepcopy(kwargs.get("messages")))
+        sender = _CurrentReplyContext(
+            context.context.context,
+            self,
+            deepcopy(kwargs.get("messages")),
+            finish_turn=effective_finish_turn,
+        )
         local.context.context = sender
         result = await self._original.call(local, **kwargs)
         # Newer SDK tools turn send exceptions into strings. Keep the original
         # authority/unknown-outcome error authoritative across SDK versions.
         if sender.error is not None:
             raise sender.error
+        if (
+            not self._host_supports_end_turn
+            and sender.delivered_plain
+            and effective_finish_turn is not False
+            and isinstance(result, str)
+            and not result.lower().startswith("error:")
+        ):
+            return (
+                f"{result}\n[已送达当前会话] 本轮正文已直接送达；"
+                "如无全新内容，请仅输出 <pc_turn_done/> 静默结束本轮，切勿复述已发送的正文。"
+            )
         return result
 
 
