@@ -25,6 +25,14 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from .amap_geocode import amap_cache_key, reverse_geocode
+from .mobile_gateway_auth_v2 import (
+    MOBILE_API_VERSION_V2,
+    MOBILE_MAX_REFRESH_TOKENS_PER_USER,
+    MOBILE_MIN_SUPPORTED_API_VERSION,
+    MOBILE_STATE_SCHEMA_VERSION_V2,
+    MobileGatewayAuthV2Mixin,
+    _clean_device_id,
+)
 try:
     from quart import request
 except Exception:
@@ -40,14 +48,14 @@ except Exception:
     aiohttp = None
     web = None
 PLUGIN_NAME = 'astrbot_plugin_private_companion.reality'
-MOBILE_API_VERSION = '1.0'
+MOBILE_API_VERSION = MOBILE_API_VERSION_V2
 MOBILE_MAX_BODY_BYTES = 256 * 1024
 MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS = 4.0
 MOBILE_GAME_CREATE_TIMEOUT_SECONDS = 60.0
 MOBILE_AMAP_NOTIFY_WAIT_SECONDS = 5.0
 MOBILE_MAX_SESSIONS_PER_USER = 8
 MOBILE_STATE_FILENAME = 'mobile_gateway_state.json'
-MOBILE_STATE_SCHEMA_VERSION = 1
+MOBILE_STATE_SCHEMA_VERSION = MOBILE_STATE_SCHEMA_VERSION_V2
 MOBILE_PROXY_MAX_WS_BYTES = 16 * 1024 * 1024
 MOBILE_PROXY_ALLOWED_EXACT: dict[str, tuple[str, ...]] = {
     'together': ('/avatar',),
@@ -120,7 +128,7 @@ def _telemetry_label(value: Any, limit: int=MOBILE_TELEMETRY_MAX_LABEL) -> str:
         return ''
     return label
 
-class MobileGatewayMixin:
+class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     """Expose the minimum bridge needed by the mobile companion client."""
 
     def _mobile_gateway_init(self) -> None:
@@ -148,6 +156,7 @@ class MobileGatewayMixin:
         self._mobile_room_upstream_cache: dict[str, str] = {}
         from .mobile_snapshot_owner import MobileSnapshotOwner
         self._mobile_snapshot_owner = MobileSnapshotOwner(self)
+        self._mobile_v2_init()
 
     def _mobile_enabled(self) -> bool:
         return bool(self._cfg_bool('mobile.enabled', False))
@@ -523,13 +532,27 @@ class MobileGatewayMixin:
         return hashlib.sha256(f'mobile-state-v1:{token}'.encode('utf-8', errors='ignore')).hexdigest()
 
     @staticmethod
-    def _mobile_remove_persisted_state(state_path: Path | None) -> None:
+    def _mobile_remove_persisted_state(state_path: Path | None, *, include_backup: bool = True) -> None:
         if state_path is None:
             return
+        unlink_win_safe(state_path, ignore_errors=True)
+        if include_backup:
+            bak_path = state_path.with_name(f'{state_path.name}.bak')
+            unlink_win_safe(bak_path, ignore_errors=True)
+
+    @staticmethod
+    def _mobile_disk_state_has_mismatched_pairing(state_path: Path, current_hash: str) -> bool:
+        """Return True only when *state_path* is valid v1/v2 JSON bound to a different pairing_hash."""
+        if not current_hash or not state_path.is_file():
+            return False
         try:
-            state_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            raw = json.loads(state_path.read_text(encoding='utf-8'))
+        except (OSError, TypeError, ValueError):
+            return False
+        if not isinstance(raw, dict) or raw.get('version') not in (1, MOBILE_STATE_SCHEMA_VERSION):
+            return False
+        saved_hash = raw.get('pairing_hash')
+        return isinstance(saved_hash, str) and bool(saved_hash) and not hmac.compare_digest(saved_hash, current_hash)
 
     @staticmethod
     def _mobile_session_matches_pairing(session: dict[str, Any], current_hash: str) -> bool:
@@ -542,7 +565,7 @@ class MobileGatewayMixin:
         return not current_hash
 
     def _mobile_serialize_state_locked(self, now: float, current_hash: str) -> dict[str, Any]:
-        """Serialize only hashed session keys and TTL-valid locations (never raw tokens)."""
+        """Serialize only hashed session/refresh keys and TTL-valid locations (never raw tokens)."""
         sessions_out: dict[str, dict[str, Any]] = {}
         active_session_refs_by_user: dict[str, set[str]] = {}
         for token_hash, item in self._mobile_sessions.items():
@@ -555,8 +578,9 @@ class MobileGatewayMixin:
             if not user_id or expires_at <= now:
                 continue
             session_ref = _clean(item.get('snapshot_session_ref'), 120)
-            sessions_out[token_hash] = {
+            entry_out: dict[str, Any] = {
                 'user_id': user_id,
+                'device_id': _clean_device_id(item.get('device_id')),
                 'device_name': _clean(item.get('device_name'), 120),
                 'created_at': _number(item.get('created_at'), now),
                 'last_seen_at': _number(item.get('last_seen_at'), now),
@@ -566,12 +590,44 @@ class MobileGatewayMixin:
                 'snapshot_context_key': _clean(item.get('snapshot_context_key'), 160),
                 'snapshot_session_ref': session_ref,
             }
+            rt_hash = _clean(item.get('refresh_token_hash'), 80)
+            if len(rt_hash) == 64:
+                entry_out['refresh_token_hash'] = rt_hash
+            sessions_out[token_hash] = entry_out
             if session_ref:
                 active_session_refs_by_user.setdefault(user_id, set()).add(session_ref)
 
+        refresh_tokens_out: dict[str, dict[str, Any]] = {}
+        for rt_hash, rt_item in getattr(self, '_mobile_refresh_tokens', {}).items():
+            if not isinstance(rt_hash, str) or len(rt_hash) != 64 or not isinstance(rt_item, dict):
+                continue
+            if rt_item.get('revoked') is True:
+                continue
+            if not self._mobile_session_matches_pairing(rt_item, current_hash):
+                continue
+            expires_at = _number(rt_item.get('expires_at'))
+            user_id = _clean(rt_item.get('user_id'), 120)
+            if not user_id or expires_at <= now:
+                continue
+            refresh_tokens_out[rt_hash] = {
+                'user_id': user_id,
+                'device_id': _clean_device_id(rt_item.get('device_id')),
+                'device_name': _clean(rt_item.get('device_name'), 120),
+                'created_at': _number(rt_item.get('created_at'), now),
+                'last_used_at': _number(rt_item.get('last_used_at'), now),
+                'expires_at': expires_at,
+                'pairing_hash': current_hash,
+                'revoked': False,
+                'snapshot_subject_ref': _clean(rt_item.get('snapshot_subject_ref'), 160),
+                'snapshot_context_key': _clean(rt_item.get('snapshot_context_key'), 160),
+            }
+
         location_ttl = self._mobile_location_ttl()
         locations_out: dict[str, dict[str, Any]] = {}
-        for user_id, loc in self._mobile_locations.items():
+        all_locations: dict[str, Any] = {}
+        all_locations.update(getattr(self, '_mobile_pending_locations', {}))
+        all_locations.update(self._mobile_locations)
+        for user_id, loc in all_locations.items():
             uid = _clean(user_id, 120)
             if not uid or not isinstance(loc, dict):
                 continue
@@ -611,26 +667,77 @@ class MobileGatewayMixin:
             'pairing_hash': current_hash,
             'saved_at': now,
             'sessions': sessions_out,
+            'refresh_tokens': refresh_tokens_out,
             'locations': locations_out,
         }
 
-    def _mobile_save_persisted_state(self) -> None:
+    @staticmethod
+    def _mobile_backup_state_file(state_path: Path) -> None:
+        """Atomically save a ``.bak`` snapshot of the current persisted state file."""
+        if not state_path.is_file():
+            return
+        bak_path = state_path.with_name(f'{state_path.name}.bak')
+        tmp_bak: Path | None = None
+        try:
+            existing = state_path.read_bytes()
+            if not existing:
+                return
+            tmp_bak = state_path.with_name(f'{state_path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp')
+            tmp_bak.write_bytes(existing)
+            try:
+                os.chmod(tmp_bak, 0o600)
+            except OSError:
+                pass
+            atomic_replace_win_safe(tmp_bak, bak_path)
+        except OSError as exc:
+            logger.debug('[RealityCompanion] 移动端网关状态备份跳过: %s', _clean(exc, 160))
+        finally:
+            if tmp_bak is not None:
+                unlink_win_safe(tmp_bak, ignore_errors=True)
+
+    def _mobile_save_persisted_state(self, *, explicit_empty: bool = False) -> None:
         state_path = self._mobile_state_file()
         if state_path is None:
             return
         pairing_hash = self._mobile_pairing_scope_hash()
         if not pairing_hash:
-            self._mobile_remove_persisted_state(state_path)
+            with self._mobile_state_lock:
+                disk_protected = bool(getattr(self, '_mobile_state_disk_protected', False))
+                had_bound_state = any(
+                    isinstance(item, dict) and bool(item.get('pairing_hash'))
+                    for item in (
+                        *self._mobile_sessions.values(),
+                        *getattr(self, '_mobile_refresh_tokens', {}).values(),
+                    )
+                )
+                if (explicit_empty or had_bound_state) and not disk_protected:
+                    self._mobile_sessions.clear()
+                    getattr(self, '_mobile_refresh_tokens', {}).clear()
+                    self._mobile_locations.clear()
+                    getattr(self, '_mobile_pending_locations', {}).clear()
+            if (explicit_empty or had_bound_state) and not disk_protected:
+                self._mobile_remove_persisted_state(state_path, include_backup=True)
+            # Otherwise never destroy an existing disk state file simply because
+            # pairing_token is temporarily unavailable during boot/shutdown.
             return
         now = time.time()
         with self._mobile_state_lock:
+            disk_protected = bool(getattr(self, '_mobile_state_disk_protected', False))
             payload = self._mobile_serialize_state_locked(now, pairing_hash)
-        if not payload['sessions'] and not payload['locations']:
-            self._mobile_remove_persisted_state(state_path)
+        is_empty = not payload['sessions'] and not payload.get('refresh_tokens') and not payload['locations']
+        if is_empty:
+            if disk_protected:
+                logger.warning('[RealityCompanion] 移动端网关原盘状态文件处于受保护状态（版本不兼容或读取异常），拒绝空覆盖或删除')
+                return
+            if explicit_empty:
+                self._mobile_remove_persisted_state(state_path, include_backup=True)
+            elif self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
+                self._mobile_remove_persisted_state(state_path, include_backup=True)
             return
         tmp_path: Path | None = None
         try:
             state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._mobile_backup_state_file(state_path)
             tmp_path = state_path.with_name(f'{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
             encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
             tmp_path.write_text(encoded, encoding='utf-8')
@@ -639,6 +746,8 @@ class MobileGatewayMixin:
             except OSError:
                 pass
             atomic_replace_win_safe(tmp_path, state_path)
+            with self._mobile_state_lock:
+                self._mobile_state_disk_protected = False
         except OSError as exc:
             logger.debug('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
         finally:
@@ -646,34 +755,87 @@ class MobileGatewayMixin:
                 unlink_win_safe(tmp_path, ignore_errors=True)
 
     def _mobile_load_persisted_state(self) -> tuple[int, int]:
-        """Restore unexpired hashed sessions and TTL-valid locations bound to current pairing token."""
+        """Restore unexpired hashed sessions, 30-day refresh tokens, and TTL-valid locations.
+
+        Supports both schema v1 and v2, stages early-boot sessions as pending rather
+        than dropping them, falls back to ``.bak`` on corrupt primary JSON, and
+        NEVER unlinks/overwrites an unreadable or higher-schema disk file.
+        """
         state_path = self._mobile_state_file()
-        if state_path is None or not state_path.is_file():
+        if state_path is None:
             return (0, 0)
+        bak_path = state_path.with_name(f'{state_path.name}.bak')
+        if not state_path.is_file():
+            if not bak_path.is_file():
+                with self._mobile_state_lock:
+                    self._mobile_state_disk_protected = False
+                return (0, 0)
+            source_candidates = [bak_path]
+        else:
+            source_candidates = [state_path, bak_path] if bak_path.is_file() else [state_path]
+
         expected_hash = self._mobile_pairing_scope_hash()
         if not expected_hash:
-            self._mobile_remove_persisted_state(state_path)
+            with self._mobile_state_lock:
+                self._mobile_state_disk_protected = True
             return (0, 0)
-        try:
-            raw = json.loads(state_path.read_text(encoding='utf-8'))
-        except (OSError, TypeError, ValueError):
+
+        raw: Any = None
+        loaded_from_bak = False
+        for idx, candidate_path in enumerate(source_candidates):
+            try:
+                parsed = json.loads(candidate_path.read_text(encoding='utf-8'))
+                if isinstance(parsed, dict):
+                    raw = parsed
+                    loaded_from_bak = candidate_path == bak_path and idx > 0
+                    break
+            except (OSError, TypeError, ValueError) as exc:
+                logger.warning(
+                    '[RealityCompanion] 移动端网关持久化文件读取/解析失败 path=%s error=%s；保留原盘文件不覆盖',
+                    candidate_path.name,
+                    _clean(exc, 120),
+                )
+        if not isinstance(raw, dict):
+            with self._mobile_state_lock:
+                self._mobile_state_disk_protected = True
+                self._mobile_state_last_load_error = 'corrupt_or_unreadable_state_file'
             return (0, 0)
-        if not isinstance(raw, dict) or raw.get('version') != MOBILE_STATE_SCHEMA_VERSION:
+
+        schema_ver = raw.get('version')
+        if schema_ver not in (1, MOBILE_STATE_SCHEMA_VERSION):
+            logger.warning(
+                '[RealityCompanion] 移动端网关持久化文件 schema version=%s 与当前支持版本 (1, %s) 不兼容，已保留原盘文件严禁删除或覆盖',
+                schema_ver,
+                MOBILE_STATE_SCHEMA_VERSION,
+            )
+            with self._mobile_state_lock:
+                self._mobile_state_disk_protected = True
+                self._mobile_state_last_load_error = f'unsupported_schema_version:{schema_ver}'
             return (0, 0)
+
         saved_hash = raw.get('pairing_hash')
         if not isinstance(saved_hash, str) or not hmac.compare_digest(saved_hash, expected_hash):
-            self._mobile_remove_persisted_state(state_path)
+            logger.info('[RealityCompanion] 检测到主配对令牌已变更，旧配对状态文件不再适用于当前令牌')
+            self._mobile_remove_persisted_state(state_path, include_backup=True)
+            with self._mobile_state_lock:
+                self._mobile_state_disk_protected = False
             return (0, 0)
 
         now = time.time()
+        explicit_allowed = self._cfg_str('mobile.allowed_user_id', '') if callable(getattr(self, '_cfg_str', None)) else ''
         allowed_uid = self._mobile_allowed_user_id()
         restored_sessions = 0
+        restored_refresh_tokens = 0
         restored_locations = 0
+        pending_boot_count = 0
         restored_users: set[str] = set()
         raw_sessions = raw.get('sessions') if isinstance(raw.get('sessions'), dict) else {}
+        raw_refresh_tokens = raw.get('refresh_tokens') if isinstance(raw.get('refresh_tokens'), dict) else {}
         raw_locations = raw.get('locations') if isinstance(raw.get('locations'), dict) else {}
 
         with self._mobile_state_lock:
+            self._mobile_state_disk_protected = loaded_from_bak
+            self._mobile_state_last_load_error = ''
             by_user_count: dict[str, int] = {}
             for existing in self._mobile_sessions.values():
                 if isinstance(existing, dict) and existing.get('user_id'):
@@ -692,12 +854,15 @@ class MobileGatewayMixin:
                 expires_at = _number(entry.get('expires_at'))
                 if not user_id or expires_at <= now:
                     continue
+                if explicit_allowed and user_id != explicit_allowed:
+                    continue
                 if allowed_uid and user_id != allowed_uid:
                     continue
                 if by_user_count.get(user_id, 0) >= MOBILE_MAX_SESSIONS_PER_USER:
                     continue
-                session = {
+                session: dict[str, Any] = {
                     'user_id': user_id,
+                    'device_id': _clean_device_id(entry.get('device_id')) or f'sess_{token_hash[:12]}',
                     'device_name': _clean(entry.get('device_name'), 120),
                     'created_at': _number(entry.get('created_at'), now),
                     'last_seen_at': _number(entry.get('last_seen_at'), now),
@@ -707,12 +872,67 @@ class MobileGatewayMixin:
                     'snapshot_context_key': _clean(entry.get('snapshot_context_key'), 160),
                     'snapshot_session_ref': _clean(entry.get('snapshot_session_ref'), 120),
                 }
-                if not self._mobile_snapshot_owner.session_authorized(session):
+                rt_hash = _clean(entry.get('refresh_token_hash'), 80)
+                if len(rt_hash) == 64:
+                    session['refresh_token_hash'] = rt_hash
+                auth_state = self._mobile_host_auth_state(session)
+                if auth_state == 'rejected':
                     continue
+                if auth_state == 'pending':
+                    session['pending_host_validation'] = True
+                    pending_boot_count += 1
+                else:
+                    restored_users.add(user_id)
                 self._mobile_sessions[token_hash] = session
                 by_user_count[user_id] = by_user_count.get(user_id, 0) + 1
-                restored_users.add(user_id)
                 restored_sessions += 1
+
+            rt_by_user_count: dict[str, int] = {}
+            for existing_rt in self._mobile_refresh_tokens.values():
+                if isinstance(existing_rt, dict) and existing_rt.get('user_id'):
+                    uid = _clean(existing_rt['user_id'], 120)
+                    rt_by_user_count[uid] = rt_by_user_count.get(uid, 0) + 1
+
+            for rt_hash, rt_entry in raw_refresh_tokens.items():
+                if not isinstance(rt_hash, str) or len(rt_hash) != 64 or not isinstance(rt_entry, dict):
+                    continue
+                if rt_hash in self._mobile_refresh_tokens or rt_entry.get('revoked') is True:
+                    continue
+                entry_hash = rt_entry.get('pairing_hash')
+                if isinstance(entry_hash, str) and entry_hash and not hmac.compare_digest(entry_hash, expected_hash):
+                    continue
+                user_id = _clean(rt_entry.get('user_id'), 120)
+                expires_at = _number(rt_entry.get('expires_at'))
+                if not user_id or expires_at <= now:
+                    continue
+                if explicit_allowed and user_id != explicit_allowed:
+                    continue
+                if allowed_uid and user_id != allowed_uid:
+                    continue
+                if rt_by_user_count.get(user_id, 0) >= MOBILE_MAX_REFRESH_TOKENS_PER_USER:
+                    continue
+                rt_obj: dict[str, Any] = {
+                    'user_id': user_id,
+                    'device_id': _clean_device_id(rt_entry.get('device_id')) or f'rt_{rt_hash[:12]}',
+                    'device_name': _clean(rt_entry.get('device_name'), 120),
+                    'created_at': _number(rt_entry.get('created_at'), now),
+                    'last_used_at': _number(rt_entry.get('last_used_at'), now),
+                    'expires_at': expires_at,
+                    'pairing_hash': expected_hash,
+                    'revoked': False,
+                    'snapshot_subject_ref': _clean(rt_entry.get('snapshot_subject_ref'), 160),
+                    'snapshot_context_key': _clean(rt_entry.get('snapshot_context_key'), 160),
+                }
+                if rt_obj['snapshot_subject_ref']:
+                    rt_auth = self._mobile_host_auth_state(rt_obj)
+                    if rt_auth == 'rejected':
+                        continue
+                    if rt_auth == 'pending':
+                        rt_obj['pending_host_validation'] = True
+                        pending_boot_count += 1
+                self._mobile_refresh_tokens[rt_hash] = rt_obj
+                rt_by_user_count[user_id] = rt_by_user_count.get(user_id, 0) + 1
+                restored_refresh_tokens += 1
 
             for user_id in restored_users:
                 restore_fn = getattr(self._mobile_snapshot_owner, 'restore_sessions', None)
@@ -723,6 +943,8 @@ class MobileGatewayMixin:
             for raw_uid, entry in raw_locations.items():
                 user_id = _clean(raw_uid, 120)
                 if not user_id or user_id in self._mobile_locations or not isinstance(entry, dict):
+                    continue
+                if explicit_allowed and user_id != explicit_allowed:
                     continue
                 if allowed_uid and user_id != allowed_uid:
                     continue
@@ -763,15 +985,21 @@ class MobileGatewayMixin:
                 }
                 if isinstance(entry.get('amap'), dict):
                     loc_item['amap'] = dict(entry['amap'])
-                self._mobile_snapshot_owner.stamp(user_id, 'location', loc_item, session=origin_session)
-                self._mobile_locations[user_id] = loc_item
+                if origin_session.get('pending_host_validation'):
+                    self._mobile_pending_locations[user_id] = loc_item
+                else:
+                    self._mobile_snapshot_owner.stamp(user_id, 'location', loc_item, session=origin_session)
+                    self._mobile_locations[user_id] = loc_item
                 restored_locations += 1
 
-        if restored_sessions or restored_locations:
+        if restored_sessions or restored_refresh_tokens or restored_locations:
             logger.info(
-                '[RealityCompanion] 移动端网关已恢复重启前有效会话 sessions=%d locations=%d',
+                '[RealityCompanion] 移动端网关已恢复重启前有效会话 sessions=%d refresh_tokens=%d locations=%d pending_boot=%d from_bak=%s',
                 restored_sessions,
+                restored_refresh_tokens,
                 restored_locations,
+                pending_boot_count,
+                loaded_from_bak,
             )
         return (restored_sessions, restored_locations)
 
@@ -785,6 +1013,19 @@ class MobileGatewayMixin:
                 if isinstance(removed, dict) and removed.get('user_id'):
                     self._mobile_snapshot_owner.session_changed(removed['user_id'])
                 persisted_dirty = True
+            expired_refresh = [
+                key for key, item in getattr(self, '_mobile_refresh_tokens', {}).items()
+                if not isinstance(item, dict) or item.get('revoked') is True or _number(item.get('expires_at')) <= now
+            ]
+            for key in expired_refresh:
+                self._mobile_refresh_tokens.pop(key, None)
+                persisted_dirty = True
+            expired_qr = [
+                key for key, item in getattr(self, '_mobile_qr_codes', {}).items()
+                if not isinstance(item, dict) or now - _number(item.get('expires_at')) > 300
+            ]
+            for key in expired_qr:
+                self._mobile_qr_codes.pop(key, None)
             stale_locations = [user_id for user_id, item in self._mobile_locations.items() if not isinstance(item, dict) or now - _number(item.get('received_at') or item.get('captured_at')) > self._mobile_location_ttl()]
             for user_id in stale_locations:
                 self._mobile_locations.pop(user_id, None)
@@ -808,31 +1049,43 @@ class MobileGatewayMixin:
         if persisted_dirty:
             self._mobile_save_persisted_state()
 
-    def _mobile_authorize(self, *, allow_pairing: bool=False) -> dict[str, Any] | None:
+    def _mobile_authorize(self, *, allow_pairing: bool=False, token: str | None=None) -> dict[str, Any] | None:
         if self._mobile_runtime_stopped or not self._mobile_enabled():
             return None
-        token = self._mobile_token_from_request()
+        if token is None:
+            token = self._mobile_token_from_request()
         if not token:
             return None
         if allow_pairing:
             configured = self._mobile_pairing_token()
             if configured and hmac.compare_digest(token, configured):
                 return {'user_id': self._mobile_allowed_user_id(), 'pairing': True}
+        self._mobile_reconcile_pending_state()
         self._mobile_cleanup_sessions()
         current_pairing_hash = self._mobile_pairing_scope_hash()
+        evicted = False
+        result: dict[str, Any] | None = None
         with self._mobile_state_lock:
             session = self._mobile_sessions.get(self._mobile_token_key(token))
             if not isinstance(session, dict):
                 return None
-            if (not self._mobile_session_matches_pairing(session, current_pairing_hash)
-                    or not self._mobile_snapshot_owner.session_authorized(session)):
+            if not self._mobile_session_matches_pairing(session, current_pairing_hash):
                 self._mobile_sessions.pop(self._mobile_token_key(token), None)
                 self._mobile_snapshot_owner.session_changed(_clean(session.get('user_id'), 120))
                 evicted = True
             else:
-                evicted = False
-                session['last_seen_at'] = time.time()
-                result = dict(session)
+                auth_state = self._mobile_host_auth_state(session)
+                if auth_state == 'rejected':
+                    self._mobile_sessions.pop(self._mobile_token_key(token), None)
+                    self._mobile_snapshot_owner.session_changed(_clean(session.get('user_id'), 120))
+                    evicted = True
+                elif auth_state == 'pending':
+                    session['pending_host_validation'] = True
+                    return None
+                else:
+                    session['pending_host_validation'] = False
+                    session['last_seen_at'] = time.time()
+                    result = dict(session)
         if evicted:
             self._mobile_save_persisted_state()
             return None
@@ -842,23 +1095,29 @@ class MobileGatewayMixin:
         """Attest an active paired session to the local V2 host without returning its token."""
         if type(token) is not str or not token or self._mobile_runtime_stopped or (not self._mobile_enabled()):
             return ''
+        self._mobile_reconcile_pending_state()
         self._mobile_cleanup_sessions()
         key = self._mobile_token_key(token)
         current_pairing_hash = self._mobile_pairing_scope_hash()
         evicted = False
+        user_id = ''
         with self._mobile_state_lock:
             session = self._mobile_sessions.get(key)
-            if (not isinstance(session, dict)
-                    or not self._mobile_session_matches_pairing(session, current_pairing_hash)
-                    or not self._mobile_snapshot_owner.session_authorized(session)):
+            if not isinstance(session, dict) or not self._mobile_session_matches_pairing(session, current_pairing_hash):
                 if isinstance(session, dict):
                     self._mobile_sessions.pop(key, None)
                     self._mobile_snapshot_owner.session_changed(_clean(session.get('user_id'), 120))
                     evicted = True
-                user_id = ''
             else:
-                session['last_seen_at'] = time.time()
-                user_id = _clean(session.get('user_id'), 120)
+                auth_state = self._mobile_host_auth_state(session)
+                if auth_state == 'rejected':
+                    self._mobile_sessions.pop(key, None)
+                    self._mobile_snapshot_owner.session_changed(_clean(session.get('user_id'), 120))
+                    evicted = True
+                elif auth_state == 'authorized':
+                    session['pending_host_validation'] = False
+                    session['last_seen_at'] = time.time()
+                    user_id = _clean(session.get('user_id'), 120)
         if evicted:
             self._mobile_save_persisted_state()
         return user_id
@@ -1124,22 +1383,7 @@ class MobileGatewayMixin:
                 'last_report_at': _number(item.get('last_seen_at'))}
 
     def _mobile_connection_status(self, user_id: str) -> dict[str, Any]:
-        self._mobile_cleanup_sessions()
-        now = time.time()
-        with self._mobile_state_lock:
-            sessions = [dict(item) for item in self._mobile_sessions.values()
-                        if item.get('user_id') == user_id and self._mobile_snapshot_owner.session_authorized(item)]
-        devices = []
-        for session in sessions:
-            last_seen = _number(session.get('last_seen_at'))
-            age = max(0, int(now - last_seen)) if last_seen else None
-            devices.append({'device_name': _clean(session.get('device_name'), 100),
-                            'paired_at': _number(session.get('created_at')),
-                            'last_seen_at': last_seen or None, 'age_seconds': age,
-                            'online': age is not None and age <= 90,
-                            'reports': {kind: {'accepted_at': received_at,
-                                               'age_seconds': max(0, int(now - received_at))}
-                                        for kind, received_at in session.get('report_receipts', {}).items()}})
+        devices = self._mobile_list_devices_for_user(user_id)
         return {'owner': 'astrbot_plugin_private_companion', 'execution_path': 'v2_native',
                 'active_sessions': len(devices), 'devices': devices}
 
@@ -1322,7 +1566,51 @@ class MobileGatewayMixin:
                            'execution': 'v2_native', 'ready': room_ready,
                            'modes': [item for item in modes if isinstance(item, str)],
                            'reason': status.get('reason'), 'blockers': room_blockers, 'capabilities': together_capabilities}
-        return {'ok': True, 'data': {'api_version': MOBILE_API_VERSION, 'paired': not bool(auth.get('pairing')), 'user_id': user_id, 'connections': self._mobile_connection_status(user_id), 'reality': self._mobile_reality_status(), 'location': self._mobile_location_snapshot(user_id), 'device': self._mobile_device_snapshot(user_id), 'activity': self._mobile_activity_snapshot(user_id), 'telemetry': self._mobile_telemetry_snapshot(user_id), 'screen': self._mobile_screen_status(user_id), 'together': together_status, 'games': game_status, 'capabilities': {'room': room_ready, 'call': room_ready and 'call' in modes, 'watch': room_ready and 'watch' in modes, 'novel': together_capabilities['novel']['available'], 'work': together_capabilities['work']['available'], 'invite': together_capabilities['invite']['available'], 'join': together_capabilities['join']['available'], 'location': True, 'telemetry': self._mobile_telemetry_enabled(), 'activity': self._mobile_activity_enabled(), 'screen_upload': self._mobile_screen_upload_enabled(), 'games': bool(game_status.get('ready'))}}}
+        endpoint_info = self._mobile_gateway_endpoint_suggestions()
+        return {
+            'ok': True,
+            'data': {
+                'api_version': MOBILE_API_VERSION,
+                'min_supported_api_version': MOBILE_MIN_SUPPORTED_API_VERSION,
+                'paired': not bool(auth.get('pairing')),
+                'user_id': user_id,
+                'connections': self._mobile_connection_status(user_id),
+                'reality': self._mobile_reality_status(),
+                'location': self._mobile_location_snapshot(user_id),
+                'device': self._mobile_device_snapshot(user_id),
+                'activity': self._mobile_activity_snapshot(user_id),
+                'telemetry': self._mobile_telemetry_snapshot(user_id),
+                'screen': self._mobile_screen_status(user_id),
+                'together': together_status,
+                'games': game_status,
+                'map': {'available': False},
+                'suggested_urls': endpoint_info['suggested_urls'],
+                'default_url': endpoint_info['default_url'],
+                'gateway_port': endpoint_info['gateway_port'],
+                'gateway_bind_host': endpoint_info['gateway_bind_host'],
+                'bind_host_is_loopback': endpoint_info['bind_host_is_loopback'],
+                'capabilities': {
+                    'room': room_ready,
+                    'call': room_ready and 'call' in modes,
+                    'watch': room_ready and 'watch' in modes,
+                    'novel': together_capabilities['novel']['available'],
+                    'work': together_capabilities['work']['available'],
+                    'invite': together_capabilities['invite']['available'],
+                    'join': together_capabilities['join']['available'],
+                    'location': True,
+                    'telemetry': self._mobile_telemetry_enabled(),
+                    'activity': self._mobile_activity_enabled(),
+                    'screen_upload': self._mobile_screen_upload_enabled(),
+                    'games': bool(game_status.get('ready')),
+                    'map': False,
+                    'presence': True,
+                    'refresh_token': True,
+                    'qr_pairing': True,
+                    'qr_redeem': True,
+                    'events_ws': True,
+                },
+            },
+        }
 
     @staticmethod
     def _mobile_together_blocker(status: dict[str, Any]) -> str:
@@ -1344,9 +1632,27 @@ class MobileGatewayMixin:
 
     async def mobile_health(self) -> tuple[dict[str, Any], int]:
         """Return a deliberately small liveness response without credentials."""
-        return ({'ok': True, 'data': {'service': 'reality_companion_mobile', 'api_version': MOBILE_API_VERSION, 'pairing_required': True,
-                                    'owner': 'astrbot_plugin_private_companion', 'execution_path': 'v2_native',
-                                    'gateway_version': PRODUCT_VERSION}}, 200)
+        return ({
+            'ok': True,
+            'data': {
+                'service': 'reality_companion_mobile',
+                'api_version': MOBILE_API_VERSION,
+                'min_supported_api_version': MOBILE_MIN_SUPPORTED_API_VERSION,
+                'pairing_required': True,
+                'owner': 'astrbot_plugin_private_companion',
+                'execution_path': 'v2_native',
+                'gateway_version': PRODUCT_VERSION,
+                'features': {
+                    'presence': True,
+                    'refresh_token': True,
+                    'qr_pairing': True,
+                    'qr_redeem': True,
+                    'device_management': True,
+                    'events_ws': True,
+                    'map_proxy': False,
+                },
+            },
+        }, 200)
 
     async def mobile_snapshot(self) -> tuple[dict[str, Any], int]:
         if not self._mobile_authorize():
@@ -1396,18 +1702,25 @@ class MobileGatewayMixin:
                 or host_context.get('schema') != 'companion.reality-mobile-context.v1'
                 or host_context.get('user_id') != user_id):
             return self._mobile_json_error('该用户没有可验证的 V2 私聊身份', 403)
-        session_token = secrets.token_urlsafe(32)
         now = time.time()
-        session = {'user_id': user_id, 'device_name': _clean(payload.get('device_name'), 100) or '陪伴终端 Android', 'created_at': now, 'last_seen_at': now, 'expires_at': now + self._mobile_session_ttl()}
-        self._mobile_store_session(session_token, session)
+        creds = self._mobile_issue_device_credentials(
+            user_id,
+            device_name=_clean(payload.get('device_name'), 100) or '陪伴终端 Android',
+            device_id=_clean_device_id(payload.get('device_id')),
+            now=now,
+        )
         self._mobile_pair_rate_limited(succeeded=True)
         # Return the session immediately; the Android client fetches the full
         # capability status on its next request after pairing succeeds.
         result = await self._mobile_status_response(
-            session, session_token=session_token, discover_capabilities=False)
-        result['data']['session_token'] = session_token
-        result['data']['session_expires_at'] = session['expires_at']
-        logger.info('[RealityCompanion] Android 移动端已配对: user=%s device=%s', user_id, session['device_name'])
+            creds['session'], session_token=creds['session_token'], discover_capabilities=False)
+        result['data']['session_token'] = creds['session_token']
+        result['data']['session_expires_at'] = creds['session_expires_at']
+        result['data']['refresh_token'] = creds['refresh_token']
+        result['data']['refresh_expires_at'] = creds['refresh_expires_at']
+        result['data']['device_id'] = creds['device_id']
+        result['data']['api_version'] = MOBILE_API_VERSION
+        logger.info('[RealityCompanion] Android 移动端已配对: user=%s device=%s', user_id, creds['device_name'])
         return (result, 200)
 
     async def mobile_status(self) -> tuple[dict[str, Any], int]:
@@ -2602,11 +2915,29 @@ class MobileGatewayMixin:
         auth = self._mobile_authorize()
         if not token or not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
+        payload = await self._mobile_request_payload()
+        revoke_refresh = bool(payload.get('revoke_refresh'))
+        user_id = _clean(auth.get('user_id'), 120)
+        device_id = _clean_device_id(auth.get('device_id'))
+        rt_hash = _clean(auth.get('refresh_token_hash'), 80)
         with self._mobile_state_lock:
             self._mobile_sessions.pop(self._mobile_token_key(token), None)
-            self._mobile_snapshot_owner.session_changed(_clean(auth.get('user_id'), 120))
-        self._mobile_save_persisted_state()
-        return ({'ok': True, 'data': {'closed': True}}, 200)
+            if revoke_refresh:
+                if rt_hash and rt_hash in self._mobile_refresh_tokens:
+                    self._mobile_refresh_tokens.pop(rt_hash, None)
+                    self._mobile_revoked_refresh_hashes.add(rt_hash)
+                if device_id:
+                    for key, item in list(self._mobile_refresh_tokens.items()):
+                        if (
+                            isinstance(item, dict)
+                            and _clean(item.get('user_id'), 120) == user_id
+                            and _clean_device_id(item.get('device_id')) == device_id
+                        ):
+                            self._mobile_refresh_tokens.pop(key, None)
+                            self._mobile_revoked_refresh_hashes.add(key)
+            self._mobile_snapshot_owner.session_changed(user_id)
+        self._mobile_save_persisted_state(explicit_empty=True)
+        return ({'ok': True, 'data': {'closed': True, 'refresh_revoked': revoke_refresh}}, 200)
 
     @staticmethod
     def _mobile_aiohttp_response(result: Any) -> Any:
@@ -2630,6 +2961,11 @@ class MobileGatewayMixin:
         if web is None:
             raise RuntimeError('aiohttp 不可用')
         payload: dict[str, Any] = {}
+        if getattr(aio_request, 'method', '').upper() == 'GET':
+            try:
+                payload = {str(k): str(v) for k, v in aio_request.query.items()}
+            except Exception:
+                payload = {}
         if aio_request.can_read_body:
             content_length = aio_request.content_length
             if content_length is not None and content_length > MOBILE_MAX_BODY_BYTES:
@@ -2693,10 +3029,43 @@ class MobileGatewayMixin:
             return False
         if len(self._mobile_pairing_token()) < 24:
             logger.warning('[RealityCompanion] mobile.pairing_token 较短，建议改用至少 24 位随机令牌')
+        if self._mobile_host() in {'0.0.0.0', '::', '*'}:
+            logger.warning('[RealityCompanion] 移动端网关监听在通配地址 %s；请确保仅在可信局域网或组网环境中暴露端口 %s', self._mobile_host(), self._mobile_port())
         self._mobile_load_persisted_state()
         prefix = f'/{PLUGIN_NAME}/mobile'
         app = web.Application(client_max_size=MOBILE_MAX_BODY_BYTES)
-        canonical_routes = (('GET', '/health', self.mobile_health), ('POST', '/pair', self.mobile_pair), ('GET', '/status', self.mobile_status), ('GET', '/persona', self.mobile_get_persona), ('POST', '/persona', self.mobile_set_persona), ('POST', '/room/create', self.mobile_create_room), ('POST', '/room/invite', self.mobile_invite_room), ('POST', '/room/join', self.mobile_join_room), ('POST', '/game/room/create', self.mobile_create_game_room), ('POST', '/game/room/{room_id}/rematch', self.mobile_rematch_game_room), ('POST', '/room/prepare', self.mobile_prepare_rooms), ('POST', '/location', self.mobile_location), ('POST', '/location/heartbeat', self.mobile_location_heartbeat), ('POST', '/location/revoke', self.mobile_revoke_location), ('POST', '/device/status', self.mobile_device_status), ('POST', '/device/activity', self.mobile_device_activity), ('POST', '/telemetry', self.mobile_telemetry), ('POST', '/screen/heartbeat', self.mobile_screen_heartbeat), ('POST', '/session/close', self.mobile_close_session))
+        canonical_routes = (
+            ('GET', '/health', self.mobile_health),
+            ('POST', '/pair', self.mobile_pair),
+            ('POST', '/auth/pair', self.mobile_auth_pair),
+            ('POST', '/auth/refresh', self.mobile_auth_refresh),
+            ('GET', '/auth/devices', self.mobile_auth_devices),
+            ('POST', '/auth/revoke', self.mobile_auth_revoke),
+            ('POST', '/auth/qr-code', self.mobile_auth_qr_code),
+            ('POST', '/auth/qr-issue', self.mobile_auth_qr_code),
+            ('POST', '/auth/qr-init', self.mobile_auth_qr_code),
+            ('GET', '/auth/qr-status', self.mobile_auth_qr_status),
+            ('POST', '/auth/qr-redeem', self.mobile_auth_qr_redeem),
+            ('POST', '/auth/qr-claim', self.mobile_auth_qr_redeem),
+            ('GET', '/companion/presence', self.mobile_companion_presence),
+            ('GET', '/status', self.mobile_status),
+            ('GET', '/persona', self.mobile_get_persona),
+            ('POST', '/persona', self.mobile_set_persona),
+            ('POST', '/room/create', self.mobile_create_room),
+            ('POST', '/room/invite', self.mobile_invite_room),
+            ('POST', '/room/join', self.mobile_join_room),
+            ('POST', '/game/room/create', self.mobile_create_game_room),
+            ('POST', '/game/room/{room_id}/rematch', self.mobile_rematch_game_room),
+            ('POST', '/room/prepare', self.mobile_prepare_rooms),
+            ('POST', '/location', self.mobile_location),
+            ('POST', '/location/heartbeat', self.mobile_location_heartbeat),
+            ('POST', '/location/revoke', self.mobile_revoke_location),
+            ('POST', '/device/status', self.mobile_device_status),
+            ('POST', '/device/activity', self.mobile_device_activity),
+            ('POST', '/telemetry', self.mobile_telemetry),
+            ('POST', '/screen/heartbeat', self.mobile_screen_heartbeat),
+            ('POST', '/session/close', self.mobile_close_session),
+        )
         legacy_prefixes = (prefix, '/astrbot_plugin_reality_companion/mobile')
         routes = canonical_routes + tuple(
             (method, f'{route_prefix}{path}', handler)
@@ -2705,6 +3074,12 @@ class MobileGatewayMixin:
         )
         for method, path, handler in routes:
             app.router.add_route(method, path, functools.partial(self._mobile_aiohttp_dispatch, handler=handler))
+        for path in ('/auth/devices/{device_id}', *(f'{route_prefix}/auth/devices/{{device_id}}' for route_prefix in legacy_prefixes)):
+            app.router.add_route('DELETE', path, self._mobile_aiohttp_delete_device)
+        for path in ('/auth/devices/{device_id}/revoke', *(f'{route_prefix}/auth/devices/{{device_id}}/revoke' for route_prefix in legacy_prefixes)):
+            app.router.add_route('POST', path, self._mobile_aiohttp_delete_device)
+        for path in ('/events/ws', *(f'{route_prefix}/events/ws' for route_prefix in legacy_prefixes)):
+            app.router.add_route('GET', path, self._mobile_events_ws_handler)
         for path in ('/snapshot', *(f'{route_prefix}/snapshot' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, functools.partial(self._mobile_aiohttp_dispatch, handler=self.mobile_snapshot))
         if self._mobile_proxy_rooms_enabled() and aiohttp is not None:
@@ -2794,6 +3169,7 @@ class MobileGatewayMixin:
                 self._mobile_location_notify_tasks.clear()
                 self._mobile_location_enrich_tasks.clear()
                 self._mobile_amap_inflight.clear()
+                await self._mobile_v2_stop_cleanup()
 
     def _register_mobile_api(self) -> None:
         register_api = getattr(self.context, 'register_web_api', None)
@@ -2809,6 +3185,19 @@ class MobileGatewayMixin:
             return wrapped
         prefixes = (f'/{PLUGIN_NAME}/mobile', '/astrbot_plugin_reality_companion/mobile')
         endpoints = (('/pair', self.mobile_pair, ['POST'], 'Reality Companion mobile pair'),
+                     ('/auth/pair', self.mobile_auth_pair, ['POST'], 'Reality Companion mobile pair alias'),
+                     ('/auth/refresh', self.mobile_auth_refresh, ['POST'], 'Reality Companion mobile refresh session'),
+                     ('/auth/devices', self.mobile_auth_devices, ['GET'], 'Reality Companion mobile paired devices'),
+                     ('/auth/revoke', self.mobile_auth_revoke, ['POST'], 'Reality Companion revoke mobile device'),
+                     ('/auth/devices/<device_id>', self.mobile_auth_delete_device, ['DELETE'], 'Reality Companion delete mobile device'),
+                     ('/auth/devices/<device_id>/revoke', self.mobile_auth_delete_device, ['POST'], 'Reality Companion revoke mobile device by id'),
+                     ('/auth/qr-code', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code'),
+                     ('/auth/qr-issue', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code alias'),
+                     ('/auth/qr-init', self.mobile_auth_qr_code, ['POST'], 'Reality Companion issue QR pairing code init alias'),
+                     ('/auth/qr-status', self.mobile_auth_qr_status, ['GET'], 'Reality Companion inspect QR pairing code status'),
+                     ('/auth/qr-redeem', self.mobile_auth_qr_redeem, ['POST'], 'Reality Companion redeem QR pairing code'),
+                     ('/auth/qr-claim', self.mobile_auth_qr_redeem, ['POST'], 'Reality Companion claim QR pairing code alias'),
+                     ('/companion/presence', self.mobile_companion_presence, ['GET'], 'Reality Companion live presence'),
                      ('/status', self.mobile_status, ['GET'], 'Reality Companion mobile status'),
                      ('/snapshot', self.mobile_snapshot, ['GET'], 'Read the paired user snapshot through V2 native authorization'),
                      ('/room/create', self.mobile_create_room, ['POST'], 'Reality Companion mobile room'),

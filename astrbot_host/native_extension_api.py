@@ -117,7 +117,7 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                     'scan_camera', 'test_camera', 'consent_camera', 'update_camera_policy', 'update_audio_policy',
                     'scan_audio', 'select_audio', 'test_audio', 'request_audio_consent',
                     'revoke_audio_consent', 'save', 'disable', 'stop_session', 'test',
-                    'cancel_reminder', 'mobile_pairing_token'}
+                    'cancel_reminder', 'mobile_pairing_token', 'mobile_qr_code', 'mobile_revoke_device'}
                 if data['action'] not in allowed or 'action' in data['payload']:
                     raise ValueError('unsupported native reality action')
                 current()
@@ -130,7 +130,10 @@ class NativeExtensionWebAPI(PerceptionWebAPI):
                     code = page_result.get('code') if isinstance(page_result, dict) else None
                     if code not in codes:
                         code = 'native_reality_action_failed'
-                    raise TaskError(code, '操作未完成，请检查现实设备配置与当前授权')
+                    detail_msg = ''
+                    if data['action'] in {'mobile_qr_code', 'mobile_revoke_device'} and isinstance(page_result, dict):
+                        detail_msg = str(page_result.get('message') or '').strip()[:160]
+                    raise TaskError(code, detail_msg or '操作未完成，请检查现实设备配置与当前授权')
                 result = page_result.get('result', {})
                 camera_preview = None
                 if data['action'] == 'test_camera':
