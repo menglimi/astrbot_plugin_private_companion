@@ -1360,6 +1360,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 application, context, perception_settings(), at)
         except Exception:
             static_contract_features = None
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     if "reply_life" in prompt_overrides and not is_group_scope:
         static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
     if "reply_time_style" in prompt_overrides:

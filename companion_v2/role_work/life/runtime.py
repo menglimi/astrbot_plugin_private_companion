@@ -162,7 +162,7 @@ class RoleLifeRuntime:
             self._wake_retry_attempts.pop(key, None)
             self._wake_retry_after.pop(key, None)
             return
-        now_fn = getattr(self.app, "now", None)
+        now_fn = getattr(getattr(self, "app", None), "now", None)
         if callable(now_fn):
             try:
                 now = now_fn()
