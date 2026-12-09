@@ -36,8 +36,10 @@ import logging
 import re
 import threading
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.foreground import PromptRequest
+from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
 
 
@@ -49,6 +51,7 @@ DEFAULT_CACHE_SHARING_HISTORY_TURNS = 8
 MAX_CACHE_SHARING_HISTORY_TURNS = 24
 MAX_MULTI_TURN_CHARS = 4200
 DEDUP_TIME_WINDOW_SECONDS = 180.0
+UNANSWERED_TIMELINE_GAP_SECONDS = 900.0
 PROACTIVE_SESSION_START_ANCHOR = "【会话开始 · 以下为此前已送达的主动消息】"
 
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息\s*·\s*[^】]+】\s*")
@@ -894,12 +897,45 @@ def normalize_multi_turn_messages(turns: Any) -> tuple[tuple[str, str], ...]:
     return tuple((role, text) for role, text in normalized)
 
 
+def _parse_iso_preserving_tz(raw: str | None) -> tuple[datetime | None, Any]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None, None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None, None
+    return parsed.astimezone(timezone.utc), parsed.tzinfo
+
+
+def _format_unanswered_gap_marker(
+    prev_dt: datetime,
+    curr_dt: datetime,
+    *,
+    local_zone: Any = None,
+    fallback_tz: Any = None,
+) -> str:
+    zone = local_zone or fallback_tz or timezone.utc
+    prev_local = prev_dt.astimezone(zone)
+    curr_local = curr_dt.astimezone(zone)
+    if curr_local.date() != prev_local.date():
+        clock_label = curr_local.strftime("%m-%d %H:%M")
+    else:
+        clock_label = curr_local.strftime("%H:%M")
+    return f"（静默至 {clock_label}，期间未收到对方新消息）"
+
+
 def extract_multi_turn_history(
     dialogue: Any = (),
     history: Any = (),
     *,
     max_turns: int = DEFAULT_CACHE_SHARING_HISTORY_TURNS,
     max_chars: int = MAX_MULTI_TURN_CHARS,
+    timezone_name: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
     """Flatten, deduplicate, and strictly alternate chronological ``user``/``assistant`` turns.
 
@@ -907,6 +943,10 @@ def extract_multi_turn_history(
     - Deduplicates identical or eager-appended proactive messages across both
       sources (stripping ``【已送达主动消息 · ...】`` prefixes and matching
       within a bounded timestamp window or untimestamped overlap).
+    - Splits consecutive unanswered ``assistant`` sends separated by >= 15 minutes
+      with an immutable wall-clock ``user``-slot silence transition marker so
+      multi-hour proactive messages never glue into one undated bubble while
+      keeping earlier prefix bytes 100% KV-cache invariant.
     - Guarantees strict ``user`` / ``assistant`` alternation with zero adjacent
       same-role messages.
     """
@@ -914,8 +954,15 @@ def extract_multi_turn_history(
     if limit <= 0:
         return ()
 
-    # Tuple layout: (parsed_dt, raw_ts, source_priority, seq, role, clean_text, norm_text)
-    raw_events: list[tuple[datetime | None, str, int, int, str, str, str]] = []
+    local_zone = None
+    if isinstance(timezone_name, str) and timezone_name.strip():
+        try:
+            local_zone = ZoneInfo(timezone_name.strip())
+        except Exception:
+            local_zone = None
+
+    # Tuple layout: (parsed_dt_utc, orig_tz, raw_ts, source_priority, seq, role, clean_text, norm_text)
+    raw_events: list[tuple[datetime | None, Any, str, int, int, str, str, str]] = []
     seq = 0
 
     for item in dialogue or ():
@@ -936,7 +983,8 @@ def extract_multi_turn_history(
             if not clean_text or not norm_text:
                 continue
             raw_ts = str(msg.get("received_at") or msg.get("delivered_at") or item.get("delivered_at") or "")
-            raw_events.append((_parse_iso_utc(raw_ts), raw_ts, 0, seq, role, clean_text, norm_text))
+            parsed_utc, orig_tz = _parse_iso_preserving_tz(raw_ts)
+            raw_events.append((parsed_utc, orig_tz, raw_ts, 0, seq, role, clean_text, norm_text))
             seq += 1
 
     for item in history or ():
@@ -954,30 +1002,30 @@ def extract_multi_turn_history(
             if not clean_text or not norm_text:
                 continue
             raw_ts = str(msg.get("delivered_at") or item.get("delivered_at") or "")
-            raw_events.append((_parse_iso_utc(raw_ts), raw_ts, 1, seq, "assistant", clean_text, norm_text))
+            parsed_utc, orig_tz = _parse_iso_preserving_tz(raw_ts)
+            raw_events.append((parsed_utc, orig_tz, raw_ts, 1, seq, "assistant", clean_text, norm_text))
             seq += 1
 
     if not raw_events:
         return ()
 
-    if any(ev[0] is not None or ev[1] for ev in raw_events):
+    if any(ev[0] is not None or ev[2] for ev in raw_events):
         epoch_max = datetime.max.replace(tzinfo=timezone.utc)
         raw_events.sort(
             key=lambda ev: (
-                0 if ev[0] is not None else (1 if ev[1] else 2),
+                0 if ev[0] is not None else (1 if ev[2] else 2),
                 ev[0] if ev[0] is not None else epoch_max,
-                ev[1],
                 ev[2],
                 ev[3],
+                ev[4],
             )
         )
 
     # Deduplicate overlapping records (especially proactive messages eager-appended into dialogue).
-    deduped: list[tuple[datetime | None, str, str, str]] = []
-    for dt, _raw_ts, _priority, _idx, role, clean_text, norm_text in raw_events:
+    deduped: list[tuple[datetime | None, Any, str, str, str]] = []
+    for dt, orig_tz, _raw_ts, _priority, _idx, role, clean_text, norm_text in raw_events:
         is_dup = False
-        # Check recent kept entries for overlap.
-        for prev_dt, prev_role, _prev_text, prev_norm in reversed(deduped[-16:]):
+        for prev_dt, _prev_tz, prev_role, _prev_text, prev_norm in reversed(deduped[-16:]):
             if prev_role != role or prev_norm != norm_text:
                 continue
             if dt is not None and prev_dt is not None:
@@ -988,32 +1036,74 @@ def extract_multi_turn_history(
                 # Missing timestamp on either side: treat identical recent same-role text as duplicate.
                 is_dup = True
                 break
-        if not is_dup and deduped and deduped[-1][1] == role and deduped[-1][3] == norm_text:
+        if not is_dup and deduped and deduped[-1][2] == role and deduped[-1][4] == norm_text:
             is_dup = True
         if not is_dup:
-            deduped.append((dt, role, clean_text, norm_text))
+            deduped.append((dt, orig_tz, role, clean_text, norm_text))
 
-    # Enforce strict user / assistant alternation before slicing tail budget.
-    alternating = normalize_multi_turn_messages([(role, text) for _dt, role, text, _norm in deduped])
-    if not alternating:
+    # Build alternating turns while splitting multi-hour (>= 15 min) unanswered assistant runs.
+    # Entry layout: [role, text, last_dt, is_synthetic_gap]
+    staged_turns: list[list[Any]] = []
+    for dt, orig_tz, role, clean_text, _norm in deduped:
+        if not staged_turns:
+            staged_turns.append([role, clean_text, dt, False])
+            continue
+        prev_role, prev_text, prev_dt, _prev_syn = staged_turns[-1]
+        if prev_role == role:
+            if (
+                role == "assistant"
+                and dt is not None
+                and prev_dt is not None
+                and (dt - prev_dt).total_seconds() >= UNANSWERED_TIMELINE_GAP_SECONDS
+            ):
+                gap_marker = _format_unanswered_gap_marker(
+                    prev_dt,
+                    dt,
+                    local_zone=local_zone,
+                    fallback_tz=orig_tz,
+                )
+                staged_turns.append(["user", gap_marker, dt, True])
+                staged_turns.append(["assistant", clean_text, dt, False])
+                continue
+            existing_norm = _normalize_dedup_text(prev_text)
+            incoming_norm = _normalize_dedup_text(clean_text)
+            if not incoming_norm or incoming_norm == existing_norm:
+                if dt is not None:
+                    staged_turns[-1][2] = dt
+                continue
+            existing_lines = {_normalize_dedup_text(line) for line in prev_text.splitlines()}
+            if incoming_norm in existing_lines:
+                if dt is not None:
+                    staged_turns[-1][2] = dt
+                continue
+            staged_turns[-1][1] = prev_text + "\n" + clean_text
+            if dt is not None:
+                staged_turns[-1][2] = dt
+        else:
+            staged_turns.append([role, clean_text, dt, False])
+
+    if not staged_turns:
         return ()
 
     # Keep the most recent contiguous turns within turn and character budgets.
-    # Taking a contiguous suffix preserves strict role alternation by construction.
-    selected: list[tuple[str, str]] = []
+    # Synthetic silence markers do not consume the real dialogue turn budget.
+    selected: list[tuple[str, str, bool]] = []
+    real_turns_selected = 0
     remaining = max(200, int(max_chars))
-    for role, text in reversed(alternating):
-        if len(selected) >= limit:
+    for role, text, _dt, is_synthetic in reversed(staged_turns):
+        if not is_synthetic and real_turns_selected >= limit:
             break
         snippet = text if len(text) <= remaining else text[:remaining].rstrip() + "…"
         if not snippet:
             break
-        selected.append((role, snippet))
+        selected.append((role, snippet, bool(is_synthetic)))
+        if not is_synthetic:
+            real_turns_selected += 1
         remaining -= len(snippet)
         if remaining <= 40:
             break
     selected.reverse()
-    return tuple(selected)
+    return normalize_multi_turn_messages([(role, text) for role, text, _syn in selected])
 
 
 def apply_cache_sharing(
@@ -1025,29 +1115,37 @@ def apply_cache_sharing(
     """Attach a sanitized shared prefix and normalized history onto a full proactive ``PromptRequest``.
 
     When ``multi_turn_history`` is non-empty, strips duplicate ``recent_private_dialogue``
-    materials from ``request.context.materials`` so the same private conversation turns
-    are not injected twice while preserving 100% of non-dialogue materials (weather,
-    memory, calendar, cadence, evidence, dedup candidates, images, voice, poke).
+    and ``confirmed_background_message`` materials already represented in the multi-turn
+    wire history, and prunes ``DIALOGUE_INSTRUCTION`` from ``user_instruction`` so the
+    model is not given 450 chars of field docs for a stripped JSON material.
     """
     clean_prefix = sanitize_foreground_prefix(shared_system_prefix)
     if not clean_prefix:
         return request
     normalized_turns = normalize_multi_turn_messages(multi_turn_history)
     updated_context = request.context
+    updated_user_instruction = request.user_instruction
     if normalized_turns and updated_context is not None and updated_context.materials:
         deduped_materials = tuple(
             material
             for material in updated_context.materials
             if not (
-                material.owner == "conversation.private_history"
-                and material.purpose == "recent_private_dialogue"
+                (material.owner == "conversation.private_history" and material.purpose == "recent_private_dialogue")
+                or (material.owner == "delivery.history" and material.purpose == "confirmed_background_message")
             )
         )
         if len(deduped_materials) != len(updated_context.materials):
             updated_context = replace(updated_context, materials=deduped_materials)
+        if DIALOGUE_INSTRUCTION and DIALOGUE_INSTRUCTION in (updated_user_instruction or ""):
+            pruned_lines = [
+                part for part in (updated_user_instruction or "").replace(DIALOGUE_INSTRUCTION, "").splitlines()
+                if part.strip()
+            ]
+            updated_user_instruction = "\n".join(pruned_lines)
     return replace(
         request,
         context=updated_context,
+        user_instruction=updated_user_instruction,
         shared_system_prefix=clean_prefix,
         multi_turn_history=normalized_turns,
     )

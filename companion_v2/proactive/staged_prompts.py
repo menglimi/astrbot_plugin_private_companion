@@ -201,6 +201,11 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         preferences.values, job.intent.purpose,
     )
     _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
+    effective_voice_available = (
+        voice_available
+        and not official_alert
+        and (job.administrator_test or job.intent.purpose not in ("news", "environment", "screen"))
+    )
     variable_instruction = "\n".join(part for part in (
         role_expression_suffix,
         write_guidance,
@@ -215,10 +220,10 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         ALERT_SCOPE_INSTRUCTION if official_alert else "",
         WRITE_REACTION_INSTRUCTION if reactions_available else "",
         overrides.get("contact_image", GENERATED_IMAGE_INSTRUCTION) if generated_images_available else "",
-        ("声音更适合这句话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
-         "不补充新问题或事实；正文始终完整保留。语音使用" +
+        ("声音更适合这句轻唤或亲近短话时可增加 voice_intent:true（可附 voice_worthy:true/false）；中文直接朗读 text，只有外语配音才增加 voice_text，"
+         "不补充新问题或事实；语音使用" +
          {"zh": "中文", "ja": "日语", "en": "英语"}.get(getattr(job.voice_policy, "language", "zh"), "中文") +
-         "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if voice_available else "",
+         "，参考长度约 " + str(preferences.values["voice_action_max_chars"]) + " 字。") if effective_voice_available else "",
         WRITE_POKE_INSTRUCTION if poke_available else "",
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
         CADENCE_INSTRUCTION if has_cadence else "",

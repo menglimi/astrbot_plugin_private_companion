@@ -108,25 +108,35 @@ class Tier1CadenceTelemetryTests(unittest.TestCase):
         self.assertEqual(telemetry.directives, ())
         self.assertEqual(telemetry.allowed_postures, ("drop_fragment", "share_thought", "light_question"))
 
-    def test_recent_question_ending_forbids_question_mark_and_light_question_posture(self):
-        history = (
+    def test_recent_question_ending_allows_single_question_and_bans_consecutive_or_excessive_questions(self):
+        single_question = (
             {"owner": GROUP, "delivered_at": "2026-10-01T08:00:00+00:00", "text": "窗外云很好看。"},
             {"owner": GROUP, "delivered_at": "2026-10-01T10:00:00+00:00", "text": "今天午饭想吃什么？~"},
         )
-        telemetry = analyze_recent_cadence(history)
+        single_telemetry = analyze_recent_cadence(single_question)
         self.assertTrue(ends_with_question("今天午饭想吃什么？~"))
         self.assertTrue(ends_with_question("are you free?"))
+        self.assertTrue(single_telemetry.last_ended_with_question)
+        self.assertFalse(single_telemetry.forbid_question_ending)
+        self.assertEqual(single_telemetry.recent_question_ending_count, 1)
+        self.assertIn("light_question", single_telemetry.allowed_postures)
+
+        # Two consecutive question endings trigger forbid_question_ending.
+        two_consecutive = (
+            {"owner": GROUP, "delivered_at": "2026-10-01T08:00:00+00:00", "text": "早饭吃了吗？"},
+            {"owner": GROUP, "delivered_at": "2026-10-01T10:00:00+00:00", "text": "今天午饭想吃什么？~"},
+        )
+        telemetry = analyze_recent_cadence(two_consecutive)
         self.assertTrue(telemetry.last_ended_with_question)
         self.assertTrue(telemetry.forbid_question_ending)
-        self.assertEqual(telemetry.recent_question_ending_count, 1)
+        self.assertEqual(telemetry.recent_question_ending_count, 2)
         self.assertNotIn("light_question", telemetry.allowed_postures)
         self.assertTrue(any("禁止以问号" in item for item in telemetry.directives))
 
-        # Two consecutive non-question sends after an older question re-allows light_question.
+        # A non-question send after a question keeps light_question open.
         relaxed = analyze_recent_cadence((
             {"owner": GROUP, "delivered_at": "2026-10-01T07:00:00+00:00", "text": "早上好呀，睡得好吗？"},
             {"owner": GROUP, "delivered_at": "2026-10-01T09:00:00+00:00", "text": "路边那棵桂花开了。"},
-            {"owner": GROUP, "delivered_at": "2026-10-01T11:00:00+00:00", "text": "咖啡续杯成功。"},
         ))
         self.assertFalse(relaxed.forbid_question_ending)
         self.assertIn("light_question", relaxed.allowed_postures)
@@ -288,6 +298,7 @@ class Tier2SemanticAssistUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_jev_enforces_tier1_bans_and_only_polishes_ai_formulaic(self):
         assistant = ProactiveCadenceAssistant()
         telemetry = analyze_recent_cadence((
+            {"owner": GROUP, "delivered_at": "2026-10-01T09:50:00+00:00", "text": "午休困不困？"},
             {"owner": GROUP, "delivered_at": "2026-10-01T10:00:00+00:00", "text": "刚才吃饭了吗？"},
         ))
         self.assertTrue(telemetry.forbid_question_ending)
@@ -510,10 +521,21 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
         })
         app.attach_laya_decision(lambda _ctx: laya)
 
-        # Turn 1: clean empty history -> light_question posture.
-        long_q_gang = (
-            "刚才路过街角书店的时候发现橱窗换成了秋天主题的陈列，灯光暖融融的特别好看，门口还摆了一排银杏叶书签和手绘明信片，我站在外面多看了好一会儿，你平时会逛独立书店吗？"
+        # Turn 1a & 1b: two consecutive long question turns so Turn 2 triggers ALL three Tier-1 rules
+        # (2-consecutive-? ban, 刚 ban, >35 avg -> 8-22 soft target)!
+        long_q_1a = (
+            "今天下午路过街角书店的时候发现橱窗换成了秋天主题的陈列，灯光暖融融的特别好看，门口还摆了一排银杏叶书签和手绘明信片，你最近有空去那边转转吗？"
         )
+        long_q_gang = (
+            "刚才往回走的时候又看见书店二楼露台亮起了暖黄色的小串灯，风吹过风铃叮当响，连空气里都有烘焙咖啡豆的香气，我站在楼下多看了好一会儿，你平时会逛独立书店吗？"
+        )
+        self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
+            json.dumps({"decision": "send", "text": long_q_1a}, ensure_ascii=False)
+        ))
+        task1a = (await self.contact(app, self.opportunity("cadence-turn-1a"))).unwrap().task
+        await self.delivery_state(app, task1a.task_id, "delivered")
+        self.advance(app, 10)
+
         self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
             json.dumps({"decision": "send", "text": long_q_gang}, ensure_ascii=False)
         ))
@@ -531,7 +553,7 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
         await self.delivery_state(app, task2.task_id, "delivered")
 
         req1 = self.called[0].original
-        req2 = self.called[1].original
+        req2 = self.called[-1].original
         # KV-cache invariant: system prompt (`instruction`) MUST be byte-for-byte identical!
         self.assertEqual(req1.instruction, req2.instruction)
         self.assertIn("5–25", req1.user_instruction)
@@ -754,7 +776,8 @@ class ProactiveCadenceEndToEndPipelineTests(ContactFixture, unittest.IsolatedAsy
             next(m.payload for m in compose_req.context.materials if m.purpose == "contact_intent")
         )
         self.assertIn("cadence", intent)
-        self.assertTrue(intent["cadence"]["forbid_question_ending"])
+        self.assertEqual(intent["cadence"]["recent_question_ending_count"], 1)
+        self.assertFalse(intent["cadence"]["forbid_question_ending"])
         self.assertTrue(intent["cadence"]["forbid_gang_opener"])
 
     async def test_passive_reply_path_has_zero_cadence_overhead(self):

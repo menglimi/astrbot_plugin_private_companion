@@ -256,12 +256,16 @@ class GreetingContactEvents:
             purpose = INSOMNIA_PURPOSE
         else:
             why, topic = ANCHOR_MEANING[marker["anchor"]]
-            state_hint = self._state_hint(context, at)
             user_sleep = self._user_sleep_hint(context, at) if marker["anchor"] == "morning_greeting" else ""
-            summary = (f"按已配置时区，现在的本地日期是{marker['local_date']}，这是「{topic}」的问候窗口：{why}。"
-                       "窗口只提供一个可以自然碰面的时机，不代表对方刚醒、刚吃完饭或已经空闲；没有合适的具体话头就跳过。"
-                       + ("（角色当前自身状态参考：" + state_hint + "）" if state_hint else "")
-                       + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else ""))
+            # Do not freeze a point-in-time role_state snapshot into ``thought``:
+            # plan/compose/judge read the authoritative live ``role_state`` when
+            # executed, preventing stale wake-transition thoughts from clashing
+            # with an updated role_state seconds later.
+            summary = (
+                f"现在是本地日期 {marker['local_date']} 的「{topic}」时段：{why}。"
+                "结合角色此刻真实的身心状态、手边日常或昨晚余温顺口搭一句即可，没有自然切口再留白。"
+                + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else "")
+            )
             purpose = ANCHOR_PURPOSE
         thought = Thought("greeting-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
                           summary, EvidenceSnapshot(context.scope, at), 1.0)

@@ -21,7 +21,7 @@ from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
 from companion_v2.role_work.life import rest_gate
 from companion_v2.storage.read_cache import cached_read
 
-from .contact_models import ContactIntent
+from .contact_models import ContactIntent, contact_window_input_changed
 from .configuration import GROUP, PURPOSES, hour_activity_curve
 from .calendar_events import CalendarContactEvents
 from .date_events import DateContactEvents
@@ -130,6 +130,7 @@ class ContactSchedule:
         self._planning = None
         self._candidate_pages = {}
         self._judges = {}
+        self._judge_failure_codes = {}
         self.rhythm = ContactRhythm(contacts.runtime)
         self.events = ActivityContactEvents(contacts, role_life) if role_life is not None else None
         self.outfit_events = OutfitContactEvents(contacts, daily_outfit) if daily_outfit is not None else None
@@ -555,7 +556,7 @@ class ContactSchedule:
         self._validate_reality_location(marker)
         return {**origin, "reality_location_event": marker}, batch, event
 
-    def validate_origin(self, context, origin, at):
+    def validate_origin(self, context, origin, at, *, exclude_contact_id: str = ""):
         if isinstance(origin, dict) and "reminder_voice_event" in origin:
             if self.reminder_events is None:
                 raise TaskError("contact_reminder_unavailable", "reminder voice producer is unavailable")
@@ -608,12 +609,14 @@ class ContactSchedule:
                 or "morning_event" in origin or not rhythm_event_markers.intersection(origin)):
             if self.contacts.history is None:
                 raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
-            interaction = self.contacts.history.interaction(context, at, action=GROUP)
+            interaction = self.contacts.history.interaction(
+                context, at, action=GROUP, exclude_contact_id=exclude_contact_id,
+            )
         if "greeting_event" in origin:
             self.greeting_events.validate(context, origin["greeting_event"], at, interaction=interaction)
         if "burst_event" in origin:
             if not self.rhythm.validate_burst(context, preferences, origin["burst_event"], at,
-                    interaction=interaction):
+                    interaction=interaction, exclude_contact_id=exclude_contact_id):
                 raise TaskError("contact_burst_changed", "original burst round changed after selection")
         if not rhythm_event_markers.intersection(origin):
             if preferences.unanswered_paused(interaction["contacts_since_last_input"]):
@@ -1936,6 +1939,27 @@ class ContactSchedule:
                 except BaseException:
                     self._release_open_loop_lease(origin)
 
+    def _draft_superseded_by_input(self, live_ctx, contact_doc, at, contact_id):
+        if not isinstance(contact_doc, dict) or live_ctx is None:
+            return False
+        if contact_window_input_changed(self.runtime, live_ctx, contact_doc):
+            return True
+        interaction_doc = contact_doc.get("interaction")
+        if (
+            self.contacts.history is not None
+            and isinstance(interaction_doc, dict)
+            and "latest_input" in interaction_doc
+        ):
+            try:
+                live_inter = self.contacts.history.interaction(
+                    live_ctx, at, action=GROUP, exclude_contact_id=contact_id or "",
+                )
+            except TaskError:
+                return False
+            if live_inter.get("latest_input") != interaction_doc.get("latest_input"):
+                return True
+        return False
+
     def _prepare_judges(self, at, available, active_judge_count, active_judge_ids):
         """Inspect outstanding persona judgements off the event loop; return spawn specs."""
         if self.contacts.judge_runner is None or JUDGE_KIND not in self.contacts.gateway.router.profiles:
@@ -1947,65 +1971,117 @@ class ContactSchedule:
             task_id = row["judge_task_id"]
             if task_id is None or task_id in active_judge_ids:
                 continue
+            contact_doc = None
+            if "contact_record" in row.keys() and row["contact_record"]:
+                try:
+                    contact_doc = json.loads(row["contact_record"])
+                except (TypeError, ValueError):
+                    contact_doc = None
+            is_admin_test = isinstance(contact_doc, dict) and contact_doc.get("administrator_test") is True
+            is_explicit_reminder = (
+                isinstance(contact_doc, dict)
+                and isinstance(contact_doc.get("automatic_origin"), dict)
+                and "reminder_voice_event" in contact_doc["automatic_origin"]
+            )
             if row["judge_state"] in QUEUED:
                 spec = json.loads(row["judge_record"])["spec"]
                 context = TaskContext.restore(spec["context"])
+                live_context = self.contacts._refresh_task_context(context, at) or context
+                if (
+                    not is_admin_test
+                    and not is_explicit_reminder
+                    and self._draft_superseded_by_input(live_context, contact_doc, at, row["contact_id"])
+                ):
+                    self._withhold(
+                        row,
+                        "superseded_by_user_input",
+                        "用户在主动人格判定排队期间发来新消息，旧草稿自然让位",
+                    )
+                    continue
                 # A queued judgement past its own deadline gracefully passes through normal drafts.
                 if datetime.fromisoformat(spec["deadline_at"]) <= at:
                     if not self.contacts.release_judged_passthrough(
-                        row["origin_key"], row["contact_id"], context,
+                        row["origin_key"], row["contact_id"], live_context,
                         failure="judge_expired",
                         reason="主动人格判定已超时过期，优雅放行正常草稿",
                         at=at,
                     ):
                         self._withhold(row, "judge_expired", "主动人格判定已过期，草稿未通过放行检查")
                     continue
-                contact_doc = None
-                if "contact_record" in row.keys() and row["contact_record"]:
-                    try:
-                        contact_doc = json.loads(row["contact_record"])
-                    except (TypeError, ValueError):
-                        contact_doc = None
-                is_admin_test = isinstance(contact_doc, dict) and contact_doc.get("administrator_test") is True
-                is_explicit_reminder = (
-                    isinstance(contact_doc, dict)
-                    and isinstance(contact_doc.get("automatic_origin"), dict)
-                    and "reminder_voice_event" in contact_doc["automatic_origin"]
-                )
                 if not is_admin_test and not is_explicit_reminder:
-                    pref_result = self.contacts.preferences.read(context, observed_at=at)
+                    pref_result = self.contacts.preferences.read(live_context, observed_at=at)
                     if pref_result.is_success:
                         prefs = pref_result.unwrap()
                         has_auto_origin = isinstance(contact_doc, dict) and contact_doc.get("automatic_origin") is not None
                         if prefs.master_disabled() or (has_auto_origin and prefs.automatic_reason()):
                             self._withhold(row, "proactive_disabled", "主动联系已关闭，待判定的草稿不再发送")
                             continue
-                if not self._account_available(context):
+                if not self._account_available(live_context):
                     continue
-                to_spawn.append((context, task_id))
+                to_spawn.append((live_context, task_id))
                 continue
             released = False
+            recorded_code = self._judge_failure_codes.pop(task_id, None)
+            task_failure = recorded_code or "judge_unknown"
+            judge_ctx = None
             try:
-                judge_spec = json.loads(row["judge_record"])["spec"]
-                judge_ctx = TaskContext.restore(judge_spec["context"])
-                released = self.contacts.release_judged_passthrough(
-                    row["origin_key"], row["contact_id"], judge_ctx,
-                    failure="judge_unknown",
-                    reason="主动人格判定无可用结果，优雅放行正常草稿",
-                    at=at,
-                )
+                judge_doc = json.loads(row["judge_record"]) if row["judge_record"] else {}
+                raw_reason = str(judge_doc.get("reason") or "").strip()
+                if not recorded_code and raw_reason and raw_reason not in ("queued", "claimed", "running"):
+                    task_failure = raw_reason
+                if isinstance(judge_doc.get("spec"), dict):
+                    judge_ctx = TaskContext.restore(judge_doc["spec"]["context"])
             except Exception:
-                released = False
+                judge_ctx = None
+            live_judge_ctx = (
+                (self.contacts._refresh_task_context(judge_ctx, at) or judge_ctx)
+                if judge_ctx is not None
+                else None
+            )
+            if (
+                task_failure == "contact_conversation_changed"
+                or (
+                    not is_admin_test
+                    and not is_explicit_reminder
+                    and self._draft_superseded_by_input(live_judge_ctx, contact_doc, at, row["contact_id"])
+                )
+            ):
+                self._withhold(
+                    row,
+                    "superseded_by_user_input",
+                    "用户在主动人格判定期间发来新消息，旧草稿自然让位",
+                )
+                continue
+            if live_judge_ctx is not None:
+                try:
+                    released = self.contacts.release_judged_passthrough(
+                        row["origin_key"], row["contact_id"], live_judge_ctx,
+                        failure=task_failure,
+                        reason="主动人格判定中断或无可用结果，优雅放行正常草稿",
+                        at=at,
+                    )
+                except Exception:
+                    released = False
             if not released:
-                self._withhold(row, "judge_unknown", "主动人格判定没有可用结果，草稿未通过放行检查")
+                self._withhold(row, task_failure, "主动人格判定中断或未通过放行检查，草稿不发送")
         return tuple(to_spawn)
+
+    async def _run_judge(self, context, task_id):
+        outcome = await self.contacts.judge_runner.run(context, task_id)
+        if outcome.is_success:
+            run_result = outcome.unwrap()
+            if run_result.failure_code:
+                self._judge_failure_codes[task_id] = run_result.failure_code
+                if len(self._judge_failure_codes) > 256:
+                    self._judge_failure_codes.pop(next(iter(self._judge_failure_codes)))
+        return outcome
 
     def _spawn_judges(self, candidates):
         """Spawn asyncio tasks for prepared persona judgements on the event loop."""
         for context, task_id in candidates:
             if self._closed or task_id in self._judges:
                 continue
-            worker = asyncio.create_task(self.contacts.judge_runner.run(context, task_id),
+            worker = asyncio.create_task(self._run_judge(context, task_id),
                                          name="companion:contact-judge:" + task_id)
             self._judges[task_id] = worker
             worker.add_done_callback(lambda done: self.notify())

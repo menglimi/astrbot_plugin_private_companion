@@ -37,11 +37,17 @@ DEFAULT_EXPRESSION_STYLE = "casual_im"
 CADENCE_ENGINES = ("auto_jev", "llm", "rules_only")
 DEFAULT_CADENCE_ENGINE = "auto_jev"
 
-POSTURES = ("drop_fragment", "share_thought", "light_question")
+CORE_POSTURES = ("drop_fragment", "share_thought", "light_question")
+POSTURES = CORE_POSTURES
+RELATIONAL_POSTURES = ("gentle_call", "afterglow_rejoin", "tiny_choice_ask")
+ALL_POSTURES = CORE_POSTURES + RELATIONAL_POSTURES
 POSTURE_LABELS = {
     "drop_fragment": "极短碎碎念",
     "share_thought": "自然轻分享",
     "light_question": "轻巧小互动",
+    "gentle_call": "轻唤敲门",
+    "afterglow_rejoin": "余温轻戳接话",
+    "tiny_choice_ask": "顺手讨个小主意",
 }
 POSTURE_GUIDANCE = {
     "drop_fragment": (
@@ -49,12 +55,24 @@ POSTURE_GUIDANCE = {
         "独立成立，不铺垫起因、不补中段解释、不以问句结尾。"
     ),
     "share_thought": (
-        "本轮开场姿态：自然轻分享。轻快说清一个具体念头、生活切片或小发现，"
+        "本轮开场姿态：自然轻分享。轻快说清一个具体念头、生活切片或小态度，"
         "用陈述或感叹自然收尾，不必硬挂结尾追问。"
     ),
     "light_question": (
-        "本轮开场姿态：轻巧小互动。可自然带出一个具体、轻松、无压力的小问题或轻互动，"
+        "本轮开场姿态：轻巧小互动。可自然带出一个具体、轻松、无压力的小反问或轻互动，"
         "不连环追问，不审查对方作息或饮食。"
+    ),
+    "gentle_call": (
+        "本轮开场姿态：轻唤敲门。像熟人隔了一阵想找对方待会儿时，先轻轻唤一声对方的称呼并留一点停顿余音，"
+        "或只丢半句带体温的试探引子，不必一口气把话说满；若本轮允许语音，简短轻声尤为贴合。"
+    ),
+    "afterglow_rejoin": (
+        "本轮开场姿态：余温轻戳接话。隔了一阵还没收到回音，可顺着角色的真实脾气轻轻戳一下对方，"
+        "自然接回刚才没聊完的话头、拌嘴余温或想找对方待会儿的心意；傲娇或亲近性格允许带一句轻嗔或俏皮反问，点到即止。"
+    ),
+    "tiny_choice_ask": (
+        "本轮开场姿态：顺手讨个小主意。结合角色手头正在准备或小纠结的事，抛一个零负担的二选一或轻巧小问题让对方顺手参谋，"
+        "像把熟识的搭档拽进当下画面里，不盘问对方作息。"
     ),
 }
 
@@ -227,6 +245,14 @@ class CadenceTelemetry:
         return payload
 
 
+def _coerce_energy(role_energy: Any) -> int | None:
+    if isinstance(role_energy, bool) or role_energy is None:
+        return None
+    if isinstance(role_energy, (int, float)) and math.isfinite(role_energy):
+        return max(0, min(100, int(round(role_energy))))
+    return None
+
+
 def analyze_recent_cadence(
     history: Any,
     *,
@@ -234,11 +260,59 @@ def analyze_recent_cadence(
     purpose: str | None = None,
     official_alert: bool = False,
     shorten_long_messages: bool = True,
+    role_energy: int | float | None = None,
+    unanswered_streak: int = 0,
+    unanswered_afterglow: bool = False,
+    idle_minutes: int | float | None = None,
 ) -> CadenceTelemetry:
-    """Tier 1: ~0.05ms local telemetry & anti-monotony directives over recent sends."""
+    """Tier 1: ~0.05ms local telemetry, energy breathing & anti-monotony directives."""
     texts = extract_recent_proactive_texts(history, max_samples=max_samples)
     sample_count = len(texts)
-    if sample_count == 0:
+    energy_val = _coerce_energy(role_energy)
+    idle_val = (
+        float(idle_minutes)
+        if isinstance(idle_minutes, (int, float)) and not isinstance(idle_minutes, bool) and math.isfinite(idle_minutes)
+        else None
+    )
+    has_context_signals = (
+        energy_val is not None
+        or unanswered_afterglow
+        or idle_val is not None
+        or int(unanswered_streak or 0) > 0
+    )
+
+    openers = tuple(snippet for snippet in (opener_snippet(text) for text in texts) if snippet)
+    question_flags = [ends_with_question(text) for text in texts]
+    question_count = sum(1 for flag in question_flags if flag)
+    last_question = question_flags[-1] if question_flags else False
+    consecutive_two_questions = len(question_flags) >= 2 and all(question_flags[-2:])
+    gang_count = sum(1 for text in texts if opens_with_gang(text))
+
+    lengths = [_visible_char_count(text) for text in texts]
+    avg_chars = round(sum(lengths) / sample_count, 1) if sample_count > 0 else 0.0
+    consecutive_long = 0
+    for length in reversed(lengths):
+        if length > LONG_MESSAGE_THRESHOLD_CHARS:
+            consecutive_long += 1
+        else:
+            break
+
+    # Only curb question endings after 2 consecutive question endings or >=3 in recent 5,
+    # never locking out playful retorts or casual hooks after a single question.
+    forbid_question = consecutive_two_questions or question_count >= 3
+    forbid_gang = gang_count >= 1
+
+    soft_target: tuple[int, int] | None = None
+    if not official_alert:
+        if energy_val is not None and energy_val <= 42:
+            soft_target = (4, SHORT_DROP_MAX_CHARS)
+        elif energy_val is not None and energy_val >= 78:
+            if shorten_long_messages and avg_chars > 85:
+                soft_target = (SHORT_DROP_MIN_CHARS, SHORT_DROP_MAX_CHARS)
+        elif shorten_long_messages and sample_count > 0 and avg_chars > LONG_MESSAGE_THRESHOLD_CHARS:
+            soft_target = (SHORT_DROP_MIN_CHARS, SHORT_DROP_MAX_CHARS)
+
+    if sample_count == 0 and not has_context_signals:
         return CadenceTelemetry(
             sample_count=0,
             recent_openers=(),
@@ -251,45 +325,30 @@ def analyze_recent_cadence(
             forbid_gang_opener=False,
             soft_target_chars=None,
             directives=(),
-            allowed_postures=POSTURES,
+            allowed_postures=CORE_POSTURES,
         )
-
-    openers = tuple(snippet for snippet in (opener_snippet(text) for text in texts) if snippet)
-    question_flags = [ends_with_question(text) for text in texts]
-    question_count = sum(1 for flag in question_flags if flag)
-    last_question = question_flags[-1]
-    last_two_had_question = any(question_flags[-2:])
-    gang_count = sum(1 for text in texts if opens_with_gang(text))
-
-    lengths = [_visible_char_count(text) for text in texts]
-    avg_chars = round(sum(lengths) / sample_count, 1)
-    consecutive_long = 0
-    for length in reversed(lengths):
-        if length > LONG_MESSAGE_THRESHOLD_CHARS:
-            consecutive_long += 1
-        else:
-            break
-
-    forbid_question = last_two_had_question or question_count >= 2
-    forbid_gang = gang_count >= 1
-    soft_target = (
-        (SHORT_DROP_MIN_CHARS, SHORT_DROP_MAX_CHARS)
-        if shorten_long_messages and not official_alert and avg_chars > LONG_MESSAGE_THRESHOLD_CHARS
-        else None
-    )
 
     directives: list[str] = []
     if forbid_question:
         directives.append(
-            "禁止以问号（? / ？）结尾：最近 1–2 条主动消息已用问句收尾，"
-            "本轮必须使用纯陈述、观察碎片、主观感受或感叹收尾，不要追问或反问。"
+            "禁止以问号（? / ？）结尾：近期已连续多条主动消息用问句收尾，"
+            "本轮改用纯陈述、观察碎片、轻唤停顿或感叹收尾。"
         )
     if forbid_gang:
         directives.append(
             "禁止以「刚」「刚才」「刚刚」起头（含「对了，刚…」「嗯，刚…」等变体）："
             "近期主动消息已用过同类起手，请直接切入画面、细节或当下念头。"
         )
-    if soft_target is not None:
+    if not official_alert and energy_val is not None:
+        if energy_val <= 42:
+            directives.append(
+                "角色此刻精力偏低或安静犯懒：句子短一点、轻一点，带点懒散余温或轻声停顿（4–22字即可），不必把话说满。"
+            )
+        elif energy_val >= 78:
+            directives.append(
+                "角色此刻精力充沛、兴致正高：语气可更鲜活灵动，有好玩槽点或小得意时可顺势拆成两小句自然连发，或递个好接的小钩子。"
+            )
+    if soft_target is not None and (energy_val is None or energy_val > 42):
         directives.append(
             f"如果一个细节就能说清，可以写成 {soft_target[0]}–{soft_target[1]} 字的随口短句。"
             "有需要交代的情境或动作时，按角色的习惯自然写完整。"
@@ -298,11 +357,37 @@ def analyze_recent_cadence(
         joined = " / ".join(openers[-4:])
         directives.append(f"避免重复近期开头（已用过：{joined}），本轮换一种更自然的切入方式。")
 
-    allowed_postures = (
-        ("drop_fragment", "share_thought")
+    posture_list: list[str] = (
+        ["drop_fragment", "share_thought"]
         if forbid_question
-        else POSTURES
+        else list(CORE_POSTURES)
     )
+    if not official_alert and has_context_signals:
+        streak = max(0, int(unanswered_streak or 0))
+        if unanswered_afterglow:
+            posture_list.insert(0, "afterglow_rejoin")
+            directives.append(
+                "未回余温节奏：隔了一阵还没收到回音，可顺着角色真实脾气轻轻戳一下对方，"
+                "自然接回刚才拌嘴、没说完的话头或想找对方待会儿的心意；傲娇或亲近性格可带一句俏皮轻嗔或小反问，点到即止。"
+            )
+        else:
+            if (
+                purpose in ("chat", "affection", "care", "greeting", "followup")
+                and streak <= 1
+                and ((idle_val is not None and idle_val >= 45.0) or (energy_val is not None and energy_val <= 55))
+            ):
+                posture_list.append("gentle_call")
+                directives.append(
+                    "熟人轻唤可选：若此刻安静犯懒或隔了一阵想确认对方在不在，也允许只轻唤一声对方的称呼加停顿余音，留到对方接话或下一拍再展开。"
+                )
+            if (
+                not forbid_question
+                and streak == 0
+                and purpose in ("chat", "life", "meal", "creation", "invitation", "play")
+            ):
+                posture_list.append("tiny_choice_ask")
+
+    allowed_postures = tuple(dict.fromkeys(posture_list))
     return CadenceTelemetry(
         sample_count=sample_count,
         recent_openers=openers,
@@ -352,13 +437,22 @@ def validate_choice_answer_float32_safe(raw_answer: Any, allowed_choices: tuple[
     return choice
 
 
+_POSTURE_CRITERIA_MAP = {
+    "drop_fragment": "极短碎碎念：5–22字随口短句、小观察或当下感受，不解释不提问。",
+    "share_thought": "自然轻分享：轻快说清一个具体念头、小抱怨或生活切片，陈述或感叹自然收尾。",
+    "light_question": "轻巧小互动：自然带出一个具体轻松、无压力的小问题或小反问。",
+    "gentle_call": "轻唤敲门：轻唤一声称呼加停顿余音，或只丢半句试探引子，留白等对方回应。",
+    "afterglow_rejoin": "余温轻戳接话：顺着角色脾气轻戳对方、接回刚才拌嘴或未完话头，可带俏皮轻嗔。",
+    "tiny_choice_ask": "顺手讨个小主意：就角色手头小事抛一个零压力二选一让对方顺手参谋。",
+}
+
+
 def posture_question(telemetry: CadenceTelemetry) -> dict[str, Any]:
     criteria = {
-        "drop_fragment": "极短碎碎念：5–22字随口短句、小观察或当下感受，不解释不提问。",
-        "share_thought": "自然轻分享：轻快说清一个具体念头或生活切片，陈述自然收尾。",
+        key: _POSTURE_CRITERIA_MAP[key]
+        for key in telemetry.allowed_postures
+        if key in _POSTURE_CRITERIA_MAP
     }
-    if not telemetry.forbid_question_ending:
-        criteria["light_question"] = "轻巧小互动：自然带出一个具体轻松、无压力的小问题。"
     return {
         "type": "choice",
         "instructions": (
@@ -398,11 +492,12 @@ def ai_flavor_question() -> dict[str, Any]:
         "type": "choice",
         "instructions": (
             "判断这条待发主动私聊草稿是否像真人自然随手发出，还是带有明显 AI 模板味、"
-            "小作文式自我解释、套话起手、句尾硬挂多余追问，或脱离语境自言自语编冷笑话/和自己玩无聊小游戏；只评表达自然度与社交真实感。"
+            "小作文式自我解释、套话起手、客服式尾随追问，或脱离语境自言自语编冷笑话/和自己玩无聊小游戏；"
+            "熟人轻唤称呼带停顿、傲娇嘴硬毛边或俏皮小反问均属真人自然表达。"
         ),
         "criteria": {
-            "natural_human": "真人随口：自然口语、直接有重点或真实人味，没有生硬铺垫、套话、尬梗或硬加问句。",
-            "ai_formulaic": "明显AI模板味或尬聊：像小作文、刻意铺垫解释、公式化起手、空泛暖心套话、生硬尾随追问，或脱离语境自言自语编冷笑话/和自己玩无聊小游戏。",
+            "natural_human": "真人随口：自然口语、直接有重点、熟人轻唤停顿、傲娇吐槽或俏皮小反问，无生硬套话与尬梗。",
+            "ai_formulaic": "明显AI模板味或尬聊：像小作文、刻意铺垫解释、公式化起手、空泛暖心套话、记者式尾随追问，或脱离语境自言自语编冷笑话/和自己玩无聊小游戏。",
         },
     }
 
@@ -622,18 +717,18 @@ def build_llm_polish_prompt(*, include_verdict: bool) -> str:
     if include_verdict:
         return (
             "你负责对一条即将发出的主动私聊草稿做一次极轻量的去 AI 味复核与润色。\n"
-            "若草稿已经像真人随手发的日常消息，没有小作文铺垫、没有公式化起手、没有多余尾随追问，"
-            '直接输出 {"verdict":"natural_human"}，不要多改。\n'
-            "只有当草稿明显偏书面、像小作文、刻意铺垫解释、套用「刚/刚才/刚刚」起手或在禁问时仍用问句结尾时，"
+            "若草稿已经像真人随手发的日常消息（含熟人轻唤停顿、口语毛边、傲娇回怼或自然小反问），没有小作文铺垫、公式化起手或客服套话，"
+            '直接输出 {"verdict":"natural_human"}，绝不抹平角色棱角。\n'
+            "只有当草稿明显偏书面、像小作文、刻意铺垫解释、套用「刚/刚才/刚刚」起手或在禁问时仍硬挂机械追问时，"
             '输出 {"verdict":"ai_formulaic","text":"润色后的更自然短句"}。\n'
-            "润色要求：保留角色原语气、核心意思与事实；不得编造新经历、时间、数字或承诺；"
+            "润色要求：保留角色原语气、脾气毛边与事实；不得编造新经历、时间、数字或承诺；"
             "protected_statements 中每条原文必须逐字保留；遵守 cadence 禁止项与篇幅收紧提示。\n"
             "只输出 JSON 对象，不加 Markdown 围栏。"
         )
     return (
-        "这条待发主动私聊草稿被筛查出带有明显的 AI 模板味、书面铺垫或生硬追问。"
-        "请做一次轻量精简润色，改写成更像真人随手发出的自然短句。\n"
-        "严格保留角色原语气、核心意思与事实；不得编造新经历、时间、数字或承诺；"
+        "这条待发主动私聊草稿被筛查出带有明显的 AI 模板味、书面铺垫或机械套话。"
+        "请做一次轻量精简润色，改写成更像真人随手发出的自然短句，保留角色原本的口吻与个性毛边，绝不改成礼貌平庸的客服腔。\n"
+        "严格保留核心意思与事实；不得编造新经历、时间、数字或承诺；"
         "protected_statements 中每条原文必须逐字保留；遵守 cadence 禁止项与篇幅收紧提示。\n"
         '仅输出一个 JSON 对象，不加 Markdown 围栏：{"text":"润色后的完整正文"}。'
     )
