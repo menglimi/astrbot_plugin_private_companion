@@ -79,7 +79,7 @@ def reserve_routine_slot(
         if item["state"] == "accepted"
     ]
     if sleep_plan and all(sleep_plan):
-        busy.append(tuple(sleep_plan))
+        busy.append((sleep_plan[0] - timedelta(minutes=15), sleep_plan[1]))
     duration = timedelta(minutes=30)
     day = earliest.astimezone(zone).date()
     for offset in range(8):
