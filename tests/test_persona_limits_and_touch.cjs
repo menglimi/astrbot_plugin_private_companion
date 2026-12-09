@@ -19,10 +19,8 @@ test("persona workshop, designer, and cottage bridge contain zero silent 30000-c
     "pages/人物设定工坊/workspace.html",
     "pages/新的她/app.js",
     "pages/新的她/workspace.html",
-    "pages/陪伴小屋/workspaces/persona/app.js",
-    "pages/陪伴小屋/workspaces/persona/index.html",
-    "pages/陪伴小屋/workspaces/designer/app.js",
-    "pages/陪伴小屋/workspaces/designer/index.html",
+    "pages/陪伴小屋/workspace-bundles/persona.js",
+    "pages/陪伴小屋/workspace-bundles/designer.js",
     "pages/陪伴小屋/product-page.js",
   ];
   for (const rel of files) {
@@ -34,11 +32,12 @@ test("persona workshop, designer, and cottage bridge contain zero silent 30000-c
 });
 
 test("persona workshop mobile .foot-actions .button meets 44px WCAG touch target", () => {
-  for (const rel of ["pages/人物设定工坊/style.css", "pages/陪伴小屋/workspaces/persona/style.css"]) {
-    const css = read(rel);
-    assert.match(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/, `${rel} must use min-height: 44px`);
-    assert.doesNotMatch(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*40px/, `${rel} must not regress to 40px`);
-  }
+  const css = read("pages/人物设定工坊/style.css");
+  assert.match(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/);
+  assert.doesNotMatch(css, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*40px/);
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages/陪伴小屋/workspaces/persona/style.css")));
+  assert.ok(read("pages/陪伴小屋/workspace-bundles/persona.js").includes(
+    JSON.stringify(css.trim().slice(0, 120)).slice(1, -1)));
 });
 
 test("designer sanitizeDocument preserves 45k and 70k source_text verbatim without silent slicing", () => {
@@ -122,19 +121,18 @@ test("workshop paintPasteCount reports honest limit ratio and over-limit validat
   assert.match(els["paste-limit-hint"].textContent, /超出 4,464 字/);
 });
 
-test("persona workshop #note Enter listener guards IME composition in both source and synced workspace", () => {
-  for (const rel of ["pages/人物设定工坊/app.js", "pages/陪伴小屋/workspaces/persona/app.js"]) {
-    const src = read(rel);
-    const match = src.match(/\$\("note"\)\.addEventListener\("keydown",\s*(event\s*=>\s*\{[\s\S]*?\})\);/);
-    assert.ok(match, `${rel} missing #note keydown listener`);
-    let saved = 0;
-    const handler = vm.runInNewContext(`(${match[1]})`, { saveDraft: () => { saved += 1; } });
-
-    handler({ key: "Enter", isComposing: true, keyCode: 13 });
-    handler({ key: "Enter", isComposing: false, keyCode: 229 });
-    assert.equal(saved, 0, `${rel} #note IME composition Enter must not trigger saveDraft()`);
-
-    handler({ key: "Enter", isComposing: false, keyCode: 13 });
-    assert.equal(saved, 1, `${rel} #note plain Enter should trigger saveDraft()`);
-  }
+test("persona workshop #note Enter listener guards IME composition in canonical source and bundle", () => {
+  const rel = "pages/人物设定工坊/app.js";
+  const src = read(rel);
+  const match = src.match(/\$\("note"\)\.addEventListener\("keydown",\s*(event\s*=>\s*\{[\s\S]*?\})\);/);
+  assert.ok(match, `${rel} missing #note keydown listener`);
+  let saved = 0;
+  const handler = vm.runInNewContext(`(${match[1]})`, { saveDraft: () => { saved += 1; } });
+  handler({ key: "Enter", isComposing: true, keyCode: 13 });
+  handler({ key: "Enter", isComposing: false, keyCode: 229 });
+  assert.equal(saved, 0);
+  handler({ key: "Enter", isComposing: false, keyCode: 13 });
+  assert.equal(saved, 1);
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages/陪伴小屋/workspaces/persona/app.js")));
+  assert.match(read("pages/陪伴小屋/workspace-bundles/persona.js"), /isComposing/);
 });

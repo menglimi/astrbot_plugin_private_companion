@@ -400,9 +400,9 @@ test("Issue #1: home-sidebar 宽行判断按渲染标签长度而非原文长度
 test("Issue #2a: life 工作区按需轮询、隐藏暂停、无变化零 DOM 重建且不重播入场动画", async () => {
   const lifeJs = read("pages", "日记与生活", "app.js");
   const lifeCss = read("pages", "日记与生活", "style.css");
-  const mirroredCss = read("pages", "陪伴小屋", "workspaces", "life", "style.css");
   const bundleJs = read("pages", "陪伴小屋", "workspace-bundles", "life.js");
-  assert.equal(lifeCss, mirroredCss, "standalone and workspace life style.css must stay synced");
+  assert.ok(!fs.existsSync(path.join(ROOT, "pages", "陪伴小屋", "workspaces", "life", "style.css")),
+    "life CSS mirror should be removed in favor of workspace-bundles/life.js");
   assert.match(lifeCss, /#journal-list\.is-initial-render \.journal-link \{ animation: rise/);
   assert.match(lifeCss, /\.activity-list\.is-initial-render \.activity \{ animation: rise/);
   assert.doesNotMatch(lifeCss, /(?:^|\n)#journal-list \.journal-link \{ animation: rise/);

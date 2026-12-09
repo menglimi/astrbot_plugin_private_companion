@@ -42,16 +42,19 @@ def strip_comments(source: str) -> str:
 
 
 def page_sources():
-    """页面自有的脚本与静态 HTML，**含 workspaces/ 子目录**，排除构建产物。
+    """页面自有的脚本与静态 HTML，含规范工作区源码目录，排除构建产物。
 
-    子目录不能漏：四个宿主工作区（host / identity / life / relationships）
-    各有自己的 app.js，它们的 class 也是真实渲染。漏掉会让工具把在用的规则
-    报成死的。
+    六个工作区各自保留在 pages/<中文名>/ 下作为单一真相源，不再在
+    workspaces/ 中复制副本。
     """
     for path in PAGE.rglob("*.js"):
-        if "assets" in path.parts or "preview" in path.name or "node_modules" in path.parts:
+        if ("assets" in path.parts or "workspace-bundles" in path.parts
+                or "preview" in path.name or "node_modules" in path.parts):
             continue
         yield path
+    for workspace in (ROOT / "pages").glob("*/workspace.html"):
+        yield workspace
+        yield from workspace.parent.glob("*.js")
     for path in PAGE.rglob("*.html"):
         if "assets" in path.parts or path.name in {
             "shell-preview.html", "theme-preview.html", "v2-surface-preview.html"}:
