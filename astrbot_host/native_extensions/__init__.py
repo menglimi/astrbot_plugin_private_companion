@@ -524,7 +524,93 @@ class NativeExtensionRegistry(AstrBotToolPort):
             if _declaration.descriptor.package.extension_id == "game":
                 self._attach_game_memory_hook(lease.port)
                 break
+        diagnostics = getattr(application, "diagnostics", None)
+        if diagnostics is not None and callable(getattr(diagnostics, "register_capability_probe", None)):
+            diagnostics.register_capability_probe("image", self._image_diagnostic_probe)
         return self
+
+    def _image_diagnostic_probe(self, _context, _query):
+        """Read-only local readiness report for companion_v2_diagnostics_inspect(extension_id='image')."""
+        api = self.image_extension_api()
+        reader = getattr(api, "output_configuration", None) if api is not None else None
+        output_enabled = None
+        active_backend = "unknown"
+        enabled_endpoints = 0
+        routes = {}
+        nai_available = False
+        if callable(reader):
+            try:
+                cfg_payload = reader()
+                cfg = cfg_payload.get("settings") if isinstance(cfg_payload, dict) else {}
+                nai = cfg_payload.get("nai") if isinstance(cfg_payload, dict) else {}
+                if isinstance(cfg, dict):
+                    output_enabled = bool(cfg.get("enabled"))
+                    active_backend = str(cfg.get("backend") or "auto")
+                    enabled_endpoints = sum(
+                        1 for ep in (cfg.get("endpoints") or ())
+                        if isinstance(ep, dict) and ep.get("enabled") and ep.get("base_url") and ep.get("model")
+                    )
+                    raw_routes = cfg.get("operation_routes")
+                    if isinstance(raw_routes, dict):
+                        routes = {
+                            op: len(items) for op, items in raw_routes.items()
+                            if isinstance(items, list)
+                        }
+                if isinstance(nai, dict):
+                    nai_available = bool(nai.get("available"))
+            except Exception:
+                output_enabled = None
+        declarations = [
+            item for item in self.declarations()
+            if item.descriptor.package.extension_id == "image"
+            and item.descriptor.tool.action in IMAGE_ACTIONS
+        ]
+        external = getattr(self.application, "external", None) if self.application is not None else None
+        providers = getattr(external, "providers", None) if external is not None else None
+        declaration_readiness = {}
+        registered_actions = []
+        for item in declarations:
+            action = item.descriptor.tool.action
+            state = self.declaration_readiness(item.host_tool_id)
+            declaration_readiness[action] = state
+            provider = providers.get(action) if isinstance(providers, dict) else None
+            if provider is not None and provider.descriptor == item.descriptor:
+                registered_actions.append(action)
+        ready_actions = sorted(action for action, state in declaration_readiness.items() if state == "ready")
+        host_registered = bool(ready_actions and all(action in registered_actions for action in ready_actions))
+        native_provider = api.companion_v2_native() if api is not None and callable(getattr(api, "companion_v2_native", None)) else None
+        backend_obj = getattr(getattr(native_provider, "owner", None), "backend", None)
+        operations = sorted(getattr(backend_obj, "operations", ()) or ())
+        remediation = ""
+        if output_enabled is False:
+            status, code = "warn", "image_backend_disabled"
+            remediation = "生图后端总开关未开启：请打开陪伴小屋「模型与连接 → 生图模型」，勾选「启用 V2 生图后端」并点击「保存模型配置」。"
+        elif not operations and not ready_actions:
+            status, code = "warn", "image_backend_unconfigured"
+            remediation = "生图总开关已开启，但暂无可用模型：请在「模型与连接 → 生图模型」添加并启用在线模型，或配置本地 ComfyUI / SD WebUI / NAI 后保存。"
+        elif not host_registered:
+            status, code = "warn", "image_host_registration_missing"
+            remediation = "生图后端已配置，但工具目录尚未接入当前 V2 执行器：请在「模型与连接 → 生图模型」点击「重连 V2 执行器」或重新保存一次配置。"
+        else:
+            status, code = "pass", "image_capability_ready"
+            remediation = "生图后端与宿主工具目录均已就绪。"
+        return {
+            "status": status,
+            "code": code,
+            "details": {
+                "runtime_ready": status == "pass",
+                "output_enabled": output_enabled,
+                "active_backend": active_backend,
+                "enabled_endpoint_count": enabled_endpoints,
+                "route_counts": routes,
+                "nai_available": nai_available,
+                "operations": operations,
+                "declaration_readiness": declaration_readiness,
+                "registered_actions": sorted(registered_actions),
+                "host_registered": host_registered,
+                "remediation": remediation,
+            },
+        }
 
     def _attach_game_memory_hook(self, port):
         attacher = getattr(port, "attach_web_terminal_callback", None)

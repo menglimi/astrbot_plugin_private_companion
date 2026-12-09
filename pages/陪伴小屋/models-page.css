@@ -1226,3 +1226,13 @@ body.reduce-motion :is(.model-fb-trigger,.model-fb-trigger-cta,.model-fb-chev,.m
   display:inline-flex;align-items:center;gap:var(--sp-1);
   font-size:var(--fs-micro);color:var(--t-text-soft);white-space:nowrap;cursor:pointer;
 }
+.model-img-key-status{
+  display:inline-flex;align-items:center;gap:var(--sp-1);
+  margin-right:var(--sp-1);padding:1px var(--sp-2);
+  border-radius:var(--r-pill);font-size:var(--fs-micro);font-weight:550;
+  font-family:var(--numeric-font),monospace;vertical-align:baseline;
+}
+.model-img-key-status.is-saved{background:var(--m-green-bg);color:var(--m-green)}
+.model-img-key-status.is-pending{background:var(--m-sel);color:var(--m-accent)}
+.model-img-key-status.is-warn{background:var(--m-amber-bg);color:var(--m-amber)}
+.model-img-key-status.is-empty{background:var(--m-card2);color:var(--m-ink3)}

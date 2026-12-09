@@ -1508,8 +1508,8 @@
         sectionTitle: "生图模型",
         field: "image_generation_providers",
         label: "生图模型连接（在线模型 / ComfyUI / SD WebUI）",
-        help: "配置文生图与参考图生图服务、工作流模板、优先级与开关。",
-        aliases: ["生图模型", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型"],
+        help: "配置文生图与参考图生图服务、生图后端总开关、脱敏密钥、工作流模板、优先级与重连执行器。",
+        aliases: ["生图模型", "启用 V2 生图后端", "生图总开关", "重连 V2 执行器", "生图 API Key", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型", "生图后自动看图复核"],
         location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-route-card], [data-img-config-field], #modelWorkspace" },
       },
       {

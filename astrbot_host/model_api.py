@@ -3076,6 +3076,7 @@ class ModelWebAPI:
             if (type(data["revision"]) is not str or len(data["revision"]) != 64
                     or type(data["changes"]) is not dict or not data["changes"]):
                 raise ValueError("invalid image backend changes")
+            should_auto_reconnect = False
             async with self.controller._control_lock:
                 self._authorized()
                 api = self._image_extension_api()
@@ -3084,7 +3085,14 @@ class ModelWebAPI:
                     raise TaskError("model_image_output_unavailable", "update the image extension")
                 try:
                     result = writer(data["revision"], data["changes"])
-                    result["host_registered"] = self._image_host_registered()
+                    host_registered = bool(self._image_host_registered())
+                    result["host_registered"] = host_registered
+                    result["auto_reconnected"] = False
+                    should_auto_reconnect = (
+                        bool(result.get("settings", {}).get("enabled"))
+                        and not host_registered
+                        and callable(getattr(self.controller, "reconnect_native", None))
+                    )
                 except Exception as error:
                     code = getattr(error, "code", "")
                     if code == "comfyui_idle_unload_invalid":
@@ -3107,6 +3115,23 @@ class ModelWebAPI:
                     suffix = "conflict" if code == "configuration_conflict" else (
                         "busy" if code == "configuration_busy" else "invalid" if code == "invalid_configuration" else "failed")
                     raise TaskError("model_image_output_" + suffix, "image backend settings were not saved") from error
+            if should_auto_reconnect:
+                try:
+                    reconnect_outcome = await self.controller.reconnect_native()
+                    reconnected = bool(
+                        reconnect_outcome.is_success
+                        and isinstance(reconnect_outcome.unwrap(), dict)
+                        and reconnect_outcome.unwrap().get("reconnected")
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 保存生图配置后自动重连执行器失败 error_type=%s",
+                        type(exc).__name__,
+                    )
+                    reconnected = False
+                async with self.controller._control_lock:
+                    result["host_registered"] = bool(self._image_host_registered())
+                    result["auto_reconnected"] = reconnected
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
