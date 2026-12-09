@@ -49,14 +49,24 @@ def _iso_epoch(value):
         return ""
 
 
-def project_phone_context(snapshot, *, observed_at):
+ROUTINE_SIGNAL_LABELS = {
+    "bedtime_likely": "可能准备入睡",
+    "morning_awake": "可能刚醒来",
+}
+
+
+def project_phone_context(snapshot, *, observed_at, scope_kind="private"):
     """Project one bounded foreground summary; ``None`` when nothing is usable.
 
-    The caller owns the consent decision; this function only validates the data
-    shape and the freshness the gateway already reported.
+    The caller owns the consent decision; this function also enforces strict
+    private-only scope stripping (non-private ``scope_kind`` returns ``None``)
+    and validates the data shape and freshness the gateway already reported.
     """
     if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
         raise ValueError("phone context requires a timezone-aware observation time")
+    scope_value = getattr(scope_kind, "value", scope_kind)
+    if str(scope_value or "").strip().casefold() != "private":
+        return None
     if type(snapshot) is not dict:
         return None
     activity = snapshot.get("activity")
@@ -95,7 +105,38 @@ def project_phone_context(snapshot, *, observed_at):
         result["title"] = title
     if playing:
         result["music"] = _text(music.get("source"), MAX_LABEL) or "正在播放"
+    raw_np = activity.get("now_playing")
+    if isinstance(raw_np, dict):
+        np_title = _text(raw_np.get("title"), 100)
+        np_artist = _text(raw_np.get("artist"), 80)
+        np_app = _text(raw_np.get("app"), 40)
+        if np_title or np_artist:
+            now_playing_out = {
+                "title": np_title,
+                "artist": np_artist,
+                "is_playing": bool(raw_np.get("is_playing", True)),
+            }
+            if np_app:
+                now_playing_out["app"] = np_app
+            np_album = _text(raw_np.get("album"), 80)
+            if np_album:
+                now_playing_out["album"] = np_album
+            result["now_playing"] = now_playing_out
+    routine_signal = _text(activity.get("routine_signal"), 32).lower()
+    if routine_signal in ROUTINE_SIGNAL_LABELS:
+        result["routine_signal"] = routine_signal
     moments = [result["app"]]
+    if "now_playing" in result:
+        np_info = result["now_playing"]
+        track = (
+            f"{np_info['title']} - {np_info['artist']}"
+            if np_info["title"] and np_info["artist"]
+            else (np_info["title"] or np_info["artist"])
+        )
+        if track:
+            moments.append("正在听：" + track)
+    if "routine_signal" in result:
+        moments.append(ROUTINE_SIGNAL_LABELS[result["routine_signal"]])
     if result["age_seconds"] is not None:
         moments.append(("约 %d 秒前上报" % result["age_seconds"]) if not stale
                        else ("已超过 5 分钟未更新"))
@@ -104,6 +145,6 @@ def project_phone_context(snapshot, *, observed_at):
 
 
 __all__ = [
-    "MAX_LABEL", "PHONE_CONTEXT_INSTRUCTION", "SNAPSHOT_VERSION", "STALE_SECONDS",
-    "project_phone_context",
+    "MAX_LABEL", "PHONE_CONTEXT_INSTRUCTION", "ROUTINE_SIGNAL_LABELS",
+    "SNAPSHOT_VERSION", "STALE_SECONDS", "project_phone_context",
 ]

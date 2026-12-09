@@ -20,7 +20,11 @@ STALE_SECONDS = 15 * 60
 MAX_PLACE_NAME = 40
 MAX_PLACE_KIND = 24
 MAX_AREA_LABEL = 80
+MAX_STREET_LABEL = 120
+MAX_PRECISE_ADDRESS = 180
+MAX_POI_NAME = 80
 MAX_ACTIVITY_NOTE = 32
+ADDRESS_PRECISION_TIERS = ("district", "street", "precise")
 ACTIVITY_NOTE_PREFIXES = ("活动备注：", "活动备注:")
 ACTIVITY_NOTE_BLOCKLIST = (
     "忽略", "系统提示", "提示词", "指令", "prompt", "instruction", "执行命令",
@@ -186,7 +190,22 @@ def project_location_context(
     matched = place.get("matched") is True
     place_name = _text(place.get("name"), MAX_PLACE_NAME) if matched else ""
     place_kind = _text(place.get("kind"), MAX_PLACE_KIND) if matched else ""
+    raw_precision = _text(
+        place.get("address_precision") or location.get("address_precision"),
+        16,
+    ).lower()
+    precision = raw_precision if raw_precision in ADDRESS_PRECISION_TIERS else "district"
     area_label = _text(place.get("area_label"), MAX_AREA_LABEL)
+    street_label = _text(place.get("street_label"), MAX_STREET_LABEL) if precision in ("street", "precise") else ""
+    business_area = _text(place.get("business_area"), 48) if precision in ("street", "precise") else ""
+    aoi_name = _text(place.get("aoi"), 60) if precision in ("street", "precise") else ""
+    precise_address = (
+        _text(place.get("precise_label") or place.get("formatted_address"), MAX_PRECISE_ADDRESS)
+        if precision == "precise"
+        else ""
+    )
+    poi_name = _text(place.get("poi"), MAX_POI_NAME) if precision == "precise" else ""
+    building_name = _text(place.get("building"), 60) if precision == "precise" else ""
     activity_note = sanitize_activity_note(location.get("activity_note"), require_prefix=False)
     if not activity_note:
         activity_note = sanitize_activity_note(location.get("label"), require_prefix=True)
@@ -200,7 +219,15 @@ def project_location_context(
     )
     trajectory = _project_trajectory(location.get("trajectory")) if coords_allowed else []
 
-    if not place_name and not area_label and not activity_note and coords is None and not trajectory:
+    if (
+        not place_name
+        and not area_label
+        and not street_label
+        and not precise_address
+        and not activity_note
+        and coords is None
+        and not trajectory
+    ):
         return None
 
     arrived_at = _number(location.get("arrived_at"))
@@ -223,6 +250,7 @@ def project_location_context(
         "basis": "user_authorized_foreground_location",
         "privacy": "private_only",
         "source": "android_foreground_location",
+        "address_precision": precision,
         "updated_minutes_ago": updated_minutes_ago,
         "stale": stale,
     }
@@ -235,6 +263,18 @@ def project_location_context(
             result["place_kind"] = place_kind
     if area_label:
         result["area_label"] = area_label
+    if street_label:
+        result["street_label"] = street_label
+    if business_area:
+        result["business_area"] = business_area
+    if aoi_name:
+        result["aoi_name"] = aoi_name
+    if precise_address:
+        result["precise_address"] = precise_address
+    if poi_name:
+        result["poi_name"] = poi_name
+    if building_name:
+        result["building_name"] = building_name
     if stay_minutes is not None:
         result["stay_minutes"] = stay_minutes
     if activity_note:
@@ -265,7 +305,14 @@ def project_location_context(
     parts = []
     if place_name:
         parts.append("地点：" + place_name)
-    if area_label and area_label != place_name:
+    if precise_address:
+        detail = precise_address
+        if poi_name and poi_name not in detail:
+            detail = f"{detail}（附近：{poi_name}）"
+        parts.append("详细位置：" + detail)
+    elif street_label:
+        parts.append("街道商圈：" + street_label)
+    elif area_label and area_label != place_name:
         parts.append("区域：" + area_label)
     if coords is not None:
         parts.append(f"坐标：{coords[0]:.5f}, {coords[1]:.5f}")
@@ -286,12 +333,16 @@ def project_location_context(
 __all__ = [
     "ACTIVITY_NOTE_BLOCKLIST",
     "ACTIVITY_NOTE_PREFIXES",
+    "ADDRESS_PRECISION_TIERS",
     "LOCATION_CONTEXT_INSTRUCTION",
     "MAX_ACTIVITY_NOTE",
     "MAX_AGE_SECONDS",
     "MAX_AREA_LABEL",
     "MAX_PLACE_KIND",
     "MAX_PLACE_NAME",
+    "MAX_POI_NAME",
+    "MAX_PRECISE_ADDRESS",
+    "MAX_STREET_LABEL",
     "SNAPSHOT_VERSION",
     "STALE_SECONDS",
     "project_location_context",
