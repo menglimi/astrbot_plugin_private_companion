@@ -35,9 +35,13 @@ _INT = {"type": "integer"}
 _CHAPTERS = {"type": "array", "items": _object(
     {"chapter_id": _STR, "text": _STR, "title": _STR}, ["chapter_id", "text"])}
 _PARAMETERS = {
-    "create": _object({"title": _STR, "work_type": _STR, "chapters": _CHAPTERS}, ["title", "work_type", "chapters"]),
+    "create": _object({"title": _STR, "work_type": _STR, "chapters": _CHAPTERS,
+                       "cover_asset_id": _STR, "cover_content_hash": _STR, "cover_purpose": _STR},
+                      ["title", "work_type", "chapters"]),
     "save_candidate": _object({"work_id": _STR, "base_revision": _INT, "base_version": _STR,
-                               "chapters": _CHAPTERS}, ["work_id", "base_revision", "base_version", "chapters"]),
+                               "chapters": _CHAPTERS,
+                               "cover_asset_id": _STR, "cover_content_hash": _STR, "cover_purpose": _STR},
+                              ["work_id", "base_revision", "base_version", "chapters"]),
     "adopt": _object({"work_id": _STR, "version_id": _STR, "expected_revision": _INT},
                      ["work_id", "version_id", "expected_revision"]),
     "retract": _object({"work_id": _STR, "expected_revision": _INT}, ["work_id", "expected_revision"]),
@@ -206,6 +210,9 @@ class NativeContentProvider:
         if action in _MUTATIONS:
             arguments["operation_key"] = value["invocation_id"]
         if action in {"create", "save_candidate"}:
+            # Cover intent is host-owned metadata handled by ContentCoverService after commit.
+            for cover_key in ("cover_asset_id", "cover_content_hash", "cover_purpose"):
+                arguments.pop(cover_key, None)
             arguments["chapters"] = tuple(Chapter(**chapter) for chapter in arguments["chapters"])
             arguments.update(contributor=target.contributor, sources=target.sources)
         method = {"list": "list_works", "describe": "get_work", "read": "read_version"}.get(action, action)

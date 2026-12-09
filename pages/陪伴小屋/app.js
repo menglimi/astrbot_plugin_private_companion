@@ -4436,6 +4436,7 @@ function renderOutputOriginal(){
               <dialog class="output-work-dialog" aria-label="作品正文" data-output-work-dialog>
                 <header class="output-panel-heading"><h2 data-output-work-title></h2><form method="dialog"><button class="button small">关闭</button></form></header>
                 <div class="output-work-actions" data-output-work-actions></div>
+                <div class="output-work-cover-hero" data-output-work-cover hidden></div>
                 <div class="output-work-text" data-output-work-text></div>
               </dialog>
             </section>

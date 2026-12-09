@@ -29,7 +29,7 @@ from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from companion_v2.adapters.astrbot.tools import CompositeAstrBotToolPort
 from companion_v2.configuration.registry import FieldRegistry
-from companion_v2.conversation.content.authoring_tasks import authoring_profiles
+from companion_v2.conversation.content.authoring_tasks import authoring_output_budget, authoring_profiles
 from companion_v2.conversation.delivery import DeliveryReceipt, LocalSender
 from companion_v2.conversation.messages import REPLY_KIND
 from companion_v2.conversation.multimodal_gate import MULTIMODAL_GATE_DEFAULTS, resolve_gate_engine
@@ -635,7 +635,7 @@ class MultiHostSession:
                     phone_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
                     reality_text_profile(common.provider_id),
                     image_prompt_authoring_profile(common.provider_id, max_output_tokens=min(4096, common.max_output_tokens)),
-                    *authoring_profiles(common.provider_id, draft_tokens=common.max_output_tokens),
+                    *authoring_profiles(common.provider_id, draft_tokens=authoring_output_budget(common.max_output_tokens, self.models)),
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
                     *((video_narration_profile(video_provider),) if video_provider is not None else ()))

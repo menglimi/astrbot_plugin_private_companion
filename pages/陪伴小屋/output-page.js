@@ -1063,6 +1063,44 @@ window.CompanionOutputPage=(()=>{
     if(!target?.target_id||!role?.role_id||target.scope_kind!=="private")throw new Error("请先选择已绑定的私聊角色");
     return {target_id:target.target_id,role_id:role.role_id};
   };
+  const WORK_COVER_CACHE_MAX=24;
+  const workCoverCache=new Map();
+  const workCoverPending=new Map();
+  const workCoverKey=assetId=>assetId?`${scope}:${assetId}`:"";
+  function safeWorkCoverSrc(cover,fallbackUrl=""){
+    const isSafeData=value=>typeof value==="string"&&/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(value.trim());
+    const isSafeUrl=value=>typeof value==="string"&&(value.startsWith("/astrbot_plugin_private_companion/works/cover?")||value.startsWith("works/cover?"));
+    if(cover&&typeof cover==="object"){
+      const cacheKey=workCoverKey(cover.asset_id);
+      if(cacheKey&&workCoverCache.has(cacheKey))return workCoverCache.get(cacheKey);
+      if(isSafeData(cover.data_url))return cover.data_url.trim();
+      if(isSafeData(cover.thumbnail))return cover.thumbnail.trim();
+      if(cover.available===false)return "";
+      if(isSafeUrl(cover.cover_url))return cover.cover_url;
+    }
+    if(cover?.available===false)return "";
+    return isSafeUrl(fallbackUrl)?fallbackUrl:"";
+  }
+  function bindWorkCoverImages(container){
+    if(!container||typeof container.querySelectorAll!=="function")return;
+    container.querySelectorAll("img[data-output-work-cover-img]").forEach(img=>{
+      const frame=img.closest?.(".output-work-cover,.output-work-cover-frame");
+      const card=img.closest?.(".output-work-card");
+      const hero=img.closest?.("[data-output-work-cover]");
+      const markReady=()=>{if(frame?.dataset)frame.dataset.coverState="ready";};
+      const markError=()=>{
+        if(frame)frame.hidden=true;
+        if(card?.classList)card.classList.remove("has-cover");
+        if(hero){hero.hidden=true;hero.innerHTML="";}
+      };
+      img.addEventListener?.("load",markReady,{once:true});
+      img.addEventListener?.("error",markError,{once:true});
+      if(img.complete){
+        if(img.naturalWidth>0)markReady();
+        else markError();
+      }
+    });
+  }
   function renderWorks(){
     const host=root?.querySelector("[data-output-works-list]");
     if(!host)return;
@@ -1072,12 +1110,21 @@ window.CompanionOutputPage=(()=>{
     const sections=[["writing","正在创作"],["finished","已完成作品"]];
     host.innerHTML=statusBanner+sections.map(([state,label])=>{
       const rows=works.map((item,index)=>({item,index})).filter(({item})=>item.state===state);
-      return `<section><h3>${label}</h3><ul class="output-work-list">${rows.map(({item,index})=>`
-        <li><button type="button" data-output-native-action="work-preview" data-work-index="${index}">
-          <strong>${esc(item.title||"未命名作品")}</strong>
-          <small>${esc([item.work_type,formatTime(item.candidate_at||item.created_at),item.candidate_finished?"已写完，待采用":item.candidate_version?"有续写候选稿":""].filter(Boolean).join(" · "))}</small>
-        </button></li>`).join("")||'<li class="output-work-empty">暂无作品</li>'}</ul></section>`;
+      return `<section><h3>${label}</h3><ul class="output-work-list">${rows.map(({item,index})=>{
+        const title=item.title||"未命名作品";
+        const meta=[item.work_type,formatTime(item.candidate_at||item.created_at),item.candidate_finished?"已写完，待采用":item.candidate_version?"有续写候选稿":""].filter(Boolean).join(" · ");
+        const coverSrc=safeWorkCoverSrc(item.cover,item.cover_url);
+        const coverMarkup=coverSrc
+          ?`<span class="output-work-cover" data-cover-state="loading"><img data-output-work-cover-img src="${esc(coverSrc)}" alt="${esc(title)} 封面" loading="lazy" decoding="async"></span>`
+          :"";
+        return `
+        <li><button type="button" class="output-work-card${coverSrc?" has-cover":""}" data-output-native-action="work-preview" data-work-index="${index}">
+          ${coverMarkup}<span class="output-work-meta"><strong>${esc(title)}</strong>
+          <small>${esc(meta)}</small></span>
+        </button></li>`;
+      }).join("")||'<li class="output-work-empty">暂无作品</li>'}</ul></section>`;
     }).join("");
+    bindWorkCoverImages(host);
   }
   async function loadWorks(){
     const host=root?.querySelector("[data-output-works-list]");
@@ -1098,11 +1145,64 @@ window.CompanionOutputPage=(()=>{
       if(live(id)){worksLoaded=false;host.textContent="暂时无法读取作品。请核对当前私聊角色，然后刷新。";}
     }finally{if(live(id))worksBusy=false;}
   }
+  async function upgradeWorkDialogCover(dialog,cover,item,versionId,id,serial){
+    const key=workCoverKey(cover?.asset_id);
+    if(!key||cover.available===false||workCoverCache.has(key))return;
+    let pending=workCoverPending.get(key);
+    if(!pending){
+      pending=(async()=>{
+        try{
+          const full=await product().request("GET","works/cover",{...worksTarget(),work_id:item.work_id,version_id:versionId,asset_id:cover.asset_id,format:"json"});
+          const dataUrl=safeWorkCoverSrc({data_url:full?.data_url});
+          if(!dataUrl||!live(id))return "";
+          workCoverCache.set(key,dataUrl);
+          if(workCoverCache.size>WORK_COVER_CACHE_MAX){
+            const oldest=workCoverCache.keys().next().value;
+            if(oldest!==undefined)workCoverCache.delete(oldest);
+          }
+          return dataUrl;
+        }catch{
+          return "";
+        }finally{
+          if(workCoverPending.get(key)===pending)workCoverPending.delete(key);
+        }
+      })();
+      workCoverPending.set(key,pending);
+    }
+    const dataUrl=await pending;
+    if(!dataUrl||!live(id)||serial!==workTicket||!dialog.open)return;
+    const img=dialog.querySelector?.("[data-output-work-cover] img[data-output-work-cover-img]");
+    if(img){
+      img.src=dataUrl;
+      const frame=img.closest?.(".output-work-cover-frame");
+      if(frame?.dataset)frame.dataset.coverState="ready";
+    }
+  }
+  function renderWorkDialogCover(dialog,cover,fallbackUrl,item,candidate,versionId,id,serial){
+    const coverHost=dialog.querySelector?.("[data-output-work-cover]");
+    if(!coverHost)return;
+    const src=safeWorkCoverSrc(cover,fallbackUrl);
+    if(!src){
+      coverHost.hidden=true;
+      coverHost.innerHTML="";
+      return;
+    }
+    const title=item.title||"未命名作品";
+    const coverW=typeof cover?.width==="boolean"?NaN:Number(cover?.width);
+    const coverH=typeof cover?.height==="boolean"?NaN:Number(cover?.height);
+    const dims=Number.isInteger(coverW)&&Number.isInteger(coverH)&&coverW>0&&coverH>0?`<small class="output-work-cover-dims">${coverW} × ${coverH}</small>`:"";
+    const type=item.work_type?`<span class="output-work-cover-type">${esc(item.work_type)}</span>`:"";
+    coverHost.hidden=false;
+    coverHost.innerHTML=`<figure class="output-work-cover-frame" data-cover-state="loading"><img data-output-work-cover-img src="${esc(src)}" alt="${esc(title)} 作品封面" decoding="async"></figure><div class="output-work-cover-caption"><span class="output-work-cover-badge">${candidate?"续写候选稿封面":"当前版本封面"}</span>${type}${dims}</div>`;
+    bindWorkCoverImages(coverHost);
+    if(cover?.asset_id&&cover.available!==false)void upgradeWorkDialogCover(dialog,cover,item,versionId,id,serial);
+  }
   async function previewWork(item, candidate){
     const dialog=root?.querySelector("[data-output-work-dialog]");
     if(!dialog||!item)return;
     const id=ticket,serial=++workTicket;
     workSelection={item,candidate};
+    const versionId=candidate?item.candidate_version:item.head_version;
     const body=dialog.querySelector("[data-output-work-text]");
     const actions=dialog.querySelector("[data-output-work-actions]");
     dialog.querySelector("[data-output-work-title]").textContent=item.title||"未命名作品";
@@ -1110,12 +1210,27 @@ window.CompanionOutputPage=(()=>{
       <button class="button small" type="button" data-output-native-action="work-head" aria-pressed="${!candidate}">当前正文</button>
       <button class="button small" type="button" data-output-native-action="work-candidate" aria-pressed="${candidate}">续写候选稿</button>
       ${candidate&&(item.candidate_append_only?'<span>旧版续写片段，请等待完整候选稿。</span>':'<button class="button small primary" type="button" data-output-native-action="work-adopt" disabled>采用这份稿</button>')||""}`:"";
+    const initialCover=candidate?item.candidate_cover:item.cover;
+    const initialFallback=candidate?(item.candidate_cover?.cover_url||""):(item.cover_url||"");
+    const initialSrc=safeWorkCoverSrc(initialCover,initialFallback);
+    renderWorkDialogCover(dialog,initialCover,initialFallback,item,candidate,versionId,id,serial);
     body.textContent="正在读取正文…";
     if(!dialog.open)dialog.showModal();
     try{
-      const params={...worksTarget(),work_id:item.work_id,version_id:candidate?item.candidate_version:item.head_version};
+      const params={...worksTarget(),work_id:item.work_id,version_id:versionId};
       const data=await product().request("GET","works/preview",params);
       if(!live(id)||serial!==workTicket||!dialog.open)return;
+      if("cover" in data||"cover_url" in data){
+        const nextCover=data.cover;
+        const nextFallback=data.cover_url||"";
+        const nextSrc=safeWorkCoverSrc(nextCover,nextFallback);
+        const initialKey=workCoverKey(initialCover?.asset_id);
+        const upgradedSrc=initialKey?workCoverCache.get(initialKey):"";
+        const sameCover=(!initialSrc&&!nextSrc)||(!!initialCover?.asset_id&&nextCover?.asset_id===initialCover.asset_id&&!!nextSrc&&(nextSrc===initialSrc||(!!upgradedSrc&&nextSrc===upgradedSrc)));
+        if(!sameCover){
+          renderWorkDialogCover(dialog,nextCover,nextFallback,item,candidate,versionId,id,serial);
+        }
+      }
       body.replaceChildren();
       const chapters=Array.isArray(data.chapters)?data.chapters:[];
       for(const chapter of chapters){
@@ -1772,7 +1887,7 @@ window.CompanionOutputPage=(()=>{
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
     albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";externalLightboxItems=[];albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
-    authoringStatus=null;promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
+    authoringStatus=null;workCoverCache.clear();workCoverPending.clear();promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
   }
   function mount(node){
     unmount();root=node;scope=product()?.scopeKey?.()||"";albumAutoLoad=window.CompanionAutoScroll?window.CompanionAutoScroll.isEnabled():true;works=[];worksLoaded=false;worksBusy=false;workSelection=null;authoringStatus=null;expanded=new Set();tests=new Map();testKeys=new Map();notice="";bad=false;observation=null;observationError="";observationRefreshedAt="";sceneError="";

@@ -26,6 +26,19 @@ FIELDS = (
 )
 
 DEFAULTS = {field.field_id.rsplit(".", 1)[-1]: field.default for field in FIELDS}
+MAX_DIRECTION_PROMPT_CHARS = 1200
+
+
+def normalize_direction_prompt(raw: object, *, max_chars: int = MAX_DIRECTION_PROMPT_CHARS) -> str:
+    """Trim and safely bound a role's authoring direction prompt without altering stored config."""
+    if type(raw) is not str:
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars - 1)].rstrip() + "…"
 
 
 def configuration_fields():
@@ -115,8 +128,11 @@ def select_work_id(title, items):
 
 def prompt(request, materials, *, settings, work_type="", scheduled=False):
     """Render one validated request, including this installation's direction."""
-    direction = settings.direction_prompt.strip()
-    brief = request["brief"] if not direction else f"{direction}\n{request['brief']}"
+    direction = normalize_direction_prompt(settings.direction_prompt)
+    if not direction or direction in request["brief"]:
+        brief = request["brief"]
+    else:
+        brief = f"{direction}\n{request['brief']}"
     return authoring.authoring_prompt(request["action"], brief, materials,
         base_version=request["base_version"], work_type=work_type, scheduled=scheduled)
 
@@ -149,6 +165,7 @@ def continuation(request, arguments):
     return Continuation(work_id, base, revision)
 
 
-__all__ = ["AUTHORING_ACTIONS", "AuthoringSettings", "Continuation", "DEFAULTS", "FIELDS", "GROUP", "OWNER",
-           "configuration_fields", "continuation", "effective_settings", "select_work_id",
+__all__ = ["AUTHORING_ACTIONS", "AuthoringSettings", "Continuation", "DEFAULTS", "FIELDS", "GROUP",
+           "MAX_DIRECTION_PROMPT_CHARS", "OWNER", "configuration_fields", "continuation",
+           "effective_settings", "normalize_direction_prompt", "select_work_id",
            "parse_draft", "prepare", "prompt", "target_for"]

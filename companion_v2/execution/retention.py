@@ -42,7 +42,7 @@ _SQL_IN_CHUNK_SIZE = 400
 _GRAPH_CACHE_MAX = 32
 
 _PROTECTED_DELIVERY_STATES = ("pending", "dispatched", "accepted", "unknown")
-_PROTECTED_ASSET_KINDS = ("qzone.life_image", "role.daily_outfit")
+_PROTECTED_ASSET_KINDS = ("qzone.life_image", "role.daily_outfit", "content.work.cover")
 _PROTECTED_IMAGE_ACTIONS = ("image.generate", "image.edit", "image.mask_edit")
 _CORE_TOOL_PREFIX = "astrbot.core-tool."
 _CORE_TOOL_PREFIX_END = _CORE_TOOL_PREFIX[:-1] + chr(ord(_CORE_TOOL_PREFIX[-1]) + 1)
