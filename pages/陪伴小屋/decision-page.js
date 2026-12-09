@@ -20,6 +20,7 @@ window.CompanionDecisionPage = (() => {
   let root = null;
   let activeView = "overview";
   let replyStatus = null;
+  let unsubExperience = null;
   /* 当前窗口的作用域（private / group）。由挂载方给出；空串表示还没读到，
      按「不知道」处理，只显示不分作用域的页签。 */
   let scopeKind = "";
@@ -141,7 +142,7 @@ window.CompanionDecisionPage = (() => {
     if (!ready(settings)) return "";
     if (settings.group_debounce_enabled === false || settings.group_debounce_preset === "off") return "off";
     const preset = settings.group_debounce_preset;
-    if (["standard", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
+    if (["standard", "smart_natural", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
     if (settings.group_burst_enabled === true) {
       return settings.group_burst_merge_scope === "group" ? "group_burst" : "speaker_burst";
     }
@@ -153,6 +154,7 @@ window.CompanionDecisionPage = (() => {
     return ({
       off: "已关闭",
       standard: "标准合并",
+      smart_natural: "智能自然·情景防抖",
       speaker_burst: "活跃群·按发言人",
       group_burst: "活跃群·同题合并",
       custom: "高级自定义",
@@ -163,6 +165,7 @@ window.CompanionDecisionPage = (() => {
     if (!preset) return pending();
     if (preset === "off") return "0 秒等待 · 逐条进入回复判定";
     if (preset === "standard") return "平时 0.8–1.6 秒合并连发 · 高峰合并关闭";
+    if (preset === "smart_natural") return "情景动态合并连发 · 裸图自动等 4 秒配文";
     if (preset === "speaker_burst") return "高峰 10 秒≥4 条切入 6 秒按发言人防抖";
     if (preset === "group_burst") return "共用窗口内合并同题，10 秒内满 4 条时等 6 秒";
     const minS = (Number(settings.group_debounce_min_ms ?? 800) / 1000).toFixed(1).replace(/\.0$/, "");
@@ -201,6 +204,7 @@ window.CompanionDecisionPage = (() => {
         </div>
         <button type="button" class="button small primary" data-decision-open="laya">进入控制中心 ›</button>
       </section>
+      ${window.CompanionExperiencePresets?.renderCard?.({ variant: "compact", surface: "decision" }) || ""}
       <div class="decision-stats decision-stats-five">
         ${stat("近期群聊判定", records ? `${records.length} / ${shown(limit)} 条` : "—",
           records ? "当前群聊窗口 · 不含消息正文" : "选择群聊窗口后读取")}
@@ -410,6 +414,12 @@ window.CompanionDecisionPage = (() => {
   }
 
   function onClick(event) {
+    if (window.CompanionExperiencePresets?.handleActionClick?.(event, {
+      onRefresh: () => {
+        void window.CompanionReplyPage?.state?.instance?.refresh?.();
+        renderPanels(["overview", "tempo", "safety"]);
+      },
+    })) return;
     const retry = event.target?.closest?.("[data-participation-retry]");
     if (retry) {
       /* 只重读这一张卡的来源：读失败的那一处才需要重新发起，另一处不该被连带
@@ -861,6 +871,12 @@ window.CompanionDecisionPage = (() => {
     /* 挂载方给的是插件相对路径（页面桥只收这种），这里只管在后面拼子路径。 */
     harassment.endpoint = nextEndpoint;
     render(options.groupSettingsMarkup || "");
+    if (!unsubExperience && typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (root) renderPanels(["overview"]);
+      });
+      void window.CompanionExperiencePresets.refreshLiveStatus?.();
+    }
     if (harassment.endpoint && harassmentApplies() && !harassment.data) void loadHarassment();
   }
 
@@ -884,6 +900,7 @@ window.CompanionDecisionPage = (() => {
   }
 
   function unmount() {
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     window.CompanionLayaControlCenter?.unmount?.();
     if (root) {
       root.removeEventListener?.("click", onClick);

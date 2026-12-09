@@ -639,22 +639,31 @@ window.CompanionReplyPage = (() => {
       framework_guard_replacement: 2, model_failure_notice: 2},
     searchAliases: {
       reply_length_preference: [
-        "回复篇幅", "回复太长", "回复简短", "字数控制", "短话", "小作文", "精简回复",
+        "回复篇幅", "回复长短", "长短", "字数长短", "说话太长", "回复太长", "回复简短", "字数控制", "短话", "小作文", "精简回复", "hfpf", "hfcd",
       ],
       max_segments: [
         "最多消息数", "气泡条数", "拆成几条", "分条上限",
       ],
       group_air_guard_mode: [
-        "防话痨", "硬节奏", "轮次欠债", "空气护栏约束", "温和提示",
+        "读空气", "群聊读空气", "防话痨", "硬节奏防话痨", "硬节奏", "轮次欠债", "空气护栏", "空气护栏约束", "温和提示", "dkq", "fhl", "kqhl",
+      ],
+      group_air_guard_polite_loop_limit: [
+        "客套循环", "礼貌刷屏", "礼貌复读", "礼貌收尾", "ktxh",
+      ],
+      reply_quote_enabled: [
+        "引用回复", "开启引用", "智能引用开关", "引用触发消息", "yyhf",
       ],
       reply_quote_policy: [
-        "智能引用", "按距离引用", "楼层引用", "消息引用策略",
+        "智能引用", "智能距离引用", "什么时候引用回复", "隔几条引用", "按距离引用", "楼层引用", "消息引用策略", "znyy", "xxyy",
+      ],
+      reply_mention_speaker_enabled: [
+        "回复艾特", "艾特发言人", "群聊艾特", "回复@", "hfat",
       ],
       strip_action_brackets_enabled: [
-        "清理括号", "去括号", "动作戏括号", "戏腔净化", "保留颜文字",
+        "去括号", "舞台腔", "去掉星号动作", "舞台动作", "戏精括号", "去动作括号", "清理括号", "动作戏括号", "戏腔净化", "保留颜文字", "qkh", "wtq", "qlkh",
       ],
       attention_drift_level: [
-        "话题联想", "注意力漂移", "接梗吐槽", "活泼度",
+        "话题联想", "走神", "发散联想", "灵动接话", "接话活泼", "注意力漂移", "接梗吐槽", "活泼度", "htlx", "zs",
       ],
       model_failure_notice: [
         "兜底文案", "模型失败", "失联回复", "故障兜底", "防OOC", "破功", "model_failure_notice",
@@ -679,8 +688,8 @@ window.CompanionReplyPage = (() => {
         "group_debounce", "group_debounce_enabled",
       ],
       group_debounce_preset: [
-        "群聊防抖", "群防抖", "群聊防抖预设", "防抖档位", "标准合并", "活跃群防抖",
-        "按发言人防抖", "刷屏大群", "全群背景聚合", "关闭防抖", "高级自定义",
+        "情景防抖", "智能自然", "裸图等待", "裸图等图说", "群聊防抖", "群防抖", "群聊防抖预设", "防抖档位", "标准合并", "活跃群防抖",
+        "按发言人防抖", "刷屏大群", "全群背景聚合", "关闭防抖", "高级自定义", "qjfd", "qlfd",
         "group_debounce_preset", "group_high_intensity_queue",
       ],
       group_burst_enabled: [
@@ -986,14 +995,17 @@ window.CompanionReplyPage = (() => {
       ["上限", `最多 ${maxSegments} 条`],
     ].map(([label, value]) => `<span class="text-chip"><small>${e(label)}</small>`
       + `<strong>${e(value)}</strong></span>`).join("");
-    const undoSnap = window.CompanionQuickstartWizard?.getLastExperienceUndo?.() || null;
-    const expStrip = `<div class="text-exp-strip" data-experience-preset-bar role="region" aria-label="互动质感一键切换">`
-      + `<div class="text-exp-copy"><strong>互动质感一键预设</strong><small>点选后先看纯中文前后差异再确认，逐组版本锁安全保存，随时一键撤销。</small></div>`
-      + `<div class="text-exp-actions">`
-      + `<button type="button" class="button small" data-experience-preset="classic_original">🌿 经典原味</button>`
-      + `<button type="button" class="button small primary" data-experience-preset="natural_upgraded">✨ 灵动升级（推荐）</button>`
-      + (undoSnap ? `<button type="button" class="button small" data-experience-undo>撤销刚才的「${e(undoSnap.presetLabel)}」</button>` : "")
-      + `</div></div>`;
+    const expApi = window.CompanionExperiencePresets || window.CompanionQuickstartWizard;
+    const undoSnap = expApi?.getLastExperienceUndo?.() || null;
+    const expStrip = typeof window.CompanionExperiencePresets?.renderCard === "function"
+      ? window.CompanionExperiencePresets.renderCard({ variant: "strip", surface: "expression", undo: undoSnap })
+      : `<div class="text-exp-strip" data-experience-preset-bar role="region" aria-label="体验模式一键切换">`
+        + `<div class="text-exp-copy"><strong>体验模式一键切换</strong><small>点选先看纯中文前后差异再落盘，随时一键撤销。</small></div>`
+        + `<div class="text-exp-actions">`
+        + `<button type="button" class="button small" data-experience-preset="classic_original">🌿 经典原味</button>`
+        + `<button type="button" class="button small primary" data-experience-preset="natural_upgraded">✨ 灵动升级（推荐）</button>`
+        + (undoSnap ? `<button type="button" class="button small" data-experience-undo>撤销刚才的「${e(undoSnap.presetLabel)}」</button>` : "")
+        + `</div></div>`;
     return `<section class="text-hero${enabled ? "" : " is-off"}" data-text-hero>`
       + `<div class="text-hero-copy"><p class="text-hero-kicker">TEXT / 分段回复</p>`
       + `<h2>${e(title)}</h2><p class="text-hero-lede">${e(lede)}</p>`
@@ -2413,15 +2425,16 @@ window.CompanionReplyPage = (() => {
       return;
     }
     const expPreset = event.target.closest("[data-experience-preset]")?.dataset.experiencePreset;
-    if (expPreset && typeof window.CompanionQuickstartWizard?.openExperiencePresetDialog === "function") {
-      void window.CompanionQuickstartWizard.openExperiencePresetDialog(expPreset, {
+    const expApi = window.CompanionExperiencePresets || window.CompanionQuickstartWizard;
+    if (expPreset && typeof expApi?.openExperiencePresetDialog === "function") {
+      void expApi.openExperiencePresetDialog(expPreset, {
         onApplied: () => { instance?.refresh?.(); renderTextHero(); },
       });
       return;
     }
     if (event.target.closest("[data-experience-undo]")
-        && typeof window.CompanionQuickstartWizard?.undoLastExperiencePreset === "function") {
-      void window.CompanionQuickstartWizard.undoLastExperiencePreset().then(() => {
+        && typeof expApi?.undoLastExperiencePreset === "function") {
+      void expApi.undoLastExperiencePreset().then(() => {
         instance?.refresh?.();
         renderTextHero();
       });

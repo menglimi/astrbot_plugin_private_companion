@@ -2328,7 +2328,7 @@ window.CompanionContactPage = (() => {
             srcNumber("proactive_persona_judge_threshold", "自评阈值", "", 0, 100, ""),
             srcNumber("proactive_persona_judge_cache_minutes", "自评缓存", "分钟", 0, 720, ""),
           ]},
-        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀（默认关闭）", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
+        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
           active:cacheSharingOn, fields:[
             srcNumber("cache_sharing_history_turns", "复用对话轮数", "条", 0, 24, "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。"),
           ]},

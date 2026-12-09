@@ -101,6 +101,22 @@ INTENTIONAL = {
     "proactive.contact": {
         "important_dates": "旧版手动日期清单仅保留后端兼容；页面不再要求填写，生日与纪念日自动读取角色和当前私聊资料",
     },
+    "conversation.image_output": {
+        "translated_prompt_cache_json": "系统自动维护的翻译提示词缓存 JSON，不向用户暴露原始缓存框",
+    },
+    "conversation.presentation": {
+        "rules_enabled": "历史快照兼容字段，前端始终归一化为 true，不暴露独立开关",
+        "file_understanding_formats": "已由可视化多选格式组 file_understanding_format_groups 取代，仅保留后端兼容",
+        "private_debounce_semantic_enabled": "已由三档 private_debounce_semantic_mode 取代，仅保留后端兼容",
+        "private_interrupt_mode": "后台防打断策略保留默认值，不单独向新手暴露",
+        "voice_fallback_provider_ids": "语音备用链已通过 _conf_schema.json 的 voice_reply.fallback_provider_ids 统一暴露与搜索",
+        "voice_ja_fallback_provider_ids": "日语语音备用链已通过 _conf_schema.json 的 voice_reply.ja_fallback_provider_ids 统一暴露与搜索",
+    },
+    "memory": {
+        "ownership_mode": "记忆归属模式由生态自动检测托管，不向普通用户手动编辑",
+        "delegate_group_memory": "群聊记忆委派由生态自动检测托管",
+        "pause_background_reflection_when_delegated": "记忆委派期间后台反思暂停策略由生态自动检测托管",
+    },
     "knowledge": {
         "import_enabled": "旧世界书导入设置保留在后端合同中；当前页面只管理官方知识库来源",
         "import_paths": "当前页面不接收原始文件路径，避免保存后没有可用的导入管理入口",
@@ -118,6 +134,15 @@ INTENTIONAL = {
     },
     "role.life": {},
 }
+
+# 一个后端配置组在前端可能按作用域拆成多个 spec 块（例如 private_access 与安装全局的
+# private_access_installation）。自检时合并这两份 spec，避免漏判或误报。
+COMPANION_SPECS = {
+    "private_access": ("private_access_installation",),
+}
+
+DEFAULT_OFF_CLAIM = re.compile(r"(?:^|[（(])默认关闭(?:[）)；;，,。.]|$)")
+DEFAULT_ON_CLAIM = re.compile(r"(?:^|[（(])默认开启(?:[）)；;，,。.]|$)")
 
 # 在其他页面单独维护的字段。审计时确认它们仍由指定页面承接，避免把
 # 拆分后的成员编辑器误报成通用工作台缺少控件。
@@ -234,12 +259,31 @@ def main():
                 problems.append(f"分区 {kind} ({group}): 承接页面 {page} 不存在")
                 continue
             sources.append(path.read_text(encoding="utf-8"))
+        combined_source = "\n".join(sources)
         wanted = {prefix + name for name in short for prefix in entry.get("prefixes", ("",))}
-        if sources and not any(candidate in "\n".join(sources) for candidate in wanted):
+        if sources and not any(candidate in combined_source for candidate in wanted):
             problems.append(f"分区 {kind} ({group}): 承接页面里找不到任何字段名，控件可能已被删掉")
+        # 逐字段覆盖检查：补齐 DEDICATED_EDITORS 原本只查「至少出现 1 个字段名」的盲区。
+        excused_dedicated = set(INTENTIONAL.get(group, {}))
+        prefixes = entry.get("prefixes", ("",))
+        for name in sorted(short - excused_dedicated):
+            if any((prefix + name) in combined_source for prefix in prefixes):
+                continue
+            # 兼容已知的动态模板字段拼名（如 state-maintenance 的 home_show_* / cycle_* 与 perception 的 life_* / *_limit）
+            if kind == "role.state" and (
+                name.startswith(("home_show_", "home_only_special_", "cycle_"))
+                or name.endswith(("_enabled", "_expression_prompt"))
+            ):
+                continue
+            if kind == "conversation.perception" and (
+                name.startswith("life_")
+                or name.endswith(("_context_limit", "_context_max_chars"))
+            ):
+                continue
+            problems.append(f"专用编辑器 {kind} ({group}): 字段 {name} 未出现在承接页面 {', '.join(pages)}")
 
     for kind, module_name in MODULES.items():
-        group, short, _ = backend_fields(module_name)
+        group, short, defaults = backend_fields(module_name)
         if not short:
             problems.append(f"分区 {kind}: {module_name} 没声明字段")
             continue
@@ -259,10 +303,17 @@ def main():
                 problems.append(f"分区 {kind} ({group}): 字段 {name} 没有专用控件声明")
             continue
 
-        entry = spec[kind]
-        order = set(entry.get("order", []))
-        labels = set(entry.get("labels", {}))
-        sections = {name for section in entry.get("sections", []) for name in section["fields"]}
+        spec_entries = [spec[kind]] + [
+            spec[extra] for extra in COMPANION_SPECS.get(kind, ()) if extra in spec
+        ]
+        order = {name for item in spec_entries for name in item.get("order", [])}
+        labels = {name for item in spec_entries for name in item.get("labels", {})}
+        sections = {
+            name
+            for item in spec_entries
+            for section in item.get("sections", [])
+            for name in section["fields"]
+        }
 
         for name in sorted(short - order - excused):
             problems.append(f"{kind} ({group}): 字段 {name} 没有控件声明（order 缺）")
@@ -271,6 +322,21 @@ def main():
         if sections:
             for name in sorted(short - sections - excused):
                 problems.append(f"{kind} ({group}): 字段 {name} 没落进任何段落（sections 缺）")
+        # 门禁：默认值文案漂移检测（避免后端默认已翻 True，前端标签/说明仍写「默认关闭」）。
+        for item in spec_entries:
+            item_labels = item.get("labels") or {}
+            item_helps = item.get("helps") or {}
+            for name in sorted(short):
+                default_val = defaults.get(name)
+                if not isinstance(default_val, bool):
+                    continue
+                for text_kind, text in (("label", item_labels.get(name, "")), ("help", item_helps.get(name, ""))):
+                    if not isinstance(text, str) or not text:
+                        continue
+                    if default_val is True and DEFAULT_OFF_CLAIM.search(text):
+                        problems.append(f"{kind} ({group}).{name}: 前端 {text_kind} 声称「默认关闭」，但后端默认值为 True")
+                    if default_val is False and DEFAULT_ON_CLAIM.search(text):
+                        problems.append(f"{kind} ({group}).{name}: 前端 {text_kind} 声称「默认开启」，但后端默认值为 False")
 
     # 词条编辑器（word-list）的注册默认值必须读得懂。后端允许换行/逗号/分号
     # 分隔的旧写法，前端若只认 JSON 数组，默认值会被读成 0 个词条、valid=false，

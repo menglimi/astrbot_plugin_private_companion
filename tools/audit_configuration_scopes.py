@@ -169,6 +169,7 @@ def inventory():
     targets["conversation.presentation"] = ConfigLayer.ROLE.value
     targets["conversation.perception"] = inspect.signature(PerceptionManagement.__init__).parameters["layer"].default.value
     targets["memory"] = inspect.signature(MemoryManagement.settings).parameters["layer"].default
+    targets.setdefault("role.soul", ConfigLayer.ROLE.value)
     field_targets = {"role.state." + name: ConfigLayer.ROLE.value if role_preference(name)
                      else ConfigLayer.WINDOW.value for name in STATE_DEFAULTS}
 

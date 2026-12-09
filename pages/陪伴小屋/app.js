@@ -6820,7 +6820,7 @@ const searchIndex=[
   ['首页与小屋','生活总览、观察与家具能力','house','life','home',{aliases:['首页','小屋','总览']}],
   ['布置房间','切换小屋场景主题、房屋样式与家具摆放','sofa','life','home',{roomEditor:true,aliases:['房间布置','家具摆放','场景主题','房屋样式','装修小屋','小屋布局']}],
   ['状态与日程','身体与心情状态、生理期、睡眠与日程规划细化','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情','日程细化','日程密度']}],
-  ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
+  ['日记与生活','日记、睡眠、阅读书架、书籍原文导入与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境','书籍导入','导入书籍','添加阅读原文','阅读书架','sjdr']}],
   ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
   ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
   ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定','人设工坊','配置层级','窗口覆盖']}],
@@ -6828,7 +6828,7 @@ const searchIndex=[
   ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化','人设工坊','长人设']}],
   ['世界知识','世界设定、导入来源与注入上限','book-open-text','manage','governance',{subtab:'knowledge',aliases:['世界观','知识库']}],
   ['关系网','查看用户与群聊之间的连接关系','network','manage','identity',{aliases:['人物关系']}],
-  ['用户','用户目录、逐人资料与私聊默认权限','users-round','manage','identity-people',{aliases:['用户目录','私聊权限','陌生号']}],
+  ['用户','用户目录、逐人资料、核心用户人工资料编辑与私聊默认权限','users-round','manage','identity-people',{aliases:['用户目录','私聊权限','陌生号','核心用户资料','修改核心资料','核心成员编辑','人工关系资料','hxzl']}],
   ['群聊','群聊目录、群内成员与成员线索','messages-square','manage','identity-groups',{aliases:['群聊目录','群成员','成员线索']}],
   ['跨窗口与跨群递话','私聊与群聊目标、确认和成员权限','corner-up-right','manage','identity-access',{aliases:['访问规则','递话','转告']}],
   ['关系与情感','角色关系记录、好感与情感状态','heart-handshake','manage','identity-feelings',{aliases:['情感','好感','关系记录']}],
@@ -6848,7 +6848,7 @@ const searchIndex=[
   ['外部资讯','外部资讯来源、网络探索与每日资讯池配置','newspaper','manage','perception',{perceptionTab:'config-news:perception-detail-external',aliases:['资讯来源','AI 资讯','网络探索','外部资讯与检索','每日资讯']}],
   ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
   ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
-  ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
+  ['决策','本轮唤醒、回复节奏、安全防护、体验模式与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护','体验模式','灵动升级','经典原味','情景防抖','读空气','防话痨']}],
   ['Laya 决策控制中心','统一管理全部 Laya / JEV 模块开关、一键预设与内置联动门控','cpu','manage','decision',{subtab:'laya',decisionView:'laya',aliases:['Laya 控制中心','决策控制中心','控制中心','决策中心','统一配置','Laya 统一配置','Laya','JEV','laya','jev']}],
   ['行动','QQ 空间能力开关、频控与主题策略、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间','空间能力开关','频控与主题策略']}],
   ['主动联系','主动契机、强度档位、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门','强度档位','主动联系强度','联系节奏']}],
@@ -6886,11 +6886,11 @@ const searchIndex=[
   ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
   ['设置层管理','查看全局/角色/关系/会话覆盖差异，安全删除多余设置层与一键清理空壳层','layers','manage','data',{subtab:'layers',aliases:['删除设置层','设置层','配置层级','空壳层清理','空壳层','幽灵层','恢复继承','清除覆盖','清除窗口覆盖']}],
   ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与跨平台共享窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型','跨平台','跨平台共用','共享角色','微信']}],
-  ['开始使用','首次连接、陪伴通用模型、选择对象、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南']}],
+  ['开始使用','体验模式切换（经典原味 ↔ 灵动升级）、首次连接、陪伴通用模型、内置部署技能与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置','部署指南','体验模式','体验预设','灵动升级','经典原味','自然活人','大升级','ldsj','jdyw','tyms']}],
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
-  ['外观与设置','主题、密度、圆角、字号、动效与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒']}],
+  ['外观与设置','主题、密度、圆角、字号、动效、体验模式与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒','体验模式','灵动升级','经典原味']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
@@ -7051,6 +7051,10 @@ const SEARCH_RECENT_STORAGE_KEY='companion-v2-search-recent';
 const SEARCH_RECENT_MAX=5;
 const SEARCH_SCOPE_ORDER=['all','settings','pages','actions'];
 const SEARCH_QUICK_ACTIONS=[
+  {id:'open_experience_preset_upgraded',title:'一键切换「✨ 灵动升级」体验模式（推荐）',desc:'预览纯中文差异并启用自然活人体验升级（情景防抖、硬防话痨、智能距离引用、去括号、真睡眠与体感短语），支持一键撤销',icon:'sparkles',inlineAction:'',aliases:['灵动','灵动升级','体验模式','体验预设','升级模式','自然活人','活人感','活人升级','对标','一键升级','大升级','ldsj','ld','tyms','natural_upgraded','experience_preset'],
+   available:()=>typeof window.CompanionExperiencePresets?.openExperiencePresetDialog==='function'},
+  {id:'open_experience_preset_classic',title:'切换回「🌿 经典原味」体验模式',desc:'预览纯中文差异并恢复经典稳健互动与表达节奏，支持一键撤销',icon:'leaf',inlineAction:'',aliases:['经典','经典原味','经典模式','Classic','体验模式','体验预设','恢复经典','传统模式','jdyw','jdms','tyms','classic_original','experience_preset'],
+   available:()=>typeof window.CompanionExperiencePresets?.openExperiencePresetDialog==='function'},
   {id:'toggle_simple_private',title:'切换精简私聊视图',desc:'单人私聊一键折叠或展开群聊与高阶分区（不丢配置）',icon:'sparkles',inlineAction:'simple_private',aliases:['精简私聊','单人私聊视图','完整视图','折叠分区','simple_private'],
    available:()=>{const prod=typeof product!=='undefined'?product:window.CompanionProduct;return typeof prod?.setViewMode==='function'&&Array.isArray(window.CompanionShell?.SIMPLE_PRIVATE_HIDDEN_SECTIONS);}},
   {id:'cycle_theme',title:'切换深浅配色主题',desc:'在日间庭院与夜间深色主题间一键切换，即时同步工作区',icon:'palette',inlineAction:'theme',aliases:['切换主题','深色模式','浅色模式','夜间模式','配色主题'],
@@ -7264,6 +7268,17 @@ function runSearchQuickAction(action){
     const ok=runSafeInlinePreference(action.inlineAction);
     if(ok&&$('#searchDialog')?.open)renderSearch();
     return ok;
+  }
+  if(action.id==='open_experience_preset_upgraded'||action.id==='open_experience_preset_classic'){
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
+    const presetId=action.id==='open_experience_preset_upgraded'?'natural_upgraded':'classic_original';
+    void window.CompanionExperiencePresets?.openExperiencePresetDialog?.(presetId,{
+      onApplied:res=>{
+        if(res?.message&&typeof toast==='function')toast(res.message);
+        window.CompanionReplyPage?.state?.instance?.refresh?.();
+      },
+    });
+    return true;
   }
   if(action.id==='open_quickstart_wizard'){
     if(typeof closeSearch==='function')closeSearch({restoreFocus:false});
@@ -7828,7 +7843,7 @@ function expandAncestorDetails(node){
 }
 function applySearchHighlight(element){
   if(!element)return;
-  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
+  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, .exp-hero-card, .exp-hero-panel, .exp-compact-bar, label')||element;
   if(!target?.classList)return;
   target.classList.remove('is-search-target');
   void target.offsetWidth;
@@ -8204,6 +8219,20 @@ async function openSearchSetting(result){
       if(typeof openRoomEditor==='function')openRoomEditor();
       if(location.selector){
         waitAndFocusTarget({root:location.root||'#roomEditor',selector:location.selector,highlight:true},jump);
+      }
+      return;
+    }
+    /* 体验模式直达：导航到开始使用高亮卡片，并在浏览器模态可用时直接弹出纯中文对比切换窗。 */
+    if(location.openExperiencePreset){
+      waitAndFocusTarget({root:location.root||'#setupGuideHost',selector:location.selector||'[data-experience-presets-host], #setupGuideHost',highlight:true},jump);
+      const canModal=typeof document?.createElement==='function'&&Boolean(document.body)&&typeof document.createElement('dialog')?.showModal==='function';
+      if(canModal&&typeof window.CompanionExperiencePresets?.openExperiencePresetDialog==='function'){
+        void window.CompanionExperiencePresets.openExperiencePresetDialog(location.openExperiencePreset,{
+          onApplied:res=>{
+            if(res?.message&&typeof toast==='function')toast(res.message);
+            window.CompanionReplyPage?.state?.instance?.refresh?.();
+          },
+        });
       }
       return;
     }

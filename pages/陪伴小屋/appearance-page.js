@@ -98,7 +98,7 @@ window.CompanionAppearancePage = (() => {
     </div>
   `;
 
-  let root = null, state = null, version = 0, unsubBrandIcon = null;
+  let root = null, state = null, version = 0, unsubBrandIcon = null, unsubExperience = null;
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g,
     ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -307,6 +307,7 @@ window.CompanionAppearancePage = (() => {
     if (!state) state = blank();
     root.innerHTML = `<div class="ap-page">
       <p class="ap-intro">这些偏好会按当前 Dashboard 账号保存到插件数据，点击后立即生效。主题、密度、圆角、字号与动效都会同步反映在下方预览中。</p>
+      ${window.CompanionExperiencePresets?.renderCard?.({ variant: "compact", surface: "appearance" }) || ""}
       <section class="ap-section" aria-labelledby="ap-section-preview-title">
         <header class="ap-section-head">
           <span class="ap-section-number">01</span>
@@ -421,6 +422,7 @@ window.CompanionAppearancePage = (() => {
 
   function onClick(event) {
     const target = event.target;
+    if (window.CompanionExperiencePresets?.handleActionClick?.(event, { onRefresh: () => { if (root) render(); } })) return;
     const brandBtn = target.closest("[data-ap-brand-icon]");
     if (brandBtn) { window.CompanionBrandIcon?.openModal?.(brandBtn); return; }
     if (target.closest("[data-ap-brand-icon-reset]")) { void window.CompanionBrandIcon?.resetToDefault?.(); return; }
@@ -551,6 +553,12 @@ window.CompanionAppearancePage = (() => {
         if (ticket === version && root) render();
       });
     }
+    if (typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (ticket === version && root) render();
+      });
+      void window.CompanionExperiencePresets.refreshLiveStatus?.();
+    }
     /* product.appearance() 在宿主注入完成前读不到值。挂载时如果不是 ready，
        补一次读取——不轮询，只补一拍，避免在预览环境里空转。 */
     if (!state.ready) setTimeout(() => {
@@ -564,6 +572,7 @@ window.CompanionAppearancePage = (() => {
 
   function unmount() {
     if (unsubBrandIcon) { try { unsubBrandIcon(); } catch (_) {} unsubBrandIcon = null; }
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     root?.removeEventListener("click", onClick);
     window.removeEventListener?.("companion:view-mode-changed", syncViewMode);
     root = null; state = null;

@@ -233,6 +233,7 @@ window.CompanionSetup = (() => {
   let activeStep = "";
   let wizardReopened = false;
   let quickstartOpen = false;
+  let unsubExperience = null;
   let setupHealth = null;
   let setupHealthBusy = false;
   let setupTargets = null;
@@ -1234,6 +1235,7 @@ window.CompanionSetup = (() => {
           <button type="button" class="setup-hero-tool" data-setup-action="advanced-open">快速配置</button>
         </div>
       </header>
+      ${window.CompanionExperiencePresets?.renderCard?.({ variant: "hero", surface: "setup" }) || ""}
       ${upgradeCard()}
       ${mcCard}
       ${healthChecklistMarkup()}
@@ -1284,6 +1286,7 @@ window.CompanionSetup = (() => {
     }
     if (state.ready && !wizardReopened) {
       root.innerHTML = renderStartGuide();
+      void window.CompanionExperiencePresets?.refreshLiveStatus?.();
       return;
     }
     const step = currentStep();
@@ -1927,6 +1930,12 @@ window.CompanionSetup = (() => {
       return;
     }
     if (busy) return;
+    if (window.CompanionExperiencePresets?.handleActionClick?.(event, {
+      onRefresh: res => {
+        if (res?.message) notice = res.message;
+        if (root) render();
+      },
+    })) return;
     const gotoStepButton = event.target.closest?.("[data-setup-goto-step]");
     if (gotoStepButton) {
       const targetStep = gotoStepButton.dataset.setupGotoStep;
@@ -2130,6 +2139,11 @@ window.CompanionSetup = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
+    if (typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen) render();
+      });
+    }
     state = null;
     notice = "";
     progressError = "";
@@ -2181,6 +2195,7 @@ window.CompanionSetup = (() => {
     mountGeneration++;
     proactiveWatcher = null;
     quickstartOpen = false;
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
     window.CompanionQuickstartWizard?.unmount?.();
     legacyModule()?.unmount?.();
     stopQuickWorkspace();

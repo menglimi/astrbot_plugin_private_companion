@@ -179,6 +179,7 @@ function makeSandbox() {
     CompanionProduct: {
       _scopeKind: "private",
       scopeKey: () => "audit",
+      selection: () => ({ target_id: "t1", role_id: "role-1", bot_id: "b1" }),
       role: () => ({
         role_id: "role-1",
         reply_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/reply",
@@ -257,6 +258,8 @@ function makeSandbox() {
     "shell.js",
     "page-guards.js",
     "search-engine.js",
+    "experience-presets.js",
+    "quickstart-wizard.js",
     "config-editor.js",
     "reply-page.js",
     "host-options-page.js",
@@ -344,7 +347,7 @@ const identityHtml = [
 ].join("\n");
 const understandingHtml = vm.runInContext("renderUnderstanding()", ctx);
 const decisionPageHtml = vm.runInContext("renderDecision()", ctx);
-const learningHtml = vm.runInContext("['overview','strategy','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); }).join('\\n')", ctx);
+const learningHtml = vm.runInContext("['overview','strategy','expression','chain','behavior','semantic','reflection'].map(t => { learningTab = t; return renderLearningPage(); }).join('\\n')", ctx);
 const actionHtml = vm.runInContext("qzoneConfigMarkup()", ctx);
 const maintenanceHtml = vm.runInContext("(() => { const prev = maintenancePane; const chunks = ['', 'patrol', 'reply-diagnostics', 'delivery-audit'].map(p => { maintenancePane = p; return renderMaintenancePageOriginal(); }); maintenancePane = prev; return chunks.join('\\n'); })()", ctx);
 const appearanceHtml = vm.runInContext("renderAppearancePage()", ctx);
@@ -377,8 +380,8 @@ const allDomClasses = extractClasses(staticSourceText);
 for (const id of vm.runInContext("Object.values(identitySettingsSpecs).map(s => s.id)", ctx)) {
   if (id) allDomIds.add(id);
 }
-/* Compatibility fallback roots referenced when location.identitySettings opens a dialog */
-for (const id of ["personConfigWorkspace", "memberClueWorkspace"]) allDomIds.add(id);
+/* Compatibility fallback roots referenced when location.identitySettings opens a dialog or learning tab needs a role source */
+for (const id of ["personConfigWorkspace", "memberClueWorkspace", "expressionWorkspace", "learningWorkspace"]) allDomIds.add(id);
 
 const perceptionPageIds = parseSectionMap(perceptionHtml, /data-perception-page="([^"]+)"/g);
 const perceptionZoneToPage = new Map();
@@ -400,6 +403,7 @@ const allPageJsCorpus = fs.readdirSync(pageDir)
 const entries = vm.runInContext("searchableConfigEntries()", ctx);
 const searchIndex = vm.runInContext("searchIndex", ctx);
 const rankedSearchResults = q => vm.runInContext(`rankedSearchResults(${JSON.stringify(q)})`, ctx);
+const rankedSearchActions = q => vm.runInContext(`rankedSearchActions(${JSON.stringify(q)})`, ctx);
 const errors = [];
 
 /* Gate 1: Cold-start zero-loss gate (lazy scripts must not hide first-screen search entries) */
@@ -635,6 +639,7 @@ for (const task of catalog.model_tasks || []) {
 
 /* 4. Required UI surface groups must all be present */
 const requiredGroups = [
+  "experience.presets",
   "setup.guide",
   "host.workspace",
   "models.task",
@@ -840,23 +845,88 @@ const probes = [
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
   { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
   { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
+  /* Experience presets & colloquial searchability probes */
+  { q: "灵动", expectTop1Field: "experience_preset_natural_upgraded" },
+  { q: "灵动升级", expectTop1Field: "experience_preset_natural_upgraded" },
+  { q: "经典原味", expectTop1Field: "experience_preset_classic_original" },
+  { q: "体验模式", expectAnyField: ["experience_preset_natural_upgraded", "experience_preset_classic_original"] },
+  { q: "体验预设", expectAnyField: ["experience_preset_natural_upgraded", "experience_preset_classic_original"] },
+  { q: "自然活人", expectAnyField: ["experience_preset_natural_upgraded", "experience_preset_classic_original"] },
+  { q: "活人感", expectAnyField: ["experience_preset_natural_upgraded", "experience_preset_classic_original"] },
+  { q: "ldsj", expectField: "experience_preset_natural_upgraded" },
+  { q: "jdyw", expectField: "experience_preset_classic_original" },
+  { q: "tyms", expectAnyField: ["experience_preset_natural_upgraded", "experience_preset_classic_original"] },
+  { q: "natural_upgraded", expectField: "experience_preset_natural_upgraded" },
+  { q: "classic_original", expectField: "experience_preset_classic_original" },
+  /* Colloquial beginner search terms */
+  { q: "书籍导入", expectField: "life_reading_import" },
+  { q: "sjdr", expectField: "life_reading_import" },
+  { q: "核心用户资料", expectField: "core_user_relationship_profile_edit" },
+  { q: "hxzl", expectField: "core_user_relationship_profile_edit" },
+  { q: "真睡眠", expectField: "rest_sleep_action" },
+  { q: "睡着不回", expectField: "rest_sleep_action" },
+  { q: "情景防抖", expectField: "group_debounce_preset" },
+  { q: "裸图等待", expectField: "group_debounce_preset" },
+  { q: "读空气", expectField: "group_air_guard_mode" },
+  { q: "防话痨", expectField: "group_air_guard_mode" },
+  { q: "客套循环", expectField: "group_air_guard_polite_loop_limit" },
+  { q: "智能引用", expectField: "reply_quote_policy" },
+  { q: "什么时候引用回复", expectField: "reply_quote_policy" },
+  { q: "回复艾特", expectField: "reply_mention_speaker_enabled" },
+  { q: "去括号", expectField: "strip_action_brackets_enabled" },
+  { q: "舞台腔", expectField: "strip_action_brackets_enabled" },
+  { q: "回复篇幅", expectField: "reply_length_preference" },
+  { q: "话题联想", expectField: "attention_drift_level" },
+  { q: "走神", expectField: "attention_drift_level" },
+  { q: "关闭画图", expectField: "chat_image_enabled" },
+  { q: "每日日程密度", expectField: "planning_density" },
+  { q: "每日日程安排密度", expectField: "planning_density" },
+  { q: "表达复核", expectField: "style_review_enabled" },
+  { q: "风格复核", expectField: "style_review_enabled" },
+  { q: "状态融入", expectField: "state_projection_style" },
+  { q: "第一人称体感", expectField: "state_projection_style" },
+  { q: "睡眠时区", expectField: "sleep_timezone" },
+  { q: "日历时区", expectField: "calendar_timezone" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);
   const top5 = hits.slice(0, probe.expectAnyField ? 5 : 3);
-  const matched = probe.expectPage
-    ? top5.some(h => h.kind === "page" && h.data[0] === probe.expectPage)
-    : probe.expectAnyField
-      ? top5.some(h => h.kind === "setting" && probe.expectAnyField.includes(h.entry.field))
-      : top5.some(h => h.kind === "setting" && h.entry.field === probe.expectField
-        && (!probe.expectRoot || h.location?.root === probe.expectRoot));
+  const matched = probe.expectTop1Field
+    ? Boolean(hits[0] && hits[0].kind === "setting" && hits[0].entry.field === probe.expectTop1Field)
+    : probe.expectPage
+      ? top5.some(h => h.kind === "page" && h.data[0] === probe.expectPage)
+      : probe.expectAnyField
+        ? top5.some(h => h.kind === "setting" && probe.expectAnyField.includes(h.entry.field))
+        : top5.some(h => h.kind === "setting" && h.entry.field === probe.expectField
+          && (!probe.expectRoot || h.location?.root === probe.expectRoot));
   if (!matched) {
     errors.push(
-      `Probe failed for "${probe.q}": expected ${probe.expectPage ? `page:${probe.expectPage}` : (probe.expectAnyField ? probe.expectAnyField.join("|") : probe.expectField)} in top ${top5.length}, got ${JSON.stringify(
+      `Probe failed for "${probe.q}": expected ${probe.expectTop1Field ? `top1:${probe.expectTop1Field}` : probe.expectPage ? `page:${probe.expectPage}` : (probe.expectAnyField ? probe.expectAnyField.join("|") : probe.expectField)} in top ${probe.expectTop1Field ? 1 : top5.length}, got ${JSON.stringify(
         top5.map(h => (h.kind === "setting" ? `${h.entry.field}(${h.score})` : `page:${h.data[0]}(${h.score})`))
       )}`
     );
   }
+}
+
+/* 6a. Experience presets registry + quick-actions immunization gate */
+const expPresets = win.CompanionExperiencePresets?.EXPERIENCE_PRESETS || [];
+if (expPresets.length < 2) {
+  errors.push("CompanionExperiencePresets.EXPERIENCE_PRESETS must expose classic_original and natural_upgraded");
+}
+for (const preset of expPresets) {
+  const expectedField = `experience_preset_${preset.id}`;
+  if (!byField.has(expectedField)) {
+    errors.push(`Experience preset "${preset.id}" is missing from searchableConfigEntries() (${expectedField})`);
+  }
+  const presetActionHits = rankedSearchActions(preset.title);
+  if (!presetActionHits.some(h => h.action && h.action.id && h.action.id.startsWith("open_experience_preset_"))) {
+    errors.push(`Experience preset "${preset.title}" is missing from SEARCH_QUICK_ACTIONS`);
+  }
+}
+const natPreset = expPresets.find(p => p.id === "natural_upgraded");
+const natReplyPatch = natPreset?.patches?.find(p => p.group === "conversation.presentation")?.changes || {};
+if (natReplyPatch.reply_quote_policy === "smart_gap" && natReplyPatch.reply_quote_enabled !== true) {
+  errors.push("natural_upgraded sets reply_quote_policy=smart_gap without enabling parent reply_quote_enabled=true");
 }
 
 /* 6b. Pinyin ü→u accuracy gate (celue / guolu / beilu / nuxing) */
@@ -899,6 +969,7 @@ const summary = {
   native_extension_fields: (catalog.native_extensions || []).reduce((acc, e) => acc + (e.items || []).length, 0),
   model_tasks_count: taskFields.size,
   learning_subtabs_count: learningSubtabs.size,
+  all_searchable_fields: [...byField].sort(),
   errors,
 };
 process.stdout.write(JSON.stringify(summary, null, 2) + "\n");
@@ -1001,6 +1072,14 @@ def run_audit() -> dict[str, Any]:
         else:
             errors.append(f"Node audit failed (exit {proc.returncode}): {proc.stderr.strip()[:500]}")
 
+    # 5. Permanent Gate: Verify experience-presets.js write endpoints match real backend POST routes
+    errors.extend(verify_experience_preset_write_endpoints())
+
+    # 6. Permanent Gate: Verify every non-intentional V2 backend configuration field is searchable
+    searchable_fields = set(node_summary.pop("all_searchable_fields", []))
+    if searchable_fields:
+        errors.extend(verify_backend_v2_fields_searchable(searchable_fields))
+
     return {
         "ok": len(errors) == 0,
         "conf_schema_visible_count": len(expected_conf_paths),
@@ -1012,6 +1091,54 @@ def run_audit() -> dict[str, Any]:
         "frontend": node_summary,
         "errors": errors,
     }
+
+
+def verify_experience_preset_write_endpoints() -> list[str]:
+    """Verify experience-presets.js POST write paths match real backend POST routes."""
+    errors: list[str] = []
+    exp_js = REPO_ROOT / "pages" / "陪伴小屋" / "experience-presets.js"
+    if not exp_js.is_file():
+        return ["Missing pages/陪伴小屋/experience-presets.js"]
+    src = exp_js.read_text(encoding="utf-8")
+    if re.search(r"""req\s*\(\s*["']POST["']\s*,\s*routes\.state\s*,""", src):
+        errors.append("experience-presets.js POSTs directly to routes.state instead of routes.state + '/command'")
+    if '"/command"' not in src and "'/command'" not in src:
+        errors.append("experience-presets.js must write role.state via POST .../state/command")
+    route_checks = (
+        ("astrbot_host/reply_api.py", 'PREFIX + "/configure"', '["POST"]'),
+        ("astrbot_host/configuration_api.py", 'PREFIX + "/configure"', '["POST"]'),
+        ("astrbot_host/state_api.py", 'PREFIX + "/command"', '["POST"]'),
+    )
+    for rel_path, suffix_token, method_token in route_checks:
+        api_path = REPO_ROOT / rel_path
+        if not api_path.is_file():
+            errors.append(f"Missing backend API module for experience presets: {rel_path}")
+            continue
+        api_src = api_path.read_text(encoding="utf-8")
+        if suffix_token not in api_src or method_token not in api_src:
+            errors.append(f"Backend route contract missing {suffix_token} {method_token} in {rel_path}")
+    return errors
+
+
+def verify_backend_v2_fields_searchable(searchable_fields: set[str]) -> list[str]:
+    """Verify every non-intentional V2 backend configuration field is indexed by global search."""
+    from tools import audit_page_config_coverage as cov
+
+    errors: list[str] = []
+    checked_groups: set[str] = set()
+    sources = [(kind, mod, ()) for kind, mod in cov.MODULES.items()]
+    sources += [(kind, entry["module"], entry.get("prefixes", ())) for kind, entry in cov.DEDICATED_EDITORS.items()]
+    for kind, mod_name, prefixes in sources:
+        group, short, _ = cov.backend_fields(mod_name)
+        if not group or group in checked_groups:
+            continue
+        checked_groups.add(group)
+        excused = set(cov.INTENTIONAL.get(group, {}))
+        for name in sorted(short - excused):
+            candidates = {name, *(p + name for p in prefixes)}
+            if not (candidates & searchable_fields):
+                errors.append(f"Backend V2 field missing from global search: {group}.{name} ({kind})")
+    return errors
 
 
 def main() -> int:

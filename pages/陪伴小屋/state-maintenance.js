@@ -826,8 +826,9 @@ window.CompanionStateMaintenance = (() => {
     "health","hunger","cycle","mood","datetime","planning","weather","intensity","patrol","home",
   ];
   const SEARCH_FIELD_ALIASES={
-    planning_timezone:["规划时区","日程时区","小屋时区","角色统一时区","时区设置"],
-    state_projection_style:["状态投影","体感短语","第一人称体感","状态融入对话","结构化字段"],
+    planning_timezone:["规划时区","日程时区","小屋时区","角色统一时区","统一时区","时区设置"],
+    planning_density:["每日日程密度","每日日程安排密度","日程安排密度","日程密度","日程条数","均衡日常","简约留白","充实全天","rcmd","mrrcmd"],
+    state_projection_style:["状态融入","状态融入对话","状态投影","体感短语","第一人称体感","第一人称体感短语","结构化字段","ztrr"],
     planning_weekly_schedule:["课表","课程表","固定排班","节次模板","单双周","逐日覆盖","临时停课","换班"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
