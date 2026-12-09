@@ -413,6 +413,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         global _ACTIVE_EXTENSION_API
         if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):
             _ACTIVE_EXTENSION_API = None
+        close_ext = getattr(getattr(self, "extension_api", None), "close_extensions", None)
+        if callable(close_ext):
+            try:
+                close_ext()
+            except Exception:
+                pass
         kv_guard = getattr(self, "_kv_prefix_drift_guard", None)
         self._kv_prefix_drift_guard = None
         if kv_guard is not None:
@@ -4462,6 +4468,26 @@ class PrivateCompanionV2StagingPlugin(Star):
                             )
                     except Exception:
                         pass
+                    try:
+                        from .astrbot_host.extension_bus import extension_bus_for
+                        bus = extension_bus_for(getattr(self, "context", None))
+                        if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                            meta_ctx = prepared_meta.get("context")
+                            meta_scope = getattr(getattr(meta_ctx, "scope", None), "kind", None)
+                            meta_role_id = str(
+                                getattr(getattr(getattr(meta_ctx, "role_binding", None), "role", None), "subject_id", "") or ""
+                            ).strip()
+                            bus.emit_event_nowait("role.state_changed", {
+                                "kind": "room_hint",
+                                "source": "trailing_meta",
+                                "room_hint": dict(trailing_meta.room_hint),
+                                "turn_id": str(prepared_meta.get("turn_id") or ""),
+                                "role_id": meta_role_id,
+                                "scope_kind": getattr(meta_scope, "value", "private"),
+                                "context_key": getattr(meta_ctx, "key", ""),
+                            })
+                    except Exception:
+                        pass
         from .astrbot_host.core_reply_voice import clean_core_voice_response_text, observe_core_voice_response
         observe_core_voice_response(event, response)
         post_removed = clean_core_voice_response_text(event, response)
@@ -4543,6 +4569,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         close_memory = getattr(extension_api, "close_memory_providers", None)
         if callable(close_memory):
             await _run_cleanup("外部记忆提供方", close_memory)
+        close_extensions = getattr(extension_api, "close_extensions", None)
+        if callable(close_extensions):
+            await _run_cleanup("通用扩展微内核", close_extensions)
 
         debounce_manager = getattr(self, "_private_debounce", None)
         if debounce_manager is not None:

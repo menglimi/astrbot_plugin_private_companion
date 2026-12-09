@@ -1746,6 +1746,26 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
             return await res if isawaitable(res) else res
         tasks["world_location"] = _load_world_location()
 
+    from .extension_bus import extension_bus_for
+
+    ext_bus = extension_bus_for(native_context) or extension_bus_for(application)
+    if ext_bus is not None and ext_bus.context_providers.has_providers() and context is not None:
+        scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+        ext_scope = "group" if scope_kind is ScopeKind.GROUP else "private"
+        ext_role_id = str(
+            getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+        ).strip()
+        tasks["extension_context"] = ext_bus.context_providers.collect_context(
+            {
+                "context": context,
+                "scope": ext_scope,
+                "scope_kind": ext_scope,
+                "role_id": ext_role_id,
+                "query": str(query_text or "")[:300],
+            },
+            scope=ext_scope,
+        )
+
     if not tasks:
         return {}
     keys = list(tasks.keys())
@@ -2010,6 +2030,10 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     world_loc = prefetched.get("world_location")
     if isinstance(world_loc, Mapping) and world_loc:
         details["world_location"] = dict(world_loc)
+
+    ext_ctx = prefetched.get("extension_context")
+    if isinstance(ext_ctx, Mapping) and ext_ctx:
+        details["extension_context"] = dict(ext_ctx)
 
     stt_transcribed = _apply_external_stt_to_request(event, request, parts, details)
 

@@ -388,4 +388,18 @@ class RoleBodyClock:
                     expected_revision=activity.revision, state=State.COMPLETED,
                     operation_id="body-wake-" + digest([activity.activity_id, activity.revision]),
                     observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed))
+                emitter = getattr(self.runtime, "emit_extension_event", None)
+                if callable(emitter):
+                    try:
+                        emitter("role.state_changed", {
+                            "kind": "sleep",
+                            "asleep": False,
+                            "is_sleeping": False,
+                            "sleep_state": "awake",
+                            "role_id": role_owner(context).persona_id,
+                            "context_key": getattr(context, "key", ""),
+                            "source": "body_clock.finish_due",
+                        })
+                    except Exception:
+                        pass
         return tuple(finished)

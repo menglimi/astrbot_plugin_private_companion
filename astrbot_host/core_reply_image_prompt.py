@@ -568,9 +568,43 @@ async def prepare_image_scene_context(session):
         except Exception as error:
             logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
     guidance = " ".join(parts)
+    visual_hint = scene_visual_hint(clock, valid_weather)
+    from companion_v2.foundation.refs import ScopeKind
+    from .extension_bus import extension_bus_for
+    ext_bus = (
+        extension_bus_for(state.get("astrbot_context"))
+        or extension_bus_for(getattr(session, "native_context", None))
+        or extension_bus_for(app)
+    )
+    if ext_bus is not None and ext_bus.context_providers.has_providers():
+        try:
+            ctx = getattr(session, "context", None)
+            scope_kind = getattr(getattr(ctx, "scope", None), "kind", None)
+            ext_scope = "group" if scope_kind is ScopeKind.GROUP else "private"
+            ext_role_id = str(
+                getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", "") or ""
+            ).strip()
+            ext_brief = await ext_bus.context_providers.collect_visual_brief(
+                {
+                    "context": ctx,
+                    "scope": ext_scope,
+                    "scope_kind": ext_scope,
+                    "role_id": ext_role_id,
+                },
+                scope=ext_scope,
+                max_chars=160,
+            )
+            if ext_brief:
+                state["_image_scene_extension_visual_brief"] = ext_brief
+                guidance = f"{guidance} 当前场景氛围参考：{ext_brief}".strip()
+                visual_hint = f"{visual_hint}, {ext_brief}" if visual_hint else ext_brief
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2][image] extension visual brief skipped error_type=%s", type(error).__name__)
     state["_image_scene_clock"] = clock
     state["_image_scene_context"] = guidance
-    state["_image_scene_visual_hint"] = scene_visual_hint(clock, valid_weather)
+    state["_image_scene_visual_hint"] = visual_hint
     state["_image_scene_turn_note_delivered"] = False
     return guidance
 
@@ -637,6 +671,9 @@ def append_image_scene_context(session, action, arguments):
         )
         if scene_cue:
             cues.append(scene_cue)
+    ext_brief = state.get("_image_scene_extension_visual_brief")
+    if isinstance(ext_brief, str) and ext_brief.strip():
+        cues.append(ext_brief.strip()[:160])
     hint = ", ".join(cues)
     if not hint:
         return

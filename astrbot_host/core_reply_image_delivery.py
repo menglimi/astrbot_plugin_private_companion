@@ -116,6 +116,38 @@ async def remember_returned_generated_images(event):
                     core.get("application") or delivery["application"], delivery["context"],
                     artifact_id=artifact_id, caption=caption,
                 )
+                from .extension_bus import extension_bus_for
+                bus = (
+                    extension_bus_for(core.get("astrbot_context"))
+                    or extension_bus_for(core.get("application") or delivery["application"])
+                )
+                if bus is not None and bus.events.has_subscribers("media.generated"):
+                    ctx = delivery.get("context")
+                    scope_kind = (
+                        "group"
+                        if getattr(getattr(ctx, "scope", None), "kind", None) is ScopeKind.GROUP
+                        else "private"
+                    )
+                    role_id = str(
+                        getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", "") or ""
+                    ).strip()
+                    resolved_file_path = ""
+                    for locators, cached_art_id in (delivery.get("cached_artifacts") or {}).items():
+                        if str(cached_art_id) == str(artifact_id) and isinstance(locators, tuple) and locators:
+                            resolved_file_path = str(locators[0] or "")
+                            break
+                    media_payload = {
+                        "kind": "image",
+                        "artifact_id": str(artifact_id),
+                        "caption": str(caption or "")[:200],
+                        "context_key": getattr(ctx, "key", ""),
+                        "scope_kind": scope_kind,
+                        "role_id": role_id,
+                    }
+                    if resolved_file_path:
+                        media_payload["file_path"] = resolved_file_path
+                        media_payload["thumb_ref"] = resolved_file_path
+                    bus.emit_event_nowait("media.generated", media_payload)
     except Exception as error:
         logger.debug("[CompanionV2] 照片记忆暂不可用 error_type=%s", type(error).__name__)
 

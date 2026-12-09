@@ -610,6 +610,35 @@ class CalendarPlanning:
                         mark_cal(context, at=self.tasks.now())
                     except Exception:
                         pass
+            emitter = (
+                getattr(self.app, "emit_extension_event", None)
+                or getattr(self.runtime, "emit_extension_event", None)
+            )
+            has_subs = (
+                getattr(self.app, "has_extension_subscribers", None)
+                or getattr(self.runtime, "has_extension_subscribers", None)
+            )
+            if callable(emitter) and (not callable(has_subs) or has_subs("role.state_changed")):
+                try:
+                    from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                    payload = await asyncio.to_thread(
+                        build_schedule_changed_payload,
+                        self.app,
+                        self.runtime,
+                        context,
+                        now=self.tasks.now(),
+                        action=f"calendar.plan.{job['mode']}",
+                        source="calendar_planning",
+                        extra={
+                            "mode": job["mode"],
+                            "saved": len(items),
+                            "replaced": replaced,
+                        },
+                    )
+                    emitter("role.state_changed", payload)
+                except Exception:
+                    pass
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run.task.task_id,
                               operation_id=run.task.task_id, receipt_ref=run.task.task_id)
