@@ -140,45 +140,12 @@ class RealityTouchCameraMixin:
         text: Any,
         *,
         allow_implicit_self_observation: bool = False,
+        turn_intent_bundle: Any = None,
     ) -> bool:
-        compact = re.sub(r"\s+", "", str(text or "")).casefold()
-        if not compact:
-            return False
-        camera_named = bool(re.search(r"(?:摄像头|相机|camera|webcam)", compact, flags=re.I))
-        observation_request = bool(
-            re.search(
-                r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?|检查|确认|判断|拍(?:一张|一下)?)",
-                compact,
-                flags=re.I,
-            )
-        )
-        if camera_named and observation_request:
-            return True
-        if not allow_implicit_self_observation:
-            return False
-        return bool(
-            re.search(
-                r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?)(?:我|下我|一下我)"
-                r"(?:现在|有没有|是否|在不在|在干|在做|在吃|吃|喝|睡|忙)",
-                compact,
-                flags=re.I,
-            )
-        )
+        del allow_implicit_self_observation
+        from ..reality_camera import explicit_camera_request
 
-    @staticmethod
-    def _reality_touch_camera_followup_request_matches(text: Any) -> bool:
-        compact = re.sub(r"[\s，,。.!！?？;；:：、]+", "", str(text or "")).casefold()
-        if not compact or len(compact) > 16:
-            return False
-        return bool(
-            re.fullmatch(
-                r"(?:那|好|行|可以)?(?:这次)?(?:再|重新)"
-                r"(?:试(?:试|一下|一次)?|看(?:看|一下|一次)?|瞧(?:瞧|一下)?|拍(?:一下|一张|一次)?)"
-                r"(?:吧|呢|可以吗|行吗)?",
-                compact,
-                flags=re.I,
-            )
-        )
+        return explicit_camera_request(text, turn_intent_bundle=turn_intent_bundle)
 
     @staticmethod
     def _reality_touch_camera_continuation_key(session_key: Any, user_id: Any) -> str:

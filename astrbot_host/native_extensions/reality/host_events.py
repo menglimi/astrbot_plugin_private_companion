@@ -49,12 +49,12 @@ class RealityHostEvents:
             return None
         return reminder
 
-    def schedule(self, callback, *args):
+    def schedule(self, callback, *args, **kwargs):
         async def run():
             if not self.current():
                 return
             try:
-                await callback(*args)
+                await callback(*args, **kwargs)
             except Exception as error:
                 logger.warning("[CompanionV2] 现实提醒后台处理失败 error_type=%s", type(error).__name__)
         self.runtime._create_lifecycle_background_task(run(), label="host-event")
@@ -85,10 +85,19 @@ class RealityHostEvents:
             self.runtime.v2_host_api()._reality_context.target(user_id, umo=str(event.unified_msg_origin))
         except TaskError:
             return
+        from ...turn_intent_router import get_event_turn_intent_bundle
+
+        event_bundle = get_event_turn_intent_bundle(event)
         user = self.runtime._user(user_id, create=False)
         if user is not None:
-            self.schedule(self.runtime._maybe_handle_wakeup_feedback, event, user_id, user,
-                          str(getattr(event, "message_str", "") or ""))
+            self.schedule(
+                self.runtime._maybe_handle_wakeup_feedback,
+                event,
+                user_id,
+                user,
+                str(getattr(event, "message_str", "") or ""),
+                turn_intent_bundle=event_bundle,
+            )
         command = private_command(event)
         # Keep private Reality tools statically mounted in canonical sorted
         # order for eligible private windows so tools_hash never flips when a
@@ -109,7 +118,7 @@ class RealityHostEvents:
                 "仅根据本轮明确请求操作；涉及设置或确认时先调用工具，依据实际结果用原人格自然回应。"
                 "本人音频授权须先阅读风险说明，再单独发送确认文字；不得替用户确认或虚构成功。"
                 "普通回复继续由当前 AstrBot 核心对话完成。")
-        if not explicit_camera_request(getattr(event, "message_str", "")):
+        if not explicit_camera_request(getattr(event, "message_str", ""), turn_intent_bundle=event_bundle):
             return
         tools = getattr(getattr(req, "func_tool", None), "tools", ()) or ()
         camera_tool = next((tool for tool in tools if getattr(tool, "_action", None) == ACTION), None)

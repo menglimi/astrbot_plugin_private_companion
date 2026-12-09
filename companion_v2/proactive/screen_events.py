@@ -6,6 +6,8 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.capabilities.privacy import is_core
+from companion_v2.conversation.private_closing import role_closed
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.screen.models import ScreenFeedbackKind
@@ -23,13 +25,9 @@ from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 SOURCE_OWNER = "proactive.screen"
 MAX_AGE = timedelta(hours=24)
 PAGE_SIZE = 32
-# T20: the two autonomous peek episodes V1 scheduled from its own loop. A goodnight
-# check follows one delivered goodnight line; a follow-up peek follows a delivered
-# proactive message that stayed unanswered.
-GOODNIGHT_WORDS = ("晚安", "好梦", "早点睡", "睡吧", "休息吧", "明天见")
-# V1 only attempted to schedule this check while it was handling an outbound reply,
-# so it bounded the episode at 30 minutes. This scheduler ticks on its own, and the
-# configured delay (up to 180 minutes) has to fit inside the bound.
+# T20: goodnight peek follows one delivered closing/goodnight line (detected via
+# structured private_closing / Laya private_closing_intent instead of a duplicate
+# keyword list); follow-up peek follows an unanswered delivered proactive message.
 GOODNIGHT_MAX_AGE = timedelta(hours=6)
 GOODNIGHT_PREFIX = "screen-peek-goodnight:"
 FOLLOWUP_PREFIX = "screen-peek-followup:"
@@ -162,7 +160,21 @@ class ScreenContactEvents:
             WHERE f.route_key = ? AND i.withdrawn = 0""", (context.scope.key,))
         return row is not None and row["latest"] is not None and datetime.fromisoformat(row["latest"]) > moment
 
-    def _goodnight_peek(self, context, preferences, at):
+    @staticmethod
+    def _is_goodnight_delivery(row, *, turn_intent_bundle=None) -> bool:
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("private_closing_intent"):
+            return bundle.private_closing_intent in {"closing", "playful_goodnight"}
+        raw_text = ""
+        if row is not None:
+            try:
+                raw_text = row["text"]
+            except (KeyError, IndexError, TypeError):
+                raw_text = ""
+        text = str(raw_text or "")
+        return bool(text and role_closed(text))
+
+    def _goodnight_peek(self, context, preferences, at, *, turn_intent_bundle=None):
         if not preferences.values["screen_glance_goodnight_enabled"]:
             return None
         delay = timedelta(minutes=preferences.values["screen_glance_goodnight_delay_minutes"])
@@ -186,7 +198,7 @@ class ScreenContactEvents:
             delivered = datetime.fromisoformat(row["delivered_at"])
             if delivered > at or at - delivered > GOODNIGHT_MAX_AGE:
                 continue
-            if not any(word in (row["text"] or "") for word in GOODNIGHT_WORDS):
+            if not self._is_goodnight_delivery(row, turn_intent_bundle=turn_intent_bundle):
                 continue
             if at < delivered + delay:
                 return None

@@ -28,6 +28,8 @@ from datetime import timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import re
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
 from .group_observation import GroupPresenceStore, parse_moment
 from .group_timing import ADDRESS_MARKERS, clean_group_text, repeat_burst, repeat_decision, repeat_signature
 
@@ -47,10 +49,8 @@ WEIGHT_MAX = 1.0
 ACKNOWLEDGED_STEP = 0.15
 IGNORED_STEP = 0.2
 
-# V1's refusal and natural-opening vocabulary for the current message.
-REFUSAL_MARKERS = (r"别插", r"别接", r"别吵", r"别回", r"闭嘴", r"别打断")
-OPENING_MARKERS = ((r"有没有人|谁懂|救命|怎么回事|咋办", "open_question"),
-                   (r"笑死|绷不住|太离谱", "joke_reaction"))
+# Structural question cue fallback when Laya TurnIntentBundle is unavailable.
+_QUESTION_PUNCT_RE = re.compile(r"[?？]")
 
 
 def _low(value, default=0.0):
@@ -108,15 +108,23 @@ def addresses_role(text, words):
     return any(word in compact for word in words)
 
 
-def openings(text, *, mood_top=""):
-    """Natural openings and refusals of the current message, as reason codes."""
+def openings(text, *, mood_top="", turn_intent_bundle=None):
+    """Natural openings and refusals of the current message via Laya TurnIntentBundle."""
     compact = clean_group_text(text)
     reasons = []
-    if any(re.search(pattern, compact) for pattern in REFUSAL_MARKERS):
-        reasons.append("refusal")
-    for pattern, code in OPENING_MARKERS:
-        if re.search(pattern, compact):
-            reasons.append(code)
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        posture = bundle.turn_posture if bundle.has_head("turn_posture") else None
+        mood = bundle.group_mood if bundle.has_head("group_mood") else None
+        urgency = bundle.wake_urgency if bundle.has_head("wake_urgency") else None
+        if posture == "hostile" or urgency == "quiet_respect":
+            reasons.append("refusal")
+        if mood == "help_request":
+            reasons.append("open_question")
+        if mood == "playful_tease" or posture == "playful":
+            reasons.append("joke_reaction")
+    elif compact and _QUESTION_PUNCT_RE.search(compact):
+        reasons.append("open_question")
     if mood_top == "tease":
         reasons.append("playful_mood")
     elif mood_top in ("serious", "tension"):
