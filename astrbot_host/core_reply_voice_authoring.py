@@ -61,7 +61,8 @@ def _should_repair(core, response, *, final=True):
     # that it spoke the configured language.  In ja+translation mode a Chinese
     # speech span beside Japanese visible text used to skip repair entirely.
     wrong_language = policy.language != "zh" and any(
-        detected_speech_language(speech)
+        not getattr(speech, "lang", "")
+        and detected_speech_language(speech)
         and detected_speech_language(speech) != policy.language
         for _, speech in spoken
     )

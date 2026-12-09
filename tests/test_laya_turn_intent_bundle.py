@@ -558,12 +558,24 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
             requested_voice_language("用英语讲的那个词啥意思", turn_intent_bundle=bundle_none),
             "",
         )
-        # Dialect request "用大阪腔念一句" -> ja via bundle (regex alone misses 大阪腔)
+        # Dialect request "用大阪腔念一句" -> ja via bundle for legacy non-tag mode;
+        # model_tag mode hands per-turn language switching to the speaking LLM instead.
         self.assertEqual(requested_voice_language("用大阪腔念一句"), "")
         bundle_ja = _bundle(media_request="voice", voice_lang="ja")
         self.assertEqual(requested_voice_language("用大阪腔念一句", turn_intent_bundle=bundle_ja), "ja")
-        turned = voice_policy_for_turn(policy, "用大阪腔念一句", turn_intent_bundle=bundle_ja)
-        self.assertEqual(turned.language, "ja")
+        plain_policy = VoiceReplyPolicy(trigger_mode="request", generation_mode="plain", language="zh")
+        turned_plain = voice_policy_for_turn(plain_policy, "用大阪腔念一句", turn_intent_bundle=bundle_ja)
+        self.assertEqual(turned_plain.language, "ja")
+        model_tag_ja = VoiceReplyPolicy(trigger_mode="always", generation_mode="model_tag", language="ja")
+        bundle_zh_misfire = _bundle(media_request="none", voice_lang="zh")
+        self.assertEqual(
+            voice_policy_for_turn(model_tag_ja, "从音源库放一首你的钢琴", turn_intent_bundle=bundle_zh_misfire).language,
+            "ja",
+        )
+        self.assertEqual(
+            voice_policy_for_turn(model_tag_ja, "怎么说中文了？？？", turn_intent_bundle=bundle_zh_misfire).language,
+            "ja",
+        )
 
         # text_only suppresses even trigger_mode="always"
         always_policy = VoiceReplyPolicy(trigger_mode="always", generation_mode="model_tag")
