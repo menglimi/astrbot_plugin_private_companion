@@ -108,10 +108,14 @@ def _item_summary_label(item: Mapping[str, Any]) -> str:
     when = _parse_item_time(item)
     if "T" in when and len(when) >= 16:
         when = when.split("T", 1)[1][:5]
+    end = _parse_item_end_time(item)
+    if "T" in end and len(end) >= 16:
+        end = end.split("T", 1)[1][:5]
+    span = f"{when}-{end}" if (when and end and end != when and "-" not in when) else (when or end)
     title = str(item.get("title") or item.get("summary") or item.get("label") or item.get("activity") or "").strip()
-    if when and title:
-        return f"{when} {title[:24]}"
-    return (title or when)[:28]
+    if span and title:
+        return f"{span} {title[:24]}"
+    return (title or span)[:32]
 
 
 def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str, now_dt: datetime | None = None) -> str:

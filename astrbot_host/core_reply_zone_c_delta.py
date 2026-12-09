@@ -878,6 +878,132 @@ def _extract_material_contents(section: Mapping[str, Any]) -> list[Any]:
     return out
 
 
+_SCENE_MAX_SCHEDULE_ITEMS = 12
+_SCENE_REMAINING_SCHEDULE_KEYS: tuple[str, ...] = (
+    "today_remaining",
+    "today_later",
+    "remaining_today",
+    "today_remaining_items",
+    "later_today",
+)
+
+
+def _format_scene_clock(value: Any) -> str:
+    raw = " ".join(str(value or "").split()).strip()
+    if not raw:
+        return ""
+    if "T" in raw:
+        after_t = raw.split("T", 1)[1]
+        if len(after_t) >= 5 and after_t[2] == ":":
+            return after_t[:5]
+    if len(raw) >= 16 and raw[4] == "-" and raw[7] == "-" and raw[10] == " " and raw[13] == ":":
+        return raw[11:16]
+    if len(raw) >= 8 and raw[2] == ":" and raw[5] == ":" and raw[:2].isdigit():
+        return raw[:5]
+    return _short_text(raw, 16)
+
+
+def _format_scene_schedule_entry(item: Any) -> str:
+    if isinstance(item, str):
+        return _short_text(item, 44)
+    if not isinstance(item, Mapping):
+        return ""
+    span = _short_text(item.get("time_range") or item.get("span") or item.get("window"), 20)
+    if not span:
+        st = _format_scene_clock(
+            item.get("start")
+            or item.get("start_at")
+            or item.get("start_time")
+            or item.get("starts_at")
+            or item.get("slot")
+            or item.get("time")
+        )
+        en = _format_scene_clock(
+            item.get("end")
+            or item.get("end_at")
+            or item.get("end_time")
+            or item.get("ends_at")
+        )
+        if st and en and en != st and not any(sep in st for sep in ("-", "~", "–", "—")):
+            span = f"{st}-{en}"
+        else:
+            span = st or en
+    ti = _short_text(
+        item.get("title") or item.get("activity") or item.get("summary") or item.get("label"),
+        28,
+    )
+    if span and ti:
+        return ti if ti.startswith(span) else f"{span} {ti}"
+    return ti or span
+
+
+def _append_scene_schedule_value(
+    raw_val: Any,
+    sched_bits: list[str],
+    *,
+    cap: int = _SCENE_MAX_SCHEDULE_ITEMS,
+) -> None:
+    if raw_val is None or len(sched_bits) >= cap:
+        return
+    if isinstance(raw_val, str):
+        for chunk in raw_val.replace("\n", "；").replace(";", "；").split("；"):
+            lbl = _short_text(chunk, 44)
+            if lbl and lbl not in sched_bits:
+                sched_bits.append(lbl)
+                if len(sched_bits) >= cap:
+                    return
+        return
+    if isinstance(raw_val, Mapping):
+        nested_items = raw_val.get("items")
+        if isinstance(nested_items, (list, tuple)):
+            _append_scene_schedule_value(nested_items, sched_bits, cap=cap)
+            return
+        lbl = _format_scene_schedule_entry(raw_val)
+        if lbl and lbl not in sched_bits:
+            sched_bits.append(lbl)
+        return
+    if isinstance(raw_val, (list, tuple)):
+        for item in raw_val:
+            if len(sched_bits) >= cap:
+                return
+            lbl = _format_scene_schedule_entry(item)
+            if lbl and lbl not in sched_bits:
+                sched_bits.append(lbl)
+
+
+def _collect_scene_schedule_bits(
+    content: Mapping[str, Any],
+    sched_bits: list[str],
+    *,
+    cap: int = _SCENE_MAX_SCHEDULE_ITEMS,
+) -> None:
+    if len(sched_bits) >= cap:
+        return
+    cal = content.get("calendar")
+    if isinstance(cal, Mapping):
+        _append_scene_schedule_value(cal.get("items"), sched_bits, cap=cap)
+    for list_key in ("schedule", "schedule_items", "today_schedule"):
+        if isinstance(content.get(list_key), (list, tuple)):
+            _append_scene_schedule_value(content.get(list_key), sched_bits, cap=cap)
+    for container in (cal if isinstance(cal, Mapping) else None, content):
+        if not isinstance(container, Mapping):
+            continue
+        for rem_key in _SCENE_REMAINING_SCHEDULE_KEYS:
+            if rem_key in container:
+                _append_scene_schedule_value(container.get(rem_key), sched_bits, cap=cap)
+    for container in (content, cal if isinstance(cal, Mapping) else None):
+        if not isinstance(container, Mapping):
+            continue
+        sched_summary = container.get("schedule_summary")
+        if isinstance(sched_summary, str) and sched_summary.strip():
+            tail = (
+                sched_summary.split("：", 1)[1]
+                if ("：" in sched_summary and "其余" in sched_summary)
+                else sched_summary
+            )
+            _append_scene_schedule_value(tail, sched_bits, cap=cap)
+
+
 def render_companion_scene(
     details: Mapping[str, Any],
     *,
@@ -994,25 +1120,18 @@ def render_companion_scene(
                 narrative = _short_text(content.get("narrative") or sim.get("narrative"), 64)
                 if narrative and narrative not in somatic_bits:
                     somatic_bits.append(narrative)
-            cal = content.get("calendar")
-            cal_items = (
-                cal.get("items")
-                if isinstance(cal, Mapping) and isinstance(cal.get("items"), list)
-                else (content.get("schedule") if isinstance(content.get("schedule"), list) else ())
-            )
-            for item in cal_items[:2]:
-                if isinstance(item, Mapping):
-                    st = _short_text(item.get("start") or item.get("start_at") or item.get("slot"), 16)
-                    if "T" in st and len(st) >= 16:
-                        st = st.split("T", 1)[1][:5]
-                    ti = _short_text(item.get("title") or item.get("activity"), 28)
-                    lbl = f"{st} {ti}".strip()
-                    if lbl and lbl not in sched_bits:
-                        sched_bits.append(lbl)
+            _collect_scene_schedule_bits(content, sched_bits)
         elif isinstance(content, str):
             txt = _short_text(content, 80)
             if txt:
                 somatic_bits.append(txt)
+
+    for sched_sec_title in ("角色日程", "今日日程"):
+        for content in sections_by_title.pop(sched_sec_title, ()):
+            if isinstance(content, Mapping):
+                _collect_scene_schedule_bits(content, sched_bits)
+            elif isinstance(content, (str, list, tuple)):
+                _append_scene_schedule_value(content, sched_bits)
 
     loc_cues: list[str] = []
     for loc_key in ("world_location", "extension_context"):
@@ -1026,14 +1145,14 @@ def render_companion_scene(
             cw_txt = _short_text(cw.get("summary") or cw.get("activity") or cw.get("room"), 36)
             if cw_txt and cw_txt not in loc_cues:
                 loc_cues.append(cw_txt)
-    if sched_bits:
-        loc_cues.append("日程：" + "；".join(sched_bits[:2]))
     if somatic_bits or loc_cues:
         base_somatic = "，".join(somatic_bits[:3])
         if loc_cues:
-            suffix = "（" + "｜".join(loc_cues[:2]) + "）"
-            base_somatic = f"{base_somatic}{suffix}" if base_somatic else "｜".join(loc_cues[:2])
+            suffix = "（" + "｜".join(loc_cues[:3]) + "）"
+            base_somatic = f"{base_somatic}{suffix}" if base_somatic else "｜".join(loc_cues[:3])
         lines.append("[身心体感] " + base_somatic)
+    if sched_bits:
+        lines.append("[今日日程] " + "；".join(sched_bits[:_SCENE_MAX_SCHEDULE_ITEMS]))
 
     # 3. [情绪底色]
     temp_clean = str(reply_temperature_hint or "").strip()

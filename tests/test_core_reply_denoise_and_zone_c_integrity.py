@@ -282,6 +282,7 @@ class CoreReplyDenoiseAndZoneCIntegrityTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(zone_c_text.endswith("\n</companion_scene>"))
                         self.assertIn("[此刻时空]", zone_c_text)
                         self.assertIn("[身心体感]", zone_c_text)
+                        self.assertIn("[今日日程] 21:30 泡红茶翻看乐谱笔记", zone_c_text)
                         self.assertIn(long_embodied, zone_c_text)
                         self.assertIn(f"第{turn_idx}轮关联记忆", zone_c_text)
                         self.assertNotIn("论音乐的美", zone_c_text)
@@ -782,6 +783,243 @@ class CoreReplyDenoiseAndZoneCIntegrityTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("state_unchanged", g_scene)
 
         self.assertEqual(len(set(grp_hashes)), 1)
+
+    async def test_companion_scene_preserves_full_day_schedule_with_location_extension_and_cross_window_cues(self):
+        base_now = datetime(2026, 12, 9, 1, 0, tzinfo=timezone.utc)  # 09:00 Asia/Shanghai
+        app = NS(tasks=NS(now=lambda: base_now), messages=None)
+        _ensure_daily_pin_cache(app)
+        ctx = NS(
+            key="role:kazusa:timetable-hotfix",
+            scope=NS(
+                kind=ScopeKind.PRIVATE,
+                platform="aiocqhttp",
+                conversation_id="astrbot-conversation:cid-timetable-hotfix",
+            ),
+        )
+        four_classes = [
+            {
+                "start": "2026-12-09T08:00:00+08:00",
+                "end": "2026-12-09T09:40:00+08:00",
+                "title": "高等数学",
+                "detail": "教三-204",
+            },
+            {
+                "start": "2026-12-09T10:00:00+08:00",
+                "end": "2026-12-09T11:40:00+08:00",
+                "title": "线性代数",
+                "detail": "教二-105",
+            },
+            {
+                "start": "2026-12-09T14:00:00+08:00",
+                "end": "2026-12-09T15:40:00+08:00",
+                "title": "大学物理实验",
+                "detail": "实验楼B301",
+            },
+            {
+                "start": "2026-12-09T19:00:00+08:00",
+                "end": "2026-12-09T20:30:00+08:00",
+                "title": "室内乐排练",
+                "detail": "排练厅A",
+            },
+        ]
+        persisted_contexts: list[dict] = []
+        system_hashes: list[str] = []
+
+        for turn_idx in range(1, 4):
+            turn_now = base_now + timedelta(minutes=turn_idx * 4)
+            app.tasks = NS(now=lambda t=turn_now: t)
+            blocks = (
+                {
+                    "title": "角色当前状态",
+                    "instruction": STATE_INSTRUCTION,
+                    "materials": [
+                        {
+                            "kind": "role_state",
+                            "content": {
+                                "projection_style": "embodied_prose",
+                                "simulation": {
+                                    "embodied_prose": "早八课间靠在教室窗边清醒了一点，手里捧着热美式"
+                                },
+                            },
+                        },
+                        {
+                            "kind": "role_schedule",
+                            "content": {
+                                "schedule_simulation_mode": "orchestrated",
+                                "calendar": {"items": four_classes, "partial": False},
+                            },
+                        },
+                    ],
+                },
+                {
+                    "title": "跨窗口在场",
+                    "instruction": "跨窗口在场",
+                    "materials": [
+                        {"kind": "cross_window", "content": {"summary": "刚在乐团群里确认了晚间谱架"}}
+                    ],
+                },
+            )
+            prepared = {
+                "context": ctx,
+                "turn_id": f"tt-turn-{turn_idx}",
+                "channel": "private",
+                "perception_options": (True, True, True),
+                "static_contract_features": {
+                    "state_projection_embodied_prose": True,
+                    "role_state": False,
+                    "mood": False,
+                    "state_band": False,
+                    "cycle": False,
+                    "schedule_orchestrated": True,
+                    "schedule_continuous": False,
+                },
+                "prompt_instruction": "bg",
+                "prompt_context_instruction": "bg",
+                "prompt_context_blocks": blocks,
+                "world_location": {"room": "第三教学楼 204 教室"},
+                "extension_context": {"summary": "桌面摊开着高数习题册"},
+                "perception_context": json.dumps(
+                    {
+                        "local_calendar_context": {
+                            "local_date": "2026-12-09",
+                            "weekday": "周三",
+                            "local_time": f"09:{10 + turn_idx:02d}",
+                            "period": "上午",
+                            "timezone": "Asia/Shanghai",
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+            ev = _Event()
+            ev.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prepared, "application": app})
+            req = NS(
+                system_prompt=_flagship_persona_prompt(),
+                prompt="今天下午两点你有课吗？",
+                contexts=list(persisted_contexts),
+                conversation=NS(cid="cid-timetable-hotfix"),
+                extra_user_content_parts=[],
+                image_urls=[],
+                audio_urls=[],
+                func_tool=None,
+            )
+            inject_core_reply_perception_policy(ev, req)
+            inject_core_reply_prompt(ev, req)
+            await inject_core_reply_perception_context(ev, req, application=app)
+
+            system_hashes.append(hashlib.sha256(req.system_prompt.encode("utf-8")).hexdigest())
+            self.assertIn("未列出的远期时段不代表一定没安排，勿凭空否认或编造", req.system_prompt)
+            self.assertLessEqual(len(SLIM_ORCHESTRATED_SCHEDULE_RULE), 80)
+
+            scene_text = req.extra_user_content_parts[-1].text
+            # When world_location + extension_context lack a pipeline hook, also verify direct render_companion_scene
+            # with explicit top-level world_location + extension_context + 跨窗口在场 + 4 classes:
+            self.assertIn(
+                "[今日日程] 08:00-09:40 高等数学；10:00-11:40 线性代数；14:00-15:40 大学物理实验；19:00-20:30 室内乐排练",
+                scene_text,
+            )
+            self.assertNotIn("日程：", scene_text)
+            self.assertNotIn("state_unchanged", scene_text)
+            self.assertNotIn("static_unchanged_since", scene_text)
+            self.assertNotIn("delta_since", scene_text)
+            self.assertIsNone(_HEX8_FP_RE.search(scene_text))
+
+            persisted_contexts.append({"role": "user", "content": req.prompt})
+            persisted_contexts.append({"role": "assistant", "content": "下午两点有物理实验课。"})
+
+        self.assertEqual(len(set(system_hashes)), 1)
+
+        # Direct render_companion_scene stress check: world_location + extension_context + 跨窗口在场
+        # all packed simultaneously PLUS today_remaining forward-compatibility & >4 windowed classes.
+        crowded_details = {
+            "conversation": {
+                "local_calendar_context": {
+                    "local_date": "2026-12-09",
+                    "weekday": "周三",
+                    "local_time": "09:00",
+                    "period": "上午",
+                }
+            },
+            "world_location": {"room": "第三教学楼 204 教室"},
+            "extension_context": {"summary": "桌面摊开着高数习题册"},
+            "companion_background": {
+                "sections": [
+                    {
+                        "title": "角色当前状态",
+                        "materials": [
+                            {
+                                "kind": "role_state",
+                                "content": {
+                                    "simulation": {"embodied_prose": "早八课间精神尚可"},
+                                },
+                            },
+                            {
+                                "kind": "role_schedule",
+                                "content": {
+                                    "schedule_simulation_mode": "orchestrated",
+                                    "calendar": {
+                                        "items": four_classes[:2],
+                                        "today_remaining": [
+                                            {"start": "14:00", "end": "15:40", "title": "大学物理实验"},
+                                            "19:00-20:30 室内乐排练",
+                                        ],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                    {
+                        "title": "跨窗口在场",
+                        "materials": [{"kind": "cross_window", "content": {"summary": "刚在群里回了排练消息"}}],
+                    },
+                ]
+            },
+        }
+        crowded_scene = render_companion_scene(crowded_details)
+        self.assertIn(
+            "[身心体感] 早八课间精神尚可（第三教学楼 204 教室｜桌面摊开着高数习题册｜刚在群里回了排练消息）",
+            crowded_scene,
+        )
+        self.assertIn(
+            "\n[今日日程] 08:00-09:40 高等数学；10:00-11:40 线性代数；14:00-15:40 大学物理实验；19:00-20:30 室内乐排练",
+            crowded_scene,
+        )
+
+        # Also verify >4 classes passed through window_role_state_schedule retain full HH:MM-HH:MM spans!
+        from astrbot_host.core_reply_extra_slimmer import window_role_state_schedule
+
+        six_classes = [
+            *four_classes,
+            {"start": "2026-12-09T16:00:00+08:00", "end": "2026-12-09T17:40:00+08:00", "title": "西方音乐史"},
+            {"start": "2026-12-09T21:00:00+08:00", "end": "2026-12-09T22:00:00+08:00", "title": "琴房加练"},
+        ]
+        windowed_sched = window_role_state_schedule(
+            {"calendar": {"items": six_classes}},
+            now=datetime.fromisoformat("2026-12-09T09:00:00+08:00"),
+        )
+        six_scene = render_companion_scene(
+            {
+                "world_location": {"room": "琴房"},
+                "extension_context": {"summary": "练习中"},
+                "companion_background": {
+                    "sections": [
+                        {
+                            "title": "角色当前状态",
+                            "materials": [{"kind": "role_schedule", "content": windowed_sched}],
+                        }
+                    ]
+                },
+            }
+        )
+        for expected_item in (
+            "08:00-09:40 高等数学",
+            "10:00-11:40 线性代数",
+            "14:00-15:40 大学物理实验",
+            "16:00-17:40 西方音乐史",
+            "19:00-20:30 室内乐排练",
+            "21:00-22:00 琴房加练",
+        ):
+            self.assertIn(expected_item, six_scene)
 
 
 if __name__ == "__main__":
