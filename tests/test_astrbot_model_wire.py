@@ -132,6 +132,58 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
             payload, _ = self.native.provider.client.state.calls[-1]
             self.assertEqual(payload["response_format"], {"type": "json_object"})
 
+    async def test_background_tasks_write_no_temperature_by_default(self):
+        envelope = await self.envelope()
+        request = replace(envelope.original, output_format="memory_reflection")
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(replace(envelope, original=request))
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertNotIn("temperature", payload)
+
+    async def test_the_background_temperature_lock_writes_zero_when_enabled(self):
+        self.native_model = self.make_model(background_temperature_locked=True)
+        envelope = await self.envelope()
+        request = replace(envelope.original, output_format="memory_reflection")
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(replace(envelope, original=request))
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertEqual(payload["temperature"], 0.0)
+
+    async def test_conversation_inherits_the_provider_default_temperature(self):
+        envelope = await self.envelope()
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(envelope)
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertNotIn("temperature", payload)
+
+    async def test_a_configured_conversation_temperature_reaches_the_payload(self):
+        self.native_model = self.make_model(conversation_temperature=0.75)
+        envelope = await self.envelope()
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(envelope)
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertEqual(payload["temperature"], 0.75)
+
     async def test_anthropic_protocol_omits_response_format(self):
         self.native.provider.provider_config["type"] = "anthropic"
         self.native_model = self.make_model()

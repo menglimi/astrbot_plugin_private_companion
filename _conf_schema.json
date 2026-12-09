@@ -454,6 +454,18 @@
         "type": "bool",
         "default": false
       },
+      "conversation_temperature": {
+        "description": "对话温度",
+        "hint": "0–2；留空或 -1 表示不写这个字段、沿用 Provider 默认。只作用于对话回复，后台结构化任务不受影响。可在陪伴小屋「模型」页的「温度」卡片里用滑动条调整。",
+        "type": "float",
+        "default": -1
+      },
+      "background_temperature_locked": {
+        "description": "后台任务温度锁 0",
+        "hint": "默认关闭：非对话请求也不写 temperature，完全听 Provider 默认。开启后，记忆总结、角色状态、日程规划这类请求固定 temperature=0，换取解析稳定性。",
+        "type": "bool",
+        "default": false
+      },
       "maximum_input_estimate": {
         "description": "最大输入估算 Token",
         "type": "int",

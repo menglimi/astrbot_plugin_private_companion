@@ -896,6 +896,53 @@ class ProviderRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unauth["status"], "error")
         self.assertEqual(unauth["data"]["code"], "dashboard_identity_required")
 
+    async def test_global_model_defaults_carry_temperature_controls(self):
+        self.install_text_provider_catalog()
+        saved_configs = []
+
+        def fake_save_plugin_config(candidate):
+            saved_configs.append(deepcopy(candidate))
+            self.controller.config.clear()
+            self.controller.config.update(candidate)
+
+        self.controller.save_plugin_config = fake_save_plugin_config
+        (await self.controller.initialize_profile()).unwrap()
+
+        listed = await self.call(PREFIX)
+        defaults = listed["data"]["global_defaults"]
+        # 默认：对话不写温度、后台也不锁 0（整套温度功能默认关闭）。
+        self.assertIsNone(defaults["conversation_temperature"])
+        self.assertFalse(defaults["background_temperature_locked"])
+
+        payload = json.dumps({"provider_id": "native-model", "fallback_provider_id": "",
+                              "conversation_temperature": 0.75,
+                              "background_temperature_locked": True}).encode("utf-8")
+        saved = await self.call(PREFIX + "/defaults", payload=payload)
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(saved["data"]["global_defaults"]["conversation_temperature"], 0.75)
+        self.assertTrue(saved["data"]["global_defaults"]["background_temperature_locked"])
+        self.assertEqual(saved_configs[-1]["model"]["conversation_temperature"], 0.75)
+        self.assertIs(saved_configs[-1]["model"]["background_temperature_locked"], True)
+
+        # 空字符串 / -1 表示清除，回到"沿用 provider 默认"。
+        cleared = await self.call(PREFIX + "/defaults", payload=json.dumps(
+            {"provider_id": "native-model", "fallback_provider_id": "",
+             "conversation_temperature": -1}).encode("utf-8"))
+        self.assertEqual(cleared["status"], "ok", cleared)
+        self.assertIsNone(cleared["data"]["global_defaults"]["conversation_temperature"])
+
+        # 越界与类型错误都必须被拒。
+        for bad in (2.5, -0.1, "hot"):
+            rejected = await self.call(PREFIX + "/defaults", payload=json.dumps(
+                {"provider_id": "native-model", "fallback_provider_id": "",
+                 "conversation_temperature": bad}).encode("utf-8"))
+            self.assertEqual(rejected["status"], "error", bad)
+            self.assertEqual(rejected["data"]["code"], "model_defaults_invalid")
+        rejected = await self.call(PREFIX + "/defaults", payload=json.dumps(
+            {"provider_id": "native-model", "fallback_provider_id": "",
+             "background_temperature_locked": "yes"}).encode("utf-8"))
+        self.assertEqual(rejected["data"]["code"], "model_defaults_invalid")
+
 
 class MultiCoreReplyConfigurationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     call = ProviderRouteTests.call

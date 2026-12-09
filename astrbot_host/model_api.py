@@ -451,6 +451,18 @@ def text_provider_catalog(controller):
     return providers
 
 
+def _configured_temperature(model_cfg):
+    """模型页保存的对话温度；None 表示留空、沿用 provider 默认。"""
+    raw = model_cfg.get("conversation_temperature")
+    if raw is None or raw == "" or raw == -1 or raw == "-1":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if 0.0 <= value <= 2.0 else None
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -488,6 +500,8 @@ def read_global_model_defaults(controller):
         "effective_provider_id": effective_primary,
         "effective_fallback_provider_id": next(iter(effective_backups), ""),
         "effective_fallback_provider_ids": list(effective_backups),
+        "conversation_temperature": _configured_temperature(model_cfg),
+        "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "editable": editable,
     }
 
@@ -518,6 +532,24 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         raise TaskError("model_defaults_invalid", "global default primary provider id is too long")
     if provider_id:
         _validate_global_text_provider(base, provider_id, allowed_provider_ids=allowed_provider_ids)
+    # 温度：缺省即"不改动"；显式给空 / -1 表示留空、沿用 provider 默认。
+    sentinel = object()
+    raw_temperature = data.get("conversation_temperature", sentinel)
+    temperature = sentinel
+    if raw_temperature is not sentinel:
+        if raw_temperature is None or raw_temperature == "" or raw_temperature in (-1, "-1"):
+            temperature = None
+        else:
+            if type(raw_temperature) not in (int, float) or isinstance(raw_temperature, bool) \
+                    or not 0.0 <= float(raw_temperature) <= 2.0:
+                raise TaskError("model_defaults_invalid", "conversation temperature must stay within 0 and 2")
+            temperature = float(raw_temperature)
+    raw_locked = data.get("background_temperature_locked", sentinel)
+    locked = sentinel
+    if raw_locked is not sentinel:
+        if type(raw_locked) is not bool:
+            raise TaskError("model_defaults_invalid", "background temperature switch must be a boolean")
+        locked = raw_locked
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -537,6 +569,10 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             _validate_global_text_provider(base, item, allowed_provider_ids=allowed_provider_ids)
     model_settings["provider_id"] = provider_id
     write_fallback_ids(model_settings, selected)
+    if temperature is not sentinel:
+        model_settings["conversation_temperature"] = temperature
+    if locked is not sentinel:
+        model_settings["background_temperature_locked"] = locked
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -1152,7 +1188,8 @@ class ModelWebAPI:
     async def save_defaults(self):
         try:
             data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id", "fallback_provider_ids"), limit=32768)
+                optional=("fallback_provider_id", "fallback_provider_ids",
+                          "conversation_temperature", "background_temperature_locked"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])
