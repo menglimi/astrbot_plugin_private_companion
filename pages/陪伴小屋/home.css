@@ -714,7 +714,7 @@
   box-shadow:var(--t-shadow);
   backdrop-filter:blur(10px);
   display:grid;
-  gap:4px;
+  gap:var(--sp-1);
   line-height:1.45;
 }
 .voxel-room .home-room-hover-title.is-rich-globe.is-interactive{
@@ -766,7 +766,7 @@
   flex:none;
   padding:2px var(--sp-2);
   border:1px solid color-mix(in srgb,var(--t-accent) 42%,var(--t-line));
-  border-radius:var(--r-pill);
+  border-radius:var(--r-xs);
   background:var(--t-accent-quiet);
   color:var(--t-accent-ink);
   font:inherit;
