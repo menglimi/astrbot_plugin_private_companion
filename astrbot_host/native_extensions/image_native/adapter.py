@@ -52,7 +52,7 @@ def role_scope_key(context: dict | None) -> str:
 
 class NativeImageProvider:
     def __init__(self, owner: NativeImageOwner, *, package_version: str = "0.5.1", artifact_hash: str | None = None,
-                 wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.25,
+                 wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.6,
                  now=time.time, monotonic=time.monotonic, sleep=asyncio.sleep):
         self.owner = owner
         self.version = require_text(package_version, "package_version")

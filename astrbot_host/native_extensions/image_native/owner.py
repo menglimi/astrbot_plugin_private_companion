@@ -200,6 +200,18 @@ class NativeImageOwner:
         except asyncio.CancelledError:
             # A cancelled GET does not lose the confirmed backend task locator.
             raise
+        except NativeImageError as exc:
+            # A definitive remote failure (e.g. ComfyUI execution_error / CUDA OOM /
+            # interrupted) settles the pending operation immediately so waiting stops.
+            if not exc.unconfirmed:
+                return self._interrupted(
+                    scope,
+                    operation_id,
+                    exc.code,
+                    unconfirmed=False,
+                    diagnostics=exc.diagnostics,
+                )
+            return self.store.get(scope, operation_id)
         except Exception:
             return self.store.get(scope, operation_id)
         finally:
