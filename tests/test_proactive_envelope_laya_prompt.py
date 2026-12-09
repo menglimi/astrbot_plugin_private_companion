@@ -67,7 +67,9 @@ class ProactiveEnvelopeLeakTests(unittest.TestCase):
 
         code = "```\n【已送达主动消息 · 2026-12-07T08:00:00+00:00】\n示例日志\n```"
         self.assertEqual(strip_internal_expression_protocol(code), code)
-        self.assertIn("绝不要模仿或自行输出任何【已送达主动消息", SENT_CONTINUATION_INSTRUCTION)
+        self.assertIn("直接自然开口说话，不附加任何带时间戳的方括号标签外壳", SENT_CONTINUATION_INSTRUCTION)
+        self.assertNotIn("【已送达主动消息", SENT_CONTINUATION_INSTRUCTION)
+        self.assertNotIn("【已发送回复", SENT_CONTINUATION_INSTRUCTION)
 
 
 class ContractATemporalRecallScopeTests(unittest.TestCase):
