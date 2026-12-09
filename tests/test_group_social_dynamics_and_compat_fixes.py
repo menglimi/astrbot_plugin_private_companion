@@ -381,6 +381,12 @@ class TestStructuralBracketCleanupAndExpressionPolicies(unittest.TestCase):
         concise_policy = text_policy({"reply_length_preference": "concise", "attention_drift_level": "subtle"})
         self.assertIn("简短聊天感", concise_policy.instruction)
         self.assertIn("绝不跑偏", concise_policy.instruction)
+        for level in ("subtle", "lively"):
+            drift_text = attention_drift_instruction(level)
+            self.assertNotIn("活人网感", drift_text)
+            self.assertNotIn("轻吐槽", drift_text)
+            self.assertNotIn("活泼吐槽", drift_text)
+        self.assertNotIn("真实陪伴感", reply_length_instruction("detailed"))
 
         # Dynamic passive_cadence linkage: 110-char reply triggers essay_drift in concise, not in balanced/detailed
         reply_110 = "今天天气真的挺舒服的，风吹过来凉凉的，路边的树叶沙沙响，我走着走着就顺手买了杯热拿铁慢慢喝着走回来，路上还遇到一只胖橘猫趴在长椅上晒太阳，看着就让人心情放松下来，晚上打算早点洗漱窝在沙发里听会儿歌。"

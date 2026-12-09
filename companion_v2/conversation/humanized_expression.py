@@ -133,9 +133,9 @@ REPLY_LENGTH_POLICY_REGISTRY: MappingProxyType[str, ReplyLengthPolicy] = Mapping
     "concise": _StaticReplyLengthPolicy(ReplyLengthSpec(
         preference="concise",
         zone_a_instruction=(
-            "日常闲聊回复篇幅倾向（简短聊天感）：平时随口接话优先控制在 1–2 句、约 30–80 字，"
-            "像发日常消息一样直接回应重点，不铺垫、不复述、不总结；"
-            "若对方明确提问、请教步骤、排障或要求详细展开，则自然放宽并完整解答，绝不生硬截断。"
+            "日常回复篇幅倾向（简短聊天感）：轻松闲聊优先收敛在 1–2 句、约 30–80 字，"
+            "顺着自身口吻直接接话，话说到位就停，免去寒暄铺垫、复述来意与句尾反问总结；"
+            "遇到对方明确提问、请教步骤、排障或希望展开的话题，则自然放宽把话说透，不生硬截断。"
         ),
         essay_assistant_min_chars=90,
         essay_assistant_latest_min_chars=90,
@@ -153,8 +153,8 @@ REPLY_LENGTH_POLICY_REGISTRY: MappingProxyType[str, ReplyLengthPolicy] = Mapping
     "detailed": _StaticReplyLengthPolicy(ReplyLengthSpec(
         preference="detailed",
         zone_a_instruction=(
-            "日常回复篇幅倾向（细致展开）：日常分享与对话可以更充分地展开细节、心情与想法，"
-            "保持自然口语与真实陪伴感，不套用生硬模板。"
+            "日常回复篇幅倾向（细致展开）：日常交流与分享时，可顺着角色自身口吻更从容地铺开眼前细节、"
+            "具体感受或想法脉络，保持连贯自然的口语叙事，不列提纲，也不套用客套收尾。"
         ),
         essay_assistant_min_chars=360,
         essay_assistant_latest_min_chars=320,
@@ -198,12 +198,12 @@ class _StaticAttentionDriftPolicy:
 ATTENTION_DRIFT_POLICY_REGISTRY: MappingProxyType[str, AttentionDriftPolicy] = MappingProxyType({
     "off": _StaticAttentionDriftPolicy(""),
     "subtle": _StaticAttentionDriftPolicy(
-        "话题联想活泼度（轻微联想）：轻松闲聊遇到好玩细节或熟梗时，可以偶尔先顺嘴轻吐槽或联想一句，"
-        "再自然回到正题；只要对方是在正经提问、求助、排障或认真倾诉，绝不跑偏，直接认真回应。"
+        "话题联想延伸（轻度）：日常闲聊触及具体细节或熟悉意象时，可顺着角色自身性情与口吻，"
+        "偶尔带出半句自然联想或即时感触，再顺势回到正题；遇到正经提问、求助、排障或认真倾诉时专注回应，绝不跑偏。"
     ),
     "lively": _StaticAttentionDriftPolicy(
-        "话题联想活泼度（活泼吐槽）：轻松闲聊时可带着好奇心和活人网感，顺着话里的小细节活泼联想、"
-        "接梗或打趣半句再自然拐回话题；遇到正经提问、求助、办正事或情绪低落倾诉时立刻收起玩笑，绝不跑偏。"
+        "话题联想延伸（灵动）：轻松闲聊时可顺着角色自身性格与说话习惯，敏锐捕捉话里的小细节，"
+        "自然发散一句贴合人设的联想、感慨或互动小切口，再从容带回原话题；遇到正经提问、求助、办正事或情绪低落倾诉时立刻收束心神，专注回应，绝不跑偏。"
     ),
 })
 

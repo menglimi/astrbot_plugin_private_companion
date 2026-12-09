@@ -454,11 +454,11 @@ class VoiceReplyPolicy:
         default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
         prompt += (
             f"本轮默认朗读语种是{default_label}；"
-            "仅当用户当前原话明确要求临时改用其他语种（例如「用中文说」「用英文念」「用日语唱」）时，"
-            "才按用户要求的语种写语音标签并在标签上标注对应属性 lang=\"zh\"/\"en\"/\"ja\"（如 <pc_tts lang=\"zh\">…</pc_tts>），不要沿用默认语种；"
-            "用户要求中文时标签内直接写中文，不再另附译文。"
-            f"若用户只是点歌、唱歌、聊到某个语种，或反问、吐槽刚才为什么说了某种语种，一律维持默认朗读语种（{default_label}），不要误切语种。"
-            "当语音标签内是纯汉字日语（如“大丈夫”“無理”）等易混淆语种短句时，也可在标签上附可选属性 lang=\"ja\"/\"en\"/\"zh\"（如 <pc_tts lang=\"ja\">大丈夫</pc_tts>）帮助准确选声线。"
+            "仅当用户本轮原话明确要求改用其他语种开口（如「用中文说」「用英文念」「用日语唱」）时，"
+            "才按用户要求的语种书写语音标签并附上 lang=\"zh\"/\"en\"/\"ja\"（如 <pc_tts lang=\"zh\">…</pc_tts>）；"
+            "用户要求说中文时标签内直接写中文，不再另附译文。"
+            f"若用户只是点歌、聊起歌曲或某种外语，或随口问起刚才为何说了某种语种，一律维持默认朗读语种（{default_label}）。"
+            "遇到纯汉字日语（如“大丈夫”“無理”）等字面易混的短句，也可附上 lang=\"ja\" 等属性以便准确匹配声线。"
         )
         # A claim is not a performance: the voice layer only reads what the model
         # wrote, so "已经给你唱完啦" with no lyrics produces a plain reading. Ask
