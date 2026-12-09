@@ -1434,21 +1434,35 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
         log=logger,
         label="calendar_planning",
     )
-    if cp.workers or PLANNING_KIND not in cp.gateway.router.profiles or not cp.app.state_maintenance.bindings:
+    if not getattr(getattr(cp, "app", None), "state_maintenance", None) or not cp.app.state_maintenance.bindings:
         return StagedOffload("skip")
     groups = cp._role_bindings()
     if not groups:
         return StagedOffload("skip")
     roles = sorted(groups.items())
     at_check = cp.tasks.now()
-    if not any(
+    weekly_due = any(
+        cp._weekly_sync_due(
+            roles[(cp.cursor + offset) % len(roles)][0],
+            roles[(cp.cursor + offset) % len(roles)][1],
+            at_check,
+        )
+        for offset in range(min(16, len(roles)))
+    )
+    llm_ready = not cp.workers and PLANNING_KIND in cp.gateway.router.profiles
+    llm_due = llm_ready and any(
         (cp._next_check(roles[(cp.cursor + offset) % len(roles)][0], roles[(cp.cursor + offset) % len(roles)][1]) or at_check)
         <= at_check
         for offset in range(min(16, len(roles)))
-    ):
+    )
+    if not weekly_due and not llm_due:
         return StagedOffload("skip")
 
     def scan_planning():
+        if weekly_due:
+            cp._sync_due_weekly_schedules(roles)
+        if not llm_ready:
+            return None
         for offset in range(min(16, len(roles))):
             index = (cp.cursor + offset) % len(roles)
             role_key, role_bindings = roles[index]

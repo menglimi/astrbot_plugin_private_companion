@@ -1,11 +1,20 @@
 """Seal references to state, rechecking permissions and simulation expiry at every consumer."""
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import json
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from companion_v2.agenda.calendar_prompt import schedule_instruction, continuous_schedule_projection
-from companion_v2.agenda.planning_config import SCHEDULE_MODE_CONTINUOUS, SCHEDULE_MODE_ORCHESTRATED
+from companion_v2.agenda.calendar_prompt import (
+    MAX_TODAY_REMAINING,
+    continuous_schedule_projection,
+    schedule_instruction,
+)
+from companion_v2.agenda.planning_config import (
+    SCHEDULE_MODE_CONTINUOUS,
+    SCHEDULE_MODE_ORCHESTRATED,
+    resolve_planning_timezone,
+)
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import SourceRef, VersionRef
@@ -119,24 +128,48 @@ class ConversationStateContext:
             settings, _token = self.service.settings(context)
             schedule_mode = settings.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
             calendar = {"items": [], "partial": False, "skipped": 0}
+            remaining_items = []
+            schedule_timezone = None
             if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
                 calendar["partial"] = True
             schedule_source = None
             if settings.get("calendar_enabled") and self.calendar is not None:
-                # Continuous mode projects the next day.  Orchestrated mode only
-                # needs the current/next slot so a chat turn cannot claim the
-                # role is free while its accepted programme says otherwise.
+                # Continuous mode projects the next day. Orchestrated mode keeps
+                # full detail for the [at-2h, at+4h] focus window and adds a
+                # compact glance of remaining accepted plans through local day end.
                 if schedule_mode == SCHEDULE_MODE_CONTINUOUS:
                     start, end = at, at + timedelta(days=1)
+                    try:
+                        calendar = self.calendar.occurrences(context, start=start, end=end)
+                    except TaskError:
+                        calendar = {"items": [], "partial": True, "skipped": 0}
                 else:
-                    start, end = at - timedelta(hours=2), at + timedelta(hours=4)
-                try:
-                    calendar = self.calendar.occurrences(context, start=start, end=end)
-                except TaskError:
-                    calendar = {"items": [], "partial": True, "skipped": 0}
-            if schedule_mode == SCHEDULE_MODE_CONTINUOUS or calendar.get("items"):
+                    focus_start, focus_end = at - timedelta(hours=2), at + timedelta(hours=4)
+                    effective_tz = resolve_planning_timezone(settings)
+                    zone = ZoneInfo(effective_tz)
+                    local_day_end = datetime.combine(
+                        at.astimezone(zone).date() + timedelta(days=1), time.min, zone,
+                    )
+                    query_end = max(focus_end, local_day_end)
+                    try:
+                        raw_calendar = self.calendar.occurrences(context, start=focus_start, end=query_end)
+                        calendar, remaining_items = self._split_orchestrated_calendar(
+                            raw_calendar, focus_end=focus_end, local_day_end=local_day_end,
+                        )
+                        if remaining_items:
+                            schedule_timezone = effective_tz
+                    except TaskError:
+                        calendar = {"items": [], "partial": True, "skipped": 0}
+            has_schedule_items = bool(calendar.get("items") or remaining_items)
+            schedule_extras = {}
+            if remaining_items:
+                schedule_extras["calendar_remaining"] = remaining_items
+            if schedule_timezone is not None:
+                schedule_extras["schedule_timezone"] = schedule_timezone
+            if schedule_mode == SCHEDULE_MODE_CONTINUOUS or has_schedule_items:
                 schedule_source = self._publish_schedule_projection(
-                    context, calendar, at, mode=schedule_mode)
+                    context, calendar, at, mode=schedule_mode,
+                    remaining=remaining_items, timezone_name=schedule_timezone)
             state = None
             if settings.get("enabled"):
                 try:
@@ -144,16 +177,18 @@ class ConversationStateContext:
                 except TaskError:
                     state = None
             if state is None or state["state"] == "disabled":
-                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not calendar.get("items"):
+                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
                     return None
                 return {"projection_version": 4, "captured_at": stamp(at),
                     "schedule_simulation_mode": schedule_mode, "calendar": calendar,
+                    **schedule_extras,
                     **({"schedule_source": schedule_source} if schedule_source is not None else {})}
             if state["state"] == "unknown" and "sleep_execution" not in state:
-                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not calendar.get("items"):
+                if schedule_mode != SCHEDULE_MODE_CONTINUOUS and not has_schedule_items:
                     return None
                 return {"projection_version": 4, "captured_at": stamp(at),
                     "schedule_simulation_mode": schedule_mode, "calendar": calendar,
+                    **schedule_extras,
                     **({"schedule_source": schedule_source} if schedule_source is not None else {})}
             activities = self.service.activity_context(context)
             max_facets, max_chars = self._humanized_budget_overrides(context)
@@ -164,6 +199,7 @@ class ConversationStateContext:
                 "captured_at": stamp(at), "activities": [{"id": a["id"], "revision": a["revision"]} for a in activities["items"]],
                 "activity_unavailable": activities.get("state") == "unavailable", "activity_partial": activities["partial"],
                 "schedule_simulation_mode": schedule_mode, "calendar": calendar,
+                **schedule_extras,
                 **({"schedule_source": schedule_source} if schedule_source is not None else {}),
                 "humanized_intensity": self._intensity(context),
                 **({"humanized_max_facets": max_facets} if max_facets else {}),
@@ -227,23 +263,28 @@ class ConversationStateContext:
         if type(snapshot) is not dict:
             raise TaskError("state_snapshot_invalid", "invalid role state reference")
         schedule_only_fields = {"projection_version", "captured_at", "schedule_simulation_mode", "calendar", "schedule_source"}
-        if set(snapshot) == schedule_only_fields:
+        schedule_optional_fields = {"calendar_remaining", "schedule_timezone"}
+        if set(snapshot) - schedule_optional_fields == schedule_only_fields:
             self._validate_calendar_snapshot(snapshot)
             if snapshot["projection_version"] != 4:
                 raise TaskError("state_snapshot_invalid", "invalid schedule reference")
             calendar_items = self._calendar_items(snapshot["calendar"])
-            if calendar_items:
-                self._authorize_calendar_items(calendar_items, context, at)
+            remaining_items = self._remaining_calendar_items(snapshot.get("calendar_remaining"))
+            all_calendar_items = calendar_items + remaining_items
+            if all_calendar_items:
+                self._authorize_calendar_items(all_calendar_items, context, at)
             material = self._schedule_contribution(snapshot, context, at, fallback_source=fallback_source)
             return (material,)
-        # The expression dial, injection mode, and cycle hint mode are additive:
-        # older sealed batches simply omit them and preserve their original semantics.
+        # The expression dial, injection mode, cycle hint mode, and remaining-day
+        # glance are additive: older sealed batches omit them with unchanged semantics.
         sealed_fields = set(snapshot)
         sealed_fields.discard("humanized_intensity")
         sealed_fields.discard("humanized_max_facets")
         sealed_fields.discard("humanized_max_chars")
         sealed_fields.discard("state_injection_mode")
         sealed_fields.discard("cycle_hint_mode")
+        sealed_fields.discard("calendar_remaining")
+        sealed_fields.discard("schedule_timezone")
         intensity = snapshot.get("humanized_intensity")
         humanized_max_facets = snapshot.get("humanized_max_facets", 0)
         humanized_max_chars = snapshot.get("humanized_max_chars", 0)
@@ -252,7 +293,9 @@ class ConversationStateContext:
         schedule_fields = {"schedule_simulation_mode", "calendar", "schedule_source"}
         has_schedule = sealed_fields & schedule_fields
         base_fields = sealed_fields - schedule_fields
+        has_remaining_extras = bool(set(snapshot) & schedule_optional_fields)
         if (has_schedule not in (set(), {"schedule_simulation_mode", "calendar"}, schedule_fields)
+                or (has_remaining_extras and not has_schedule)
                 or base_fields not in (old_fields, fields, fields | {"projection_version"},
                     fields | {"projection_version", "storage", "sleep", "source"})
                 or intensity is not None and (type(intensity) is not int or not 0 <= intensity <= 100)
@@ -266,6 +309,10 @@ class ConversationStateContext:
                     or snapshot["projection_version"] not in (2, 3))
                 or snapshot.get("projection_version") == 3 and snapshot.get("storage") not in ("role", "window")
                 or "storage" in snapshot and snapshot.get("projection_version") != 3
+                or ("calendar_remaining" in snapshot
+                    and self._invalid_remaining_calendar(snapshot.get("calendar_remaining")))
+                or ("schedule_timezone" in snapshot
+                    and self._invalid_schedule_timezone(snapshot.get("schedule_timezone")))
                 or has_schedule and (snapshot.get("schedule_simulation_mode") not in
                     (SCHEDULE_MODE_CONTINUOUS, SCHEDULE_MODE_ORCHESTRATED)
                     or self._invalid_calendar_snapshot(snapshot.get("calendar")))):
@@ -297,8 +344,10 @@ class ConversationStateContext:
         schedule_mode = snapshot.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
         calendar = snapshot.get("calendar", {"items": [], "partial": False, "skipped": 0})
         calendar_items = self._calendar_items(calendar)
-        if calendar_items:
-            self._authorize_calendar_items(calendar_items, context, at)
+        remaining_items = self._remaining_calendar_items(snapshot.get("calendar_remaining"))
+        all_calendar_items = calendar_items + remaining_items
+        if all_calendar_items:
+            self._authorize_calendar_items(all_calendar_items, context, at)
         from companion_v2.foundation.refs import ScopeKind
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
 
@@ -344,12 +393,46 @@ class ConversationStateContext:
                 ) + tuple(
             ContextContribution("state-activity-source-" + str(index), ref.owner, "activity_source_reference",
                 ContributionState.READY, "上述实际活动的原材料引用，不证明额外经历。", ref) for index, ref in enumerate(activity_sources))
-        if schedule_mode == SCHEDULE_MODE_CONTINUOUS or calendar_items:
+        if schedule_mode == SCHEDULE_MODE_CONTINUOUS or all_calendar_items:
             schedule_snapshot = {"schedule_simulation_mode": schedule_mode, "calendar": calendar,
                                  "schedule_source": snapshot.get("schedule_source")}
+            if "calendar_remaining" in snapshot:
+                schedule_snapshot["calendar_remaining"] = snapshot["calendar_remaining"]
+            if "schedule_timezone" in snapshot:
+                schedule_snapshot["schedule_timezone"] = snapshot["schedule_timezone"]
             result += (self._schedule_contribution(schedule_snapshot, context, at,
                 fallback_source=fallback_source),)
         return result
+
+    @staticmethod
+    def _split_orchestrated_calendar(raw_calendar, *, focus_end, local_day_end):
+        focus_items = []
+        remaining_items = []
+        remaining_truncated = False
+        for item in raw_calendar.get("items", ()):
+            if type(item) is not dict:
+                continue
+            raw_start = item.get("start")
+            try:
+                item_start = datetime.fromisoformat(raw_start) if type(raw_start) is str else None
+            except ValueError:
+                item_start = None
+            if item_start is None or item_start < focus_end:
+                focus_items.append(item)
+                continue
+            if (item_start < local_day_end
+                    and item.get("kind") == "role_plan"
+                    and item.get("state") == "accepted"):
+                if len(remaining_items) < MAX_TODAY_REMAINING:
+                    remaining_items.append(item)
+                else:
+                    remaining_truncated = True
+        calendar = {
+            "items": focus_items,
+            "partial": bool(raw_calendar.get("partial")) or remaining_truncated,
+            "skipped": int(raw_calendar.get("skipped", 0)),
+        }
+        return calendar, remaining_items
 
     @staticmethod
     def _invalid_calendar_snapshot(calendar):
@@ -362,19 +445,46 @@ class ConversationStateContext:
                    for item in calendar["items"]))
 
     @staticmethod
+    def _invalid_remaining_calendar(items):
+        return (type(items) is not list or len(items) > MAX_TODAY_REMAINING
+            or any(type(item) is not dict or not {"kind", "state", "sources"} <= set(item)
+                   or type(item["sources"]) is not list or len(item["sources"]) > 8
+                   for item in items))
+
+    @staticmethod
+    def _invalid_schedule_timezone(tz_name):
+        if type(tz_name) is not str or not tz_name:
+            return True
+        try:
+            ZoneInfo(tz_name)
+            return False
+        except (ZoneInfoNotFoundError, ValueError):
+            return True
+
+    @staticmethod
     def _calendar_items(calendar):
         return [item for item in calendar.get("items", ()) if type(item) is dict
                 and item.get("kind") == "role_plan" and item.get("state") == "accepted"][:16]
 
-    def _publish_schedule_projection(self, context, calendar, at, *, mode=SCHEDULE_MODE_CONTINUOUS):
+    @staticmethod
+    def _remaining_calendar_items(items):
+        if not isinstance(items, (list, tuple)):
+            return []
+        return [item for item in items if type(item) is dict
+                and item.get("kind") == "role_plan" and item.get("state") == "accepted"][:MAX_TODAY_REMAINING]
+
+    def _publish_schedule_projection(self, context, calendar, at, *, mode=SCHEDULE_MODE_CONTINUOUS,
+                                     remaining=(), timezone_name=None):
         material = {"schedule_simulation_mode": mode,
-                    "calendar": continuous_schedule_projection(calendar)}
+                    "calendar": continuous_schedule_projection(
+                        calendar, remaining=remaining, timezone_name=timezone_name)}
         payload = encode(material)
         identifier = "role-calendar-view-" + digest([context.key, at, payload])
         reference = SourceRef(identifier, "role.calendar.projection", context.scope,
                               VersionRef(identifier, 1), at)
+        all_items = self._calendar_items(calendar) + self._remaining_calendar_items(remaining)
         dependencies = tuple(dict.fromkeys(source_ref(source)
-            for item in self._calendar_items(calendar) for source in item["sources"]))
+            for item in all_items for source in item["sources"]))
         with self.service.runtime.transaction():
             require(self.sources.publish(SourceRecord(reference, context.audience, digest(payload), payload), observed_at=at))
             link(self.service.runtime, reference, dependencies, at)
@@ -383,7 +493,10 @@ class ConversationStateContext:
     def _schedule_contribution(self, snapshot, context, at, *, fallback_source=None):
         mode = snapshot.get("schedule_simulation_mode", SCHEDULE_MODE_CONTINUOUS)
         payload = encode({"schedule_simulation_mode": mode,
-                          "calendar": continuous_schedule_projection(snapshot["calendar"])})
+                          "calendar": continuous_schedule_projection(
+                              snapshot["calendar"],
+                              remaining=snapshot.get("calendar_remaining", ()),
+                              timezone_name=snapshot.get("schedule_timezone"))})
         raw_source = snapshot.get("schedule_source")
         if raw_source is None:
             source = fallback_source
@@ -414,7 +527,11 @@ class ConversationStateContext:
                 or parsed_at.utcoffset() is None
                 or snapshot.get("schedule_simulation_mode") not in
                     (SCHEDULE_MODE_CONTINUOUS, SCHEDULE_MODE_ORCHESTRATED)
-                or cls._invalid_calendar_snapshot(snapshot.get("calendar"))):
+                or cls._invalid_calendar_snapshot(snapshot.get("calendar"))
+                or ("calendar_remaining" in snapshot
+                    and cls._invalid_remaining_calendar(snapshot.get("calendar_remaining")))
+                or ("schedule_timezone" in snapshot
+                    and cls._invalid_schedule_timezone(snapshot.get("schedule_timezone")))):
             raise TaskError("state_snapshot_invalid", "invalid schedule reference")
         if schedule_source is None or schedule_source.owner != "role.calendar.projection":
             raise TaskError("state_snapshot_invalid", "schedule source is invalid")
