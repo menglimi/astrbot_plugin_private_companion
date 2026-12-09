@@ -293,6 +293,34 @@ class PersistentIdentityDirectory:
         """Compatibility convenience; execution paths use resolve_role to retain diagnostics."""
         return self.resolve_role(scope, observed_at=observed_at or datetime.now(timezone.utc)).value
 
+    def is_continuous_same_role(
+        self,
+        scope: ScopeRef,
+        role: SubjectRef,
+        *,
+        since_revision: int,
+        observed_at: datetime,
+    ) -> bool:
+        """Verify ``scope`` stayed continuously bound to ``role`` since ``since_revision``.
+
+        For legacy exact-row bindings without an append-only route timeline,
+        this stays strictly conservative and only accepts the exact revision.
+        """
+        if (scope.installation_id != self.runtime.installation_id
+                or role.installation_id != self.runtime.installation_id
+                or role.kind is not SubjectKind.BOT
+                or type(since_revision) is not int
+                or since_revision < 1):
+            return False
+        personas = PersonaDirectory(self.runtime)
+        with self.runtime.read_snapshot():
+            if personas.route(scope) is not None:
+                return personas.is_continuous_same_role(
+                    scope, role, since_revision=since_revision, observed_at=observed_at,
+                )
+            exact = self._exact_role_binding(scope)
+            return exact is not None and exact.role == role and exact.revision == since_revision
+
     def _exact_role_binding(self, scope: ScopeRef) -> RoleBinding | None:
         self._installation(scope.installation_id)
 

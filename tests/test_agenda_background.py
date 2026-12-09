@@ -79,7 +79,7 @@ class AgendaBackgroundTests(AgendaBackgroundFixture, unittest.IsolatedAsyncioTes
         app.agenda_background.bind_connection_gate(lambda _: False)
         occurrence, _ = self.reminder(app)
         await self.start(host)
-        self.clock.advance(timedelta(seconds=app.agenda_background.policy.lateness_seconds + 1))
+        self.clock.advance(timedelta(seconds=app.agenda_background.policy.effective_window_seconds + 1))
         app.agenda_background.advance().unwrap()
         self.assertEqual(self.dispatch(occurrence)["state"], "skipped")
         self.assertEqual(self.dispatch(occurrence)["reason"], "missed_deadline")

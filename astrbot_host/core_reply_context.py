@@ -1228,6 +1228,28 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                  getattr(messages, "open_items_context", None),
                  options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
 
+        def reminder_dispatch_notices():
+            agenda = getattr(application, "agenda", None)
+            if agenda is None:
+                return ""
+            from companion_v2.agenda.recovery import REMINDER_NOTICE_INSTRUCTION, build_notice_prompt_items
+            items = build_notice_prompt_items(agenda, context, now=at, consume=True)
+            if not items:
+                return ""
+            materials = tuple(
+                ContextContribution(
+                    "reminder-notice:" + item["occurrence_id"],
+                    "agenda.reminder",
+                    "reminder_dispatch_notice",
+                    ContributionState.READY,
+                    encode(item),
+                )
+                for item in items
+            )
+            return _material_section("近期未按时送达的提醒提示", REMINDER_NOTICE_INSTRUCTION, materials)
+
+        optional("reminder_dispatch_notices", reminder_dispatch_notices)
+
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
         def group_participation():

@@ -446,3 +446,57 @@ class PersonaDirectory:
         if route is None or max_point_at is None or now >= max_point_at:
             return final_outcome
         return self._replay_points(scope, route, ranks, sorted_points, now)
+
+    def is_continuous_same_role(
+        self,
+        scope: ScopeRef,
+        role: SubjectRef,
+        *,
+        since_revision: int,
+        observed_at: datetime,
+    ) -> bool:
+        """True iff ``scope`` has continuously resolved to ``role`` since ``since_revision``.
+
+        Tolerates technical same-role binding refreshes (for example session
+        normalization or metadata renewal) while strictly preserving cross-role
+        isolation and ABA (``A -> B -> A`` or revoke-then-rebind) fencing.
+        """
+        now = normalize_utc(observed_at, field="observed_at")
+        if (scope.installation_id != self.runtime.installation_id
+                or role.installation_id != self.runtime.installation_id
+                or role.kind is not SubjectKind.BOT
+                or type(since_revision) is not int
+                or since_revision < 1):
+            return False
+        route, ranks, sorted_points, _, _ = cached_read(
+            self.runtime,
+            ("persona.timeline", scope.key),
+            _RESOLVE_TABLES,
+            lambda: self._load_timeline(scope),
+        )
+        if route is None:
+            return False
+        current: dict[str, PersonaBinding] = {}
+        signature, selected = ("role_binding_missing",), None
+        revision = route.initial_revision
+        seen_since = False
+        for at, _, boundary, binding in sorted_points:
+            if at > now:
+                break
+            if boundary:
+                if current.get(binding.binding_id) != binding:
+                    continue
+            else:
+                current[binding.binding_id] = binding
+            next_signature, selected = self._select(current, ranks, at)
+            if signature != next_signature:
+                revision += 1
+                signature = next_signature
+                if revision == since_revision:
+                    seen_since = True
+                    if selected is None or selected.role != role:
+                        return False
+                elif revision > since_revision:
+                    if selected is None or selected.role != role:
+                        return False
+        return seen_since and selected is not None and selected.role == role and revision >= since_revision

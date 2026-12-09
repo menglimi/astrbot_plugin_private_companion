@@ -267,6 +267,14 @@ class AgendaRepository:
                        WHERE reminder_id = ? AND state IN ('pending_initial', 'active')""",
                     (stamp(now), reminder.reminder_id),
                 )
+            if table_exists(self.runtime, "agenda_dispatch_attempts"):
+                connection.execute(
+                    """DELETE FROM agenda_dispatch_attempts
+                       WHERE occurrence_id IN (
+                           SELECT occurrence_id FROM agenda_occurrences WHERE reminder_id = ?
+                       )""",
+                    (reminder.reminder_id,),
+                )
             if reminder.state == "active":
                 self.schedule(reminder, sequence=reminder.sequence, now=now)
 

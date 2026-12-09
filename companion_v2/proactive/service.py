@@ -100,6 +100,24 @@ CONTACT_PROVIDER_TIMEOUT_SECONDS = CONTACT_BUDGET_SECONDS - CONTACT_MARGIN_SECON
 PLAN_BUDGET_SECONDS = 90
 PLAN_MARGIN_SECONDS = 15
 PLAN_PROVIDER_TIMEOUT_SECONDS = PLAN_BUDGET_SECONDS - PLAN_MARGIN_SECONDS
+
+
+def is_cooldown_exempt_origin(origin):
+    """True only for time-critical reminders/alerts or explicit burst continuations."""
+    if not isinstance(origin, dict):
+        return False
+    if "reminder_voice_event" in origin:
+        return True
+    if "official_alert_event" in origin or "official_alert_pending" in origin:
+        return True
+    if "burst_event" in origin:
+        return True
+    calendar_marker = origin.get("calendar_event")
+    if isinstance(calendar_marker, dict) and calendar_marker.get("purpose", "reminder") == "reminder":
+        return True
+    return False
+
+
 JUDGE_TIMEOUT_SECONDS = 90
 JUDGE_MARGIN_SECONDS = 15
 JUDGE_PROVIDER_TIMEOUT_SECONDS = JUDGE_TIMEOUT_SECONDS - JUDGE_MARGIN_SECONDS
@@ -1483,7 +1501,7 @@ class ProactiveContacts:
         if request.owner != GROUP:
             return
         if receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
-            self._record_reminder_delivery_failure(request)
+            self._record_reminder_delivery_failure(request, reason=receipt.failure_code or receipt.status)
         if request.context.scope.account_id is None:
             return
         rejected = receipt.status == "not_sent" and receipt.failure_code == "qq_eventchecker_1200"
@@ -1496,7 +1514,12 @@ class ProactiveContacts:
         if receipt.status == "delivered" and receipt.delivered_at is not None:
             self._record_open_loop_receipt(request, receipt.delivered_at)
 
-    def _record_reminder_delivery_failure(self, request):
+    def record_delivery_terminal_failure(self, request, *, reason: str = "delivery_failed"):
+        if request.owner != GROUP:
+            return
+        self._record_reminder_delivery_failure(request, reason=reason)
+
+    def _record_reminder_delivery_failure(self, request, *, reason: str = "delivery_failed"):
         reminder_events = getattr(self.schedule, "reminder_events", None) if self.schedule is not None else None
         if reminder_events is None:
             return
@@ -1513,7 +1536,7 @@ class ProactiveContacts:
         try:
             marker = reminder_voice_marker(json.loads(row["record_json"]).get("automatic_origin"))
             if marker is not None:
-                reminder_events.on_delivery_failed(marker=marker, at=self.tasks.now())
+                reminder_events.on_delivery_failed(marker=marker, at=self.tasks.now(), reason=reason)
         except (TypeError, ValueError, KeyError):
             return
 
@@ -1699,7 +1722,7 @@ class ProactiveContacts:
            the purpose for ``PRE_COMPOSE_SKIP_COOLDOWN_MINUTES``.
         Either gate clears immediately once fresh user input arrives after the latest skip.
         """
-        if automatic_origin is None or not purpose:
+        if automatic_origin is None or not purpose or is_cooldown_exempt_origin(automatic_origin):
             return None
         at_utc = normalize_utc(at or self.tasks.now(), field="skip cooldown clock")
         window = timedelta(minutes=PRE_COMPOSE_SKIP_COOLDOWN_MINUTES)

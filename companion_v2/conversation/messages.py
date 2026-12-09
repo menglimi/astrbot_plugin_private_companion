@@ -555,6 +555,22 @@ class ConversationMessages:
             else:
                 open_item_materials = self.open_items_context.contributions(open_item_snapshot, context, at)
                 contributions.extend(open_item_materials)
+        if isinstance(saved, dict) and "reminder_dispatch_notices" in saved and self.open_items_context is not None:
+            notice_ids = tuple(saved["reminder_dispatch_notices"]) if isinstance(saved["reminder_dispatch_notices"], list) else ()
+            if notice_ids:
+                from companion_v2.agenda.recovery import REMINDER_NOTICE_INSTRUCTION, build_notice_prompt_items
+                notice_items = build_notice_prompt_items(
+                    self.open_items_context.reader.agenda, context, now=at,
+                    occurrence_ids=notice_ids, consume=False,
+                )
+                for item in notice_items:
+                    contributions.append(ContextContribution(
+                        "reminder-notice:" + item["occurrence_id"],
+                        "agenda.reminder",
+                        "reminder_dispatch_notice",
+                        ContributionState.READY,
+                        encode({**item, "guidance": REMINDER_NOTICE_INSTRUCTION}),
+                    ))
         if isinstance(saved, dict) and "background_history" in saved:
             if self.background_history is None:
                 raise TaskError("delivery_history_unavailable", "original background history owner is unavailable")
@@ -936,6 +952,16 @@ class ConversationMessages:
                 saved["open_items"] = self.open_items_context.capture(
                     context, self.tasks.now(),
                     **open_items_context_options(perception_values, non_default_only=True))
+                from companion_v2.agenda.recovery import list_pending_notices
+                pending_notices = list_pending_notices(
+                    self.runtime,
+                    scope_key=context.scope.key,
+                    role_id=context.role_binding.role.subject_id,
+                    owner_id=context.actor.subject.subject_id,
+                    now=self.tasks.now(),
+                )
+                if pending_notices:
+                    saved["reminder_dispatch_notices"] = [row["occurrence_id"] for row in pending_notices]
             if private and self.background_history is not None:
                 history_at = self.tasks.now()
                 saved["background_history"] = self.background_history.capture(
@@ -1047,7 +1073,16 @@ class ConversationMessages:
             row = self.batch(run.task.spec.request_ref)
             require(self.validate_generation(run.task.spec, self.tasks.now()))
             request = self._request(row, run.task.spec.context, at, include_tools=include_tools)
-        return self._record_open_items_exposure(row, run.task.spec.context, request)
+        request = self._record_open_items_exposure(row, run.task.spec.context, request)
+        notice_ids = tuple(
+            json.loads(material.payload)["occurrence_id"]
+            for material in request.context.materials
+            if material.owner == "agenda.reminder" and material.purpose == "reminder_dispatch_notice"
+        )
+        if notice_ids:
+            from companion_v2.agenda.recovery import mark_notices_surfaced
+            mark_notices_surfaced(self.runtime, notice_ids, now=self.tasks.now())
+        return request
 
     @staticmethod
     def optional_guidance(material):
