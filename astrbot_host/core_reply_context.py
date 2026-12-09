@@ -665,6 +665,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                             official_knowledge_hits=None, include_official_knowledge=None,
                             laya_decision=None, prewarm=None):
     """Build optional background independently; no failed section blocks reply."""
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
     section_snapshots = []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
@@ -770,7 +771,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
             return ""
-        is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
         if is_group_scope:
             sanitized = []
             for item in materials:
