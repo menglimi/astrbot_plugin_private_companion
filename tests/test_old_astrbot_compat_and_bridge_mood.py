@@ -236,6 +236,9 @@ class CoreReplyNativeSendEndTurnCompatTests(unittest.IsolatedAsyncioTestCase):
         event, wrapper, tool, recorded_kwargs = self._build_env(host_has_end_turn=False)
         props = tool.parameters["properties"]
         self.assertIn("finish_turn", props)
+        self.assertIn("可选", props["finish_turn"]["description"])
+        self.assertIn("<pc_turn_done/>", props["finish_turn"]["description"])
+        self.assertNotIn("Optional.", props["finish_turn"]["description"])
         self.assertNotIn("end_turn", props)
         self.assertFalse(tool._host_supports_end_turn)
 
