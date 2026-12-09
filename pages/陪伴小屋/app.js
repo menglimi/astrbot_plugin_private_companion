@@ -1723,6 +1723,18 @@ function mountPanelWorkspaces(){
      <section id="contactWorkspace">，钟面永远不出现；「学习与反思」同理。
      卸的那一路同样不能少：面板是整块 innerHTML 替换的，切走时不卸载的话
      联系页那条 80ms 的涟漪推进链会继续往已经丢弃的节点上写。 */
+  const soulPresetsHost=$('#soulPresetsWorkspace');
+  guarded('灵魂预设',()=>soulPresetsHost
+    ?window.CompanionSoulPage?.mountPresets(soulPresetsHost,{onApplied:()=>{
+      void product.refreshSummary?.();
+      const host=$('#contactWorkspace');
+      if(host)window.CompanionContactPage?.mount(host);
+    }})
+    :window.CompanionSoulPage?.unmountPresets());
+  const soulProfileHost=$('#soulProfileWorkspace');
+  guarded('角色灵魂画像',()=>soulProfileHost
+    ?window.CompanionSoulPage?.mountProfile(soulProfileHost)
+    :window.CompanionSoulPage?.unmountProfile());
   const contactHost=$('#contactWorkspace');
   guarded('主动与联系',()=>contactHost
     ?window.CompanionContactPage?.mount(contactHost)
@@ -2153,6 +2165,7 @@ function registerPageGuards(){
   });
   page('core-user','核心用户关系','CompanionSelfRelationship');
   page('role-profile-draft','角色档案草稿','CompanionRoleProfileDraft');
+  page('soul-profile','角色灵魂画像','CompanionSoulPage');
   page('perception','感知配置','CompanionNativePerceptionPage');
   page('models','模型与连接','CompanionModelsPage');
   page('semantic','语义校验','CompanionSemanticPage');
@@ -5097,6 +5110,7 @@ function renderGovernanceOriginal(){
         <nav class="section-chips" aria-label="档案章节">${canonNav}<button type="button" class="section-chip" data-role-profile-organize-jump><span class="section-chip-no">✦</span>通过已有人格整理</button></nav>
         <section class="self-chapter-intro" id="selfChapterIntro" aria-live="polite">${selfChapterIntroMarkup(selfProfileSection)}</section>
         ${configEditors('roleProfileConfigWorkspace',['role_profile'],'角色稳定档案')}
+        <section id="soulProfileWorkspace" class="soul-profile-workspace" aria-label="角色灵魂画像"></section>
         <section class="self-organizer" id="selfProfileOrganizer" aria-label="通过已有人格整理">
           <div class="self-organizer-head"><h3>通过已有人格整理</h3></div>
           <div class="self-organizer-actions">${button(I('sparkles')+'<span>从当前人格整理角色档案</span>','data-role-profile-draft-open="role_profile"','small primary')}${button(I('file-input')+'<span>迁入已有设定</span>','data-role-profile-migrate-open','small')}</div>
@@ -6768,7 +6782,8 @@ window.CompanionIdentitySettings = {open: openIdentitySettings};
 /* 主动与联系。整页交给 contact-page.js：它的主体是一个钟面（一天 24 格的节律），
    套进配置控制台的分区卡片会把钟面压成一张卡里的图，所以它自带页头与轨道。
    挂载点在 render() 的 manage 分支里，与事实与经历同一套处理。 */
-function renderContactPage(){return `<section id="contactWorkspace" class="contact-workspace" aria-label="主动与联系工作区"></section>`
+function renderContactPage(){return `<section id="soulPresetsWorkspace" class="soul-presets-workspace" aria-label="开箱即活灵魂预设"></section>`
+  +`<section id="contactWorkspace" class="contact-workspace" aria-label="主动与联系工作区"></section>`
   +`<div id="contact-gate-settings-area" hidden>${consoleSections([['开口闸门设置','先看此刻哪些条件挡住了主动联系，再集中调整忙碌、群聊睡眠静默与私聊休息时的回复方式。联系节奏、契机与额度仍在上方工作台维护。',
     configEditors('replyGateConfigWorkspace',['busy_gate','group_participation','life'],'开口闸门设置'),'contact-gate-settings']])}</div>`;}
 /* 事实与经历。与主动与联系同一套处理：整页交给 memory-page.js

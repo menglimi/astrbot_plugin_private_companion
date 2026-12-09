@@ -35594,6 +35594,742 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   }
 }
 
+/* soul-panel.css */
+/* 陪伴小屋 · 灵魂预设与角色灵魂画像
+   全部使用 tokens.css 语义令牌，完整适配六套主题、密度、圆角、字号与减弱动效。 */
+
+.soul-presets-workspace,
+.soul-profile-workspace{
+  display:block;
+  min-width:0;
+  color:var(--t-text);
+  container-type:inline-size;
+}
+
+.soul-presets-workspace{
+  margin-bottom:var(--sp-4);
+  container-name:soul-presets;
+}
+
+.soul-profile-workspace{
+  margin-top:var(--sp-4);
+  container-name:soul-profile;
+}
+
+.soul-card{
+  display:grid;
+  gap:var(--sp-4);
+  min-width:0;
+  padding:var(--sp-4);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-lg);
+  background:linear-gradient(155deg, var(--t-surface) 0%, var(--t-surface-soft) 100%);
+  box-shadow:var(--t-shadow);
+}
+
+.soul-empty-card{
+  border-style:dashed;
+  border-color:var(--t-line-firm);
+}
+
+.soul-head{
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  flex-wrap:wrap;
+}
+
+.soul-head-copy{
+  display:grid;
+  gap:var(--sp-1);
+  min-width:0;
+  flex:1 1 280px;
+}
+
+.soul-eyebrow-row{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:var(--sp-2);
+}
+
+.soul-eyebrow{
+  display:inline-flex;
+  align-items:center;
+  padding:2px var(--sp-2);
+  border-radius:var(--r-pill);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  font-size:var(--fs-micro);
+  font-weight:650;
+  letter-spacing:.02em;
+}
+
+.soul-title{
+  margin:0;
+  color:var(--t-text-strong);
+  font-size:var(--fs-title);
+  font-weight:650;
+  line-height:1.35;
+}
+
+.soul-subtitle{
+  margin:0;
+  color:var(--t-text-soft);
+  font-size:var(--fs-tiny);
+  line-height:1.6;
+}
+
+.soul-badge{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-1);
+  padding:3px var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius: var(--r-md);
+  background:var(--t-surface-raised);
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  font-weight:600;
+  white-space:nowrap;
+}
+
+.soul-badge.is-accent{
+  border-color:color-mix(in srgb, var(--t-accent) 34%, var(--t-line));
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+}
+
+.soul-badge.is-ok{
+  border-color:color-mix(in srgb, var(--t-ok) 34%, var(--t-line));
+  background:var(--t-ok-quiet);
+  color:var(--t-ok-ink);
+}
+
+.soul-badge.is-warn{
+  border-color:color-mix(in srgb, var(--t-warn) 36%, var(--t-line));
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+}
+
+.soul-badge.is-mono{
+  font-family:var(--numeric-font);
+  font-variant-numeric:tabular-nums;
+}
+
+.soul-feedback{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  border:1px solid var(--t-line);
+  background:var(--t-surface-raised);
+  color:var(--t-text);
+  font-size:var(--fs-tiny);
+  line-height:1.5;
+}
+
+.soul-feedback.is-ok{
+  border-color:color-mix(in srgb, var(--t-ok) 36%, var(--t-line));
+  background:var(--t-ok-quiet);
+  color:var(--t-ok-ink);
+}
+
+.soul-feedback.is-err{
+  border-color:color-mix(in srgb, var(--t-risk) 38%, var(--t-line));
+  background:var(--t-risk-quiet);
+  color:var(--t-risk-ink);
+}
+
+.soul-loading{
+  padding:var(--sp-4);
+  border:1px dashed var(--t-line-firm);
+  border-radius:var(--r-md);
+  background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+  font-size:var(--fs-body);
+}
+
+/* === 三档灵魂预设卡片墙 === */
+.soul-preset-grid{
+  display:grid;
+  grid-template-columns:repeat(3, minmax(0, 1fr));
+  gap:var(--sp-3);
+  min-width:0;
+}
+
+@container soul-presets (max-width: 820px){
+  .soul-preset-grid{
+    grid-template-columns:repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container soul-presets (max-width: 560px){
+  .soul-preset-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+@media (max-width: 780px){
+  .soul-preset-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+.soul-preset-item{
+  display:flex;
+  flex-direction:column;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  min-width:0;
+  padding:var(--sp-4);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface-raised);
+  transition:transform var(--dur-fast) ease, border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.soul-preset-item:hover{
+  transform:translateY(-2px);
+  border-color:var(--t-line-firm);
+  box-shadow:var(--t-shadow-lift);
+}
+
+.soul-preset-item.is-recommended{
+  border-color:color-mix(in srgb, var(--t-accent) 40%, var(--t-line));
+  background:linear-gradient(170deg, var(--t-surface-raised) 0%, color-mix(in srgb, var(--t-accent-quiet) 36%, var(--t-surface-raised)) 100%);
+}
+
+.soul-preset-item.is-active{
+  border-color:var(--t-accent-solid);
+  box-shadow:0 0 0 1px color-mix(in srgb, var(--t-accent) 32%, transparent), var(--t-shadow);
+}
+
+.soul-preset-top{
+  display:grid;
+  gap:var(--sp-2);
+}
+
+.soul-preset-title-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+.soul-preset-title-row h4{
+  margin:0;
+  color:var(--t-text-strong);
+  font-size:var(--fs-lead);
+  font-weight:650;
+}
+
+.soul-preset-badges{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-1);
+  flex-wrap:wrap;
+}
+
+.soul-preset-tagline{
+  margin:0;
+  color:var(--t-accent-ink);
+  font-size:var(--fs-micro);
+  font-weight:600;
+}
+
+.soul-preset-desc{
+  margin:0;
+  color:var(--t-text-soft);
+  font-size:var(--fs-tiny);
+  line-height:1.58;
+}
+
+.soul-preset-highlights{
+  margin:0;
+  padding:0;
+  list-style:none;
+  display:flex;
+  flex-wrap:wrap;
+  gap:var(--sp-1);
+}
+
+.soul-preset-highlights li{
+  padding:2px var(--sp-2);
+  border-radius:var(--r-xs);
+  background:var(--t-surface-soft);
+  border:1px solid var(--t-line);
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+}
+
+.soul-preset-actions{
+  display:flex;
+  align-items:center;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+  padding-top:var(--sp-2);
+  border-top:1px solid var(--t-line);
+}
+
+/* 按钮体系 */
+.soul-btn{
+  appearance:none;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:var(--sp-1);
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-raised);
+  color:var(--t-text-strong);
+  font:inherit;
+  font-size:var(--fs-tiny);
+  font-weight:600;
+  line-height:1.25;
+  cursor:pointer;
+  transition:background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.soul-btn:hover:not(:disabled){
+  border-color:var(--t-accent);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+}
+
+.soul-btn:focus-visible{
+  outline:none;
+  box-shadow:var(--focus-ring);
+}
+
+.soul-btn.is-primary{
+  border-color:var(--t-accent-solid);
+  background:var(--t-accent-solid);
+  color:var(--t-on-solid);
+}
+
+.soul-btn.is-primary:hover:not(:disabled){
+  border-color:var(--t-accent-solid-hover);
+  background:var(--t-accent-solid-hover);
+  color:var(--t-on-solid);
+}
+
+.soul-btn.is-ghost{
+  border-color:transparent;
+  background:transparent;
+  color:var(--t-text-soft);
+}
+
+.soul-btn.is-ghost:hover:not(:disabled){
+  border-color:var(--t-line);
+  background:var(--t-surface-soft);
+  color:var(--t-text-strong);
+}
+
+.soul-btn:disabled{
+  opacity:.55;
+  cursor:not-allowed;
+}
+
+/* 预设预览变更抽屉 */
+.soul-preview-box{
+  display:grid;
+  gap:var(--sp-3);
+  padding:var(--sp-3) var(--sp-4);
+  border:1px solid color-mix(in srgb, var(--t-accent) 32%, var(--t-line));
+  border-radius:var(--r-md);
+  background:var(--t-surface-raised);
+}
+
+.soul-preview-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+.soul-preview-head h5{
+  margin:0;
+  color:var(--t-text-strong);
+  font-size:var(--fs-body);
+  font-weight:650;
+}
+
+.soul-global-callout{
+  display:grid;
+  gap:var(--sp-1);
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid color-mix(in srgb, var(--t-warn) 36%, var(--t-line));
+  border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+  font-size:var(--fs-micro);
+  line-height:1.5;
+}
+
+.soul-global-callout strong{
+  font-weight:650;
+}
+
+.soul-scope-tag{
+  display:inline-flex;
+  align-items:center;
+  margin-top:2px;
+  padding:1px var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-pill);
+  background:var(--t-surface-soft);
+  color:var(--t-text-faint);
+  font-size:var(--fs-micro);
+  white-space:nowrap;
+}
+
+.soul-scope-tag.is-global{
+  border-color:color-mix(in srgb, var(--t-warn) 36%, var(--t-line));
+  background:var(--t-warn-quiet);
+  color:var(--t-warn-ink);
+  font-weight:600;
+}
+
+.soul-diff-scroll{
+  overflow-x:auto;
+}
+
+.soul-diff-table{
+  width:100%;
+  border-collapse:collapse;
+  font-size:var(--fs-micro);
+}
+
+.soul-diff-table th,
+.soul-diff-table td{
+  padding:var(--sp-2) var(--sp-2);
+  border-bottom:1px solid var(--t-line);
+  text-align:left;
+  vertical-align:top;
+}
+
+.soul-diff-table th{
+  color:var(--t-text-faint);
+  font-weight:600;
+  white-space:nowrap;
+}
+
+.soul-diff-before{
+  color:var(--t-text-soft);
+  font-family:var(--numeric-font);
+}
+
+.soul-diff-after{
+  color:var(--t-accent-ink);
+  font-family:var(--numeric-font);
+  font-weight:650;
+}
+
+.soul-preview-foot{
+  display:flex;
+  align-items:center;
+  justify-content:flex-end;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+/* === 角色灵魂画像白盒编辑区 === */
+.soul-redline-note{
+  display:grid;
+  gap:var(--sp-1);
+  padding:var(--sp-3);
+  border:1px solid color-mix(in srgb, var(--t-ok) 30%, var(--t-line));
+  border-radius:var(--r-sm);
+  background:color-mix(in srgb, var(--t-ok-quiet) 64%, var(--t-surface));
+  color:var(--t-text);
+  font-size:var(--fs-tiny);
+  line-height:1.58;
+}
+
+.soul-redline-note strong{
+  color:var(--t-ok-ink);
+  font-weight:650;
+}
+
+.soul-meta-bar{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-3);
+  flex-wrap:wrap;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-raised);
+}
+
+.soul-meta-tags{
+  display:flex;
+  align-items:center;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+.soul-lock-toggle{
+  display:inline-flex;
+  align-items:center;
+  gap:var(--sp-2);
+  color:var(--t-text-strong);
+  font-size:var(--fs-tiny);
+  font-weight:600;
+  cursor:pointer;
+}
+
+.soul-lock-toggle input{
+  width:16px;
+  height:16px;
+  accent-color:var(--t-accent-solid);
+  cursor:pointer;
+}
+
+.soul-slider-grid{
+  display:grid;
+  grid-template-columns:repeat(2, minmax(0, 1fr));
+  gap:var(--sp-3);
+  min-width:0;
+}
+
+@container soul-profile (max-width: 620px){
+  .soul-slider-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+@media (max-width: 720px){
+  .soul-slider-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+.soul-slider-card{
+  display:grid;
+  gap:var(--sp-2);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface-raised);
+}
+
+.soul-slider-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:var(--sp-2);
+}
+
+.soul-slider-head label{
+  color:var(--t-text-strong);
+  font-size:var(--fs-body);
+  font-weight:650;
+}
+
+.soul-slider-value{
+  padding:1px var(--sp-2);
+  border-radius:var(--r-pill);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  font-family:var(--numeric-font);
+  font-variant-numeric:tabular-nums;
+  font-size:var(--fs-micro);
+  font-weight:650;
+}
+
+.soul-slider-input{
+  width:100%;
+  margin:0;
+  accent-color:var(--t-accent-solid);
+  cursor:pointer;
+}
+
+.soul-slider-input:focus-visible{
+  outline:none;
+  box-shadow:var(--focus-ring);
+  border-radius:var(--r-xs);
+}
+
+.soul-slider-poles{
+  display:flex;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  color:var(--t-text-faint);
+  font-size:var(--fs-micro);
+}
+
+.soul-slider-hint{
+  margin:0;
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  line-height:1.45;
+}
+
+/* 世界观与零花钱比喻区 */
+.soul-era-grid{
+  display:grid;
+  grid-template-columns:repeat(2, minmax(0, 1fr));
+  gap:var(--sp-3);
+  min-width:0;
+}
+
+@container soul-profile (max-width: 680px){
+  .soul-era-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+@media (max-width: 720px){
+  .soul-era-grid{
+    grid-template-columns:1fr;
+  }
+}
+
+.soul-subbox{
+  display:grid;
+  gap:var(--sp-2);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface-raised);
+}
+
+.soul-subbox-title{
+  margin:0;
+  color:var(--t-text-strong);
+  font-size:var(--fs-body);
+  font-weight:650;
+}
+
+.soul-subbox-hint{
+  margin:0;
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+  line-height:1.5;
+}
+
+.soul-chip-row{
+  display:flex;
+  flex-wrap:wrap;
+  gap:var(--sp-2);
+}
+
+.soul-chip{
+  appearance:none;
+  padding:var(--sp-1) var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius: var(--r-sm);
+  background:var(--t-surface-soft);
+  color:var(--t-text);
+  font:inherit;
+  font-size:var(--fs-micro);
+  font-weight:600;
+  cursor:pointer;
+  transition:background var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.soul-chip:hover{
+  border-color:var(--t-accent);
+  color:var(--t-accent-ink);
+}
+
+.soul-chip.is-selected{
+  border-color:var(--t-accent-solid);
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+}
+
+.soul-chip:focus-visible{
+  outline:none;
+  box-shadow:var(--focus-ring);
+}
+
+.soul-text-input{
+  width:100%;
+  box-sizing:border-box;
+  padding:var(--sp-2) var(--sp-3);
+  border:1px solid var(--t-line-firm);
+  border-radius:var(--r-sm);
+  background:var(--t-surface);
+  color:var(--t-text-strong);
+  font:inherit;
+  font-size:var(--fs-body);
+}
+
+.soul-text-input:focus{
+  outline:none;
+  border-color:var(--t-accent);
+  box-shadow:var(--focus-ring);
+}
+
+/* 实时程序行为映射条 */
+.soul-behavior-strip{
+  display:flex;
+  flex-wrap:wrap;
+  gap:var(--sp-2);
+  padding:var(--sp-3);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-md);
+  background:var(--t-surface-soft);
+}
+
+.soul-behavior-pill{
+  display:inline-flex;
+  align-items:baseline;
+  gap:var(--sp-1);
+  padding:var(--sp-1) var(--sp-2);
+  border:1px solid var(--t-line);
+  border-radius:var(--r-sm);
+  background:var(--t-surface-raised);
+  color:var(--t-text-soft);
+  font-size:var(--fs-micro);
+}
+
+.soul-behavior-pill strong{
+  color:var(--t-text-strong);
+  font-family:var(--numeric-font);
+  font-variant-numeric:tabular-nums;
+}
+
+.soul-actions-foot{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+.soul-actions-group{
+  display:flex;
+  align-items:center;
+  gap:var(--sp-2);
+  flex-wrap:wrap;
+}
+
+@media (prefers-reduced-motion: reduce){
+  .soul-preset-item,
+  .soul-btn,
+  .soul-chip{
+    transition:none;
+  }
+  .soul-preset-item:hover{
+    transform:none;
+  }
+}
+
+:root[data-motion="off"] .soul-preset-item:hover{
+  transform:none;
+}
+
 /* context-editor-panel.css */
 /* 陪伴小屋 · 可视化上下文编辑器样式
    全量复用 tokens.css 原生主题、字号、间距与圆角令牌，严格兼容六套主题与大字模式。 */

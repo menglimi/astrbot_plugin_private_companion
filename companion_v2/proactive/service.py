@@ -46,6 +46,13 @@ from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef, normalize_utc
 from companion_v2.model_gateway.models import ModelCompletion, ModelEnvelope, ModelTaskProfile, is_released
 from companion_v2.relationships.private_access import REVOCABLE_ABSENCE_CODES
+from companion_v2.role_work.soul_profile import (
+    PersonaSoulProfile,
+    extract_soul_profile_heuristic,
+    should_decoupled_auto_voice,
+    should_decoupled_pre_poke,
+    soul_owner_key,
+)
 from companion_v2.role_work.state import humanized
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.sources.dependencies import validation_batch
@@ -437,6 +444,7 @@ class ProactiveContacts:
         self.role_state = self.life_context = self.calendar = None
         self.expression_context = self.expression_review = None
         self.foreground_prefix_cache = None
+        self.soul_profiles = None
         self.laya_decision_resolver = None
         self.decision_provider_resolver = None
         self.cadence_assistant = ProactiveCadenceAssistant()
@@ -532,6 +540,22 @@ class ProactiveContacts:
         if snapshot is None or not snapshot.system_prompt:
             return None
         return snapshot.system_prompt
+    def soul_profile_for(self, context, role_instruction: str | None = None) -> PersonaSoulProfile:
+        """Resolve the role's static ``PersonaSoulProfile`` (controls program behavior only)."""
+        at = self.tasks.now() if self.tasks is not None else None
+        if self.soul_profiles is not None and context is not None:
+            owner_key = soul_owner_key(context=context)
+            role_ref = getattr(getattr(context, "role_binding", None), "role", None)
+            role_id = str(getattr(role_ref, "subject_id", "") or "")
+            if role_instruction is not None and str(role_instruction).strip():
+                return self.soul_profiles.resolve(
+                    owner_key, role_instruction, role_id=role_id, observed_at=at,
+                )
+            existing = self.soul_profiles.get(owner_key)
+            if existing is not None:
+                return existing
+            return extract_soul_profile_heuristic("", role_id=role_id, observed_at=at)
+        return extract_soul_profile_heuristic(role_instruction, observed_at=at)
 
     def _internal_memory_materials(self, context, records, *, session_key, deadline_at):
         """Recall this relationship's V2 memory for one contact or judge pass, or nothing.
@@ -3019,6 +3043,52 @@ class ProactiveContacts:
                             job.context, preferences, body, decision_data, self.tasks.now(),
                             policy=job.voice_policy, voice_instructions=outfit_voice_cue,
                         )
+                        soul_profile = None
+                        if body is not None and not job.administrator_test:
+                            soul_profile = self.soul_profile_for(job.context, job.role_instruction)
+                        now_at = self.tasks.now()
+                        is_alert_origin = bool(source_origin and "official_alert_event" in source_origin)
+                        if (voice is None and body is not None and soul_profile is not None
+                                and decision_data.get("voice_intent") is not False
+                                and decision_data.get("voice_worthy") is not False
+                                and self._voice_available(job.context, preferences, now_at)
+                                and should_decoupled_auto_voice(
+                                    soul_profile,
+                                    body=body,
+                                    contact_seed=contact_id,
+                                    max_chars=preferences.values["voice_action_max_chars"],
+                                    purpose=job.intent.purpose,
+                                    is_official_alert=is_alert_origin,
+                                )):
+                            policy = job.voice_policy or VoiceReplyPolicy(position="after_text")
+                            raw_script = decision_data.get("voice_text")
+                            script_text = raw_script if isinstance(raw_script, str) else ""
+                            cleaned_body = re.sub(
+                                r"\s+", " ",
+                                strip_voice_markup(strip_internal_expression_protocol(body)),
+                            ).strip()
+                            cleaned_script = re.sub(
+                                r"\s+", " ",
+                                strip_voice_markup(strip_internal_expression_protocol(script_text)),
+                            ).strip()
+                            if policy.language in ("", "zh", "auto"):
+                                speech = cleaned_body
+                            elif cleaned_script:
+                                speech = cleaned_script
+                            elif detected_speech_language(cleaned_body) == policy.language:
+                                speech = cleaned_body
+                            else:
+                                speech = ""
+                            if speech and len(speech) <= 2000:
+                                voice = VoicePlan(
+                                    speech,
+                                    provider_id=policy.provider_for_language(
+                                        job.context.scope.kind.value,
+                                        language=detected_speech_language(speech) or None,
+                                    ),
+                                    timeout_seconds=policy.timeout_seconds,
+                                    position=policy.position,
+                                )
                         if (poke is None and body is not None and not job.administrator_test
                                 and is_unanswered_afterglow(source_origin)
                                 and self._poke_available(job.context, preferences, now_at)):
