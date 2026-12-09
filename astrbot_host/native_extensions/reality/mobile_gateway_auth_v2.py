@@ -2549,7 +2549,8 @@ class MobileGatewayAuthV2Mixin:
         kind = _clean_text(raw_payload.get('kind'), 32) or 'moment'
         caption = _clean_text(raw_payload.get('caption') or raw_payload.get('text'), 1000)
         media_base64 = str(raw_payload.get('media_base64') or raw_payload.get('image_base64') or '').strip()
-        if not caption and not media_base64:
+        photo_id = _clean_text(raw_payload.get('photo_id') or raw_payload.get('media_id'), 128)
+        if not caption and not media_base64 and not photo_id:
             return self._mobile_json_error_v2('动态正文和图片不能同时为空', 400, code='moment_content_required')
         pin_to_map = bool(raw_payload.get('pin_to_map', True))
         deliver_to_chat_requested = (not pin_to_map) or (raw_payload.get('deliver_to_chat') is not False)
@@ -2615,7 +2616,7 @@ class MobileGatewayAuthV2Mixin:
                     moment_id=moment_id,
                     kind=kind,
                     caption=caption,
-                    has_media=bool(media_base64),
+                    has_media=bool(media_base64 or photo_id),
                     location=location_obj,
                     weather_hint=weather_hint,
                     received_at=received_at,

@@ -1,4 +1,4 @@
-﻿/* Zero-dependency local ISO/IEC 18004 QR Code (Versions 1-15, EC Level M) SVG renderer. */
+/* Zero-dependency local ISO/IEC 18004 QR Code (Versions 1-15, EC Level M) SVG renderer. */
 "use strict";
 window.CompanionLocalQr = (() => {
   /* GF(256) with primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11D). */

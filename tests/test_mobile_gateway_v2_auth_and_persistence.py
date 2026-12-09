@@ -719,6 +719,28 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m2_body['data']['deduplicated'], True)
         self.assertEqual(len(recorded_chat), 1)
 
+        # POST /moment with photo_id or media_id only (no caption/media_base64) must be accepted;
+        # completely empty payload still returns 400 moment_content_required.
+        m3_body, m3_st = await gw.call(
+            gw.mobile_moment,
+            token=tok,
+            payload={'kind': 'photo', 'photo_id': 'photo_only_001', 'pin_to_map': False},
+        )
+        self.assertEqual((m3_st, m3_body['ok']), (200, True))
+        self.assertEqual(m3_body['data']['delivered_to_chat'], True)
+        m4_body, m4_st = await gw.call(
+            gw.mobile_moment,
+            token=tok,
+            payload={'kind': 'photo', 'media_id': 'media_only_002', 'pin_to_map': False},
+        )
+        self.assertEqual((m4_st, m4_body['ok']), (200, True))
+        m_empty_body, m_empty_st = await gw.call(
+            gw.mobile_moment,
+            token=tok,
+            payload={'kind': 'photo', 'pin_to_map': False},
+        )
+        self.assertEqual((m_empty_st, m_empty_body['ok'], m_empty_body.get('code')), (400, False, 'moment_content_required'))
+
         # POST /location/heartbeat refreshes session last_seen_at, persists state, and broadcasts location_enriched!
         loc_body, loc_st = await gw.call(
             gw.mobile_location,
