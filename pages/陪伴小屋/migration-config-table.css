@@ -5,7 +5,7 @@
 .migration-config-heading > span { color:var(--t-text-soft); font-size:var(--fs-micro); }
 .migration-config-toolbar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-3); padding:var(--sp-3) 0 var(--sp-4); }
 .migration-config-toolbar nav, .migration-config-tools { display:flex; align-items:center; flex-wrap:wrap; gap:var(--sp-1); min-width:0; }
-.migration-config-toolbar nav button { padding:var(--sp-2) var(--sp-3); min-height:32px; border:1px solid var(--t-line); border-radius:var(--r-pill); background:var(--t-surface); color:var(--t-text-soft); font:inherit; cursor:pointer; }
+.migration-config-toolbar nav button { padding:var(--sp-2) var(--sp-3); min-height:32px; border:1px solid var(--t-line); border-radius:var(--r-sm); background:var(--t-surface); color:var(--t-text-soft); font:inherit; cursor:pointer; }
 .migration-config-toolbar nav button[aria-pressed="true"] { border-color:var(--t-accent); background:var(--t-surface-soft); color:var(--t-accent-ink); font-weight:600; }
 .migration-config-search { display:flex; align-items:center; gap:var(--sp-2); width:220px; min-width:0; min-height:34px; padding:0 var(--sp-2); border:1px solid var(--t-line-firm); border-radius:var(--r-xs); background:var(--t-surface); }
 .migration-config-search svg { flex:0 0 14px; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.5; }

@@ -91,7 +91,11 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 双区系统提示词保护框与灵性对比沙盒全部使用尺度与主题语义令牌。
             "soul-sandbox-panel.css",
             # 可视化上下文编辑器全部使用尺度与主题语义令牌。
-            "context-editor-panel.css")
+            "context-editor-panel.css",
+            # 全站剩余样式表全部纳入尺度与圆角零写死判定（覆盖主站 100% 非 tokens 样式）。
+            "home-loading.css", "page-motion.css", "qzone-images.css",
+            "screen-observation.css", "theme-skins.css", "tokens-bridge.css",
+            "ui-field-align.css")
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #
@@ -255,7 +259,7 @@ def is_measured(prop, value):
 
 
 def is_exempt(prop, value):
-    if prop.startswith("border") and not prop.startswith("border-radius"):
+    if prop.startswith("border") and prop not in RADIUS:
         return True
     if value.strip() in ("0", "auto", "none", "initial", "inherit"):
         return True
@@ -265,6 +269,58 @@ def is_exempt(prop, value):
         return True
     if is_measured(prop, value):
         return True
+    return False
+
+
+def split_css_tokens(value):
+    """按顶层空白拆分 CSS 复合值（不切开括号内部的空格）。"""
+    tokens, buf, depth = [], [], 0
+    for ch in value:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch.isspace() and depth == 0:
+            if buf:
+                tokens.append("".join(buf))
+                buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+ALLOWED_RADIUS_TOKEN = re.compile(
+    r"^(?:0(?:px)?|50%|100%|28%|inherit|initial|unset"
+    r"|var\(\s*--(?:r-(?:micro|2xs|xs|sm|md|lg|xl|pill)"
+    r"|eco-r-(?:micro|control|subcard|panel|stage|pill)"
+    r"|t-tab-(?:radius|track-radius)|field-radius|radius|m-r|entrance-radius)"
+    r"(?:\s*,\s*(?:0px|var\(\s*--r-(?:micro|2xs|xs|sm|md|lg|xl|pill)\s*\)))?\s*\))$"
+)
+
+
+def bad_radius(value):
+    """严格判定圆角声明是否越出统一圆角令牌体系。
+
+    关闭四大盲区：
+      · 分角/逻辑圆角属性（border-top-left-radius 等 9 项）一并受控；
+      · 禁止 calc(var(--r-*) * …) 幽灵小数圆角；
+      · 禁止裸写 999px / 99px（必须走 var(--r-pill)）与 1-3px 硬编码圆角；
+      · 禁止引用已废除的色板圆角 --skin-r-*。
+    """
+    clean = re.sub(r"\s*!important\s*$", "", value.strip()).strip()
+    if not clean:
+        return False
+    if "calc(" in clean or "--skin-r-" in clean:
+        return True
+    for tok in split_css_tokens(clean):
+        if tok == "/":
+            continue
+        if not ALLOWED_RADIUS_TOKEN.match(tok):
+            return True
     return False
 
 
@@ -294,7 +350,17 @@ def hard_px(prop, value):
 SPACING = {"padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
            "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
            "gap", "row-gap", "column-gap"}
-RADIUS = {"border-radius"}
+RADIUS = {
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-start-radius",
+    "border-end-end-radius",
+}
 FONT = {"font-size"}
 
 # 比最小档还小的字号（【二】）的判定口径。
@@ -362,9 +428,124 @@ def audit_page(path):
         if hard_px(prop, value):
             report["space"].append((prop, value))
     for prop, value in decls(css, RADIUS):
-        if hard_px(prop, value):
+        if bad_radius(value):
             report["radius"].append((prop, value))
     return report
+
+
+RADIUS_DECL_RE = re.compile(
+    r"border(?:-(?:top|bottom)-(?:left|right)|-(?:start|end)-(?:start|end))?-radius\s*:\s*([^;{}]+)"
+)
+BORDER_LEFT_STRIPE_RE = re.compile(r"border-left\s*:\s*[2-9](?:\.\d+)?px\b")
+INSET_STRIPE_RE = re.compile(r"box-shadow\s*:[^;]*\binset\s+[2-9](?:\.\d+)?px\s+0\b")
+# 唯一合法的非圆角表格首列悬停左描边（td 本身无 border-radius）
+UNROUNDED_INSET_ALLOW = {".maint-table--pin tbody tr:hover td:first-child"}
+
+
+def audit_corner_stripes(path):
+    """检查是否存在圆角容器叠加 border-left ≥2px 或 box-shadow: inset ≥2px 0 的裁角反模式。"""
+    raw = path.read_text(encoding="utf-8")
+    no_cmt = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), raw, flags=re.S)
+    hits = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", no_cmt):
+        sel = " ".join(m.group(1).split())
+        body = m.group(2)
+        lineno = no_cmt.count("\n", 0, m.start()) + 1
+        has_rad = any(
+            rm.group(1).strip() not in ("0", "0px")
+            for rm in RADIUS_DECL_RE.finditer(body)
+        )
+        if has_rad and BORDER_LEFT_STRIPE_RE.search(body):
+            hits.append(f"{path.name}:{lineno} {sel}（圆角 + border-left 竖条易裁角，请改用内缩 ::before/::after 胶囊竖条）")
+        if INSET_STRIPE_RE.search(body) and sel not in UNROUNDED_INSET_ALLOW:
+            hits.append(f"{path.name}:{lineno} {sel}（inset 左竖条在圆角处形成月牙裁切，请改用内缩 ::before/::after 胶囊竖条）")
+    return hits
+
+
+PILL_EXACT_ALLOW = {
+    ".model-switch i",
+    ".model-switch i::after",
+    ".switch",
+    ".switch::after",
+    ".wb-switch-track",
+    ".wb-switch-thumb",
+    ".all-feature-toggle-visual",
+    ".model-tabs .c",
+    ".self-page .wb-journal .wb-identity-picker .wb-source-count",
+}
+
+
+def audit_pill_whitelist(path):
+    """检查 var(--r-pill) 是否严格限于正圆、开关轨、细进度条/竖条与 <=22px 纯只读微标。"""
+    if path.name in ("tokens.css", "tokens-bridge.css"):
+        return []
+    raw = path.read_text(encoding="utf-8")
+    no_cmt = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), raw, flags=re.S)
+    hits = []
+    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", no_cmt):
+        sel = " ".join(m.group(1).split())
+        body = m.group(2)
+        if "var(--r-pill)" not in body or sel in PILL_EXACT_ALLOW:
+            continue
+        sl = sel.lower()
+        nb = body.replace(" ", "")
+        if any(k in sl for k in ("scrollbar", "slider-runnable-track", "slider-thumb", "range-track", "range-thumb", "meter", "progress")):
+            continue
+        if ("::before" in sel or "::after" in sel) and re.search(r"(?:width|height)\s*:\s*[1-6]px", body):
+            continue
+        wm = re.search(r"(?<![-\w])width\s*:\s*([0-9.]+(?:px|rem|em))", body)
+        hm = re.search(r"(?<![-\w])height\s*:\s*([0-9.]+(?:px|rem|em))", body)
+        if wm and hm and wm.group(1) == hm.group(1):
+            continue
+        if hm and re.match(r"^([1-9]|1[0-2])px$", hm.group(1)):
+            continue
+        if wm and hm and any(k in sl for k in ("switch", "toggle-visual", "toggle-track", "care-track", "config-toggle>span", "model-switch")):
+            continue
+        lineno = no_cmt.count("\n", 0, m.start()) + 1
+        is_inter = (
+            "cursor:pointer" in nb
+            or bool(re.search(r"(?:^|[\s>,+~])(?:button|a|input|select|summary)(?:$|[\s.:#\[>+~])", sl))
+            or any(k in sl for k in ("-btn", "button", "-tab", "-filter", "-action", "-link", "-picker", "-close", "-reset", "-clear", "-manage", "-apply", "-allow", "-open", "-refresh", "-copy", "-jump", "-opt", "stage-role", "stage-overlay", "voxel-hint", "room-stage::after", "furniture", "dock", "segment", "unit-switch", "stepper"))
+        )
+        mhm = re.search(r"min-height\s*:\s*(\d+)px", body)
+        hm_px = re.search(r"(?<![-\w])height\s*:\s*(\d+)px", body)
+        mh = int(mhm.group(1)) if mhm else (int(hm_px.group(1)) if hm_px else 0)
+        pm = re.search(r"(?<![-\w])padding\s*:\s*([^;]+)", body)
+        p0 = pm.group(1).strip().split()[0] if pm else ""
+        tall_pad = p0 in ("var(--sp-1)", "var(--sp-2)", "var(--sp-3)", "var(--sp-4)") or bool(re.match(r"^(?:[3-9]|[1-9]\d)px$", p0))
+        if is_inter:
+            hits.append(f"{path.name}:{lineno} {sel}（交互控件/HUD 禁用 --r-pill，请按同心公式使用 --r-sm/--r-xs）")
+        elif mh > 22 or tall_pad:
+            hits.append(f"{path.name}:{lineno} {sel}（超 22px 非正圆标签/容器禁用 --r-pill，请改用 --r-xs/--r-md）")
+    return hits
+
+
+def audit_radius_decoupling():
+    """检查色板与圆角几何彻底解耦：6 个 data-theme 不得覆写 --r-* / --skin-r-*，全站零 --skin-r-*。"""
+    issues = []
+    tokens_path = PAGES / "tokens.css"
+    tokens_raw = re.sub(r"/\*.*?\*/", " ", tokens_path.read_text(encoding="utf-8"), flags=re.S)
+    expected_themes = {"dawn", "courtyard", "dusk", "night", "walnut", "contrast"}
+    seen_themes = set()
+    for m in re.finditer(r"([^{}]+)\{([^{}]+)\}", tokens_raw):
+        sel, body = m.group(1), m.group(2)
+        themes = set(re.findall(r"data-theme=[\"']([^\"']+)[\"']", sel))
+        if not themes:
+            continue
+        seen_themes |= themes
+        leaked = re.findall(r"--(?:skin-r|r)-[a-z0-9]+\s*:", body)
+        if leaked:
+            issues.append(
+                f"tokens.css [data-theme={','.join(sorted(themes))}] 声明了圆角令牌：{'、'.join(leaked)}"
+            )
+    missing = sorted(expected_themes - seen_themes)
+    if missing:
+        issues.append(f"tokens.css 缺少预期色板块：{'、'.join(missing)}")
+    for path in page_sources():
+        text = re.sub(r"/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
+        if "--skin-r-" in text:
+            issues.append(f"{path.name} 仍引用或声明已废除的 --skin-r-*")
+    return issues
 
 
 def scale_sources():
@@ -457,21 +638,19 @@ def main():
         if name != "tokens.css":
             failures.append("%s 重复声明尺度令牌（会静默覆盖 tokens.css）" % name)
 
-    print("\n【三之二】凡已使用字号令牌的页面都必须受判定")
-    # 自发现：新页面一旦用上 --fs-*，就该同时进入 MIGRATED，
-    # 否则它会绕过【一】的阈值检查——"新写的页不用管"正是尺度再次失控的入口。
-    # 令牌定义本身（tokens.css）与只提到名字的注释不算「使用」。
+    print("\n【三之二】凡主站非令牌样式表都必须纳入 MIGRATED 判定")
+    # 自发现：pages/陪伴小屋/*.css 中除 tokens.css（令牌定义源）外的每份源文件
+    # 都必须登记进 MIGRATED，彻底封死「新增 CSS 文件绕过尺度与圆角门槛」的入口。
+    # （6 个独立工作区 pages/<中文>/ 的同口径治理将在后续工作区圆角对齐 PR 中并入。）
     TOKEN_FILES = {"tokens.css"}
     for path in page_sources():
         if path.name in MIGRATED or path.name in TOKEN_FILES:
             continue
         judged.add(path.name)
-        text = re.sub(r"/\*.*?\*/", " ", path.read_text(encoding="utf-8"), flags=re.S)
-        if re.search(r"var\(--fs-", text):
-            failures.append("%s 使用了 --fs-* 但不在 MIGRATED 名单里" % path.name)
-            print("  ✗ %-22s 已用字号令牌，却未纳入阈值判定" % path.name)
+        failures.append("%s 不在 MIGRATED 名单里" % path.name)
+        print("  ✗ %-22s 未纳入 MIGRATED 零写死判定" % path.name)
     if not any("不在 MIGRATED" in f for f in failures):
-        print("  ✓ 所有使用字号令牌的页面都已在判定名单内")
+        print("  ✓ 主站全部非令牌样式表都已在判定名单内（%d 个）" % len(MIGRATED))
 
     print("\n【三之三】尺度令牌的引用必须真有声明")
     # 这一类缺陷已经咬过两次，且两次都是**静默**的：
@@ -550,6 +729,33 @@ def main():
     else:
         print("  ✓ 生成物快照（%s）不参与按页判定，%d 个源文件在判定范围内"
               % ("、".join(sorted(artifacts)), len(list(page_sources()))))
+
+    print("\n【七】圆角防裁切竖条门禁（禁止圆角容器叠加 border-left ≥2px 或 inset 左竖条）")
+    stripe_hits = []
+    for path in page_sources():
+        judged.add(path.name)
+        stripe_hits.extend(audit_corner_stripes(path))
+    if stripe_hits:
+        failures.append("发现 %d 处圆角裁切竖条反模式" % len(stripe_hits))
+        for item in stripe_hits[:20]:
+            print("  ✗ " + item)
+    else:
+        print("  ✓ 全站零圆角裁切竖条反模式")
+
+    print("\n【八】色板与圆角几何解耦及胶囊白名单（6 色板不得覆写圆角，全站零 --skin-r-*，非白名单禁用 --r-pill）")
+    decouple_issues = audit_radius_decoupling()
+    pill_issues = []
+    for path in page_sources():
+        judged.add(path.name)
+        pill_issues.extend(audit_pill_whitelist(path))
+    if decouple_issues or pill_issues:
+        failures.extend(decouple_issues)
+        if pill_issues:
+            failures.append("发现 %d 处超出白名单的 --r-pill 用法" % len(pill_issues))
+        for item in (decouple_issues + pill_issues)[:25]:
+            print("  ✗ " + item)
+    else:
+        print("  ✓ 6 个色板主题仅控制色彩/纸纹/标题字体，圆角完全由 :root 与 data-radius 统一掌控，且全站 --r-pill 严格符合白名单")
 
     print()
     if failures:

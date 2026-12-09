@@ -391,8 +391,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-empty-state\{/);
   assert.match(hubCss, /@container learning-hub \(max-width:820px\)/);
 
-  // 选中行与三色语义徽章对比度分离（无伪装融合）
-  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\);box-shadow:inset 3px 0 0 var\(--t-accent-solid\)/);
+  // 选中行与三色语义徽章对比度分离（无伪装融合），且使用圆角防裁切内缩 ::before 胶囊竖条
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\)/);
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected::before\{[^}]*border-radius:var\(--r-pill\);background:var\(--t-accent-solid\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-meta-grid\{[^}]*grid-template-columns:minmax\(0,1\.8fr\) minmax\(0,0\.9fr\) minmax\(0,0\.9fr\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-growth\{background:var\(--t-accent-quiet\);color:var\(--t-accent-ink\)\}/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-style\{background:var\(--t-warn-quiet\);color:var\(--t-warn-ink\)\}/);

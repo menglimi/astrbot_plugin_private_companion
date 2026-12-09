@@ -156,7 +156,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 .apv-brand-mark.has-custom {
   padding: 0;
   overflow: hidden;
-  border-radius: var(--skin-r-sm, var(--r-sm));
+  border-radius: var(--r-sm);
   background: var(--t-surface-soft);
 }
 .apv-brand-mark.has-custom img {
@@ -173,7 +173,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   max-height: min(92dvh, 760px);
   padding: 0;
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-lg);
+  border-radius: var(--r-xl);
   background: var(--t-surface);
   color: var(--t-text);
   box-shadow: var(--t-shadow-lift, var(--t-shadow));
@@ -330,7 +330,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
 .brand-icon-crop-guide {
   position: absolute;
   inset: var(--sp-2);
-  border-radius: calc(var(--r-xl) * 2.4);
+  border-radius: 28%;
   border: 1.5px solid color-mix(in srgb, var(--t-surface) 88%, transparent);
   box-shadow: 0 0 0 999px color-mix(in srgb, var(--t-text-strong) 34%, transparent);
   pointer-events: none;
@@ -366,7 +366,7 @@ html[data-brand-icon-state="custom"] #homeShell .rail-brand .brand-symbol > [dat
   min-height: 30px;
   padding: 0 var(--sp-2);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font: inherit;

@@ -208,7 +208,7 @@
   min-height: 36px;
   padding: 0 var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font-size: var(--fs-tiny);
@@ -381,7 +381,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-3);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text);
   font-size: var(--fs-micro);
@@ -615,7 +615,7 @@
   align-items: center;
   gap: var(--sp-1);
   padding: 3px var(--sp-2);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   font-size: var(--fs-micro);
   font-weight: 600;
   border: 1px solid var(--t-line);
@@ -1248,7 +1248,7 @@
   gap: var(--sp-1);
   padding: 2px var(--sp-2);
   border: 1px solid color-mix(in srgb, var(--t-accent) 26%, var(--t-line));
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-accent-ink);
   font: inherit;
@@ -1827,7 +1827,7 @@
 .qw-preset-chip {
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font: inherit;

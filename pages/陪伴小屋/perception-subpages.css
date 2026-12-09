@@ -14,7 +14,7 @@
 .perception-config-page-heading span{color:var(--t-accent);font-size:var(--fs-body);font-weight:700;font-variant-numeric:tabular-nums}
 .perception-config-page-heading h2{margin:0;color:var(--t-text-strong);font-size:var(--fs-title);line-height:1.35}
 .perception-jump-pills{display:inline-flex;align-items:center;flex-wrap:wrap;gap:var(--sp-1);margin-left:auto}
-.perception-jump-pill{display:inline-flex;align-items:center;min-height:30px;padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
+.perception-jump-pill{display:inline-flex;align-items:center;min-height:30px;padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);font-weight:550;white-space:nowrap;cursor:pointer;transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease}
 .perception-jump-pill:hover{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
 .perception-jump-pill:focus-visible{outline:2px solid var(--t-focus);outline-offset:2px}
 .perception-config-workspace.is-single-item .perception-jump-pills{display:none}
@@ -96,7 +96,7 @@
    这一页原来把授权、屏幕解读、设备与米家全部叠在两条折叠块里，越往下越难找；
    现在左侧固定一条分组栏，右侧只显示当前分组，分组本身仍是原来的挂载点。 */
 .reality-config-shell{display:grid;grid-template-columns:200px minmax(0,1fr);align-items:start;gap:var(--sp-4);min-width:0}
-.reality-config-rail{position:sticky;top:var(--sp-2);z-index:5;display:grid;gap:2px;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface)}
+.reality-config-rail{position:sticky;top:var(--sp-2);z-index:5;display:grid;gap:2px;padding:var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-lg);background:var(--t-surface)}
 .reality-config-rail button{display:flex;align-items:center;gap:var(--sp-2);min-width:0;min-height:40px;padding:var(--sp-2) var(--sp-3);border:0;border-radius:var(--r-sm);background:transparent;color:var(--t-text-soft);font:inherit;font-size:var(--fs-body);line-height:1.4;text-align:left;cursor:pointer}
 .reality-config-rail button svg{width:16px;height:16px;flex:none}
 .reality-config-rail button:hover{background:var(--t-surface-soft);color:var(--t-text-strong)}
@@ -122,7 +122,7 @@
 .hw-health-card h4{margin:2px 0 var(--sp-1);font-size:var(--fs-head);color:var(--t-text-strong)}
 .hw-health-card h5{margin:0 0 calc(var(--sp-1) * 1.5);font-size:var(--fs-body);color:var(--t-text-strong)}
 .hw-health-card p{margin:0;color:var(--t-text-soft);font-size:var(--fs-tiny);line-height:1.65}
-.hw-health-badge{border-radius:999px;padding:var(--sp-1) var(--sp-3);font-size:var(--fs-micro);font-weight:600;border:1px solid var(--t-line);white-space:nowrap}
+.hw-health-badge{border-radius:var(--r-xs);padding:var(--sp-1) var(--sp-3);font-size:var(--fs-micro);font-weight:600;border:1px solid var(--t-line);white-space:nowrap}
 .hw-health-badge.is-ok{color:var(--t-ok-ink);background:var(--t-ok-quiet);border-color:color-mix(in srgb,var(--t-ok) 40%,var(--t-line))}
 .hw-health-badge.is-warn{color:var(--t-warn-ink);background:var(--t-warn-quiet);border-color:color-mix(in srgb,var(--t-warn) 40%,var(--t-line))}
 .hw-health-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:var(--sp-2);padding:var(--sp-3);border-radius:var(--r-sm);background:var(--t-surface-soft);border:1px solid var(--t-line)}
@@ -173,7 +173,7 @@
   background:var(--t-warn-quiet);color:var(--t-warn-ink);
 }
 .native-reset-btn{
-  padding:2px var(--sp-2);border-radius:var(--r-pill);
+  padding:2px var(--sp-2);border-radius:var(--r-xs);
   border:1px solid color-mix(in srgb,var(--t-accent) 36%,var(--t-line));
   background:var(--t-surface);color:var(--t-accent-ink);
   font:inherit;font-size:var(--fs-micro);font-weight:500;cursor:pointer;

@@ -40,9 +40,9 @@ THEME_SELECTORS = {
     'contrast': "高对比",
 }
 
+# 颜色与圆角几何已正交解耦：主题皮肤只管标题字体与画布纹理，圆角由单一 --r-* / data-radius 统一控制。
 SKIN_PROFILE = {
     "--skin-heading-font", "--skin-canvas-pattern", "--skin-canvas-size",
-    "--skin-r-2xs", "--skin-r-xs", "--skin-r-sm", "--skin-r-md", "--skin-r-lg", "--skin-r-xl",
 }
 
 # 样式表里不属于任何具体主题块的辅助声明（尺寸、组件令牌等）。

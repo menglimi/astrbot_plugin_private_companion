@@ -72,7 +72,6 @@
   --skin-canvas-pattern:linear-gradient(90deg,color-mix(in srgb,var(--t-accent) 8%,transparent) 1px,transparent 1px),
     repeating-linear-gradient(0deg,transparent 0 31px,color-mix(in srgb,var(--t-accent) 5%,transparent) 31px 32px);
   --skin-canvas-size:40px 100%,auto;
-  --skin-r-2xs:2px;--skin-r-xs:5px;--skin-r-sm:8px;--skin-r-md:11px;--skin-r-lg:15px;--skin-r-xl:20px;
 }
 
 :root[data-theme="courtyard"],
@@ -121,7 +120,6 @@
   --skin-heading-font:"MiSans","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
   --skin-canvas-pattern:linear-gradient(90deg,transparent 0 63px,color-mix(in srgb,var(--t-accent) 5%,transparent) 63px 64px);
   --skin-canvas-size:auto;
-  --skin-r-2xs:3px;--skin-r-xs:7px;--skin-r-sm:10px;--skin-r-md:14px;--skin-r-lg:19px;--skin-r-xl:26px;
 }
 
 :root[data-theme="dusk"],
@@ -170,7 +168,6 @@
   --skin-heading-font:"Noto Serif SC","Songti SC","SimSun",serif;
   --skin-canvas-pattern:repeating-linear-gradient(135deg,transparent 0 11px,color-mix(in srgb,var(--t-accent) 4%,transparent) 11px 12px);
   --skin-canvas-size:auto;
-  --skin-r-2xs:2px;--skin-r-xs:4px;--skin-r-sm:7px;--skin-r-md:10px;--skin-r-lg:14px;--skin-r-xl:18px;
 }
 
 :root[data-theme="night"],
@@ -221,7 +218,6 @@
   --skin-heading-font:"Noto Serif SC","Songti SC","SimSun",serif;
   --skin-canvas-pattern:repeating-linear-gradient(0deg,transparent 0 35px,color-mix(in srgb,var(--t-accent) 5%,transparent) 35px 36px);
   --skin-canvas-size:auto;
-  --skin-r-2xs:2px;--skin-r-xs:4px;--skin-r-sm:7px;--skin-r-md:10px;--skin-r-lg:14px;--skin-r-xl:18px;
 }
 
 :root[data-theme="walnut"],
@@ -270,7 +266,6 @@
   --skin-heading-font:"FangSong","STSong","Songti SC",serif;
   --skin-canvas-pattern:repeating-linear-gradient(90deg,transparent 0 79px,color-mix(in srgb,var(--t-accent) 5%,transparent) 79px 80px);
   --skin-canvas-size:auto;
-  --skin-r-2xs:1px;--skin-r-xs:3px;--skin-r-sm:5px;--skin-r-md:8px;--skin-r-lg:12px;--skin-r-xl:16px;
 }
 
 :root[data-theme="contrast"],
@@ -319,7 +314,6 @@
   --skin-heading-font:"MiSans","Microsoft YaHei","PingFang SC",system-ui,sans-serif;
   --skin-canvas-pattern:none;
   --skin-canvas-size:auto;
-  --skin-r-2xs:0px;--skin-r-xs:1px;--skin-r-sm:2px;--skin-r-md:3px;--skin-r-lg:4px;--skin-r-xl:6px;
 }
 
 /* === 语义别名 ===
@@ -341,16 +335,24 @@
   --t-tab-ease: cubic-bezier(0.22,1,0.36,1);
 }
 
-/* === 尺寸：圆角 / 间距 / 字号 === */
+/* === 尺寸：圆角（4px 偶网格单一真相源，与颜色主题解耦） / 间距 / 字号 === */
 :root{
-  --r-2xs:var(--skin-r-2xs,3px);
-  --r-xs:var(--skin-r-xs,6px);
-  --r-sm:var(--skin-r-sm,9px);
-  --r-md:var(--skin-r-md,12px);
-  --r-lg:var(--skin-r-lg,16px);
+  --r-micro:4px;
+  --r-2xs:4px;
+  --r-xs:6px;
+  --r-sm:8px;
+  --r-md:12px;
+  --r-lg:16px;
+  --r-xl:20px;
   --r-pill:999px;
 
-  --r-xl:var(--skin-r-xl,22px);
+  /* 跨插件统一语义圆角别名（Micro 6 / Control 8 / SubCard 12 / Panel 16 / Stage 20 / Pill 999） */
+  --eco-r-micro:var(--r-xs);
+  --eco-r-control:var(--r-sm);
+  --eco-r-subcard:var(--r-md);
+  --eco-r-panel:var(--r-lg);
+  --eco-r-stage:var(--r-xl);
+  --eco-r-pill:var(--r-pill);
 
   --sp-1:4px;
   --sp-2:8px;
@@ -396,8 +398,9 @@
   /* 主题叠化时长。比普通过渡慢，因为整页都在换色。 */
   --dur-theme:.36s;
 }
-:root[data-radius="sharp"]{--r-2xs:1px;--r-xs:2px;--r-sm:4px;--r-md:5px;--r-lg:7px;--r-xl:9px}
-:root[data-radius="round"]{--r-2xs:5px;--r-xs:10px;--r-sm:14px;--r-md:20px;--r-lg:26px;--r-xl:34px}
+:root[data-radius="sharp"]{--r-micro:2px;--r-2xs:2px;--r-xs:4px;--r-sm:6px;--r-md:8px;--r-lg:12px;--r-xl:16px}
+:root[data-radius="standard"]{--r-micro:4px;--r-2xs:4px;--r-xs:6px;--r-sm:8px;--r-md:12px;--r-lg:16px;--r-xl:20px}
+:root[data-radius="round"]{--r-micro:6px;--r-2xs:6px;--r-xs:8px;--r-sm:10px;--r-md:14px;--r-lg:20px;--r-xl:24px}
 :root[data-density="compact"]{--gap:9px;--pad:15px;--pad-lg:19px;--sp-4:12px;--sp-5:16px;--sp-6:22px;--sp-7:30px;--sp-8:40px;--density-scale:.96}
 :root[data-density="roomy"]{--gap:18px;--pad:26px;--pad-lg:34px;--sp-4:21px;--sp-5:28px;--sp-6:38px;--sp-7:50px;--sp-8:68px;--density-scale:1.04}
 :root[data-type-scale="s"]{--type-scale:.94}
@@ -474,13 +477,6 @@
 :root[data-motion="low"] *,:root[data-motion="low"] *::before,:root[data-motion="low"] *::after,
 :root[data-motion="off"] *,:root[data-motion="off"] *::before,:root[data-motion="off"] *::after{
   animation-duration:0s!important;
-}
-:root[data-radius] .panel,
-:root[data-radius] .content-panel,
-:root[data-radius] .capability,
-:root[data-radius] .console-section,
-:root[data-radius] .empty-state{
-  border-radius:var(--r-lg);
 }
 
 /* === 主题叠化覆层 ===

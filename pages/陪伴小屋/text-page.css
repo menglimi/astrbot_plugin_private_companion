@@ -36,7 +36,7 @@
 .text-hero-hint{margin:0;color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.6}
 
 .text-hero-preview{display:grid;align-content:start;gap:var(--sp-2);min-width:0;
-  padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);
+  padding:var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-lg);
   background:var(--t-surface);box-shadow:var(--t-shadow)}
 .text-hero-preview>header{display:flex;align-items:center;justify-content:space-between;
   gap:var(--sp-2);color:var(--t-text-faint);font-size:var(--fs-micro)}
@@ -120,9 +120,10 @@
 .text-hero-preview.is-chat{padding:var(--sp-2)}
 .qq-chat{display:grid;gap:var(--sp-2);min-width:0;padding:var(--sp-2);
   border-radius:var(--r-sm);background:var(--t-surface-soft)}
-.qq-quote{width:88%;margin-left:auto;padding:var(--sp-2) var(--sp-3);
-  border-left:3px solid var(--t-accent);border-radius:var(--r-xs);
+.qq-quote{position:relative;width:88%;margin-left:auto;padding:var(--sp-2) var(--sp-3) var(--sp-2) calc(var(--sp-3) + 6px);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
   background:var(--t-surface);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.55}
+.qq-quote::before{content:"";position:absolute;left:5px;top:6px;bottom:6px;width:3px;border-radius:var(--r-pill);background:var(--t-accent);pointer-events:none}
 .qq-quote p{display:block;margin:0;padding:0;background:none;grid-column:auto;color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.55}
 .qq-quote-tag{display:inline-block;margin-bottom:2px;color:var(--t-accent-ink);
   font:650 var(--fs-micro)/1.4 var(--numeric-font);letter-spacing:.08em}
@@ -134,18 +135,18 @@
   border-radius:var(--r-md) var(--r-2xs) var(--r-md) var(--r-md);
   background:var(--t-surface);box-shadow:0 2px 8px -6px color-mix(in srgb,var(--t-text-strong) 40%,transparent)}
 .qq-bubble::after{content:"";position:absolute;top:9px;right:-4px;width:8px;height:8px;
-  background:var(--t-surface);transform:rotate(45deg);border-radius:1px}
+  background:var(--t-surface);transform:rotate(45deg);border-radius:0}
 .qq-bubble p{display:block;margin:0;padding:0;background:none;color:var(--t-text);
   font-size:var(--fs-tiny);line-height:1.6}
 .qq-at{color:var(--t-accent-ink);font-weight:650;white-space:nowrap}
 .qq-media{display:flex;align-items:center;gap:var(--sp-2);max-width:calc(100% - 30px)}
 .qq-voice{display:inline-flex;align-items:center;gap:var(--sp-2);padding:var(--sp-2) var(--sp-3);
-  border-radius:var(--r-pill);background:var(--t-surface);
+  border-radius:var(--r-md);background:var(--t-surface);
   color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:600;
   box-shadow:0 2px 8px -6px color-mix(in srgb,var(--t-text-strong) 40%,transparent)}
 .qq-wave{width:26px;height:12px;
   background:repeating-linear-gradient(90deg,var(--t-accent) 0 2px,transparent 2px 5px);
-  border-radius:2px}
+  border-radius:var(--r-micro)}
 .qq-sticker{display:grid;place-items:center;width:54px;height:54px;border-radius:var(--r-sm);
   background:var(--t-surface);font-size:var(--fs-head);line-height:1;
   box-shadow:0 2px 8px -6px color-mix(in srgb,var(--t-text-strong) 40%,transparent)}

@@ -19,7 +19,7 @@
    无故悬空 84px；改成贴底的常规间距。 */
 /* 「全部功能」浮层。颜色一律走 --t-* 令牌：它现在是每次都能随手打开的
    主入口，写死的浅色值在夜间/胡桃木主题下会亮成一块白板。 */
-.navigation-dialog{position:fixed;inset:auto 12px var(--sp-4);z-index:40;width:min(460px,calc(100% - 24px));max-height:min(74vh,690px);margin:0 auto;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift);overflow:auto}
+.navigation-dialog{position:fixed;inset:auto 12px var(--sp-4);z-index:40;width:min(460px,calc(100% - 24px));max-height:min(74vh,690px);margin:0 auto;padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-lg);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift);overflow:auto}
 .navigation-dialog::backdrop{background:var(--scrim);backdrop-filter:blur(3px)}
 .navigation-dialog-head{position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;padding:var(--sp-3) var(--sp-4);background:var(--t-veil);border-bottom:1px solid var(--t-line)}
 .navigation-dialog-head h1{font-size:var(--fs-head);line-height:1.4;font-weight:600}

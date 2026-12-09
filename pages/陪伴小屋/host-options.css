@@ -25,7 +25,7 @@
   flex: none;
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);

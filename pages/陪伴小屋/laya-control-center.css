@@ -44,7 +44,7 @@
 .laya-hub-pulse-stat.is-ok b{color:var(--t-ok-ink)}
 .laya-hub-pulse-stat.is-warn b{color:var(--t-warn-ink)}
 .laya-hub-pulse-stat.is-risk b{color:var(--t-risk-ink)}
-.laya-hub-pulse-breaker{display:inline-flex;align-items:center;gap:var(--sp-1);margin-inline-start:auto;padding:2px var(--sp-2);border-radius:var(--r-pill);font-weight:600;white-space:nowrap}
+.laya-hub-pulse-breaker{display:inline-flex;align-items:center;gap:var(--sp-1);margin-inline-start:auto;padding:2px var(--sp-2);border-radius:var(--r-xs);font-weight:600;white-space:nowrap}
 .laya-hub-pulse-breaker>i{width:7px;height:7px;border-radius:var(--r-pill);background:currentColor;flex:none}
 .laya-hub-pulse-breaker.is-ok{background:var(--t-ok-quiet);color:var(--t-ok-ink)}
 .laya-hub-pulse-breaker.is-warn{background:var(--t-warn-quiet);color:var(--t-warn-ink)}
@@ -85,7 +85,7 @@
 .laya-hub-preset-top{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);min-width:0}
 .laya-hub-preset-top strong{color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650;line-height:1.35}
 .laya-hub-preset.is-active .laya-hub-preset-top strong{color:var(--t-accent-ink)}
-.laya-hub-preset-top em{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-pill);background:var(--t-surface-raised);color:var(--t-text-faint);font-size:var(--fs-micro);font-style:normal;font-weight:600;white-space:nowrap}
+.laya-hub-preset-top em{flex:none;padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-text-faint);font-size:var(--fs-micro);font-style:normal;font-weight:600;white-space:nowrap}
 .laya-hub-preset.is-active .laya-hub-preset-top em{background:var(--t-surface-raised);color:var(--t-accent-ink)}
 .laya-hub-preset small{color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1.55;overflow-wrap:anywhere}
 
@@ -116,7 +116,7 @@
 .laya-hub-layer-badge.is-global{border-color:color-mix(in srgb,var(--t-accent) 26%,var(--t-line));background:color-mix(in srgb,var(--t-accent-quiet) 65%,var(--t-surface));color:var(--t-accent-ink)}
 .laya-hub-layer-badge.is-role{border-color:color-mix(in srgb,var(--t-ok) 26%,var(--t-line));background:color-mix(in srgb,var(--t-ok-quiet) 72%,var(--t-surface));color:var(--t-ok-ink)}
 .laya-hub-layer-badge.is-window{border-color:color-mix(in srgb,var(--t-warn) 34%,var(--t-line));background:var(--t-warn-quiet);color:var(--t-warn-ink)}
-.laya-hub-parent-warn{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-pill);background:var(--t-warn-quiet);color:var(--t-warn-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;line-height:1.45;cursor:pointer;white-space:nowrap}
+.laya-hub-parent-warn{display:inline-flex;align-items:center;gap:var(--sp-1);padding:1px var(--sp-2);border:1px solid color-mix(in srgb,var(--t-warn) 34%,var(--t-line));border-radius:var(--r-xs);background:var(--t-warn-quiet);color:var(--t-warn-ink);font:inherit;font-size:var(--fs-micro);font-weight:600;line-height:1.45;cursor:pointer;white-space:nowrap}
 .laya-hub-parent-warn:hover{border-color:var(--t-warn)}
 .laya-hub-parent-warn svg{width:11px;height:11px;flex:none}
 .laya-hub-dirty-dot{padding:0 var(--sp-2);border-radius:var(--r-pill);background:var(--t-accent-quiet);color:var(--t-accent-ink);font-size:var(--fs-micro);font-weight:650;white-space:nowrap}
@@ -133,7 +133,7 @@
 .laya-hub-unready-mark{font-style:normal;color:var(--t-warn-ink);font-weight:600}
 .laya-hub-seg-btn:disabled{opacity:.6;cursor:not-allowed}
 
-.laya-hub-pill{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface);color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
+.laya-hub-pill{display:inline-flex;align-items:center;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);color:var(--t-text-faint);font-size:var(--fs-micro);white-space:nowrap}
 .laya-hub-pill.is-muted{background:var(--t-surface-sunken);color:var(--t-text-soft)}
 
 /* 6 项内置自动联动门控只读条 */
@@ -181,7 +181,7 @@
 .laya-hub-drawer-head h3{margin:var(--sp-1) 0 0;color:var(--t-text-strong);font-size:var(--fs-title);font-weight:650}
 .laya-hub-drawer-body{display:grid;align-content:start;gap:var(--sp-3);flex:1 1 auto;overflow-y:auto;padding:var(--sp-4) var(--sp-5)}
 .laya-sandbox-chips{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
-.laya-sandbox-chip{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);color:var(--t-text);font:inherit;font-size:var(--fs-micro);cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
+.laya-sandbox-chip{display:inline-flex;align-items:center;gap:var(--sp-1);max-width:100%;padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);color:var(--t-text);font:inherit;font-size:var(--fs-micro);cursor:pointer;transition:border-color var(--dur-fast) ease,background var(--dur-fast) ease}
 .laya-sandbox-chip:hover{border-color:var(--t-accent);background:var(--t-accent-quiet);color:var(--t-accent-ink)}
 .laya-sandbox-chip em{padding:0 var(--sp-1);border-radius:var(--r-xs);background:var(--t-surface-raised);color:var(--t-text-faint);font-style:normal}
 .laya-sandbox-field{display:grid;gap:var(--sp-1);font-size:var(--fs-tiny);color:var(--t-text-strong);font-weight:600}
@@ -213,11 +213,12 @@
 .laya-sandbox-compare-col small{color:var(--t-text-soft)}
 .laya-sandbox-compare-col em{color:var(--t-warn-ink);font-style:normal}
 .laya-sandbox-cards{display:grid;gap:var(--sp-2);min-width:0}
-.laya-sandbox-card{display:grid;gap:var(--sp-1);padding:var(--sp-3);border:1px solid var(--t-line);border-left:3px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-soft)}
-.laya-sandbox-card.is-allow{border-left-color:var(--t-ok)}
-.laya-sandbox-card.is-wait{border-left-color:var(--t-warn)}
-.laya-sandbox-card.is-silence{border-left-color:var(--t-text-faint)}
-.laya-sandbox-card.is-warn{border-left-color:var(--t-risk)}
+.laya-sandbox-card{position:relative;display:grid;gap:var(--sp-1);padding:var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 6px);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);--accent-bar:var(--t-line-firm)}
+.laya-sandbox-card::before{content:"";position:absolute;left:6px;top:8px;bottom:8px;width:3px;border-radius:var(--r-pill);background:var(--accent-bar,var(--t-line-firm));pointer-events:none}
+.laya-sandbox-card.is-allow{--accent-bar:var(--t-ok)}
+.laya-sandbox-card.is-wait{--accent-bar:var(--t-warn)}
+.laya-sandbox-card.is-silence{--accent-bar:var(--t-text-faint)}
+.laya-sandbox-card.is-warn{--accent-bar:var(--t-risk)}
 .laya-sandbox-card-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--sp-2);min-width:0}
 .laya-sandbox-card-head strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:650;min-width:0;overflow-wrap:anywhere}
 .laya-sandbox-verdict{flex:0 1 auto;max-width:100%;padding:2px var(--sp-2);border-radius:var(--r-pill);font-size:var(--fs-micro);font-weight:650;line-height:1.4;white-space:normal;overflow-wrap:anywhere}

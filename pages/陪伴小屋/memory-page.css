@@ -328,7 +328,7 @@
   display:inline-flex;align-items:center;gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-2);font:inherit;font-size:var(--fs-micro);line-height:1.5;cursor:pointer;
   color:var(--t-text-soft);background:var(--t-surface);
-  border:1px solid var(--t-line);border-radius:var(--r-pill);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
   transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease;
 }
 .mem-chip:hover{border-color:var(--t-line-firm);color:var(--t-text-strong)}

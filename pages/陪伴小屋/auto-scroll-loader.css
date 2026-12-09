@@ -111,7 +111,7 @@
   gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-3);
   border:1px solid var(--t-line-firm);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background:var(--t-surface);
   color:var(--t-text);
   font:inherit;

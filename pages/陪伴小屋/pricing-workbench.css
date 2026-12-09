@@ -435,7 +435,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);
@@ -712,6 +712,7 @@
 
 .pw-rail-item {
   appearance: none;
+  position: relative;
   display: grid;
   gap: 2px;
   width: 100%;
@@ -735,7 +736,18 @@
 .pw-rail-item.is-active {
   background: var(--t-surface-raised);
   border-color: color-mix(in srgb, var(--t-accent) 44%, var(--t-line));
-  box-shadow: inset 3px 0 0 var(--t-accent);
+}
+
+.pw-rail-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--t-accent);
+  pointer-events: none;
 }
 
 .pw-rail-top {
@@ -1086,7 +1098,7 @@
   appearance: none;
   padding: 2px var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font-family: ui-monospace, Consolas, monospace;

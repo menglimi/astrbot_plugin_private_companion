@@ -50,7 +50,7 @@
 }
 .console-toc a{
   display:inline-flex;align-items:center;gap:var(--sp-1);
-  padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-pill);
+  padding:var(--sp-1) var(--sp-2);border:1px solid var(--t-line);border-radius:var(--r-sm);
   background:var(--t-surface);color:var(--t-text-soft);font-size:var(--fs-tiny);text-decoration:none;
   transition:border-color var(--dur) ease,color var(--dur) ease,background var(--dur) ease;
 }
