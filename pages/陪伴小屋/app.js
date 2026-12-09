@@ -615,17 +615,26 @@ async function probeHost(){
 function onProductChanged(reason){
   if(reason?.kind==='browser-preferences'){updateHostChrome();if(reason.message)toast(reason.message);return;}
   if(reason?.kind==='display-preferences-error'){toast(reason.message||'外观偏好没有保存成功，请检查连接后重试。');return;}
-  if(reason?.kind!=='state-refresh'&&reason?.kind!=='integration-refresh')void loadRoomLayout();
+  if(reason?.kind!=='state-refresh'&&reason?.kind!=='integration-refresh'&&reason?.kind!=='extension-cards-refresh'&&reason?.kind!=='world-globe-refresh')void loadRoomLayout();
   integrationSnapshot=product.manifest;
   if(arrangementDraft||reason?.kind==='host-mappings'&&($('.product-workspace-frame')||$('#legacyMigrationWorkspace'))){
     updateHostChrome();renderShellSide();return;
   }
-  if(reason?.kind==='extension-cards-refresh'){renderShellSide();return;}
-  if(reason?.kind==='state-refresh'){renderShellSide();renderHomeEnvironment();syncFurniturePanelStatus();return;}
+  if(reason?.kind==='world-globe-refresh'){
+    syncWorldGlobeTelemetry();renderStageBar();return;
+  }
+  if(reason?.kind==='extension-cards-refresh'){
+    syncMountedStageIntegrations();renderStageBar();renderShellSide();return;
+  }
+  if(reason?.kind==='state-refresh'){
+    if(stageMounted&&stageSignatureNow()!==stageSignature){syncMountedStageIntegrations();renderStageBar();}
+    renderShellSide();renderHomeEnvironment();syncFurniturePanelStatus();return;
+  }
   if(reason?.kind==='integration-refresh'){
-    syncFurnitureScene();renderShellSide();syncFurniturePanelStatus();
+    syncMountedStageIntegrations();renderStageBar();renderShellSide();syncFurniturePanelStatus();
     const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
     window.CompanionNativeExtensionPanel?.refreshStatus();
+    icons();
     return;
   }
   render();
@@ -641,11 +650,13 @@ function syncEnvironment(value=state,{fromTheme=false}={}){
   $$('button[data-weather]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.weather===value.weather)));
   const select=$('[data-scene-time]');if(select)select.value=state.sceneMode==='auto'?'auto':value.scene;
   if(stageMounted){
-    /* 只同步场景/天气签名；作用域键变了要留给 refreshStageForScope 重挂，
-       不能在这里把新键提前记成“已挂载”。 */
-    let mountedKey='';
-    try{mountedKey=JSON.parse(stageSignature).key||''}catch{}
-    if(mountedKey===layoutKey())stageSignature=stageSignatureNow();
+    /* 只同步场景/天气签名；作用域键与拓展家具变化留给对应刷新路径处理，
+       不能在这里把新键或尚未同步的拓展签名提前记成“已挂载”。 */
+    let prev=null;
+    try{prev=JSON.parse(stageSignature);}catch{}
+    if(prev&&prev.key===layoutKey()){
+      stageSignature=JSON.stringify({...prev,scene:state.scene,weather:state.weather});
+    }
   }
   const summary=$('[data-weather-summary]');if(summary){summary.innerHTML=environmentSummary(value);icons();}
   /* 通知外观层：小屋光照变了。开了「跟随光照」才会切主题，
@@ -673,13 +684,263 @@ function syncLightFromTheme(theme){
   state.scene=scene;state.sceneMode='manual';syncEnvironment(state,{fromTheme:true});persist();
 }
 function showVoxelFallback(mount){mount.classList.add('voxel-scene-failed');mount.innerHTML=`<div class="voxel-fallback"><span>体素小屋暂时无法显示</span><small>可以重试加载，或从下方家具目录打开全部内容。</small><div class="voxel-fallback-actions"><button class="button" data-voxel-retry>重新加载</button><button class="button primary" data-home-section="furniture">打开家具目录</button></div></div>`;$$('.voxel-action,[data-locate-furniture]').forEach(button=>button.disabled=true);}
+const WORLD_GLOBE_STATION_DEFAULT='ext-000000000000000000000003';
+/* 方案 A：未接入外部世界扩展时默认优雅展示离线天文昼夜体素地球仪，用户也可在布置房间中一键收纳。 */
+const AMBIENT_GLOBE_WHEN_OFFLINE=true;
+function primaryWorldProvider(){
+  return typeof product.primaryWorldProvider==='function'?product.primaryWorldProvider():null;
+}
+function hasActiveWorldProvider(){
+  return Boolean(primaryWorldProvider());
+}
+function worldGlobeStationId(){
+  const prov=primaryWorldProvider();
+  const custom=prov?.furniture?.station_id;
+  return typeof custom==='string'&&/^ext-[0-9a-f]{24}$/.test(custom)?custom:WORLD_GLOBE_STATION_DEFAULT;
+}
+function worldGlobeDirectoryEntry(){
+  const prov=primaryWorldProvider();
+  if(!prov&&!AMBIENT_GLOBE_WHEN_OFFLINE)return null;
+  const station=worldGlobeStationId();
+  const title=prov?(prov.furniture?.label||prov.display_name||prov.title||'世界地球仪'):'世界地球仪';
+  const subtitle=prov?(prov.subtitle||'已连接外部世界扩展，点击前往探索'):'离线天文昼夜仪 · 可接入外部世界扩展';
+  const accent=prov?.furniture?.accent&&/^#[0-9a-f]{6}$/i.test(prov.furniture.accent)?prov.furniture.accent:'#4e8da8';
+  return {
+    id:'world-globe',
+    station,
+    model:'globe',
+    accent,
+    icon:'globe-2',
+    name:title,
+    text:subtitle,
+    detail:'world-globe',
+    group:prov?'external':'base',
+    color:'green',
+    worldGlobe:true,
+    connected:Boolean(prov),
+    provider:prov,
+  };
+}
+function activeDirectory(){
+  const globe=hasActiveWorldProvider()?worldGlobeDirectoryEntry():null;
+  return globe?[...directory,globe]:directory;
+}
+function stageFurnitureDirectory(){
+  const globe=worldGlobeDirectoryEntry();
+  return globe?[...directory,globe]:directory;
+}
+function parseSafeActionQuery(raw){
+  if(typeof raw!=='string')return null;
+  const trimmed=raw.trim().replace(/^\?/,'');
+  if(!trimmed||trimmed.length>96||/[<>'"\\#\s:]|\.\.|\/\//.test(trimmed))return null;
+  const out={};
+  let count=0;
+  for(const part of trimmed.split('&')){
+    if(!part)continue;
+    const eq=part.indexOf('=');
+    if(eq<=0)return null;
+    let k='',v='';
+    try{k=decodeURIComponent(part.slice(0,eq)).trim();v=decodeURIComponent(part.slice(eq+1)).trim();}catch(_){return null;}
+    if(!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(k)||!/^[A-Za-z0-9_.-]{1,48}$/.test(v))return null;
+    out[k]=v;
+    if(++count>4)return null;
+  }
+  return count?out:null;
+}
+function formatGlobeLocation(primary){
+  if(!primary||typeof primary!=='object')return '';
+  const base=String(primary.label||primary.region||'').trim();
+  const sub=String(primary.sub_label||'').trim();
+  if(base&&sub&&!base.includes(sub))return `${base} · ${sub}`;
+  return base||sub;
+}
+function formatGlobeDistance(tele){
+  const peer=tele?.companion_peer;
+  if(tele?.arc?.same_city||peer?.co_present)return '同城共处';
+  const raw=tele?.arc?.distance_km??peer?.distance_km;
+  if(raw===null||raw===undefined||raw==='')return '';
+  const num=Number(raw);
+  return Number.isFinite(num)&&num>=0?`${Math.round(num).toLocaleString()} km`:'';
+}
+function formatGlobeWeather(weather){
+  if(!weather)return '';
+  if(typeof weather==='string')return weather.trim();
+  if(typeof weather==='object'){
+    const label=typeof weather.label==='string'?weather.label.trim():'';
+    const temp=weather.temp_c!==null&&weather.temp_c!==undefined&&weather.temp_c!==''&&Number.isFinite(Number(weather.temp_c))?`${Math.round(Number(weather.temp_c))}°C`:'';
+    return [label,temp].filter(Boolean).join(' ');
+  }
+  return '';
+}
+function localAstronomicalSummary(){
+  const now=new Date();
+  const hh=String(now.getHours()).padStart(2,'0');
+  const mm=String(now.getMinutes()).padStart(2,'0');
+  const hour=now.getHours();
+  const phase=hour>=5&&hour<8?'清晨晨曦':hour>=8&&hour<17?'白昼晴光':hour>=17&&hour<20?'黄昏暮色':'夜幕星火';
+  let tz='';
+  try{tz=Intl.DateTimeFormat().resolvedOptions().timeZone||'';}catch(_){}
+  return {time:`${hh}:${mm}`,phase,tz:tz||'本地时区'};
+}
+function buildWorldGlobeTooltip(){
+  const prov=primaryWorldProvider();
+  const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
+  const tele=wg?.connected?wg.telemetry:null;
+  if(!prov){
+    const astro=localAstronomicalSummary();
+    return {
+      title:'世界地球仪',
+      line1:`${astro.time} · ${astro.phase}`,
+      line2:'离线天文昼夜模式 · 点击查看天光与时区',
+      weatherText:'',
+      actionLabel:'',
+      connected:false,
+    };
+  }
+  const title=String(prov.furniture?.label||prov.display_name||prov.title||'世界地球仪').trim();
+  const primary=tele?.primary;
+  const peer=tele?.companion_peer;
+  const place=formatGlobeLocation(primary);
+  const pWeather=formatGlobeWeather(primary?.weather);
+  const distText=formatGlobeDistance(tele);
+  const pPart=[place,pWeather,String(primary?.local_time||'').trim()].filter(Boolean).join(' · ');
+  let line1=pPart||String(prov.display_name||prov.title||'已连接外部世界扩展').trim();
+  if(place&&(peer?.label||peer?.region)){
+    const peerLabel=String(peer.label||peer.region||'').trim();
+    line1=`${place} ↔ ${peerLabel}${distText?` · ${distText}`:''}`;
+  }
+  const actionLabel=String(prov.furniture?.action_label||prov.action_label||'前往漫游').trim();
+  const line2=pWeather&&peer?`${pWeather} · ${actionLabel} ↗`:`${actionLabel} ↗`;
+  return {title,line1,line2,weatherText:pWeather,actionLabel,connected:true};
+}
+function showLegacyCrossPluginGuide(targetLabel,extraNote=''){
+  const label=String(targetLabel||'对应插件页面').trim();
+  const body=`<div class="world-globe-card">
+    <p>${extraNote?`${escapeHTML(extraNote)}<br>`:''}当前宿主页面环境暂不支持跨插件一键直跳，请直接点击左侧导航栏中的「<strong>${escapeHTML(label)}</strong>」查看。</p>
+    <div class="dialog-actions"><button type="button" class="button primary small" data-close-detail>知道了</button></div>
+  </div>`;
+  if(!openDetailDialog(label,body))toast(`请在宿主左侧栏点击「${label}」查看`);
+}
+function navigateExtensionRoute(rawRoute,{id='',supportsThemeSync=true,extraQuery=null,displayName='',liveSummary='',triggerEl=null}={}){
+  const base=String(rawRoute||'').trim();
+  if(!base)return false;
+  const navQuery=typeof product.buildExtensionQuery==='function'
+    ?product.buildExtensionQuery(extraQuery,{supportsThemeSync})
+    :(extraQuery&&typeof extraQuery==='object'?{...extraQuery}:{});
+  const targetRoute=typeof product.decorateExtensionRoute==='function'
+    ?product.decorateExtensionRoute(base,{supportsThemeSync,extraQuery})
+    :base;
+  const cardId=String(id||'').trim();
+  const fallbackNavigate=()=>{
+    if(targetRoute.startsWith('/')||targetRoute.startsWith('#')){
+      let sameOriginTop=false;
+      try{
+        sameOriginTop=Boolean(window.top&&window.top!==window&&window.top.location&&window.top.location.origin===window.location.origin);
+      }catch(_){sameOriginTop=false;}
+      const inCrossOriginFrame=Boolean(window.top&&window.top!==window&&!sameOriginTop);
+      try{
+        if(window.parent&&window.parent!==window&&typeof window.parent.postMessage==='function'){
+          const postOrigin=sameOriginTop?window.location.origin:'*';
+          window.parent.postMessage({type:'companion:navigate-extension',channel:'companion-extension',route:targetRoute,query:navQuery,id:cardId},postOrigin);
+        }
+      }catch(_){}
+      if(inCrossOriginFrame){
+        showLegacyCrossPluginGuide(displayName||'扩展页面',liveSummary);
+        return;
+      }
+      try{
+        if(targetRoute.startsWith('#')||targetRoute.startsWith('/#')){
+          const hashTarget=targetRoute.startsWith('/#')?targetRoute.slice(1):targetRoute;
+          if(sameOriginTop)window.top.location.hash=hashTarget;
+          else window.location.hash=hashTarget;
+          return;
+        }
+        if(sameOriginTop){window.top.location.href=targetRoute;return;}
+        if(!window.top||window.top===window){window.location.href=targetRoute;return;}
+        const opened=window.open(targetRoute,'_blank','noopener,noreferrer');
+        if(!opened)showLegacyCrossPluginGuide(displayName||'扩展页面',liveSummary);
+      }catch(_){
+        showLegacyCrossPluginGuide(displayName||'扩展页面',liveSummary);
+      }
+    }else if(/^https?:\/\//i.test(targetRoute)){
+      openExternalUrl(targetRoute,triggerEl);
+    }
+  };
+  const pluginMatch=targetRoute.match(/^(?:\/?#)?\/plugin-(?:page|view)\/([^/?#]+)\/([^?#]+)/);
+  const pluginView=window.AstrBotPluginView||window.AstrBotPluginPage||null;
+  if(pluginMatch&&pluginView&&typeof pluginView.navigatePluginView==='function'){
+    const safeDecode=part=>{try{return decodeURIComponent(part);}catch(_){return part;}};
+    const pluginName=safeDecode(pluginMatch[1]);
+    const pageName=safeDecode(pluginMatch[2]);
+    try{
+      const call=Object.keys(navQuery).length
+        ?pluginView.navigatePluginView(pluginName,pageName,navQuery)
+        :pluginView.navigatePluginView(pluginName,pageName);
+      Promise.resolve(call).then(res=>{
+        if(res===false||res?.ok===false||res?.supported===false||res?.navigated===false||(res?.code&&!res?.navigated)){
+          fallbackNavigate();
+        }
+      },()=>fallbackNavigate());
+      return true;
+    }catch(_){
+      fallbackNavigate();
+      return true;
+    }
+  }
+  fallbackNavigate();
+  return true;
+}
+function openWorldGlobeEntry(triggerEl=null){
+  const prov=primaryWorldProvider();
+  const station=worldGlobeStationId();
+  const reduced=Boolean(litePerformanceMode||state.reduceMotion||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+  if(prov&&prov.route){
+    const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
+    const tele=wg?.connected?wg.telemetry:null;
+    const extraQuery=parseSafeActionQuery(tele?.primary?.action_route||tele?.action_route||'');
+    const place=formatGlobeLocation(tele?.primary);
+    const weather=formatGlobeWeather(tele?.primary?.weather);
+    const liveSummary=[place?`此刻位于 ${place}`:'',weather].filter(Boolean).join(' · ');
+    const go=()=>navigateExtensionRoute(prov.route,{
+      id:prov.provider_id||prov.id||'world-globe',
+      supportsThemeSync:prov.supports_theme_sync!==false,
+      extraQuery,
+      displayName:prov.display_name||prov.title||'世界扩展',
+      liveSummary,
+      triggerEl,
+    });
+    if(voxelController&&!reduced){
+      voxelController.focus?.(station,{duration:.26});
+      setTimeout(go,260);
+    }else{
+      go();
+    }
+    return true;
+  }
+  voxelController?.focus?.(station);
+  showDetail('world-globe');
+  return false;
+}
+function syncWorldGlobeTelemetry(){
+  if(!voxelController)return;
+  const station=worldGlobeStationId();
+  const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
+  voxelController.setGlobeTelemetry?.(station,wg?.connected?wg.telemetry:null);
+  const tooltip=buildWorldGlobeTooltip();
+  voxelController.setStationLabels?.({[station]:{label:tooltip.title,richTooltip:tooltip}});
+}
 function openVoxelStation(id){
   const mount=$('[data-voxel-room]');if(mount){mount.tabIndex=-1;mount.focus({preventScroll:true});}
-  const entry=directory.find(item=>item.station===id||item.id===id);
+  const entry=stageFurnitureDirectory().find(item=>item.station===id||item.id===id);
   if(entry){openFurniture(entry.id);return;}
   if(['wardrobe','readingLamp','stool','rug'].includes(id))toast('这件家具用于房间陈设');
 }
-function openFurniture(id){const entry=directory.find(item=>item.id===id);if(!entry)return;if(entry.tab)navigate('life',entry.tab);else showDetail(entry.detail);}
+function openFurniture(id,triggerEl=null){
+  const entry=stageFurnitureDirectory().find(item=>item.id===id);
+  if(!entry)return;
+  if(entry.worldGlobe){openWorldGlobeEntry(triggerEl);return;}
+  if(entry.tab)navigate('life',entry.tab);else showDetail(entry.detail);
+}
 /* 「跳到首页某一块」。
  *
  * 旧结构里首页是一条长滚动页，三块内容各有一个 id（#home-overview /
@@ -698,21 +959,59 @@ function goHomeSection(section){
   const body=$('.shell-panel-body');
   body?.scrollIntoView({behavior:state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth',block:'start'});
 }
+function activeIntegrationFurniture(){
+  return stageFurnitureDirectory().filter(item=>{
+    if(!item.model)return false;
+    if(item.worldGlobe)return Boolean(AMBIENT_GLOBE_WHEN_OFFLINE||hasActiveWorldProvider());
+    const provider=item.cap&&product.capability(item.cap);
+    if(integrationExtension(item.cap))return provider?.assembled===true;
+    return !['removed','planned'].includes(state.modules[item.cap]);
+  });
+}
+function activeIntegrationSignature(){
+  return activeIntegrationFurniture()
+    .map(item=>`${item.id}:${item.station}:${item.worldGlobe?(item.connected?'connected':'ambient'):(item.cap?capabilityStatus(item.cap)[0]:'')}`)
+    .sort()
+    .join(',');
+}
 function syncFurnitureScene(){
   if(!voxelController)return;
-  voxelController.setFurnitureCatalog(directory.filter(item=>{
-    if(!item.model)return false;
-    const provider=item.cap&&product.capability(item.cap);
-    if(integrationExtension(item.cap))return provider.assembled===true;
-    return !['removed','planned'].includes(state.modules[item.cap]);
-  }).map(item=>({id:item.station,label:item.name+' · '+capabilityStatus(item.cap)[0],model:item.model,accent:item.accent})));
+  const items=activeDirectory();
+  const globeTooltip=buildWorldGlobeTooltip();
+  voxelController.setFurnitureCatalog(activeIntegrationFurniture().map(item=>({
+    id:item.station,
+    label:item.worldGlobe?item.name:(item.name+' · '+capabilityStatus(item.cap)[0]),
+    model:item.model,
+    accent:item.accent,
+    ...(item.worldGlobe?{richTooltip:globeTooltip}:{}),
+  })));
   const layout=voxelController.getLayout();let changed=false;
-  directory.filter(item=>item.cap&&!item.model&&item.station).forEach(item=>{
+  items.filter(item=>item.cap&&!item.model&&item.station).forEach(item=>{
     const piece=layout.items[item.station];if(!piece)return;
     const stored=state.roomLayouts[layoutKey()]?.items?.[item.station]?.stored===true;if(Boolean(piece.stored)!==stored){piece.stored=stored;changed=true;}
   });
   if(changed)voxelController.setLayout(layout);
-  voxelController.setStationLabels(Object.fromEntries(directory.filter(item=>item.station).map(item=>[item.station,item.name+(item.cap?' · '+capabilityStatus(item.cap)[0]:'')])));
+  const labelEntries=items.filter(item=>item.station).map(item=>item.worldGlobe
+    ?[item.station,{label:globeTooltip.title,richTooltip:globeTooltip}]
+    :[item.station,item.name+(item.cap?' · '+capabilityStatus(item.cap)[0]:'')]);
+  voxelController.setStationLabels(Object.fromEntries(labelEntries));
+  syncWorldGlobeTelemetry();
+}
+function syncMountedStageIntegrations(){
+  if(!voxelController)return false;
+  syncFurnitureScene();
+  if(!stageMounted)return false;
+  try{
+    const prev=JSON.parse(stageSignature||'{}');
+    const next=JSON.parse(stageSignatureNow());
+    if(prev.key===next.key&&JSON.stringify(prev.layout)===JSON.stringify(next.layout)
+      &&prev.scene===next.scene&&prev.weather===next.weather
+      &&prev.role===next.role&&prev.hosted===next.hosted){
+      stageSignature=JSON.stringify(next);
+      return true;
+    }
+  }catch{}
+  return false;
 }
 /* === 外壳：小屋常驻 + 面板切换 ===
  *
@@ -743,6 +1042,7 @@ function stageSignatureNow(){
     role:state.role,
     /* 语义是「桥可用」：陈设编辑器用它决定改动要不要落回宿主。 */
     hosted:product.hosted(),
+    activeIntegrations:activeIntegrationSignature(),
   });
 }
 
@@ -750,6 +1050,7 @@ function refreshStageForScope(){
   if(!stageMounted||arrangementDraft)return;
   const signature=stageSignatureNow();
   if(signature===stageSignature)return;
+  if(syncMountedStageIntegrations()&&stageSignatureNow()===stageSignature)return;
   entranceHandle?.skip();
   entranceHandle=null;
   voxelController?.dispose();
@@ -772,9 +1073,7 @@ function mountVoxelScene(mount){
     onResidentSelect:()=>showDetail('profile'),
     onTourChange:updateVoxelTour,
     // room-editor.js loads after app.js. Resolve its callbacks only when invoked.
-    onEditorChange:editor=>{
-      if(typeof updateRoomEditor==='function')updateRoomEditor(editor);
-    },
+    onEditorChange:editor=>{if(typeof updateRoomEditor==='function')updateRoomEditor(editor);},
     onError:message=>{
       if(arrangementDraft&&typeof finishRoomEditor==='function')finishRoomEditor(false);
       if(!litePerformanceMode)showVoxelFallback(mount);
@@ -836,7 +1135,7 @@ function renderStageBar(){
   if(!host)return;
   const selected=window.CompanionShell?.furniture||null;
   host.innerHTML=STAGE_BAR_ITEMS.map(([id,icon,label])=>
-    `<button data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
+    `<button type="button" data-shell-furniture="${id}" aria-pressed="${selected===id}" title="${label}">${I(icon)}${label}</button>`
   ).join('');
 }
 
@@ -857,10 +1156,15 @@ function memoryCompanionHintCard(){
   if(!status||!api.shouldShowBanner(status))return '';
   return api.renderCard(status,{compact:true,allowDismiss:true,context:'home'});
 }
+function cardHasVisible3DFurniture(card){
+  if(litePerformanceMode||!card||typeof card!=='object')return false;
+  const furn=card.furniture&&typeof card.furniture==='object'?card.furniture:null;
+  return Boolean(furn&&(furn.kind||furn.model));
+}
 function extensionCardsBand(){
   const cards=typeof product.extensionCards==='function'?product.extensionCards():[];
   if(!Array.isArray(cards)||!cards.length)return '';
-  const rows=cards.filter(card=>card&&typeof card.title==='string'&&card.title.trim()).map(card=>{
+  const rows=cards.filter(card=>card&&typeof card.title==='string'&&card.title.trim()&&!cardHasVisible3DFurniture(card)).map(card=>{
     const route=typeof card.route==='string'?card.route.trim():'';
     const safeRoute=(route.startsWith('/')||route.startsWith('#')||/^https?:\/\//i.test(route))?route:'';
     const icon=/^[a-z0-9][a-z0-9_-]*$/.test(String(card.icon||''))?String(card.icon):'puzzle';
@@ -923,7 +1227,7 @@ function renderShellSide(){
   if(currentAgenda&&sameFocus)currentAgenda.scrollTop=previousScrollTop;
   window.CompanionHomeSidebar?.syncScrollFade?.(host,{preserveUserScroll:sameFocus});
 }
-let homeAgendaClockTimer=null;
+let homeAgendaClockTimer=null,lastWorldGlobeRefreshAt=0;
 function refreshHomeStateAge(){
   const node=$('[data-home-state-age]');
   if(!node)return;
@@ -937,6 +1241,10 @@ async function refreshHomeAgendaClock(refresh=false){
   if(refresh)await product.refreshSummary?.();
   if(document.hidden||liteHomeSuspended())return;
   refreshHomeStateAge();
+  if(refresh&&!litePerformanceMode&&primaryWorldProvider()&&Date.now()-lastWorldGlobeRefreshAt>=60000){
+    lastWorldGlobeRefreshAt=Date.now();
+    void product.refreshWorldGlobe?.();
+  }
   const host=$('[data-home-agenda-clock]');
   if(!host)return;
   const next=scheduleCard();
@@ -1889,10 +2197,12 @@ function render(){
    * 唯一会走的路径）——两处各写一遍迟早会漏掉其中一条。
    */
   if(stageMounted&&stageSignatureNow()!==stageSignature){
-    entranceHandle?.skip();
-    entranceHandle=null;
-    voxelController?.dispose();voxelController=null;
-    stageMounted=false;
+    if(!syncMountedStageIntegrations()||stageSignatureNow()!==stageSignature){
+      entranceHandle?.skip();
+      entranceHandle=null;
+      voxelController?.dispose();voxelController=null;
+      stageMounted=false;
+    }
   }
   if(!stageMounted)mountStage();
 
@@ -2070,10 +2380,10 @@ const furnitureNeedsAttention=item=>furnitureUnavailable(item)
   || Boolean(item.cap&&product.capability(item.cap)?.integration_state!=='connected');
 function filteredFurniture(){
   const query=furnitureQuery.toLocaleLowerCase();
-  return directory.filter(item=>{
+  return activeDirectory().filter(item=>{
     const matches=furnitureFilter==='all'||furnitureFilter==='base'&&item.group==='base'
-      ||furnitureFilter==='extensions'&&Boolean(item.cap)||furnitureFilter==='attention'&&furnitureNeedsAttention(item);
-    const owner=item.cap?product.capability(item.cap)?.label||'拓展能力':'基础生活';
+      ||furnitureFilter==='extensions'&&Boolean(item.cap||item.worldGlobe&&item.connected)||furnitureFilter==='attention'&&furnitureNeedsAttention(item);
+    const owner=item.worldGlobe?(item.connected?'外部世界扩展':'小屋天文陈设'):item.cap?product.capability(item.cap)?.label||'拓展能力':'基础生活';
     return matches&&(!query||[item.name,item.text,owner].join(' ').toLocaleLowerCase().includes(query));
   });
 }
@@ -2095,6 +2405,7 @@ function furnitureUnavailable(item){
     || ['removed','planned'].includes(state.modules[item.cap]);
 }
 function furnitureStatus(item){
+  if(item.worldGlobe) return item.connected?['已连接','green']:['天文昼夜','gray'];
   if(item.cap) return capabilityStatus(item.cap);
   /* 基础家具没有能力状态可读，标签按「它自己有没有设置」给：
      相框与相册走 Image 能力、见闻电台暂无可写设置、其余进各自的 V2 工作区。 */
@@ -2111,15 +2422,16 @@ function furnitureStatus(item){
  * 现在按「能不能用」分组：待处理在最前，然后是可用与基础生活。
  * 行结构复用 home.css 的 .home-item——图标、名字与说明、归属、状态、一个动作。 */
 function renderDirectory(){
+  const items=activeDirectory();
   const counts={
-    all:directory.length,
-    base:directory.filter(item=>item.group==='base').length,
-    extensions:directory.filter(item=>item.cap).length,
-    attention:directory.filter(furnitureNeedsAttention).length,
+    all:items.length,
+    base:items.filter(item=>item.group==='base').length,
+    extensions:items.filter(item=>item.cap||(item.worldGlobe&&item.connected)).length,
+    attention:items.filter(furnitureNeedsAttention).length,
   };
   const toolbar=`<div class="home-tools"><div class="home-filters" role="group" aria-label="筛选家具">${furnitureFilters.map(([id,label])=>`<button data-furniture-filter="${id}" aria-pressed="${furnitureFilter===id}" class="${furnitureFilter===id?'active':''}">${label}<span>${counts[id]}</span></button>`).join('')}</div><label class="home-search">${I('search')}<input type="search" value="${escapeHTML(furnitureQuery)}" data-directory-search placeholder="搜索家具或能力" aria-label="查找家具或能力"></label></div>`;
   const shown=filteredFurniture().length;
-  const foot=`<div class="home-foot"><span id="furnitureResultCount" role="status">显示 ${shown} / ${directory.length} 件</span></div>`;
+  const foot=`<div class="home-foot"><span id="furnitureResultCount" role="status">显示 ${shown} / ${items.length} 件</span></div>`;
   return toolbar+`<div id="directoryGrid">${directoryCards()}</div>`+foot;
 }
 function directoryCards(){
@@ -2158,7 +2470,7 @@ function furnitureRow(item){
 function updateFurnitureDirectory(){
   const grid=$('#directoryGrid');if(!grid)return;grid.innerHTML=directoryCards();
   $$('[data-furniture-filter]').forEach(button=>{button.classList.toggle('active',button.dataset.furnitureFilter===furnitureFilter);button.setAttribute('aria-pressed',String(button.dataset.furnitureFilter===furnitureFilter));});
-  $('#furnitureResultCount').textContent=`显示 ${filteredFurniture().length} / ${directory.length} 件`;
+  $('#furnitureResultCount').textContent=`显示 ${filteredFurniture().length} / ${activeDirectory().length} 件`;
   if(!voxelController||$('.voxel-scene-failed'))$$('[data-locate-furniture]').forEach(button=>button.disabled=true);
   icons();
 }
@@ -6764,7 +7076,50 @@ function capabilitySurface(key){
 }
 function definitions(rows){return `<dl class="definition-list">${rows.map(([label,value])=>`<div class="definition-row"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;}
 function closeDetail(){const d=$('#detailDialog');if(d.open)d.close();}
+function worldGlobeDetailMarkup(){
+  const prov=primaryWorldProvider();
+  const wg=typeof product.worldGlobe==='function'?product.worldGlobe():null;
+  const tele=wg?.telemetry||null;
+  const astro=localAstronomicalSummary();
+  const lightLabel=sceneTimes.find(item=>item[0]===state.scene)?.[1]||astro.phase;
+  if(prov){
+    const title=prov.furniture?.label||prov.display_name||prov.title||'世界地球仪';
+    const primary=tele?.primary;
+    const peer=tele?.companion_peer;
+    const place=formatGlobeLocation(primary);
+    const pWeather=formatGlobeWeather(primary?.weather);
+    const dist=formatGlobeDistance(tele);
+    const rows=[
+      ['世界扩展',escapeHTML(title)],
+      ['当前状态',escapeHTML(place||String(prov.display_name||prov.title||'已连接'))],
+      ...(pWeather?[['当地天气',escapeHTML(pWeather)]]:[]),
+      ...(peer?.label||peer?.region?[['另一端坐标',escapeHTML(peer.label||peer.region)+(dist?`（${escapeHTML(dist)}）`:'')]] : []),
+    ];
+    const cta=prov.furniture?.action_label||prov.action_label||'前往探索';
+    const actions=prov.route
+      ?`<div class="dialog-actions"><button type="button" class="button primary small" data-ext-card-route="${escapeHTML(prov.route)}" data-ext-card-id="${escapeHTML(prov.provider_id||prov.id||'world-globe')}" data-ext-theme-sync="${prov.supports_theme_sync!==false?'1':'0'}">${I('globe-2')}${escapeHTML(cta)} ↗</button><button type="button" class="button small" data-detail="arrange">${I('armchair')}布置与收纳</button></div>`
+      :`<div class="dialog-actions"><button type="button" class="button small" data-detail="arrange">${I('armchair')}布置与收纳</button></div>`;
+    return `<div class="world-globe-card">${definitions(rows)}${actions}</div>`;
+  }
+  return `<div class="world-globe-card">
+    <p>这只 3D 体素地球仪正以离线天文模式运行，依据实时太阳直射角度渲染白昼海洋、晨昏霞光与夜半球灯火。</p>
+    <div class="world-globe-kpis">
+      <div class="world-globe-kpi"><span>当地时间</span><strong>${escapeHTML(astro.time)}</strong></div>
+      <div class="world-globe-kpi"><span>此刻天光</span><strong>${escapeHTML(lightLabel)}</strong></div>
+      <div class="world-globe-kpi"><span>所在时区</span><strong>${escapeHTML(astro.tz)}</strong></div>
+    </div>
+    <p class="world-globe-hint">支持接入符合 CEP v1 协议的外部世界扩展，自动点亮实时双城坐标、跨城航线与一键直达。</p>
+    <div class="dialog-actions">
+      <button type="button" class="button small" data-detail="arrange">${I('armchair')}在布置中移动或收纳</button>
+    </div>
+  </div>`;
+}
 function showDetail(id){
+  if(id==='world-globe'){
+    const prov=primaryWorldProvider();
+    openDetailDialog(prov?(prov.furniture?.label||prov.display_name||prov.title||'世界地球仪'):'世界地球仪 · 天文昼夜',worldGlobeDetailMarkup());
+    return;
+  }
   if(id==='arrange'){
     if(typeof openRoomEditor==='function')openRoomEditor();
     else toast('布置工具正在加载，请稍后再试。');
@@ -8663,56 +9018,14 @@ document.addEventListener('click',event=>{
   }
   if(el.dataset.extCardRoute){
     event.preventDefault();
-    const targetRoute=String(el.dataset.extCardRoute||'').trim();
-    const cardId=String(el.dataset.extCardId||'').trim();
-    const fallbackNavigate=()=>{
-      if(targetRoute.startsWith('/')||targetRoute.startsWith('#')){
-        let sameOriginTop=false;
-        try{
-          sameOriginTop=Boolean(window.top&&window.top!==window&&window.top.location&&window.top.location.origin===window.location.origin);
-        }catch(_){sameOriginTop=false;}
-        try{
-          if(window.parent&&window.parent!==window&&typeof window.parent.postMessage==='function'){
-            const postOrigin=sameOriginTop?window.location.origin:'*';
-            window.parent.postMessage({type:'companion:navigate-extension',channel:'companion-extension',route:targetRoute,id:cardId},postOrigin);
-          }
-        }catch(_){}
-        try{
-          if(targetRoute.startsWith('#')){
-            if(sameOriginTop)window.top.location.hash=targetRoute;
-            else window.location.hash=targetRoute;
-            return;
-          }
-          if(sameOriginTop){window.top.location.href=targetRoute;return;}
-          if(!window.top||window.top===window){window.location.href=targetRoute;return;}
-          const opened=window.open(targetRoute,'_blank','noopener,noreferrer');
-          if(!opened)toast('已在宿主页面发起跳转，如未打开请从侧栏切换');
-        }catch(_){
-          toast('当前浏览器环境限制跨源直跳，请从宿主侧栏切换');
-        }
-      }else if(/^https?:\/\//i.test(targetRoute)){
-        openExternalUrl(targetRoute,el);
-      }
-    };
-    const pluginMatch=targetRoute.match(/^(?:\/?#)?\/plugin-(?:page|view)\/([^/?#]+)\/([^?#]+)/);
-    const pluginView=window.AstrBotPluginView||window.AstrBotPluginPage||null;
-    if(pluginMatch&&pluginView&&typeof pluginView.navigatePluginView==='function'){
-      const safeDecode=part=>{try{return decodeURIComponent(part);}catch(_){return part;}};
-      const pluginName=safeDecode(pluginMatch[1]);
-      const pageName=safeDecode(pluginMatch[2]);
-      try{
-        Promise.resolve(pluginView.navigatePluginView(pluginName,pageName)).then(res=>{
-          if(res===false||res?.ok===false||res?.supported===false||res?.navigated===false||(res?.code&&!res?.navigated)){
-            fallbackNavigate();
-          }
-        },()=>fallbackNavigate());
-        return;
-      }catch(_){
-        fallbackNavigate();
-        return;
-      }
-    }
-    fallbackNavigate();
+    const row=el.closest?.('[data-ext-theme-sync]');
+    const themeSyncFlag=el.dataset.extThemeSync??row?.dataset?.extThemeSync;
+    const supportsThemeSync=themeSyncFlag!=='0';
+    navigateExtensionRoute(el.dataset.extCardRoute,{
+      id:el.dataset.extCardId||'',
+      supportsThemeSync,
+      triggerEl:el,
+    });
     return;
   }
   if(el.dataset.mcHintAction&&window.CompanionMemoryCompanionHint?.handleAction){
@@ -8951,7 +9264,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.homeSection){goHomeSection(el.dataset.homeSection);return;}
   if(el.dataset.furniture){openFurniture(el.dataset.furniture);return;}
   if(el.dataset.locateFurniture){
-    const item=directory.find(item=>item.id===el.dataset.locateFurniture);if(!item?.station||!voxelController)return;
+    const item=stageFurnitureDirectory().find(item=>item.id===el.dataset.locateFurniture);if(!item?.station||!voxelController)return;
     if(voxelController.getState().storedFurniture.includes(item.station)){openRoomEditor(item.station);return;}
     goHomeSection('overview');voxelController.focus(item.station);toast('正在查看'+item.name+'，点击家具打开内容');return;
   }
@@ -9331,6 +9644,11 @@ document.addEventListener('visibilitychange',()=>{
   }
   if(document.hidden){clearTimeout(homeAgendaClockTimer);homeAgendaClockTimer=null;}
   else{refreshHomeAgendaClock(true);armHomeAgendaClock();}
+});
+document.addEventListener('companion:cottage-return',()=>{
+  closeDetail();
+  goHomeSection('overview');
+  if(voxelController)voxelController.reset?.();
 });
 /* 先接桥，再渲染。
  *
