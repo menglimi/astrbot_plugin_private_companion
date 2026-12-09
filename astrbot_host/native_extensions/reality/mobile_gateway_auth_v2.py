@@ -1647,7 +1647,7 @@ class MobileGatewayAuthV2Mixin:
         finally:
             _mobile_request_state.reset(ctx_tok)
 
-    def _mobile_resolve_extension_bus(self) -> Any | None:
+    def _mobile_resolve_extension_bus(self, api: Any | None = None) -> Any | None:
         getter = getattr(self, '_mobile_extension_bus', None)
         if callable(getter):
             try:
@@ -1656,19 +1656,43 @@ class MobileGatewayAuthV2Mixin:
                     return bus
             except Exception:
                 pass
+        controller = getattr(self, 'controller', None)
+        host_api = api
+        if host_api is None and callable(getattr(self, 'v2_host_api', None)):
+            try:
+                host_api = self.v2_host_api()
+            except Exception:
+                host_api = None
         for owner in (
-            self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None,
-            getattr(self, 'controller', None),
+            host_api,
+            controller,
+            getattr(controller, 'extension_api', None) if controller is not None else None,
         ):
             if owner is None:
                 continue
-            bus = getattr(owner, 'extension_bus', None)
-            if bus is not None:
-                return bus
+            for attr in ('extension_bus', '_extension_bus'):
+                bus = getattr(owner, attr, None)
+                if bus is not None:
+                    return bus
         return None
 
     def _mobile_has_map_extension(self, api: Any | None = None) -> bool:
-        bus = self._mobile_resolve_extension_bus()
+        resolved_api = api
+        if resolved_api is None and callable(getattr(self, 'v2_host_api', None)):
+            try:
+                resolved_api = self.v2_host_api()
+            except Exception:
+                resolved_api = None
+        if resolved_api is not None:
+            list_world_fn = getattr(resolved_api, 'list_world_providers', None)
+            if callable(list_world_fn):
+                try:
+                    world_items = list_world_fn()
+                    if world_items and len(world_items) > 0:
+                        return True
+                except Exception:
+                    pass
+        bus = self._mobile_resolve_extension_bus(resolved_api)
         if bus is not None:
             mounts = getattr(bus, 'http_mounts', None)
             if mounts is not None:
@@ -1683,6 +1707,25 @@ class MobileGatewayAuthV2Mixin:
                 entries = getattr(mounts, '_mounts', None) or getattr(mounts, 'mounts', None)
                 if isinstance(entries, Mapping) and any(str(k).startswith('/map') for k in entries):
                     return True
+            bus_list_world = getattr(bus, 'list_world_providers', None)
+            if callable(bus_list_world):
+                try:
+                    world_items = bus_list_world()
+                    if world_items and len(world_items) > 0:
+                        return True
+                except Exception:
+                    pass
+            ui_cards = getattr(bus, 'ui_cards', None)
+            if ui_cards is not None:
+                for attr in ('active_world_entries', 'list_world_providers'):
+                    fn = getattr(ui_cards, attr, None)
+                    if callable(fn):
+                        try:
+                            world_items = fn()
+                            if world_items and len(world_items) > 0:
+                                return True
+                        except Exception:
+                            pass
             providers = getattr(bus, 'world_globe', None) or getattr(bus, 'globe_providers', None)
             if providers:
                 try:
@@ -1690,8 +1733,8 @@ class MobileGatewayAuthV2Mixin:
                         return True
                 except Exception:
                     pass
-        if api is not None:
-            caps_fn = getattr(api, 'capabilities', None)
+        if resolved_api is not None:
+            caps_fn = getattr(resolved_api, 'capabilities', None)
             if callable(caps_fn):
                 try:
                     caps = caps_fn()
@@ -1784,6 +1827,7 @@ class MobileGatewayAuthV2Mixin:
                 application, context = None, None
 
             # 1. Optional timezone policy from host API (compatible with both key conventions)
+            tz_from_policy = False
             tz_getter = getattr(api, 'get_timezone_policy', None)
             if callable(tz_getter):
                 try:
@@ -1802,6 +1846,7 @@ class MobileGatewayAuthV2Mixin:
                     )
                     if candidate_tz:
                         tz_name = candidate_tz
+                        tz_from_policy = True
 
             # 2. Optional companion mood bridge API
             mood_getter = getattr(api, 'get_companion_mood', None)
@@ -1986,6 +2031,7 @@ class MobileGatewayAuthV2Mixin:
                         )
                         if snap_tz:
                             tz_name = snap_tz
+                            tz_from_policy = True
                     if isinstance(snap.get('weather'), Mapping) and raw_weather is None:
                         raw_weather = snap['weather']
                     if not local_city:
@@ -2007,37 +2053,171 @@ class MobileGatewayAuthV2Mixin:
                         globe = None
                 except Exception:
                     globe = None
-                if isinstance(globe, Mapping) and (globe.get('available') is True or globe.get('world_mode') or globe.get('place_name') or globe.get('coordinates')):
-                    map_available = True
-                    source = 'map_world' if source == 'defaults' else 'v2_state+map'
-                    world_mode = _clean_text(globe.get('world_mode') or globe.get('mode'), 40)
-                    world_name = _clean_text(globe.get('world_name') or globe.get('world'), 60)
-                    g_place = _clean_text(globe.get('place_name') or globe.get('place'), 60)
-                    if g_place:
-                        place_name = g_place
-                    g_city = _clean_text(globe.get('city') or globe.get('local_city'), 48)
-                    if g_city:
-                        local_city = g_city
-                    g_room = _clean_text(globe.get('room') or globe.get('room_name'), 48)
-                    if g_room:
-                        room = g_room
-                    g_act = _clean_text(globe.get('activity'), 80)
-                    if g_act and not activity:
-                        activity = g_act
-                    g_quote = _clean_text(globe.get('short_quote') or globe.get('quote'), 120)
-                    if g_quote:
-                        short_quote = g_quote
-                    g_tz = _clean_text(globe.get('timezone'), 80)
-                    if g_tz:
-                        tz_name = g_tz
-                    if isinstance(globe.get('weather'), Mapping):
-                        raw_weather = globe['weather']
-                    coords_obj = globe.get('coordinates') or globe.get('companion_coords')
-                    if isinstance(coords_obj, Mapping):
-                        c_lat = _extract_finite_coord(coords_obj.get('lat') if coords_obj.get('lat') is not None else coords_obj.get('latitude'), -90.0, 90.0)
-                        c_lng = _extract_finite_coord(coords_obj.get('lng') if coords_obj.get('lng') is not None else coords_obj.get('longitude'), -180.0, 180.0)
-                        if c_lat is not None and c_lng is not None:
-                            companion_coords = {'lat': c_lat, 'lng': c_lng}
+                if isinstance(globe, Mapping):
+                    globe_connected = globe.get('connected') is True
+                    provider_meta = globe.get('provider') if isinstance(globe.get('provider'), Mapping) else None
+                    telemetry = globe.get('telemetry') if isinstance(globe.get('telemetry'), Mapping) else None
+                    primary = (
+                        telemetry.get('primary')
+                        if telemetry is not None and isinstance(telemetry.get('primary'), Mapping)
+                        else None
+                    )
+                    has_flat_globe = bool(
+                        globe.get('available') is True
+                        or globe.get('world_mode')
+                        or globe.get('place_name')
+                        or globe.get('coordinates')
+                        or globe.get('companion_coords')
+                    )
+                    has_envelope_globe = bool(
+                        globe_connected
+                        or (
+                            telemetry is not None
+                            and (
+                                primary is not None
+                                or telemetry.get('coordinates')
+                                or telemetry.get('companion_coords')
+                                or telemetry.get('place_name')
+                                or telemetry.get('city')
+                                or telemetry.get('local_city')
+                            )
+                        )
+                    )
+                    if has_envelope_globe or has_flat_globe:
+                        map_available = True
+                        source = 'map_world' if source == 'defaults' else 'v2_state+map'
+                        world_mode = _clean_text(
+                            globe.get('world_mode')
+                            or globe.get('mode')
+                            or (telemetry.get('world_mode') if telemetry is not None else '')
+                            or (telemetry.get('mode') if telemetry is not None else '')
+                            or (primary.get('space_category') if primary is not None else ''),
+                            40,
+                        )
+                        world_name = _clean_text(
+                            globe.get('world_name')
+                            or globe.get('world')
+                            or (telemetry.get('world_name') if telemetry is not None else '')
+                            or (telemetry.get('world') if telemetry is not None else '')
+                            or (
+                                (provider_meta.get('display_name') or provider_meta.get('title'))
+                                if provider_meta is not None
+                                else ''
+                            ),
+                            60,
+                        )
+                        g_place = _clean_text(
+                            globe.get('place_name')
+                            or globe.get('place')
+                            or (telemetry.get('place_name') if telemetry is not None else '')
+                            or (telemetry.get('place') if telemetry is not None else '')
+                            or (primary.get('label') if primary is not None else ''),
+                            60,
+                        )
+                        if g_place:
+                            place_name = g_place
+                        g_city = _clean_text(
+                            globe.get('city')
+                            or globe.get('local_city')
+                            or (telemetry.get('city') if telemetry is not None else '')
+                            or (telemetry.get('local_city') if telemetry is not None else '')
+                            or (
+                                (
+                                    primary.get('city')
+                                    or primary.get('local_city')
+                                    or primary.get('region')
+                                    or primary.get('label')
+                                )
+                                if primary is not None
+                                else ''
+                            ),
+                            48,
+                        )
+                        if g_city:
+                            local_city = g_city
+                        g_room = _clean_text(
+                            globe.get('room')
+                            or globe.get('room_name')
+                            or (telemetry.get('room') if telemetry is not None else '')
+                            or (telemetry.get('room_name') if telemetry is not None else '')
+                            or (
+                                (primary.get('room') or primary.get('room_name') or primary.get('sub_label'))
+                                if primary is not None
+                                else ''
+                            ),
+                            48,
+                        )
+                        if g_room:
+                            room = g_room
+                        g_act = _clean_text(
+                            globe.get('activity')
+                            or (telemetry.get('activity') if telemetry is not None else '')
+                            or (
+                                (primary.get('activity') or primary.get('status_label'))
+                                if primary is not None
+                                else ''
+                            ),
+                            80,
+                        )
+                        if g_act and not activity:
+                            activity = g_act
+                        g_quote = _clean_text(
+                            globe.get('short_quote')
+                            or globe.get('quote')
+                            or (telemetry.get('short_quote') if telemetry is not None else '')
+                            or (telemetry.get('quote') if telemetry is not None else ''),
+                            120,
+                        )
+                        if g_quote:
+                            short_quote = g_quote
+                        g_tz = _clean_text(
+                            globe.get('timezone')
+                            or (telemetry.get('timezone') if telemetry is not None else ''),
+                            80,
+                        )
+                        if not g_tz and not tz_from_policy and primary is not None:
+                            g_tz = _clean_text(primary.get('timezone') or primary.get('tz'), 80)
+                        if g_tz:
+                            tz_name = g_tz
+                        if isinstance(globe.get('weather'), Mapping):
+                            raw_weather = globe['weather']
+                        elif telemetry is not None and isinstance(telemetry.get('weather'), Mapping):
+                            raw_weather = telemetry['weather']
+                        elif primary is not None and isinstance(primary.get('weather'), Mapping):
+                            raw_weather = primary['weather']
+                        elif (
+                            raw_weather is None
+                            and primary is not None
+                            and isinstance(primary.get('weather'), str)
+                            and primary['weather'].strip()
+                        ):
+                            w_str = _clean_text(primary['weather'], 48)
+                            if w_str:
+                                raw_weather = {'condition': w_str, 'label': w_str}
+                        for coords_obj in (
+                            globe.get('coordinates'),
+                            globe.get('companion_coords'),
+                            telemetry.get('coordinates') if telemetry is not None else None,
+                            telemetry.get('companion_coords') if telemetry is not None else None,
+                            primary,
+                            telemetry,
+                            globe,
+                        ):
+                            if not isinstance(coords_obj, Mapping):
+                                continue
+                            raw_lat = coords_obj.get('lat')
+                            if raw_lat is None:
+                                raw_lat = coords_obj.get('latitude')
+                            raw_lng = coords_obj.get('lng')
+                            if raw_lng is None:
+                                raw_lng = coords_obj.get('lon')
+                            if raw_lng is None:
+                                raw_lng = coords_obj.get('longitude')
+                            c_lat = _extract_finite_coord(raw_lat, -90.0, 90.0)
+                            c_lng = _extract_finite_coord(raw_lng, -180.0, 180.0)
+                            if c_lat is not None and c_lng is not None:
+                                companion_coords = {'lat': c_lat, 'lng': c_lng}
+                                break
 
         try:
             tz = zoneinfo.ZoneInfo(tz_name)

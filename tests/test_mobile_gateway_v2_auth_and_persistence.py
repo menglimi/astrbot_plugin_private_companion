@@ -757,6 +757,94 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sent_frames[-1]['data'].get('heartbeat'))
         await gw._mobile_v2_stop_cleanup()
 
+    async def test_presence_unpacks_cep_world_globe_envelope_and_extension_bus_paths(self):
+        gw = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
+
+        # 1. Private _extension_bus + ui_cards.active_world_entries() detection
+        fake_bus = NS(
+            ui_cards=NS(active_world_entries=lambda: [NS(card_id='map_companion')]),
+        )
+        gw._host_api._extension_bus = fake_bus
+        self.assertIs(gw._mobile_resolve_extension_bus(), fake_bus)
+        self.assertTrue(gw._mobile_has_map_extension())
+
+        # 2. Public api.list_world_providers() detection even without bus attribute
+        delattr(gw._host_api, '_extension_bus')
+        self.assertFalse(gw._mobile_has_map_extension())
+        gw._host_api.list_world_providers = lambda: [{'provider_id': 'map_companion', 'active': True}]
+        self.assertTrue(gw._mobile_has_map_extension())
+
+        # 3. Disconnected CEP globe envelope does NOT fabricate map_available or coords
+        delattr(gw._host_api, 'list_world_providers')
+        gw._host_api.collect_world_globe = lambda *, scope='private', role_id='': {
+            'schema': 'companion.globe-telemetry.v1',
+            'connected': False,
+            'provider': None,
+            'telemetry': None,
+        }
+        p1, _ = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg['mobile.pairing_token'],
+            payload={'user_id': '200', 'device_name': 'Globe Phone', 'device_id': 'dev_globe_1'},
+        )
+        tok = p1['data']['session_token']
+        body_off, st_off = await gw.call(gw.mobile_companion_presence, token=tok)
+        self.assertEqual((st_off, body_off['ok']), (200, True))
+        self.assertFalse(body_off['data']['map_available'])
+        self.assertIsNone(body_off['data']['companion_coords'])
+
+        # 4. Connected CEP globe envelope with nested telemetry.primary (lat/lon, region, label, sub_label)
+        #    also preserves explicit timezone_policy (follow_user) over primary['tz']!
+        async def _collect_connected(*, scope='private', role_id=''):
+            return {
+                'schema': 'companion.globe-telemetry.v1',
+                'connected': True,
+                'provider': {
+                    'id': 'map_companion',
+                    'provider_id': 'map_companion',
+                    'title': '陪伴地图',
+                    'display_name': '陪伴地图',
+                },
+                'telemetry': {
+                    'provider_id': 'astrbot_plugin_map_companion',
+                    'primary': {
+                        'label': '维也纳公寓',
+                        'sub_label': '卧室',
+                        'region': '维也纳',
+                        'space_category': 'indoor',
+                        'lat': 48.2108,
+                        'lon': 16.3635,
+                        'tz': 'Europe/Vienna',
+                        'weather': '晴间多云 1°C',
+                        'status_label': '起床洗漱与冬日早餐',
+                    },
+                },
+            }
+
+        gw._host_api.get_timezone_policy = lambda: {'effective_role_timezone': 'Asia/Shanghai'}
+        gw._host_api.collect_world_globe = _collect_connected
+        gw._mobile_locations['200'] = {
+            'latitude': 48.2082,
+            'longitude': 16.3738,
+            'received_at': time.time(),
+            'amap': {'city': '维也纳'},
+        }
+        body_on, st_on = await gw.call(gw.mobile_companion_presence, token=tok)
+        self.assertEqual((st_on, body_on['ok']), (200, True))
+        d = body_on['data']
+        self.assertTrue(d['map_available'])
+        self.assertEqual(d['companion_coords'], {'lat': 48.2108, 'lng': 16.3635})
+        self.assertEqual(d['local_city'], '维也纳')
+        self.assertEqual(d['place_name'], '维也纳公寓')
+        self.assertEqual(d['room'], '卧室')
+        self.assertEqual(d['world_mode'], 'indoor')
+        self.assertEqual(d['world_name'], '陪伴地图')
+        self.assertEqual(d['activity'], '起床洗漱与冬日早餐')
+        self.assertEqual(d['timezone'], 'Asia/Shanghai')
+        self.assertIsNotNone(d['distance_km'])
+        self.assertLess(d['distance_km'], 2.0)
+        await gw._mobile_v2_stop_cleanup()
+
 
 if __name__ == '__main__':
     unittest.main()
