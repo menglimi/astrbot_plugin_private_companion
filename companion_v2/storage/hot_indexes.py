@@ -225,6 +225,103 @@ HOT_TABLE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
     ),
 )
 
+# Dedicated idempotent indexes for native conversation turn lookups and 6-table
+# cold-history archival (kept separate from HOT_TABLE_INDEX_SPECS so existing
+# core-table index assertions stay 100% compatible).
+ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
+    # --- conversation_native_turns ------------------------------------------
+    # Partial index on non-absorbed turns in ascending (context_key, observed_at)
+    # order aligns with trailing rowid ASC so native_turns.latest() walks backwards
+    # with zero temp B-tree and never reads absorbed turn rows from the main table.
+    HotIndexSpec(
+        table="conversation_native_turns",
+        name="idx_native_turns_ctx_active_observed",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_turns_ctx_active_observed "
+            "ON conversation_native_turns(context_key, observed_at) "
+            "WHERE generation_state != 'absorbed'"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
+    # Composite index accelerating per-context state+time queries across all SQLite builds.
+    HotIndexSpec(
+        table="conversation_native_turns",
+        name="idx_native_turns_ctx_state_observed",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_turns_ctx_state_observed "
+            "ON conversation_native_turns(context_key, generation_state, observed_at)"
+        ),
+    ),
+    # --- conversation_native_observations -----------------------------------
+    # Eliminates ANY(memory_owner) skip-scan and temp B-tree during cold archival.
+    HotIndexSpec(
+        table="conversation_native_observations",
+        name="idx_native_obs_observed_at",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_obs_observed_at "
+            "ON conversation_native_observations(observed_at, observation_id)"
+        ),
+    ),
+    # Non-partial covering index for O(log N) newer-row existence checks per context.
+    HotIndexSpec(
+        table="conversation_native_observations",
+        name="idx_native_obs_ctx_observed_id",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_observed_id "
+            "ON conversation_native_observations(context_key, observed_at, observation_id)"
+        ),
+    ),
+    # --- conversation_native_sends ------------------------------------------
+    HotIndexSpec(
+        table="conversation_native_sends",
+        name="idx_native_sends_sent_at",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_sends_sent_at "
+            "ON conversation_native_sends(sent_at, observation_id)"
+        ),
+    ),
+    # --- proactive_contacts -------------------------------------------------
+    # Eliminates ANY(origin_key) skip-scan and temp B-tree during cold archival.
+    HotIndexSpec(
+        table="proactive_contacts",
+        name="idx_proactive_contacts_created_at",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_proactive_contacts_created_at "
+            "ON proactive_contacts(created_at, contact_id)"
+        ),
+    ),
+    # --- sources / evidence / agenda_dispatches -----------------------------
+    # Eliminates full-table SCAN sources + temp B-tree during cold archival.
+    HotIndexSpec(
+        table="sources",
+        name="idx_sources_created_at",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_sources_created_at "
+            "ON sources(created_at, source_id, lineage_id, source_revision)"
+        ),
+    ),
+    # Eliminates full-table SCAN evidence during FK protection checks on sources.
+    HotIndexSpec(
+        table="evidence",
+        name="idx_evidence_source_ref",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_evidence_source_ref "
+            "ON evidence(source_id, source_lineage_id, source_revision)"
+        ),
+    ),
+    # Eliminates full-table SCAN agenda_dispatches during background_deliveries archival.
+    HotIndexSpec(
+        table="agenda_dispatches",
+        name="idx_agenda_dispatches_delivery_id",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_agenda_dispatches_delivery_id "
+            "ON agenda_dispatches(delivery_id) "
+            "WHERE delivery_id IS NOT NULL"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
+)
+
 
 def parse_sqlite_version(version_text: str) -> tuple[int, ...]:
     """Parse an SQLite version string like ``'3.45.3'`` into an integer tuple."""
@@ -260,20 +357,15 @@ def supports_json_extract(connection: sqlite3.Connection) -> bool:
         return False
 
 
-def ensure_hot_table_indexes(
+def _install_index_specs(
     connection: sqlite3.Connection,
+    specs: tuple[HotIndexSpec, ...],
     *,
     tables: set[str] | None = None,
     existing_indexes: set[str] | None = None,
     sqlite_version: tuple[int, ...] | None = None,
     json1_available: bool | None = None,
 ) -> tuple[str, ...]:
-    """Idempotently install all supported hot-table indexes on *connection*.
-
-    Returns the tuple of index names newly created during this call. Skips any
-    index whose table is absent, already exists, or requires an SQLite feature
-    not supported by the running engine.
-    """
     present_tables = (
         tables
         if tables is not None
@@ -297,7 +389,7 @@ def ensure_hot_table_indexes(
 
     pending = [
         spec
-        for spec in HOT_TABLE_INDEX_SPECS
+        for spec in specs
         if spec.table in present_tables and spec.name not in present_indexes
     ]
     if not pending:
@@ -334,3 +426,46 @@ def ensure_hot_table_indexes(
                 type(error).__name__,
             )
     return tuple(created)
+
+
+def ensure_hot_table_indexes(
+    connection: sqlite3.Connection,
+    *,
+    tables: set[str] | None = None,
+    existing_indexes: set[str] | None = None,
+    sqlite_version: tuple[int, ...] | None = None,
+    json1_available: bool | None = None,
+) -> tuple[str, ...]:
+    """Idempotently install all supported hot-table indexes on *connection*.
+
+    Returns the tuple of index names newly created during this call. Skips any
+    index whose table is absent, already exists, or requires an SQLite feature
+    not supported by the running engine.
+    """
+    return _install_index_specs(
+        connection,
+        HOT_TABLE_INDEX_SPECS,
+        tables=tables,
+        existing_indexes=existing_indexes,
+        sqlite_version=sqlite_version,
+        json1_available=json1_available,
+    )
+
+
+def ensure_archive_and_native_indexes(
+    connection: sqlite3.Connection,
+    *,
+    tables: set[str] | None = None,
+    existing_indexes: set[str] | None = None,
+    sqlite_version: tuple[int, ...] | None = None,
+    json1_available: bool | None = None,
+) -> tuple[str, ...]:
+    """Idempotently install native-turn and cold-history archive indexes on *connection*."""
+    return _install_index_specs(
+        connection,
+        ARCHIVE_AND_NATIVE_INDEX_SPECS,
+        tables=tables,
+        existing_indexes=existing_indexes,
+        sqlite_version=sqlite_version,
+        json1_available=json1_available,
+    )

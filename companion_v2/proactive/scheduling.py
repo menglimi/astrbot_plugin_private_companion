@@ -1984,6 +1984,30 @@ class ContactSchedule:
                     continue
                 to_spawn.append((context, task_id))
                 continue
+            if row["judge_state"] in ("admitted", "running", "cancelling"):
+                # Concurrency guard: a judge task already claimed/running in the current live
+                # generation (e.g. spawned concurrently with the tick snapshot) must NOT be
+                # withheld as judge_unknown; only expire it if past deadline or from an old generation.
+                row_keys = row.keys() if hasattr(row, "keys") else ()
+                live_gen = getattr(self.tasks, "generation", None)
+                row_gen = row["judge_generation"] if "judge_generation" in row_keys else None
+                row_deadline = row["judge_deadline_at"] if "judge_deadline_at" in row_keys else None
+                if row_deadline is None and row["judge_record"]:
+                    try:
+                        row_deadline = json.loads(row["judge_record"]).get("spec", {}).get("deadline_at")
+                    except (TypeError, ValueError):
+                        row_deadline = None
+                expired = False
+                if isinstance(row_deadline, str) and row_deadline:
+                    try:
+                        expired = datetime.fromisoformat(row_deadline) <= at
+                    except ValueError:
+                        expired = False
+                if expired:
+                    self._withhold(row, "judge_expired", "主动人格判定已过期，未判定的草稿不发送")
+                    continue
+                if live_gen is None or row_gen is None or row_gen == live_gen:
+                    continue
             self._withhold(row, "judge_unknown", "主动人格判定没有可用结果，未判定的草稿不发送")
         return tuple(to_spawn)
 

@@ -424,7 +424,9 @@ async def _invoke_native_text_chat(native: Any, *, user_prompt: str, model: str 
 
 
 async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_prompt: str,
-                                 model: str, at: datetime) -> str:
+                                 model: str, at: datetime, application: Any = None) -> str:
+    from companion_v2.model_gateway.aux_dispatch import build_live_aux_fence
+
     trigger = BackgroundPromptTrigger(
         digest(["passive-cadence", context.key, user_prompt]),
         context.actor.principal,
@@ -443,6 +445,10 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         context.role_binding,
         output_format="role_expression_review",
     )
+    live_fence = build_live_aux_fence(
+        runtime=getattr(application, "runtime", None),
+        tasks=getattr(application, "tasks", None),
+    )
     envelope = ModelEnvelope(
         prompt_request,
         LLM_POSTURE_SYSTEM_PROMPT,
@@ -450,6 +456,7 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         "passive-cadence",
         model_override=model,
         provider_capabilities=getattr(provider, "capabilities", ("text",)),
+        before_dispatch=live_fence,
     )
     response = await provider.generate(envelope)
     draft = getattr(response, "draft", None)
@@ -486,12 +493,24 @@ async def _classify_posture_via_routed_llm(
         current_user_text=current_user_text,
         recent_dialogue=recent_dialogue,
     )
-    deadline = perf_counter() + max(0.2, float(timeout_seconds))
-    for idx, local_provider in enumerate(providers):
+    from companion_v2.model_gateway.aux_dispatch import (
+        adapt_aux_llm_timeout,
+        prefer_fast_non_thinking_providers,
+    )
+    ordered = prefer_fast_non_thinking_providers(providers, primary_model=primary_model)
+    first_provider, first_model = ordered[0]
+    effective_budget = adapt_aux_llm_timeout(
+        timeout_seconds,
+        first_provider,
+        model_name=first_model or getattr(first_provider, "model", ""),
+        thinking_floor=15.0,
+        max_timeout=25.0,
+    )
+    deadline = perf_counter() + max(0.2, float(effective_budget))
+    for local_provider, cand_model in ordered:
         remaining = deadline - perf_counter()
         if remaining <= 0.05:
             break
-        cand_model = primary_model if idx == 0 else str(getattr(local_provider, "model", "") or "")
         native = _unwrap_router_provider(local_provider)
         try:
             if native is not None:
@@ -502,7 +521,7 @@ async def _classify_posture_via_routed_llm(
             elif callable(getattr(local_provider, "generate", None)):
                 raw = await asyncio.wait_for(
                     _invoke_local_provider(local_provider, context, user_prompt=user_prompt,
-                                           model=cand_model, at=at),
+                                           model=cand_model, at=at, application=application),
                     timeout=remaining,
                 )
             else:

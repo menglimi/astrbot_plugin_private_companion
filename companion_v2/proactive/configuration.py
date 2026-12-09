@@ -306,7 +306,7 @@ def configuration_fields():
                 "reminder_followup_enabled": False,
                 # Opt-in cache-sharing multi-turn proactive composition (default off for safe
                 # backward compatibility; reuses only sanitized pure role prefix + full materials).
-                "cache_sharing_proactive": False}
+                "cache_sharing_proactive": True}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:
         defaults.update({

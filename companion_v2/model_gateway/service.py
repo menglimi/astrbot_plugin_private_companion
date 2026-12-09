@@ -191,6 +191,7 @@ class CeilingRetryPolicy:
     factor: int = 4
     min_seconds: int = 30
     finish_reserve_seconds: int = 30
+    max_dispatches_per_task: int = 2
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -203,6 +204,8 @@ class CeilingRetryPolicy:
             raise ValueError("ceiling retry needs a positive time budget")
         if type(self.finish_reserve_seconds) is not int or self.finish_reserve_seconds < 0:
             raise ValueError("ceiling retry must reserve nonnegative finishing time")
+        if type(self.max_dispatches_per_task) is not int or self.max_dispatches_per_task < 1:
+            raise ValueError("ceiling retry max_dispatches_per_task must be >= 1")
 
 
 def _visible_tokens(text: str) -> int:
@@ -382,9 +385,14 @@ class LocalModelGateway:
                 "FROM model_rounds WHERE task_id = ?",
                 (run.task.task_id,),
             )
-            return (int(row["n"]), int(row["max_round"])) if row is not None else (0, -1)
+            dispatched_row = self.runtime.read_one(
+                "SELECT COUNT(*) AS n FROM model_calls WHERE task_id = ? AND state != 'not_started'",
+                (run.task.task_id,),
+            )
+            dispatched = int(dispatched_row["n"]) if dispatched_row is not None else 0
+            return (int(row["n"]), int(row["max_round"]), dispatched) if row is not None else (0, -1, dispatched)
 
-        round_count, max_round = await asyncio.to_thread(_round_stats)
+        round_count, max_round, dispatched_count = await asyncio.to_thread(_round_stats)
         strict_schema_enforced = (
             base_request.response_format == "json_schema"
             and not completion.response_format_downgraded
@@ -396,6 +404,7 @@ class LocalModelGateway:
         eligible_for_retry = (
             max_validation_retries > 0
             and round_count <= 1
+            and dispatched_count < self.ceiling_retry.max_dispatches_per_task
             and completion.usage_known
             and not strict_schema_enforced
             and (downgraded_or_unconstrained or first_error.parsed_json or base_request.output_format == "phone_action")
@@ -938,11 +947,28 @@ class LocalModelGateway:
                 except asyncio.CancelledError:
                     logger.debug("[CompanionV2][开发者追踪] 模型网关取消 task=%s round=%d provider=%s",
                                  run.task.task_id, round_no, provider.binding, exc_info=True)
-                    await asyncio.to_thread(
-                        self.ledger.settle, call_id, provider.binding,
-                        ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
-                        observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
-                    )
+                    def _settle_and_release_interrupted(
+                        call_identifier=call_id,
+                        binding=provider.binding,
+                        elapsed_ms=(perf_counter() - started) * 1000,
+                        release_on_interrupt=is_background,
+                    ):
+                        now_at = self.tasks.now()
+                        known = self.ledger.settle(
+                            call_identifier, binding,
+                            ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
+                            observed_at=now_at, latency_ms=elapsed_ms,
+                        )
+                        if release_on_interrupt and not known:
+                            self.ledger.release(
+                                call_identifier,
+                                reason=RELEASE_WITHOUT_USAGE,
+                                observed_at=now_at,
+                            )
+                    try:
+                        await asyncio.shield(asyncio.to_thread(_settle_and_release_interrupted))
+                    except asyncio.CancelledError:
+                        _settle_and_release_interrupted()
                     raise
                 except TaskError:
                     # A trusted provider may return a structured product error (for
@@ -977,8 +1003,11 @@ class LocalModelGateway:
                         with self.runtime.read_snapshot():
                             before_dispatch()
                     except TaskError:
+                        now_at = self.tasks.now()
                         self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
-                                            observed_at=self.tasks.now())
+                                            observed_at=now_at)
+                        if is_background and not known:
+                            self.ledger.release(call_identifier, reason=RELEASE_WITHOUT_USAGE, observed_at=now_at)
                         raise
                     return known
 
@@ -1270,16 +1299,22 @@ class LocalModelGateway:
                             *, usage_known, prefix_committed, tool_calls):
         """The one wider retry this cut may take, or ``None`` to keep the failure.
 
-        Every condition here is structural or measured, never guessed: the cut
-        must be a whole-result format on the task's first round, nothing may have
-        left the process, the visible body must be a small fraction of the
-        declared ceiling, a higher ceiling must actually exist, and the remaining
-        task budget must fit one minimum call plus finishing time.
+        Strictly gated on ``captured.finish_reason == "length"`` and bounded by
+        ``policy.max_dispatches_per_task`` (default <= 2 total dispatches per task).
         """
         policy = self.ceiling_retry
         if not policy.enabled or round_no != 0:
             return None
+        if getattr(captured, "finish_reason", None) != "length":
+            return None
         if prefix_committed or tool_calls or not usage_known:
+            return None
+        dispatched_row = self.runtime.read_one(
+            "SELECT COUNT(*) AS n FROM model_calls WHERE task_id = ? AND state != 'not_started'",
+            (run.task.task_id,),
+        )
+        dispatched_count = int(dispatched_row["n"]) if dispatched_row is not None else 0
+        if dispatched_count >= policy.max_dispatches_per_task:
             return None
         visible = _visible_tokens(captured.text)
         if visible * 100 > envelope.max_output_tokens * policy.visible_ratio:
