@@ -334,8 +334,6 @@ class NativeExtensionRegistry(AstrBotToolPort):
             raise TaskError("native_settings_catalog_changed", "the capability catalog changed; reload the V2 host")
         self._entries.update({entry.host_tool_id: (entry, replacement) for entry in replacement.declarations()})
         self._bundled_extensions = tuple(replacement if item is lease else item for item in self._bundled_extensions)
-        if replacement.manifest.package.extension_id == "game" and self.application is not None:
-            self._attach_game_memory_hook(replacement.port)
         return replacement
 
     async def reconcile_service(self, extension_id):
@@ -357,7 +355,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
     async def configure_service(self, extension_id, updates, revision):
         async with self._services_lock:
             lease = self._lease(extension_id)
-            if self._closed or lease is None or extension_id not in ("reality", "together", "game", "live"):
+            if self._closed or lease is None or extension_id not in ("reality", "together", "live"):
                 raise TaskError("native_settings_unavailable", "this extension has its own settings page")
             settings = lease.instance.config
             if revision != settings.revision():
@@ -517,13 +515,6 @@ class NativeExtensionRegistry(AstrBotToolPort):
             self.content = ContentConsumer(self, application)
             from .scheduled_authoring import ScheduledAuthoring
             application.scheduled_authoring = ScheduledAuthoring(self.content)
-        for lease in self._bundled_extensions:
-            if lease.manifest.package.extension_id == "game":
-                self._attach_game_memory_hook(lease.port)
-        for _declaration, lease in self._entries.values():
-            if _declaration.descriptor.package.extension_id == "game":
-                self._attach_game_memory_hook(lease.port)
-                break
         return self
 
     def _attach_game_memory_hook(self, port):
@@ -566,7 +557,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
                         from companion_v2.capabilities.native_catalog import register_native_replacement
                         predecessors = {"content": "astrbot_plugin_content_companion", "image": "astrbot_plugin_image_companion",
                             "reality": "astrbot_plugin_reality_companion", "together": "astrbot_plugin_together_companion",
-                            "game": "astrbot_plugin_game_companion", "live": "astrbot_plugin_live_stream_companion",
+                            "live": "astrbot_plugin_live_stream_companion",
                             "companion.screen.native": package.package_id}
                         previous = predecessors.get(package.extension_id)
                         if previous is not None:
@@ -973,13 +964,6 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if native.state != "succeeded":
             return self._source_response(invocation, native,
                                          error_code=self._native_error_code(port, request, native))
-        if action.startswith("game.") and isinstance(native.result, dict):
-            game_doc = native.result.get("game")
-            binder = getattr(port, "bind_game_context", None)
-            if isinstance(game_doc, dict) and game_doc.get("game_id") and callable(binder):
-                from companion_v2.games.native.provider import _context as _game_ctx, _hash as _game_hash
-                scope_hash = _game_hash(_game_ctx(request["context"]))
-                binder(str(game_doc["game_id"]), invocation.context, scope=scope_hash)
         try:
             if not guarded:
                 raise TaskError("native_guard_unused", "the native provider omitted its dispatch check")

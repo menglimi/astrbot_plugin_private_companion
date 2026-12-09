@@ -28,64 +28,6 @@ def _keyword_int_value(call: ast.Call, name: str):
 
 
 class ThinkingModelTimeoutContractTests(unittest.IsolatedAsyncioTestCase):
-    def test_game_llm_turn_timeouts_are_at_least_90s(self):
-        from astrbot_host.native_extensions.game import activity_methods, model_methods
-
-        self.assertGreaterEqual(activity_methods.GAME_LLM_TIMEOUT_SECONDS, 90)
-
-        # Every _call_room_model and tracked_text_chat call in game activity_methods.py
-        # must use GAME_LLM_TIMEOUT_SECONDS (>= 90) rather than legacy 15s/20s/25s/30s caps.
-        act_path = ROOT / "astrbot_host" / "native_extensions" / "game" / "activity_methods.py"
-        act_tree = ast.parse(act_path.read_text(encoding="utf-8"), filename=str(act_path))
-        checked = 0
-        for node in ast.walk(act_tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func_name = (
-                node.func.id if isinstance(node.func, ast.Name)
-                else node.func.attr if isinstance(node.func, ast.Attribute)
-                else ""
-            )
-            if func_name in {"_call_room_model", "tracked_text_chat"}:
-                checked += 1
-                timeout_val = _keyword_int_value(node, "timeout")
-                if isinstance(timeout_val, str):
-                    self.assertEqual(timeout_val, "GAME_LLM_TIMEOUT_SECONDS")
-                else:
-                    self.assertIsNotNone(timeout_val)
-                    self.assertGreaterEqual(timeout_val, 90)
-        self.assertGreaterEqual(checked, 10)
-
-        # game/model_methods.py _generate_persona_text must also pass timeout >= 90.
-        mm_path = ROOT / "astrbot_host" / "native_extensions" / "game" / "model_methods.py"
-        mm_tree = ast.parse(mm_path.read_text(encoding="utf-8"), filename=str(mm_path))
-        mm_checked = 0
-        for node in ast.walk(mm_tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tracked_text_chat":
-                mm_checked += 1
-                timeout_val = _keyword_int_value(node, "timeout")
-                self.assertIsInstance(timeout_val, (int, float))
-                self.assertGreaterEqual(timeout_val, 90)
-        self.assertGreaterEqual(mm_checked, 1)
-
-        # Behavioral check on _generate_persona_text
-        captured_kwargs = {}
-
-        async def fake_tracked(_owner, _provider, **kwargs):
-            captured_kwargs.update(kwargs)
-            return NS(completion_text="嗯，这步挺有意思。")
-
-        mixin = model_methods.GameModelMethods()
-        mixin.context = NS(get_using_provider=lambda _sid: NS(text_chat=AsyncMock()))
-        mixin._persona_prompt = AsyncMock(return_value="温和人设")
-        mixin._memory_context = AsyncMock(return_value="")
-        mixin._game_label = lambda _gt: "五子棋"
-        room = NS(session_id="s-1", game=None, game_type="gomoku")
-        with patch.object(model_methods, "tracked_text_chat", side_effect=fake_tracked):
-            reply = asyncio.run(mixin._generate_persona_text(room, "轮到你了"))
-        self.assertEqual(reply, "嗯，这步挺有意思。")
-        self.assertGreaterEqual(captured_kwargs["timeout"], 90)
-
     def test_reality_host_context_and_screen_interpretation_defaults(self):
         from astrbot_host.native_extensions.reality.host_context import RealityHostContext
         from companion_v2.screen.interpretation import TIMEOUT_SECONDS, screen_interpretation_profile
@@ -110,7 +52,6 @@ class ThinkingModelTimeoutContractTests(unittest.IsolatedAsyncioTestCase):
 
         gateway = MobileGatewayMixin()
         gateway._mobile_authorize = lambda: {"user_id": "u-1"}
-        gateway.native_extension = lambda name: NS() if name == "game" else None
         gateway._mobile_request_payload = AsyncMock(return_value={"request_id": "req-1", "game_type": "gomoku"})
         gateway._mobile_token_from_request = lambda: "tok-1"
         gateway._mobile_json_error = lambda msg, code: ({"ok": False, "error": msg}, code)
@@ -119,7 +60,10 @@ class ThinkingModelTimeoutContractTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(5)
             return {"state": "succeeded", "result": {"url": "http://127.0.0.1/room/1"}}
 
-        gateway.v2_host_api = lambda: NS(companion_v2_mobile_game_create=slow_create)
+        gateway.v2_host_api = lambda: NS(
+            companion_v2_external_game_available=lambda: True,
+            companion_v2_mobile_game_create=slow_create,
+        )
         with patch(
             "astrbot_host.native_extensions.reality.mobile_gateway.MOBILE_GAME_CREATE_TIMEOUT_SECONDS",
             0.02,

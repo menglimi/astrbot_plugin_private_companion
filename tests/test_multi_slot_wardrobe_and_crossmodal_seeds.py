@@ -15,7 +15,6 @@ from unittest.mock import patch
 from PIL import Image
 
 from astrbot_host import core_reply_image_prompt as image_prompt
-from astrbot_host.native_extensions.game.rooms_methods import GameRoomsMethods
 from companion_v2.adapters.astrbot.onebot import _voice_supports_instructions
 from companion_v2.conversation.media.models import ImageDescriptor
 from companion_v2.conversation.media.output_settings import DEFAULTS as IMAGE_OUTPUT_DEFAULTS
@@ -398,27 +397,18 @@ class MultiSlotWardrobeAndCrossModalTests(ContactFixture, unittest.IsolatedAsync
         record_shared_activity_diary_seed(app.runtime, old_seed)
         record_shared_activity_diary_seed(app.runtime, past_seed)
 
-        # Trigger GameRoomsMethods._record_game_diary_seed with real payload['result'] values
-        fake_rooms = SimpleNamespace(_background_tasks=set())
-        resolved_ctx = SimpleNamespace(application=app, context=context)
-        created_tasks = []
-        for idx, result_val in enumerate(("human_win", "bot_win", "draw", "cooperative_success")):
-            room = SimpleNamespace(
-                source="private",
+        # Record shared game diary seeds directly across all canonical outcomes
+        for idx, outcome in enumerate(("player_win", "bot_win", "draw", "milestone")):
+            seed = build_game_diary_seed(
+                owner_key=owner,
+                scope_key=context.key,
                 room_id=f"game-room-{idx}",
                 game_type="gomoku",
-                current_score=SimpleNamespace(human_wins=2, bot_wins=1, draws=0),
-                game=SimpleNamespace(history=list(range(15 + idx))),
+                outcome=outcome,
+                local_date=today_iso,
+                observed_at=now,
             )
-            with patch(
-                "astrbot_host.native_extensions.game.rooms_methods.current_room_context",
-                return_value=resolved_ctx,
-            ):
-                task = GameRoomsMethods._record_game_diary_seed(fake_rooms, room, {"result": result_val})
-                if task is not None:
-                    created_tasks.append(task)
-        if created_tasks:
-            await asyncio.gather(*created_tasks)
+            record_shared_activity_diary_seed(app.runtime, seed)
 
         today_seeds = list_shared_activity_diary_seeds(app.runtime, owner, local_date=today_iso)
         self.assertEqual(

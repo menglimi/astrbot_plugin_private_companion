@@ -10,7 +10,6 @@ import unittest
 
 from companion_v2.capabilities.native import parse_manifest, parse_result
 from companion_v2.execution.models import SideEffect
-from companion_v2.games.native import provider as GAME
 from companion_v2.live import provider as LIVE
 from companion_v2.product import PRODUCT_VERSION
 from tests.native_internal_support import internal_registry
@@ -141,99 +140,6 @@ class LiveNativeProviderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(LIVE.NativeLiveError, "live_platform_not_exposed"):
             await self.read({"platform": "twitch", "limit": 12})
 
-    async def test_game_native_setting_is_independent_of_web_room_switches(self):
-        plugin = SimpleNamespace(native_v2_tictactoe_enabled=True, server_enabled=False,
-                                 enabled_games={"tictactoe": False})
-        with tempfile.TemporaryDirectory() as root:
-            game = GAME.NativeGameProvider(plugin, Path(root), version=PRODUCT_VERSION)
-            current = game._apply({"scopes": {}}, "scope-a", {
-                "action": GAME.CREATE, "arguments": {"difficulty": "normal"}})
-            self.assertEqual(current["status"], "active")
-            plugin.native_v2_tictactoe_enabled = False
-            with self.assertRaisesRegex(GAME.NativeGameError, "game_tictactoe_disabled"):
-                game._apply({"scopes": {}}, "scope-a", {
-                    "action": GAME.CREATE, "arguments": {"difficulty": "normal"}})
-
-    async def test_game_and_live_register_together(self):
-        with tempfile.TemporaryDirectory() as root:
-            game = GAME.NativeGameProvider(SimpleNamespace(
-                native_v2_tictactoe_enabled=True, native_v2_gomoku_enabled=False),
-                Path(root), version=PRODUCT_VERSION)
-            registry = internal_registry(self.provider, game)
-            self.addAsyncCleanup(registry.aclose)
-            self.assertEqual(registry.issues, ())
-            self.assertEqual(len(registry.declarations()), 37)
-            self.assertIsNotNone(registry.current_declaration(
-                "native:astrbot_plugin_private_companion.live:live.events.recent"))
-            self.assertIsNotNone(registry.current_declaration(
-                "native:astrbot_plugin_private_companion.game:game.tictactoe.move"))
-
-    async def test_gomoku_and_tictactoe_are_separate_durable_scoped_games(self):
-        plugin = SimpleNamespace(native_v2_tictactoe_enabled=True,
-                                 native_v2_gomoku_enabled=True, server_enabled=False,
-                                 enabled_games={"tictactoe": False, "gomoku": False})
-
-        def game_request(provider, action, arguments, invocation_id, subject="player-a"):
-            return {"schema": GAME.SCHEMA, "invocation_id": invocation_id,
-                    "parent_task_id": "parent", "tool_call_id": invocation_id,
-                    "origin_key": "private-scope", "arguments_hash": "arguments-a",
-                    "action": action,
-                    "context": {"actor": {"principal": {"native_account_id": "bot-a"},
-                                          "subject": {"subject_id": subject}}},
-                    "binding": {"capability": action, "provider": GAME.PROVIDER_ID,
-                                "version": provider.version, "generation": provider.generation},
-                    "arguments": arguments, "deadline_at": "2026-09-27T00:00:00+00:00"}
-
-        with tempfile.TemporaryDirectory() as root:
-            provider = GAME.NativeGameProvider(plugin, Path(root), version=PRODUCT_VERSION)
-            self.assertEqual(len(parse_manifest(provider.manifest(), plugin_id=GAME.PLUGIN_ID,
-                                                version=PRODUCT_VERSION).tools), 35)
-            registry = internal_registry(provider)
-            self.addAsyncCleanup(registry.aclose)
-            self.assertEqual(registry.issues, ())
-            self.assertEqual(len(registry.declarations()), 35)
-            manifest = provider.manifest()
-            plugin.native_v2_tictactoe_enabled = False
-            self.assertEqual(provider.manifest(), manifest)
-            self.assertIsNotNone(registry.current_declaration(
-                "native:astrbot_plugin_private_companion.game:game.tictactoe.snapshot"))
-            with self.assertRaisesRegex(GAME.NativeGameError, "game_tictactoe_disabled"):
-                await provider.execute(game_request(provider, GAME.READ, {}, "disabled-read"),
-                                       before_dispatch=lambda: True)
-            plugin.native_v2_tictactoe_enabled = True
-            ttt = await provider.execute(game_request(provider, GAME.CREATE,
-                {"difficulty": "normal"}, "ttt-create"), before_dispatch=lambda: True)
-            gomoku_create = game_request(provider, GAME.GOMOKU_CREATE,
-                {"difficulty": "normal"}, "gomoku-create")
-            gomoku = await provider.execute(gomoku_create, before_dispatch=lambda: True)
-            self.assertEqual(gomoku["result"]["game"]["game_type"], "gomoku")
-            self.assertNotEqual(ttt["result"]["game"]["game_id"],
-                                gomoku["result"]["game"]["game_id"])
-            self.assertEqual((await provider.execute(gomoku_create, before_dispatch=lambda: True))
-                             ["operation_id"], gomoku["operation_id"])
-
-            game_id = gomoku["result"]["game"]["game_id"]
-            moved = await provider.execute(game_request(provider, GAME.GOMOKU_MOVE,
-                {"game_id": game_id, "row": 7, "column": 7}, "gomoku-move"),
-                before_dispatch=lambda: True)
-            self.assertEqual(moved["state"], "succeeded")
-            self.assertEqual(moved["result"]["game"]["state"]["move_count"], 2)
-
-            restarted = GAME.NativeGameProvider(plugin, Path(root), version=PRODUCT_VERSION)
-            same = await restarted.execute(game_request(restarted, GAME.GOMOKU_READ,
-                {}, "gomoku-read"), before_dispatch=lambda: True)
-            self.assertEqual(same["result"]["game"]["state"]["move_count"], 2)
-            other = await restarted.execute(game_request(restarted, GAME.GOMOKU_READ,
-                {}, "other-read", subject="player-b"), before_dispatch=lambda: True)
-            self.assertIsNone(other["result"]["game"])
-            other_move = await restarted.execute(game_request(restarted, GAME.GOMOKU_MOVE,
-                {"game_id": game_id, "row": 8, "column": 8}, "other-move",
-                subject="player-b"), before_dispatch=lambda: True)
-            self.assertEqual(other_move["state"], "failed")
-            wrong_kind = await restarted.execute(game_request(restarted, GAME.MOVE,
-                {"game_id": game_id, "row": 0, "column": 0}, "wrong-kind"),
-                before_dispatch=lambda: True)
-            self.assertEqual(wrong_kind["state"], "failed")
 
 
 if __name__ == "__main__":

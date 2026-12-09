@@ -44,19 +44,6 @@ NATIVE_EXTENSION_FILES = {
                  "astrbot_host/native_extensions/together/web/app.css",
                  "astrbot_host/native_extensions/together/web/default-avatar.svg",
                  "astrbot_host/native_extensions/together/web/lucide.min.js"),
-    "game": ("companion_v2/games/native/provider.py", "companion_v2/games/native/xiangqi.py",
-             "astrbot_host/native_extensions/game/runtime.py",
-             "astrbot_host/native_extensions/game/settings-schema.json",
-             "astrbot_host/native_extensions/game/settings-defaults.json",
-             "astrbot_host/native_extensions/game/web/index.html",
-             "astrbot_host/native_extensions/game/web/app.js",
-             "astrbot_host/native_extensions/game/web/app.css",
-             "astrbot_host/native_extensions/game/web/native.html",
-             "astrbot_host/native_extensions/game/web/native.js",
-             "astrbot_host/native_extensions/game/web/native-gomoku.js",
-             "astrbot_host/native_extensions/game/web/native-gomoku-input.js",
-             "astrbot_host/native_extensions/game/web/native.css",
-             "astrbot_host/native_extensions/game/web/lucide.min.js"),
     "live": ("companion_v2/live/provider.py",
              "astrbot_host/native_extensions/live/runtime.py",
              "astrbot_host/native_extensions/live/soullink_bridge.mjs",
@@ -82,14 +69,6 @@ NATIVE_HASH_GLOBS = {
 NATIVE_HASH_FILES = {
     "screen": ("astrbot_host/native_extensions/screen_provider.py",
                "astrbot_host/native_extensions/screen_source.py"),
-    "game": (
-        "companion_v2/games/native/provider.py", "companion_v2/games/tictactoe.py",
-        "companion_v2/games/gomoku.py", "companion_v2/games/pig_dice.py",
-        "companion_v2/games/blackjack.py", "companion_v2/games/xiangqi.py",
-        "companion_v2/games/pikafish.py", "companion_v2/games/native/xiangqi.py",
-        "companion_v2/games/turtle_soup.py", "companion_v2/games/draw_guess.py",
-        "companion_v2/games/native/context.py",
-    ),
     "live": ("companion_v2/live/provider.py",),
 }
 LEGACY_PROVIDER_IDS = frozenset("astrbot_plugin_" + name + "_companion" for name in
@@ -175,7 +154,7 @@ def native_artifact_hashes(files):
         missing = sorted(set(names).difference(files))
         if missing:
             raise ValueError("native capability source files missing: " + ", ".join(missing))
-        if capability in ("game", "screen"):
+        if capability == "screen":
             result[capability] = digest(b"".join(files[name] for name in names))
         else:
             result[capability] = digest(files[names[0]])

@@ -7,8 +7,17 @@ import json
 from typing import Any
 
 from companion_v2.execution.models import TaskError, encode
-from companion_v2.games.native.context import GAME_LABELS
 from companion_v2.model_gateway.models import ToolSpec
+
+GAME_LABELS = {
+    "tictactoe": "井字棋",
+    "gomoku": "五子棋",
+    "pig_dice": "掷骰竞分",
+    "blackjack": "二十一点",
+    "xiangqi": "中国象棋",
+    "turtle_soup": "海龟汤",
+    "draw_guess": "你画我猜",
+}
 
 
 GAME_OPEN_ACTION = "game.open"
@@ -75,34 +84,7 @@ def _provider_active_game_kinds(provider, context_doc: dict[str, Any]) -> frozen
             return frozenset(kind for kind in active_reader(context_doc) if kind in _KNOWN_GAME_KINDS)
         except Exception:
             return frozenset()
-    if getattr(provider, "closed", False):
-        return frozenset()
-    store = getattr(provider, "store", None)
-    lock = getattr(store, "lock", None)
-    data = getattr(store, "data", None)
-    plugin = getattr(provider, "plugin", None)
-    if store is None or lock is None or not isinstance(data, Mapping):
-        return frozenset()
-    try:
-        from companion_v2.games.native import provider as game_provider
-        scope = game_provider._hash(game_provider._context(context_doc))
-    except Exception:
-        return frozenset()
-    with lock:
-        scopes = data.get("scopes")
-        if not isinstance(scopes, Mapping):
-            return frozenset()
-        rooms = scopes.get(scope, {})
-        if not isinstance(rooms, Mapping):
-            return frozenset()
-        found: set[str] = set()
-        for room in rooms.values():
-            if not isinstance(room, Mapping) or room.get("status") != "active":
-                continue
-            kind = game_provider._record_kind(room)
-            if kind in _KNOWN_GAME_KINDS and getattr(plugin, f"native_v2_{kind}_enabled", False):
-                found.add(kind)
-        return frozenset(found)
+    return frozenset()
 
 
 def _resolve_game_runtime_and_provider(app) -> tuple[Any, Any]:

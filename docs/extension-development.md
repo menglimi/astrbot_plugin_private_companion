@@ -9,9 +9,10 @@
 目前本文覆盖的稳定第三方接口包括：
 
 - 外部记忆 Provider：位于 `extension_api`，版本标识 `memory_provider_api_version == "companion.external-memory.v1"`；
-- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`。
+- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`；
+- 外部游戏扩展（`astrbot_plugin_game_companion`）：由外部插件在 `star.star_cls.extension_api` 暴露，版本标识 `api_version == "companion.external-game.v1"`。
 
-应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Game、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口。
+应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口；共同游玩（Game）已拆分为独立外部插件 `astrbot_plugin_game_companion`。
 
 ## 获取并注册记忆 Provider
 
@@ -95,6 +96,19 @@ async def terminate(self):
   - 跨用户探针统一返回 `not_found`；不返回消息正文或原始记录 JSON。
 
 角色活动与操作权威始终保留在宿主内，第三方扩展不应绕过宿主直接向 `role_life` 写入未经宿主发起的 `RoleActivity` 记录。
+
+## 外部游戏扩展（`companion.external-game.v1`）
+
+共同游玩不再随陪伴插件本体内置。用户需单独安装并启用 `astrbot_plugin_game_companion`；宿主通过 `context.get_all_stars()` 精确匹配 `root_dir_name == "astrbot_plugin_game_companion"` 且 `activated is True` 的唯一实例，不导入其模块代码、不跨重载缓存引用。
+
+- **状态发现**：实现同步、零副作用的 `extension_api.companion_v2_status()`，返回 `schema == "companion.provider-status.v1"`、`plugin_id == "astrbot_plugin_game_companion"`、`enabled: bool`、`runtime_ready: bool | None`，不得触发启动 HTTP 房间服务或返回敏感信息。
+- **移动端委派**（`extension_api.api_version == "companion.external-game.v1"`）：
+  - `mobile_status(*, via_mobile_gateway=False) -> dict`：返回有界游戏目录（仅暴露 `enabled is True` 的条目）。
+  - `async mobile_create_room(user_id, game_type, *, via_mobile_gateway=False) -> dict`：创建或复用该配对用户的 `/room/...` 房间并返回 `url`、`room_id`、`game_type`。
+  - `async mobile_rematch_room(user_id, room_id, *, force=False, via_mobile_gateway=False) -> dict`：仅在 `user_id` 所属房间作用域内重开对局，越权或不存在时抛出 `LookupError`。
+  - `local_base_url() -> str`：房间服务运行中时返回本机回环监听地址（`127.0.0.1` / `localhost` / `::1`），供移动网关复用 `/room/`、`/api/room/`、`/assets/` 反代。
+- **群聊精简工具模式**：`astrbot_host/core_reply_tools.py` 保留 `game_companion_` 前缀的宿主工具，使群聊处于 `lean` 模式时仍可调用外部游戏伴侣的建房、联机与复盘检索工具。
+- **单向角色只读接入**：外部游戏插件应通过 `companion.readonly-context.v1` 的 `get_role_context_snapshot()` 获取有界生活状态与 `role_profile.name`，不要注册 `register_memory_provider` 以免与外部记忆插件竞争唯一槽位。
 
 ## 版本兼容与发布
 
