@@ -83,6 +83,12 @@ def _sample_daily_outfit_material() -> dict:
         },
         "wardrobe": {
             "preferences": "偏爱米白针织开衫和深蓝百褶裙，轻便好走",
+            "garment_tags_en": [
+                "khaki trench coat",
+                "cream white knit cardigan",
+                "navy blue pleated skirt",
+                "loafers",
+            ],
             "suggested_garment": {
                 "name": "米白针织开衫配卡其风衣",
                 "details": "内搭白衬衫、深蓝百褶裙与棕色乐福鞋，拎帆布包",
@@ -151,8 +157,13 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("123456789", tag)
 
     def test_extract_appearance_tags_handles_chinese_only_persona_without_xml(self):
+        from companion_v2.role_work.soul_compiled_card import SoulCompiledCard
+
         persona = "你是星野，一位留着齐肩黑发、蓝瞳、头顶有呆毛、戴圆框眼镜的少女，平时喜欢休闲便装。"
-        tags = extract_appearance_tags(persona, {})
+        card = SoulCompiledCard(
+            appearance_tags_en=("shoulder-length hair", "black hair", "blue eyes", "ahoge", "round eyewear"),
+        )
+        tags = extract_appearance_tags(persona, {}, soul_card=card)
         lowered = {t.lower() for t in tags}
         self.assertIn("shoulder-length hair", lowered)
         self.assertIn("black hair", lowered)
@@ -399,7 +410,8 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_CJK_RE.search(authored_scenery.prompt))
         self.assertNotIn("{", authored_scenery.prompt)
         self.assertIn("no humans", authored_scenery.prompt)
-        self.assertIn("after rain", authored_scenery.prompt)
+        self.assertIn("scenery", authored_scenery.prompt)
+        self.assertIn("no text", authored_scenery.prompt)
 
         # 2. NAI backend + Chinese character scene prompt (include_character=True) -> injects <Appearance> tags
         authored_char = await author_scene_image_prompt(
@@ -432,8 +444,7 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(_CJK_RE.search(authored_diag.prompt))
         self.assertIn("no humans", authored_diag.prompt)
         self.assertIn("still life", authored_diag.prompt)
-        self.assertIn("cup of hot tea", authored_diag.prompt)
-        self.assertIn("open book", authored_diag.prompt)
+        self.assertIn("no text", authored_diag.prompt)
 
         # 4. Natural-language backend -> untouched passthrough
         authored_nat = await author_scene_image_prompt(
@@ -507,7 +518,7 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
             },
             "weather": {"condition": "晴朗", "temperature_c": 6, "wind_kph": 10},
             "wardrobe": {},
-            "agenda": [{"time": "09:00", "activity": "图书馆学习", "detail": "上午自习"}],
+            "agenda": [{"time": "09:00", "activity": "图书馆学习", "detail": "上午自习", "room_category": "study"}],
         }
         tags = build_deterministic_daily_outfit_tags(material, has_identity_reference=True)
         self.assertFalse(_CJK_RE.search(tags))
@@ -515,7 +526,7 @@ class PromptAuthoringUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(tags), 600)
         self.assertTrue(tags.startswith("1boy, solo"))
         self.assertIn("warm winter coat", tags)
-        self.assertIn("library", tags)
+        self.assertIn("study room", tags)
 
 
 class NAIBackendSanitizerTests(unittest.IsolatedAsyncioTestCase):

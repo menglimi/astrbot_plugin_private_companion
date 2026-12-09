@@ -2921,7 +2921,14 @@ class ProactiveContacts:
                         if (poke is None and body is not None and not job.administrator_test
                                 and is_unanswered_afterglow(source_origin)
                                 and self._poke_available(job.context, preferences, now_at)):
-                            profile = analyze_persona_proactive_profile(job.role_instruction)
+                            soul_card = getattr(job, "soul_card", None)
+                            if soul_card is None and job.role_instruction:
+                                from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
+                                soul_card = SoulCardCache(self.runtime).get(
+                                    persona_fingerprint(job.role_instruction),
+                                    owner_key=job.context.role_binding.role.subject_id,
+                                )
+                            profile = analyze_persona_proactive_profile(job.role_instruction, soul_card=soul_card)
                             if should_decoupled_pre_poke(profile, contact_seed=contact_id, afterglow=True):
                                 poke = PokePlan(1)
                         payload_hash = self._seal_parts(document, body, segments, generated=generated, reaction=reaction)
