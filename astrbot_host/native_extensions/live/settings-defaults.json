@@ -21,7 +21,7 @@
   "soullink_node_path": "",
   "soullink_vts_mapping": "{}",
   "bilibili_enabled": false,
-  "bilibili_ai_memory_integration_enabled": true,
+  "bilibili_ai_memory_integration_enabled": false,
   "bilibili_ai_memory_event_types": [
     "danmaku",
     "gift",
