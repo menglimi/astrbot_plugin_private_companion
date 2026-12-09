@@ -146,7 +146,9 @@ from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decis
 from .astrbot_host.group_debounce import (
     GroupDebounce,
     GroupHighIntensityQueueConfig,
+    apply_group_debounced_merge,
     attach_group_burst_context,
+    group_bare_image_attachments,
     group_debounce_text,
     replace_group_plain_text,
 )
@@ -2442,23 +2444,59 @@ class PrivateCompanionV2StagingPlugin(Star):
                             high_intensity = replace_dataclass(high_intensity, merge_scope="speaker")
                         else:
                             account_id = group_route.account_id
-                    group_input = group_debounce_text(event, account_id=account_id) if group_sender else None
+                    group_route_account_id = group_route.account_id if group_route is not None else None
+                    bare_image_wait_enabled = False
+                    if resolved_group_policy.settings is not None:
+                        bare_plan = group_debounce_manager.plan_situational_wait(
+                            resolved_group_policy.settings,
+                            is_bare_image_without_text=True,
+                        )
+                        bare_image_wait_enabled = (
+                            bare_plan.reason == "bare_image_wait_caption" and bare_plan.wait_seconds > 0
+                        )
+                    mention_account_id = account_id
+                    if (
+                        mention_account_id is None
+                        and bare_image_wait_enabled
+                        and group_sender
+                        and group_route_account_id is not None
+                        and group_debounce_manager.has_pending_bare_image(
+                            group_target, group_sender, high_intensity=high_intensity
+                        )
+                    ):
+                        mention_account_id = group_route_account_id
+                    group_input = group_debounce_text(event, account_id=mention_account_id) if group_sender else None
+                    group_bare_image_input = None
+                    if group_input is None and bare_image_wait_enabled and group_sender:
+                        group_bare_image_input = group_bare_image_attachments(
+                            event,
+                            account_id=mention_account_id or group_route_account_id,
+                        )
+                    group_eligible = (group_input is not None) or (group_bare_image_input is not None)
                     group_debounce_manager.observe(
                         group_target,
                         group_sender,
-                        eligible=group_input is not None,
+                        eligible=group_eligible,
                         event_id=event_ref,
                         policy=resolved_group_policy.policy,
                         high_intensity=high_intensity,
                     )
-                    if group_input is not None:
-                        group_text, group_addressed = group_input
+                    if group_input is not None or group_bare_image_input is not None:
+                        if group_input is not None:
+                            group_text, group_addressed = group_input
+                            group_attachments = ()
+                            is_bare_image_turn = False
+                        else:
+                            group_attachments, group_addressed = group_bare_image_input
+                            group_text = ""
+                            is_bare_image_turn = True
                         priority = int(group_addressed)
-                        if group_addressed and account_id is not None:
+                        urgency_account_id = mention_account_id or group_route_account_id
+                        if group_addressed and urgency_account_id is not None and group_text:
                             from .astrbot_host.group_admission import group_trigger_facts
                             from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
                             from companion_v2.role_work.life.rest_gate import group_sleep_wake_urgency
-                            if group_trigger_facts(event, account_id)["mentioned"]:
+                            if group_trigger_facts(event, urgency_account_id)["mentioned"]:
                                 urgency, _reason = group_sleep_wake_urgency(
                                     group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
                                 )
@@ -2473,6 +2511,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             priority=priority,
                             policy=resolved_group_policy.policy,
                             high_intensity=high_intensity,
+                            attachments=group_attachments,
+                            is_bare_image=is_bare_image_turn,
+                            settings=resolved_group_policy.settings,
                         )
             if group_pending is not None:
                 try:
@@ -2492,8 +2533,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     suppress_default_reply(event)
                     return
                 if group_debounced_entries:
+                    merge_account_id = (
+                        mention_account_id
+                        or (group_route.account_id if group_route is not None else None)
+                    )
                     partition = group_debounce_manager.partition_entries_by_owner(
-                        group_debounced_entries, event, preserve_native_address=group_addressed,
+                        group_debounced_entries,
+                        event,
+                        preserve_native_address=group_addressed,
+                        account_id=merge_account_id,
                     )
                     group_owner_entries = partition.owner_entries
                     group_burst_context = partition.peer_context_records
@@ -2502,7 +2550,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         logger.info("[CompanionV2] 群聊集中回复候选 event_ref=%s count=%d addressed=%s",
                                     event_ref, len(group_debounced_entries), group_addressed)
                     if len(group_owner_entries) > 1:
-                        if not replace_group_plain_text(event, partition.owner_text):
+                        if not apply_group_debounced_merge(event, partition, account_id=merge_account_id):
                             suppress_default_reply(event)
                             logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
                             return
@@ -2519,7 +2567,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         and (message_id := str(getattr(getattr(item[0], "message_obj", None),
                                                      "message_id", "") or "")))
                 if group_owner_entries is not None and len(group_owner_entries) > 1:
-                    candidate_kwargs["latest_native_text"] = group_owner_entries[-1][1]
+                    latest_text = next(
+                        (item[1] for item in reversed(group_owner_entries) if str(item[1] or "").strip()),
+                        "",
+                    )
+                    if latest_text:
+                        candidate_kwargs["latest_native_text"] = latest_text
                 candidate = await self.staging.group_reply_candidate(event, **candidate_kwargs)
                 if candidate.failure is not None:
                     if (candidate.failure.code in GROUP_INPUT_PASSTHROUGH_FAILURES

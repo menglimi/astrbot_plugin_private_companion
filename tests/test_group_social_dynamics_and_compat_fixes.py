@@ -560,5 +560,196 @@ class TestFourCommunityFixes(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("DEBUG" in line and "no_dispatch_observer" in line for line in second_logs.output))
 
 
+class TestGroupBareImageDebounceMerge(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _make_bare_image_event(sender="4427", message_id="img-1", *, sub_type="0", temp_path=None):
+        img = NS(type="Image", file=temp_path or "file:///tmp/palette.png", url="https://example.invalid/p.png", subType=sub_type)
+        raw_seg = {"type": "image", "data": {"file": "palette.png", "sub_type": sub_type}}
+        msg = NS(
+            type=NS(value="GroupMessage"),
+            message=[img],
+            message_id=message_id,
+            sender=NS(user_id=sender, nickname="Tester"),
+            message_str="",
+            raw_message={"message": [raw_seg]},
+        )
+        tracked = {temp_path} if temp_path else set()
+        return NS(
+            message_obj=msg,
+            message_str="",
+            created_at=1_700_000_000,
+            is_at_or_wake_command=False,
+            _temporary_local_files=tracked,
+            track_temporary_local_file=lambda p: tracked.add(p),
+            untrack_temporary_local_file=lambda p: tracked.discard(p),
+        )
+
+    @staticmethod
+    def _make_mention_text_event(text, *, sender="4427", bot_id="1973", message_id="txt-2"):
+        at_part = NS(type="At", qq=bot_id)
+        plain_part = NS(type="Plain", text=text)
+        msg = NS(
+            type=NS(value="GroupMessage"),
+            message=[at_part, plain_part],
+            message_id=message_id,
+            sender=NS(user_id=sender, nickname="Tester"),
+            message_str=text,
+            raw_message={
+                "message": [
+                    {"type": "at", "data": {"qq": bot_id}},
+                    {"type": "text", "data": {"text": text}},
+                ]
+            },
+        )
+        tracked: set[str] = set()
+        return NS(
+            message_obj=msg,
+            message_str=text,
+            created_at=1_700_000_001,
+            is_at_or_wake_command=True,
+            _temporary_local_files=tracked,
+            track_temporary_local_file=lambda p: tracked.add(p),
+            untrack_temporary_local_file=lambda p: tracked.discard(p),
+        )
+
+    async def test_bare_image_plus_1_3s_mention_caption_coalesces_under_smart_natural(self):
+        import asyncio as _asyncio
+        from astrbot_host.group_admission import group_trigger_facts
+        from astrbot_host.group_debounce import (
+            apply_group_debounced_merge,
+            group_bare_image_attachments,
+            group_debounce_text,
+        )
+
+        now = [0.0]
+        smart = GroupDebounceSettings.from_preset("smart_natural")
+        manager = GroupDebounce(clock=lambda: now[0])
+        resolved = manager.resolve_target_policy("group-0619", smart)
+        self.assertTrue(resolved.enabled)
+        self.assertEqual(resolved.preset, "smart_natural")
+
+        # 1. t=0.0s: bare image arrives (no text) -> enters 4s debounce wait
+        img_event = self._make_bare_image_event(temp_path="/tmp/s2_palette_test.png")
+        self.assertIsNone(group_debounce_text(img_event, account_id="1973"))
+        bare_input = group_bare_image_attachments(img_event, account_id="1973")
+        self.assertIsNotNone(bare_input)
+        bare_attachments, bare_addressed = bare_input
+        self.assertEqual(len(bare_attachments), 1)
+        self.assertFalse(bare_addressed)
+
+        manager.observe(
+            "group-0619", "4427", eligible=True, event_id="ev-img",
+            policy=resolved.policy, high_intensity=resolved.high_intensity,
+        )
+        img_res = manager.reserve_group(
+            "group-0619", "4427", img_event, "",
+            event_id="ev-img", priority=0, policy=resolved.policy,
+            high_intensity=resolved.high_intensity,
+            attachments=bare_attachments, is_bare_image=True, settings=resolved.settings,
+        )
+        self.assertIsNotNone(img_res)
+        self.assertAlmostEqual(img_res.pending.settle_override_seconds, 4.0)
+        self.assertTrue(manager.has_pending_bare_image("group-0619", "4427"))
+
+        # 2. t=0.5s: another member chats -> must NOT flush or hijack 4427's bare image!
+        now[0] = 0.5
+        other_ev = NS(
+            message_obj=NS(
+                type=NS(value="GroupMessage"),
+                message=[NS(type="Plain", text="路过打个招呼")],
+                message_id="other-1",
+                sender=NS(user_id="9999", nickname="Peer"),
+                message_str="路过打个招呼",
+            ),
+            message_str="路过打个招呼",
+            created_at=1_700_000_000,
+        )
+        manager.observe(
+            "group-0619", "9999", eligible=True, event_id="ev-other",
+            policy=resolved.policy, high_intensity=resolved.high_intensity,
+        )
+        other_res = manager.reserve_group(
+            "group-0619", "9999", other_ev, "路过打个招呼",
+            event_id="ev-other", priority=0, policy=resolved.policy,
+            high_intensity=resolved.high_intensity, settings=resolved.settings,
+        )
+        self.assertIsNotNone(other_res)
+        self.assertTrue(manager.has_pending_bare_image("group-0619", "4427"))
+        self.assertFalse(img_res.pending.force_ready)
+
+        # 3. t=1.3s: same speaker sends @bot follow-up caption -> merges into same bucket!
+        now[0] = 1.3
+        txt_event = self._make_mention_text_event(" 这张图里的配色你觉得怎么样？")
+        txt_input = group_debounce_text(txt_event, account_id="1973")
+        self.assertEqual(txt_input, (" 这张图里的配色你觉得怎么样？", True))
+        manager.observe(
+            "group-0619", "4427", eligible=True, event_id="ev-txt",
+            policy=resolved.policy, high_intensity=resolved.high_intensity,
+        )
+        txt_res = manager.reserve_group(
+            "group-0619", "4427", txt_event, txt_input[0],
+            event_id="ev-txt", priority=1, policy=resolved.policy,
+            high_intensity=resolved.high_intensity, settings=resolved.settings,
+        )
+        self.assertIsNotNone(txt_res)
+        self.assertIs(txt_res.pending, img_res.pending)
+        self.assertLessEqual(txt_res.pending.settle_override_seconds, 1.8)
+        self.assertEqual(await manager.wait_for_quiet(img_res, img_event), "superseded")
+
+        # 4. t=3.2s (1.3s + 1.8s fast mention cap): ready -> finish and merge!
+        now[0] = 3.2
+        self.assertEqual(await manager.wait_for_quiet(txt_res, txt_event), "ready")
+        entries = await manager.finish(txt_res, txt_event)
+        self.assertEqual(len(entries), 2)
+        partition = manager.partition_entries_by_owner(
+            entries, txt_event, preserve_native_address=True, account_id="1973",
+        )
+        self.assertEqual(len(partition.owner_entries), 2)
+        self.assertEqual(partition.peer_context_records, ())
+        self.assertEqual(partition.owner_text, "这张图里的配色你觉得怎么样？")
+        self.assertTrue(apply_group_debounced_merge(txt_event, partition, account_id="1973"))
+
+        # Verify winning event carries At + Plain + carried Image + raw image + transferred temp file!
+        part_kinds = [getattr(p, "type", None) for p in txt_event.message_obj.message]
+        self.assertEqual(part_kinds, ["At", "Plain", "Image"])
+        self.assertEqual(txt_event.message_str, "这张图里的配色你觉得怎么样？")
+        self.assertIn("/tmp/s2_palette_test.png", txt_event._temporary_local_files)
+        self.assertNotIn("/tmp/s2_palette_test.png", img_event._temporary_local_files)
+        facts = group_trigger_facts(txt_event, "1973")
+        self.assertTrue(facts["mentioned"])
+        self.assertTrue(facts["has_image"])
+        await manager.close()
+
+    async def test_bare_image_timeout_without_caption_and_sticker_exclusion(self):
+        from astrbot_host.group_debounce import group_bare_image_attachments
+
+        # Pure QQ sticker (sub_type="1") must NOT enter bare-image wait
+        sticker_ev = self._make_bare_image_event(sub_type="1", message_id="stk-1")
+        self.assertIsNone(group_bare_image_attachments(sticker_ev, account_id="1973"))
+
+        # Bare image with no follow-up text settles cleanly after 4.0s without crashing
+        now = [0.0]
+        smart = GroupDebounceSettings.from_preset("smart_natural")
+        manager = GroupDebounce(clock=lambda: now[0])
+        resolved = manager.resolve_target_policy("group-0619", smart)
+        img_event = self._make_bare_image_event(message_id="img-alone")
+        bare_attachments, _ = group_bare_image_attachments(img_event, account_id="1973")
+        res = manager.reserve_group(
+            "group-0619", "4427", img_event, "",
+            event_id="ev-alone", priority=0, policy=resolved.policy,
+            high_intensity=resolved.high_intensity,
+            attachments=bare_attachments, is_bare_image=True, settings=resolved.settings,
+        )
+        self.assertIsNotNone(res)
+        now[0] = 4.1
+        self.assertEqual(await manager.wait_for_quiet(res, img_event), "ready")
+        entries = await manager.finish(res, img_event)
+        self.assertEqual(len(entries), 1)
+        partition = manager.partition_entries_by_owner(entries, img_event, preserve_native_address=False, account_id="1973")
+        self.assertEqual(len(partition.owner_entries), 1)
+        self.assertEqual(partition.owner_text, "")
+        await manager.close()
+
+
 if __name__ == "__main__":
     unittest.main()

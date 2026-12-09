@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from html import escape
 import logging
 from math import isfinite
+from types import SimpleNamespace
 from typing import Any
 
 from companion_v2.adapters.astrbot.group_mentions import bot_mention_ids, official_mention_targets
@@ -22,6 +23,7 @@ from companion_v2.conversation.group_debounce_settings import (
 )
 from companion_v2.conversation.group_questions import question_signal
 from companion_v2.conversation.group_timing import clean_group_text
+from companion_v2.conversation.media.models import MAX_INPUT_IMAGES
 from companion_v2.conversation.private_debounce import MAX_MERGED_CHARS, Policy, merge_texts
 
 from .private_debounce import PrivateDebounce, Reservation
@@ -304,6 +306,111 @@ def group_debounce_text(event, *, account_id=None):
     return (text, addressed) if text.strip() and len(text) <= MAX_MERGED_CHARS else None
 
 
+def _part_kind(part: Any) -> str:
+    raw = getattr(part, "type", None)
+    kind = getattr(raw, "value", raw)
+    return str(kind) if kind is not None else ""
+
+
+def _is_sticker_raw_segment(seg: Mapping[str, Any]) -> bool:
+    data = seg.get("data")
+    if not isinstance(data, Mapping):
+        return False
+    sub = data.get("sub_type", data.get("subType"))
+    return str(sub if sub is not None else "").strip() == "1"
+
+
+def _is_sticker_image_part(part: Any) -> bool:
+    sub = getattr(part, "subType", getattr(part, "sub_type", None))
+    if str(sub if sub is not None else "").strip() == "1":
+        return True
+    return False
+
+
+def group_bare_image_attachments(event, *, account_id=None):
+    """Identify a group bare-image message (images with no text, excluding stickers)."""
+    message = getattr(event, "message_obj", None)
+    kind = getattr(getattr(message, "type", None), "value", getattr(message, "type", None))
+    if kind != "GroupMessage":
+        return None
+    addressed = getattr(event, "is_at_or_wake_command", False) is True
+    if addressed and account_id is None:
+        return None
+    bot_ids = bot_mention_ids(event, account_id) if account_id is not None else ()
+    raw = getattr(message, "raw_message", None)
+    original = raw.get("message") if isinstance(raw, Mapping) else None
+    if isinstance(original, list):
+        raw_image_count = 0
+        for seg in original:
+            if not isinstance(seg, Mapping):
+                return None
+            seg_type = seg.get("type")
+            if seg_type == "image":
+                if _is_sticker_raw_segment(seg):
+                    return None
+                raw_image_count += 1
+                continue
+            if seg_type == "text":
+                data = seg.get("data")
+                raw_text = data.get("text") if isinstance(data, Mapping) else ""
+                if isinstance(raw_text, str) and raw_text.strip():
+                    return None
+                continue
+            if seg_type == "at":
+                data = seg.get("data")
+                if not isinstance(data, Mapping) or str(data.get("qq", "")).strip() not in bot_ids:
+                    return None
+                addressed = True
+                continue
+            return None
+        if raw_image_count <= 0:
+            return None
+    try:
+        parts = tuple(message.message)
+    except (AttributeError, TypeError):
+        return None
+    if not parts:
+        return None
+    if account_id is not None:
+        official_targets = official_mention_targets(event)
+        if any(target not in bot_ids for target in official_targets):
+            return None
+        addressed = addressed or bool(official_targets)
+    images = []
+    for part in parts:
+        pk = _part_kind(part)
+        if pk == "Image":
+            if _is_sticker_image_part(part):
+                return None
+            images.append(part)
+            continue
+        if pk == "At" and str(getattr(part, "qq", "")).strip() in bot_ids:
+            addressed = True
+            continue
+        if pk == "Plain":
+            value = getattr(part, "text", None)
+            if isinstance(value, str) and not value.strip():
+                continue
+            return None
+        return None
+    if not images or len(images) > MAX_INPUT_IMAGES:
+        return None
+    return (tuple(images), addressed)
+
+
+def _extract_raw_image_segments(event: Any) -> tuple[dict[str, Any], ...]:
+    message = getattr(event, "message_obj", None)
+    raw = getattr(message, "raw_message", None)
+    original = raw.get("message") if isinstance(raw, Mapping) else None
+    if not isinstance(original, list):
+        return ()
+    return tuple(
+        dict(seg)
+        for seg in original
+        if isinstance(seg, Mapping) and seg.get("type") == "image" and not _is_sticker_raw_segment(seg)
+    )
+
+
 def replace_group_plain_text(event, text):
     """Keep the latest native identity while presenting one complete text turn."""
     if group_plain_text(event) is None:
@@ -314,6 +421,88 @@ def replace_group_plain_text(event, text):
         event.message_obj.message = [part]
         event.message_obj.message_str = text
         event.message_str = text
+    except (AttributeError, TypeError):
+        return False
+    return True
+
+
+def apply_group_debounced_merge(event, partition: GroupBurstPartition, *, account_id=None) -> bool:
+    """Merge same-speaker debounced text and bare-image attachments onto the winning event."""
+    message_obj = getattr(event, "message_obj", None)
+    if message_obj is None:
+        return False
+    carried_images: list[Any] = []
+    carried_raw_images: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+    try:
+        current_parts = list(message_obj.message)
+    except (AttributeError, TypeError):
+        return False
+    existing_image_count = sum(1 for part in current_parts if _part_kind(part) == "Image")
+    for part in current_parts:
+        if _part_kind(part) == "Image":
+            seen_ids.add(id(part))
+    for entry in partition.owner_entries:
+        prior_event = entry[0]
+        if prior_event is event:
+            continue
+        prior_msg = getattr(prior_event, "message_obj", None)
+        prior_parts = getattr(prior_msg, "message", None)
+        if not prior_parts:
+            continue
+        prior_images = [
+            part for part in prior_parts
+            if _part_kind(part) == "Image" and not _is_sticker_image_part(part) and id(part) not in seen_ids
+        ]
+        if prior_images:
+            remaining_slots = max(0, MAX_INPUT_IMAGES - existing_image_count - len(carried_images))
+            if remaining_slots <= 0:
+                continue
+            selected = prior_images[:remaining_slots]
+            PrivateDebounce._transfer_attachment_files(selected, prior_event, event)
+            for img in selected:
+                seen_ids.add(id(img))
+                carried_images.append(img)
+            raw_segs = _extract_raw_image_segments(prior_event)
+            if raw_segs:
+                carried_raw_images.extend(raw_segs[:len(selected)])
+    merged_text = partition.owner_text
+    has_at = any(_part_kind(part) == "At" for part in current_parts)
+    if not carried_images and not has_at:
+        return replace_group_plain_text(event, merged_text)
+    try:
+        output: list[Any] = []
+        plain_written = False
+        for part in current_parts:
+            pk = _part_kind(part)
+            if pk == "Plain":
+                if merged_text.strip() and not plain_written:
+                    part.text = merged_text
+                    output.append(part)
+                    plain_written = True
+            else:
+                output.append(part)
+        if merged_text.strip() and not plain_written:
+            try:
+                from astrbot.core.message.components import Plain
+                plain_part: Any = Plain(text=merged_text)
+            except Exception:
+                plain_part = SimpleNamespace(type="Plain", text=merged_text)
+            insert_at = 0
+            while insert_at < len(output) and _part_kind(output[insert_at]) == "At":
+                insert_at += 1
+            output.insert(insert_at, plain_part)
+        output.extend(carried_images)
+        message_obj.message = output
+        message_obj.message_str = merged_text
+        event.message_str = merged_text
+        if carried_raw_images:
+            raw = getattr(message_obj, "raw_message", None)
+            if isinstance(raw, Mapping) and isinstance(raw.get("message"), list):
+                message_obj.raw_message = {
+                    **raw,
+                    "message": [*raw["message"], *carried_raw_images],
+                }
     except (AttributeError, TypeError):
         return False
     return True
@@ -597,6 +786,24 @@ class GroupDebounce(PrivateDebounce):
         self._observed_for_reserve[pair] = now
         self._evict_lru(self._observed_for_reserve, MAX_OBSERVED_RESERVE_KEYS)
 
+    def _is_bare_image_bucket(self, key: str) -> bool:
+        pending = self._pending.get(key)
+        if pending is None or pending.state != "active" or not pending.attachments:
+            return False
+        return all(not str(item[1] or "").strip() for item in pending.entries)
+
+    def has_pending_bare_image(
+        self,
+        target_id: str,
+        sender_id: str,
+        *,
+        high_intensity: GroupHighIntensityQueueConfig | None = None,
+    ) -> bool:
+        """Whether ``sender_id`` in ``target_id`` currently has a waiting bare-image bucket."""
+        if not target_id or not sender_id:
+            return False
+        return self._is_bare_image_bucket(self._group_key(target_id, sender_id))
+
     def observe(
         self,
         target_id,
@@ -629,12 +836,17 @@ class GroupDebounce(PrivateDebounce):
             burst_active = self.is_high_intensity(target_id, high_intensity=hi)
             if hi.merge_scope == "group":
                 # Start with one short group window and extend it as activity rises.
-                previous = self._active_senders.pop(target_id, None)
+                previous = self._active_senders.get(target_id)
                 if previous:
-                    self.flush(self._group_key(target_id, previous))
+                    prev_key = self._group_key(target_id, previous)
+                    if not self._is_bare_image_bucket(prev_key):
+                        self._active_senders.pop(target_id, None)
+                        self.flush(prev_key)
                 if not eligible:
                     if obs_token:
                         self._observed_for_reserve.pop((target_id, obs_token), None)
+                    if sender_id and self._is_bare_image_bucket(self._group_key(target_id, sender_id)):
+                        self.flush(self._group_key(target_id, sender_id))
                     self.flush(self._burst_group_key(target_id))
                 elif sender_id and obs_token:
                     self._remember_observed(target_id, obs_token, now)
@@ -647,13 +859,19 @@ class GroupDebounce(PrivateDebounce):
                 self._remember_observed(target_id, obs_token, now)
             elif obs_token:
                 self._observed_for_reserve.pop((target_id, obs_token), None)
+        if target_id and sender_id and not eligible:
+            sender_key = self._group_key(target_id, sender_id)
+            if self._is_bare_image_bucket(sender_key):
+                self.flush(sender_key)
         previous = self._active_senders.get(target_id)
         if burst_active and eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
             return
         if previous and (previous != sender_id or not eligible):
-            self.flush(self._group_key(target_id, previous))
-            self._active_senders.pop(target_id, None)
+            prev_key = self._group_key(target_id, previous)
+            if not (previous != sender_id and self._is_bare_image_bucket(prev_key)):
+                self.flush(prev_key)
+                self._active_senders.pop(target_id, None)
         if eligible and sender_id:
             self._touch_active_sender(target_id, sender_id)
 
@@ -669,6 +887,9 @@ class GroupDebounce(PrivateDebounce):
         priority: int = 0,
         policy: Policy | None = None,
         high_intensity: GroupHighIntensityQueueConfig | None = None,
+        attachments=(),
+        is_bare_image: bool = False,
+        settings: GroupDebounceSettings | None = None,
     ):
         if not target_id or not sender_id:
             return None
@@ -704,8 +925,15 @@ class GroupDebounce(PrivateDebounce):
             if obs_token:
                 self._observed_for_reserve.pop((target_id, obs_token), None)
         burst_active = self.is_high_intensity(target_id, high_intensity=hi)
-        use_group_burst_queue = hi.enabled and hi.merge_scope == "group"
-        key = self._burst_group_key(target_id) if use_group_burst_queue else self._group_key(target_id, sender_id)
+        speaker_key = self._group_key(target_id, sender_id)
+        joining_bare_image = self._is_bare_image_bucket(speaker_key)
+        use_group_burst_queue = (
+            hi.enabled
+            and hi.merge_scope == "group"
+            and not is_bare_image
+            and not joining_bare_image
+        )
+        key = self._burst_group_key(target_id) if use_group_burst_queue else speaker_key
         max_inputs = hi.burst_max_messages if burst_active else MAX_GROUP_INPUTS
         # Self-healing guard: if no live pending entry remains, clear stale saturation
         # without clearing _active_senders that observe() just armed for this event.
@@ -723,8 +951,37 @@ class GroupDebounce(PrivateDebounce):
             self._saturated.add(key)
             self.flush(key)
             return None
-        if burst_active:
+        if burst_active and not is_bare_image and not joining_bare_image:
             effective_policy = hi.burst_policy()
+        settle_override: float | None = None
+        if is_bare_image:
+            if settings is not None:
+                wait_plan = self.plan_situational_wait(
+                    settings,
+                    is_active_group=burst_active,
+                    is_bare_image_without_text=True,
+                    is_mentioned=bool(priority > 0),
+                )
+                if wait_plan.wait_seconds > 0:
+                    settle_override = wait_plan.wait_seconds
+        elif pending is not None and pending.state == "active":
+            if settings is not None and settings.preset == "smart_natural":
+                elapsed = max(0.0, now - pending.created)
+                owner_sender = event_sender_id(pending.owner)
+                same_sender_fu = bool(owner_sender and owner_sender == sender_id)
+                wait_plan = self.plan_situational_wait(
+                    settings,
+                    is_active_group=burst_active,
+                    is_followup=True,
+                    is_same_speaker_followup=same_sender_fu,
+                    is_speaker_change_followup=not same_sender_fu,
+                    is_mentioned=bool(priority > 0),
+                    elapsed_seconds=elapsed,
+                )
+                if wait_plan.wait_seconds > 0:
+                    settle_override = wait_plan.wait_seconds
+            elif pending.settle_override_seconds is not None:
+                pending.settle_override_seconds = None
         incoming_priority = (0, 0)
         if use_group_burst_queue:
             incoming_priority = self._burst_entry_priority(text, priority=priority)
@@ -758,7 +1015,15 @@ class GroupDebounce(PrivateDebounce):
                     pending.policy = effective_policy
                     pending.wake.set()
                     return Reservation(pending, peer_ticket)
-        reservation = self.reserve(key, event, text, received_at=now, policy_override=effective_policy)
+        reservation = self.reserve(
+            key,
+            event,
+            text,
+            received_at=now,
+            policy_override=effective_policy,
+            attachments=attachments,
+            settle_override_seconds=settle_override,
+        )
         if reservation is None:
             self._release_key_if_inactive(key)
             return None
@@ -768,7 +1033,14 @@ class GroupDebounce(PrivateDebounce):
             self._burst_owner_priority[key] = incoming_priority
         return reservation
 
-    def partition_entries_by_owner(self, entries, owner_event, *, preserve_native_address=False) -> GroupBurstPartition:
+    def partition_entries_by_owner(
+        self,
+        entries,
+        owner_event,
+        *,
+        preserve_native_address=False,
+        account_id=None,
+    ) -> GroupBurstPartition:
         """Split entries strictly by speaker so non-owners never overwrite owner text/authority."""
         items = tuple(entries or ())
         owner_sender = event_sender_id(owner_event)
@@ -778,9 +1050,13 @@ class GroupDebounce(PrivateDebounce):
         for entry in items:
             entry_event, entry_text = entry[0], entry[1]
             entry_sender = event_sender_id(entry_event)
-            if entry_event is owner_event or (
-                not preserve_native_address and owner_sender and entry_sender == owner_sender
-            ):
+            same_speaker = bool(owner_sender and entry_sender == owner_sender)
+            is_same_speaker_bare_image = (
+                same_speaker
+                and not str(entry_text or "").strip()
+                and group_bare_image_attachments(entry_event, account_id=account_id) is not None
+            )
+            if entry_event is owner_event or (same_speaker and (not preserve_native_address or is_same_speaker_bare_image)):
                 owner_entries.append(entry)
             else:
                 peer_entries.append(entry)
