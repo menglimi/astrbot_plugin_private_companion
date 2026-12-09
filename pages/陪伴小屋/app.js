@@ -1609,6 +1609,48 @@ function insertRoleContext(host,markup){
   if(heading)heading.insertAdjacentHTML('afterend',markup);
   else host.insertAdjacentHTML('afterbegin',markup);
 }
+function collectDirtyNavSections(){
+  const sections=new Set();
+  try{
+    if(typeof allFeatureDirtyCount==='function'&&allFeatureDirtyCount()>0)sections.add('all');
+  }catch{}
+  try{
+    const activeSection=window.CompanionShell?.section||'';
+    const wbDirty=window.CompanionWorkbench?.dirtyEditors?.()||[];
+    const guardDirty=window.CompanionPageGuards?.dirty?.()||[];
+    if((wbDirty.length||guardDirty.length)&&activeSection)sections.add(activeSection);
+  }catch{}
+  return sections;
+}
+function syncRailTierFiltering(){
+  const tiers=window.CompanionConfigTiers;
+  const nav=$('#shellNav');
+  if(!tiers||!nav)return {hiddenCount:0,totalCount:0};
+  return tiers.applyRailFiltering(nav,{
+    activeSection:window.CompanionShell?.section||'',
+    dirtySections:collectDirtyNavSections(),
+  });
+}
+function pruneStrayConfigTierShells(host){
+  if(!host||typeof host.querySelectorAll!=='function')return;
+  const appearanceRoot=host.querySelector('#appearanceWorkspace');
+  for(const node of host.querySelectorAll('[data-cfg-tier-shell]')){
+    if(!appearanceRoot||!appearanceRoot.contains(node))node.remove();
+  }
+}
+function updateConfigTierShell(){
+  syncRailTierFiltering();
+  const host=$('#shellPanel');
+  pruneStrayConfigTierShells(host);
+  const section=window.CompanionShell?.section||null;
+  if(section==='all'&&document.querySelector('#allFeatureResultsHost')){
+    filterAllFeatures(allFeaturesState.query||'');
+  }
+}
+window.addEventListener('companion:config-tier-changed',updateConfigTierShell);
+window.addEventListener('companion:workbench-state',()=>{
+  if(window.CompanionConfigTiers)updateConfigTierShell();
+});
 function updateRoleContext(){
   const host=$('#shellPanel');
   const node=host?.querySelector('.role-context');
@@ -1650,6 +1692,7 @@ function paintPanel(){
   /* 面板里可能有需要挂载的工作区（记忆、模型、语义等）。
      这一步必须在 innerHTML 之后，否则容器还不存在。 */
   mountPanelWorkspaces();
+  pruneStrayConfigTierShells(host);
   icons();
 }
 
@@ -1938,6 +1981,7 @@ function renderShellNavigation(){
       if(active){activeNavLink=link;link.setAttribute('aria-current','page');}
       else link.removeAttribute('aria-current');
     });
+    syncRailTierFiltering();
     window.CompanionPageMotion?.syncNavigation(nav);
     /* 手机端导航是一条横向滚动带，直接打开某个分区时当前项可能在屏幕外。
        只在选中分区真正变化时把当前项带到可见范围；数据刷新造成的重复绘制
@@ -6353,10 +6397,28 @@ function renderAllFeatureSectionsMarkup(board,domain,status,rawQuery){
   const domainHit=row=>domain==='all'||row.domain===domain;
   const statusHit=row=>status==='all'||(status==='enabled'?allFeatureRowIsOn(row):!allFeatureRowIsOn(row));
   const query=String(rawQuery??'').trim();
+  const tiersApi=window.CompanionConfigTiers||null;
+  const activeTier=tiersApi?.getTier?.()||'expert';
+  const tierEvalByKey=new Map();
   const baseRows=board.flatMap((group,index)=>group.rows
     .map(row=>({...row,domain:group.domain,groupIndex:index}))
     .filter(row=>domainHit(row)&&statusHit(row)));
-  const hits=allFeatureFuzzyFilter(baseRows,query);
+  const rawHits=allFeatureFuzzyFilter(baseRows,query);
+  const hits=rawHits.filter(hit=>{
+    if(!tiersApi||activeTier==='expert')return true;
+    const row=hit.row;
+    const isDirty=row.editable!==false&&allFeatureDirty(row.name,row.field,allFeatureRowIsOn(row));
+    const evalResult=tiersApi.evaluateFieldVisibility({
+      tier:activeTier,
+      group:row.name,
+      field:row.field,
+      isDirty,
+      searchQuery:query,
+      matchesSearch:Boolean(query),
+    });
+    tierEvalByKey.set(row.key,evalResult);
+    return evalResult.visible;
+  });
   const hitMap=new Map(hits.map((h,rank)=>[h.row.key,{...h,rank}]));
   const visibleBoard=board.map((group,index)=>{
     const matchedRows=group.rows
@@ -6376,7 +6438,7 @@ function renderAllFeatureSectionsMarkup(board,domain,status,rawQuery){
             <button type="button" class="button small primary" data-all-feature-global-search>带此词搜全站配置</button>
           </div>
         </div>`
-      :`<div class="all-functions-empty" role="status"><p>没有符合当前筛选条件的功能开关。</p></div>`;
+      :`<div class="all-functions-empty" role="status"><p>没有符合当前筛选条件的功能开关。</p>${tiersApi&&activeTier!=='expert'?'<div class="all-functions-empty-actions"><button type="button" class="button small primary" data-cfg-tier="expert">切到专家实验室查看全部</button></div>':''}</div>`;
     return {markup:emptyHtml+renderAllFeatureExtensionsStrip(query),visibleCount:0};
   }
 
@@ -6390,6 +6452,14 @@ function renderAllFeatureSectionsMarkup(board,domain,status,rawQuery){
       const dirty=row.editable!==false&&allFeatureDirty(row.name,row.field,checked);
       const terms=hit?.matchedTerms||[];
       const reasonBadge=hit?.reason?`<span class="all-feature-match-badge">${escapeHTML(hit.reason)}</span>`:'';
+      const tierEval=tierEvalByKey.get(row.key);
+      const tierBadge=tiersApi&&tierEval&&(tierEval.pinnedByDirty||tierEval.penetratedBySearch)
+        ?tiersApi.renderTierBadge(tierEval.fieldTier,{
+          dirtyPinned:tierEval.pinnedByDirty,
+          penetrated:tierEval.penetratedBySearch,
+          compact:true,
+        })
+        :'';
       const labelHtml=allFeatureHighlight(row.label,terms);
       const fieldHtml=allFeatureHighlight(row.field,terms);
       const helpHtml=row.help?`<small>${allFeatureHighlight(row.help,terms)}</small>`:'';
@@ -6397,14 +6467,14 @@ function renderAllFeatureSectionsMarkup(board,domain,status,rawQuery){
         return `<div class="all-feature-row all-feature-row-external${checked?' is-on':' is-off'}" data-all-feature-key="${escapeHTML(row.key)}">
           <span class="all-feature-indicator" aria-label="${checked?'已开启':'已关闭'}" title="此项由专题页管理，点击右侧直达编辑"><span class="all-feature-indicator-dot" aria-hidden="true"></span></span>
           <button type="button" class="all-feature-copy" data-all-feature-jump-setting="${escapeHTML(row.key)}">
-            <strong>${labelHtml}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
+            <strong>${labelHtml}${tierBadge}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
             <span class="all-feature-meta"><span class="all-feature-state">${checked?'已开启':'已关闭'}</span><span class="all-feature-source-badge">${escapeHTML(row.scopeLabel||'专题页')}</span><span class="all-feature-open-hint">前往调整 ›</span></span>
           </button></div>`;
       }
       return `<div class="all-feature-row${checked?' is-on':' is-off'}${dirty?' is-dirty':''}" data-all-feature-key="${escapeHTML(row.key)}">
         <label class="all-feature-toggle" aria-label="${escapeHTML(row.label)}"><input type="checkbox" data-all-feature-toggle data-all-feature-group="${escapeHTML(row.name)}" data-all-feature-field="${escapeHTML(row.field)}" ${checked?'checked':''}><span class="all-feature-toggle-visual" aria-hidden="true"></span></label>
         <button type="button" class="all-feature-copy" data-all-feature-open="${escapeHTML(row.name)}" data-all-feature-open-field="${escapeHTML(row.field)}">
-          <strong>${labelHtml}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
+          <strong>${labelHtml}${tierBadge}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
           <span class="all-feature-meta"><span class="all-feature-state">${checked?'已开启':'已关闭'}</span><span class="all-feature-scope">${escapeHTML(row.scopeLabel||'当前角色/窗口')}</span><span class="all-feature-open-hint">查看配置 ›</span></span>
         </button></div>`;
     }).join('');
@@ -7271,7 +7341,7 @@ const searchIndex=[
   ['内置部署技能','插件内置中文 Agent Skill（companion-deployment），覆盖安装升级、绑定与排障','book-open-text','manage','setup',{aliases:['skill','skills','技能','内置技能','agent skill','companion-deployment','部署技能','SKILL.md']}],
   ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
   ['手机端连接','陪伴终端扫码配对、网关与上报','link-2','manage','mobile',{aliases:['二维码','扫码','扫码配对','二维码配对','扫一扫','手机配对','连接手机','陪伴终端','配对','网关','手机上报','已配对设备','Tailscale']}],
-  ['外观与设置','主题、密度、圆角、字号、动效与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒']}],
+  ['外观与设置','主题、密度、圆角、字号、动效、配置视图与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒','配置视图','新手核心','新手核心 6 项','常用进阶','专家实验室']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
@@ -9276,6 +9346,10 @@ document.addEventListener('click',event=>{
   if(el.dataset.furnitureFilter){furnitureFilter=el.dataset.furnitureFilter;updateFurnitureDirectory();return;}
   if(el.dataset.clearFurniture!==undefined){furnitureFilter='all';furnitureQuery='';$('[data-directory-search]').value='';updateFurnitureDirectory();return;}
   if(el.dataset.detail){showDetail(el.dataset.detail);return;}
+  if(window.CompanionConfigTiers?.handleTierInteraction?.(el)){
+    event.preventDefault();
+    return;
+  }
   if(el.dataset.go){
     const modelTabs=['fn','voice','image','search','laya','pricing','quota'];
     const outputTarget=el.dataset.outputTarget||'';
@@ -9604,6 +9678,7 @@ document.addEventListener('keydown',event=>{
   }
   if(event.key==='Escape'&&personaGuideOpen
      &&!$('#searchDialog')?.open&&!$('#detailDialog')?.open&&!$('#navigationDialog')?.open){
+    if(event.defaultPrevented||event.target?.closest?.('dialog')||document.querySelector('dialog[open]'))return;
     const strip=document.getElementById('persona-helper-strip');
     if(strip&&!strip.hidden){
       event.preventDefault();
@@ -9611,11 +9686,11 @@ document.addEventListener('keydown',event=>{
       return;
     }
   }
-  /* Esc：从配置分区回到小屋。只在没有弹窗打开时接管——
-     搜索与详情弹窗自己的 Esc 关闭优先，否则用户按 Esc 想关弹窗，
-     结果连配置页一起退掉。 */
+  /* Esc：从配置分区回到小屋。只在没有原生弹窗打开且事件未被弹窗消费时接管——
+     搜索、详情、导航、预设对比等 <dialog> 自己的 Esc 关闭优先，
+     否则用户按 Esc 想关弹窗，结果连配置页一起退掉。 */
   if(event.key==='Escape'&&window.CompanionShell?.section
-     &&!$('#searchDialog')?.open&&!$('#detailDialog')?.open&&!$('#navigationDialog')?.open){
+     &&!event.defaultPrevented&&!event.target?.closest?.('dialog')&&!document.querySelector('dialog[open]')){
     event.preventDefault();backHome();return;
   }
   if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();const dlg=$('#searchDialog');if(!dlg?.open||dlg.classList?.contains?.('is-closing'))openSearch();else closeSearch({restoreFocus:true});return;}

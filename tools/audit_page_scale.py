@@ -95,7 +95,10 @@ MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page
             # 全站剩余样式表全部纳入尺度与圆角零写死判定（覆盖主站 100% 非 tokens 样式）。
             "home-loading.css", "page-motion.css", "qzone-images.css",
             "screen-observation.css", "theme-skins.css", "tokens-bridge.css",
-            "ui-field-align.css")
+            "ui-field-align.css",
+            # 三层渐进配置视图与预设前后对比 Diff 弹窗全部使用尺度与主题语义令牌。
+            "config-tiers-preset-diff.css"
+)
 # 仍在使用自有尺度的页面：只统计，不判定（逐步迁移）。
 # 2026-10-02：`shell.css` 迁入后这里是空的——`pages/陪伴小屋/*.css` 全部走尺度令牌。
 #

@@ -307,6 +307,7 @@
     ["迁移", "旧版", "v1", "迁入", "legacy", "migration"],
     ["导入导出", "导出配置", "导入配置", "配置快照", "config port"],
     ["主题", "外观", "深色模式", "暗色", "字号", "圆角", "密度", "动效", "theme", "appearance"],
+    ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "配置层级", "分级配置", "分层配置", "渐进配置", "config_tier"],
     ["游戏", "棋桌", "象棋", "五子棋", "你画我猜", "海龟汤", "21点", "game"],
     ["直播", "live2d", "vts", "vtube", "obs", "弹幕", "live"],
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
@@ -1964,6 +1965,17 @@
         help: "调整紧凑/标准/宽松密度、卡片圆角、字号缩放、大字模式与减少动态效果。",
         aliases: ["密度", "圆角", "字号", "大字模式", "减少动效", "动效"],
         location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-dim]" },
+      },
+      {
+        group: "appearance.page",
+        groupTitle: "外观与设置",
+        section: "config_tier",
+        sectionTitle: "配置视图层级",
+        field: "appearance_config_tier",
+        label: "配置视图（新手核心 6 项 / 常用进阶 / 专家实验室）",
+        help: "在外观与设置切换三层渐进配置视图，控制左侧导航与各配置页的参数展示密度；修改过的项始终自动保留可见。",
+        aliases: ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "分层配置", "分级配置", "配置层级", "config_tier"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-cfg-tier-shell]" },
       },
       /* 4b. storage-page.js & tuning-page.js */
       {

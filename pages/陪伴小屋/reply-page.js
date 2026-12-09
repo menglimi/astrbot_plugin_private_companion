@@ -799,24 +799,20 @@ window.CompanionReplyPage = (() => {
     }
     return null;
   }
-  function applyVoicePreset(preset) {
+  function writeReplyPatchToControls(patch) {
     const draft = draftSettings();
     if (!draft) return;
-    const patches = {
-      partial_recommended: {voice_generation_mode: "model_tag"},
-      voice_only_full: {
-        voice_conversion_scope: "full",
-        ...(draft.enabled === true && draft.voice_segment_mode === "whole" ? {voice_segment_mode: "each"} : {}),
-      },
-      voice_only_segmented: {voice_segment_mode: "each", voice_conversion_scope: "full"},
-    };
-    const patch = patches[preset];
-    if (!patch) return;
     let touchedDom = false;
     for (const [field, value] of Object.entries(patch)) {
       const control = root?.querySelector?.(`[data-wb-field="${field}"]`);
       if (control) {
-        control.value = String(value);
+        if (control.type === "checkbox") {
+          control.checked = Boolean(value);
+        } else {
+          const item = instance?.state?.container?.fields?.[field];
+          const isPercent = item && item.kind === "float" && item.maximum === 1 && item.minimum === 0;
+          control.value = isPercent ? String(Math.round(Number(value) * 100)) : String(value);
+        }
         control.dispatchEvent?.(new Event("change", {bubbles: true}));
         touchedDom = true;
       } else {
@@ -827,7 +823,119 @@ window.CompanionReplyPage = (() => {
       schedulePreview();
       notifyStatus();
       renderVoiceHero();
+      renderTextHero();
     }
+  }
+
+  function replyFieldSpecsMap() {
+    const out = {};
+    for (const [field, label] of Object.entries(spec.labels || {})) {
+      out[field] = {
+        label,
+        ...(choices[field] ? { choices: choices[field] } : {}),
+      };
+    }
+    return out;
+  }
+
+  function applyVoicePreset(preset, triggerElement = null) {
+    const draft = draftSettings();
+    if (!draft) return;
+    const patches = {
+      partial_recommended: {
+        label: "模型语音标签（推荐）",
+        desc: "改用模型语音标签挑选短句朗读，避免整段正文被强行朗读。",
+        values: {voice_generation_mode: "model_tag"},
+      },
+      voice_only_full: {
+        label: "仅语音推荐组合",
+        desc: "切换为完整口述（必要时按每段朗读），让仅语音模式稳定隐藏文字。",
+        values: {
+          voice_conversion_scope: "full",
+          ...(draft.enabled === true && draft.voice_segment_mode === "whole" ? {voice_segment_mode: "each"} : {}),
+        },
+      },
+      voice_only_segmented: {
+        label: "逐段仅语音组合",
+        desc: "改为每段分别合成语音并完整口述，避免分段首气泡先露出文字。",
+        values: {voice_segment_mode: "each", voice_conversion_scope: "full"},
+      },
+    };
+    const entry = patches[preset];
+    if (!entry) return;
+    const presetApi = window.CompanionPresetDiffUndo;
+    if (presetApi?.isInteractive?.()) {
+      void presetApi.applyPresetWithDiff({
+        scope: "reply",
+        presetId: `voice:${preset}`,
+        presetLabel: entry.label,
+        presetDesc: entry.desc,
+        currentValues: draft,
+        targetValues: entry.values,
+        fieldSpecs: replyFieldSpecsMap(),
+        triggerElement,
+        onApply: patch => {
+          writeReplyPatchToControls(patch);
+          renderVoiceHero();
+          renderTextHero();
+        },
+        onRestore: restorePatch => {
+          writeReplyPatchToControls(restorePatch);
+          renderVoiceHero();
+          renderTextHero();
+        },
+      });
+      return;
+    }
+    writeReplyPatchToControls(entry.values);
+  }
+
+  async function applyReplyStylePreset(presetId, triggerElement = null) {
+    const draft = draftSettings();
+    const presetApi = window.CompanionPresetDiffUndo;
+    if (!draft || !presetApi) return;
+    const preset = (presetApi.SCENARIO_PRESETS?.reply || []).find(item => item.id === presetId);
+    if (!preset) return;
+    const targetValues = {};
+    for (const [field, val] of Object.entries(preset.values)) {
+      if (Object.prototype.hasOwnProperty.call(draft, field)) {
+        targetValues[field] = val;
+      }
+    }
+    await presetApi.applyPresetWithDiff({
+      scope: "reply",
+      presetId: preset.id,
+      presetLabel: preset.label,
+      presetDesc: preset.description,
+      currentValues: draft,
+      targetValues,
+      fieldSpecs: replyFieldSpecsMap(),
+      triggerElement,
+      onApply: patch => {
+        writeReplyPatchToControls(patch);
+        renderVoiceHero();
+        renderTextHero();
+      },
+      onRestore: restorePatch => {
+        writeReplyPatchToControls(restorePatch);
+        renderVoiceHero();
+        renderTextHero();
+      },
+    });
+  }
+
+  function replyStylePresetStripMarkup() {
+    const presetApi = window.CompanionPresetDiffUndo;
+    const presets = presetApi?.SCENARIO_PRESETS?.reply;
+    if (!Array.isArray(presets) || !presets.length) return "";
+    const undoBanner = presetApi.renderUndoBanner?.("reply") || "";
+    const cards = presets.map(preset => `<button type="button" class="preset-chip-card" data-reply-style-preset="${e(preset.id)}">`
+      + `<span class="preset-chip-card-top"><strong>${e(preset.label)}</strong><em>${e(preset.badge)}</em></span>`
+      + `<small>${e(preset.description)}</small></button>`).join("");
+    return `<section class="preset-strip" data-reply-preset-strip aria-label="回复风格场景预设">`
+      + `<div class="preset-strip-head"><strong>回复风格快捷预设</strong>`
+      + `<span>点击先看人话前后对比，确认后再应用；不满意随时一键撤销。</span></div>`
+      + `<div class="preset-strip-grid">${cards}</div>${undoBanner}</section>`;
   }
   function voiceHeroMarkup() {
     const draft = draftSettings();
@@ -887,7 +995,8 @@ window.CompanionReplyPage = (() => {
       + `<p class="voice-preview-text">今晚的风很轻，我把这句话读给你听。</p>`
       + `<div class="voice-wave" aria-hidden="true">${wave}</div>`
       + `<footer><span>${e(delivery)}</span><span>${e(provider)}</span></footer>`
-      + `</div></section>`;
+      + `</div></section>`
+      + (window.CompanionPresetDiffUndo?.renderUndoBanner?.("reply") || "");
   }
   function renderVoiceHero() {
     if (root?.dataset?.expressionModule !== "expression-voice") return;
@@ -939,7 +1048,8 @@ window.CompanionReplyPage = (() => {
       + `<div class="text-hero-actions">`
       + `<button type="button" class="button small" data-text-preview>${icon("play")}立即预览</button>`
       + `<button type="button" class="button small" data-text-jump="segment">${icon("sliders-horizontal")}调整分段规则</button>`
-      + `</div><p class="text-hero-hint">间隔：${e(spacing)}；预览会按当前草稿离线计算，不调用模型。</p></div></section>`;
+      + `</div><p class="text-hero-hint">间隔：${e(spacing)}；预览会按当前草稿离线计算，不调用模型。</p></div></section>`
+      + replyStylePresetStripMarkup();
 
   }
   let root = null, instance = null, version = 0, route = null, activeSections = spec.sections;
@@ -2318,9 +2428,21 @@ window.CompanionReplyPage = (() => {
       return;
     }
     const previewAction = event.target.closest("[data-reply-action]")?.dataset.replyAction;
-    const voicePreset = event.target.closest("[data-voice-preset]")?.dataset.voicePreset;
+    const replyStyleBtn = event.target.closest("[data-reply-style-preset]");
+    const replyStylePreset = replyStyleBtn?.dataset?.replyStylePreset;
+    if (replyStylePreset) {
+      void applyReplyStylePreset(replyStylePreset, replyStyleBtn);
+      return;
+    }
+    const replyUndoBtn = event.target.closest('[data-preset-undo="reply"]');
+    if (replyUndoBtn?.dataset?.presetUndo === "reply") {
+      void window.CompanionPresetDiffUndo?.undoLast?.("reply");
+      return;
+    }
+    const voicePresetBtn = event.target.closest("[data-voice-preset]");
+    const voicePreset = voicePresetBtn?.dataset.voicePreset;
     if (voicePreset) {
-      applyVoicePreset(voicePreset);
+      applyVoicePreset(voicePreset, voicePresetBtn);
       return;
     }
     const voiceJump = event.target.closest("[data-voice-jump]")?.dataset.voiceJump;
@@ -2356,6 +2478,13 @@ window.CompanionReplyPage = (() => {
 
   let initialSection=null;
   let statusListener=null;
+  function onReplyUndoChanged(event) {
+    if (!root) return;
+    if (!event?.detail?.scope || event.detail.scope === "reply") {
+      renderVoiceHero();
+      renderTextHero();
+    }
+  }
   function unmount() {
     version++;
     previewTicket++;
@@ -2371,7 +2500,11 @@ window.CompanionReplyPage = (() => {
       root.removeEventListener("keydown", onKeyDown);
       root.textContent = "";
     }
-    if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeyDown);
+    if (typeof window !== "undefined") {
+      window.removeEventListener?.("keydown", onKeyDown);
+      window.removeEventListener?.("companion:preset-undo-changed", onReplyUndoChanged);
+      window.CompanionPresetDiffUndo?.clearUndo?.("reply");
+    }
     instance = null; root = null; route = null; activeSections = spec.sections;
     initialSection=null;
     statusListener=null;
@@ -2582,7 +2715,10 @@ window.CompanionReplyPage = (() => {
     root.addEventListener("change", onInput);
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKeyDown);
-    if (typeof window !== "undefined") window.addEventListener?.("keydown", onKeyDown);
+    if (typeof window !== "undefined") {
+      window.addEventListener?.("keydown", onKeyDown);
+      window.addEventListener?.("companion:preset-undo-changed", onReplyUndoChanged);
+    }
     instance = window.CompanionWorkbench.create({
       group: GROUP,
       title: options.expressionModule ? moduleTitle : pageSpec.title,
