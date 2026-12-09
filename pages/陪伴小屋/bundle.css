@@ -6242,7 +6242,7 @@ body.state-connected{min-width:320px}
 }
 .state-capability-heading span {
   color: var(--t-text-soft);
-  font-size: var(--fs-small);
+  font-size: var(--fs-tiny);
 }
 .state-capability-heading [data-capability-state="ready"] {
   color: var(--t-ok-ink);
