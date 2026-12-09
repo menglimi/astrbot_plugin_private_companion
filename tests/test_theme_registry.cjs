@@ -177,8 +177,8 @@ test("app.js 的界面色值不硬编码", () => {
   /* 色值只在 tokens.css 里。app.js 出现十六进制色值就说明又抄了一份色板——
      那是「加主题要改多处」「色卡与实际不符」的根源。
      例外：家具目录里的 accent 是传给 voxel-room 渲染体素模型的材质色
-     （屏幕台、现实设备台各有一个），属于场景数据不是界面主题，逐条豁免。 */
-  const SCENE_MATERIAL = new Set(["#7e91b5", "#84a091"]);
+     （屏幕台、现实设备台、世界地球仪各有一个），属于场景数据不是界面主题，逐条豁免。 */
+  const SCENE_MATERIAL = new Set(["#7e91b5", "#84a091", "#4e8da8"]);
   const hardcoded = [...app.matchAll(/#[0-9a-fA-F]{6}\b/g)]
     .map(match => match[0])
     .filter(value => !SCENE_MATERIAL.has(value));
