@@ -250,7 +250,7 @@
       if (filter === "stable" && !isPrivateUser(person)) return false;
       if (filter === "temporary" && !person.group_member) return false;
       if (filter === "discovered" && knownPerson(person)) return false;
-      if (isIdleOrdinaryUser(person)) return false;
+      if (filter !== "discovered" && isIdleOrdinaryUser(person)) return false;
       return true;
     });
   }

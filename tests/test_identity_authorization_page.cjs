@@ -1484,10 +1484,12 @@ test("关系网和私聊、群聊视图按 V2 记录互相跳转", async () => {
    而不是落在"整棵树里出现过这个词"——后者读不出是哪一张卡。 */
 function findAll(node, className) {
   const found = [];
+  const wanted = String(className || "").split(/\s+/).filter(Boolean);
   const stack = [node];
   while (stack.length) {
     const item = stack.shift();
-    if (item.className === className) found.push(item);
+    const tokens = String(item.className || "").split(/\s+/).filter(Boolean);
+    if (wanted.length && wanted.every(token => tokens.includes(token))) found.push(item);
     stack.push(...(item.children || []));
   }
   return found;
