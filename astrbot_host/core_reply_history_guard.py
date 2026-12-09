@@ -220,8 +220,14 @@ def canonicalize_request_tools(req: Any) -> bool:
     tools = getattr(tool_set, "tools", None)
     if not isinstance(tools, (list, tuple)) or len(tools) < 2:
         return False
-    ordered = sorted(tools, key=lambda tool: str(getattr(tool, "name", "") or ""))
-    if list(tools) == ordered:
+    ordered = sorted(
+        tools,
+        key=lambda tool: (
+            str(getattr(tool, "name", "") or ""),
+            str(getattr(tool, "description", "") or ""),
+        ),
+    )
+    if isinstance(tools, list) and tools == ordered:
         return False
     from copy import copy
 

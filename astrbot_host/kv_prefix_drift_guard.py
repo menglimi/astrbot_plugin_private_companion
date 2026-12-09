@@ -180,7 +180,10 @@ def _compute_single_tool_fp(
     params_len = len(params) if isinstance(params, Mapping) else -1
 
     if not is_mapping and cache_lookup is not None:
-        cached = cache_lookup.get(tool)
+        try:
+            cached = cache_lookup.get(tool)
+        except TypeError:
+            cached = None
         if (
             cached is not None
             and cached[0] == name
@@ -813,7 +816,7 @@ def observe_core_request_kv_prefix_drift(
         revision = extract_expected_revision_signature(event, prepared, state=state)
         system_prompt = getattr(req, "system_prompt", "") or ""
         toolset = getattr(req, "func_tool", None)
-        return guard.observe(
+        obs = guard.observe(
             window_key=window_key,
             scope_kind=scope_kind,
             calendar_day=calendar_day,
@@ -821,5 +824,64 @@ def observe_core_request_kv_prefix_drift(
             system_prompt=system_prompt,
             toolset=toolset,
         )
+        if isinstance(state, dict):
+            state["_kv_prefix_last_system_sha256"] = hashlib.sha256(
+                system_prompt.encode("utf-8", errors="replace")
+            ).hexdigest()
+            state["_kv_prefix_last_window"] = window_key
+        return obs
     except Exception:
         return None
+
+
+def verify_agent_begin_system_prefix_invariant(
+    event: Any,
+    run_context: Any,
+) -> bool:
+    """Read-only guard verifying ``on_agent_begin`` did not mutate ``messages[0]`` after ``on_llm_request``.
+
+    Returns True when ``messages[0]`` matches the finalized ``req.system_prompt``
+    observed at ``on_llm_request(priority=-1000003)`` (or when no prior hash was
+    recorded), and logs a single sanitized warning without mutating any message
+    if post-hook drift is detected.
+    """
+    if event is None or run_context is None:
+        return True
+    try:
+        getter = getattr(event, "get_extra", None)
+        state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        if not isinstance(state, Mapping):
+            return True
+        expected = state.get("_kv_prefix_last_system_sha256")
+        if not isinstance(expected, str) or not expected:
+            return True
+        messages = getattr(run_context, "messages", None)
+        if not isinstance(messages, list) or not messages:
+            return True
+        first = messages[0]
+        role = first.get("role") if isinstance(first, Mapping) else getattr(first, "role", None)
+        if role != "system":
+            return True
+        content = first.get("content", "") if isinstance(first, Mapping) else getattr(first, "content", "")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                ptype = item.get("type") if isinstance(item, Mapping) else getattr(item, "type", "")
+                if ptype == "text":
+                    parts.append(str(item.get("text", "") if isinstance(item, Mapping) else getattr(item, "text", "")))
+            text = "\n".join(parts)
+        else:
+            text = str(content or "")
+        actual = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+        if actual != expected:
+            window_label = _safe_window_label(str(state.get("_kv_prefix_last_window") or ""))
+            logger.warning(
+                "[CompanionV2] on_agent_begin 检测到 messages[0] 系统前缀越权改写 window=%s expected=%s actual=%s",
+                window_label,
+                expected[:12],
+                actual[:12],
+            )
+            return False
+        return True
+    except Exception:
+        return True

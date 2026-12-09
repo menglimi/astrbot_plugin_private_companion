@@ -35,20 +35,14 @@ def _text(content):
                      if _value(part, "type") == "text")
 
 
-def finalize_core_reply_media_prompt(event, run_context):
-    """Apply the selected presentation to the messages the SDK actually sends.
-
-    The agent boundary is after request hooks and persona construction. Keep
-    the persona, history, nontext parts and tools; replace only our own guidance.
-    Provider fallbacks and tool continuations share these same system messages.
-    """
+def _resolve_media_presentation_block(event):
+    """Build the turn-stable ``<companion_reply_presentation>`` block and removable precursors."""
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-    messages = getattr(run_context, "messages", None)
-    if not isinstance(core, dict) or not isinstance(messages, list):
-        return
+    if not isinstance(core, dict):
+        return None, (), None
     prepared = core.get("prepared", {})
     if not isinstance(prepared, Mapping):
-        return
+        return None, (), core
     # Key the static voice protocol on window-level configured_voice_reply_policy
     # rather than per-turn voice_reply_policy so consecutive turns keep an
     # identical sys_hash; per-turn eligibility and overrides ride in
@@ -67,7 +61,7 @@ def finalize_core_reply_media_prompt(event, run_context):
                         if isinstance(reaction_state, Mapping) else False)
     instructions = [part for part in (voice, REACTION_INSTRUCTION if reaction_capable else "") if part]
     if not instructions:
-        return
+        return None, (), core
     block = ("<companion_reply_presentation>\n"
              "普通接话和工具执行后的最终回应都沿用当前人格。"
              "语音和图库表情按照本轮提供的呈现指引处理。\n"
@@ -79,8 +73,59 @@ def finalize_core_reply_media_prompt(event, run_context):
             block += '唱歌样式仅限普通最终正文，不要在工具参数中使用 style="sing"。'
     previous = core.get("_media_prompt_instruction", "")
     remove = tuple(part for part in (previous, core.get("_voice_prompt_instruction", ""),
-                                    REACTION_INSTRUCTION if reaction_capable else "") if part)
+                                     REACTION_INSTRUCTION if reaction_capable else "") if part)
+    return block, remove, core
+
+
+def finalize_core_reply_media_request(event, req) -> bool:
+    """Finalize ``<companion_reply_presentation>`` on ``req.system_prompt`` during ``on_llm_request``.
+
+    Running late in ``on_llm_request`` (before canonical tool sorting and the
+    KV-Cache prefix drift sentinel) guarantees the presentation contract survives
+    other plugins' request hooks while keeping ``on_agent_begin`` strictly
+    read-only with respect to ``run_context.messages[0]``.
+    """
+    if req is None:
+        return False
+    block, remove, core = _resolve_media_presentation_block(event)
+    if not block or not isinstance(core, dict):
+        return False
+    current = getattr(req, "system_prompt", "") or ""
+    if not isinstance(current, str):
+        current = str(current)
+    cleaned = current
+    for part in remove:
+        cleaned = cleaned.replace(part, "")
+    cleaned = cleaned.rstrip()
+    updated = (cleaned + "\n\n" + block).lstrip() if cleaned else block
+    changed = updated != current
+    if changed:
+        req.system_prompt = updated
+    core["_media_prompt_instruction"] = block
+    core["_media_prompt_finalized_in_request"] = True
+    return changed
+
+
+def finalize_core_reply_media_prompt(event, run_context):
+    """Apply the selected presentation to ``run_context.messages`` when not already finalized on ``req``.
+
+    When ``finalize_core_reply_media_request`` has already embedded the exact
+    ``<companion_reply_presentation>`` block in ``req.system_prompt`` during
+    ``on_llm_request`` and no duplicate precursor remains in ``messages[0]``,
+    this function is a strict zero-mutation no-op so ``on_agent_begin`` never
+    drifts the KV-Cache system prefix.
+    """
+    messages = getattr(run_context, "messages", None)
+    if not isinstance(messages, list):
+        return
+    block, remove, core = _resolve_media_presentation_block(event)
+    if not block or not isinstance(core, dict):
+        return
     systems = [message for message in messages if _value(message, "role") == "system"]
+    if core.get("_media_prompt_finalized_in_request") and systems:
+        combined = "\n".join(_text(_value(message, "content")) for message in systems)
+        if block in combined:
+            return
     if not systems:
         from astrbot.core.agent.message import Message
         messages.insert(0, Message(role="system", content=block))

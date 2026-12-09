@@ -834,10 +834,100 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     optional("task_prompt", task_prompt, stable=True)
 
+    pin_cache = _ensure_daily_pin_cache(application) if context.scope.kind is ScopeKind.PRIVATE else None
+    pin_scope = context.scope.kind.value
+    pin_context_key = str(getattr(context, "key", "") or "")
+    pin_day = ""
+    if pin_cache is not None:
+        try:
+            tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
+            pin_day = at.astimezone(tz).date().isoformat()
+        except Exception:
+            pin_day = at.date().isoformat()
+
+    def _pin_static_section(
+        section_name,
+        live_render_fn,
+        *,
+        delta_section_name=None,
+        has_owner=True,
+        emit_live_delta_when_changed=False,
+    ):
+        """Pin a Layer-2 section per (context.key, scope, local_day) with empty-sentinel lock.
+
+        - When initially empty on the first turn of the day, pins an empty sentinel so a
+          later mid-day write does NOT shift ``system_prompt``; instead, the newly arrived
+          content is routed to Zone C (``delta_section_name``) with zero information loss.
+        - When previously non-empty pinned and now empty/revoked, immediately evicts the
+          stale Layer-2 entry so deleted/revoked data is never leaked.
+        - When ``emit_live_delta_when_changed`` is True and mid-day content updates while
+          Layer-2 stays pinned, routes the updated text to Zone C without busting KV-Cache.
+        """
+        deferred_delta: list[Any] = []
+
+        def _load_stable():
+            try:
+                live = live_render_fn()
+            except TaskError:
+                if pin_cache is not None and pin_context_key:
+                    invalidate_daily_pin_cache(
+                        application, context_key=pin_context_key, section=section_name,
+                    )
+                raise
+            live_text = live.render() if isinstance(live, _MaterialSection) else str(live or "")
+            if not live_text:
+                if pin_cache is not None and pin_context_key:
+                    if pin_cache.has_non_empty_pin(
+                        role_key=pin_context_key,
+                        scope_kind=pin_scope,
+                        local_day=pin_day,
+                        section=section_name,
+                    ):
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    elif has_owner:
+                        pin_cache.pin_empty_sentinel(
+                            role_key=pin_context_key,
+                            scope_kind=pin_scope,
+                            local_day=pin_day,
+                            section=section_name,
+                        )
+                return ""
+            if pin_cache is None or not pin_context_key:
+                return live
+            if pin_cache.is_empty_pinned(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+            ):
+                if delta_section_name:
+                    deferred_delta.append(live)
+                return ""
+            pinned = pin_cache.get_or_pin(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+                loader=lambda: live_text,
+            )
+            if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
+                deferred_delta.append(live)
+            return pinned
+
+        optional(section_name, _load_stable, stable=pin_cache is not None)
+        if delta_section_name and deferred_delta:
+            optional(delta_section_name, lambda: deferred_delta[0], stable=False)
+
     if context.scope.kind is ScopeKind.GROUP:
         optional("person_card", lambda: _group_material_section(
             "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
     else:
+        from .core_reply_extra_slimmer import (
+            VOLATILE_PINNED_CONTEXT_KEYS,
+            split_person_card_static_and_dynamic,
+        )
         private_card = None
         card_error = None
         try:
@@ -845,23 +935,46 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         except Exception as error:
             card_error = error
         if card_error is not None:
+            if pin_cache is not None and pin_context_key:
+                invalidate_daily_pin_cache(
+                    application, context_key=pin_context_key, section="person_card_static",
+                )
             def _raise_person_card(err=card_error):
                 raise err
             optional("person_card", _raise_person_card)
         elif private_card is None:
+            _pin_static_section(
+                "person_card_static",
+                lambda: "",
+                delta_section_name="person_card_static_delta",
+                has_owner=getattr(messages, "acquaintance", None) is not None,
+            )
             optional("person_card", lambda: "")
         else:
-            from .core_reply_extra_slimmer import split_person_card_static_and_dynamic
             static_card, dynamic_card = split_person_card_static_and_dynamic(private_card)
             if dynamic_card is None and static_card is not None:
-                optional("person_card", lambda card=static_card: _material_section(
-                    "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                    stable=True)
+                _pin_static_section(
+                    "person_card",
+                    lambda card=static_card: _material_section(
+                        "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    ),
+                    delta_section_name="person_card_static_delta",
+                    has_owner=True,
+                    emit_live_delta_when_changed=True,
+                )
             else:
                 if static_card is not None:
-                    optional("person_card_static", lambda card=static_card: _material_section(
-                        "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                        stable=True)
+                    _pin_static_section(
+                        "person_card_static",
+                        lambda card=static_card: _material_section(
+                            "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                            extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                        ),
+                        delta_section_name="person_card_static_delta",
+                        has_owner=True,
+                        emit_live_delta_when_changed=True,
+                    )
                 if dynamic_card is not None:
                     optional("person_card", lambda card=dynamic_card: _material_section(
                         "当前相识资料", "", (card,)),
@@ -1103,8 +1216,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         optional("proactive_inspirations", inspirations)
         # Private relationship_profile is explicitly human-configured and stable
-        # across turns, so hoist it into the cached Layer 2 system prefix.
-        profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
+        # across turns; pin it in DailyPinnedHoistCache so mid-day updates route
+        # through Zone C delta without busting the cached Layer-2 system prefix.
+        rel_profile_owner = getattr(messages, "relationship_profile_context", None)
+        if rel_profile_owner is not None:
+            _pin_static_section(
+                "relationship_profile",
+                lambda owner=rel_profile_owner: owner.instruction(owner.capture(context, at), context),
+                delta_section_name="relationship_profile_delta",
+                has_owner=True,
+                emit_live_delta_when_changed=True,
+            )
+        else:
+            profile("relationship_profile", None, stable=True)
         mem_ctx = getattr(messages, "memory_context", None)
         mem_delegated = False
         if mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
@@ -1162,59 +1286,26 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     budget -= size
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
-        pin_cache = _ensure_daily_pin_cache(application)
-        pin_scope = context.scope.kind.value
-        pin_day = ""
-        if pin_cache is not None:
-            try:
-                tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
-                pin_day = at.astimezone(tz).date().isoformat()
-            except Exception:
-                pin_day = at.date().isoformat()
-
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
-            def _load_section():
-                from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
-                pin_context_key = str(getattr(context, "key", "") or "")
-                try:
-                    material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
-                except TaskError:
-                    if pin_cache is not None and pin_context_key:
-                        invalidate_daily_pin_cache(
-                            application, context_key=pin_context_key, section=section_name,
-                        )
-                    raise
+            from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
+
+            def _render_live():
+                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
                 ready_material = _ready(material)
                 if not ready_material:
-                    if pin_cache is not None and pin_context_key:
-                        invalidate_daily_pin_cache(
-                            application, context_key=pin_context_key, section=section_name,
-                        )
                     return ""
-                if pin_cache is None:
-                    return _material_section(
-                        title, instruction, ready_material,
-                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
-                    )
-                # Pin strictly by (context.key, pin_scope, pin_day, section_name) and
-                # strip volatile microsecond `context_at`/`captured_at` envelopes so
-                # Layer-2 system_prompt stays byte-identical across turns all day.
-                # Permission changes and manual adoptions explicitly invalidate the entry.
-                def render():
-                    section = _material_section(
-                        title, instruction, ready_material,
-                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
-                    )
-                    return section.render() if isinstance(section, _MaterialSection) else section
-                return pin_cache.get_or_pin(
-                    role_key=pin_context_key,
-                    scope_kind=pin_scope,
-                    local_day=pin_day,
-                    section=section_name,
-                    loader=render,
+                return _material_section(
+                    title, instruction, ready_material,
+                    extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                 )
 
-            optional(section_name, _load_section, stable=pin_cache is not None)
+            _pin_static_section(
+                section_name,
+                _render_live,
+                delta_section_name=f"{section_name}_midday_delta",
+                has_owner=owner is not None,
+                emit_live_delta_when_changed=False,
+            )
 
         optional("life", private_life)
         optional("public_reading", private_public_reading)
