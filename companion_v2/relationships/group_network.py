@@ -22,6 +22,7 @@ import json
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError, digest, encode, stamp
+from companion_v2.foundation.display_names import sanitize_display_name
 from companion_v2.foundation.refs import ScopeKind
 
 
@@ -127,7 +128,7 @@ def _member(document, account_id, at):
 
 
 def _alias(item, value, kind, at):
-    value = _clean(value, 64)
+    value = sanitize_display_name(value, max_graphemes=64)
     if not value:
         return
     aliases = [entry for entry in item.get("aliases", ())

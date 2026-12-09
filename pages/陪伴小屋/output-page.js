@@ -48,7 +48,7 @@ window.CompanionOutputPage=(()=>{
     nai_generation_interrupted:"NAI 调用已中断，结果未知，未重复生成",
     nai_output_unavailable:"NAI 返回的图片暂不可读取"};
   let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,noticeTone="info",hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
-  let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0;
+  let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0,promptPreviewScenario="text2img";
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
   let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[];
@@ -1357,6 +1357,72 @@ window.CompanionOutputPage=(()=>{
     }).join("");
     return `<section class="output-nai-stage-card" data-output-nai-character-stage aria-label="NAI 多角色 5×5 站位微预览"><header class="output-nai-stage-head"><strong>多角色站位微预览（5×5）</strong><span>${chars.length} 位角色 · 悬停或聚焦编号查看描述</span></header><div class="output-nai-stage-body"><div class="output-nai-stage-canvas" role="group" aria-label="5×5 归一化构图画布"><svg class="output-nai-stage-grid" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path d="M20 0V100M40 0V100M60 0V100M80 0V100M0 20H100M0 40H100M0 60H100M0 80H100"/></svg>${pins}</div><ol class="output-nai-stage-legend">${legend}</ol></div></section>`;
   }
+  function readWbFieldValue(name,fallback=""){
+    const checked=root?.querySelector?.(`[data-wb-field="${name}"]:checked`);
+    if(checked)return checked.type==="checkbox"?true:checked.value;
+    const node=root?.querySelector?.(`[data-wb-field="${name}"]`);
+    if(!node)return fallback;
+    if(node.type==="checkbox")return Boolean(node.checked);
+    return node.value??fallback;
+  }
+  function activeUsesNaiPrimary(){
+    const gen=draft?.operation_routes?.generate||[];
+    if(gen.length)return gen[0]==="nai";
+    return draft?.backend==="nai";
+  }
+  function renderLivePromptPreview(){
+    const scenario=promptPreviewScenario||"text2img";
+    const tabs=[["text2img","文生图"],["selfie","自拍"],["edit","改图"],["scene_only","纯风景"]];
+    const fmt=String(readWbFieldValue("prompt_format","traditional")||"traditional");
+    const style=String(readWbFieldValue("style","realistic")||"realistic");
+    const stylePrompt=String(readWbFieldValue("style_prompt","")||"").trim();
+    const applyToNai=Boolean(readWbFieldValue("apply_style_prompt_to_nai",false));
+    const fixedMode=String(readWbFieldValue("fixed_prompt_mode","prepend")||"prepend");
+    const onlyChar=Boolean(readWbFieldValue("apply_fixed_prompt_only_for_character",true));
+    const negMode=String(readWbFieldValue("negative_mode","safe_default")||"safe_default");
+    const negCustom=String(readWbFieldValue("negative_prompt","")||"").trim();
+    const kind=scenario==="edit"?"edit":scenario==="selfie"?"selfie":"text2img";
+    const fixedRaw=String(readWbFieldValue(`${kind}_fixed_prompt`,"")||"").trim();
+    const fixedNeg=String(readWbFieldValue(`${kind}_negative_prompt`,"")||"").trim();
+    const samples={
+      text2img:"sitting by a sunlit cafe window with iced latte",
+      selfie:"selfie, smiling gently near warm desk lamp",
+      edit:"change jacket color to cream beige",
+      scene_only:"raindrops on a quiet bookstore window at dusk",
+    };
+    const isNai=activeUsesNaiPrimary();
+    const isEdit=scenario==="edit",isSceneOnly=scenario==="scene_only";
+    const applied=[],skipped=[];
+    const blocks=[];
+    const injectFixed=(!isSceneOnly&&!isEdit)||!onlyChar;
+    if(injectFixed&&fixedRaw){
+      if(fixedMode==="guide")skipped.push("第 2 层固定词（当前为「工具引导」模式，由模型按镜头按需选用）");
+      else{blocks.push(fixedRaw);applied.push("第 2 层 · 角色/镜头固定词");}
+    }else if(fixedRaw){
+      skipped.push(isSceneOnly?"第 2 层固定词（纯风景已自动跳过角色固定词）":"第 2 层固定词（改图保真已自动跳过）");
+    }
+    if(isEdit){
+      skipped.push("第 1 层全局风格（改图保真保持原图画风）");
+    }else if(isNai&&!applyToNai){
+      if(stylePrompt)skipped.push("第 1 层自定义风格（NAI 默认沿用插件画师串；开启「NAI 路线也叠加自定义风格词」可启用）");
+      else skipped.push("第 1 层画风（NAI 沿用插件画风槽位）");
+    }else{
+      const baseStyle={realistic:"photorealistic",anime:"anime illustration",custom:""}[style]||"";
+      if(baseStyle)blocks.push(baseStyle);
+      if(stylePrompt)blocks.push(stylePrompt);
+      if(baseStyle||stylePrompt)applied.push(isNai?"第 1 层 · 全局自定义风格（已叠加至 NAI）":"第 1 层 · 全局画面风格");
+    }
+    blocks.push(samples[scenario]||samples.text2img);
+    applied.push("第 3 层 · 当轮画面描述与场景预设");
+    const delim=fmt==="natural"?"\n":", ";
+    const finalPos=blocks.filter(Boolean).join(delim);
+    const finalNeg=negMode==="replace"?negCustom:negMode==="merge"?[fixedNeg,negCustom].filter(Boolean).join(delim):fixedNeg;
+    return `<section class="output-live-preview" data-output-prompt-previewer aria-label="最终生图提示词实时预览">
+      <header class="output-live-preview-head"><div><strong>三层提示词实时预览</strong><span>所见即所得：查看各场景下哪些自定义词已生效、哪些被路由或模式跳过</span></div><div class="output-live-preview-tabs" role="tablist" aria-label="预览场景">${tabs.map(([id,label])=>`<button type="button" role="tab" class="button small${scenario===id?" primary":""}" data-output-native-action="preview-scenario" data-preview-scenario="${id}" aria-selected="${scenario===id}">${label}</button>`).join("")}</div></header>
+      <div class="output-live-preview-badges">${applied.map(item=>`<span class="output-status-chip is-ready">已生效 · ${esc(item)}</span>`).join("")}${skipped.map(item=>`<span class="output-status-chip">已跳过 · ${esc(item)}</span>`).join("")}</div>
+      <div class="output-live-preview-box"><div><small>正面提示词预览</small><pre data-output-preview-positive>${esc(finalPos||"（空）")}</pre></div><div><small>负面提示词预览</small><pre data-output-preview-negative>${esc(finalNeg||"（沿用后端默认）")}</pre></div></div>
+    </section>`;
+  }
   function renderPromptCaptures(){
     const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
     const items=promptCaptures?.items||[];
@@ -1365,6 +1431,7 @@ window.CompanionOutputPage=(()=>{
     const previewWarnings=liveNaiWeightPreviewWarnings();
     host.innerHTML=`<header><h2>完整提示词对照</h2><button class="button small" type="button" data-output-native-action="capture-refresh"${promptCaptureBusy?" disabled":""}>刷新记录</button></header>
       <p class="output-native-help">开启后仅记录当前角色后续生图请求的完整提示词，保留最近 ${promptCaptures?.retention||40} 份。记录会脱敏且不保存图片载荷；提示词可能包含个人内容，请按需开启。</p>
+      ${renderLivePromptPreview()}
       ${previewWarnings.length?`<div class="output-config-unavailable" data-output-nai-weight-preview-warnings role="status">${previewWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
       <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
       <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交${item.warning_count?` · ${item.warning_count} 条诊断提示`:""}</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
@@ -1578,6 +1645,7 @@ window.CompanionOutputPage=(()=>{
       return;
     }
     if(target.matches('[data-wb-field="scene_presets_json"]')){renderScenePresets();return;}
+    if(target.matches('[data-wb-field]')){renderPromptCaptures();return;}
     if(!target.matches("[data-output-native-field]")||!draft||busy)return;
     const path=target.dataset.outputNativeField.split(".");let object=draft;
     for(const key of path.slice(0,-1)){object[key]??={};object=object[key];}
@@ -1605,6 +1673,11 @@ window.CompanionOutputPage=(()=>{
     if(busy&&!action.startsWith("album-")&&!['works-refresh','work-preview','work-head','work-candidate','work-adopt'].includes(action))return;
     if(action==="refresh"){refresh();return;}
     if(action==="capture-refresh"){void loadPromptCaptures();return;}
+    if(action==="preview-scenario"){
+      const next=target.dataset.previewScenario||"text2img";
+      if(["text2img","selfie","edit","scene_only"].includes(next)){promptPreviewScenario=next;renderPromptCaptures();}
+      return;
+    }
     if(action==="capture-toggle"){void togglePromptCapture();return;}
     if(action==="capture-clear"){void clearPromptCaptures();return;}
     if(action==="capture-open"){void openPromptCapture(target.dataset.captureId);return;}

@@ -215,6 +215,9 @@
 .qs-identity-copy strong{
   font-size:var(--fs-lead);
   color:var(--t-text-strong);
+  max-width:100%;
+  overflow:hidden;
+  text-overflow:ellipsis;
   overflow-wrap:anywhere;
 }
 .qs-identity-meta{
@@ -222,26 +225,35 @@
   flex-wrap:wrap;
   align-items:center;
   gap:var(--sp-2);
+  min-width:0;
 }
 .qs-identity-chip{
   display:inline-flex;
   align-items:center;
+  max-width:100%;
   padding:var(--sp-1) var(--sp-2);
   border-radius:var(--r-xs);
   border:1px solid var(--t-line);
   background:var(--t-surface-soft);
   color:var(--t-text);
   font-size:var(--fs-micro);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  overflow-wrap:anywhere;
 }
 .qs-bound-pill{
   display:inline-flex;
   align-items:center;
+  max-width:100%;
   padding:var(--sp-1) var(--sp-2);
   border:1px solid var(--t-line);
   border-radius:var(--r-xs);
   background:var(--t-surface-soft);
   color:var(--t-text-soft);
   font-size:var(--fs-micro);
+  overflow:hidden;
+  text-overflow:ellipsis;
+  overflow-wrap:anywhere;
 }
 .qs-bound-pill.is-ok{
   border-color:color-mix(in srgb,var(--t-ok) 36%,var(--t-line));

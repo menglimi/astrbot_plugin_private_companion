@@ -869,9 +869,14 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 image_arguments, action, preferences, reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
             request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
+            nai_style_prompt = (
+                preferences.get("style_prompt", "")
+                if preferences.get("apply_style_prompt_to_nai")
+                else ""
+            )
             nai_prompts = apply_prompts(
                 image_arguments, action,
-                {**preferences, "style": "custom", "style_prompt": ""},
+                {**preferences, "style": "custom", "style_prompt": nai_style_prompt},
                 reference_roles=effective_roles, fixed_prompt_guided=guided,
             )
             nai_negative, nai_negative_mode = resolve_nai_negative_prompt(

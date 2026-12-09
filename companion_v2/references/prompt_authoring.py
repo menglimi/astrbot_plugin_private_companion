@@ -961,6 +961,7 @@ def build_deterministic_scene_tags(
     persona: str = "",
     role_profile: Mapping[str, Any] | None = None,
     max_chars: int = MAX_FALLBACK_TAG_PROMPT_CHARS,
+    allow_generic_fallback: bool = True,
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
@@ -985,6 +986,9 @@ def build_deterministic_scene_tags(
     ]
     scene_tags: list[str] = []
     garment_tags: list[str] = []
+
+    if not allow_generic_fallback and not english_parts and not scene_tags:
+        return ""
 
     tags: list[str] = []
     if include_character:
@@ -1363,6 +1367,49 @@ async def author_daily_outfit_prompt(
     )
 
 
+def _is_explicit_empty_prompt_response(raw_output: str | None) -> bool:
+    """Return True when an authoring LLM explicitly signals no visual subject (``""`` or ``{"prompt": ""}``)."""
+    if raw_output is None:
+        return False
+    text = str(raw_output).strip()
+    if not text:
+        return True
+    fence = _CODE_FENCE_RE.match(text)
+    if fence is not None:
+        text = fence.group(1).strip()
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(parsed, dict):
+            for key in ("prompt", "positive", "description", "tags"):
+                if key in parsed:
+                    val = parsed[key]
+                    if val is None:
+                        return True
+                    if isinstance(val, str) and not val.strip():
+                        return True
+                    if isinstance(val, list) and not any(isinstance(item, str) and item.strip() for item in val):
+                        return True
+                    return False
+    return False
+
+
+_SCENE_NATURAL_SYSTEM_PROMPT = (
+    "You are an expert visual prompt author for natural-language image generation models.\n"
+    "Translate and distill the provided scene description into one concise, vivid English visual prompt "
+    "(1 to 3 sentences, under 120 words).\n"
+    "Strict rules:\n"
+    "1. Return ONLY a JSON object with a single key: {\"prompt\": \"...\"}.\n"
+    "2. Write clean natural English visual details (subject, setting, lighting, composition) with NO Chinese/CJK characters, "
+    "NO chat framing, NO dates/timestamps, and NO on-image text.\n"
+    "3. When include_character is false, depict pure scenery or still life with no humans.\n"
+    "4. When include_character is true, naturally incorporate extracted_appearance_tags if provided.\n"
+    "5. If the input lacks any concrete visual subject or scene (pure abstract chatter), return {\"prompt\": \"\"}."
+)
+
+
 async def author_scene_image_prompt(
     *,
     app: Any,
@@ -1376,32 +1423,69 @@ async def author_scene_image_prompt(
     at: datetime | None = None,
     source: str = "background_scene",
     author_llm: Any = None,
+    allow_generic_fallback: bool = True,
 ) -> AuthoredPrompt:
     """Author a backend-appropriate prompt for sibling background scene generators.
 
     Covers ``qzone.life_image`` and proactive generated images. On natural-language
-    backends, clean scene prompts pass through untouched; on tag-based backends
-    (NAI / SD WebUI / ComfyUI), Chinese prose or JSON is converted into pure
-    comma-separated English Danbooru tags via ``image.prompt_authoring`` with a
-    zero-token deterministic fallback.
+    backends, clean English prompts pass through while Chinese prose is translated
+    into concise English visual descriptions; on tag-based backends (NAI / SD WebUI /
+    ComfyUI), Chinese prose or JSON is converted into pure comma-separated English
+    Danbooru tags via ``image.prompt_authoring``. When ``allow_generic_fallback`` is
+    False, vague/non-visual inputs return an empty prompt so the caller can skip
+    rather than emitting unrelated generic scenery.
     """
     cleaned = " ".join(str(scene_prompt or "").split())[:1500]
     observed_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
     operation = "edit" if identity else "generate"
     backend_profile = detect_image_prompt_mode(app=app, port=port, context=context, operation=operation)
+    effective_include_char = (
+        include_character if type(include_character) is bool
+        else infer_scene_includes_character(cleaned)
+    )
 
     if not backend_profile.is_tag_based:
+        if _has_cjk(cleaned) or _looks_like_raw_json_blob(cleaned):
+            appearance_tags = extract_appearance_tags(persona, role_profile) if effective_include_char else []
+            llm_payload = {
+                "source": source,
+                "include_character": effective_include_char,
+                "has_identity_reference": bool(identity),
+                "scene_description": cleaned[:800],
+                "extracted_appearance_tags": appearance_tags,
+            }
+            raw_nat = await _invoke_prompt_authoring_llm(
+                app=app,
+                port=port,
+                context=context,
+                at=observed_at,
+                system_prompt=_SCENE_NATURAL_SYSTEM_PROMPT,
+                user_payload=llm_payload,
+                max_output_tokens=DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+                author_llm=author_llm,
+            )
+            if raw_nat is not None:
+                if _is_explicit_empty_prompt_response(raw_nat) and not allow_generic_fallback:
+                    return AuthoredPrompt(
+                        prompt="",
+                        mode="natural",
+                        backend=backend_profile.backend,
+                        strategy="skipped_no_visual_subject",
+                    )
+                validated_nat = normalize_and_validate_natural_prompt(raw_nat)
+                if validated_nat:
+                    return AuthoredPrompt(
+                        prompt=validated_nat,
+                        mode="natural",
+                        backend=backend_profile.backend,
+                        strategy="llm_natural",
+                    )
         return AuthoredPrompt(
             prompt=cleaned,
             mode="natural",
             backend=backend_profile.backend,
             strategy="passthrough_natural",
         )
-
-    effective_include_char = (
-        include_character if type(include_character) is bool
-        else infer_scene_includes_character(cleaned)
-    )
 
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
     if not _has_cjk(cleaned) and not _looks_like_raw_json_blob(cleaned):
@@ -1448,6 +1532,13 @@ async def author_scene_image_prompt(
         author_llm=author_llm,
     )
     if raw:
+        if _is_explicit_empty_prompt_response(raw) and not allow_generic_fallback:
+            return AuthoredPrompt(
+                prompt="",
+                mode="tag",
+                backend=backend_profile.backend,
+                strategy="skipped_no_visual_subject",
+            )
         validated = normalize_and_validate_tag_prompt(raw)
         if validated is not None:
             if (
@@ -1476,7 +1567,15 @@ async def author_scene_image_prompt(
         persona=persona,
         role_profile=role_profile,
         max_chars=MAX_FALLBACK_TAG_PROMPT_CHARS,
+        allow_generic_fallback=allow_generic_fallback,
     )
+    if not fallback:
+        return AuthoredPrompt(
+            prompt="",
+            mode="tag",
+            backend=backend_profile.backend,
+            strategy="skipped_no_visual_subject",
+        )
     return AuthoredPrompt(
         prompt=fallback,
         mode="tag",

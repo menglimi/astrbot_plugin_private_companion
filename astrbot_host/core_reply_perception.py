@@ -884,9 +884,7 @@ def _format_contact_body(item) -> str:
 
 
 def _host_contact_entry(item):
-    stamp_raw = item.get("at") or item.get("delivered_at")
-    when = datetime.fromisoformat(stamp_raw).isoformat(timespec="seconds")
-    return "assistant", f"【已送达主动消息 · {when}】\n{_format_contact_body(item)}"
+    return "assistant", _format_contact_body(item)
 
 
 def _parse_synced_proactive_timestamp(text: str):
@@ -1095,11 +1093,12 @@ def _host_entry_matches_timeline_item(host_entry, item) -> bool:
     if not isinstance(item, Mapping):
         return False
     host_role, host_text = host_entry
+    host_body = _PROACTIVE_MARKER_RE.sub("", host_text, count=1).strip() if isinstance(host_text, str) else ""
     if "sent_ref" in item:
         entry = _host_contact_entry(item)
-        if entry == host_entry:
+        if entry == host_entry or (host_role == entry[0] and host_body == entry[1]):
             return True
-        return host_role == entry[0] and _normalize_sync_text(host_text) == _normalize_sync_text(entry[1])
+        return host_role == entry[0] and _normalize_sync_text(host_body or host_text) == _normalize_sync_text(entry[1])
     if item.get("speaker") != host_role:
         return False
     item_text = item.get("text")
@@ -1195,7 +1194,10 @@ def _sync_native_contact_history(request, prepared, timeline):
             return
 
     seen = set(host)
-    seen_norm = {(role, _normalize_sync_text(text)) for role, text in host}
+    seen_norm = {
+        (role, _normalize_sync_text(_PROACTIVE_MARKER_RE.sub("", text, count=1) if role == "assistant" else text))
+        for role, text in host
+    }
     to_append = []
     for item in before[latest + 1:]:
         if not isinstance(item, Mapping) or "sent_ref" not in item:

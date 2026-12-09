@@ -231,6 +231,7 @@ class BundleCompositionAndPurityTests(unittest.TestCase):
                 "schema": "turn_intent_bundle.v1",
                 "source": "laya_bundle",
                 "memory_recall_need": "deep",
+                "temporal_recall_scope": "none",
                 "turn_tone": "warm",
                 "turn_posture": "playful",
             },

@@ -106,6 +106,9 @@ _BARE_DRAFT_BLOCK = re.compile(
     r"(?m)^[ \t]*(?:th(?=[\u4e00-\u9fff])|(?=用户(?:说|问)[：: \t]*[「『“]))"
     r"[\s\S]*?(?<![A-Za-z0-9_])end(?![A-Za-z0-9_])(?=[ \t]*(?:[\u4e00-\u9fff]|\r?$))"
 )
+_LEAKED_REPLY_ENVELOPE_RE = re.compile(
+    r"^[ \t]*【(?:已送达主动消息|已发送回复|已发送消息|会话开始)\s*[·•:\-][^】\n]{0,80}】[ \t]*\r?\n?"
+)
 _PAIRS = {"(": ")", "[": "]", "{": "}", "（": "）", "【": "】", "《": "》",
           "〈": "〉", "「": "」", "『": "』", "“": "”", "‘": "’", '"': '"'}
 
@@ -804,6 +807,22 @@ def strip_boundary_flag_protocol(text):
     return clean
 
 
+def strip_leaked_reply_envelope(text):
+    """Strip leaked bracketed history/proactive envelope prefixes outside code blocks."""
+    if type(text) is not str or "【" not in text:
+        return text
+    runs = list(markdown_code_runs(text))
+    if runs and runs[0][0]:
+        return text
+    cleaned = text
+    while True:
+        match = _LEAKED_REPLY_ENVELOPE_RE.match(cleaned)
+        if match is None:
+            break
+        cleaned = cleaned[match.end():]
+    return cleaned
+
+
 def strip_internal_expression_protocol(text):
     """Remove internal control blocks and unparsed tool-call syntax."""
     if type(text) is str and "end" in text:
@@ -820,7 +839,7 @@ def strip_internal_expression_protocol(text):
     cleaned = strip_tool_call_protocol(strip_paired_control_blocks(unwrap_text_emit_calls(text)))
     cleaned = strip_trailing_meta_protocol(cleaned)
     cleaned = strip_turn_done_protocol(cleaned)
-    return strip_boundary_flag_protocol(strip_closing_protocol(cleaned))
+    return strip_leaked_reply_envelope(strip_boundary_flag_protocol(strip_closing_protocol(cleaned)))
 
 
 def _partial_protocol_match(pattern, text):
