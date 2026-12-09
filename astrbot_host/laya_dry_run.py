@@ -83,7 +83,7 @@ _QQ_EMOJI_LABELS = {
     "thumbs_up": "贴 👍 赞同",
     "celebrate": "贴 🎉 庆祝",
     "surprised": "贴 😲 惊讶",
-    "smile": "贴 🙂 微笑",
+    "smile": "贴 😊 可爱微笑",
     "skip": "严肃或不适语境，跳过贴表情",
 }
 

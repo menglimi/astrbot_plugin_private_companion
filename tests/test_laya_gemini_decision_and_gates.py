@@ -578,17 +578,16 @@ class EcosystemLayaGatesTests(unittest.IsolatedAsyncioTestCase):
 
         cfg = {"qq_pre_reply_reaction": {"enabled": True, "emoji_id": 212}}
 
-        # Mood pick: celebrate -> 319, and clear clears 319!
+        # Mood pick: celebrate -> 320 (official QQ 庆祝, not 319 比心), and emotional_keep preserves it!
         bot1 = _Bot()
         ev1 = _Event(bot1, "我拿到梦校 offer 啦！！")
         svc_cel = _StubLayaService({"qq_reaction_emoji": {"choice": "celebrate", "answer_confidence": 0.92}})
         self.assertTrue(await qq_reaction.apply_pre_reply_reaction(ev1, config=cfg, laya_service=svc_cel))
         for _ in range(8):
             await asyncio.sleep(0)
-        self.assertEqual(bot1.calls[0][1]["emoji_id"], 319)
-        self.assertTrue(await qq_reaction.clear_pre_reply_reaction(ev1))
-        self.assertEqual(bot1.calls[1][1]["emoji_id"], 319)
-        self.assertFalse(bot1.calls[1][1]["set"])
+        self.assertEqual(bot1.calls[0][1]["emoji_id"], 320)
+        self.assertFalse(await qq_reaction.clear_pre_reply_reaction(ev1))
+        self.assertEqual(len(bot1.calls), 1)
 
         # Mood pick: skip on sad/serious -> zero reaction posted, clear returns False!
         bot2 = _Bot()

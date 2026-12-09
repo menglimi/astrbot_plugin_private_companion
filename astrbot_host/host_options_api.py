@@ -38,9 +38,20 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "super_poke_enabled", "super_poke_probability",
                          "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
-QQ_REACTION_FIELDS = frozenset(("enabled", "emoji_id", "scope", "clear_after_reply", "picker_mode"))
+QQ_REACTION_FIELDS = frozenset((
+    "enabled",
+    "semantics_mode",
+    "emoji_id",
+    "scope",
+    "channel_scope",
+    "clear_after_reply",
+    "picker_mode",
+    "turn_note_enabled",
+))
 QQ_REACTION_SCOPES = frozenset(("all", "companion"))
 QQ_REACTION_PICKER_MODES = frozenset(("auto_jev", "static", "fixed"))
+QQ_REACTION_SEMANTICS_MODES = frozenset(("auto", "emotional_keep", "processing_ack", "keep", "ack", "indicator"))
+QQ_REACTION_CHANNEL_SCOPES = frozenset(("group_only", "all"))
 
 
 def _document(raw):
@@ -145,10 +156,13 @@ class HostOptionsWebAPI:
         parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})
         qq_pre_reply_reaction = {
             "enabled": parsed_qq_reaction["enabled"],
+            "semantics_mode": parsed_qq_reaction["semantics_mode"],
             "emoji_id": parsed_qq_reaction["emoji_id"],
             "scope": parsed_qq_reaction["scope"],
+            "channel_scope": parsed_qq_reaction["channel_scope"],
             "clear_after_reply": parsed_qq_reaction["clear_after_reply"],
             "picker_mode": parsed_qq_reaction["picker_mode"],
+            "turn_note_enabled": parsed_qq_reaction["turn_note_enabled"],
         }
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")
@@ -250,18 +264,35 @@ class HostOptionsWebAPI:
                 raise TaskError("host_options_invalid", "the QQ pre-reply reaction section has an invalid shape")
             normalized_changes = {}
             for key, value in changes.items():
-                if key in ("enabled", "clear_after_reply"):
+                if key in ("enabled", "clear_after_reply", "turn_note_enabled"):
                     if type(value) is not bool:
                         raise TaskError("host_options_invalid", "QQ reaction switches must be boolean")
                     normalized_changes[key] = value
                 elif key == "emoji_id":
-                    if type(value) is not int or value < 0 or value > 999999:
-                        raise TaskError("host_options_invalid", "QQ reaction emoji_id must be a non-negative integer")
+                    if type(value) is not int or value < 0 or value > 0x10FFFF:
+                        raise TaskError("host_options_invalid", "QQ reaction emoji_id must be a valid non-negative integer")
                     normalized_changes[key] = value
                 elif key == "scope":
                     if type(value) is not str or value not in QQ_REACTION_SCOPES:
                         raise TaskError("host_options_invalid", "QQ reaction scope must be all or companion")
                     normalized_changes[key] = value
+                elif key == "channel_scope":
+                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_CHANNEL_SCOPES:
+                        raise TaskError("host_options_invalid", "QQ reaction channel_scope must be group_only or all")
+                    normalized_changes[key] = value.strip().lower()
+                elif key == "semantics_mode":
+                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_SEMANTICS_MODES:
+                        raise TaskError(
+                            "host_options_invalid",
+                            "QQ reaction semantics_mode must be auto, emotional_keep, or processing_ack",
+                        )
+                    cleaned_sem = value.strip().lower()
+                    if cleaned_sem in ("emotional_keep", "keep"):
+                        normalized_changes[key] = "emotional_keep"
+                    elif cleaned_sem in ("processing_ack", "ack", "indicator"):
+                        normalized_changes[key] = "processing_ack"
+                    else:
+                        normalized_changes[key] = "auto"
                 elif key == "picker_mode":
                     if type(value) is not str or value.strip().lower() not in QQ_REACTION_PICKER_MODES:
                         raise TaskError("host_options_invalid", "QQ reaction picker_mode must be auto_jev or static")
