@@ -369,7 +369,7 @@ IMAGE_PROVIDER_GROUP = {
             "endpoint": {"kind": "text", "group": "connection", "label": "服务地址",
                          "help": "ComfyUI 的 HTTP 地址，例如 http://127.0.0.1:8188"},
             "workflow": {"kind": "textarea", "group": "workflow", "label": "工作流 JSON",
-                         "help": "导出 API 格式的工作流；留空则使用内置模板"},
+                         "help": "拖放或粘贴 ComfyUI API 格式工作流 JSON，也可一键套用内置零依赖模板（SDXL / Flux / 图生图 / 局部重绘）"},
             "steps": {"kind": "integer", "group": "sampling", "label": "采样步数",
                       "default": 24, "min": 1, "max": 150},
             "idle_unload_seconds": {
@@ -389,10 +389,14 @@ IMAGE_PROVIDER_GROUP = {
             # Connection fields are edited from the same saved connection object above;
             # only declare values that NativeTransportBackend accepts as request parameters.
             "sampler_name": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "采样器"},
+            "scheduler": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "调度器"},
             "steps": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "采样步数",
                       "default": 28, "min": 1, "max": 150},
             "cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "CFG",
                           "default": 7, "min": 1, "max": 30, "step": 0.1},
+            "distilled_cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters",
+                                    "label": "Distilled CFG（Flux / Forge）",
+                                    "min": 0, "max": 30, "step": 0.1},
             "width": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "宽度",
                       "default": 768, "min": 64, "max": 8192, "step": 64},
             "height": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "高度",
@@ -403,6 +407,25 @@ IMAGE_PROVIDER_GROUP = {
                      "default": -1, "min": -1, "max": 4294967295},
             "denoising_strength": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "重绘幅度",
                                    "default": 0.75, "min": 0, "max": 1, "step": 0.01},
+            "enable_hr": {"kind": "boolean", "group": "hires", "storage": "parameters", "label": "开启 Hires.fix 高清修复",
+                          "default": False},
+            "hr_scale": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清放大倍率",
+                         "default": 1.5, "min": 1, "max": 4, "step": 0.1},
+            "hr_upscaler": {"kind": "text", "group": "hires", "storage": "parameters", "label": "高清放大算法"},
+            "hr_second_pass_steps": {"kind": "integer", "group": "hires", "storage": "parameters", "label": "高清重绘步数",
+                                     "default": 0, "min": 0, "max": 150},
+            "hr_denoising_strength": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清重绘幅度",
+                                      "default": 0.45, "min": 0, "max": 1, "step": 0.01},
+            "mask_blur": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版羽化像素",
+                          "default": 4, "min": 0, "max": 64},
+            "inpaint_full_res": {"kind": "boolean", "group": "inpaint", "storage": "parameters", "label": "仅蒙版区域高分重绘",
+                                 "default": True},
+            "inpaint_full_res_padding": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版周边留白像素",
+                                         "default": 32, "min": 0, "max": 256},
+            "adetailer_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 ADetailer 人脸精修",
+                                  "default": False},
+            "ip_adapter_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 IP-Adapter 参考一致性",
+                                   "default": False},
         },
     },
     "openai_images": {
@@ -668,6 +691,10 @@ class ModelWebAPI:
             (PREFIX + "/image/output/save", self.image_output_save, ["POST"], "Save the executing V2 image backend configuration"),
             (PREFIX + "/image/output/test", self.image_output_test, ["POST"], "Test one saved image API endpoint"),
             (PREFIX + "/image/output/reconnect", self.image_output_reconnect, ["POST"], "Reload the active V2 session's native providers"),
+            (PREFIX + "/image/local/probe", self.image_local_probe, ["POST"], "Probe local ComfyUI or SD WebUI capabilities and diagnostics"),
+            (PREFIX + "/image/local/free-vram", self.image_local_free_vram, ["POST"], "Release VRAM on a local ComfyUI or SD WebUI backend"),
+            (PREFIX + "/image/comfyui/import-workflow", self.image_comfyui_import_workflow, ["POST"], "Parse raw ComfyUI API JSON and infer node mapping"),
+            (PREFIX + "/image/comfyui/templates", self.image_comfyui_templates, ["GET"], "Read built-in ComfyUI templates and local model family presets"),
             (PREFIX + "/image/observability", self.image_observability, ["GET"], "Read image invocation outcomes and Content dashboard counts"),
             (PREFIX + "/image/review/providers", self.image_review_providers, ["GET"], "List loaded image-capable V2 providers"),
             *self._quota_api.routes(PREFIX),
@@ -3163,3 +3190,127 @@ class ModelWebAPI:
             return self._response(Outcome.failed("model_request_invalid", "invalid endpoint test request"))
         except Exception:
             return self._response(Outcome.failed("model_image_output_failed", "the endpoint test did not complete"))
+
+    async def image_local_probe(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"backend"},
+                ("base_url", "api_key", "workflows"),
+                limit=524288,
+            )
+            backend = data.get("backend")
+            if backend not in {"comfyui", "sd_webui"}:
+                raise ValueError("invalid local backend")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            if "workflows" in data:
+                if type(data["workflows"]) is not dict:
+                    raise ValueError("invalid workflows override")
+                overrides["workflows"] = data["workflows"]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                prober = getattr(api, "probe_local_backend", None)
+                if not callable(prober):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await prober(backend, overrides or None)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid local image probe request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_local_probe_failed", "local image probe did not complete"))
+
+    async def image_comfyui_import_workflow(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"workflow"},
+                ("operation", "probe_nodes", "base_url", "api_key"),
+                limit=1048576,
+            )
+            operation = data.get("operation", "generate")
+            if operation not in {"generate", "edit", "mask_edit"}:
+                raise ValueError("invalid operation")
+            probe_nodes = data.get("probe_nodes", False)
+            if type(probe_nodes) is not bool:
+                raise ValueError("invalid probe_nodes flag")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                importer = getattr(api, "import_comfyui_workflow", None)
+                if not callable(importer):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await importer(
+                data["workflow"],
+                operation=operation,
+                probe_nodes=probe_nodes,
+                overrides=overrides or None,
+            )
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid ComfyUI workflow import request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_workflow_import_failed", "ComfyUI workflow import failed"))
+
+    async def image_comfyui_templates(self):
+        try:
+            def load_templates(*_args):
+                api = self._image_extension_api()
+                reader = getattr(api, "local_templates_and_presets", None)
+                if not callable(reader):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+                return reader()
+
+            result = await self._run_authorized_read(load_templates)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except Exception:
+            return self._response(Outcome.failed("model_image_templates_unavailable", "local image templates are unavailable"))
+
+    async def image_local_free_vram(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"backend"},
+                ("base_url", "api_key"),
+                limit=8192,
+            )
+            backend = data.get("backend")
+            if backend not in {"comfyui", "sd_webui"}:
+                raise ValueError("invalid local backend")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                releaser = getattr(api, "free_local_vram", None)
+                if not callable(releaser):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await releaser(backend, overrides or None)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid VRAM release request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_free_vram_failed", "VRAM release request failed"))
