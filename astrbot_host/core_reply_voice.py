@@ -59,13 +59,8 @@ def _max_concurrent_tts(policy=None) -> int:
 
 
 _SINGSING_INSTRUCTION = (
-    '遵守本轮触发条件和朗读范围，按语境自主选择说话或唱歌。'
-    '适合说话时用 <pc_tts>实际要说的话</pc_tts>，'
-    '适合唱歌时在最终正文用 <pc_tts style="sing">实际要唱的歌词</pc_tts>；'
-    '同一条回复只选一种语音方式，多个唱歌标签均注明 style="sing"。'
-    '按语境决定，触发模式允许且无合适内容时可以回复纯文字；用户只要文字时不要使用语音标签。'
-    '用户明确要语音或唱歌时优先按其要求；不能满足时坦诚回复，不声称已经发送。'
-    '唱歌标签内只写歌词，不叠加表演标记；不要在可见正文中写合成指令。'
+    '按语境选说话（<pc_tts>台词</pc_tts>）或唱歌（<pc_tts style="sing">歌词</pc_tts>，只写纯歌词不叠表演标记），'
+    '同一条只用一种；用户只要文字时不用语音标签。'
 )
 
 
@@ -270,9 +265,10 @@ def voice_prompt_instruction(policy, provider_instruction="", rules_override="",
 
     rules = (policy.instruction_with_rules(rules_override)
              if isinstance(rules_override, str) and rules_override.strip() else policy.instruction)
+    cap = "" if policy.uses_model_tags else capability_instruction(policy)
     singing_instruction = (_SINGSING_INSTRUCTION
                            if singsing and policy.uses_model_tags and policy.direction_mode != "off" else "")
-    return "\n".join(part for part in (capability_instruction(policy), rules, provider_instruction,
+    return "\n".join(part for part in (cap, rules, provider_instruction,
                                       singing_instruction) if part)
 
 

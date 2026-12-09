@@ -3,7 +3,11 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart
+try:
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
@@ -26,10 +30,11 @@ class Event:
         return self.extra.get(key, default)
 
 
-def prepared(*, options=(True, True, True), route="chat-route", guidance=""):
+def prepared(*, options=(True, True, True), route="chat-route", guidance="", diagnostic_route=True):
     return {
         "context": NS(scope=NS(platform="qq-main")),
         "perception_options": options,
+        "diagnostic_route_enabled": diagnostic_route,
         "perception_context": json.dumps({"current_local_time": {"period": "晚上"}},
                                           ensure_ascii=False),
         "perception_instructions": ("时间只在相关时自然使用。",),
@@ -147,7 +152,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         await inject_core_reply_perception_context(event, request, native_context=native_context)
         payload = perception_payload(request)
 
-        self.assertIn("若包含角色当前状态", request.system_prompt)
+        self.assertIn("最高表达主权", request.system_prompt)
         self.assertNotIn("只在自然时顺带提起时间", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
         self.assertNotIn("qwen-chat-alias", request.system_prompt)
@@ -223,12 +228,12 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
         request = NS(system_prompt="AstrBot 人格")
         inject_core_reply_perception_policy(event, request)
-        self.assertIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertIn("最高表达主权", request.system_prompt)
 
         turn["perception_style"] = "自己的表达风格"
         inject_core_reply_perception_policy(event, request)
         self.assertIn("自己的表达风格", request.system_prompt)
-        self.assertNotIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertNotIn("最高表达主权", request.system_prompt)
 
         turn["perception_style"] = ""
         inject_core_reply_perception_policy(event, request)
@@ -396,8 +401,24 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         inject_core_reply_perception_policy(event, request)
         await inject_core_reply_perception_context(event, request)
 
-        self.assertIn("感知背景帮助理解当下", request.system_prompt)
+        self.assertIn("所有背景卡片、历史记录", request.system_prompt)
         self.assertEqual(perception_payload(request)["conversation"]["current_local_time"]["period"], "晚上")
+
+    async def test_ordinary_turn_omits_diagnostic_routes_by_default(self):
+        event = Event()
+        turn = prepared(diagnostic_route=False)
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
+        native_context = NS(get_provider_by_id=Mock(), get_using_provider_async=AsyncMock())
+        request = NS(system_prompt="AstrBot 人格", model=None, image_urls=[], audio_urls=[], func_tool=None,
+                     extra_user_content_parts=[])
+        inject_core_reply_perception_policy(event, request)
+        await inject_core_reply_perception_context(event, request, native_context=native_context)
+        payload = perception_payload(request)
+        self.assertNotIn("environment", payload)
+        self.assertNotIn("chat_route", json.dumps(payload, ensure_ascii=False))
+        self.assertNotIn("tts_route", json.dumps(payload, ensure_ascii=False))
+        native_context.get_provider_by_id.assert_not_called()
+        native_context.get_using_provider_async.assert_not_awaited()
 
     async def test_unavailable_route_and_undeclared_modalities_are_not_guessed(self):
         event = Event()

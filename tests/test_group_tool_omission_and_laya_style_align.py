@@ -26,6 +26,8 @@ from astrbot_host.core_reply_decision import (
     prepare_core_reply_decision,
 )
 from astrbot_host.core_reply_perception import (
+    SLIM_GROUP_PARTICIPATION_RULES,
+    SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
     _compact_group_participation_hint,
     _group_participation_hint,
     build_static_contract,
@@ -438,7 +440,7 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
                 self.assertEqual(prepared["laya_decision"]["admission_settled_by"], "laya")
                 names = [tool.name for tool in req.func_tool.tools]
                 self.assertNotIn(CHOOSE_TOOL_NAME, names)
-                self.assertIn(STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED, req.system_prompt)
+                self.assertIn(SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED, req.system_prompt)
                 self.assertNotIn("choose(mode=skip)", req.system_prompt)
                 if profile == "lean":
                     self.assertIn(LEAN_GROUP_SETTLED_INSTRUCTION, req.system_prompt)
@@ -456,7 +458,7 @@ class GroupToolOmissionAndPreSealIntegrationTests(GroupFixture, unittest.Isolate
         self.assertFalse(group_admission_settled(prepared_off))
         names_off = [tool.name for tool in req_off.func_tool.tools]
         self.assertIn(CHOOSE_TOOL_NAME, names_off)
-        self.assertIn(STATIC_GROUP_PARTICIPATION_RULES, req_off.system_prompt)
+        self.assertIn(SLIM_GROUP_PARTICIPATION_RULES, req_off.system_prompt)
         self.assertIn(LEAN_GROUP_INSTRUCTION, req_off.system_prompt)
         self.clock.advance(timedelta(minutes=5))
 
@@ -745,13 +747,13 @@ class HintAndStaticContractUnitTests(unittest.TestCase):
         pre_settled_contract, _, _ = build_static_contract(
             ScopeKind.GROUP, {"group_core": True, "group_admission_pre_settled": True},
         )
-        self.assertIn(STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED, pre_settled_contract)
+        self.assertIn(SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED, pre_settled_contract)
         self.assertNotIn("group.participation.choose", pre_settled_contract)
 
         default_contract, _, _ = build_static_contract(
             ScopeKind.GROUP, {"group_core": True, "group_admission_pre_settled": False},
         )
-        self.assertIn(STATIC_GROUP_PARTICIPATION_RULES, default_contract)
+        self.assertIn(SLIM_GROUP_PARTICIPATION_RULES, default_contract)
         self.assertIn("group.participation.choose", default_contract)
 
 

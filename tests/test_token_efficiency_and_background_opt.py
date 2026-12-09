@@ -18,6 +18,8 @@ from astrbot_host.core_reply_context import (
 from astrbot_host.core_reply_perception import (
     _GROUP_STATIC_CONTRACT,
     _PRIVATE_STATIC_CONTRACT,
+    SLIM_GROUP_PARTICIPATION_RULES,
+    SLIM_PRIVATE_REPLY_INSTRUCTION,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
 )
@@ -191,7 +193,7 @@ class StaticPrefixAndTailSlimmingTests(unittest.IsolatedAsyncioTestCase):
             tail_lengths.append(len(tail))
             # Hoisted static rules live in cacheable system_prompt, NOT repeated in uncached tail.
             self.assertIn(_PRIVATE_STATIC_CONTRACT, req.system_prompt)
-            self.assertIn(PRIVATE_REPLY_CONTEXT_INSTRUCTION, req.system_prompt)
+            self.assertIn(SLIM_PRIVATE_REPLY_INSTRUCTION, req.system_prompt)
             self.assertNotIn(PRIVATE_REPLY_CONTEXT_INSTRUCTION, tail)
             self.assertNotIn(ORCHESTRATED_SCHEDULE_RULES, tail)
             self.assertNotIn(LEGACY_MEMORY_INSTRUCTION, tail)
@@ -207,7 +209,7 @@ class StaticPrefixAndTailSlimmingTests(unittest.IsolatedAsyncioTestCase):
             LEGACY_MEMORY_INSTRUCTION,
             EXPRESSION_STYLE_INSTRUCTION,
         ))
-        self.assertGreater(unhoisted_rules_chars, 1200)
+        self.assertGreater(unhoisted_rules_chars, 900)
         self.assertLess(max(tail_lengths), unhoisted_rules_chars, "slimmed dynamic tail is smaller than hoisted static prose alone")
 
     async def test_group_system_prefix_is_byte_stable_across_speakers_and_tail_stays_compact(self):
@@ -235,7 +237,9 @@ class StaticPrefixAndTailSlimmingTests(unittest.IsolatedAsyncioTestCase):
             system_hashes.append(sig.system_hash)
             tail = _extract_context_tail(req)
             self.assertIn(_GROUP_STATIC_CONTRACT, req.system_prompt)
-            self.assertIn(STATIC_GROUP_PARTICIPATION_RULES, req.system_prompt)
+            self.assertIn(SLIM_GROUP_PARTICIPATION_RULES, req.system_prompt)
+            self.assertNotIn(SLIM_PRIVATE_REPLY_INSTRUCTION, req.system_prompt)
+            self.assertNotIn(PRIVATE_REPLY_CONTEXT_INSTRUCTION, req.system_prompt)
             self.assertNotIn("这是一段很长的群聊参与固定规则说明", tail)
             self.assertNotIn(CONTINUOUS_SCHEDULE_RULES, tail)
             self.assertNotIn(PRIVATE_GROUP_CONTEXT_INSTRUCTION, tail)

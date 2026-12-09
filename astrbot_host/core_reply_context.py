@@ -105,24 +105,12 @@ def invalidate_daily_pin_cache(
     except TypeError:
         return int(invalidate(role_key=context_key) or 0)
 GROUP_INSTRUCTION = (
-    "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
-    "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
-    "互动边不证明现实关系、私聊关系或权限；私人关系资料不用于替代当前发言者的明确表达。"
-    "current_person_card 只属于 current_group_speaker 的 native_account_id，不是群里其他人的资料；"
-    "current_group_speaker 只代表本轮发言者，不是群历史里所有消息的说话人；不同 speaker_id 就是不同的人，"
-    "不能把上一位的称呼、昵称、话头或情绪安到当前发言者身上。"
-    "称呼只在资料明确给出 address_name 且适合当前群公开场合时使用；没有 address_name 的成员一律省略称呼或使用中性表达，"
-    "资料标注为私聊专属或与当前群公开称呼不符时改用 display_name，"
-    "不得对没有称呼记录的人使用宝贝、亲爱的、老公、老婆、宝宝等亲昵词，私聊称呼不得外溢到群聊。"
-    "同名、旧名复用或 name_collision=true 只说明名称撞车，必须以账号区分，不能据此认亲、合并身份或套用称呼。"
-    "群内 @ 归因以群聊本轮提及事实为准；只有未提供该事实时才使用本轮文本里的 <提及自己>、[提及机器人] 和 [提及账号 X] 标记。"
-    "<提及自己> 固定指接收本消息的本 Bot，不是发言者；其他 @ 保留原文。提及位置属于原句语义，被提及不等于被要求回答；按完整句意区分回答者、听众与被谈论对象，需要旁听时可选择 skip。人格名、角色名、群名片别名、"
-    "known_names 和旧记忆里的昵称都不是“在叫我”的证据：即使与别人提到或 @ 的名字相同，也不要接成"
-    "“在叫我/你刚才叫我/是在叫我吗”；第三人称谈论同名角色不等于直接呼唤。"
+    "当前是多人公开群聊：不同 speaker_id 代表不同群成员，话头、情绪与 current_person_card 严格归属对应账号；"
+    "无公开 address_name 记录的成员直接使用显示名或免称呼平实交流，私聊专属称呼与记忆绝不外溢到群聊。"
+    "以本轮提及事实与完整句意判断自己是被提问、被顺口聊起还是旁听者（同名或第三人称谈论不等于呼唤本角色），需要旁听时选择 skip。"
 )
 CURRENT_TIME_MEANING = (
-    "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
-    "历史消息与摘要保留各自日期，不能充当当前时间。"
+    "current_local_time 为当前窗口时区的本轮时间；历史消息与摘要仅代表各自当时的日期。"
 )
 SENT_CONTINUATION_INSTRUCTION = (
     SENT_MESSAGE_INSTRUCTION +
@@ -139,14 +127,13 @@ SENT_CONTINUATION_INSTRUCTION = (
     "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
     "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
     "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
+    "回复正文直接自然开口说话，不附加任何带时间戳的方括号标签外壳。"
 )
 LEGACY_MEMORY_INSTRUCTION = (
-    "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
-    "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。"
+    "迁入的旧版历史资料仅代表当时情境与偏好，不恢复旧任务或授权，按需自然回忆。"
 )
 PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
-    "这段摘要只用于理解当前发言者，不要向群内其他人复述私聊原文、称呼、关系细节或时间；"
-    "不要声称这些内容是在群里说的，也不要据此推断其他人的私聊。"
+    "该私聊摘要仅帮你理解当前发言者心境，绝不向群内复述私聊内容、专属称呼或关系细节。"
 )
 
 
@@ -169,6 +156,7 @@ class CoreReplyPrompt:
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
     section_snapshots: tuple[dict, ...] = ()
+    daily_pinned_card: str = ""
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -233,37 +221,126 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     }
     role_state_owner = getattr(messages, "role_state_context", None)
     if role_state_owner is None:
-        features.update(role_state=False, role_state_feeling_only=False, state_band=False,
-                        mood=False, cycle=False, schedule=False)
+        features.update(
+            role_state=False,
+            role_state_feeling_only=False,
+            state_projection_embodied_prose=False,
+            state_band=False,
+            mood=False,
+            cycle=False,
+            schedule=False,
+            schedule_orchestrated=False,
+            schedule_continuous=False,
+        )
     else:
         state_service = getattr(role_state_owner, "service", None)
         if state_service is not None and callable(getattr(state_service, "settings", None)):
             try:
                 state_values, _ = state_service.settings(context)
-                state_on = bool(state_values.get("enabled", False))
-                zero_intensity = state_values.get("humanized_state_intensity") == 0
-                feeling_only = (
-                    state_values.get("reply_state_injection_mode", "full") == "feeling_only"
-                    or zero_intensity
+                state_on = bool(
+                    state_values.get("enabled", False)
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "enabled", False)
                 )
-                features["role_state"] = bool(state_on and not feeling_only)
-                features["role_state_feeling_only"] = bool(state_on and feeling_only)
-                features["state_band"] = bool(state_on and not zero_intensity)
-                features["mood"] = bool(state_on and not feeling_only and state_values.get("mood_enabled", False))
-                cycle_hint_mode = state_values.get("reply_cycle_hint_mode", "default")
+                raw_intensity = (
+                    state_values.get("humanized_state_intensity")
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "humanized_state_intensity", None)
+                )
+                zero_intensity = raw_intensity == 0
+                inj_mode = (
+                    state_values.get("reply_state_injection_mode", "full")
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "reply_state_injection_mode", "full")
+                )
+                feeling_only = inj_mode == "feeling_only" or zero_intensity
+                raw_proj_style = (
+                    state_values.get("state_projection_style", "")
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "state_projection_style", "")
+                )
+                if not raw_proj_style and isinstance(settings, Mapping):
+                    raw_proj_style = settings.get("state_projection_style", "")
+                if not raw_proj_style:
+                    raw_proj_style = getattr(role_state_owner, "state_projection_style", "")
+                proj_style = str(raw_proj_style or "").strip().lower()
+                is_embodied_prose = proj_style == "embodied_prose"
+
+                features["state_projection_embodied_prose"] = bool(state_on and is_embodied_prose)
+                if is_embodied_prose:
+                    # Embodied prose mode: inject only natural somatic guidance; suppress 4-axis numeric manuals.
+                    features["role_state"] = False
+                    features["role_state_feeling_only"] = False
+                    features["state_band"] = False
+                    features["mood"] = False
+                else:
+                    # Classic structured mode: preserve classic numeric state / feeling_only guidance.
+                    features["role_state"] = bool(state_on and not feeling_only)
+                    features["role_state_feeling_only"] = bool(state_on and feeling_only)
+                    features["state_band"] = bool(state_on and not zero_intensity and not feeling_only)
+                    mood_on = (
+                        state_values.get("mood_enabled", False)
+                        if isinstance(state_values, Mapping)
+                        else getattr(state_values, "mood_enabled", False)
+                    )
+                    features["mood"] = bool(state_on and not feeling_only and mood_on)
+
+                cycle_hint_mode = (
+                    state_values.get("reply_cycle_hint_mode", "default")
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "reply_cycle_hint_mode", "default")
+                )
+                cycle_on = (
+                    state_values.get("cycle_enabled", False)
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "cycle_enabled", False)
+                )
                 features["cycle"] = bool(
                     state_on
                     and not feeling_only
-                    and state_values.get("cycle_enabled", False)
+                    and not is_embodied_prose
+                    and cycle_on
                     and cycle_hint_mode != "off"
                 )
-                features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
+                cal_state_on = (
+                    state_values.get("calendar_enabled", True)
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "calendar_enabled", True)
+                )
+                raw_sched_mode = (
+                    state_values.get("schedule_simulation_mode", "orchestrated")
+                    if isinstance(state_values, Mapping)
+                    else getattr(state_values, "schedule_simulation_mode", "orchestrated")
+                )
+                sched_mode = str(raw_sched_mode or "orchestrated").strip().lower()
+                schedule_on = bool(state_on and cal_state_on)
+                features["schedule"] = schedule_on
+                features["schedule_continuous"] = bool(schedule_on and sched_mode == "continuous")
+                features["schedule_orchestrated"] = bool(schedule_on and sched_mode != "continuous")
             except Exception:
-                features.update(role_state=True, role_state_feeling_only=False, state_band=True,
-                                mood=True, cycle=True, schedule=True)
+                features.update(
+                    role_state=True,
+                    role_state_feeling_only=False,
+                    state_projection_embodied_prose=False,
+                    state_band=True,
+                    mood=True,
+                    cycle=True,
+                    schedule=True,
+                    schedule_orchestrated=True,
+                    schedule_continuous=False,
+                )
         else:
-            features.update(role_state=True, role_state_feeling_only=False, state_band=True,
-                            mood=True, cycle=True, schedule=True)
+            features.update(
+                role_state=True,
+                role_state_feeling_only=False,
+                state_projection_embodied_prose=False,
+                state_band=True,
+                mood=True,
+                cycle=True,
+                schedule=True,
+                schedule_orchestrated=True,
+                schedule_continuous=False,
+            )
 
     expr_owner = getattr(messages, "expression_style_context", None)
     if expr_owner is None:
@@ -332,7 +409,18 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["group_core"] = True
         features["private_group_context"] = True
         from .core_reply_decision import group_admission_pre_gate_active
+        from .core_reply_tools import group_profile_mounts_behavior_tools
         features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
+        group_profile = "lean"
+        reply_settings_owner = getattr(application, "reply_settings", None)
+        if reply_settings_owner is not None and callable(getattr(reply_settings_owner, "snapshot", None)):
+            try:
+                from companion_v2.conversation.reply_settings import GROUP as REPLY_SETTINGS_GROUP
+                snap = reply_settings_owner.snapshot(getattr(context, "actor", None), context, at)
+                group_profile = snap.values.get(REPLY_SETTINGS_GROUP + ".group_tool_profile", "lean")
+            except Exception:
+                group_profile = "lean"
+        features["group_behavior_tools"] = group_profile_mounts_behavior_tools(group_profile)
 
     return features
 
@@ -1231,21 +1319,36 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
         def group_participation():
+            from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
             from .core_reply_extra_slimmer import slim_group_participation_payload
+            from .core_reply_tools import group_profile_mounts_behavior_tools
             owner = getattr(application.tools, "group_participation", None)
             if owner is None:
                 return ""
             snapshot = application.reply_settings.snapshot(context.actor, context, at)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
+            mounts_behavior = group_profile_mounts_behavior_tools(settings.get("group_tool_profile", "lean"))
             turn = native_participation_turn(owner, context, native_input, settings, group_trigger=group_trigger)
+            turn_inst = turn["instruction"]
+            if not mounts_behavior and GROUP_BEHAVIOR_INSTRUCTION in turn_inst:
+                turn_inst = turn_inst.split(GROUP_BEHAVIOR_INSTRUCTION, 1)[0].rstrip()
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
-                return _MaterialSection("群聊参与参考", turn["instruction"],
-                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact)},),
+                compact_copy = dict(compact)
+                if not mounts_behavior:
+                    compact_copy.pop("behavior", None)
+                elif isinstance(compact_copy.get("behavior"), str):
+                    cleaned_beh = compact_copy["behavior"].replace(GROUP_BEHAVIOR_INSTRUCTION.strip(), "").strip()
+                    if cleaned_beh:
+                        compact_copy["behavior"] = cleaned_beh
+                    else:
+                        compact_copy.pop("behavior", None)
+                return _MaterialSection("群聊参与参考", turn_inst,
+                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact_copy)},),
                     instruction_only_render=True)
-            return "\n\n【群聊参与参考】\n" + turn["instruction"]
+            return "\n\n【群聊参与参考】\n" + turn_inst
 
         optional("group_participation", group_participation)
 
@@ -1341,10 +1444,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             sections.append("keyword_materials")
             measured.append({"owner": "private_companion.v2", "purpose": "keyword_materials",
                              "state": "ready", "elapsed_ms": 0, "chars": len(keyword_block)})
-    complete_blocks = [*stable_blocks, *blocks]
-    instruction = system_text("background", BACKGROUND_INSTRUCTION) + "\n" + "\n".join(complete_blocks) if complete_blocks else ""
-    stable_instruction = "\n\n".join(stable_blocks)
-    context_instruction = "\n".join(blocks)
     options = perception.get("options") if isinstance(perception, dict) else None
     if (type(options) is not tuple or len(options) != 3
             or any(type(value) is not bool for value in options)):
@@ -1358,10 +1457,62 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 application, context, perception_settings(), at)
         except Exception:
             static_contract_features = None
+    is_group_scope = context.scope.kind is ScopeKind.GROUP
     if "reply_life" in prompt_overrides and not is_group_scope:
         static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
     if "reply_time_style" in prompt_overrides:
         static_contract_features = {**(static_contract_features or {}), "custom_time_style": True}
+    daily_pinned_card = ""
+    if isinstance(static_contract_features, Mapping) and static_contract_features.get("state_projection_embodied_prose"):
+        try:
+            from .core_reply_extra_slimmer import render_daily_pinned_micro_card
+            scene_cache = _ensure_daily_pin_cache(application)
+            tz_str = "Asia/Shanghai"
+            try:
+                tz_str = perception_settings().get("calendar_timezone") or "Asia/Shanghai"
+            except Exception:
+                pass
+            try:
+                scene_day = at.astimezone(ZoneInfo(tz_str)).date().isoformat()
+            except Exception:
+                scene_day = at.date().isoformat()
+            by_title = {
+                blk.get("title"): blk.get("materials", ())
+                for blk in context_blocks
+                if isinstance(blk, Mapping) and blk.get("title")
+            }
+            outfit_val = None
+            raw_perc = perception.get("context", "") if isinstance(perception, dict) else ""
+            if raw_perc:
+                try:
+                    outfit_val = json.loads(raw_perc).get("today_outfit")
+                except (TypeError, ValueError):
+                    outfit_val = None
+            loader = lambda: render_daily_pinned_micro_card(
+                life_materials=by_title.get("角色生活", ()),
+                reading_materials=by_title.get("角色近期阅读书目", ()),
+                relationship_materials=by_title.get("相处背景", ()),
+                group_memory_materials=by_title.get("群公共记忆", ()),
+                today_outfit=outfit_val,
+            )
+            if scene_cache is not None and getattr(context, "key", ""):
+                daily_pinned_card = scene_cache.get_or_pin(
+                    role_key=str(context.key),
+                    scope_kind=context.scope.kind.value,
+                    local_day=scene_day,
+                    section="daily_scene_card",
+                    loader=loader,
+                )
+            else:
+                daily_pinned_card = loader()
+        except Exception:
+            daily_pinned_card = ""
+    if daily_pinned_card:
+        stable_blocks.append("\n\n【今日定锚背景】\n" + daily_pinned_card)
+    complete_blocks = [*stable_blocks, *blocks]
+    instruction = system_text("background", BACKGROUND_INSTRUCTION) + "\n" + "\n".join(complete_blocks) if complete_blocks else ""
+    stable_instruction = "\n\n".join(stable_blocks)
+    context_instruction = "\n".join(blocks)
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -1380,6 +1531,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
         section_snapshots=tuple(section_snapshots),
+        daily_pinned_card=daily_pinned_card,
     )
 
 

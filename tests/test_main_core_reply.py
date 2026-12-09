@@ -658,6 +658,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
                 "stable_prompt_instruction": "Use the configured companion voice.",
                 "perception_options": (True, True, True),
                 "configured_voice_reply_policy": VoiceReplyPolicy(provider_id="voice-route", trigger_mode="request"),
+                "diagnostic_route_enabled": True,
                 "target_id": "target", "channel": "private", "event_id": "event-1",
             })),
             authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
@@ -668,7 +669,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         request = NS(system_prompt="AstrBot base prompt", model=None, image_urls=[], audio_urls=[], func_tool=None)
         await plugin.prepare_companion_core_request(event, request)
 
-        self.assertIn("自然交谈", request.system_prompt)
+        self.assertIn("最高表达主权", request.system_prompt)
         self.assertIn("Use the configured companion voice.", request.system_prompt)
         self.assertNotIn("Reply conversationally.", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)

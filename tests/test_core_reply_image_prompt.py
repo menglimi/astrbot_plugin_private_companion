@@ -7,7 +7,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import astrbot_data_root
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart
+try:
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
 from astrbot.core.provider.entities import ProviderRequest
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA

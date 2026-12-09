@@ -469,12 +469,32 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         event = _FakeEvent()
         base_time = datetime(2026, 12, 7, 3, 0, 0, tzinfo=timezone.utc)
 
+        # Ephemeral default (.mark_as_temp(), unpersisted in request.contexts) MUST NEVER emit ghost hashes!
+        d_ephem = self._sample_details(minute=0)
+        req_ephem1 = NS(conversation=NS(cid="c-ephem"), contexts=[{"role": "user", "content": "hi"}])
+        out_e1, m_e1 = apply_zone_c_state_delta(
+            d_ephem, event=event, request=req_ephem1,
+            prepared={"context": ctx, "turn_id": "te1"}, application=app, now=base_time,
+        )
+        self.assertEqual(m_e1["mode"], "ephemeral_full")
+        self.assertEqual(m_e1["ghost_hashes_emitted"], 0)
+        self.assertNotIn("state_unchanged", out_e1)
+        req_ephem2 = NS(conversation=NS(cid="c-ephem"), contexts=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}])
+        out_e2, m_e2 = apply_zone_c_state_delta(
+            self._sample_details(minute=2), event=event, request=req_ephem2,
+            prepared={"context": ctx, "turn_id": "te2"}, application=app, now=base_time + timedelta(minutes=2),
+        )
+        self.assertEqual(m_e2["mode"], "ephemeral_full")
+        self.assertNotIn("state_unchanged", out_e2)
+
+        # When explicitly persisted in history (persisted_in_history=True), I/P delta compression operates losslessly:
         # Turn 1 (I-Frame): full emission verbatim.
         d1 = self._sample_details(minute=0)
         req1 = NS(conversation=NS(cid="c1"), contexts=[{"role": "user", "content": "hi"}])
         out1, m1 = apply_zone_c_state_delta(
             d1, event=event, request=req1,
             prepared={"context": ctx, "turn_id": "t1"}, application=app, now=base_time,
+            persisted_in_history=True,
         )
         self.assertEqual(m1["mode"], "keyframe")
         self.assertEqual(out1, d1)
@@ -483,16 +503,18 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         out1_repeat, m1_repeat = apply_zone_c_state_delta(
             d1, event=event, request=req1,
             prepared={"context": ctx, "turn_id": "t1"}, application=app, now=base_time,
+            persisted_in_history=True,
         )
         self.assertEqual(m1_repeat["mode"], "keyframe_repeat")
         self.assertEqual(out1_repeat, d1)
 
-        # Turn 2 (P-Frame, unchanged state, only captured_at minute ticked): >= 50% char/token reduction!
+        # Turn 2 (P-Frame with persisted baseline): >= 50% char/token reduction!
         d2 = self._sample_details(minute=2)
         req2 = NS(conversation=NS(cid="c1"), contexts=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}, {"role": "user", "content": "在干嘛"}])
         out2, m2 = apply_zone_c_state_delta(
             d2, event=event, request=req2,
             prepared={"context": ctx, "turn_id": "t2"}, application=app, now=base_time + timedelta(minutes=2),
+            persisted_in_history=True,
         )
         self.assertEqual(m2["mode"], "delta")
         self.assertGreaterEqual(m2["reduction_pct"], 50.0, f"Expected >=50% reduction, got {m2}")
@@ -514,6 +536,7 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         out3, m3 = apply_zone_c_state_delta(
             d3, event=event, request=req3,
             prepared={"context": ctx, "turn_id": "t3"}, application=app, now=base_time + timedelta(minutes=4),
+            persisted_in_history=True,
         )
         self.assertEqual(m3["mode"], "delta")
         self.assertGreaterEqual(m3["reduction_pct"], 45.0, f"Expected >=45% reduction on partial diff, got {m3}")
@@ -527,6 +550,7 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         out4, m4 = apply_zone_c_state_delta(
             d4, event=event, request=req4,
             prepared={"context": ctx, "turn_id": "t4"}, application=app, now=base_time + timedelta(minutes=6),
+            persisted_in_history=True,
         )
         self.assertEqual(m4["mode"], "delta")
         self.assertIn("少用感叹号", json.dumps(out4, ensure_ascii=False))
@@ -537,6 +561,7 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         out5, m5 = apply_zone_c_state_delta(
             d5, event=event, request=req5,
             prepared={"context": ctx, "turn_id": "t5"}, application=app, now=base_time + timedelta(minutes=8),
+            persisted_in_history=True,
         )
         self.assertIn("角色生活", out5.get("state_removed_since_baseline", []))
 
@@ -546,6 +571,7 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
         out6, m6 = apply_zone_c_state_delta(
             d6, event=event, request=req6,
             prepared={"context": ctx, "turn_id": "t6"}, application=app, now=base_time + timedelta(minutes=10),
+            persisted_in_history=True,
         )
         self.assertEqual(m6["mode"], "keyframe")
         self.assertEqual(out6, d6)
@@ -611,11 +637,10 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
             payload_lens.append(len(req.extra_user_content_parts[-1].text))
             contexts.extend([{"role": "user", "content": f"消息{idx}"}, {"role": "assistant", "content": f"回复{idx}"}])
 
-        # System prompt stays 100% byte-identical across all 4 turns.
+        # System prompt stays 100% byte-identical across all 4 turns, with 0 ghost hashes on ephemeral .mark_as_temp() parts.
         self.assertEqual(len(set(sys_prompts)), 1)
-        # Turns 2..4 Zone C payload is significantly smaller than Turn 1.
-        for later_len in payload_lens[1:]:
-            self.assertLess(later_len, payload_lens[0] * 0.65)
+        self.assertEqual(len(set(payload_lens)), 1)
+        self.assertNotIn("state_unchanged", req.extra_user_content_parts[-1].text)
 
     def test_list_diff_awake_minutes_bucketing_extension_context_and_activity_pruning(self):
         from astrbot_host.core_reply_zone_c_delta import (
@@ -711,16 +736,17 @@ class ZoneCStateFingerprintDeltaTests(unittest.IsolatedAsyncioTestCase):
 
         out1, m1 = tracker.slim_details(
             base_details, window_key="win-delta-ext", conversation_cid="cid-1", turn_ref="t1", host_history_len=2, now=now,
+            persisted_in_history=True,
         )
         self.assertEqual(m1["mode"], "keyframe")
         self.assertEqual(len(out1["companion_background"]["sections"][0]["materials"][0]["content"]["activities"]), 2)
 
-        # Turn 2: energy changes 80 -> 75, extension_context & 群公共记忆 unchanged -> delta_since triggers!
+        # Turn 2: energy changes 80 -> 75, extension_context & 群公共记忆 unchanged -> delta_since triggers when persisted!
         turn2_details = json.loads(json.dumps(base_details))
         turn2_details["companion_background"]["sections"][0]["materials"][0]["content"]["energy"] = 75
         out2, m2 = tracker.slim_details(
             turn2_details, window_key="win-delta-ext", conversation_cid="cid-1", turn_ref="t2", host_history_len=4,
-            now=now + timedelta(minutes=2),
+            now=now + timedelta(minutes=2), persisted_in_history=True,
         )
         self.assertEqual(m2["mode"], "delta")
         self.assertIn("extension_context", out2.get("state_unchanged", {}).get("refs", {}))

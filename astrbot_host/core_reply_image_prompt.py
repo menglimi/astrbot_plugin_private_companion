@@ -47,30 +47,19 @@ def _record_turn_note(session, text):
 
 logger = logging.getLogger(__name__)
 _PURPOSES = {
-    "image.generate": "仅在没有底图和参考图、需要从零生成全新图片时使用（包括全新角色、普通场景与无身份锚点的自拍）；修改本轮附图、引用图或刚发出的图片时不要使用此工具",
-    "image.edit": "修改已有图片或保持人物/参考一致时优先使用（依据本轮附图、引用图、当前会话最近生成的图、已保存产物或角色参考素材改图；改表情、换装、换背景或微调细节时，针对本轮附图或刚生成的图只需传 prompt 即可自动选图）",
-    "image.mask_edit": "使用明确底图和蒙版做局部编辑",
+    "image.generate": "无底图与参考图时从零生图；改附图或最近生成的图不要用此工具",
+    "image.edit": "改已有图或带参考保持人物一致时优先使用（直接改本轮附图或刚生成的图可只传 prompt）",
+    "image.mask_edit": "按明确底图和蒙版局部编辑",
 }
 _DELIVERY = (
-    "生成工具返回的图片由 AstrBot 缓存供查看，生成成功与已经发给对方是两个步骤。"
-    "图片符合请求时，使用 send_message_to_user 投递工具返回的缓存原路径（session 留空，messages 仅含图片项），"
-    "需要说的话在最终文本回复中自然说明即可；图片投递成功后自然收住，不要重复发送同一张图。"
-    "收到 ok=true 或 state=succeeded 的生图/改图回执即表示该张图已生成完成，禁止重复调用生图工具再画一遍；"
-    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接结束生图并基于已有结果回复。"
-    "根据工具结果说明实际进展：没有成功结果时不声称已生成或送达；unknown 时（如接口超时）不会自动补推延迟结果，"
-    "应直接告知用户本次调用结果未确认且不再等待，并询问是否需要重新发起，不要承诺“还在等那边确认”或私自换编号重做。"
-    "图片错误码 host_image_limit 表示宿主本地图片处理预算超限（字节数、尺寸或张数），"
-    "reference_image_limit 表示已保存参考素材超出原生图像输入上限；两者都不是服务商日额度错误。"
-    "没有明确的服务商额度回执时，不要声称今天的生图额度已用完。"
-    "短文字可以表达角色语气，但发起图片请求后的核心动作仍是完成图片生成与投递。"
+    '成图生成与发送是两步：生成符合请求后用 send_message_to_user 投递缓存原路径（session 留空，messages 含 "type":"image" 项），'
+    "收到 ok=true 或 state=succeeded 后不重复生图或重发；image_turn_limit_reached 表示达本轮上限，unknown 表示未确认且不补推。"
+    "host_image_limit 与 reference_image_limit 属于本地/参考图输入上限，不是服务商日额度错误。"
 )
 _DELIVERY_AUTO_SEND = (
-    "生图或改图工具成功后，程序会自动把成图安全投递给当前会话（群聊自动过安全审核），"
-    "回执中 delivered=true 表示图片已发出，请直接用自然语言配文回应，不要再重复调用生图工具或 send_message_to_user；"
-    "若回执显示 blocked_by_image_review=true 表示该图未通过群聊安全审核已被拦截，请如实说明且不要尝试通过其他工具重发。"
-    "若返回 image_turn_limit_reached 表示本轮生图次数已达上限，请直接基于已有结果回复。"
-    "unknown 表示结果未确认且不会自动补推，请如实告知用户并询问是否重试。"
-    "host_image_limit 与 reference_image_limit 属于本地/参考图输入上限，不是服务商日额度用完。"
+    '成图成功后系统自动投递（delivered=true 即已发出，直接自然配文，不重复生图；未自动投递时调 send_message_to_user，session 留空且含 "type":"image"；'
+    "blocked_by_image_review=true 表示未过群审已拦截；image_turn_limit_reached 达本轮上限；unknown 未确认不补推）。"
+    "host_image_limit 与 reference_image_limit 是本地/参考图输入上限，不是服务商日额度错误。"
 )
 
 
@@ -761,35 +750,30 @@ def resolve_identity_reference_call(session, action, arguments):
 
 
 def _identity_reference_guidance_static(reference_limit=None):
-    """Static conditional identity guidance that stays invariant across turns."""
+    """Unified static reference & attachment guidance without 3x repetition."""
     if reference_limit == 1:
-        attachment_route = (
-            "当前改图路线只有一张参考图额度：用户指向本轮附图时，"
-            "用 reference_indices 选中该附图，reference_roles 写附图用途，把角色固定外貌写进 prompt；"
-            "用户没有指向附图、只要求角色自拍或穿搭时，才用 reference_ids 的 identity。"
+        limit_clause = (
+            "当前生图改图路线最多接收 1 张参考图。只有一张额度时：用户指向本轮附图时，"
+            "就用 reference_indices 选中该附图，reference_roles 写附图用途，把角色固定外貌写进 prompt；"
+            "用户没有指向附图、只要求角色自拍或穿搭时才用 identity。"
         )
     else:
-        attachment_route = (
-            "用户本轮附了图，并说“这个/这张/照这个/同款/按这张来”时，附图本身也是改图依据："
-            "用 reference_indices 选中对应附图，reference_roles 先写附图的用途"
-            "（scene、style、pose、outfit 等），再按顺序追加 reference_ids 的 identity；"
-            "不要用 reference_indices=[] 把本轮附图排除。"
-            "只有用户没有指向本轮附图、或明确只要角色自己的新图时，"
-            "才用 reference_indices=[] 只选身份参考。"
+        prefix = (
+            f"当前生图改图路线最多接收 {reference_limit} 张参考图。"
+            if reference_limit is not None
+            else ""
+        )
+        limit_clause = (
+            prefix
+            + "用户指向本轮附图（如“这个/这张/同款”）时，用 reference_indices 选中附图、reference_roles 先写附图用途，"
+            "再按顺序追加 reference_ids 的 identity（避免画出原图模特），不要用 reference_indices=[] 把本轮附图排除；"
+            "纯画角色新图无附图时传 reference_indices=[]。"
         )
     return (
-        "当 companion_v2_context.image_reference_material 提供可用的 identity 身份参考时，"
-        "其中标注 base_identity 的素材应作为主身份锚点。"
-        "角色新图默认实际上传这张基础人设图；宿主会将遗漏身份图的 image.generate 转成已授权的 image.edit。"
-        "若本次明确不应上传人设图（例如全新人物或用户要求不用人设图），设置 use_identity_reference=false，"
-        "并不要再手动选择 identity 素材；纯场景设置 subject_mode=scene_only。"
-        "角色本人自拍、穿搭照或需要保持人物一致时，"
-        "优先调用 image.edit，使用 companion_v2_context 中对应的 reference_ids，"
-        "并按所选顺序填写 reference_roles，省略 artifact_id。"
-        + attachment_route +
-        "只有没有可用身份参考，或用户明确要求全新角色时才使用 image.generate。"
-        "选用身份参考后，prompt 只写动作、镜头、场景、光线和用户明确要求的变化；"
-        "不要重复发色、眼睛、脸型、发饰等已由参考图提供的固定外貌，也不要无故换脸。"
+        limit_clause
+        + "角色自拍或穿搭有 base_identity 身份锚点时优先调用 image.edit（省略 artifact_id，全新人物设 use_identity_reference=false，"
+        "纯场景设 subject_mode=scene_only）；选用身份参考或 daily_outfit 时 prompt 只写动作、场景与变化，"
+        "不要重复发色、眼睛、脸型、发饰等固定外貌。"
     )
 
 
@@ -958,41 +942,15 @@ def inject_core_image_prompt(session, request, offered, values):
             "填入 companion_v2_qzone_post_publish 的 image_ids 一并上传发布，不必先用 send_message_to_user 发送；"
             "只有发布回执 verified=true 且 images_verified=true 才能说图文已发到空间。"
         )
-    if reference_limit is not None:
-        instruction += f"\n当前生图改图路线最多接收 {reference_limit} 张参考图。"
-        if reference_limit == 1:
-            instruction += (
-                "只有一张额度时：用户指向本轮附图时，就用 reference_indices 选中该附图，"
-                "reference_roles 写附图用途，把角色固定外貌写进 prompt；"
-                "用户没有指向附图、只要求角色自拍或穿搭时才用 identity。")
-        else:
-            instruction += (
-                "用户指向本轮附图时，同时保留附图与 identity；额度不足时不要为了同时满足多个用途盲目提交，"
-                "将其余服装、姿态或场景要求写进 prompt。")
     has_edit = "image.edit" in actions
     has_generate = "image.generate" in actions
     if has_edit:
-        # Hoist conditional identity and daily-outfit reference rules whenever
-        # image.edit is mounted so sys_hash never flips when daily outfits or
-        # reference rows appear, rotate, or fail to load on a single turn.
-        instruction += (
-            "\n本轮参考素材位于 companion_v2_context.image_reference_material。"
-            "角色自拍有可用身份锚点时，可通过改图工具的 reference_ids 与 reference_roles 保持人物一致；"
-            "用户指向本轮附图时，先用 reference_indices 选中附图、reference_roles 先写附图用途，"
-            "额度允许时再按顺序追加 reference_ids 的 identity；"
-            "只有用户没有指向本轮附图、仅采用已存素材时才用 reference_indices=[]；"
-            "使用参考图时省略 artifact_id，避免误走产物编辑。"
-            "没有可用身份图时，依照已知角色外观使用生成工具；只有改图工具可用且没有任何参考图时，"
-            "简短说明需要图片参考，不猜素材 ID。\n"
-            + IMAGE_REFERENCE_INSTRUCTION + "\n"
-            + _identity_reference_guidance_static(reference_limit) + "\n"
-            + DAILY_OUTFIT_REFERENCE_INSTRUCTION
-        )
-    elif has_generate:
-        instruction += (
-            "\n当 companion_v2_context.image_reference_material 提供文字衣柜与每日穿搭参考时：\n"
-            + TEXT_WARDROBE_INSTRUCTION
-        )
+        # Single unified static guidance when image.edit is mounted (0 3x repetition, 100% invariant sys_hash).
+        instruction += "\n" + _identity_reference_guidance_static(reference_limit)
+    elif reference_limit is not None:
+        instruction += f"\n当前生图改图路线最多接收 {reference_limit} 张参考图。"
+    if not has_edit and has_generate:
+        instruction += "\n有文字衣柜或每日穿搭参考时按需自然沿用，用户明确指定穿搭时以本轮指定为准。"
     if has_edit or has_generate:
         owner = getattr(session.application.messages, "reference_materials", None)
         if owner is not None:

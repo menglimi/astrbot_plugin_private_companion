@@ -245,7 +245,7 @@ class ImagePromptStaticHoistingTests(unittest.TestCase):
             req = ProviderRequest(prompt="来张自拍", system_prompt="固定角色人格。", extra_user_content_parts=[])
             inject_core_image_prompt(session, req, offered, IMAGE_DEFAULTS)
             prompts.append(req.system_prompt)
-            self.assertIn(DAILY_OUTFIT_REFERENCE_INSTRUCTION, req.system_prompt)
+            self.assertIn("daily_outfit", req.system_prompt)
             self.assertIn("优先调用 image.edit", req.system_prompt)
         self.assertEqual(len(set(prompts)), 1)
 
@@ -261,7 +261,7 @@ class ImagePromptStaticHoistingTests(unittest.TestCase):
             req = ProviderRequest(prompt="画个风景", system_prompt="固定角色人格。", extra_user_content_parts=[])
             inject_core_image_prompt(session, req, offered, IMAGE_DEFAULTS)
             prompts.append(req.system_prompt)
-            self.assertIn(TEXT_WARDROBE_INSTRUCTION, req.system_prompt)
+            self.assertIn("文字衣柜或每日穿搭参考", req.system_prompt)
         self.assertEqual(len(set(prompts)), 1)
 
 

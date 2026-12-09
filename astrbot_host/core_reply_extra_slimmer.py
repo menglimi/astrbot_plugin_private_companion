@@ -417,10 +417,172 @@ class DailyPinnedHoistCache:
             return len(targets)
 
 
+def _compact_prose_snippet(value: Any, *, max_chars: int = 72) -> str:
+    text = " ".join(str(value or "").split()).strip()
+    if not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars - 1)].rstrip("，,、；; ") + "…"
+
+
+def _decode_contribution_payloads(materials: Any) -> list[Any]:
+    out: list[Any] = []
+    for item in materials or ():
+        if item is None:
+            continue
+        state = getattr(item, "state", None)
+        if state is not None and state is not ContributionState.READY:
+            continue
+        raw = item.get("content") if isinstance(item, Mapping) and "content" in item else getattr(item, "payload", None)
+        if raw is None and isinstance(item, Mapping):
+            raw = item
+        if isinstance(raw, str):
+            raw_str = raw.strip()
+            if not raw_str:
+                continue
+            try:
+                out.append(json.loads(raw_str))
+            except (TypeError, ValueError):
+                out.append(raw_str)
+        elif raw is not None:
+            out.append(raw)
+    return out
+
+
+def render_daily_pinned_micro_card(
+    *,
+    life_materials: Any = (),
+    reading_materials: Any = (),
+    relationship_materials: Any = (),
+    group_memory_materials: Any = (),
+    today_outfit: Any = None,
+) -> str:
+    """Render slow-changing daily background as a compact natural-Chinese Zone B micro-card.
+
+    Strips all volatile capture timestamps so ``DailyPinnedHoistCache`` keeps Layer-2
+    ``system_prompt`` 100% byte-identical across consecutive turns on the same local day.
+    """
+    lines: list[str] = []
+
+    life_bits: list[str] = []
+    if isinstance(today_outfit, Mapping):
+        outfit_text = _compact_prose_snippet(
+            today_outfit.get("summary")
+            or today_outfit.get("description")
+            or today_outfit.get("outfit")
+            or today_outfit.get("name"),
+            max_chars=48,
+        )
+        if outfit_text:
+            life_bits.append(f"穿搭：{outfit_text}")
+    elif isinstance(today_outfit, str) and today_outfit.strip():
+        life_bits.append(f"穿搭：{_compact_prose_snippet(today_outfit, max_chars=48)}")
+
+    for doc in _decode_contribution_payloads(life_materials):
+        if not isinstance(doc, Mapping):
+            continue
+        activities = doc.get("activities") if isinstance(doc.get("activities"), list) else ()
+        for act in activities[:2]:
+            if not isinstance(act, Mapping):
+                continue
+            piece = _compact_prose_snippet(
+                act.get("description") or act.get("summary") or act.get("title") or act.get("reflection"),
+                max_chars=48,
+            )
+            title = _compact_prose_snippet(act.get("title"), max_chars=24)
+            if title and piece and title not in piece:
+                piece = f"{title}（{piece}）"
+            if piece and piece not in life_bits:
+                life_bits.append(piece)
+        journals = doc.get("journals") if isinstance(doc.get("journals"), list) else ()
+        for jr in journals[:1]:
+            if not isinstance(jr, Mapping):
+                continue
+            j_text = _compact_prose_snippet(
+                jr.get("summary") or jr.get("afterglow") or jr.get("body"),
+                max_chars=56,
+            )
+            if j_text and j_text not in life_bits:
+                life_bits.append(j_text)
+        direct_piece = _compact_prose_snippet(
+            doc.get("description") or doc.get("summary") or doc.get("afterglow") or doc.get("body"),
+            max_chars=52,
+        )
+        if direct_piece and not activities and not journals and direct_piece not in life_bits:
+            life_bits.append(direct_piece)
+
+    books: list[str] = []
+    for doc in _decode_contribution_payloads(reading_materials):
+        if isinstance(doc, Mapping):
+            title = _compact_prose_snippet(doc.get("title") or doc.get("book_title") or doc.get("name"), max_chars=28)
+            note = _compact_prose_snippet(doc.get("reflection") or doc.get("summary"), max_chars=32)
+            label = f"{title}（{note}）" if (title and note and title not in note) else (title or note)
+            if label and label not in books:
+                books.append(label)
+        elif isinstance(doc, str):
+            label = _compact_prose_snippet(doc, max_chars=36)
+            if label and label not in books:
+                books.append(label)
+    if books:
+        life_bits.append("在读：" + "、".join(books[:2]))
+    if life_bits:
+        lines.append("[今日生活] " + "；".join(life_bits[:4]))
+
+    rel_bits: list[str] = []
+    for doc in _decode_contribution_payloads(relationship_materials):
+        if isinstance(doc, Mapping):
+            for field in ("stage", "summary", "text", "note", "description"):
+                val = _compact_prose_snippet(doc.get(field), max_chars=56)
+                if val and val not in rel_bits:
+                    rel_bits.append(val)
+            items = doc.get("items") or doc.get("memories")
+            if isinstance(items, list):
+                for entry in items[:2]:
+                    if isinstance(entry, Mapping):
+                        val = _compact_prose_snippet(
+                            entry.get("summary") or entry.get("text") or entry.get("content"),
+                            max_chars=48,
+                        )
+                        if val and val not in rel_bits:
+                            rel_bits.append(val)
+        elif isinstance(doc, str):
+            val = _compact_prose_snippet(doc, max_chars=56)
+            if val and val not in rel_bits:
+                rel_bits.append(val)
+    if rel_bits:
+        lines.append("[相处基调] " + "；".join(rel_bits[:3]))
+
+    grp_bits: list[str] = []
+    for doc in _decode_contribution_payloads(group_memory_materials):
+        if isinstance(doc, Mapping):
+            val = _compact_prose_snippet(
+                doc.get("summary") or doc.get("text") or doc.get("content") or doc.get("topic"),
+                max_chars=52,
+            )
+            if val and val not in grp_bits:
+                grp_bits.append(val)
+            items = doc.get("items") if isinstance(doc.get("items"), list) else ()
+            for entry in items[:2]:
+                if isinstance(entry, Mapping):
+                    sub = _compact_prose_snippet(entry.get("summary") or entry.get("text"), max_chars=44)
+                    if sub and sub not in grp_bits:
+                        grp_bits.append(sub)
+        elif isinstance(doc, str):
+            val = _compact_prose_snippet(doc, max_chars=52)
+            if val and val not in grp_bits:
+                grp_bits.append(val)
+    if grp_bits:
+        lines.append("[群公共印象] " + "；".join(grp_bits[:3]))
+
+    return "\n".join(lines)
+
+
 __all__ = [
     "DailyPinnedHoistCache",
     "STRIPPED_METADATA_SHELL_KEYS",
     "VOLATILE_PINNED_CONTEXT_KEYS",
+    "render_daily_pinned_micro_card",
     "slim_group_participation_payload",
     "slim_proactive_inspirations_material",
     "slim_sent_messages_after_last_user",

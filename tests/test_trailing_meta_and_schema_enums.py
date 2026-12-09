@@ -22,6 +22,7 @@ from astrbot_host.core_reply_perception import (
     _COMMON_RULE_ENTRIES,
     _GROUP_STATIC_CONTRACT,
     _PRIVATE_STATIC_CONTRACT,
+    SLIM_TRAILING_META_RULE,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
 )
@@ -782,8 +783,8 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
 
     async def test_static_kv_cache_prompt_hoisting_keeps_system_hash_identical_across_turns(self):
         self.assertTrue(any(flag == "trailing_meta" for flag, _ in _COMMON_RULE_ENTRIES))
-        self.assertIn(TRAILING_META_STATIC_INSTRUCTION, _PRIVATE_STATIC_CONTRACT)
-        self.assertIn(TRAILING_META_STATIC_INSTRUCTION, _GROUP_STATIC_CONTRACT)
+        self.assertIn(SLIM_TRAILING_META_RULE, _PRIVATE_STATIC_CONTRACT)
+        self.assertIn(SLIM_TRAILING_META_RULE, _GROUP_STATIC_CONTRACT)
 
         app = NS(messages=None)
         private_hashes = []
@@ -807,7 +808,7 @@ class SchemaEnumsAndKvCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             )
             inject_core_reply_perception_policy(event, req)
             await inject_core_reply_perception_context(event, req, application=app)
-            self.assertIn(TRAILING_META_STATIC_INSTRUCTION, req.system_prompt)
+            self.assertIn(SLIM_TRAILING_META_RULE, req.system_prompt)
             sig = signature_for_payload(
                 "test-model",
                 [{"role": "system", "content": req.system_prompt}, {"role": "user", "content": req.prompt}],

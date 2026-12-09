@@ -756,6 +756,7 @@ class Pillar4SharedPrefixCoalescingAndConcurrencyTests(StateFixture, unittest.Is
             "turn_id": "turn-gather-1",
             "channel": "private",
             "perception_options": (True, True, True),
+            "diagnostic_route_enabled": True,
             "prompt_context_blocks": (),
         }
         event = FakeEvent({CORE_REPLY_CONTEXT_EXTRA: {"prepared": prepared}})

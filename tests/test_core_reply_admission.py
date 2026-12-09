@@ -313,6 +313,7 @@ class PrivateCoreReplyAdmissionTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertIsNone(prepared["voice_reply_policy"])
         self.assertEqual(prepared["configured_voice_reply_policy"], policy)
         self.assertEqual(prepared["voice_provider_instruction"], "")
+        prepared["diagnostic_route_enabled"] = True
         event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prepared})
         request = NS(extra_user_content_parts=[])
         await inject_core_reply_perception_context(event, request, native_context=self.native)

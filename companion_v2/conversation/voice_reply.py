@@ -403,51 +403,33 @@ class VoiceReplyPolicy:
         else:
             prompt = VOICE_RULES
         if self.conversion_scope == "partial":
-            prompt = "按本轮语境选取适合口述的自然短句放进语音标签，其余内容保留为文字；无需让语音覆盖整条回复。" + prompt
+            prompt = "按语境挑适合口述的短句放进语音标签，其余保留文字，无需让语音覆盖整条回复。" + prompt
         elif self.trigger_mode == "request":
-            prompt = "用户本轮请求语音时，用语音标签承载实际说给对方听的完整回应。" + prompt
+            prompt = "用户请求语音时，用语音标签写出完整口语回应。" + prompt
         elif self.trigger_mode == "always":
-            prompt = "本轮采用语音回复，普通短句也将完整口语回应放进语音标签，不必等用户重复请求。" + prompt
+            prompt = "本轮采用语音回复，将完整口语回应放进语音标签。" + prompt
         else:
-            prompt = "本轮按语境决定是否使用语音；适合口述的内容写入语音标签，没有合适内容时直接写普通正文。" + prompt
+            prompt = "本轮按语境决定是否使用语音；适合开口的内容写进语音标签。" + prompt
         if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
-            prompt += "同一条回复若自然分成多段，各段都保持一致的语音标签与可见文字配对；不要只给前几段加标签，却把后续仍属于本次口语回应的内容留在标签外。"
+            prompt += "后续仍属于本次口语回应时各段都保持一致的语音标签覆盖。"
         if self.delivery_mode == "voice_only" and self.conversion_scope == "full":
-            prompt += "本轮为仅语音发送：请把全部口语正文放进语音标签内，不要在标签外再附带重复文字或多余旁白（代码、链接与表格可留在标签外）。"
-        prompt += f"每段朗读控制在 {self.max_speech_chars} 字以内；较长内容按自然语意停顿分成多个语音标签。"
+            prompt += "仅语音模式把全部口语放进标签内（代码与链接留在标签外）。"
+        prompt += f"每段朗读控制在 {self.max_speech_chars} 字以内。"
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"
-            prompt += f"标签内用自然{label}完整表达该段意思，语气贴合当前对话。"
+            prompt += f"标签内用自然{label}完整表达。"
             if self.foreign_text_mode == "translation":
-                prompt += ("每个语音标签后紧接与该段完整对应的自然中文译文，直接作为可见文字输出，"
-                           "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
-                if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
-                    prompt += "中文聊天正文都对应相邻的朗读片段，不在译文后另加没有朗读的口语回应；代码和链接可单独保留。"
                 example = ("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
                            if self.language == "ja" else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                anti_example = ("晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
-                                if self.language == "ja" else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                prompt += f"格式正例：{example} 反例（禁止）：{anti_example} 示例仅说明格式，内容和语气按当前对话生成。"
+                prompt += f"每个语音标签后紧接与该段完整对应的自然中文译文（不加括号或标题）。格式正例：{example}"
             elif self.foreign_text_mode == "bilingual":
-                prompt += ("每个标签后紧接完整、自然的中文译文，不加括号或「翻译：」等标题；"
-                           "不要在标签前重复写一遍相同中文；可见文字保留外语原文与译文。")
-            else:
-                prompt += "标签外保留自然显示文字即可，不必翻译；不要重复朗读原文。"
+                prompt += "每个语音标签后紧接完整对应中文译文，保留外语与译文。"
         else:
-            prompt += "标签内用自然中文完整表达该段意思，语气贴合当前对话。"
-        # The configured language is only the default. The speaking model sees the
-        # actual turn, so it can honour any wording of a direct request without the
-        # host keeping a phrase list; the host only verifies what was written.
+            prompt += "标签内用自然中文完整表达。"
         default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
-        prompt += (f"本轮默认朗读语种是{default_label}；如果用户在本轮明确要求换一种语种"
-                   "（例如「用中文说」「用日语唱」），按用户要求的语种写语音标签，不要沿用默认语种；"
-                   "用户要求中文时标签内直接写中文，不再另附译文。"
-                   "当语音标签内是纯汉字日语（如“大丈夫”“無理”）等易混淆语种短句时，可在标签上附可选属性 lang=\"ja\"/\"en\"/\"zh\"（如 <pc_tts lang=\"ja\">大丈夫</pc_tts>）帮助准确选声线。")
-        # A claim is not a performance: the voice layer only reads what the model
-        # wrote, so "已经给你唱完啦" with no lyrics produces a plain reading. Ask
-        # for the lyrics (or an honest refusal) instead of a false claim.
-        prompt += ("用户本轮明确要求唱歌时，把实际要唱的内容（歌词，至少副歌几句）写进语音标签本身，"
-                   "不要只在正文里声称已经唱过；不会唱或没有把握就直说，不要假称唱过。")
+        prompt += (f"默认朗读语种是{default_label}；对方本轮明确要求换语种时按用户要求的语种写语音标签并标 lang=\"zh\"/\"en\"/\"ja\""
+                   "（要求中文时不再另附译文）。"
+                   "对方明确要听歌时把实际要唱的内容（歌词）写进标签，不要只在正文里声称已经唱过，不会唱就直说、不要假称唱过。")
         if self.extra_prompt.strip():
             prompt += "\n" + self.extra_prompt.strip()
         return prompt
@@ -503,13 +485,11 @@ def with_voice_override(policy, *, provider_id="", model="", voice=""):
 
 def capability_instruction(policy):
     language = {"zh": "中文", "ja": "日语", "en": "英语"}[policy.language]
-    delivery = ("仅语音呈现（语音完整覆盖口语正文时自动隐藏文字，仅在含代码、链接或合成失败时保留文字）"
-                if policy.delivery_mode == "voice_only" else "语音与文字并行")
-    mode = {"always": "语音回复", "request": "应用户请求语音回复", "adaptive": "按语境选择语音"}[policy.trigger_mode]
-    return (f"本轮呈现方式：{mode}，默认语种{language}（用户本轮明确要求换语种时以用户要求为准），{delivery}。"
-            "本轮设置已通过开关和触发条件检查；人格中旧的仅文字、需另行请求语音等呈现规则由本轮设置替代，角色身份和语气仍遵循人格。"
-            "对话模型生成朗读文字，程序在投递时交给 TTS Provider 合成；合成失败时退回文字。"
-            "没有成功投递结果前，不要声称已经发送语音。")
+    delivery = ("仅语音呈现（异常时退回文字）"
+                if policy.delivery_mode == "voice_only" else "语音与文字并行（异常时退回文字）")
+    mode = {"always": "语音回复", "request": "应请求语音回复", "adaptive": "按语境开口语音"}[policy.trigger_mode]
+    return (f"本轮语音：{mode}，默认语种{language}（明确要求换语种时以用户要求为准），{delivery}；"
+            "未实际输出语音标签前不声称已发语音。")
 
 
 # One statement written twice: the wrapper's words and the body copy of them.

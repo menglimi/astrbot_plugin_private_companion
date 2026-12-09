@@ -134,35 +134,35 @@ def render_reply_temperature_hint(
     mood_influence: str = "none",
     energy_influence: str = "none",
 ) -> str:
-    """Render a crisp natural-Chinese hint <= 80 chars (empty string for neutral)."""
+    """Render a crisp persona-neutral Chinese undertone hint <= 80 chars (empty for neutral)."""
     if tier == "neutral":
         return ""
     if tier == "guarded":
         if boundary_clamped:
-            body = "保持冷静克制与清晰边界，简短回应即可。"
+            body = "保持冷静克制与清晰边界，按角色分寸简短回应。"
         elif dynamics.hurt_level >= ACTIVE_NEGATIVE_THRESHOLD:
             if dynamics.recent_repair_turns > 0:
-                body = "被哄后气消了些，嘴上还带点别扭，但语气比刚才松动了一点。"
+                body = "芥蒂消解了些，态度较刚才略有松动，顺着角色自身性情回应。"
             else:
-                body = "心里还有点小委屈，语气略收着、慢半拍，若对方诚恳哄劝会慢慢软化。"
+                body = "心里仍留有一点芥蒂，回应略收着分寸，视对方诚意按角色性格决定是否缓和。"
         else:
-            body = "此刻略显疏离，回复简短克制，保持礼貌分寸。"
+            body = "此刻保持适度距离感，顺着角色本色简短克制回应。"
     elif tier == "warm":
         if energy_influence == "low":
-            body = "氛围轻松温和，但精力偏低，语气轻柔简短、自然接话即可。"
+            body = "相处氛围温和，此刻精力偏低，顺着角色本色简短放松接话即可。"
         elif mood_influence == "high_distress":
-            body = "心里虽有点闷，对对方仍保持温和自然，不必强撑热闹。"
+            body = "心绪虽有些低沉，对眼前人仍保持熟稔信任，不必勉强热闹。"
         elif dynamics.positive_tier == "lively":
-            body = "当下氛围轻快愉悦，语气温和带点笑意，自然接梗回应。"
+            body = "当下互动轻快融洽，按角色自身面对熟人时的放松状态自然回应。"
         else:
-            body = "当下氛围轻松温和，语气温润自然，可以多带一点熟稔笑意。"
+            body = "当下氛围温和熟稔，卸下生分客套，按角色本色自然交流。"
     elif tier == "close":
         if energy_influence == "low":
-            body = "此刻格外亲近，精力偏低，用轻柔黏一点的短句自然回应。"
+            body = "此刻格外亲近放松但精力偏低，卸下防备，顺着角色自身面对信赖之人的独特方式简短柔和回应。"
         elif dynamics.positive_tier == "affectionate":
-            body = "此刻格外亲近依恋，语气柔和松弛、带点自然亲昵，仍贴合本色。"
+            body = "此刻格外亲近信赖，卸下外在防备，按角色面对最亲近之人时的本色流露在乎。"
         else:
-            body = "此刻很亲近放松，语气柔软亲切、带点熟稔偏爱，自然不刻意。"
+            body = "此刻十分亲近松弛，无需设防，顺着角色自身面对信赖之人的方式自然回应。"
     else:
         return ""
     return _truncate_hint(REPLY_TEMPERATURE_PREFIX + body)
