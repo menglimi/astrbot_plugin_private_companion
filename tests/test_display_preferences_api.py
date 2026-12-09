@@ -83,5 +83,44 @@ class DisplayPreferencesApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["data"]["preferences"], PREFERENCES)
 
 
+    async def test_rail_layout_round_trips_and_survives_older_updates(self):
+        layout = {"railHidden": ["phone", "learning"],
+                  "railOrder": {"topic": ["identity", "contact"]}}
+        saved = await self.call(self.api.save_display_preferences, {**PREFERENCES, **layout})
+        self.assertEqual(saved["data"]["preferences"]["railHidden"], ["phone", "learning"])
+        self.assertEqual(saved["data"]["preferences"]["railOrder"],
+                         {"topic": ["identity", "contact"]})
+
+        # 旧版页面（不认识布局键）提交时，已存的布局不能被清掉。
+        await self.call(self.api.save_display_preferences, {**PREFERENCES, "largeText": False})
+        restored = await self.call(PageWebAPI(self.controller).display_preferences)
+        self.assertEqual(restored["data"]["preferences"]["railHidden"], ["phone", "learning"])
+        self.assertEqual(restored["data"]["preferences"]["railOrder"],
+                         {"topic": ["identity", "contact"]})
+
+    async def test_accepts_unknown_rail_item_ids_so_new_entries_keep_working(self):
+        # 后端不校验具体项 id：新增导航项时不必同步改后端，前端读取时按内建清单过滤。
+        saved = await self.call(self.api.save_display_preferences,
+                                {**PREFERENCES, "railHidden": ["phone", "brand-new-entry"]})
+        self.assertEqual(saved["data"]["preferences"]["railHidden"],
+                         ["phone", "brand-new-entry"])
+
+    async def test_rejects_malformed_rail_layout_without_overwriting_saved_values(self):
+        layout = {"railHidden": ["phone"], "railOrder": {"topic": ["identity"]}}
+        await self.call(self.api.save_display_preferences, {**PREFERENCES, **layout})
+        for invalid in (
+            {"railOrder": {"unknown-group": ["identity"]}},
+            {"railOrder": {"topic": "identity"}},
+            {"railHidden": "phone"},
+            {"railHidden": ["phone", "phone"]},
+            {"railHidden": [1, 2]},
+        ):
+            rejected = await self.call(self.api.save_display_preferences, {**PREFERENCES, **invalid})
+            self.assertEqual(rejected["data"]["code"], "display_preferences_invalid", invalid)
+        restored = await self.call(self.api.display_preferences)
+        self.assertEqual(restored["data"]["preferences"]["railHidden"], ["phone"])
+        self.assertEqual(restored["data"]["preferences"]["railOrder"], {"topic": ["identity"]})
+
+
 if __name__ == "__main__":
     unittest.main()

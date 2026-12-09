@@ -177,3 +177,24 @@
   .ap-theme:hover{transform:none}
 }
 :root[data-motion="off"] .ap-theme,:root[data-motion="low"] .ap-theme{transition:none}
+
+/* === 左栏导航管理（04 · 左栏导航） ===
+   三组并排；窄容器掉成一列。行内三列：名称 / 上下移 / 显示开关。
+   被隐藏的行用删除线而不是降透明度——降透明度会和禁用态混淆。 */
+.ap-rail-panel .ap-panel-head{align-items:flex-start}
+.ap-rail-groups{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-3)}
+@container ap-page (max-width:760px){.ap-rail-groups{grid-template-columns:1fr}}
+.ap-rail-group{display:grid;gap:var(--sp-1);border:1px solid var(--t-line);border-radius:calc(var(--r-xs) * 1.2);background:var(--t-surface-soft);padding:var(--sp-3)}
+.ap-rail-head{display:flex;align-items:baseline;justify-content:space-between;gap:var(--sp-2);padding:0 var(--sp-1) var(--sp-2);border-bottom:1px solid var(--t-line);margin-bottom:var(--sp-1)}
+.ap-rail-head b{color:var(--t-text-strong);font-size:var(--fs-tiny);font-weight:600}
+.ap-rail-count{color:var(--t-text-faint);font-size:var(--fs-micro);font-variant-numeric:tabular-nums}
+.ap-rail-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:var(--sp-2);padding:var(--sp-1);border-radius:var(--r-xs)}
+.ap-rail-row.is-hidden .ap-rail-label{color:var(--t-text-faint);text-decoration:line-through}
+.ap-rail-label{color:var(--t-text);font-size:var(--fs-tiny);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ap-rail-move{display:flex;gap:2px}
+.ap-rail-step{width:22px;height:22px;border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface);color:var(--t-text-soft);font-size:var(--fs-micro);line-height:1;cursor:pointer;transition:border-color var(--dur-fast) ease,color var(--dur-fast) ease}
+.ap-rail-step:hover:not(:disabled){border-color:var(--t-line-firm);color:var(--t-text-strong)}
+.ap-rail-step:disabled{opacity:.35;cursor:default}
+.ap-rail-locked{color:var(--t-text-faint);font-size:var(--fs-micro);padding:0 var(--sp-1);white-space:nowrap}
+.ap-rail-empty{color:var(--t-text-faint);font-size:var(--fs-tiny);padding:var(--sp-3)}
+@media(prefers-reduced-motion:reduce){.ap-rail-step{transition:none}}

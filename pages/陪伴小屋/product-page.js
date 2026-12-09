@@ -426,6 +426,21 @@ window.CompanionProduct = (() => {
      localStorage 仍然保留：页面直接打开、或未来宿主放开 same-origin 时它仍是
      零延迟的首屏缓存。 */
   let preferencesTouched = 0, preferencesApplying = false, preferenceSaveTimer = null;
+  /* 左栏布局（隐藏项 + 组内顺序）由外壳的 CompanionDisplayPreferences 持有，
+     这里只负责透传：读当前值快照、写回一次恢复。走可选链，页面直接打开
+     或旧版外壳没有这个 API 时不抛错、也不写这两键。 */
+  const railLayoutOf = () => {
+    const shell = window.CompanionDisplayPreferences;
+    return typeof shell?.railLayout === "function" ? (shell.railLayout() || null) : null;
+  };
+  const railLayoutIsDefault = () => {
+    const layout = railLayoutOf();
+    if (!layout) return true;
+    const hidden = Array.isArray(layout.hidden) ? layout.hidden : [];
+    const order = layout.order && typeof layout.order === "object" ? layout.order : {};
+    return hidden.length === 0
+      && Object.values(order).every(items => !Array.isArray(items) || items.length === 0);
+  };
   const displayPreferencesSnapshot = () => {
     const snapshot = {
       appearance:{...appearance},
@@ -436,11 +451,17 @@ window.CompanionProduct = (() => {
       snapshot.liteRoom3D = Boolean(window.CompanionDisplayPreferences.liteRoom3D());
     }
     if (viewModeSelected) snapshot.simplePrivate = viewMode === "simple_private";
+    const layout = railLayoutOf();
+    if (layout) {
+      snapshot.railHidden = Array.isArray(layout.hidden) ? [...layout.hidden] : [];
+      snapshot.railOrder = layout.order && typeof layout.order === "object" ? {...layout.order} : {};
+    }
     return snapshot;
   };
   const preferencesAreDefault = () => Object.entries(dimensions).every(([name, spec]) => appearance[name] === spec.fallback)
     && !followLight && !window.CompanionDisplayPreferences?.largeText?.()
-    && !window.CompanionDisplayPreferences?.liteRoom3D?.() && viewMode === "full";
+    && !window.CompanionDisplayPreferences?.liteRoom3D?.() && viewMode === "full"
+    && railLayoutIsDefault();
   function scheduleDisplayPreferencesSave() {
     if (preferencesApplying || !bridgeReady) return;
     if (preferenceSaveTimer) clearTimeout(preferenceSaveTimer);
@@ -476,6 +497,13 @@ window.CompanionProduct = (() => {
       }
       if (typeof saved.simplePrivate === "boolean") {
         applyViewMode(saved.simplePrivate ? "simple_private" : "full");
+      }
+      /* 服务端没有这两键时不去动用户当前布局——只有真的存过才恢复。 */
+      if (saved.railHidden !== undefined || saved.railOrder !== undefined) {
+        window.CompanionDisplayPreferences?.setRailLayout?.({
+          hidden: Array.isArray(saved.railHidden) ? saved.railHidden : [],
+          order: saved.railOrder && typeof saved.railOrder === "object" ? saved.railOrder : {},
+        });
       }
     } finally { preferencesApplying = false; }
     return true;

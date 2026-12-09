@@ -233,7 +233,37 @@ function updateAppearance(){
   const dims=product.appearance();
   document.body.classList.toggle('reduce-motion',litePerformanceMode||state.reduceMotion||dims.motion!=='full');
 }
+/* 左栏布局：隐藏项 + 组内顺序覆盖。服务端按 Dashboard 账号存（page/display-preferences），
+   这里只是内存态；不跟 state 一起进 localStorage，免得两处真源打架。 */
+let railHidden=[], railOrder={};
+function normalizeRailLayout(value){
+  const hidden=Array.isArray(value?.hidden)?value.hidden.filter(id=>typeof id==='string'):[];
+  const rawOrder=value?.order&&typeof value.order==='object'?value.order:{};
+  const order={};
+  for(const [key,items] of Object.entries(rawOrder)){
+    if(!Array.isArray(items))continue;
+    const ids=items.filter(id=>typeof id==='string');
+    if(ids.length)order[key]=[...new Set(ids)];
+  }
+  return {hidden:[...new Set(hidden)],order};
+}
+/* 左栏与「全部功能」浮层共用的布局参数。 */
+function railLayoutParams(){
+  return {hidden:railHidden, order:railOrder};
+}
 window.CompanionDisplayPreferences={
+  railLayout:()=>({hidden:[...railHidden],order:JSON.parse(JSON.stringify(railOrder))}),
+  setRailLayout(value){
+    const next=normalizeRailLayout(value);
+    const changed=JSON.stringify(next)!==JSON.stringify({hidden:railHidden,order:railOrder});
+    railHidden=next.hidden;
+    railOrder=next.order;
+    if(changed){
+      if(typeof renderShellNavigation==='function')renderShellNavigation();
+      window.CompanionProduct?.displayPreferencesChanged?.();
+    }
+    return {hidden:[...railHidden],order:{...railOrder}};
+  },
   largeText:()=>Boolean(state.largeText),
   setLargeText(value){state.largeText=Boolean(value);updateAppearance();persist();
     window.CompanionProduct?.displayPreferencesChanged?.();return state.largeText;},
@@ -294,7 +324,7 @@ function isSimplePrivateView(){
 }
 function navigationGroups(){
   const groups=[];
-  const rail=window.CompanionShell?.railGroups?.({simplePrivate:isSimplePrivateView()})||[];
+  const rail=window.CompanionShell?.railGroups?.({simplePrivate:isSimplePrivateView(),...railLayoutParams()})||[];
   for(const [title,items] of rail){
     groups.push([title,items.map(item=>item.view
       ?['life',item.id,item.icon,item.label]
@@ -2165,9 +2195,13 @@ function renderShellNavigation(){
   if(nav){
     const simplePrivate=isSimplePrivateView();
     const viewMode=simplePrivate?'simple_private':'full';
+    /* 重建缓存键必须带上布局（隐藏项 + 顺序）：
+       只认 viewMode 的话，用户在「外观与设置」里改了导航，左栏不会跟着变。 */
+    const railKey=viewMode+'|'+JSON.stringify(railLayoutParams());
     /* 导航保留同一批按钮，切页时只更新选中态，键盘焦点与悬停不被重绘抹掉。 */
-    if(!nav.querySelector('[data-shell-section]')||nav.dataset.viewMode!==viewMode){
-      nav.innerHTML=shell?.railHTML({simplePrivate})||'';
+    if(!nav.querySelector('[data-shell-section]')||nav.dataset.railKey!==railKey){
+      nav.innerHTML=shell?.railHTML({simplePrivate,...railLayoutParams()})||'';
+      nav.dataset.railKey=railKey;
       nav.dataset.viewMode=viewMode;
       delete nav.dataset.selectionKey;
       icons(nav);
