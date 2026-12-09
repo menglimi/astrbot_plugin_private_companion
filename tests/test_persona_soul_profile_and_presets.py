@@ -37,7 +37,9 @@ from companion_v2.role_work.soul_presets import (
 )
 from companion_v2.role_work.soul_profile import (
     ADAPTATION_TO_SOUL_ERA,
+    SOUL_CARD_METADATA_PREFIX,
     SOUL_WORLDVIEW_ERAS,
+    VALID_SOURCES,
     WORLDVIEW_ERA_TO_ADAPTATION,
     WORLDVIEW_MODES,
     PersonaSoulProfile,
@@ -282,9 +284,290 @@ class PersonaSoulProfileTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
             role_id="projected-role",
             compiled_card=reserved_card,
         )
+        self.assertIn("compiled_card", VALID_SOURCES)
+        self.assertEqual(projected.source, "compiled_card")
         self.assertEqual(projected.proactive_style(), "reserved")
         self.assertEqual(projected.worldview_era, "ancient")
         self.assertEqual(projected.allowance_metaphor, "银两")
+
+    async def test_compiled_card_wiring_legacy_heuristic_upgrade_lock_guard_and_ddl_migration(self):
+        import hashlib as _hashlib
+
+        with TemporaryDirectory(prefix="companion-soul-wire-") as tmp:
+            from companion_v2.storage.runtime import StorageRuntime
+
+            runtime = StorageRuntime.open(data_root=Path(tmp) / "v2", installation_id="inst-wire")
+            try:
+                store = PersonaSoulProfileStore(runtime)
+                role_vienna = "role-vienna-pianist"
+                owner_vienna = soul_owner_key(
+                    installation_id=runtime.installation_id,
+                    bot_id="bot-main",
+                    role_id=role_vienna,
+                )
+                vienna_persona = (
+                    "25岁旅居维也纳的青年古典钢琴家，已婚独居公寓带三角琴房；"
+                    "高三那年音乐教室与冬日音乐会的回忆只藏在心底。"
+                )
+                vienna_hash = persona_text_hash(vienna_persona)
+
+                # 1) Create authentic legacy table with old CHECK(source IN ('heuristic', 'llm', 'manual'))
+                #    and seed a legacy keyword-polluted campus/饭卡 row at revision=3.
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        """CREATE TABLE persona_soul_profiles (
+                            owner_key TEXT PRIMARY KEY NOT NULL,
+                            role_id TEXT NOT NULL,
+                            persona_hash TEXT NOT NULL,
+                            clinginess REAL NOT NULL CHECK(clinginess >= 0.0 AND clinginess <= 1.0),
+                            tsundere REAL NOT NULL CHECK(tsundere >= 0.0 AND tsundere <= 1.0),
+                            night_owl REAL NOT NULL CHECK(night_owl >= 0.0 AND night_owl <= 1.0),
+                            humor_edge REAL NOT NULL CHECK(humor_edge >= 0.0 AND humor_edge <= 1.0),
+                            voice_affinity REAL NOT NULL CHECK(voice_affinity >= 0.0 AND voice_affinity <= 1.0),
+                            poke_affinity REAL NOT NULL CHECK(poke_affinity >= 0.0 AND poke_affinity <= 1.0),
+                            worldview_era TEXT NOT NULL,
+                            allowance_metaphor TEXT NOT NULL,
+                            manual_override_lock INTEGER NOT NULL DEFAULT 0 CHECK(manual_override_lock IN (0, 1)),
+                            source TEXT NOT NULL CHECK(source IN ('heuristic', 'llm', 'manual')),
+                            updated_at TEXT NOT NULL,
+                            revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1)
+                        )"""
+                    )
+                    conn.execute(
+                        """INSERT INTO persona_soul_profiles (
+                            owner_key, role_id, persona_hash,
+                            clinginess, tsundere, night_owl, humor_edge, voice_affinity, poke_affinity,
+                            worldview_era, allowance_metaphor, manual_override_lock, source, updated_at, revision
+                        ) VALUES (?, ?, ?, 0.50, 0.25, 0.40, 0.45, 0.35, 0.40, 'campus', '饭卡', 0, 'heuristic', '2026-12-07T00:00:00Z', 3)""",
+                        (owner_vienna, role_vienna, vienna_hash),
+                    )
+
+                # 2) Missing soul_compiled_cards table + empty runtime_metadata -> safe None lookup (0 writes),
+                #    and preview_for_persona cleans polluted campus/饭卡 preview without writing SQLite.
+                self.assertIsNone(store._lookup_compiled_card(owner_vienna, vienna_hash))
+                tx_count = 0
+                orig_tx = runtime.transaction
+
+                def spy_tx(*args, **kwargs):
+                    nonlocal tx_count
+                    tx_count += 1
+                    return orig_tx(*args, **kwargs)
+
+                with patch.object(runtime, "transaction", side_effect=spy_tx):
+                    clean_prev, prev_rev, prev_tok, prev_needs_ref = store.preview_for_persona(
+                        owner_vienna, vienna_persona, role_id=role_vienna,
+                    )
+                self.assertEqual(tx_count, 0)
+                self.assertEqual(prev_rev, 3)
+                self.assertTrue(prev_needs_ref)
+                self.assertEqual(clean_prev.worldview_era, "modern")
+                self.assertEqual(clean_prev.allowance_metaphor, "零花钱")
+                # Edit token remains anchored to persisted SQLite row so CAS never conflicts.
+                stored_before, rev_before = store.get_with_revision(owner_vienna)
+                self.assertEqual(prev_tok, soul_profile_edit_token(owner_vienna, stored_before, rev_before))
+
+                # 3) Write SoulCardCache payload into runtime_metadata keyed by role_id + canonical persona_fingerprint.
+                card_fp = _hashlib.sha256(
+                    json.dumps(
+                        {"persona": vienna_persona.strip(), "profile": []},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+                vienna_card_json = json.dumps(
+                    {
+                        "schema_version": 1,
+                        "persona_sha256": card_fp,
+                        "proactive_style": "reserved",
+                        "clingy_score": 0.10,
+                        "tsundere_score": 0.25,
+                        "playful_score": 0.15,
+                        "reserved_score": 0.85,
+                        "worldview_era": "modern",
+                        "allowance_metaphor": "allowance",
+                        "budget_style": "balanced",
+                        "appearance_tags_en": ["long black hair"],
+                        "world_archetype_hint": "modern_urban",
+                    },
+                    ensure_ascii=False,
+                )
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO runtime_metadata(key, value) VALUES (?, ?)",
+                        (f"{SOUL_CARD_METADATA_PREFIX}{role_vienna}", vienna_card_json),
+                    )
+
+                with patch.object(runtime, "transaction", side_effect=spy_tx):
+                    card_prev, card_prev_rev, _, card_needs_ref = store.preview_for_persona(
+                        owner_vienna, vienna_persona, role_id=role_vienna,
+                    )
+                self.assertEqual(tx_count, 0)
+                self.assertEqual(card_prev_rev, 3)
+                self.assertTrue(card_needs_ref)
+                self.assertEqual(card_prev.source, "compiled_card")
+                self.assertEqual(card_prev.worldview_era, "modern")
+                self.assertEqual(card_prev.allowance_metaphor, "零花钱")
+                self.assertEqual(card_prev.proactive_style(), "reserved")
+
+                # resolve() losslessly migrates old CHECK constraint, upgrades row to source='compiled_card' (rev 3 -> 4),
+                # and stays a 0-write cache hit on subsequent calls.
+                upgraded = store.resolve(owner_vienna, vienna_persona, role_id=role_vienna)
+                self.assertEqual(upgraded.source, "compiled_card")
+                self.assertEqual(upgraded.worldview_era, "modern")
+                self.assertEqual(upgraded.allowance_metaphor, "零花钱")
+                self.assertEqual(upgraded.proactive_style(), "reserved")
+                persisted_vienna, rev_after = store.get_with_revision(owner_vienna)
+                self.assertEqual(rev_after, 4)
+                self.assertEqual(persisted_vienna.source, "compiled_card")
+
+                tx_count = 0
+                with patch.object(runtime, "transaction", side_effect=spy_tx):
+                    again = store.resolve(owner_vienna, vienna_persona, role_id=role_vienna)
+                self.assertEqual(tx_count, 0)
+                self.assertEqual(again, persisted_vienna)
+
+                # 4) Dedicated soul_compiled_cards table lookup (with stale hash row ignored) + heuristic auto-upgrade.
+                role_ancient = "role-ancient-scholar"
+                owner_ancient = soul_owner_key(
+                    installation_id=runtime.installation_id,
+                    bot_id="bot-main",
+                    role_id=role_ancient,
+                )
+                ancient_persona = "江南书院青年琴师，温润知礼，偶尔带点冷幽默。"
+                ancient_hash = persona_text_hash(ancient_persona)
+                # First resolve without card -> neutral modern heuristic.
+                init_ancient = store.resolve(owner_ancient, ancient_persona, role_id=role_ancient)
+                self.assertEqual(init_ancient.source, "heuristic")
+                self.assertEqual(init_ancient.worldview_era, "modern")
+
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        """CREATE TABLE soul_compiled_cards (
+                            owner_key TEXT NOT NULL,
+                            persona_hash TEXT NOT NULL,
+                            card_json TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )"""
+                    )
+                    conn.execute(
+                        "INSERT INTO soul_compiled_cards(owner_key, persona_hash, card_json, updated_at) VALUES (?, ?, ?, ?)",
+                        (
+                            owner_ancient,
+                            "stale-hash-must-not-match",
+                            json.dumps({"worldview_era": "scifi", "allowance_metaphor": "credits"}),
+                            "2026-12-09T01:00:00Z",
+                        ),
+                    )
+                    conn.execute(
+                        "INSERT INTO soul_compiled_cards(owner_key, persona_hash, card_json, updated_at) VALUES (?, ?, ?, ?)",
+                        (
+                            owner_ancient,
+                            ancient_hash,
+                            json.dumps(
+                                {
+                                    "proactive_style": "warm",
+                                    "clingy_score": 0.35,
+                                    "tsundere_score": 0.10,
+                                    "playful_score": 0.52,
+                                    "reserved_score": 0.30,
+                                    "worldview_era": "ancient",
+                                    "allowance_metaphor": "silver_taels",
+                                }
+                            ),
+                            "2026-12-09T00:00:00Z",
+                        ),
+                    )
+
+                found_card = store._lookup_compiled_card(owner_ancient, ancient_hash)
+                self.assertIsNotNone(found_card)
+                self.assertEqual(found_card.worldview_era, "ancient")
+                upgraded_ancient = store.resolve(owner_ancient, ancient_persona, role_id=role_ancient)
+                self.assertEqual(upgraded_ancient.source, "compiled_card")
+                self.assertEqual(upgraded_ancient.worldview_era, "ancient")
+                self.assertEqual(upgraded_ancient.allowance_metaphor, "银两")
+                self.assertAlmostEqual(upgraded_ancient.humor_edge, 0.52)
+
+                # 5) manual_override_lock=True strictly blocks auto-upgrade in preview, resolve, and resolve_async(force=False).
+                role_locked = "role-locked"
+                owner_locked = soul_owner_key(
+                    installation_id=runtime.installation_id,
+                    bot_id="bot-main",
+                    role_id=role_locked,
+                )
+                locked_persona = "现代表演系女生。"
+                locked_hash = persona_text_hash(locked_persona)
+                store.save(
+                    owner_locked,
+                    PersonaSoulProfile(
+                        role_id=role_locked,
+                        clinginess=0.88,
+                        worldview_era="campus",
+                        allowance_metaphor="剧团经费",
+                        persona_hash=locked_hash,
+                        manual_override_lock=True,
+                        source="heuristic",
+                    ),
+                )
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO soul_compiled_cards(owner_key, persona_hash, card_json, updated_at) VALUES (?, ?, ?, ?)",
+                        (
+                            owner_locked,
+                            locked_hash,
+                            json.dumps({"proactive_style": "reserved", "worldview_era": "modern", "allowance_metaphor": "allowance"}),
+                            "2026-12-09T02:00:00Z",
+                        ),
+                    )
+                lock_prev, _, _, lock_needs_ref = store.preview_for_persona(
+                    owner_locked, locked_persona, role_id=role_locked,
+                )
+                self.assertFalse(lock_needs_ref)
+                self.assertTrue(lock_prev.manual_override_lock)
+                self.assertEqual(lock_prev.allowance_metaphor, "剧团经费")
+                self.assertAlmostEqual(lock_prev.clinginess, 0.88)
+
+                lock_res = store.resolve(owner_locked, locked_persona, role_id=role_locked)
+                self.assertEqual(lock_res.allowance_metaphor, "剧团经费")
+                self.assertAlmostEqual(lock_res.clinginess, 0.88)
+
+                lock_async, _, _, lock_refreshed = await store.resolve_async(
+                    owner_locked, locked_persona, role_id=role_locked, force=False,
+                )
+                self.assertFalse(lock_refreshed)
+                self.assertEqual(lock_async.allowance_metaphor, "剧团经费")
+
+                # 6) Offline legacy polluted heuristic row (with NO compiled card) still self-heals to neutral modern once.
+                role_offline = "role-offline-adult"
+                owner_offline = soul_owner_key(
+                    installation_id=runtime.installation_id,
+                    bot_id="bot-main",
+                    role_id=role_offline,
+                )
+                offline_persona = "28岁建筑设计师，平时在事务所画图。"
+                offline_hash = persona_text_hash(offline_persona)
+                store.save(
+                    owner_offline,
+                    PersonaSoulProfile(
+                        role_id=role_offline,
+                        worldview_era="campus",
+                        allowance_metaphor="饭卡",
+                        persona_hash=offline_hash,
+                        manual_override_lock=False,
+                        source="heuristic",
+                    ),
+                )
+                healed = store.resolve(owner_offline, offline_persona, role_id=role_offline)
+                self.assertEqual(healed.source, "heuristic")
+                self.assertEqual(healed.worldview_era, "modern")
+                self.assertEqual(healed.allowance_metaphor, "零花钱")
+                _, rev_healed = store.get_with_revision(owner_offline)
+                self.assertEqual(rev_healed, 2)
+                # Second resolve does not churn revision.
+                store.resolve(owner_offline, offline_persona, role_id=role_offline)
+                _, rev_healed_again = store.get_with_revision(owner_offline)
+                self.assertEqual(rev_healed_again, 2)
+            finally:
+                runtime.close()
 
     async def test_worldview_schema_alignment_and_redline_one(self):
         # Single source of truth alignment with worldview adaptation modes (zero prose regex scanning).
