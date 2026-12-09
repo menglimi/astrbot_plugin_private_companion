@@ -3326,15 +3326,11 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_request(priority=250000)
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
-        # Repair before the state check: an unconfigured plugin still runs this
-        # hook, and leaving an orphan tool-call batch untouched makes the whole
-        # AstrBot request fail with a 400 even though V2 takes no other action.
-        try:
-            removed = repair_tool_call_history(getattr(req, "contexts", None))
-        except Exception:
-            removed = 0
-        if removed:
-            logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
+        # Never mutate req.contexts in place here: AstrBot 4.30's
+        # ConversationHistoryObserver treats any in-place history rewrite as
+        # context.rebased(origin="plugin"), which rewrites persisted history and
+        # breaks KV-cache prefixes. Outbound history legality is enforced via
+        # read-only wire projection in on_agent_begin (install_core_reply_wire_projection).
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if not isinstance(state, dict):
             prepare_native_host_request(self.staging, event, req)
@@ -3353,15 +3349,6 @@ class PrivateCompanionV2StagingPlugin(Star):
             # Drain follow-ups collected before on_llm_request while keeping the
             # window open until all async preparation gathers below complete.
             self._call_apply_private_follow_ups(event, req, close_window=False)
-        # Repair an unpaired tool-call batch before the provider sees it: a
-        # missing tool result makes the whole request fail with a 400 and the
-        # provider fallback then answers without tools at all.
-        try:
-            removed = repair_tool_call_history(getattr(req, "contexts", None))
-        except Exception:
-            removed = 0
-        if removed:
-            logger.warning("[CompanionV2] 修复缺少工具结果的历史轮次 batches=%s", removed)
         prepared = state.get("prepared")
         if state.get("recall_aborted"):
             self._finish_private_followup_event(event, reason="recall_aborted")
@@ -3912,6 +3899,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from .astrbot_host.core_reply_tool_dispatch import active_core_runner
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
+        from .astrbot_host.core_reply_wire_projection import restore_core_reply_wire_projection
+        restore_core_reply_wire_projection(event, run_context)
         if is_soft_barge_in_aborted(event):
             self._finish_private_followup_event(event, reason="soft_barge_in")
         else:
@@ -4002,15 +3991,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.core_reply_external_images import observe_external_tool_end
         observe_external_tool_end(event, tool, tool_args, tool_result)
 
-    # The agent boundary is the last chance to make the history legal: the SDK
-    # converts req.contexts into run_context.messages right after the request
-    # hooks, and one unanswered assistant tool call fails the turn on every
-    # provider of the fallback chain at once. Lowest priority runs last, so this
-    # sees every other plugin's rewrite of the same request.
+    # Keep tool order canonical here without mutating req.contexts in place;
+    # outbound history sanitization runs as a read-only wire projection on the
+    # active runner so AstrBot 4.30 emits zero context.rebased(origin="plugin").
     @filter.on_llm_request(priority=-1000000)
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
-        from .astrbot_host.core_reply_history_guard import repair_request_history
-        repair_request_history(event, req)
+        from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
+        canonicalize_request_tools(req)
 
     # 外部视频插件晚于感知注入，当前视频和跨轮视频也在这里补上。优先本轮视频，
     # 避免上一条群视频的缓存占用请求，使本轮视频只剩路径占位符。最后就地改写感知
@@ -4090,6 +4077,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_begin(priority=-1000000)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
+        from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
+        if install_core_reply_wire_projection(event, run_context):
+            return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
         repair_run_context_history(event, run_context)
 

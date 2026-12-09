@@ -1233,8 +1233,136 @@ def _sync_native_contact_history(request, prepared, timeline):
         contexts.append({"role": entry[0], "content": entry[1]})
 
 
+def _timeline_keys_match(native_key, host_key) -> bool:
+    n_role, n_text = native_key
+    h_role, h_text = host_key
+    if not n_role or not n_text or n_role != h_role or not h_text:
+        return False
+    if n_text == h_text:
+        return True
+    norm_n = _normalize_sync_text(n_text)
+    norm_h = _normalize_sync_text(h_text)
+    return bool(norm_n and norm_n == norm_h)
+
+
+def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tuple[Any, str]]) -> set[int]:
+    """Reverse-suffix dual-boundary LCS alignment between native timeline and host history.
+
+    Aligns *native* (the recent ``before_input`` tail) against the relevant suffix of *host*
+    using two optimal LCS passes:
+
+    1. **Rightmost (suffix-anchored) LCS** on ``host_tail`` to locate the tightest trailing
+       aligned span ``host_tail[first_j:]`` so older repeated short utterances ("嗯/好/哈哈")
+       earlier in host history never disrupt matching.
+    2. **Leftmost LCS** restricted to ``host_tail[first_j:]``; taking the intersection of
+       matched *native* indices guarantees every matched item is 1-to-1 unambiguous, while
+       preserving text on genuinely ambiguous many-to-fewer truncations (e.g. two identical
+       turns in *native* when *host* retained only one).
+    """
+    n_len = len(native)
+    if n_len == 0 or not host:
+        return set()
+
+    max_host_window = max(n_len * 8, 256)
+    host_tail = host[-max_host_window:] if len(host) > max_host_window else host
+    m_len = len(host_tail)
+
+    # Pre-normalize non-empty keys once for O(1) cell comparisons.
+    n_exact = native
+    h_exact = host_tail
+    n_norm = [(role, _normalize_sync_text(text) if text else "") for role, text in n_exact]
+    h_norm = [(role, _normalize_sync_text(text) if text else "") for role, text in h_exact]
+
+    def _cell_match(i: int, j: int) -> bool:
+        nr, nt = n_exact[i]
+        hr, ht = h_exact[j]
+        if not nr or not nt or nr != hr or not ht:
+            return False
+        if nt == ht:
+            return True
+        nn = n_norm[i][1]
+        return bool(nn and nn == h_norm[j][1])
+
+    # Forward prefix DP: dp[i][j] = LCS(native[:i], host_tail[:j]).
+    dp = [[0] * (m_len + 1) for _ in range(n_len + 1)]
+    for i in range(1, n_len + 1):
+        row = dp[i]
+        prev_row = dp[i - 1]
+        for j in range(1, m_len + 1):
+            if _cell_match(i - 1, j - 1):
+                row[j] = prev_row[j - 1] + 1
+            else:
+                up = prev_row[j]
+                left = row[j - 1]
+                row[j] = up if up >= left else left
+
+    if dp[n_len][m_len] == 0:
+        return set()
+
+    # Pass 1: Rightmost backtrack from (n_len, m_len) to anchor on latest host suffix.
+    right_map: dict[int, int] = {}
+    i, j = n_len, m_len
+    while i > 0 and j > 0:
+        if _cell_match(i - 1, j - 1) and dp[i][j] == dp[i - 1][j - 1] + 1:
+            right_map[i - 1] = j - 1
+            i -= 1
+            j -= 1
+        elif dp[i][j] == dp[i][j - 1]:
+            j -= 1
+        else:
+            i -= 1
+
+    if not right_map:
+        return set()
+
+    first_j = min(right_map.values())
+    m2 = m_len - first_j
+
+    # Pass 2: Suffix DP on aligned window host_tail[first_j:] and leftmost forward backtrack.
+    dp_suf = [[0] * (m2 + 1) for _ in range(n_len + 1)]
+    for i in range(n_len - 1, -1, -1):
+        row = dp_suf[i]
+        next_row = dp_suf[i + 1]
+        for j2 in range(m2 - 1, -1, -1):
+            if _cell_match(i, first_j + j2):
+                row[j2] = next_row[j2 + 1] + 1
+            else:
+                down = next_row[j2]
+                right = row[j2 + 1]
+                row[j2] = down if down >= right else right
+
+    left_matched: set[int] = set()
+    i, j2 = 0, 0
+    while i < n_len and j2 < m2:
+        if _cell_match(i, first_j + j2) and dp_suf[i][j2] == dp_suf[i + 1][j2 + 1] + 1:
+            left_matched.add(i)
+            i += 1
+            j2 += 1
+        elif dp_suf[i][j2] == dp_suf[i][j2 + 1]:
+            j2 += 1
+        else:
+            i += 1
+
+    return set(right_map.keys()) & left_matched
+
+
+def format_compact_host_timeline_anchors(context: Mapping[str, Any]) -> list[str]:
+    """Build a compact lossless anchor summary ``tN@HH:MM:SS(u|a)`` for matched history turns."""
+    anchors: list[str] = []
+    for item in context.get("before_input", ()) or ():
+        if not isinstance(item, Mapping) or not item.get("text_in_host_history"):
+            continue
+        turn_id = str(item.get("turn_id") or "")
+        short_turn = turn_id.replace("turn_", "t") if turn_id.startswith("turn_") else turn_id
+        speaker = "u" if item.get("speaker") == "user" else "a"
+        stamp_raw = str(item.get("at") or "")
+        hhmmss = stamp_raw[11:19] if len(stamp_raw) >= 19 and "T" in stamp_raw else stamp_raw
+        anchors.append(f"{short_turn}@{hhmmss}({speaker})" if hhmmss else f"{short_turn}({speaker})")
+    return anchors
+
+
 def _compact_private_reply_context(context, request):
-    """Keep timing while omitting one-to-one matches in ordered host history."""
+    """Keep timing while omitting unambiguous matches in ordered host history via suffix LCS."""
     if not isinstance(context, dict):
         return context
     before = context.get("before_input", ())
@@ -1245,17 +1373,7 @@ def _compact_private_reply_context(context, request):
                else (item.get("speaker"), item["text"].strip()))
               if isinstance(item, dict) and isinstance(item.get("text"), str) else (None, "")
               for item in before]
-    native_counts, host_counts = Counter(native), Counter(host)
-    matched, bound = set(), len(host)
-    for index in range(len(native) - 1, -1, -1):
-        key = native[index]
-        if not key[1] or native_counts[key] != host_counts[key]:
-            continue
-        for position in range(bound - 1, -1, -1):
-            if host[position] == key:
-                matched.add(index)
-                bound = position
-                break
+    matched = _align_private_context_to_host(native, host)
 
     result, turns = dict(context), {}
 
@@ -1275,6 +1393,9 @@ def _compact_private_reply_context(context, request):
                 visible["turn_id"] = turn_ref(visible["turn_id"])
             if group == "before_input" and index in matched:
                 visible.pop("text", None)
+                # Redundant verbose attachments already verbatim in host history.
+                visible.pop("voice_speech", None)
+                visible.pop("image_caption", None)
                 visible["text_in_host_history"] = True
             entries.append(visible)
         result[group] = entries
@@ -1973,9 +2094,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     from astrbot.core.agent.message import TextPart
 
     dynamic_context_chars = 0
+    wire_details = details
     if details:
+        if application is not None:
+            try:
+                from .core_reply_zone_c_delta import apply_zone_c_state_delta
+                wire_details, delta_metrics = apply_zone_c_state_delta(
+                    details,
+                    event=event,
+                    request=request,
+                    prepared=prepared,
+                    application=application,
+                    now=now,
+                )
+                state["_zone_c_delta_metrics"] = delta_metrics
+            except Exception:
+                wire_details = details
         try:
-            text = _CONTEXT_PREFIX + json.dumps(details, ensure_ascii=False, sort_keys=True,
+            text = _CONTEXT_PREFIX + json.dumps(wire_details, ensure_ascii=False, sort_keys=True,
                                                 separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
         except (TypeError, ValueError):
             text = ""
@@ -1991,7 +2127,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         try:
             from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection
             record_core_reply_live_injection(
-                application, request, prepared, details if dynamic_context_chars else None,
+                application, request, prepared, wire_details if dynamic_context_chars else None,
                 state=state, dynamic_context_chars=dynamic_context_chars, now=now,
             )
         except Exception:
