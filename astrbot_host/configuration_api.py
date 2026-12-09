@@ -430,10 +430,21 @@ class ConfigurationWebAPI:
                 exact_window=True,
             )
 
+            def _host_core_reply_contract(scope_kind):
+                from .core_reply_perception import (
+                    CORE_REPLY_POLICY,
+                    CORE_REPLY_STYLE,
+                    PRIVATE_REPLY_INSTRUCTION,
+                    build_static_contract,
+                )
+                static_contract, _hoisted, _ch = build_static_contract(scope_kind, None)
+                return CORE_REPLY_POLICY, CORE_REPLY_STYLE, PRIVATE_REPLY_INSTRUCTION, static_contract
+
             def run_dry_inspect():
                 SystemPromptManagement(application, context)._authorize(operator, "configuration.read")
                 return inspect_request_assembly(
                     application, context, scenario=scenario, now=observed_at,
+                    core_reply_contract_provider=_host_core_reply_contract,
                 )
 
             payload = await asyncio.to_thread(run_dry_inspect)

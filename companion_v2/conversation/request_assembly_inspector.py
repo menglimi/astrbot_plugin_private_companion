@@ -20,15 +20,44 @@ Every returned segment reports:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 import json
 from time import perf_counter
 from typing import Any
 
+from companion_v2.conversation.private_reply_context import INSTRUCTION as _PRIVATE_REPLY_INSTRUCTION
 from companion_v2.execution.models import stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
+from companion_v2.proactive.prompts import (
+    INSTRUCTION as _CONTACT_INSTRUCTION,
+    RHYTHM_INSTRUCTION as _RHYTHM_INSTRUCTION,
+)
+
+CoreReplyContractProvider = Callable[[ScopeKind], tuple[str, str, str, str]]
+_CORE_REPLY_CONTRACT_PROVIDER: CoreReplyContractProvider | None = None
+
+
+def register_core_reply_contract_provider(provider: CoreReplyContractProvider | None) -> None:
+    """Register host-layer core-reply static contract supplier via dependency inversion."""
+    global _CORE_REPLY_CONTRACT_PROVIDER
+    _CORE_REPLY_CONTRACT_PROVIDER = provider
+
+
+def _resolve_core_reply_contract(
+    scope_kind: ScopeKind,
+    provider: CoreReplyContractProvider | None = None,
+) -> tuple[str, str, str, str]:
+    supplier = provider or _CORE_REPLY_CONTRACT_PROVIDER
+    if callable(supplier):
+        return supplier(scope_kind)
+    return (
+        "按角色人设与陪伴语境自然回应，遵循工具与事实边界。",
+        "保持自然对话节奏与口吻一致，避免机械复述上下文。",
+        _PRIVATE_REPLY_INSTRUCTION,
+        "静态表达与工具规则契约（宿主层注入）",
+    )
 
 SCENARIOS: tuple[str, ...] = (
     "private",
@@ -133,16 +162,13 @@ def _inspect_core_reply_scenario(
     now: datetime,
     overrides: Mapping[str, str],
     perception: Mapping[str, Any],
+    core_reply_contract_provider: CoreReplyContractProvider | None = None,
 ) -> list[dict[str, Any]]:
-    from astrbot_host.core_reply_perception import (
-        CORE_REPLY_POLICY,
-        CORE_REPLY_STYLE,
-        PRIVATE_REPLY_INSTRUCTION,
-        build_static_contract,
-    )
-
     is_group = scenario == "group"
     scope_kind = ScopeKind.GROUP if is_group else ScopeKind.PRIVATE
+    core_reply_policy, core_reply_style, private_reply_instruction, static_contract = (
+        _resolve_core_reply_contract(scope_kind, core_reply_contract_provider)
+    )
     segments: list[dict[str, Any]] = []
 
     persona = _safe_role_persona_text(application, context)
@@ -155,13 +181,12 @@ def _inspect_core_reply_scenario(
         text=persona,
     ))
 
-    policy_body = overrides.get("perception_policy") or CORE_REPLY_POLICY
-    style_body = overrides.get("perception_style") or CORE_REPLY_STYLE
-    static_contract, _hoisted, _ch = build_static_contract(scope_kind, None)
+    policy_body = overrides.get("perception_policy") or core_reply_policy
+    style_body = overrides.get("perception_style") or core_reply_style
     perception_sys = "\n".join(filter(None, (
         style_body,
         policy_body,
-        "" if is_group else PRIVATE_REPLY_INSTRUCTION,
+        "" if is_group else private_reply_instruction,
         static_contract,
     )))
     segments.append(_make_segment(
@@ -247,7 +272,8 @@ def _inspect_proactive_scenario(
     now: datetime,
     overrides: Mapping[str, str],
 ) -> list[dict[str, Any]]:
-    from companion_v2.proactive.prompts import INSTRUCTION as CONTACT_INSTRUCTION, RHYTHM_INSTRUCTION
+    CONTACT_INSTRUCTION = _CONTACT_INSTRUCTION
+    RHYTHM_INSTRUCTION = _RHYTHM_INSTRUCTION
 
     segments: list[dict[str, Any]] = []
     cache_sharing_on = True
@@ -356,6 +382,7 @@ def inspect_request_assembly(
     *,
     scenario: str = "private",
     now: datetime | None = None,
+    core_reply_contract_provider: CoreReplyContractProvider | None = None,
 ) -> dict[str, Any]:
     """Perform a strictly read-only dry-run assembly breakdown for one of the 5 scenarios.
 
@@ -381,6 +408,7 @@ def inspect_request_assembly(
         segments = _inspect_core_reply_scenario(
             application, context, scenario=normalized, now=current_now,
             overrides=overrides, perception=perception,
+            core_reply_contract_provider=core_reply_contract_provider,
         )
     elif normalized == "proactive_single":
         segments = _inspect_proactive_scenario(
