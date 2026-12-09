@@ -66,6 +66,7 @@ class CatalogPort:
         self.version = "model-1"
         self.texts, self.analyzed, self.fits = [], [], []
         self.failing = False
+        self.vectors = {}
 
     def binding(self, identifier, kind):
         return kind + self.version
@@ -73,8 +74,9 @@ class CatalogPort:
     def inventory(self):
         return {"embedding": [], "rerank": [], "analysis": []}
 
-    @staticmethod
-    def vector(text):
+    def vector(self, text):
+        if text in self.vectors:
+            return list(self.vectors[text])
         match = COSINE.search(text)
         cosine = float(match.group(1)) if match else 1.0
         return [cosine, (1.0 - cosine * cosine) ** 0.5, 0.0]
@@ -217,19 +219,38 @@ class ReactionConfigurationTests(unittest.TestCase):
 
 
 class LexiconTests(unittest.TestCase):
-    def test_shared_clusters_avoid_double_scoring(self):
-        self.assertEqual(reaction_lexicon.shared_clusters("高兴", "开心"), ("开心喜悦",))
-        self.assertEqual(reaction_lexicon.shared_clusters("开心", "开心"), ())
-        self.assertEqual(reaction_lexicon.shared_clusters("安慰", "抱抱"), ("安慰陪伴",))
-        self.assertEqual(reaction_lexicon.shared_clusters("今天天气不错", "抱抱"), ())
-
-    def test_negation_blocks_the_alias_and_its_bigrams(self):
-        self.assertEqual(reaction_lexicon.blocked_aliases("我并不开心"), frozenset({"开心"}))
-        self.assertNotIn("开心喜悦", reaction_lexicon.clusters("我并不开心"))
-        self.assertEqual(reaction_lexicon.shared_clusters("不开心", "开心"), ())
-        positive = "t" + "开心".encode("utf-8").hex()
-        self.assertNotIn(positive, reaction_lexicon.query_terms("不开心"))
-        self.assertIn(positive, reaction_lexicon.query_terms("开心"))
+    def test_prototype_shared_clusters_replace_legacy_lexicon_and_fail_open(self):
+        from companion_v2.decision.prototype_router import REACTION_EMOTION_ROUTES, SemanticPrototypeRouter
+        self.assertFalse(hasattr(reaction_lexicon, "CLUSTERS"))
+        self.assertFalse(hasattr(reaction_lexicon, "NEGATION"))
+        centroids = {
+            "开心喜悦": [1.0, 0.0, 0.0],
+            "安慰陪伴": [0.0, 1.0, 0.0],
+            "难过委屈": [0.0, 0.0, 1.0],
+        }
+        router = SemanticPrototypeRouter(routes=REACTION_EMOTION_ROUTES, centroids=centroids, threshold=0.62)
+        self.assertEqual(
+            reaction_lexicon.shared_clusters(
+                "高兴", "开心", query_vector=[0.98, 0.1, 0.0], document_vector=[0.95, 0.0, 0.0], router=router,
+            ),
+            ("开心喜悦",),
+        )
+        # Exact identical text avoids double-scoring.
+        self.assertEqual(
+            reaction_lexicon.shared_clusters(
+                "开心", "开心", query_vector=[1.0, 0.0, 0.0], document_vector=[1.0, 0.0, 0.0], router=router,
+            ),
+            (),
+        )
+        # Disjoint emotion vectors (e.g. negated sadness vs joy) never match.
+        self.assertEqual(
+            reaction_lexicon.shared_clusters(
+                "我并不开心", "开心", query_vector=[0.0, 0.0, 0.99], document_vector=[0.99, 0.0, 0.0], router=router,
+            ),
+            (),
+        )
+        # Missing vectors strictly Fail Open.
+        self.assertEqual(reaction_lexicon.shared_clusters("高兴", "开心"), ())
 
 
 class RankingTests(unittest.IsolatedAsyncioTestCase):
@@ -341,28 +362,56 @@ class RankingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(items["a2"]["similarity"])
         self.assertAlmostEqual(items["a2"]["score"], 0.25, places=4)
 
-    async def test_synonym_clusters_admit_a_keyword_only_match(self):
-        self.port.failing = True
+    async def test_prototype_clusters_admit_vector_matched_candidates(self):
+        from companion_v2.decision.prototype_router import REACTION_EMOTION_ROUTES, SemanticPrototypeRouter
+        router = SemanticPrototypeRouter(
+            routes=REACTION_EMOTION_ROUTES,
+            centroids={"安慰陪伴": [0.0, 1.0, 0.0], "开心喜悦": [1.0, 0.0, 0.0]},
+            threshold=0.62,
+        )
+        self.port.vectors["安慰"] = [0.0, 0.98, 0.1]
+        self.port.vectors["抱抱"] = [0.0, 0.96, 0.1]
         self.add("hug", "抱抱")
         self.add("literal", "安慰")
-        result = await self.query("安慰", shared_clusters=reaction_lexicon.shared_clusters,
-                                  lexical_fallback_weight=0.0)
+        reaction_lexicon.set_default_reaction_router(router)
+        try:
+            result = await self.query(
+                "安慰",
+                shared_clusters=reaction_lexicon.shared_clusters,
+                lexical_fallback_weight=0.0,
+            )
+        finally:
+            reaction_lexicon.set_default_reaction_router(None)
         items = {item["id"]: item for item in result["items"]}
         self.assertEqual(set(items), {"hug", "literal"})
-        self.assertAlmostEqual(items["hug"]["score"], 0.4, places=4)
-        self.assertEqual(items["hug"]["basis"], "keyword_semantic")
         self.assertEqual(items["hug"]["clusters"], ["安慰陪伴"])
         self.assertEqual(items["literal"]["clusters"], [])
 
-    async def test_negated_emotion_does_not_retrieve_positive_emotion_assets(self):
-        self.port.failing = True
+    async def test_negated_emotion_vector_does_not_retrieve_positive_emotion_assets(self):
+        self.port.vectors["我不开心"] = [0.0, 0.0, 1.0]
+        self.port.vectors["我很开心"] = [1.0, 0.0, 0.0]
+        self.port.vectors["开心"] = [1.0, 0.0, 0.0]
         self.add("positive", "开心")
-        negative = await self.query("我不开心", shared_clusters=reaction_lexicon.shared_clusters,
-                                    query_terms_fn=reaction_lexicon.query_terms,
-                                    lexical_fallback_weight=0.0)
-        positive = await self.query("我很开心", shared_clusters=reaction_lexicon.shared_clusters,
-                                    query_terms_fn=reaction_lexicon.query_terms,
-                                    lexical_fallback_weight=0.0)
+        negative = await self.query(
+            "我不开心",
+            shared_clusters=reaction_lexicon.shared_clusters,
+            query_terms_fn=reaction_lexicon.query_terms,
+            lexical_weight=0.0,
+            lexical_fallback_weight=0.0,
+            admission_similarity=0.62,
+            relevance_floor_delta=RELEVANCE_FLOOR_DELTA,
+            minimum_relevance=MINIMUM_RELEVANCE,
+        )
+        positive = await self.query(
+            "我很开心",
+            shared_clusters=reaction_lexicon.shared_clusters,
+            query_terms_fn=reaction_lexicon.query_terms,
+            lexical_weight=0.0,
+            lexical_fallback_weight=0.0,
+            admission_similarity=0.62,
+            relevance_floor_delta=RELEVANCE_FLOOR_DELTA,
+            minimum_relevance=MINIMUM_RELEVANCE,
+        )
         self.assertEqual(negative["items"], [])
         self.assertEqual([item["id"] for item in positive["items"]], ["positive"])
 

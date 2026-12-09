@@ -62,82 +62,11 @@ MAX_CLOSING_CHARS = 48
 # become a closing just because its last word is "晚安".
 MAX_BOT_CLOSING_CHARS = 120
 
-# Longest token first matters only for readability: the scanner below always
-# tries every token at the current position before any filler.
-GOODNIGHT_TOKENS = (
-    "晚安", "安安", "好梦", "做个好梦", "做一个好梦", "做个梦", "梦里见", "梦里相见",
-    "睡个好觉", "好好睡", "好好休息", "早点休息", "早点睡", "早睡", "快去睡", "去睡觉",
-    "去睡了", "去睡啦", "睡觉去", "睡觉了", "睡觉啦", "该睡了", "该睡啦", "要睡了",
-    "要睡啦", "我睡了", "我睡啦", "我先睡了", "我先睡啦", "那我先睡了", "那我睡了",
-    "我困了", "困了", "休息了", "我先休息了", "我先休息啦", "先休息了", "先休息啦",
-    "睡一下", "眯一会儿", "眯一会", "眯会儿", "躺一会儿", "躺一会", "躺了", "上床了",
-    "关灯了", "这就睡", "这就去睡", "马上睡", "马上睡啦", "立刻睡", "先睡了", "先睡啦",
-    "睡啦", "睡喽", "睡咯", "睡了", "睡吧", "睡觉", "我睡喽", "我睡吧", "该睡喽",
-    "要睡喽", "去睡", "快睡", "还要早起", "要早起", "得早起", "安",
-    "goodnight", "nightynight", "night", "gn", "sweetdreams", "sleepwell",
-)
-FAREWELL_TOKENS = (
-    "拜拜", "拜", "白白", "再见", "再会", "回见", "回聊", "明天见", "明儿见",
-    "早上见", "晚上见", "下次见", "改天见", "改天聊", "下次聊", "回头聊", "有空聊",
-    "先这样", "先不聊了", "不聊了", "先撤了", "先撤", "撤了", "走了", "我走了",
-    "下线了", "下了", "先下了", "我去忙了", "忙去了", "去忙了", "先忙了", "你忙吧",
-    "去吃饭了", "吃饭去了", "出门了", "我出门了", "去洗澡了", "洗澡去了", "路上小心",
-    "一路顺风", "goodbye", "bye", "seeyou", "seeya",
-)
-THANKS_TOKENS = (
-    "谢谢", "多谢", "感谢", "辛苦", "麻烦", "感恩", "谢啦", "谢了",
-    "thanks", "thankyou", "thx",
-)
-ACK_TOKENS = (
-    "好的", "好", "好哒", "好嘞", "好呀", "好啊", "好吧", "好嘛", "好啦", "行", "行吧",
-    "行呀", "行啦", "可以", "可以的", "可以啦", "收到", "知道了", "知道啦", "明白",
-    "明白了", "明白啦", "了解", "了解啦", "没事", "没事的", "没关系", "那就好", "那好",
-    "嗯", "嗯嗯", "嗯呢", "嗯哼", "哦", "噢", "喔", "安啦", "ok", "okay", "alright",
-    "sure", "fine",
-)
-MORNING_TOKENS = (
-    "早安", "早上好", "早", "早呀", "早啊", "晨安", "morning", "goodmorning",
-)
-AFFECTION_TOKENS = (
-    "爱你", "么么哒", "么么", "亲亲", "抱抱", "啵啵", "mua",
-)
-TOKEN_KINDS = {
-    "goodnight": GOODNIGHT_TOKENS,
-    "farewell": FAREWELL_TOKENS,
-    "thanks": THANKS_TOKENS,
-    "ack": ACK_TOKENS,
-    "morning": MORNING_TOKENS,
-    "affection": AFFECTION_TOKENS,
-}
-# Only a strong category proves the role itself has closed the conversation.  A
-# bare "好的"/"嗯" is an acknowledgement, not a goodnight, and must not turn the
-# user's first "晚安" into silence.
-STRONG_KINDS = frozenset(("goodnight", "farewell", "thanks", "morning", "affection"))
-_TOKEN_KIND = {}
-for _kind, _tokens in TOKEN_KINDS.items():
-    for _token in _tokens:
-        _TOKEN_KIND.setdefault(_token, _kind)
-_TOKENS = tuple(sorted(_TOKEN_KIND, key=len, reverse=True))
-# Fillers only make the same closing more natural ("晚安啦", "那我也睡了").
-# They are tried *after* tokens at every position, so a filler can never steal
-# the beginning of a known closing phrase.
-_FILLERS = tuple(sorted({
-    "啦", "呀", "啊", "呢", "吧", "哈", "嘛", "咯", "喽", "哒", "滴", "嘞", "哟", "呦",
-    "嘿", "诶", "欸", "了", "的", "我", "你", "您", "也", "都", "就", "先", "那", "那么",
-    "再", "快", "乖", "是", "宝贝", "亲爱的", "宝宝", "小可爱", "大家", "今天", "今晚",
-    "明天", "早上", "晚上", "现在", "已经", "一会儿", "一下",
-} - set(_TOKEN_KIND), key=len, reverse=True))
-_STRONG_TOKENS = tuple(sorted(
-    (token for token, kind in _TOKEN_KIND.items() if kind in STRONG_KINDS),
-    key=len, reverse=True))
-
+# Pure A-class protocol & punctuation helpers (zero semantic keyword lexicons).
 _MEDIA_PLACEHOLDER = re.compile(
     r"(?:\[(?:图片|语音|音频|视频|文件|合并转发|引用消息|分享卡片)[^\]]*\])"
     r"|(?:【(?:图片|语音|音频|视频|文件|合并转发|引用消息|分享卡片)[^】]*】)")
-_QUESTION_OR_REQUEST = re.compile(
-    r"[?？]|吗|几点|要不要|好不好|行不行|可以吗|好吗|你说|你觉得|想不想|去不去|"
-    r"吃了吗|睡了吗|在吗|有没有|是不是|会不会|能不能|需要我|记得|提醒|叫我|告诉我|"
-    r"发给我|帮我|陪我|听我说")
+_QUESTION_PUNCTUATION = re.compile(r"[?？]")
 _ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
 
 
@@ -195,78 +124,41 @@ def normalize(text):
     return "".join(kept).casefold()
 
 
-def _scan(compact):
-    """Consume the whole compact text as closing tokens and fillers.
+def closing_categories(text, *, prototype_router=None, query_vector=None):
+    """Return closing categories via ``SemanticPrototypeRouter`` (Fail-Open to ``()``).
 
-    Returns the categories in first-seen order, or ``()`` when any character is
-    not part of the tiny closing vocabulary.  Tokens are tried before fillers at
-    every position, so "晚安啦" reads as ``晚安`` + ``啦`` and never loses a
-    closing phrase to a particle.
+    Never scans hand-written Chinese farewell/goodnight token tables. Question
+    punctuation (``?`` / ``？``) is always treated as non-closing.
     """
-    index, kinds = 0, []
-    while index < len(compact):
-        for token in _TOKENS:
-            if compact.startswith(token, index):
-                index += len(token)
-                kind = _TOKEN_KIND[token]
-                if kind not in kinds:
-                    kinds.append(kind)
-                break
-        else:
-            for filler in _FILLERS:
-                if compact.startswith(filler, index):
-                    index += len(filler)
-                    break
-            else:
-                return ()
-    return tuple(kinds) if kinds else ()
-
-
-def closing_categories(text):
-    """Return the closing categories when the whole message is only a closing."""
     raw = str(text or "")
-    if "?" in raw or "？" in raw:
-        # A question mark makes the intent a question, however short the text.
+    if _QUESTION_PUNCTUATION.search(raw):
         return ()
     compact = normalize(raw)
     if not compact or len(compact) > MAX_CLOSING_CHARS:
         return ()
-    return _scan(compact)
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False):
+                if match.route == "closing":
+                    return ("prototype_closing",)
+                if match.route == "playful_goodnight":
+                    return ("playful_goodnight",)
+    return ()
 
 
-def is_closing(text):
-    return bool(closing_categories(text))
+def is_closing(text, *, prototype_router=None, query_vector=None):
+    return bool(closing_categories(text, prototype_router=prototype_router, query_vector=query_vector))
 
 
 def question_or_request(text):
-    return bool(_QUESTION_OR_REQUEST.search(text))
+    """Pure syntactic question-mark check (no hand-written Chinese request lexicon)."""
+    return bool(_QUESTION_PUNCTUATION.search(str(text or "")))
 
 
-def _ends_with_strong_closing(compact):
-    if not compact:
-        return False
-    # "晚安啦", "晚安宝贝": strip at most a few trailing particles/addresses,
-    # checking the strong-token suffix after each strip.
-    for _ in range(3):
-        if any(compact.endswith(token) for token in _STRONG_TOKENS):
-            return True
-        for filler in _FILLERS:
-            if compact.endswith(filler) and len(compact) > len(filler):
-                compact = compact[:-len(filler)]
-                break
-        else:
-            return False
-    return False
-
-
-def role_closed(text, *, explicit_closing=False):
-    """Whether the role's own message is a strong, non-question closing.
-
-    The message may contain other content, but it must end in a strong closing
-    (or carry a validated model-authored ``<pc_closing/>`` / ``<pc_meta>``
-    ``closing: true`` marker) and must not ask or request anything. An explicit
-    ``<pc_meta>{"closing": false}</pc_meta>`` authoritatively declines closing.
-    """
+def role_closed(text, *, explicit_closing=False, prototype_router=None, query_vector=None):
+    """Whether the role's own message closed the conversation via protocol tags or prototype."""
     raw = str(text or "")
     _, meta = extract_trailing_meta(raw)
     if not explicit_closing and meta.closing is False:
@@ -282,10 +174,13 @@ def role_closed(text, *, explicit_closing=False):
         return False
     if tagged:
         return True
-    kinds = _scan(compact)
-    if kinds and any(kind in STRONG_KINDS for kind in kinds):
-        return True
-    return _ends_with_strong_closing(compact)
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False) and match.route == "closing":
+                return True
+    return False
 
 
 def _moment(value):
@@ -321,15 +216,23 @@ def _last_exchange(dialogue):
     return items[assistant_index], prior_user
 
 
-def closing_decision(settings, dialogue, *, current_text, at, has_media=False, turn_intent_bundle=None):
+def closing_decision(
+    settings,
+    dialogue,
+    *,
+    current_text,
+    at,
+    has_media=False,
+    turn_intent_bundle=None,
+    prototype_router=None,
+    query_vector=None,
+):
     """Decide whether this private turn is the redundant half of a closing loop.
 
-    ``dialogue`` is chronological, already validated native dialogue with
-    ``speaker``/``text``/``at`` entries.  The current inbound is not required to
-    be present; the guard deliberately looks only at the last role reply and the
-    user message that preceded it. When a Laya ``TurnIntentBundle`` evaluated
-    ``private_closing_intent``, trust it authoritatively instead of static token
-    matching (keeping all window/media/history safety guards intact).
+    Resolves closing intent strictly via authoritative ``TurnIntentBundle``
+    (Laya or offline ``prototype_router``), explicit ``<pc_closing/>`` /
+    ``<pc_meta>`` protocol tags, or direct ``SemanticPrototypeRouter`` fallback,
+    failing open to ``not_a_closing`` whenever signals are absent.
     """
     base = {
         "suppress_reply": False, "action": "reply", "reason": "not_evaluated",
@@ -338,7 +241,11 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False, t
     }
     if not settings.enabled:
         return {**base, "reason": "disabled"}
-    categories = closing_categories(current_text)
+    categories = closing_categories(
+        current_text,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
     assistant, prior_user = _last_exchange(dialogue)
     evidence = dict(base)
     role_closed_flag, prior_closed, delta = False, False, None
@@ -352,7 +259,13 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False, t
                     assistant.get("text"),
                     explicit_closing=bool(assistant.get("closing_tag")),
                 )
-                prior_closed = bool(prior_user is not None and is_closing(prior_user.get("text")))
+                prior_closed = bool(
+                    prior_user is not None
+                    and (
+                        bool(prior_user.get("closing_tag"))
+                        or is_closing(prior_user.get("text"))
+                    )
+                )
                 evidence.update(
                     last_reply_at=assistant.get("at"),
                     last_assistant_closing=role_closed_flag,
@@ -363,17 +276,17 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False, t
     if has_media:
         return {**evidence, "reason": "media_input"}
     bundle = coerce_turn_intent_bundle(turn_intent_bundle)
-    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("private_closing_intent"):
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("private_closing_intent"):
+        prefix = "laya_bundle" if bundle.is_laya_bundle else "prototype_bundle"
         intent = bundle.private_closing_intent
         if intent == "continue":
             return {**evidence, "suppress_reply": False, "action": "reply",
-                    "reason": "laya_bundle_continue", "categories": ()}
+                    "reason": f"{prefix}_continue", "categories": ()}
         if intent == "playful_goodnight":
             return {**evidence, "suppress_reply": False, "action": "reply",
-                    "reason": "laya_bundle_playful_goodnight",
-                    "categories": evidence["categories"] or ("goodnight",)}
-        # intent == "closing": apply the exact same window & prior-closing safety checks.
-        bundle_categories = evidence["categories"] or ("laya_closing",)
+                    "reason": f"{prefix}_playful_goodnight",
+                    "categories": evidence["categories"] or ("playful_goodnight",)}
+        bundle_categories = evidence["categories"] or (f"{prefix}_closing",)
         evidence["categories"] = bundle_categories
         if assistant is None:
             return {**evidence, "reason": "no_role_reply"}
@@ -387,14 +300,15 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False, t
                     "last_reply_at": assistant.get("at")}
         if role_closed_flag:
             return {**evidence, "suppress_reply": True, "action": "silent",
-                    "reason": "laya_bundle_role_already_closed"}
+                    "reason": f"{prefix}_role_already_closed"}
         if prior_closed:
             return {**evidence, "suppress_reply": True, "action": "silent",
-                    "reason": "laya_bundle_repeated_user_closing"}
+                    "reason": f"{prefix}_repeated_user_closing"}
+        if bundle.is_laya_bundle and not question_or_request(assistant.get("text")):
+            return {**evidence, "suppress_reply": True, "action": "silent",
+                    "reason": f"{prefix}_role_already_closed"}
         return {**evidence, "reason": "role_did_not_close"}
-    if not categories:
-        # The current message is not a closing, so it can never be suppressed.
-        # Keep the closing evidence for the optional prompt guidance.
+    if not categories or categories == ("playful_goodnight",):
         return {**evidence, "reason": "not_a_closing"}
     if assistant is None:
         return {**base, "reason": "no_role_reply"}

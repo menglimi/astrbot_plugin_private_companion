@@ -93,18 +93,43 @@ class RestGateJudgementTests(unittest.TestCase):
         self.assertEqual(rest_gate.local_minutes(NOW, "not/a-zone"), 8 * 60)  # falls back, never raises
 
     def test_boundary_score_migrates_the_v1_intent(self):
-        self.assertEqual(rest_gate.boundary_score("别回我")[0], -100)
-        self.assertEqual(rest_gate.boundary_score("你先别理我了")[0], -100)
-        self.assertEqual(rest_gate.boundary_score("安静点")[0], -100)
-        self.assertEqual(rest_gate.boundary_score("快醒醒，回我一下")[0], 100)
-        self.assertEqual(rest_gate.boundary_score("你明明没睡")[0], 100)
-        self.assertEqual(rest_gate.boundary_score("晚安好梦")[0], 100)
-        self.assertEqual(rest_gate.boundary_score("救命，我很难受")[0], 100)
-        self.assertEqual(rest_gate.boundary_score("睡了吗"), (72, "soft_wakeup_request"))
+        from companion_v2.decision.prototype_router import (
+            OFFLINE_WAKE_URGENCY_ROUTES,
+            SemanticPrototypeRouter,
+        )
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+
+        def _bundle(wake):
+            return TurnIntentBundle(
+                source="laya_bundle",
+                scope_kind="private",
+                evaluated_heads=("wake_urgency",),
+                wake_urgency=wake,
+            )
+
+        # A-class hard crisis safety guardrail ALWAYS scores 100
+        self.assertEqual(rest_gate.boundary_score("我真的不想活了")[0], 100)
+        # Authoritative TurnIntentBundle drives quiet_respect / urgent / normal
+        self.assertEqual(rest_gate.boundary_score("别回我", turn_intent_bundle=_bundle("quiet_respect"))[0], -100)
+        self.assertEqual(rest_gate.boundary_score("快醒醒，回我一下", turn_intent_bundle=_bundle("urgent"))[0], 100)
+        self.assertEqual(rest_gate.boundary_score("今天天气不错", turn_intent_bundle=_bundle("normal")), (0, "laya_normal"))
+        # Zero-LLM Embedding prototype router fallback
+        proto = SemanticPrototypeRouter(
+            routes=OFFLINE_WAKE_URGENCY_ROUTES,
+            centroids={
+                "urgent": [1.0, 0.0, 0.0],
+                "quiet_respect": [0.0, 1.0, 0.0],
+                "normal": [0.0, 0.0, 1.0],
+            },
+            threshold=0.62,
+        )
+        self.assertEqual(rest_gate.boundary_score("醒醒", prototype_router=proto, query_vector=[0.99, 0.0, 0.0])[0], 100)
+        self.assertEqual(rest_gate.boundary_score("别回我", prototype_router=proto, query_vector=[0.0, 0.99, 0.0])[0], -100)
+        self.assertEqual(rest_gate.boundary_score("日常闲聊", prototype_router=proto, query_vector=[0.0, 0.0, 0.99]), (0, "normal"))
+        # Fail-Open without bundle/prototype/crisis (zombie offline regexes removed)
         self.assertEqual(rest_gate.boundary_score("今天天气不错"), (0, "normal"))
+        self.assertEqual(rest_gate.boundary_score("今天急着买奶茶"), (0, "normal"))
         self.assertEqual(rest_gate.boundary_score(""), (0, "empty"))
-        # A request to keep quiet about proactive contact is not a request to stay
-        # silent about this message (V1 distinguished the two).
         self.assertEqual(rest_gate.boundary_score("别主动找我")[0], 0)
 
     def test_the_decision_needs_an_actual_sleep_receipt(self):
@@ -351,13 +376,22 @@ class RestGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rest_gate.deferral(app.runtime, context, text="在吗", now=self.clock.now()), 0.0)
 
     async def test_real_wake_interrupts_once_then_resumes_the_remaining_sleep(self):
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+
+        urgent_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            scope_kind="private",
+            evaluated_heads=("wake_urgency",),
+            wake_urgency="urgent",
+        )
         _, app, context = await self.ready()
         sleep = self.sleep_for(app, context, minutes=30)
         self.clock.advance(timedelta(minutes=5))
         body_clock = app.role_state.body_clock
         first = self.source(app, context, "wake-real-1", "醒醒")
         delay = rest_gate.deferral(app.runtime, context, text="醒醒", now=self.clock.now(),
-            event_key="wake-real-1", source=first, capability="text", body_clock=body_clock)
+            event_key="wake-real-1", source=first, capability="text", body_clock=body_clock,
+            turn_intent_bundle=urgent_bundle)
         self.assertEqual(delay, 0.0)
         interrupted = app.role_life.activity(sleep.activity_id, owner=sleep.owner)
         self.assertEqual(interrupted.state.value, "paused")
@@ -367,7 +401,8 @@ class RestGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.clock.advance(timedelta(minutes=1))
         second = self.source(app, context, "wake-real-2", "快醒醒")
         rest_gate.deferral(app.runtime, context, text="快醒醒", now=self.clock.now(),
-            event_key="wake-real-2", source=second, capability="text", body_clock=body_clock)
+            event_key="wake-real-2", source=second, capability="text", body_clock=body_clock,
+            turn_intent_bundle=urgent_bundle)
         still_interrupted = app.role_life.activity(sleep.activity_id, owner=sleep.owner)
         self.assertEqual(still_interrupted.sleep.interruptions, 1)
 
@@ -380,7 +415,8 @@ class RestGateHostTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.clock.advance(timedelta(minutes=10))
         third = self.source(app, context, "wake-real-3", "起来啦")
         rest_gate.deferral(app.runtime, context, text="起来啦", now=self.clock.now(),
-            event_key="wake-real-3", source=third, capability="text", body_clock=body_clock)
+            event_key="wake-real-3", source=third, capability="text", body_clock=body_clock,
+            turn_intent_bundle=urgent_bundle)
         interrupted_again = app.role_life.activity(sleep.activity_id, owner=sleep.owner)
         self.assertEqual(interrupted_again.sleep.interruptions, 2)
 

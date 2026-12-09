@@ -1,104 +1,119 @@
-"""Communication-shaped synonym clusters for reaction lookup, without an embedding model.
+"""Embedding Semantic Prototype emotion cluster matcher for reaction lookup.
 
-V1 kept a deliberately small cluster table next to its reaction catalog and used
-it twice: a shared cluster added a soft score (``reaction_asset_library.py:45-59``,
-``:1298-1305``) and an alias sitting behind a negation such as "不开心" was blocked
-from becoming a positive keyword hit (``:57-59``, ``:1162-1169``).  Both behaviours
-are migrated here.  The table is prompt material, not an operator bound, so it
-stays a module constant instead of a registered configuration field.
+Replaces the legacy 83-word hand-maintained ``CLUSTERS`` synonym dictionary and
+``NEGATION`` regex with zero-LLM ``<0.3 ms`` normalized centroid routing via
+:class:`companion_v2.decision.prototype_router.SemanticPrototypeRouter`.
 
-Alignment with :func:`companion_v2.memory.search.terms`: V2 tokenises CJK words
-into their bigrams, so a naive alias table would score "安慰" twice — once as the
-literal bigram and once again as a cluster bonus.  :func:`shared_clusters`
-therefore drops clusters whose alias already matched literally on *both* sides,
-and :func:`query_terms` drops the bigrams that only exist because a negated alias
-was split apart.
+When an embedding prototype router and vectors are available, both the query and
+candidate reaction descriptions are projected onto the 10 canonical emotion
+prototype centroids with Fail-Open threshold ``tau = 0.62``. When vectors are
+absent, this module strictly Fails Open (returning empty cluster matches) rather
+than guessing from brittle Chinese keyword tables.
 """
 
-import re
-from functools import lru_cache
+from __future__ import annotations
 
+import re
+from typing import Any
+
+from companion_v2.decision.prototype_router import (
+    DEFAULT_PROTOTYPE_THRESHOLD,
+    REACTION_EMOTION_ROUTES,
+    SemanticPrototypeRouter,
+)
 from companion_v2.memory.search import terms
 
 
-# Same ten communication-oriented clusters as V1; a shared cluster only adds a
-# soft score and never replaces an explicit tag or the caller's own intent.
-CLUSTERS = {
-    "开心喜悦": ("开心", "高兴", "快乐", "愉快", "喜悦", "欢喜", "兴奋", "好耶", "庆祝", "鼓掌"),
-    "安慰陪伴": ("安慰", "抱抱", "抱一抱", "陪伴", "哄哄", "哄一下", "心疼", "安抚", "鼓励", "加油", "没关系", "别难过", "别伤心"),
-    "无语无奈": ("无语", "无奈", "服了", "不想说话", "说不出话", "沉默", "叹气", "扶额", "摊手"),
-    "害羞脸红": ("害羞", "腼腆", "不好意思", "脸红", "扭捏"),
-    "难过委屈": ("难过", "伤心", "低落", "委屈", "不开心", "不高兴", "想哭", "哭哭"),
-    "惊讶意外": ("惊讶", "震惊", "意外", "吃惊", "啊这"),
-    "生气恼火": ("生气", "恼火", "气愤", "发火", "愤怒"),
-    "吐槽接梗": ("吐槽", "嫌弃", "质疑", "调侃", "接梗", "开玩笑"),
-    "赞同回应": ("赞同", "同意", "认可", "点头", "收到", "可以"),
-    "拒绝摇头": ("拒绝", "不要", "才不要", "不行", "摇头", "走开"),
-}
-NEGATION = re.compile(r"(?:不是|并非|不|没|未|别|莫|无)(?:太|很|怎么|再|够|那么|特别)?$")
-_ALIASES = tuple(sorted({alias for aliases in CLUSTERS.values() for alias in aliases}, key=len, reverse=True))
+EMOTION_PROTOTYPE_NAMES: tuple[str, ...] = tuple(route.name for route in REACTION_EMOTION_ROUTES)
+_DEFAULT_ROUTER: SemanticPrototypeRouter | None = None
 
 
-def normalize(value):
-    """V1 ``_semantic_features``: keep word characters only, case-folded."""
+def set_default_reaction_router(router: SemanticPrototypeRouter | None) -> None:
+    """Install (or clear) the active embedding-backed emotion prototype router."""
+    global _DEFAULT_ROUTER
+    _DEFAULT_ROUTER = router
+
+
+def get_default_reaction_router() -> SemanticPrototypeRouter | None:
+    """Return the active embedding-backed emotion prototype router, if built."""
+    return _DEFAULT_ROUTER
+
+
+def normalize(value: Any) -> str:
+    """Keep word characters only, case-folded."""
     return re.sub(r"[\W_]+", "", str(value or "").casefold())
 
 
-def blocked_aliases(value):
-    """Aliases preceded by a negation such as "不开心" or "并不高兴"."""
-    text = normalize(value)
-    if not text:
+def match_emotion_clusters(
+    vector: Any,
+    *,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+    top_k: int = 2,
+) -> frozenset[str]:
+    """Match an embedding vector against the 10 emotion centroids in ``<0.3 ms``."""
+    active_router = router if router is not None else _DEFAULT_ROUTER
+    if active_router is None or not active_router.is_ready or vector is None:
         return frozenset()
-    blocked = set()
-    for alias in _ALIASES:
-        start = text.find(alias)
-        while start >= 0:
-            if NEGATION.search(text[max(0, start - 8):start]):
-                blocked.add(alias)
-            start = text.find(alias, start + max(1, len(alias)))
-    return frozenset(blocked)
+    hits = active_router.top_k_vectors(vector, k=top_k, threshold=threshold)
+    return frozenset(name for name, _score in hits)
 
 
-def clusters(value):
-    """Cluster names reachable through a non-negated alias of ``value``."""
-    text = normalize(value)
-    if not text:
-        return frozenset()
-    blocked = blocked_aliases(value)
-    return frozenset(name for name, aliases in CLUSTERS.items()
-                     if any(alias in text and alias not in blocked for alias in aliases))
+def clusters(
+    value: Any,
+    *,
+    vector: Any = None,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+) -> frozenset[str]:
+    """Return emotion clusters strictly from embedding prototype similarity (Fail-Open)."""
+    del value
+    return match_emotion_clusters(vector, router=router, threshold=threshold)
 
 
-@lru_cache(maxsize=128)
-def _query_side(value):
-    """Per-query features; the scan path asks for the same query once per item."""
-    text = normalize(value)
-    blocked = {token for alias in blocked_aliases(value) for token in terms(alias)}
-    return (clusters(value), frozenset(blocked), text)
+def shared_clusters(
+    query: Any,
+    document: Any,
+    *,
+    query_vector: Any = None,
+    document_vector: Any = None,
+    router: SemanticPrototypeRouter | None = None,
+    threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
+) -> tuple[str, ...]:
+    """Emotion clusters shared between query & document via normalized prototype vectors.
 
-
-def shared_clusters(query, document):
-    """Cluster names shared by both texts, minus clusters the lexical layer scored.
-
-    Called per candidate by :class:`~companion_v2.model_gateway.semantic_search.CatalogSearch`,
-    so the query side is memoised: a real catalog scan asks the same question once
-    per item.
+    Avoids double-scoring exact lexical matches and strictly Fails Open to ``()``
+    when embedding vectors or a built prototype router are unavailable.
     """
-    query_clusters, blocked, query_text = _query_side(query)
+    query_text = normalize(query)
     document_text = normalize(document)
-    if not query_text or not document_text:
+    if not query_text or not document_text or query_text == document_text:
         return ()
-    shared = query_clusters & clusters(document)
-    return tuple(sorted(name for name in shared
-                        if not any(alias in query_text and alias in document_text for alias in CLUSTERS[name])))
+    active_router = router if router is not None else _DEFAULT_ROUTER
+    if active_router is None or not active_router.is_ready:
+        return ()
+    if query_vector is None or document_vector is None:
+        return ()
+    q_clusters = match_emotion_clusters(query_vector, router=active_router, threshold=threshold)
+    if not q_clusters:
+        return ()
+    d_clusters = match_emotion_clusters(document_vector, router=active_router, threshold=threshold)
+    return tuple(sorted(q_clusters & d_clusters))
 
 
-def query_terms(value):
-    """V2 bigram terms with negated aliases removed (V1 ``find``:1165-1169).
+def query_terms(value: Any) -> tuple[str, ...]:
+    """Clean deduplicated search bigrams without any hand-maintained synonym table."""
+    return tuple(dict.fromkeys(terms(value)))
 
-    The bigram split of "不开心" contains "开心"; keeping it would turn a negated
-    phrase into the positive keyword hit the negation pattern exists to prevent.
-    """
-    _clusters, blocked, _text = _query_side(value)
-    return tuple(token for token in dict.fromkeys(terms(value))
-                 if token not in blocked)
+
+__all__ = [
+    "EMOTION_PROTOTYPE_NAMES",
+    "REACTION_EMOTION_ROUTES",
+    "clusters",
+    "get_default_reaction_router",
+    "match_emotion_clusters",
+    "normalize",
+    "query_terms",
+    "set_default_reaction_router",
+    "shared_clusters",
+]
