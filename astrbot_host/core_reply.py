@@ -1334,11 +1334,18 @@ def prepare_core_reply_event(
             # other protocol cleanup to presentation so its diagnostics
             # (removed-text/tool-call notes) still run.
             raw_message = _plain_text(message)
-            from companion_v2.conversation.text_processing import has_internal_trailing_protocol
+            from companion_v2.conversation.text_processing import (
+                has_internal_trailing_protocol,
+                has_turn_done_sentinel,
+            )
             if has_internal_trailing_protocol(raw_message):
                 from .core_reply_presentation import strip_internal_expression_message
                 message = strip_internal_expression_message(message)
                 if message is None:
+                    if has_turn_done_sentinel(raw_message):
+                        state["_turn_done_sentinel"] = True
+                        state["silent_suppressed"] = True
+                        finish_core_reply_presence(event)
                     return None
             if not is_core_delivery_guard_active(event, state):
                 external_meta = getattr(message, "_companion_generated_image_meta", None)
@@ -1378,7 +1385,11 @@ def prepare_core_reply_event(
             if state.get("_prepared_decoration"):
                 from .core_reply_segmentation import unwrap_core_forward_node
                 message = unwrap_core_forward_node(event, message)
-            from .core_reply_idempotency import NATIVE_TOOL_CHECKED_ATTR, should_drop_native_tool_response
+            from .core_reply_idempotency import (
+                NATIVE_TOOL_CHECKED_ATTR,
+                evaluate_completed_turn_suppression,
+                should_drop_native_tool_response,
+            )
             native_tool_checked = getattr(message, NATIVE_TOOL_CHECKED_ATTR, False)
             from .core_reply_reaction_delivery import capture_core_reaction_intent
             capture_core_reaction_intent(event, message)
@@ -1388,13 +1399,23 @@ def prepare_core_reply_event(
             voice_source = getattr(message, "_companion_v2_voice_source", _plain_text(message))
             message = present_core_reply_message(event, message, from_stream=True)
             if message is None:
-                if state.get("_text_presentation_removed"):
+                if state.get("_turn_done_sentinel"):
+                    finish_core_reply_presence(event)
+                elif state.get("_text_presentation_removed"):
                     suppress_recalled_turn_history(event)
                 return None
             if state.get("_voice_authored") and hasattr(message, "chain"):
                 object.__setattr__(message, "_companion_v2_voice_source", voice_source)
-            if not native_tool_checked and should_drop_native_tool_response(event, message):
-                return None
+            if not native_tool_checked:
+                suppress_turn, reaction_only, _reason = evaluate_completed_turn_suppression(event, message)
+                if suppress_turn:
+                    if reaction_only:
+                        delivered_attachment, attachment_result = await deliver_deferred_reaction(*args, **kwargs)
+                        if delivered_attachment:
+                            return attachment_result
+                    return None
+                if should_drop_native_tool_response(event, message):
+                    return None
             if not state.get("_async_post_text_delivery") and sent_core_text(message).strip():
                 from .core_reply_reaction_delivery import prefetch_core_reaction_image
                 prefetch_core_reaction_image(event, message, authorize=state["_authorize_media_prefetch"])

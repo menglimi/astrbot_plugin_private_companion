@@ -809,6 +809,19 @@ class CoreReplyToolSession:
             unconfirmed.add(key)
             raise TaskError("interaction_poke_unknown", "戳一戳没有拿到平台确认；不要重复调用。") from None
         attempted.append(key)
+        from .core_reply_idempotency import record_turn_delivery
+        record_turn_delivery(
+            self.event,
+            tool="companion_v2_interaction_poke",
+            target_session=getattr(self.event, "unified_msg_origin", ""),
+            current_session=getattr(self.event, "unified_msg_origin", ""),
+            modality="action_only",
+            has_text=False,
+            has_mention=False,
+            has_media=False,
+            finish_turn=False,
+            confirmed=True,
+        )
         logger.info("[CompanionV2] 按需戳一戳 action=%s target=%s", action, user_id)
         return {"state": "succeeded", "effect": "committed",
                 "payload": {"action": action, "target": user_id, "display": display}}
@@ -1227,6 +1240,19 @@ class CoreReplyToolSession:
         if callable(record_qq):
             record_qq(had_record=False)
         record_core_reply_delivery(self.event, outbound)
+        from .core_reply_idempotency import record_turn_delivery
+        record_turn_delivery(
+            self.event,
+            tool=f"companion_v2_{action.replace('.', '_')}",
+            target_session=getattr(self.event, "unified_msg_origin", ""),
+            current_session=getattr(self.event, "unified_msg_origin", ""),
+            modality="media_only",
+            has_text=False,
+            has_mention=False,
+            has_media=True,
+            finish_turn=False,
+            confirmed=True,
+        )
         if "send_returns" in self.state:
             self.state["send_returns"] += 1
 

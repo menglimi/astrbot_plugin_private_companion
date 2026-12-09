@@ -356,3 +356,133 @@ class CoreReplyNativeSendTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TaskError):
             await tool.call(wrapper, **arguments)
         self.platform.send_by_session.assert_awaited_once()
+
+    async def test_group_mention_send_suppresses_reworded_final_reply_and_emits_sentinel_receipt(self):
+        from astrbot.core.message.components import At, Plain
+        from astrbot.core.message.message_event_result import MessageChain, MessageEventResult, ResultContentType
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+        from astrbot_host.core_reply_segmentation import activate_core_reply_segmentation, prepare_core_reply_segmentation
+
+        event, wrapper, tool = self.prepare()
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        state["prepared"].update(channel="group", segmentation_settings={
+            "rule_mode": "paragraphs", "min_segment_chars": 1, "max_segments": 3,
+            "part_gap_mode": "fixed", "part_gap_ms": 0})
+        prepare_core_reply_segmentation(event)
+
+        receipt = await tool.call(wrapper, messages=[
+            {"type": "mention_user", "mention_user_id": "200"},
+            {"type": "plain", "text": " 被点名了，出来一下"},
+        ])
+        self.assertIn("<pc_turn_done/>", receipt)
+        self.platform.send_by_session.assert_awaited_once()
+        sent_chain = self.platform.send_by_session.call_args.args[1]
+        self.assertTrue(any(isinstance(c, At) and str(c.qq) == "200" for c in sent_chain.chain))
+
+        # Reworded multi-sentence final reply is completely suppressed by TurnDeliveryLedger
+        reworded = "对方，被点名了，出来说两句\n\n大家都在等你呢"
+        event.set_result(MessageEventResult().message(reworded)
+                         .set_result_content_type(ResultContentType.LLM_RESULT))
+        activate_core_reply_delivery_guard(event)
+        activate_core_reply_segmentation(event)
+        await event.send(MessageChain(chain=[Plain(reworded)]))
+        self.assertEqual(event.sent, [])
+
+    async def test_turn_done_sentinel_silences_cleanly_without_removal_error(self):
+        from astrbot.core.message.components import Plain
+        from astrbot.core.message.message_event_result import MessageChain, MessageEventResult, ResultContentType
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+
+        event, wrapper, tool = self.prepare()
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        state["prepared"]["channel"] = "group"
+        await tool.call(wrapper, messages=[
+            {"type": "mention_user", "mention_user_id": "200"},
+            {"type": "plain", "text": "出来一下"},
+        ])
+        event.set_result(MessageEventResult().message("<pc_turn_done/>")
+                         .set_result_content_type(ResultContentType.LLM_RESULT))
+        activate_core_reply_delivery_guard(event)
+        await event.send(MessageChain(chain=[Plain("<pc_turn_done/>")]))
+        self.assertEqual(event.sent, [])
+        self.assertTrue(state.get("_turn_done_sentinel"))
+        self.assertFalse(state.get("_text_presentation_removed"))
+
+    async def test_group_explicit_finish_turn_false_keeps_new_segment_and_drops_repeated_segment(self):
+        from astrbot.core.message.components import Plain
+        from astrbot.core.message.message_event_result import MessageChain, MessageEventResult, ResultContentType
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+        from astrbot_host.core_reply_segmentation import activate_core_reply_segmentation, prepare_core_reply_segmentation
+
+        event, wrapper, tool = self.prepare()
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        state["prepared"].update(channel="group", segmentation_settings={
+            "rule_mode": "paragraphs", "min_segment_chars": 1, "max_segments": 3,
+            "part_gap_mode": "fixed", "part_gap_ms": 0})
+        prepare_core_reply_segmentation(event)
+        await tool.call(
+            wrapper,
+            finish_turn=False,
+            messages=[
+                {"type": "mention_user", "mention_user_id": "200"},
+                {"type": "plain", "text": "被点名了，出来一下"},
+            ],
+        )
+        final = "被点名了，出来一下\n\n对了顺便回你刚问的事"
+        event.set_result(MessageEventResult().message(final)
+                         .set_result_content_type(ResultContentType.LLM_RESULT))
+        activate_core_reply_delivery_guard(event)
+        activate_core_reply_segmentation(event)
+        await event.send(MessageChain(chain=[Plain(final)]))
+        delivered = [part.text for chain in event.sent for part in chain if isinstance(part, Plain)]
+        self.assertEqual(delivered, ["对了顺便回你刚问的事"])
+
+    async def test_managed_stream_suppresses_after_completed_mention_and_keeps_reaction_only(self):
+        from astrbot.core.message.components import Plain
+        from astrbot.core.message.message_event_result import MessageChain
+        from astrbot_host.core_reply import activate_core_reply_delivery_guard
+        from astrbot_host.core_reply_segmentation import (
+            prepare_core_reply_segmentation, send_managed_core_stream,
+        )
+
+        event, wrapper, tool = self.prepare()
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        state["prepared"].update(channel="group", segmentation_settings={
+            "min_segment_chars": 1, "part_gap_mode": "fixed", "part_gap_ms": 0})
+        prepare_core_reply_segmentation(event)
+        await tool.call(wrapper, messages=[
+            {"type": "mention_user", "mention_user_id": "200"},
+            {"type": "plain", "text": "被点名了"},
+        ])
+        reaction_calls = []
+        state["_reaction_reply"] = {"enabled": True, "intent": "wave", "attempted": False}
+        async def fake_deliver_reaction(*_a, **_kw):
+            reaction_calls.append("delivered")
+            state["_reaction_reply"]["attempted"] = True
+            return True, "sticker"
+        state["_deliver_deferred_reaction"] = fake_deliver_reaction
+        activate_core_reply_delivery_guard(event)
+
+        async def gen():
+            yield MessageChain(chain=[Plain("对方，出来说两句。")])
+
+        await send_managed_core_stream(event, gen())
+        self.assertEqual(event.sent, [])
+        self.assertEqual(reaction_calls, ["delivered"])
+
+    async def test_mixed_image_with_mention_and_text_preserves_all_parts_without_voice_deferral(self):
+        from astrbot.core.message.components import At, Image, Plain
+        event, wrapper, tool = self.prepare()
+        state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        state["prepared"]["channel"] = "group"
+        await tool.call(wrapper, messages=[
+            {"type": "mention_user", "mention_user_id": "200"},
+            {"type": "plain", "text": "看这张图"},
+            {"type": "image", "url": "https://example.invalid/pic.png"},
+        ])
+        sent_chain = self.platform.send_by_session.call_args.args[1]
+        types = [type(part) for part in sent_chain.chain]
+        self.assertIn(At, types)
+        self.assertIn(Plain, types)
+        self.assertIn(Image, types)
+        self.assertEqual(sent_chain.get_plain_text(), "看这张图")

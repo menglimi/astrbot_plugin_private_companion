@@ -39,10 +39,20 @@ def agent_presence_done(event, response):
     pending = (is_core_sendable_message(chain) if chain is not None else bool(text))
     sent = event.get_extra("_send_message_to_user_current_session_plain_texts", [])
     components = getattr(chain, "chain", ())
+    from companion_v2.conversation.text_processing import has_turn_done_sentinel, strip_internal_expression_protocol
+    if text and has_turn_done_sentinel(text) and not strip_internal_expression_protocol(text).strip():
+        pending = False
     if text and isinstance(sent, list) and text in sent and all(
             getattr(getattr(part, "type", None), "name", None) in {"Plain", "At", "Reply"}
             for part in components):
         pending = False  # AstrBot skips the already delivered tool text.
+    if pending:
+        from .core_reply_idempotency import evaluate_completed_turn_suppression
+        suppressed, _reaction_only, _reason = evaluate_completed_turn_suppression(
+            event, chain if chain is not None else text
+        )
+        if suppressed:
+            pending = False
     if getattr(response, "role", None) != "assistant" or not pending:
         finish_core_reply_presence(event)
 
@@ -61,8 +71,17 @@ def result_presence(event):
         finish_core_reply_presence(event)
         return
     text = result.get_plain_text().strip()
+    from companion_v2.conversation.text_processing import has_turn_done_sentinel, strip_internal_expression_protocol
+    if text and has_turn_done_sentinel(text) and not strip_internal_expression_protocol(text).strip():
+        finish_core_reply_presence(event)
+        return
     sent = event.get_extra("_send_message_to_user_current_session_plain_texts", [])
     if text and isinstance(sent, list) and text in sent and all(
             getattr(getattr(part, "type", None), "name", None) in {"Plain", "At", "Reply"}
             for part in result.chain):
+        finish_core_reply_presence(event)
+        return
+    from .core_reply_idempotency import evaluate_completed_turn_suppression
+    suppressed, _reaction_only, _reason = evaluate_completed_turn_suppression(event, result)
+    if suppressed:
         finish_core_reply_presence(event)
