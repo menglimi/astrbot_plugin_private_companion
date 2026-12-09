@@ -103,7 +103,7 @@ BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
     "APIConnectionError", "RemoteProtocolError",
 })
 BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
-BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({"calendar_planning", "role_state"})
+BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({"calendar_planning", "role_state", "phone_action"})
 MAX_BACKGROUND_VALIDATION_RETRIES = 1
 VALIDATION_RETRY_MIN_SECONDS = 5
 
@@ -398,7 +398,7 @@ class LocalModelGateway:
             and round_count <= 1
             and completion.usage_known
             and not strict_schema_enforced
-            and (downgraded_or_unconstrained or first_error.parsed_json)
+            and (downgraded_or_unconstrained or first_error.parsed_json or base_request.output_format == "phone_action")
         )
         if not eligible_for_retry:
             await asyncio.to_thread(
@@ -643,10 +643,11 @@ class LocalModelGateway:
         except _PhoneFormatRejected as error:
             retry_round = round_no + 1
             request = envelope.original
-            repair = ("上一次回复无法解析，手机尚未执行指令。依据同一画面重新给出一个完整 JSON 动作。"
-                      "只输出以花括号包住的对象，使用双引号，保留动作协议要求的字段。"
-                      '当前确实无法继续时输出 {"action":"fail","reason":"具体原因"}。')
-            retry = replace(envelope, original=replace(request, instruction=request.instruction + "\n\n" + repair))
+            repair = ("上一次输出无法解析，手机尚未执行这一步。根据同一画面与目标重发一个完整 JSON 对象。"
+                      "从 { 开始、到 } 结束，字段名和字符串用英文双引号，坐标用整数。"
+                      "使用本轮允许的一个 kind，填写该动作所需字段。")
+            user_instruction = "\n\n".join(filter(None, (request.user_instruction, repair)))
+            retry = replace(envelope, original=replace(request, user_instruction=user_instruction))
             logger.warning("Retrying an invalid phone decision with a format correction task=%s", run.task.task_id)
             return await self._generate_chain(
                 run, plan, retry, retry_round, tuple(enumerate(plan.providers))[error.provider_position:],

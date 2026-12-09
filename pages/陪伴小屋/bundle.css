@@ -17551,6 +17551,7 @@ body.room-editing .product-scope{display:none}
 .phone-usage-page .wb-field:has(.wb-switch) > .wb-field-main > .wb-field-error { grid-column: 1 / -1; grid-row: 3; }
 /* 「输入方式与步数上限」：中文输入方式横跨首行（分段开关右对齐），两个数值项组成完美对称第二行。 */
 .phone-usage-page [data-wb-group="typing"] [data-wb-row="unicode_input"] { grid-column: 1 / -1; }
+.phone-usage-page [data-wb-group="payments"] [data-wb-row="payment_confirmation"] { grid-column: 1 / -1; }
 .phone-usage-page [data-wb-group="typing"] [data-wb-row="unicode_input"] > .wb-field-main { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
 .phone-usage-page [data-wb-group="typing"] [data-wb-row="unicode_input"] > .wb-field-main > .wb-label { grid-column: 1; grid-row: 1; }
 .phone-usage-page [data-wb-group="typing"] [data-wb-row="unicode_input"] > .wb-field-main > .wb-control { grid-column: 2; grid-row: 1; width: auto; justify-self: end; }

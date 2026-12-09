@@ -219,8 +219,12 @@ EVIDENCE_SPEC = ToolSpec("turn.evidence", "读取本轮已认证发言的证据�
 PHONE_TASK_INSTRUCTION = (
     "调用 phone.task.start 时，目标要保留用户交办的全部细节，包括数量、规格、配送方式、红包和优惠条件、明确要求填写的备注和停止条件。"
     "用户交办手机操作或调整当前订单时，先调用此工具，再根据回执回复。"
+    "同一私聊正在执行任务时，对方补充条件、改选目标，或确认刚商定的替代方案，使用 revise_current=true 更新原任务。"
+    "把新目标、明确排除项和仍有效的原要求写全。只在从当前结账页或其选项弹层接续时同时设置 resume_checkout=true。"
+    "只是问进度时沿用回执。工具返回 phone_busy 时只解释当前占用，避免同一轮重复登记或承诺继续重试。"
+    "phone_revision_unavailable 表示当前私聊已没有待改任务。phone_checkout_in_progress 表示需要先核对原订单的付款结果。"
     "结账暂停后的「继续」「改一对一配送」「记得用红包」都是当前订单的接续请求，设置 resume_checkout=true，"
-    "保留原订单和最新要求。结账设置改动后需要新的订单截图，付款应按新回执单独回复「确认支付」。"
+    "保留原订单和最新要求。结账设置改动后会重新核对。若新回执请求确认，用户可单独回复「确认支付」。"
     "单独要求唤醒手机或解锁时，登记普通手机任务，shopping 和 resume_checkout 都设为 false。"
     "若工具返回 phone_checkout_unavailable，说明当前私聊没有可接续订单，按回执准确回应。"
     "收到「点击极速支付」等说法时，按现有结账和确认状态处理；需要新回执时先接续订单，只有后台回执能确认是否实际支付。"
@@ -230,8 +234,9 @@ PHONE_TASK_INSTRUCTION = (
 PHONE_TASK_SPEC = ToolSpec(
     "phone.task.start",
     "登记当前私聊交办的手机任务，由后台逐步执行。登记回执为 queued。"
-    "点餐、购买等任务须设置 shopping=true，付款前会在原私聊发送订单明细和截图。"
-    "继续已停在结账环节的订单或调整配送、红包时，设置 resume_checkout=true。",
+    "点餐、购买等任务用 shopping=true，付款按角色的付款确认方式处理。用户要求先确认时写入 goal。"
+    "变更本私聊正在执行的同一任务时设置 revise_current=true。"
+    "仅从当前结账页接续时设置 resume_checkout=true。",
     encode({"type": "object", "properties": {
         "goal": {"type": "string", "minLength": 1, "maxLength": 500,
                  "description": "写成可验证的目标，保留用户指定的应用、商家、商品、数量、规格、配送方式、红包和优惠条件、备注和停止条件。重复交办同一件事时，将本轮新增要求合并到之前的目标。"},
@@ -240,7 +245,8 @@ PHONE_TASK_SPEC = ToolSpec(
         "max_steps": {"type": "integer", "minimum": 1, "maximum": 20,
                       "description": "最多允许几步操作，默认按手机配置（最多 20 步）。"},
         "shopping": {"type": "boolean", "description": "用户交办点餐、购物或其他涉及付款的任务时设为 true。"},
-        "resume_checkout": {"type": "boolean", "description": "调整或接续已登记的当前订单时设为 true，goal 写明原订单和本次调整。单独唤醒手机时设为 false。"},
+        "revise_current": {"type": "boolean", "description": "修改本私聊正在执行或待确认的同一手机任务时设为 true。goal 填更新后的完整要求。"},
+        "resume_checkout": {"type": "boolean", "description": "从现有结账页或配送、红包等结账选项接续时设为 true。导航或更换商家时按新目标继续。"},
     }, "required": ["goal"], "additionalProperties": False}))
 PHONE_SCREEN_ACTION = "phone.screen.read"
 PHONE_SCREEN_INSTRUCTION = (
@@ -1268,13 +1274,17 @@ class CoreReplyToolSession:
         if not isinstance(goal, str) or not goal.strip():
             raise TaskError("invalid_tool_arguments", "a phone task needs a goal")
         resumed = arguments.get("resume_checkout") is True
+        revised = arguments.get("revise_current") is True
+        delay = arguments.get("delay_minutes")
+        revision = {"revise_current": True} if revised else {}
         document = service.create(context, goal,
-                                  delay_minutes=int(arguments.get("delay_minutes") or 0),
+                                  delay_minutes=delay if revised else int(delay or 0),
                                   max_steps=arguments.get("max_steps"),
                                   shopping=arguments.get("shopping") is True or resumed,
-                                  resume_checkout=resumed)
+                                  resume_checkout=resumed, **revision)
         return {"state": "queued", "effect": "committed", "payload": document,
-                "reason": "手机任务已登记，等待后台执行。"}
+                "reason": ("已更新手机任务的目标。后续进展以新的回执为准。" if document.get("revised")
+                           else "手机任务已登记，后续进展以手机回执为准。")}
 
     def _read(self, owner, action, arguments):
         app, context = self.application, self.context

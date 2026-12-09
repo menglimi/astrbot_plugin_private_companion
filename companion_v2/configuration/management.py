@@ -504,6 +504,7 @@ class PhoneManagement(GroupEditor):
             diagnostic = self._adb_diagnostic(settings, config_source=config_source, target=target, available=True)
         except AdbError:
             diagnostic = self._adb_diagnostic(settings, config_source=config_source, target=target, available=False)
+        base["settings"]["payment_confirmation"] = settings.payment_confirmation
         return {**base, "adb_diagnostic": diagnostic}
 
     @outcome
@@ -558,7 +559,8 @@ class PhoneManagement(GroupEditor):
             "operation_key": data["operation_key"], "changes": {"enabled": True, "serial": serial,
             "connect": connect, "adb_path": settings.adb, "max_steps": settings.max_steps,
             "unicode_input": settings.unicode_input, "ime_restore_seconds": settings.ime_restore_seconds,
-            "allowed_actions": ",".join(settings.allowed), "allowed_subjects": ",".join(settings.allowed_subjects)}}))
+            "allowed_actions": ",".join(settings.allowed), "allowed_subjects": ",".join(settings.allowed_subjects),
+            "payment_confirmation": settings.payment_confirmation}}))
 
 
 class ContentAuthoringManagement(GroupEditor):

@@ -210,6 +210,22 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         create.assert_called_once_with(self.context, goal, delay_minutes=0, max_steps=None,
                                        shopping=True, resume_checkout=True)
 
+    async def test_phone_revision_updates_the_live_task_from_the_native_tool(self):
+        goal = "霸王茶姬青沫观音一杯，送公司，不要葡萄"
+        task = {"task_id": "phone-revised", "goal": goal, "state": "active", "revised": True}
+        create = Mock(return_value=task)
+        self.app.phone_actions = NS(available=lambda _context: True, create=create)
+        event, request = self.prepare("phone-revision-event")
+
+        result = await self.call_native("phone.task.start", {"goal": goal, "revise_current": True},
+                                        event=event, request=request)
+
+        self.assertEqual(result["state"], "queued")
+        self.assertTrue(result["payload"]["revised"])
+        self.assertIn("revise_current=true", request.system_prompt)
+        create.assert_called_once_with(self.context, goal, delay_minutes=None, max_steps=None,
+                                       shopping=False, resume_checkout=False, revise_current=True)
+
     async def test_phone_question_uses_the_screen_read_tool(self):
         create = Mock(return_value={"state": "active", "task_id": "phone-read"})
         self.app.phone_actions = NS(available=lambda _context: True, create_screen_read=create)

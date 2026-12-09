@@ -24,17 +24,20 @@ from companion_v2.execution.runner import CAPACITY_REFUSALS, ExactTaskRunner
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.model_gateway.service import BackgroundValidationError
 from companion_v2.sources.privacy import redact_text
 
 from .adb import AdbClient, AdbError
 from .annotate import annotate_screen, image_mime_type, image_size
 from .configuration import PhoneSettings, PhoneSettingsReader, load_settings
-from .checkout import (CANCEL_COMMAND, MEITUAN_CUTLERY_SUBMIT, MEITUAN_EXPRESS_PAYMENT, QUICK_APPROVAL,
-                       CheckoutDecision, checkout_boundary, checkout_frame, checkout_screenshot,
-                       checkout_visible, meituan_cutlery_action, meituan_express_at, meituan_payment_result,
-                       tap_position)
-from .decider import (CHECKOUT_INSTRUCTION, INSTRUCTION, SCREEN_READ_INSTRUCTION,
-                      DecisionError, decision_prompt, parse_decision)
+from .checkout import (
+    CANCEL_COMMAND, MEITUAN_CUTLERY_SUBMIT, MEITUAN_EXPRESS_PAYMENT, MEITUAN_PACKAGE, QUICK_APPROVAL,
+    CheckoutDecision, checkout_boundary, checkout_frame, checkout_matches, checkout_screenshot, checkout_semantic_proof,
+    checkout_status_bar, checkout_visible, meituan_cutlery_action, meituan_express_at, payment_package,
+    payment_result, tap_position,
+)
+from .decider import (INSTRUCTION, SCREEN_READ_INSTRUCTION, DecisionError, checkout_instruction,
+                      decision_prompt, parse_decision)
 from .prompt_image import PhonePromptImage
 from .session import LAUNCH_SETTLE_SECONDS, PhoneAction, PhoneObservation, PhoneSession, PhoneStep, parse_action
 from .skills import PhoneSkillMemory, SkillScreen, takeout_guidance
@@ -43,6 +46,7 @@ KIND = "phone.act"
 OWNER = "device.phone"
 NOTICE_OWNER = "phone.notice"
 logger = logging.getLogger(__name__)
+REVISED_TASK = "phone_task_revised"
 QUEUE_PREFIX = "phone.task.v1:"
 MAX_TASKS = 32
 MAX_GOAL_CHARS = 500
@@ -52,7 +56,7 @@ STEP_DELAY_SECONDS = 6.0
 REPLAY_SETTLE_SECONDS = 1.5
 TASK_LIFETIME_SECONDS = 7200
 NOTICE_LIFETIME = timedelta(minutes=5)
-ROLE_INSTRUCTION = "保持原人格。这是你自己在用手机完成一件事，不是回复用户，也不对用户说话。"
+ROLE_INSTRUCTION = "按手机动作协议输出一个 JSON 对象。用角色口吻写 done 或 fail 的 reason。"
 SCREEN_CAPTURE_ERRORS = {
     "adb_screen_off": "手机处于息屏状态。请点亮后再查看。",
     "adb_unlock_required": "手机处于锁屏状态。请解锁后再查看。",
@@ -147,6 +151,7 @@ class PhoneActionService:
         self.pending: dict[str, PhoneTaskRecord] = {}
         self._workers: dict[str, asyncio.Task] = {}
         self._settled_steps = set()
+        self._observing_steps: set[str] = set()
         self.runner = None
         self.tasks = self.gateway = self.app = None
         self._closed = False
@@ -210,11 +215,15 @@ class PhoneActionService:
                 continue
         return tuple(records)
 
-    def _save(self, record: PhoneTaskRecord) -> None:
+    def _save(self, record: PhoneTaskRecord) -> bool:
         value = json.dumps(record.document(), ensure_ascii=False, sort_keys=True)
         with self.runtime.transaction() as connection:
-            connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (self._key(record.task_id), value))
+            cursor = connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                WHERE json_extract(runtime_metadata.value, '$.outcome') IS NOT ?
+                   OR json_extract(excluded.value, '$.outcome') IS ?""",
+                (self._key(record.task_id), value, REVISED_TASK, REVISED_TASK))
+            return cursor.rowcount == 1
 
     # -- creation ------------------------------------------------------
 
@@ -223,9 +232,9 @@ class PhoneActionService:
             raise TaskError("phone_screen_request_invalid", "a screen read needs its original message ID")
         return self.create(context, question, max_steps=1, screen_request_id=request_id)
 
-    def create(self, context: TaskContext, goal: str, *, delay_minutes: int = 0,
+    def create(self, context: TaskContext, goal: str, *, delay_minutes: int | None = None,
                max_steps: int | None = None, shopping: bool = False, resume_checkout: bool = False,
-               screen_request_id: str = "") -> dict:
+               screen_request_id: str = "", revise_current: bool = False) -> dict:
         if context.scope.kind is not ScopeKind.PRIVATE or context.audience.recipients != (context.actor.subject,):
             raise TaskError("phone_private_required", "a phone task belongs to one private window")
         goal = (goal or "").strip()
@@ -239,7 +248,8 @@ class PhoneActionService:
         steps = settings.max_steps if max_steps is None else int(max_steps)
         if not 1 <= steps <= settings.max_steps:
             raise TaskError("phone_steps_invalid", "requested steps exceed the configured budget")
-        if not 0 <= int(delay_minutes) <= 1440:
+        delay = int(delay_minutes or 0)
+        if not 0 <= delay <= 1440:
             raise TaskError("phone_delay_invalid", "phone task delay must be within one day")
         now = self.tasks.now() if self.tasks is not None else datetime.now().astimezone()
         if self.tasks is not None:
@@ -252,8 +262,8 @@ class PhoneActionService:
         record = PhoneTaskRecord(
             identifier, json.dumps(json.loads(encode(context)), ensure_ascii=False, sort_keys=True),
             goal, "active", 0, steps, (), stamp(now),
-            stamp(now + timedelta(minutes=int(delay_minutes))),
-            stamp(now + timedelta(minutes=int(delay_minutes), seconds=TASK_LIFETIME_SECONDS)),
+            stamp(now + timedelta(minutes=delay)),
+            stamp(now + timedelta(minutes=delay, seconds=TASK_LIFETIME_SECONDS)),
             shopping=shopping or resume_checkout, resume_checkout=resume_checkout, screen_read=screen_read)
         with self.runtime.transaction():
             prior = self._read(identifier) if screen_read else None
@@ -261,14 +271,21 @@ class PhoneActionService:
                 record = prior
             else:
                 records = tuple(item for item in self._records() if datetime.fromisoformat(item.expires_at) > now)
+                revised_task_id = ""
+                if revise_current:
+                    record, revised_task_id = self._revise_current(
+                        record, context, records, keep_delay=delay_minutes is None,
+                        max_steps=settings.max_steps if max_steps is None else None,
+                    )
                 previous = None
-                if resume_checkout:
+                if resume_checkout and not revise_current:
                     previous = next((item for item in records if item.shopping
                                      and context.same_window(TaskContext.restore(json.loads(item.context_json)))), None)
                 if any(item.state == "active" or (item.state == "awaiting_confirmation"
-                       and item is not previous and not screen_read) for item in records):
+                       and item is not previous and not screen_read)
+                       for item in records if item.task_id != revised_task_id):
                     raise TaskError("phone_busy", "the phone already has an active task or checkout")
-                if resume_checkout:
+                if resume_checkout and not revise_current:
                     if previous is None or previous.state not in ("awaiting_confirmation", "failed"):
                         raise TaskError("phone_checkout_unavailable", "没有可从当前结账页接续的手机订单。")
                     if previous.state == "awaiting_confirmation":
@@ -276,8 +293,38 @@ class PhoneActionService:
                                            outcome="phone_checkout_revised"))
                 self._save(record)
         self.notify()
-        return {"task_id": identifier, "state": record.state, "goal": record.goal, "max_steps": record.max_steps,
-                "starts_at": record.next_at}
+        result = {"task_id": record.task_id, "state": record.state, "goal": record.goal,
+                  "max_steps": record.max_steps, "starts_at": record.next_at}
+        if revise_current:
+            result["revised"] = True
+        return result
+
+    def _revise_current(self, draft, context, records, *, keep_delay, max_steps):
+        previous = next((item for item in records
+                         if item.state in ("active", "awaiting_confirmation") and not item.screen_read
+                         and context.same_window(TaskContext.restore(json.loads(item.context_json)))), None)
+        if previous is None:
+            raise TaskError("phone_revision_unavailable", "当前私聊没有待修改的手机任务。")
+        checkout = previous.checkout or {}
+        action_started = previous.history and previous.history[-1].get("code") == "phone_action_started"
+        if (checkout.get("payment_started_at") or checkout.get("meituan_stage")
+                or (checkout.get("approved") and action_started)):
+            raise TaskError("phone_checkout_in_progress", "原订单已进入付款核对，请先等核对结果。")
+
+        next_at = draft.next_at
+        expires_at = draft.expires_at
+        if keep_delay and previous.step == 0 and previous.next_at > next_at:
+            next_at = previous.next_at
+            expires_at = previous.expires_at
+        updated = replace(
+            draft, task_id="phone-" + digest([previous.task_id, draft.task_id, "revision"])[:32],
+            shopping=previous.shopping or draft.shopping,
+            next_at=next_at, expires_at=expires_at,
+            max_steps=min(previous.max_steps, max_steps) if max_steps is not None else draft.max_steps,
+        )
+        self._save(replace(previous, state="cancelled", checkout=None, notice="", notice_at="",
+                           outcome=REVISED_TASK))
+        return updated, previous.task_id
 
     def cancel(self, task_id: str) -> bool:
         record = self._read(task_id)
@@ -457,7 +504,8 @@ class PhoneActionService:
                              notice="上一步手机操作的结果未确认，请查看手机上的实际进度。")
                 continue
             inflight = replace(record, inflight_at=stamp(now))
-            self._save(inflight)
+            if not self._save(inflight):
+                continue
             identifier = "phone-step-" + digest([record.task_id, record.step])[:32]
             spec = TaskSpec(identifier, TaskContext.restore(json.loads(record.context_json)), KIND,
                             identifier, identifier, now, now + timedelta(seconds=STEP_TIMEOUT_SECONDS))
@@ -533,8 +581,14 @@ class PhoneActionService:
         if record is None:
             raise TaskError("phone_task_unavailable", "the prepared phone step is no longer held")
         stored = self._read(record.task_id)
-        if (stored is None or stored.state == "cancelled"
-                or (spec.task_id not in self._settled_steps
+        # An ADB call already in progress owns the device until that call returns.
+        # Superseded decisions still cannot cross the action boundary below.
+        draining = (stored is not None and stored.outcome == REVISED_TASK and stored.step == record.step
+                    and (spec.task_id in self._observing_steps or (
+                        len(stored.history) > len(record.history)
+                        and stored.history[-1].get("code") == "phone_action_started")))
+        if (stored is None or (stored.state == "cancelled" and not draining)
+                or (spec.task_id not in self._settled_steps and not draining
                     and (stored.state != "active" or stored.step != record.step))):
             raise TaskError("phone_task_changed", "the phone task changed before its step ran")
         settings = self.settings(spec.context)
@@ -545,13 +599,17 @@ class PhoneActionService:
         require(self.tasks.check_context_access(spec.context, action=KIND, observed_at=at))
         return True
 
+    def _require_active_step(self, record):
+        current = self._read(record.task_id)
+        if current is None or current.state != "active" or current.step != record.step:
+            raise TaskError("phone_task_changed", "the phone task changed before its step ran")
+        return current
+
     async def generate(self, run):
         record = self.pending.get(run.task.task_id)
         if record is None:
             raise TaskError("phone_task_unavailable", "the prepared phone step is no longer held")
-        stored = self._read(record.task_id)
-        if stored is None or stored.state != "active" or stored.step != record.step:
-            raise TaskError("phone_task_changed", "the phone task changed before its step ran")
+        stored = self._require_active_step(record)
         settings = self.settings(run.task.spec.context)
         if not settings.enabled:
             raise TaskError("phone_disabled", "the phone channel was disabled before this step")
@@ -568,6 +626,8 @@ class PhoneActionService:
                                ime=settings.unicode_input,
                                ime_restore_seconds=settings.ime_restore_seconds)
         at = self.tasks.now()
+        self._require_active_step(stored)
+        self._observing_steps.add(run.task.task_id)
         try:
             if stored.screen_read:
                 observation = await asyncio.to_thread(session.observe, stored.step, read_only=True)
@@ -583,6 +643,9 @@ class PhoneActionService:
                           else "读取手机画面失败，请检查手机。")
             self._finish(stored, state="failed", code=error.code, notice=notice)
             raise TaskError(error.code, str(error)) from error
+        finally:
+            self._observing_steps.discard(run.task.task_id)
+        self._require_active_step(stored)
         if stored.screen_read:
             return await self._describe_screen(run, stored, observation, at)
         if stored.checkout:
@@ -605,11 +668,11 @@ class PhoneActionService:
         ordering = ""
         allowed = settings.allowed
         if stored.shopping and "tap" in allowed:
-            ordering = CHECKOUT_INSTRUCTION + "\n" + takeout_guidance(stored.goal)
+            ordering = checkout_instruction(settings.payment_confirmation) + "\n" + takeout_guidance(stored.goal)
             allowed += ("confirm_checkout",)
         if stored.resume_checkout:
             ordering += ("\n本单从手机当前结账页接续。先核对现有订单是否与目标相符，调整本次要求的配送、红包等选项，"
-                         "完成后用 confirm_checkout 发新的确认单。当前没有这笔订单时，用 fail 请用户打开对应的结账页。")
+                         "完成后用 confirm_checkout 登记修改后的订单。当前没有这笔订单时，用 fail 请用户打开对应的结账页。")
         if avoided:
             positions = "、".join(f"({x}, {y})" for x, y in (screen.targets[target] for target in avoided[-4:]))
             ordering += (f"\n操作经验：相同页面上点击 {positions} 曾没有产生可观察的变化。"
@@ -619,7 +682,13 @@ class PhoneActionService:
             "\n本轮允许的动作：" + ", ".join(sorted(allowed)) +
             "\n\n" + decision_prompt(stored.goal, observation, history, screenshot_attached=image is not None))
         try:
-            completion = await self.gateway.generate(run, request)
+            action = await self._generate_decision(
+                run, request, lambda text: parse_decision(text, checkout=stored.shopping),
+            )
+        except DecisionError as error:
+            self._finish(stored, state="failed", code=error.code,
+                         notice="视觉模型没能给出有效的下一步。这一步没有执行，手机留在当前页面。")
+            raise TaskError(error.code, str(error)) from error
         except TaskError as error:
             if error.code == "phone_model_rate_limited":
                 self._finish(stored, state="failed", code=error.code,
@@ -628,21 +697,15 @@ class PhoneActionService:
                 self._finish(stored, state="failed", code="phone_model_failed",
                              notice="手机视觉决策失败，本次操作已暂停。")
             raise
-        text = completion.draft.text if completion.draft is not None else ""
-        try:
-            action = parse_decision(text, checkout=stored.shopping)
-        except DecisionError as error:
-            self._finish(stored, state="failed", code="phone_decision_invalid", notice="手机操作决策格式出错，当前页面已保留。")
-            raise TaskError("phone_decision_invalid", str(error)) from error
         if isinstance(action, CheckoutDecision):
-            return await self._offer_checkout(run, stored, observation, action, settings)
+            return await self._offer_checkout(run, stored, observation, action, settings, client)
         if action.kind not in settings.allowed:
             self._finish(stored, state="failed", code="phone_action_forbidden",
                          notice="当前手机配置没有开放这一步操作。")
             raise TaskError("phone_action_forbidden", "the configured phone channel forbids this action")
         if checkout_boundary(observation, action):
             step = PhoneStep(stored.step + 1, action, False,
-                             "付款操作未执行：需要用户先确认商品、规格、金额和收货地址",
+                             "付款操作未执行：先按结账协议核对商品、规格、金额和收货地址",
                              "phone_payment_confirmation_required",
                              observation.screenshot_sha256, started_at=stamp(self.tasks.now()))
             return self._commit(run, self._with_step(stored, step, state="failed",
@@ -664,6 +727,22 @@ class PhoneActionService:
         return await self._execute(run, stored, observation, session, action,
                                    skill_tap=screen.tap(observation, action) if screen else None)
 
+    async def _generate_decision(self, run, request, parse):
+        def validate(completion):
+            text = completion.draft.text if completion.draft is not None else ""
+            try:
+                return parse(text)
+            except DecisionError as error:
+                detail = str(error)
+                if detail.startswith("phone action contains unknown fields"):
+                    detail = "只填写所选动作需要的字段和协议允许的可选字段"
+                feedback = ("上一次动作格式校验失败。按同一画面重发，手机尚未执行这一步。"
+                            "只给一个 kind 动作对象，使用英文双引号和整数坐标。校验提示：" + detail)
+                raise BackgroundValidationError(error, feedback) from error
+
+        _, decision = await self.gateway.generate_with_validation_retry(run, request, validate)
+        return decision
+
     @staticmethod
     def _prompt_request(run, at, image, instruction):
         context = run.task.spec.context
@@ -680,8 +759,18 @@ class PhoneActionService:
             raise TaskError("phone_screen_image_unavailable", "the current screen image is unavailable")
         request = self._prompt_request(run, at, image, SCREEN_READ_INSTRUCTION +
             f"\ngoal: {record.goal}\n\nobservation:\n{observation.prompt_text(annotated=False)}")
+
+        def parse_screen(text):
+            result = parse_decision(text)
+            if result.kind not in ("done", "fail") or not result.reason:
+                raise DecisionError("phone_screen_result_invalid", "读屏只允许 done 或 fail，并填写 reason")
+            return result
+
         try:
-            completion = await self.gateway.generate(run, request)
+            result = await self._generate_decision(run, request, parse_screen)
+        except DecisionError as error:
+            self._finish(record, state="failed", code=error.code, notice="视觉模型未返回可用的手机画面解读。")
+            raise TaskError(error.code, str(error)) from error
         except TaskError as error:
             if error.code in ("model_capability_mismatch", "model_provider_unavailable", "model_task_unregistered"):
                 notice = "已取得手机画面。请在「模型与连接」为手机操作配置支持图片输入的模型。"
@@ -691,13 +780,6 @@ class PhoneActionService:
                 notice = "已取得手机画面，视觉模型这次未能返回解读。"
             self._finish(record, state="failed", code=error.code, notice=notice)
             raise
-        try:
-            result = parse_decision(completion.draft.text if completion.draft is not None else "")
-            if result.kind not in ("done", "fail") or not result.reason:
-                raise DecisionError("phone_screen_result_invalid", "a screen read needs an answer or a reason")
-        except DecisionError as error:
-            self._finish(record, state="failed", code=error.code, notice="视觉模型未返回可用的手机画面解读。")
-            raise TaskError(error.code, str(error)) from error
         answer = redact_text(result.reason)
         ok = result.kind == "done"
         step = PhoneStep(1, PhoneAction(result.kind), ok, answer, "" if ok else "phone_screen_unclear",
@@ -728,12 +810,14 @@ class PhoneActionService:
         # between the tap and the receipt, the step stays inflight and the
         # scheduler retires the whole task as an unknown action instead of
         # repeating a side effect nobody observed.
-        run.begin_effect()
         started = stamp(self.tasks.now())
         pending_step = PhoneStep(stored.step + 1, action, False, "动作已开始，结果未记录",
                                  "phone_action_started", observation.screenshot_sha256,
                                  started_at=started)
-        self._save(replace(stored, history=(*stored.history, pending_step.document())))
+        with self.runtime.transaction():
+            self._require_active_step(stored)
+            run.begin_effect()
+            self._save(replace(stored, history=(*stored.history, pending_step.document())))
         try:
             if (action.kind == "tap_text" and checkout_visible(observation)
                     and tap_position(observation, action) is None):
@@ -781,25 +865,60 @@ class PhoneActionService:
             if not began:
                 run.begin_effect()
             run.record_operation(run.task.task_id)
-            self._save(record)
-            if learn:
+            saved = self._save(record)
+            if saved and learn:
                 self.skills.remember(run.task.spec.context, record.goal, record.shopping, record.history, at)
             self._settled_steps.add(run.task.task_id)
-        self._queue_notice(record, at)
+        if saved:
+            self._queue_notice(record, at)
         return TaskResult("succeeded", "committed", result_ref=record.task_id,
                           operation_id=run.task.task_id, receipt_ref=run.task.task_id)
 
-    async def _offer_checkout(self, run, record, observation, decision, settings):
+    async def _offer_checkout(self, run, record, observation, decision, settings, client):
         position = tap_position(observation, decision.button)
         if (position is None or not observation.screenshot or decision.button.kind not in settings.allowed
                 or "tap" not in settings.allowed):
-            raise TaskError("phone_checkout_unverifiable", "the payment target is not available on this screen")
-        frame = checkout_frame(observation, form=True)
-        token = digest([record.task_id, record.step, frame, decision.document()])[:10]
+            return self._commit(run, replace(record, state="failed", inflight_at="", checkout=None,
+                outcome="phone_checkout_unverifiable", notice="当前画面没有可核对的付款按钮，已停在结账页。"))
+        status_bar_height = await asyncio.to_thread(checkout_status_bar, client, observation)
+        if status_bar_height is not None and position[1] < status_bar_height:
+            return self._commit(run, replace(record, state="failed", inflight_at="", checkout=None,
+                outcome="phone_checkout_unverifiable", notice="当前付款位置落在系统状态栏，已暂停。"))
+        order = decision.document()
+        frame = await asyncio.to_thread(checkout_frame, observation, form=True, status_bar_height=status_bar_height)
+        semantic_proof = await asyncio.to_thread(checkout_semantic_proof, observation, decision, position,
+                                                status_bar_height=status_bar_height)
+        token = digest([record.task_id, record.step, frame, order])[:10]
         now = self.tasks.now()
         expires = min(datetime.fromisoformat(record.expires_at), now + timedelta(minutes=10))
-        checkout = {"token": token, "position": list(position), "frame": frame, "form_frame": True,
+        checkout = {"token": token, "order": order, "position": list(position), "frame": frame, "form_frame": True,
                     "serial": settings.serial or settings.connect, "expires_at": stamp(expires)}
+        selected_serial = getattr(client, "serial", None)
+        if isinstance(selected_serial, str) and selected_serial:
+            checkout["selected_serial"] = selected_serial
+        package = payment_package(observation, position, decision.button.text)
+        if package:
+            checkout["payment_package"] = package
+        if status_bar_height is not None:
+            checkout["status_bar_height"] = status_bar_height
+        if semantic_proof is not None:
+            checkout["semantic_proof"] = semantic_proof
+        automatic = decision.permits_automatic_payment(settings.payment_confirmation)
+        first_checkout = not any(item.get("code") in {"phone_checkout_pending", "phone_checkout_auto_approved"}
+                                 for item in record.history)
+        if automatic:
+            checkout.update(approved=stamp(now), automatic=True)
+            step = PhoneStep(record.step + 1, PhoneAction("wait_text", text=decision.button.text),
+                             True, "付款策略已放行，等待订单复核", "phone_checkout_auto_approved",
+                             observation.screenshot_sha256, started_at=stamp(now))
+            return self._commit(run, self._with_step(record, step, checkout=checkout, notice=""),
+                                learn=first_checkout)
+        return await self._request_checkout_confirmation(run, record, observation, decision, checkout,
+                                                         learn=first_checkout)
+
+    async def _request_checkout_confirmation(self, run, record, observation, decision, checkout, *, learn=False):
+        now = self.tasks.now()
+        checkout = {key: value for key, value in checkout.items() if key not in {"approved", "automatic"}}
         if self.app.outbound.sender.supports_images:
             try:
                 screenshot = await asyncio.to_thread(checkout_screenshot, observation.screenshot)
@@ -816,35 +935,47 @@ class PhoneActionService:
         step = PhoneStep(record.step + 1, PhoneAction("wait_text", text=decision.button.text),
                          True, "等待用户确认这一笔订单", "phone_checkout_pending",
                          observation.screenshot_sha256, started_at=stamp(now))
-        first_checkout = not any(item.get("code") == "phone_checkout_pending" for item in record.history)
         return self._commit(run, self._with_step(record, step, state="awaiting_confirmation",
-                                                checkout=checkout, notice=notice), learn=first_checkout)
+                                                checkout=checkout, notice=notice), learn=learn)
 
     async def _approved_checkout(self, run, record, observation, session, settings):
         checkout = record.checkout
-        if (not checkout.get("approved") or datetime.fromisoformat(checkout["expires_at"]) <= self.tasks.now()
-                or checkout["serial"] != (settings.serial or settings.connect) or "tap" not in settings.allowed
-                or not observation.screenshot):
-            notice = ("付款步骤已发出，当前无法核对订单结果，请查看美团订单。"
-                      if checkout.get("meituan_stage") else "订单画面或设备已变化。请重新发起任务并核对订单。")
-            return self._commit(run, replace(record, state="failed", checkout=None, inflight_at="",
-                outcome="phone_checkout_changed", notice=notice))
-        if checkout.get("meituan_stage"):
-            return await self._continue_meituan_checkout(run, record, observation, session)
+        selected_serial = checkout.get("selected_serial")
+        same_device = (checkout["serial"] == (settings.serial or settings.connect)
+                       and (not selected_serial or selected_serial == getattr(session.client, "serial", None)))
+        approved = bool(checkout.get("approved")) and datetime.fromisoformat(checkout["expires_at"]) > self.tasks.now()
+        if checkout.get("meituan_stage") or checkout.get("payment_started_at"):
+            if not same_device:
+                return self._commit(run, replace(record, state="failed", checkout=None, inflight_at="",
+                    outcome="phone_checkout_outcome_unknown", notice="设备有变化，请在原应用核对订单结果。"))
+            return await self._check_payment(run, record, observation, session, approved=approved)
         x, y = checkout["position"]
-        if (checkout["frame"] != checkout_frame(observation, form=checkout.get("form_frame") is True)
-                or not (0 <= x < observation.width and 0 <= y < observation.height)):
+        try:
+            decision = CheckoutDecision.parse(checkout["order"]) if "order" in checkout else None
+        except ValueError:
+            decision = None
+        if (not (approved and same_device and "tap" in settings.allowed and observation.screenshot
+                 and 0 <= x < observation.width and 0 <= y < observation.height)
+                or (decision is None and (checkout.get("semantic_proof") or checkout.get("automatic")))
+                or not await asyncio.to_thread(checkout_matches, observation, session.client, checkout, decision)):
             return self._commit(run, replace(record, state="failed", checkout=None, inflight_at="",
                 outcome="phone_checkout_changed", notice="订单画面或设备已变化。请重新发起任务并核对订单。"))
-        next_checkout = {**checkout, "meituan_stage": "express_tapped"} if meituan_express_at(observation, x, y) else None
+        if checkout.get("automatic"):
+            current_policy = self.settings(run.task.spec.context).payment_confirmation
+            if not decision.permits_automatic_payment(current_policy):
+                return await self._request_checkout_confirmation(run, record, observation, decision, checkout)
+        next_checkout = {**checkout, "payment_started_at": stamp(self.tasks.now())}
+        if meituan_express_at(observation, x, y):
+            next_checkout.update(meituan_stage="express_tapped", payment_package=MEITUAN_PACKAGE)
+        reason = "按角色付款设置完成订单复核" if checkout.get("automatic") else "用户已确认这笔订单"
         return await self._execute(run, record, observation, session,
-                                   PhoneAction("tap", x=x, y=y, reason="用户已确认这笔订单"),
+                                   PhoneAction("tap", x=x, y=y, reason=reason),
                                    next_checkout=next_checkout)
 
-    async def _continue_meituan_checkout(self, run, record, observation, session):
+    async def _check_payment(self, run, record, observation, session, *, approved):
         checkout = record.checkout
-        stage = checkout["meituan_stage"]
-        if stage in {"express_tapped", "cutlery_selected"}:
+        stage = checkout.get("meituan_stage")
+        if approved and "tap" in session.allowed and stage in {"express_tapped", "cutlery_selected"}:
             needs_cutlery = "需要餐具" in record.goal and "不需要餐具" not in record.goal
             action = meituan_cutlery_action(observation, choose=stage == "express_tapped", needs_cutlery=needs_cutlery)
             if action is not None and tap_position(observation, action) is not None:
@@ -854,13 +985,18 @@ class PhoneActionService:
 
         # Once a submit tap may have reached the app, this path only reads the
         # next screen. Even an unchanged checkout must not trigger a second tap.
-        paid = meituan_payment_result(observation)
+        package = checkout.get("payment_package", MEITUAN_PACKAGE if stage else "")
+        paid = payment_result(observation, package)
         if paid:
-            state, code, notice = "done", "phone_order_paid", f"美团显示「{paid}」。"
+            app_name = "美团" if package == MEITUAN_PACKAGE else "应用"
+            state, code, notice = "done", "phone_order_paid", f"{app_name}显示「{paid}」。"
         else:
-            button = MEITUAN_CUTLERY_SUBMIT if stage == "submitted" else MEITUAN_EXPRESS_PAYMENT
+            if stage:
+                button = MEITUAN_CUTLERY_SUBMIT if stage == "submitted" else MEITUAN_EXPRESS_PAYMENT
+            else:
+                button = checkout.get("order", {}).get("button", {}).get("text", "付款按钮")
             state, code = "failed", "phone_checkout_outcome_unknown"
-            notice = f"已点击「{button}」。当前画面无法确认付款结果，请先查看美团订单状态。"
+            notice = f"已点击「{button}」。当前画面无法确认付款结果，请先在应用内核对订单。"
         return self._commit(run, replace(record, state=state, outcome=code, notice=notice,
                                          checkout=None, inflight_at=""))
 
@@ -907,8 +1043,8 @@ class PhoneActionService:
         at = self.tasks.now()
         finished = replace(record, state=state, inflight_at="", checkout=None, outcome=code,
                            notice=notice, notice_at=stamp(at) if notice else "")
-        self._save(finished)
-        self._queue_notice(finished, at)
+        if self._save(finished):
+            self._queue_notice(finished, at)
 
 
 def _history_step(item: dict) -> PhoneStep:

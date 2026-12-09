@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import shutil
@@ -10,6 +11,7 @@ import unittest
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -146,6 +148,142 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
                                for p in self.providers)
         self.registry = FieldRegistry(version="test-phone", fields=configuration_fields(self.profiles))
 
+    def phone_fixture(self, app):
+        context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
+                              AudienceRef(SCOPE, (self.important.subject,)))
+        service = app.phone_actions
+        service._settings_reader = Mock()
+        service._settings_reader.read.return_value = PhoneSettings(enabled=True, serial="test-device")
+        client = Mock()
+        service._client_factory = lambda settings: client
+        picture = image_bytes("blue", size=(200, 400))
+        screen = PhoneObservation(0, 200, 400, (), "menu", len(picture), picture)
+        return service, context, client, screen
+
+    async def test_latest_order_revision_replaces_a_pending_decision_and_repairs_its_json(self):
+        app = (await self.start()).application
+        service, context, client, screen = self.phone_fixture(app)
+        deciding = asyncio.Event()
+        release_old = asyncio.Event()
+        final_calls = []
+        final_goal = "霸王茶姬青沫观音一杯送到公司，不要咖啡和葡萄，付款前确认"
+
+        async def decide(envelope):
+            request = envelope.original
+            if "goal: 瑞幸生椰拿铁" in request.instruction:
+                deciding.set()
+                await release_old.wait()
+                return answered('{"kind":"tap","x":30,"y":40}')
+            self.assertIn("goal: " + final_goal, request.instruction)
+            self.assertNotIn("瑞幸", request.instruction)
+            final_calls.append(request)
+            client.tap.assert_not_called()
+            if len(final_calls) == 1:
+                return answered('{"kind":"tap","x":100}')
+            self.assertIn("tap requires coordinates", request.user_instruction)
+            self.assertEqual(request.instruction, final_calls[0].instruction)
+            self.assertEqual(request.images, final_calls[0].images)
+            return answered('{"kind":"tap","x":100,"y":150}')
+
+        self.model_behavior = decide
+        with patch.object(PhoneSession, "observe", return_value=screen):
+            first = service.create(context, "瑞幸生椰拿铁一杯送到公司", shopping=True)
+            await self.until(deciding.is_set)
+            try:
+                second = service.create(context, "多肉葡萄一杯送到公司，不要咖啡", revise_current=True)
+                latest = service.create(context, final_goal, revise_current=True)
+            finally:
+                release_old.set()
+            self.assertTrue(latest["revised"])
+            self.assertTrue(service._read(latest["task_id"]).shopping)
+            await self.until(lambda: service._read(latest["task_id"]).step == 1)
+
+        self.assertEqual(len(final_calls), 2)
+        client.tap.assert_called_once_with(100, 150)
+        self.assertEqual(self.sent, [])
+        for replaced_task in (first, second):
+            status = service.status(context, replaced_task["task_id"])
+            self.assertEqual((status["state"], status["code"]), ("cancelled", "phone_task_revised"))
+
+    async def test_two_invalid_phone_decisions_leave_the_screen_untouched(self):
+        app = (await self.start()).application
+        service, context, client, screen = self.phone_fixture(app)
+
+        async def decide(_envelope):
+            return answered('{"kind":"tap","x":100}')
+
+        self.model_behavior = decide
+        with patch.object(PhoneSession, "observe", return_value=screen) as observe:
+            task_id = service.create(context, "打开应用")["task_id"]
+            await self.until(lambda: service._read(task_id).state == "failed")
+
+        self.assertEqual(service.status(context, task_id)["code"], "phone_decision_invalid")
+        self.assertEqual(len(self.called), 2)
+        observe.assert_called_once()
+        client.tap.assert_not_called()
+
+    async def test_revised_task_waits_for_an_adb_action_already_in_progress(self):
+        app = (await self.start()).application
+        service, context, client, screen = self.phone_fixture(app)
+        started, release = Event(), Event()
+
+        def tap(_x, _y):
+            started.set()
+            if not release.wait(10):
+                raise RuntimeError("test did not release the phone action")
+
+        async def decide(envelope):
+            if "goal: 打开日历" in envelope.original.instruction:
+                return answered('{"kind":"tap","x":30,"y":40}')
+            self.assertIn("goal: 查看天气", envelope.original.instruction)
+            return answered('{"kind":"done","reason":"已看到天气。"}')
+
+        client.tap.side_effect = tap
+        self.model_behavior = decide
+        with patch.object(PhoneSession, "observe", return_value=screen) as observe:
+            first = service.create(context, "打开日历")["task_id"]
+            try:
+                await self.until(started.is_set)
+                latest = service.create(context, "查看天气", revise_current=True)["task_id"]
+                self.assertEqual(service.advance().unwrap(), 0)
+                self.assertEqual(observe.call_count, 1)
+            finally:
+                release.set()
+            await self.until(lambda: service._read(latest).state == "done")
+        self.assertEqual(service.status(context, first)["state"], "cancelled")
+        self.assertEqual(observe.call_count, 2)
+        client.tap.assert_called_once_with(30, 40)
+
+    async def test_revising_a_checkout_invalidates_its_old_confirmation(self):
+        app = (await self.start()).application
+        service, context, client, _ = self.phone_fixture(app)
+        order = service.create(context, "原饮料送到公司", shopping=True, delay_minutes=10)
+        record = service._read(order["task_id"])
+        checkout = {"token": "012345abcd", "expires_at": record.expires_at}
+        service._save(replace(record, state="awaiting_confirmation", checkout=checkout))
+
+        revised = service.create(context, "改为茶，送到公司", revise_current=True)
+        self.assertEqual(revised["starts_at"], order["starts_at"])
+        with self.assertRaises(TaskError) as unavailable:
+            service.answer_checkout(context, checkout["token"], approve=True)
+        self.assertEqual(unavailable.exception.code, "phone_checkout_unavailable")
+        self.assertTrue(service._read(revised["task_id"]).shopping)
+        client.tap.assert_not_called()
+
+    async def test_revision_during_payment_requires_the_existing_result(self):
+        app = (await self.start()).application
+        service, context, client, _ = self.phone_fixture(app)
+        order = service.create(context, "原饮料送到公司", shopping=True, delay_minutes=10)
+        record = service._read(order["task_id"])
+        service._save(replace(record, checkout={"payment_started_at": NOW.isoformat()}))
+
+        with self.assertRaises(TaskError) as blocked:
+            service.create(context, "改为茶，送到公司", revise_current=True)
+
+        self.assertEqual(blocked.exception.code, "phone_checkout_in_progress")
+        self.assertEqual(service._read(order["task_id"]).state, "active")
+        client.tap.assert_not_called()
+
     async def test_ordinary_task_reports_result_and_carries_ineffective_tap_to_the_next_task(self):
         app = (await self.start()).application
         context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
@@ -251,6 +389,8 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         service._settings_reader = Mock()
         service._settings_reader.read.return_value = settings
         client = Mock()
+        client.status_bar_height.return_value = 30
+        client.foreground_package.return_value = "test.takeout"
         service._client_factory = lambda settings: client
         screen = image_bytes("blue", size=(200, 400))
         node = UiElement(label, "", "test.takeout", "android.widget.Button", True, True, (80, 325, 180, 375), 1)
@@ -316,6 +456,60 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
     async def test_checkout_notice_and_single_approved_tap(self):
         await self.checkout(label="极速支付", quick_approval=True)
 
+    async def check_payment_strategy(self, policy, decisions):
+        app = (await self.start()).application
+        service, context, client, observation = self.phone_fixture(app)
+        service._settings_reader.read.return_value = PhoneSettings(
+            enabled=True, serial="test-device", payment_confirmation=policy)
+        client.foreground_package.return_value = "test.takeout"
+        decision = {"kind": "confirm_checkout", "merchant": "测试饮品店", "item": "红茶拿铁 × 1",
+                    "options": "中杯、少冰", "amount": "13.50", "address_hint": "测试小区",
+                    "button": {"kind": "tap_text", "text": "提交订单"}}
+        button = UiElement("提交订单", "", "test.takeout", "android.widget.Button", True, True,
+                           (80, 325, 180, 375))
+        checkout = replace(observation, elements=(button,))
+        paid = replace(observation, elements=(replace(button, text="支付成功"),))
+        for index, (confirmation, automatic) in enumerate(decisions, 1):
+            with self.subTest(policy=policy, confirmation=confirmation):
+                client.reset_mock()
+                payload = {**decision}
+                if confirmation is not None:
+                    payload["confirmation"] = confirmation
+
+                async def decide(envelope):
+                    return answered(json.dumps(payload, ensure_ascii=False))
+
+                self.model_behavior = decide
+                def observe(step, **_options):
+                    return replace(paid if client.tap.called else checkout, step=step)
+
+                with patch.object(PhoneSession, "observe", side_effect=observe):
+                    task_id = service.create(context, f"测试点单第 {index} 笔", shopping=True)["task_id"]
+                    if automatic:
+                        await self.until(lambda: service._read(task_id).step >= 2)
+                        client.tap.assert_called_once_with(*button.center)
+                        history = service._read(task_id).history
+                        self.assertEqual(history[0]["code"], "phone_checkout_auto_approved")
+                        self.clock.advance(timedelta(seconds=10))
+                        app.notify()
+                        await self.until(lambda: service._read(task_id).state == "done")
+                        self.assertEqual(service.status(context, task_id)["code"], "phone_order_paid")
+                    else:
+                        await self.until(lambda: service._read(task_id).state == "awaiting_confirmation")
+                        client.tap.assert_not_called()
+                        self.assertIn("确认支付", service.status(context, task_id)["notice"])
+                        self.assertTrue(service.cancel(task_id))
+                self.clock.advance(timedelta(seconds=1))
+
+    async def test_always_waits_even_when_the_model_chooses_automatic(self):
+        await self.check_payment_strategy("always", [("automatic", False)])
+
+    async def test_assistant_decides_supports_both_choices(self):
+        await self.check_payment_strategy("assistant_decides", [("user", False), ("automatic", True)])
+
+    async def test_never_honors_a_per_order_request_for_confirmation(self):
+        await self.check_payment_strategy("never", [("user", False), (None, True)])
+
     async def meituan_checkout_with_cutlery(self, *, paid):
         app = (await self.start()).application
         context = TaskContext(self.important, self.identity.resolve_role(SCOPE, observed_at=NOW).unwrap(),
@@ -324,6 +518,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         service._settings_reader = Mock()
         service._settings_reader.read.return_value = PhoneSettings(enabled=True, serial="test-device")
         client = Mock()
+        client.foreground_package.return_value = "com.sankuai.meituan"
         service._client_factory = lambda settings: client
 
         def control(label, bounds, enabled=True):
@@ -348,7 +543,7 @@ class PhoneCheckoutFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         client.tap.side_effect = tap
         screenshot = image_bytes("blue", size=(200, 400))
 
-        def observe(step):
+        def observe(step, **_options):
             return PhoneObservation(step, 200, 400, current, "meituan", len(screenshot), screenshot)
 
         async def decide(envelope):

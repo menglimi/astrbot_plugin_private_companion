@@ -167,18 +167,23 @@ test("手机使用页面 CSS 布局契约：取消不对称双列跨行并改为
   assert.match(css, /:root\[data-motion="off"\]\s+\.phone-action-chip/);
 });
 
-test("device.phone 配置契约：保留全部 9 项字段、3 组语义说明与分段中文输入控件", () => {
+test("device.phone 配置契约包含三档付款确认方式和风险", () => {
   const phoneSpec = loadConfigEditorSpec()["device.phone"];
   assert.ok(phoneSpec);
-  assert.equal(phoneSpec.order.length, 9);
+  assert.equal(phoneSpec.order.length, 10);
   assert.deepEqual(plain(phoneSpec.segmentedChoices), ["unicode_input"]);
-  assert.equal(phoneSpec.sections.length, 3);
+  assert.equal(phoneSpec.sections.length, 4);
+  assert.deepEqual(plain(phoneSpec.choices.payment_confirmation), {
+    always: "每次确认", assistant_decides: "自行决定", never: "无需确认",
+  });
+  assert.match(phoneSpec.sections.find(section => section.id === "payments").help, /实际支出.*无法取消/);
   for (const section of phoneSpec.sections) {
     assert.ok(section.title && section.help, `分组 ${section.id} 必须具备标题与副说明`);
   }
   assert.deepEqual(plain(phoneSpec.sections.map(s => s.fields)), [
     ["enabled", "adb_path", "serial", "connect"],
     ["unicode_input", "ime_restore_seconds", "max_steps"],
+    ["payment_confirmation"],
     ["allowed_actions", "allowed_subjects"],
   ]);
 });
