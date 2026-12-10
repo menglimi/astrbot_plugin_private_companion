@@ -8,6 +8,7 @@ never from the previous plugin, and never written back anywhere.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from os import environ
 
 from .live_provider_catalog import (
@@ -15,10 +16,11 @@ from .live_provider_catalog import (
     list_live_text_providers,
     provider_supports_modality,
 )
-from .qzone_client import QzoneHttpClient
+from .qzone_client import QzoneHttpClient, bot_ws_ready
 
 
 COOKIE_FILE_NAME = "qzone_cookie.txt"
+ONEBOT_PLATFORM_NAMES = frozenset({"aiocqhttp", "onebot", "onebot_v11"})
 
 
 def make_host_qzone_vision_resolver(context, *, preferred_provider_ids=()):
@@ -58,15 +60,154 @@ def make_host_qzone_vision_resolver(context, *, preferred_provider_ids=()):
     return resolve
 
 
-def qzone_bot_candidates(context):
-    """Every loaded aiocqhttp client, in host order."""
-    manager = getattr(context, "platform_manager", None)
+def _platform_meta_name(platform) -> str:
+    meta_attr = getattr(platform, "meta", None)
+    try:
+        meta = meta_attr() if callable(meta_attr) else meta_attr
+    except Exception:
+        return ""
+    return str(getattr(meta, "name", "") or "").strip().lower()
+
+
+def _is_onebot_platform(platform) -> bool:
+    return _platform_meta_name(platform) in ONEBOT_PLATFORM_NAMES
+
+
+def _looks_like_onebot_client(client) -> bool:
+    if client is None:
+        return False
+    return bool(
+        callable(getattr(client, "call_action", None))
+        or callable(getattr(getattr(client, "api", None), "call_action", None))
+        or callable(getattr(client, "get_cookies", None))
+        or callable(getattr(client, "get_credentials", None))
+    )
+
+
+def _extract_onebot_client(platform):
+    getter = getattr(platform, "get_client", None)
+    if callable(getter):
+        try:
+            client = getter()
+        except Exception:
+            client = None
+        if client is not None:
+            return client
+    for attr in ("bot", "client"):
+        candidate = getattr(platform, attr, None)
+        if _looks_like_onebot_client(candidate):
+            return candidate
+    return None
+
+
+def _iter_host_platforms(context, *, platform_ids=()):
+    """Collect loaded host platform instances across all AstrBot API generations."""
+    if context is None:
+        return ()
     found = []
-    for platform in (getattr(manager, "platform_insts", None) or ()):
-        meta = getattr(platform, "meta", None)
-        if not callable(meta) or getattr(meta(), "name", "") != "aiocqhttp":
+    seen = set()
+
+    def _add(item):
+        if item is not None and id(item) not in seen:
+            seen.add(id(item))
+            found.append(item)
+
+    manager = getattr(context, "platform_manager", None)
+    if manager is not None:
+        get_insts = getattr(manager, "get_insts", None)
+        if callable(get_insts):
+            try:
+                for inst in (get_insts() or ()):
+                    _add(inst)
+            except Exception:
+                pass
+        for inst in (getattr(manager, "platform_insts", None) or ()):
+            _add(inst)
+        inst_map = getattr(manager, "_inst_map", None)
+        if isinstance(inst_map, Mapping):
+            for entry in inst_map.values():
+                if isinstance(entry, Mapping):
+                    _add(entry.get("inst"))
+                else:
+                    _add(entry)
+    platforms = getattr(context, "platforms", None)
+    if isinstance(platforms, Mapping):
+        for inst in platforms.values():
+            _add(inst)
+    elif isinstance(platforms, (list, tuple, set)):
+        for inst in platforms:
+            _add(inst)
+    single = getattr(context, "platform", None)
+    if single is not None:
+        _add(single)
+    lookup = getattr(context, "get_platform_inst", None)
+    if callable(lookup) and platform_ids:
+        for pid in platform_ids:
+            if not isinstance(pid, str) or not pid.strip():
+                continue
+            try:
+                inst = lookup(pid.strip())
+            except Exception:
+                continue
+            if inst is None:
+                continue
+            # When platform_manager is omitted (e.g. partial host fixtures), only
+            # surface get_platform_inst entries once their OneBot channel is ready.
+            if manager is None:
+                client = _extract_onebot_client(inst)
+                if client is None or not bot_ws_ready(client):
+                    continue
+            _add(inst)
+    return tuple(found)
+
+
+def has_configured_onebot_platform(context) -> bool:
+    """Whether AstrBot's platform config declares an enabled OneBot/aiocqhttp adapter."""
+    manager = getattr(context, "platform_manager", None)
+    if manager is None:
+        return False
+    configs = getattr(manager, "platforms_config", None)
+    if not isinstance(configs, (list, tuple)):
+        astrbot_config = getattr(manager, "astrbot_config", None)
+        if isinstance(astrbot_config, Mapping):
+            configs = astrbot_config.get("platform")
+    if not isinstance(configs, (list, tuple)):
+        return False
+    for entry in configs:
+        if not isinstance(entry, Mapping):
             continue
-        client = platform.get_client() if callable(getattr(platform, "get_client", None)) else None
+        if entry.get("enable") is False:
+            continue
+        kind = str(entry.get("type") or "").strip().lower()
+        if kind in ONEBOT_PLATFORM_NAMES:
+            return True
+    return False
+
+
+def _bot_owns_self_id(bot, self_id: str) -> bool:
+    target = str(self_id or "").strip()
+    if not target or bot is None:
+        return False
+    clients = getattr(bot, "_wsr_api_clients", None)
+    if clients is None:
+        wsr_api = getattr(getattr(bot, "_api", None), "_wsr_api", None)
+        clients = getattr(wsr_api, "_api_clients", None) if wsr_api is not None else None
+    if isinstance(clients, Mapping) and any(str(key) == target and bool(ws) for key, ws in clients.items()):
+        return True
+    for attr in ("self_id", "bot_self_id"):
+        raw = getattr(bot, attr, None)
+        if not callable(raw) and str(raw or "").strip() == target:
+            return True
+    return False
+
+
+def qzone_bot_candidates(context, *, platform_ids=()):
+    """Every loaded aiocqhttp/OneBot client, in deterministic host order."""
+    found = []
+    for platform in _iter_host_platforms(context, platform_ids=platform_ids):
+        if not _is_onebot_platform(platform):
+            continue
+        client = _extract_onebot_client(platform)
         if client is not None and all(client is not item for item in found):
             found.append(client)
     return tuple(found)
@@ -85,7 +226,8 @@ def manual_qzone_cookie(data_root=None):
         return ""
 
 
-def build_qzone_transport(context, *, data_root=None, bot_selector=None, preferred_provider_ids=()):
+def build_qzone_transport(context, *, data_root=None, bot_selector=None,
+                          preferred_provider_ids=(), platform_ids=()):
     """Build an available transport; absent accounts and credentials expose no tools."""
     if context is not None:
         try:
@@ -95,21 +237,32 @@ def build_qzone_transport(context, *, data_root=None, bot_selector=None, preferr
             )
         except Exception:
             pass
-    if not qzone_bot_candidates(context) and not manual_qzone_cookie(data_root):
+    if (not qzone_bot_candidates(context, platform_ids=platform_ids)
+            and not has_configured_onebot_platform(context)
+            and not manual_qzone_cookie(data_root)):
         return None
 
-    def bot():
-        candidates = qzone_bot_candidates(context)
+    def bot(self_id: str = ""):
+        candidates = qzone_bot_candidates(context, platform_ids=platform_ids)
         if bot_selector is not None:
             candidates = tuple(item for item in candidates if bot_selector(item)) or candidates
-        return candidates[0] if candidates else None
+        if not candidates:
+            return None
+        target = str(self_id or "").strip()
+        if target:
+            matched = next((item for item in candidates if _bot_owns_self_id(item, target)), None)
+            if matched is not None:
+                return matched
+        return candidates[0]
 
     return QzoneHttpClient(bot_provider=bot, manual_cookie=lambda: manual_qzone_cookie(data_root))
 
 
 __all__ = [
     "COOKIE_FILE_NAME",
+    "ONEBOT_PLATFORM_NAMES",
     "build_qzone_transport",
+    "has_configured_onebot_platform",
     "make_host_qzone_vision_resolver",
     "manual_qzone_cookie",
     "qzone_bot_candidates",

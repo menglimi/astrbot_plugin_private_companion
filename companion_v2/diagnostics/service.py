@@ -83,7 +83,7 @@ class DiagnosticService:
             raise ValueError("message diagnostics must share the original supervisor")
         self.messages = messages
         # Optional read-only local capability probes injected by the host adapter
-        # (e.g. native image backend readiness) without coupling core to host.
+        # or domain assembly (e.g. native image readiness) without coupling core to host I/O.
         self._capability_probes: dict[str, Callable[[DiagnosticContext, DiagnosticQuery], dict | None]] = {}
         # Short-lived original reports, capped in memory; never a background cache.
         self._reports: OrderedDict[str, DiagnosticReport] = OrderedDict()
@@ -141,7 +141,16 @@ class DiagnosticService:
                         role=context.role_binding.role, scope=context.scope, observed_at=now)
         if result.failure:
             if result.failure.code == "capability_not_installed":
-                return CheckStatus.NOT_APPLICABLE, result.failure.code, {"package_selection": "absent"}, context.scope, "absent"
+                absent_details = {"package_selection": "absent"}
+                probe = self._capability_probes.get(query.extension_id)
+                if probe is not None:
+                    try:
+                        observed = probe(context, query)
+                    except Exception:
+                        observed = None
+                    if isinstance(observed, dict) and isinstance(observed.get("details"), dict):
+                        absent_details.update(observed["details"])
+                return CheckStatus.NOT_APPLICABLE, result.failure.code, absent_details, context.scope, fingerprint(absent_details)
             require(result)
         projection = result.unwrap()
         installation, role, settings = projection.installation, projection.role_selection, projection.settings

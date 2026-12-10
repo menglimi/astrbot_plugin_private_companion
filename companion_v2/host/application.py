@@ -128,8 +128,10 @@ from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.references.service import ReferenceAssetService
 from companion_v2.references.wardrobe import (WardrobeConfigurationOwner, WardrobeSettings,
     configuration_fields as wardrobe_configuration_fields)
-from companion_v2.qzone.configuration import (QzoneConfigurationOwner, QzoneSettings,
+from companion_v2.qzone.capability import EXTENSION as QZONE_EXTENSION
+from companion_v2.qzone.configuration import (GROUP as QZONE_GROUP, QzoneConfigurationOwner, QzoneSettings,
     configuration_fields as qzone_configuration_fields)
+from companion_v2.qzone.diagnostics import qzone_capability_probe
 from companion_v2.qzone.life_images import QzoneLifeImageGenerator
 from companion_v2.device.configuration import (PhoneConfigurationOwner, PhoneSettingsReader,
     configuration_fields as phone_configuration_fields)
@@ -631,6 +633,7 @@ class CompanionApplication:
         self.journal_schedule.invoke = self.life_runtime.scheduled_diary
         self.diagnostics = DiagnosticService(self.configuration, now=self.now, tasks=self.tasks,
                                              models=self.gateway, messages=self.messages)
+        self.diagnostics.register_capability_probe(QZONE_EXTENSION, qzone_capability_probe(self))
         if external is not None:
             external.attach(self.messages)
             if {"game.tictactoe.move", "game.gomoku.move", "game.pig_dice.roll",
@@ -785,16 +788,22 @@ class CompanionApplication:
                 generation = require(self.tasks.start(expected_generation=expected_task_generation))
                 model_generation = self.router.start(expected_generation=expected_model_generation)
                 self.proactive.start()
+                if self.qzone is not None:
+                    self.qzone_settings.start()
         except (TaskError, ConfigurationError) as error:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed(error.code, str(error))
         except Exception:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed("host_startup_failed", "startup transaction failed; intake remains closed")
         try:
