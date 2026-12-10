@@ -1,10 +1,11 @@
-"""Zero-dependency generic microkernel for optional companion extensions (CEP v1).
+"""Zero-dependency generic microkernel for optional companion extensions (CEP v2).
 
 This module provides thread-safe, hot-pluggable registration points for optional
 extensions without hardcoding any third-party plugin identifiers. When no
 extensions are registered, every lookup, context collection, event emission,
-gateway dispatch, and UI card query short-circuits in O(1) with zero background
-loops, zero network probes, and zero prompt overhead.
+external state query, activity lease check, afterglow query, proactive ability
+evaluation, gateway dispatch, and UI card query short-circuits in O(1) with zero
+background loops, zero network probes, and zero prompt overhead.
 """
 
 from __future__ import annotations
@@ -29,7 +30,11 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
-CEP_PROTOCOL_VERSION = "cep.v1"
+CEP_PROTOCOL_VERSION = "cep.v2"
+EXTERNAL_STATE_PROTOCOL_VERSION = "companion.external-state.v1"
+EXTERNAL_PROACTIVE_PROTOCOL_VERSION = "companion.external-proactive.v1"
+GAME_SESSION_PROTOCOL_VERSION = "companion.game-session.v1"
+EXTENSION_ARTIFACT_PROTOCOL_VERSION = "companion.extension-artifact.v1"
 EXTENSION_BUS_ATTRIBUTE = "_private_companion_extension_bus"
 DEFAULT_CONTEXT_MAX_CHARS = 480
 DEFAULT_PROVIDER_TIMEOUT_SECONDS = 3.0
@@ -40,6 +45,31 @@ WORLD_GLOBE_TIMEOUT_SECONDS = 1.5
 WORLD_GLOBE_CACHE_TTL_SECONDS = 10.0
 WORLD_GLOBE_LKG_TTL_SECONDS = 60.0
 WORLD_GLOBE_TIMEOUT_WARN_INTERVAL_SECONDS = 60.0
+
+EXTERNAL_STATE_MAX_SUMMARY_CHARS = 160
+EXTERNAL_STATE_DEFAULT_TTL_SECONDS = 900
+EXTERNAL_STATE_MIN_TTL_SECONDS = 10
+EXTERNAL_STATE_MAX_TTL_SECONDS = 86400
+EXTERNAL_STATE_MAX_SLOTS = 256
+ALLOWED_BUSY_HINTS = frozenset({"none", "soft", "hard"})
+
+ACTIVITY_LEASE_MIN_TTL_SECONDS = 60
+ACTIVITY_LEASE_MAX_TTL_SECONDS = 1800
+ACTIVITY_LEASE_DEFAULT_TTL_SECONDS = 300
+ACTIVITY_LEASE_MAX_ENTRIES = 128
+
+AFTERGLOW_MAX_SUMMARY_CHARS = 300
+AFTERGLOW_MAX_MOOD_CUE_CHARS = 80
+AFTERGLOW_DEFAULT_TTL_SECONDS = 7200
+AFTERGLOW_MIN_TTL_SECONDS = 60
+AFTERGLOW_MAX_TTL_SECONDS = 86400
+AFTERGLOW_MAX_ENTRIES = 128
+
+ALLOWED_PROACTIVE_URGENCIES = frozenset({"ambient", "timely", "user_explicit"})
+PROACTIVE_ABILITY_MIN_COOLDOWN_HOURS = 0.1
+PROACTIVE_ABILITY_MAX_COOLDOWN_HOURS = 168.0
+PROACTIVE_SIGNAL_LEDGER_MAX = 512
+
 ALLOWED_FURNITURE_MODELS = frozenset({
     "globe",
     "pedestal",
@@ -51,15 +81,19 @@ ALLOWED_FURNITURE_MODELS = frozenset({
 })
 ALLOWED_WORLD_SPACE_CATEGORIES = frozenset({
     "bedroom",
+    "living",
     "living_room",
     "kitchen",
     "study",
     "balcony",
     "bathroom",
     "music",
+    "studio",
     "yard",
     "cafe",
+    "outdoor",
     "outing",
+    "transit",
     "commute",
     "other",
 })
@@ -68,6 +102,9 @@ _ACTION_ROUTE_VAL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,48}$")
 _FURNITURE_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _STATION_ID_RE = re.compile(r"^ext-[0-9a-f]{24}$")
+_STATE_NS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_STATE_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_ABILITY_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 
 STANDARD_EVENT_TOPICS = frozenset({
     "device.context_updated",
@@ -75,6 +112,15 @@ STANDARD_EVENT_TOPICS = frozenset({
     "role.state_changed",
     "activity.interaction",
     "media.generated",
+    "world.presence_changed",
+    "external.state.updated",
+    "external.activity.changed",
+    "external.afterglow.recorded",
+    "game.session.ended",
+    "proactive.contact.delivered",
+    "turn.semantics_resolved",
+    "room.state_synced",
+    "extension.media_moment.active_chat",
 })
 
 RESERVED_GATEWAY_PREFIXES = frozenset({
@@ -216,6 +262,150 @@ def _validate_priority(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError("priority must be an integer")
     return value
+
+
+def _normalize_scope(scope: Any) -> str:
+    if scope is None:
+        return "private"
+    if not isinstance(scope, str):
+        raise ValueError("scope must be 'private' or 'group'")
+    cleaned = scope.strip().lower()
+    if cleaned not in ("private", "group"):
+        raise ValueError("scope must be 'private' or 'group'")
+    return cleaned
+
+
+def _normalize_optional_id(value: Any, *, label: str, max_len: int = 160, required: bool = False) -> str:
+    if value is None:
+        if required:
+            raise ValueError(f"{label} is required")
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a string")
+    text = value.strip()
+    if not text:
+        if required:
+            raise ValueError(f"{label} must be a non-empty string")
+        return ""
+    if len(text) > max_len or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{label} contains invalid characters or exceeds {max_len} chars")
+    return text
+
+
+def _clamp_ttl(value: Any, *, lo: float, hi: float, default: float, label: str = "ttl_seconds") -> float:
+    if value is None:
+        return float(default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be a positive finite number")
+    return max(float(lo), min(float(hi), float(value)))
+
+
+def _sanitize_json_value(value: Any, *, depth: int = 0, max_depth: int = 3, max_str: int = 200) -> Any:
+    if depth > max_depth or value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return _clean_text(value, max_str)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for raw_k, raw_v in value.items():
+            if len(out) >= 24:
+                break
+            k = _clean_text(str(raw_k or ""), 64)
+            if not k:
+                continue
+            cleaned = _sanitize_json_value(raw_v, depth=depth + 1, max_depth=max_depth, max_str=max_str)
+            if cleaned is not None:
+                out[k] = cleaned
+        return out
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value[:16]:
+            cleaned = _sanitize_json_value(item, depth=depth + 1, max_depth=max_depth, max_str=max_str)
+            if cleaned is not None:
+                items.append(cleaned)
+        return items
+    return _clean_text(str(value), max_str)
+
+
+def _sanitize_bounded_mapping(
+    raw: Any,
+    *,
+    max_keys: int = 24,
+    max_depth: int = 3,
+    max_str: int = 200,
+    max_bytes: int = 2048,
+) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for raw_k, raw_v in raw.items():
+        if len(out) >= max_keys:
+            break
+        key = _clean_text(str(raw_k or ""), 64)
+        if not key:
+            continue
+        cleaned = _sanitize_json_value(raw_v, depth=1, max_depth=max_depth, max_str=max_str)
+        if cleaned in (None, "", [], {}):
+            continue
+        candidate = {**out, key: cleaned}
+        try:
+            encoded = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            continue
+        if len(encoded.encode("utf-8")) > max_bytes:
+            break
+        out[key] = cleaned
+    return out
+
+
+def _clean_tag_tuple(
+    raw: Any,
+    *,
+    max_items: int = 16,
+    max_len: int = 48,
+    lowercase: bool = True,
+) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        return ()
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if len(result) >= max_items:
+            break
+        if not isinstance(item, str):
+            continue
+        cleaned = _clean_text(item, max_len)
+        if lowercase:
+            cleaned = cleaned.lower()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    return tuple(result)
+
+
+def _plugin_id_from(plugin: Any) -> str:
+    if isinstance(plugin, str):
+        return _clean_text(plugin, 120)
+    if plugin is None:
+        return ""
+    for attr in ("plugin_id", "root_dir_name", "name"):
+        val = getattr(plugin, attr, None)
+        if isinstance(val, str) and val.strip():
+            return _clean_text(val, 120)
+    cls_name = getattr(type(plugin), "__name__", "")
+    return _clean_text(cls_name, 120)
 
 
 def _check_is_active(callback: Callable[[], Any] | None) -> bool:
@@ -955,6 +1145,106 @@ class ExtensionEventBus:
             return False
         bucket = self._by_topic.get(topic)
         return bool(bucket)
+
+    def has_active_subscribers(self, topic: str) -> bool:
+        return bool(self._active_subscribers(topic))
+
+    def emit_with_receipt(
+        self,
+        topic: str,
+        payload: Any = None,
+        *,
+        timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Dispatch to active subscribers and report truthful sync results vs async scheduling."""
+        active = self._active_subscribers(topic)
+        if not active:
+            return {"subscribers": 0, "results": [], "merged": {}, "scheduled_async": 0}
+        timeout = _validate_timeout(timeout_seconds)
+        sync_entries: list[EventSubscription] = []
+        async_tokens: list[str] = []
+        for entry in active:
+            if inspect.iscoroutinefunction(entry.callback) or inspect.iscoroutinefunction(
+                getattr(entry.callback, "__call__", None)
+            ):
+                async_tokens.append(entry.token)
+            else:
+                sync_entries.append(entry)
+
+        results: list[dict[str, Any]] = []
+        merged: dict[str, Any] = {}
+        scheduled_async = 0
+        running_loop = self._capture_loop()
+
+        for entry in sync_entries:
+            event_payload = deepcopy(payload) if isinstance(payload, (dict, list)) else payload
+            try:
+                arity = _event_callback_arity(entry.callback)
+                res = (
+                    entry.callback(topic, event_payload)
+                    if arity >= 2
+                    else entry.callback() if arity == 0 else entry.callback(event_payload)
+                )
+                if inspect.iscoroutine(res):
+                    if running_loop is not None and not running_loop.is_closed():
+                        coro = self._run_deferred_coro(topic, entry.subscriber_id, res, timeout)
+                        if self._schedule_coro(running_loop, coro, same_thread=True):
+                            scheduled_async += 1
+                    else:
+                        try:
+                            awaited = asyncio.run(asyncio.wait_for(res, timeout=timeout))
+                            if isinstance(awaited, Mapping):
+                                d = dict(awaited)
+                                results.append(d)
+                                merged.update(d)
+                        except Exception:
+                            pass
+                elif isinstance(res, Mapping):
+                    d = dict(res)
+                    results.append(d)
+                    merged.update(d)
+            except Exception as exc:
+                logger.debug(
+                    "[ExtensionBus] sync event '%s' subscriber '%s' failed: %s",
+                    topic,
+                    entry.subscriber_id,
+                    type(exc).__name__,
+                )
+
+        if async_tokens:
+            token_set = frozenset(async_tokens)
+            if running_loop is not None and not running_loop.is_closed():
+                if self._schedule_coro(
+                    running_loop,
+                    self.emit(topic, payload, timeout_seconds=timeout, _only_tokens=token_set),
+                    same_thread=True,
+                ):
+                    scheduled_async += len(async_tokens)
+            elif self._loop is not None and self._loop.is_running() and not self._loop.is_closed():
+                if self._schedule_coro(
+                    self._loop,
+                    self.emit(topic, payload, timeout_seconds=timeout, _only_tokens=token_set),
+                    same_thread=False,
+                ):
+                    scheduled_async += len(async_tokens)
+            else:
+                try:
+                    awaited_out = asyncio.run(
+                        self.emit(topic, payload, timeout_seconds=timeout, _only_tokens=token_set)
+                    )
+                    for item in awaited_out.get("results") or ():
+                        if isinstance(item, dict):
+                            results.append(item)
+                            merged.update(item)
+                except Exception:
+                    pass
+
+        return {
+            "subscribers": len(active),
+            "results": results,
+            "merged": merged,
+            "scheduled_async": scheduled_async,
+        }
 
     def _active_subscribers(self, topic: str) -> list[EventSubscription]:
         if self._closed or not self._by_topic.get(topic):
@@ -2143,8 +2433,1361 @@ class MobileActionRegistry:
             self._entries.clear()
 
 
+@dataclass(frozen=True)
+class ExternalStateEntry:
+    token: str
+    namespace: str
+    slot: str
+    scope: str
+    user_id: str
+    role_id: str
+    summary: str
+    facts: dict[str, Any]
+    room_category: str
+    busy_hint: str
+    usage_hints: tuple[str, ...]
+    exclude_actions: tuple[str, ...]
+    revision: int
+    priority: int
+    ttl_seconds: float
+    updated_at: float
+    expires_at: float
+
+
+class ExternalStateRegistry:
+    """Thread-safe, TTL-bounded registry for declarative external state slots."""
+
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        emit_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._emit_event = emit_event
+        self._entries: dict[tuple[str, str, str, str, str], ExternalStateEntry] = {}
+        self._closed = False
+
+    def has_states(self) -> bool:
+        return not self._closed and bool(self._entries)
+
+    def _prune_locked(self, now_ts: float) -> int:
+        if not self._entries:
+            return 0
+        expired = [k for k, entry in self._entries.items() if entry.expires_at <= now_ts]
+        for k in expired:
+            self._entries.pop(k, None)
+        return len(expired)
+
+    def _emit_safe(self, payload: dict[str, Any]) -> None:
+        if callable(self._emit_event):
+            try:
+                self._emit_event("external.state.updated", payload)
+            except Exception:
+                pass
+
+    def put(
+        self,
+        namespace: str,
+        slot: str,
+        payload: Mapping[str, Any],
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
+        priority: int = 50,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(namespace, str) or not _STATE_NS_RE.fullmatch(namespace.strip()):
+            raise ValueError("namespace must match ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+        if not isinstance(slot, str) or not _STATE_SLOT_RE.fullmatch(slot.strip()):
+            raise ValueError("slot must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+        if not isinstance(payload, Mapping):
+            raise ValueError("external state payload must be a mapping")
+        clean_ns = namespace.strip()
+        clean_slot = slot.strip()
+        clean_scope = _normalize_scope(scope)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        ttl = _clamp_ttl(
+            ttl_seconds,
+            lo=EXTERNAL_STATE_MIN_TTL_SECONDS,
+            hi=EXTERNAL_STATE_MAX_TTL_SECONDS,
+            default=EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
+        )
+        prio = _validate_priority(priority)
+        clean_token = _normalize_optional_id(token, label="token", max_len=160) if token is not None else ""
+
+        raw_summary = _clean_text(payload.get("summary"), EXTERNAL_STATE_MAX_SUMMARY_CHARS)
+        raw_facts = _sanitize_bounded_mapping(payload.get("facts"), max_keys=24, max_depth=3, max_str=160, max_bytes=2048)
+        raw_room_cat = _clean_text(payload.get("room_category"), 32).lower()
+        if raw_room_cat and raw_room_cat not in ALLOWED_WORLD_SPACE_CATEGORIES:
+            raise ValueError(f"unsupported room_category '{raw_room_cat}'")
+        raw_busy = _clean_text(payload.get("busy_hint") or "none", 16).lower() or "none"
+        if raw_busy not in ALLOWED_BUSY_HINTS:
+            raise ValueError("busy_hint must be 'none', 'soft', or 'hard'")
+        usage_hints = _clean_tag_tuple(payload.get("usage_hints"), max_items=12, max_len=40, lowercase=True)
+        exclude_actions = _clean_tag_tuple(payload.get("exclude_actions"), max_items=16, max_len=48, lowercase=True)
+
+        if clean_scope == "group":
+            raw_summary = desensitize_for_group(raw_summary) if raw_summary else ""
+            raw_facts = desensitize_for_group(raw_facts) if raw_facts else {}
+            if not isinstance(raw_facts, dict):
+                raw_facts = {}
+
+        explicit_rev = payload.get("revision")
+        if explicit_rev is not None and (isinstance(explicit_rev, bool) or not isinstance(explicit_rev, int) or explicit_rev < 0):
+            raise ValueError("revision must be a non-negative integer")
+
+        now_ts = float(now if now is not None else time.time())
+        key = (clean_ns, clean_slot, clean_scope, clean_user, clean_role)
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("external state registry is closed")
+            self._prune_locked(now_ts)
+            if clean_token:
+                for existing in self._entries.values():
+                    if existing.token == clean_token and (
+                        existing.namespace != clean_ns
+                        or (existing.user_id and clean_user and existing.user_id != clean_user)
+                    ):
+                        raise PermissionError("external_state_token_scope_mismatch")
+            previous = self._entries.get(key)
+            if previous is not None and clean_token and previous.token != clean_token:
+                raise PermissionError("external_state_token_owner_mismatch")
+            resolved_token = clean_token or (previous.token if previous is not None else f"extstate:{clean_ns}:{uuid4().hex}")
+            revision = (
+                int(explicit_rev)
+                if explicit_rev is not None
+                else ((previous.revision + 1) if previous is not None else 1)
+            )
+            entry = ExternalStateEntry(
+                token=resolved_token,
+                namespace=clean_ns,
+                slot=clean_slot,
+                scope=clean_scope,
+                user_id=clean_user,
+                role_id=clean_role,
+                summary=raw_summary,
+                facts=raw_facts,
+                room_category=raw_room_cat,
+                busy_hint=raw_busy,
+                usage_hints=usage_hints,
+                exclude_actions=exclude_actions,
+                revision=revision,
+                priority=prio,
+                ttl_seconds=ttl,
+                updated_at=now_ts,
+                expires_at=now_ts + ttl,
+            )
+            self._entries[key] = entry
+            if len(self._entries) > EXTERNAL_STATE_MAX_SLOTS:
+                oldest_key = min(self._entries.items(), key=lambda pair: pair[1].updated_at)[0]
+                if oldest_key != key:
+                    self._entries.pop(oldest_key, None)
+
+        receipt = {
+            "ok": True,
+            "token": entry.token,
+            "namespace": entry.namespace,
+            "slot": entry.slot,
+            "scope": entry.scope,
+            "user_id": entry.user_id,
+            "role_id": entry.role_id,
+            "revision": entry.revision,
+            "priority": entry.priority,
+            "busy_hint": entry.busy_hint,
+            "room_category": entry.room_category,
+            "ttl_seconds": entry.ttl_seconds,
+            "expires_at": round(entry.expires_at, 3),
+        }
+        self._emit_safe({
+            "action": "put",
+            "namespace": entry.namespace,
+            "slot": entry.slot,
+            "scope": entry.scope,
+            "role_id": entry.role_id,
+            "revision": entry.revision,
+            "busy_hint": entry.busy_hint,
+            "room_category": entry.room_category,
+            "updated_at": round(entry.updated_at, 3),
+            **({"user_id": entry.user_id} if entry.scope == "private" and entry.user_id else {}),
+        })
+        return receipt
+
+    def clear(
+        self,
+        namespace: str | None = None,
+        slot: str | None = None,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str | None = None,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        if self._closed or not self._entries:
+            return 0
+        if token is None and slot is None and isinstance(namespace, str) and namespace.startswith("extstate:"):
+            token = namespace
+            namespace = None
+        clean_token = _normalize_optional_id(token, label="token", max_len=160) if token is not None else ""
+        clean_ns = namespace.strip() if isinstance(namespace, str) and namespace.strip() else ""
+        clean_slot = slot.strip() if isinstance(slot, str) and slot.strip() else ""
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_scope = _normalize_scope(scope) if scope is not None else None
+        now_ts = float(now if now is not None else time.time())
+        removed: list[ExternalStateEntry] = []
+
+        with self._lock:
+            self._prune_locked(now_ts)
+            for key, entry in tuple(self._entries.items()):
+                if clean_token:
+                    if entry.token != clean_token:
+                        continue
+                    if clean_user and entry.user_id and entry.user_id != clean_user:
+                        continue
+                else:
+                    if clean_ns and entry.namespace != clean_ns:
+                        continue
+                    if clean_slot and entry.slot != clean_slot:
+                        continue
+                    if clean_scope is not None and entry.scope != clean_scope:
+                        continue
+                    if clean_role and entry.role_id != clean_role:
+                        continue
+                    if clean_user:
+                        if entry.user_id != clean_user:
+                            continue
+                    elif clean_slot and entry.user_id:
+                        # Prevent unauthenticated clear of another user's private slot.
+                        continue
+                self._entries.pop(key, None)
+                removed.append(entry)
+
+        for entry in removed:
+            self._emit_safe({
+                "action": "clear",
+                "namespace": entry.namespace,
+                "slot": entry.slot,
+                "scope": entry.scope,
+                "role_id": entry.role_id,
+                "revision": entry.revision,
+                "updated_at": round(now_ts, 3),
+                **({"user_id": entry.user_id} if entry.scope == "private" and entry.user_id else {}),
+            })
+        return len(removed)
+
+    def list_states(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        action: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        usage_hint: str | None = None,
+        namespace: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        clean_scope = _normalize_scope(scope)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_ns = namespace.strip() if isinstance(namespace, str) and namespace.strip() else ""
+        excluded_probe = set(_clean_tag_tuple(action, max_items=16, max_len=48, lowercase=True))
+        want_hint = _clean_text(usage_hint, 40).lower() if isinstance(usage_hint, str) and usage_hint.strip() else ""
+        now_ts = float(now if now is not None else time.time())
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                return []
+            self._prune_locked(now_ts)
+            if not self._entries:
+                return []
+            snapshot = sorted(
+                self._entries.values(),
+                key=lambda e: (-e.priority, e.namespace, e.slot),
+            )
+
+        out: list[dict[str, Any]] = []
+        for entry in snapshot:
+            if clean_ns and entry.namespace != clean_ns:
+                continue
+            if clean_role and entry.role_id and entry.role_id != clean_role:
+                continue
+            if clean_scope == "group":
+                # Strict group privacy: private user-scoped state never leaks into group chat.
+                if entry.scope == "private" and entry.user_id:
+                    continue
+            else:
+                if entry.scope != "private":
+                    continue
+                if entry.user_id:
+                    if not clean_user or entry.user_id != clean_user:
+                        continue
+            if excluded_probe and excluded_probe.intersection(entry.exclude_actions):
+                continue
+            if want_hint and entry.usage_hints and want_hint not in entry.usage_hints:
+                continue
+
+            summary = entry.summary
+            facts = deepcopy(entry.facts)
+            if clean_scope == "group":
+                summary = desensitize_for_group(summary) if summary else ""
+                facts = desensitize_for_group(facts) if facts else {}
+                if not isinstance(facts, dict):
+                    facts = {}
+            out.append({
+                "namespace": entry.namespace,
+                "slot": entry.slot,
+                "scope": clean_scope if clean_scope == "group" else entry.scope,
+                "role_id": entry.role_id,
+                "summary": summary,
+                "facts": facts,
+                "room_category": entry.room_category,
+                "busy_hint": entry.busy_hint,
+                "usage_hints": list(entry.usage_hints),
+                "exclude_actions": list(entry.exclude_actions),
+                "revision": entry.revision,
+                "priority": entry.priority,
+                "updated_at": round(entry.updated_at, 3),
+                "expires_at": round(entry.expires_at, 3),
+                "remaining_seconds": max(0.0, round(entry.expires_at - now_ts, 3)),
+                **({"user_id": entry.user_id} if clean_scope == "private" and entry.user_id else {}),
+            })
+        return out
+
+    def has_hard_busy(self, *, user_id: str = "", role_id: str = "", now: float | None = None) -> bool:
+        if self._closed or not self._entries:
+            return False
+        now_ts = float(now if now is not None else time.time())
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        with self._lock:
+            if self._closed or not self._host_active():
+                return False
+            self._prune_locked(now_ts)
+            for entry in self._entries.values():
+                if entry.busy_hint != "hard":
+                    continue
+                if clean_role and entry.role_id and entry.role_id != clean_role:
+                    continue
+                if entry.user_id and clean_user and entry.user_id != clean_user:
+                    continue
+                if entry.user_id and not clean_user:
+                    continue
+                return True
+        return False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
+@dataclass
+class ActivityLeaseEntry:
+    lease_id: str
+    user_id: str
+    role_id: str
+    source_plugin: str
+    kind: str
+    label: str
+    ttl_seconds: float
+    metadata: dict[str, Any]
+    started_at: float
+    updated_at: float
+    expires_at: float
+    heartbeat_count: int = 0
+
+
+class ActivityLeaseRegistry:
+    """Thread-safe, heartbeat-renewed shared-activity lease registry (60..1800s TTL)."""
+
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        emit_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._emit_event = emit_event
+        self._entries: dict[str, ActivityLeaseEntry] = {}
+        self._closed = False
+
+    def has_leases(self) -> bool:
+        return not self._closed and bool(self._entries)
+
+    def _emit_safe(self, payload: dict[str, Any]) -> None:
+        if callable(self._emit_event):
+            try:
+                self._emit_event("external.activity.changed", payload)
+            except Exception:
+                pass
+
+    def _prune_locked(self, now_ts: float) -> list[ActivityLeaseEntry]:
+        if not self._entries:
+            return []
+        expired: list[ActivityLeaseEntry] = []
+        for lid, entry in tuple(self._entries.items()):
+            if entry.expires_at <= now_ts:
+                self._entries.pop(lid, None)
+                expired.append(entry)
+        return expired
+
+    def _emit_expired(self, expired: list[ActivityLeaseEntry], now_ts: float) -> None:
+        for entry in expired:
+            self._emit_safe({
+                "action": "expired",
+                "lease_id": entry.lease_id,
+                "user_id": entry.user_id,
+                "role_id": entry.role_id,
+                "source_plugin": entry.source_plugin,
+                "kind": entry.kind,
+                "label": entry.label,
+                "updated_at": round(now_ts, 3),
+            })
+
+    def begin(
+        self,
+        lease_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        label: str,
+        ttl_seconds: float = ACTIVITY_LEASE_DEFAULT_TTL_SECONDS,
+        metadata: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160, required=True)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80, required=True)
+        clean_kind = _clean_text(kind, 48).lower()
+        if not clean_kind:
+            raise ValueError("kind must be a non-empty string")
+        clean_label = _clean_text(label, 80)
+        if not clean_label:
+            raise ValueError("label must be a non-empty string")
+        ttl = _clamp_ttl(
+            ttl_seconds,
+            lo=ACTIVITY_LEASE_MIN_TTL_SECONDS,
+            hi=ACTIVITY_LEASE_MAX_TTL_SECONDS,
+            default=ACTIVITY_LEASE_DEFAULT_TTL_SECONDS,
+        )
+        clean_meta = _sanitize_bounded_mapping(metadata, max_keys=16, max_depth=2, max_str=120, max_bytes=1024)
+        now_ts = float(now if now is not None else time.time())
+
+        expired: list[ActivityLeaseEntry] = []
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("activity lease registry is closed")
+            expired = self._prune_locked(now_ts)
+            existing = self._entries.get(clean_id)
+            if existing is not None and (existing.user_id != clean_user or existing.source_plugin != clean_plugin):
+                raise PermissionError("activity_lease_owner_mismatch")
+            entry = ActivityLeaseEntry(
+                lease_id=clean_id,
+                user_id=clean_user,
+                role_id=clean_role,
+                source_plugin=clean_plugin,
+                kind=clean_kind,
+                label=clean_label,
+                ttl_seconds=ttl,
+                metadata=clean_meta,
+                started_at=existing.started_at if existing is not None else now_ts,
+                updated_at=now_ts,
+                expires_at=now_ts + ttl,
+                heartbeat_count=existing.heartbeat_count if existing is not None else 0,
+            )
+            self._entries[clean_id] = entry
+            if len(self._entries) > ACTIVITY_LEASE_MAX_ENTRIES:
+                oldest_id = min(self._entries.items(), key=lambda pair: pair[1].expires_at)[0]
+                if oldest_id != clean_id:
+                    self._entries.pop(oldest_id, None)
+
+        self._emit_expired(expired, now_ts)
+        out = {
+            "ok": True,
+            "active": True,
+            "lease_id": entry.lease_id,
+            "user_id": entry.user_id,
+            "role_id": entry.role_id,
+            "source_plugin": entry.source_plugin,
+            "kind": entry.kind,
+            "label": entry.label,
+            "ttl_seconds": entry.ttl_seconds,
+            "started_at": round(entry.started_at, 3),
+            "updated_at": round(entry.updated_at, 3),
+            "expires_at": round(entry.expires_at, 3),
+            "metadata": deepcopy(entry.metadata),
+        }
+        self._emit_safe({"action": "started", **{k: v for k, v in out.items() if k != "ok"}})
+        return out
+
+    def heartbeat(
+        self,
+        lease_id: str,
+        *,
+        ttl_seconds: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160) if user_id is not None else ""
+        now_ts = float(now if now is not None else time.time())
+        expired: list[ActivityLeaseEntry] = []
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                return {"ok": False, "active": False, "lease_id": clean_id, "reason": "registry_closed"}
+            expired = self._prune_locked(now_ts)
+            entry = self._entries.get(clean_id)
+            if entry is None:
+                found = None
+            elif clean_user and entry.user_id != clean_user:
+                found = "mismatch"
+            else:
+                ttl = (
+                    _clamp_ttl(
+                        ttl_seconds,
+                        lo=ACTIVITY_LEASE_MIN_TTL_SECONDS,
+                        hi=ACTIVITY_LEASE_MAX_TTL_SECONDS,
+                        default=entry.ttl_seconds,
+                    )
+                    if ttl_seconds is not None
+                    else entry.ttl_seconds
+                )
+                entry.ttl_seconds = ttl
+                entry.updated_at = now_ts
+                entry.expires_at = now_ts + ttl
+                entry.heartbeat_count += 1
+                if isinstance(metadata, Mapping):
+                    merged = {**entry.metadata, **_sanitize_bounded_mapping(metadata, max_keys=16, max_depth=2, max_str=120, max_bytes=1024)}
+                    entry.metadata = _sanitize_bounded_mapping(merged, max_keys=16, max_depth=2, max_str=120, max_bytes=1024)
+                found = {
+                    "ok": True,
+                    "active": True,
+                    "lease_id": entry.lease_id,
+                    "user_id": entry.user_id,
+                    "role_id": entry.role_id,
+                    "source_plugin": entry.source_plugin,
+                    "kind": entry.kind,
+                    "label": entry.label,
+                    "ttl_seconds": entry.ttl_seconds,
+                    "heartbeat_count": entry.heartbeat_count,
+                    "updated_at": round(entry.updated_at, 3),
+                    "expires_at": round(entry.expires_at, 3),
+                    "metadata": deepcopy(entry.metadata),
+                }
+
+        self._emit_expired(expired, now_ts)
+        if found is None:
+            return {"ok": False, "active": False, "lease_id": clean_id, "reason": "lease_not_found_or_expired"}
+        if found == "mismatch":
+            return {"ok": False, "active": False, "lease_id": clean_id, "reason": "user_mismatch"}
+        self._emit_safe({"action": "heartbeat", **{k: v for k, v in found.items() if k != "ok"}})
+        return found
+
+    def end(
+        self,
+        lease_id: str,
+        *,
+        outcome: str = "completed",
+        summary: str = "",
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160) if user_id is not None else ""
+        clean_outcome = _clean_text(outcome, 40) or "completed"
+        clean_summary = _clean_text(summary, 200)
+        now_ts = float(now if now is not None else time.time())
+        expired: list[ActivityLeaseEntry] = []
+
+        with self._lock:
+            expired = self._prune_locked(now_ts)
+            entry = self._entries.get(clean_id)
+            if entry is None:
+                removed = None
+            elif clean_user and entry.user_id != clean_user:
+                removed = "mismatch"
+            else:
+                removed = self._entries.pop(clean_id)
+
+        self._emit_expired(expired, now_ts)
+        if removed is None:
+            return {"ok": False, "ended": False, "lease_id": clean_id, "reason": "lease_not_found"}
+        if removed == "mismatch":
+            return {"ok": False, "ended": False, "lease_id": clean_id, "reason": "user_mismatch"}
+        result = {
+            "ok": True,
+            "ended": True,
+            "lease_id": removed.lease_id,
+            "user_id": removed.user_id,
+            "role_id": removed.role_id,
+            "source_plugin": removed.source_plugin,
+            "kind": removed.kind,
+            "label": removed.label,
+            "outcome": clean_outcome,
+            "summary": clean_summary,
+            "ended_at": round(now_ts, 3),
+        }
+        self._emit_safe({"action": "ended", **{k: v for k, v in result.items() if k != "ok"}})
+        return result
+
+    def active_leases(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        clean_scope = _normalize_scope(scope)
+        if clean_scope == "group":
+            return []
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80)
+        clean_kind = _clean_text(kind, 48).lower()
+        now_ts = float(now if now is not None else time.time())
+        expired: list[ActivityLeaseEntry] = []
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                return []
+            expired = self._prune_locked(now_ts)
+            if not self._entries:
+                snapshot: list[ActivityLeaseEntry] = []
+            else:
+                snapshot = sorted(self._entries.values(), key=lambda e: (-e.updated_at, e.lease_id))
+
+        if expired:
+            self._emit_expired(expired, now_ts)
+
+        out: list[dict[str, Any]] = []
+        for entry in snapshot:
+            if clean_user and entry.user_id != clean_user:
+                continue
+            if clean_role and entry.role_id and entry.role_id != clean_role:
+                continue
+            if clean_plugin and entry.source_plugin != clean_plugin:
+                continue
+            if clean_kind and entry.kind != clean_kind:
+                continue
+            out.append({
+                "lease_id": entry.lease_id,
+                "user_id": entry.user_id,
+                "role_id": entry.role_id,
+                "source_plugin": entry.source_plugin,
+                "kind": entry.kind,
+                "label": entry.label,
+                "ttl_seconds": entry.ttl_seconds,
+                "started_at": round(entry.started_at, 3),
+                "updated_at": round(entry.updated_at, 3),
+                "expires_at": round(entry.expires_at, 3),
+                "remaining_seconds": max(0.0, round(entry.expires_at - now_ts, 3)),
+                "heartbeat_count": entry.heartbeat_count,
+                "metadata": deepcopy(entry.metadata),
+            })
+        return out
+
+    def is_busy(self, *, user_id: str = "", role_id: str = "", now: float | None = None) -> bool:
+        if self._closed or not self._entries:
+            return False
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        now_ts = float(now if now is not None else time.time())
+        expired: list[ActivityLeaseEntry] = []
+        busy = False
+        with self._lock:
+            if self._closed or not self._host_active():
+                return False
+            expired = self._prune_locked(now_ts)
+            for entry in self._entries.values():
+                if clean_user and entry.user_id != clean_user:
+                    continue
+                if clean_role and entry.role_id and entry.role_id != clean_role:
+                    continue
+                busy = True
+                break
+        if expired:
+            self._emit_expired(expired, now_ts)
+        return busy
+
+    def clear_source(self, source_plugin: str, *, now: float | None = None) -> int:
+        if self._closed or not self._entries or not isinstance(source_plugin, str) or not source_plugin.strip():
+            return 0
+        target = source_plugin.strip()
+        now_ts = float(now if now is not None else time.time())
+        removed: list[ActivityLeaseEntry] = []
+        with self._lock:
+            for lid, entry in tuple(self._entries.items()):
+                if entry.source_plugin == target:
+                    self._entries.pop(lid, None)
+                    removed.append(entry)
+        for entry in removed:
+            self._emit_safe({
+                "action": "ended",
+                "lease_id": entry.lease_id,
+                "user_id": entry.user_id,
+                "role_id": entry.role_id,
+                "source_plugin": entry.source_plugin,
+                "kind": entry.kind,
+                "label": entry.label,
+                "outcome": "unregistered",
+                "ended_at": round(now_ts, 3),
+            })
+        return len(removed)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
+@dataclass(frozen=True)
+class ExternalAfterglowEntry:
+    event_id: str
+    source_plugin: str
+    user_id: str
+    role_id: str
+    kind: str
+    summary: str
+    mood_cue: str
+    invite_interest: float | bool | None
+    metadata: dict[str, Any]
+    ttl_seconds: float
+    recorded_at: float
+    expires_at: float
+
+
+class ExternalAfterglowRegistry:
+    """Thread-safe, idempotent, decaying short-term afterglow pool for external events."""
+
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        emit_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._emit_event = emit_event
+        self._entries: dict[tuple[str, str], ExternalAfterglowEntry] = {}
+        self._closed = False
+
+    def has_afterglows(self) -> bool:
+        return not self._closed and bool(self._entries)
+
+    def _prune_locked(self, now_ts: float) -> int:
+        if not self._entries:
+            return 0
+        expired = [k for k, entry in self._entries.items() if entry.expires_at <= now_ts]
+        for k in expired:
+            self._entries.pop(k, None)
+        return len(expired)
+
+    def _emit_safe(self, topic: str, payload: dict[str, Any]) -> None:
+        if callable(self._emit_event):
+            try:
+                self._emit_event(topic, payload)
+            except Exception:
+                pass
+
+    def record(
+        self,
+        event_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        summary: str,
+        mood_cue: str = "",
+        invite_interest: float | bool | None = None,
+        ttl_seconds: float = AFTERGLOW_DEFAULT_TTL_SECONDS,
+        metadata: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = _normalize_optional_id(event_id, label="event_id", max_len=120, required=True)
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160, required=True)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80, required=True)
+        clean_kind = _clean_text(kind, 48).lower()
+        if not clean_kind:
+            raise ValueError("kind must be a non-empty string")
+        clean_summary = _clean_text(summary, AFTERGLOW_MAX_SUMMARY_CHARS)
+        if not clean_summary:
+            raise ValueError("summary must be a non-empty string")
+        clean_mood = _clean_text(mood_cue, AFTERGLOW_MAX_MOOD_CUE_CHARS)
+        clean_interest: float | bool | None
+        if invite_interest is None or isinstance(invite_interest, bool):
+            clean_interest = invite_interest
+        elif isinstance(invite_interest, (int, float)) and math.isfinite(invite_interest):
+            clean_interest = max(0.0, min(1.0, round(float(invite_interest), 3)))
+        else:
+            raise ValueError("invite_interest must be None, bool, or a finite float")
+        ttl = _clamp_ttl(
+            ttl_seconds,
+            lo=AFTERGLOW_MIN_TTL_SECONDS,
+            hi=AFTERGLOW_MAX_TTL_SECONDS,
+            default=AFTERGLOW_DEFAULT_TTL_SECONDS,
+        )
+        clean_meta = _sanitize_bounded_mapping(metadata, max_keys=16, max_depth=2, max_str=120, max_bytes=1024)
+        now_ts = float(now if now is not None else time.time())
+        key = (clean_plugin, clean_id)
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("external afterglow registry is closed")
+            self._prune_locked(now_ts)
+            existing = self._entries.get(key)
+            if existing is not None:
+                if existing.user_id != clean_user:
+                    raise PermissionError("afterglow_user_scope_mismatch")
+                return {
+                    "ok": True,
+                    "deduplicated": True,
+                    "event_id": existing.event_id,
+                    "source_plugin": existing.source_plugin,
+                    "user_id": existing.user_id,
+                    "role_id": existing.role_id,
+                    "kind": existing.kind,
+                    "summary": existing.summary,
+                    "mood_cue": existing.mood_cue,
+                    "invite_interest": existing.invite_interest,
+                    "recorded_at": round(existing.recorded_at, 3),
+                    "expires_at": round(existing.expires_at, 3),
+                }
+            entry = ExternalAfterglowEntry(
+                event_id=clean_id,
+                source_plugin=clean_plugin,
+                user_id=clean_user,
+                role_id=clean_role,
+                kind=clean_kind,
+                summary=clean_summary,
+                mood_cue=clean_mood,
+                invite_interest=clean_interest,
+                metadata=clean_meta,
+                ttl_seconds=ttl,
+                recorded_at=now_ts,
+                expires_at=now_ts + ttl,
+            )
+            self._entries[key] = entry
+            if len(self._entries) > AFTERGLOW_MAX_ENTRIES:
+                oldest_key = min(self._entries.items(), key=lambda pair: pair[1].recorded_at)[0]
+                if oldest_key != key:
+                    self._entries.pop(oldest_key, None)
+
+        receipt = {
+            "ok": True,
+            "deduplicated": False,
+            "event_id": entry.event_id,
+            "source_plugin": entry.source_plugin,
+            "user_id": entry.user_id,
+            "role_id": entry.role_id,
+            "kind": entry.kind,
+            "summary": entry.summary,
+            "mood_cue": entry.mood_cue,
+            "invite_interest": entry.invite_interest,
+            "ttl_seconds": entry.ttl_seconds,
+            "recorded_at": round(entry.recorded_at, 3),
+            "expires_at": round(entry.expires_at, 3),
+            "metadata": deepcopy(entry.metadata),
+        }
+        event_doc = {k: v for k, v in receipt.items() if k not in ("ok", "deduplicated")}
+        if entry.kind in ("game", "shared_game"):
+            self._emit_safe("game.session.ended", event_doc)
+        self._emit_safe("external.afterglow.recorded", event_doc)
+        return receipt
+
+    def recent(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        clean_scope = _normalize_scope(scope)
+        if clean_scope == "group":
+            return []
+        clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
+        clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
+        clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80)
+        clean_kind = _clean_text(kind, 48).lower()
+        max_items = max(1, min(32, int(limit)))
+        now_ts = float(now if now is not None else time.time())
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                return []
+            self._prune_locked(now_ts)
+            if not self._entries:
+                return []
+            snapshot = sorted(self._entries.values(), key=lambda e: (-e.recorded_at, e.event_id))
+
+        out: list[dict[str, Any]] = []
+        for entry in snapshot:
+            if clean_user and entry.user_id != clean_user:
+                continue
+            if not clean_user and entry.user_id:
+                continue
+            if clean_role and entry.role_id and entry.role_id != clean_role:
+                continue
+            if clean_plugin and entry.source_plugin != clean_plugin:
+                continue
+            if clean_kind and entry.kind != clean_kind:
+                continue
+            remaining = max(0.0, entry.expires_at - now_ts)
+            decay_weight = max(0.0, min(1.0, round(remaining / max(1.0, entry.ttl_seconds), 3)))
+            out.append({
+                "event_id": entry.event_id,
+                "source_plugin": entry.source_plugin,
+                "user_id": entry.user_id,
+                "role_id": entry.role_id,
+                "kind": entry.kind,
+                "summary": entry.summary,
+                "mood_cue": entry.mood_cue,
+                "invite_interest": entry.invite_interest,
+                "decay_weight": decay_weight,
+                "age_seconds": max(0.0, round(now_ts - entry.recorded_at, 3)),
+                "remaining_seconds": round(remaining, 3),
+                "recorded_at": round(entry.recorded_at, 3),
+                "expires_at": round(entry.expires_at, 3),
+                "metadata": deepcopy(entry.metadata),
+            })
+            if len(out) >= max_items:
+                break
+        return out
+
+    def clear_source(self, source_plugin: str) -> int:
+        if self._closed or not self._entries or not isinstance(source_plugin, str) or not source_plugin.strip():
+            return 0
+        target = source_plugin.strip()
+        removed = 0
+        with self._lock:
+            for key, entry in tuple(self._entries.items()):
+                if entry.source_plugin == target:
+                    self._entries.pop(key, None)
+                    removed += 1
+        return removed
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
+@dataclass(frozen=True)
+class ProactiveAbilityEntry:
+    ability_id: str
+    token: str
+    plugin_id: str
+    label: str
+    purpose: str
+    description: str
+    when: str
+    avoid: str
+    cooldown_hours: float
+    probability: float
+    is_available: Callable[..., Any]
+    build_material: Callable[..., Any]
+    is_active: Callable[[], Any] | None = None
+    timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS
+
+
+class ProactiveAbilityRegistry:
+    """Thread-safe registry for declarative pull-based proactive abilities."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._entries: dict[str, ProactiveAbilityEntry] = {}
+        self._last_triggered: dict[tuple[str, str], float] = {}
+        self._closed = False
+
+    def has_abilities(self) -> bool:
+        return not self._closed and bool(self._entries)
+
+    def register(
+        self,
+        ability_id: str,
+        *,
+        plugin: Any,
+        label: str,
+        purpose: str,
+        description: str,
+        when: str,
+        avoid: str = "",
+        cooldown_hours: float = 6.0,
+        probability: float = 0.3,
+        is_available: Callable[..., Any],
+        build_material: Callable[..., Any],
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    ) -> str:
+        if not isinstance(ability_id, str) or not _ABILITY_ID_RE.fullmatch(ability_id.strip()):
+            raise ValueError("ability_id must match ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+        if not callable(is_available):
+            raise ValueError("is_available must be callable")
+        if not callable(build_material):
+            raise ValueError("build_material must be callable")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        clean_id = ability_id.strip()
+        clean_plugin = _plugin_id_from(plugin)
+        if not clean_plugin:
+            raise ValueError("plugin must identify the owning plugin")
+        clean_label = _clean_text(label, 80)
+        clean_purpose = _clean_text(purpose, 40).lower() or "chat"
+        clean_desc = _clean_text(description, 240)
+        clean_when = _clean_text(when, 240)
+        clean_avoid = _clean_text(avoid, 240)
+        if not clean_label or not clean_desc or not clean_when:
+            raise ValueError("label, description, and when must be non-empty strings")
+        if (
+            isinstance(cooldown_hours, bool)
+            or not isinstance(cooldown_hours, (int, float))
+            or not math.isfinite(cooldown_hours)
+            or cooldown_hours <= 0
+        ):
+            raise ValueError("cooldown_hours must be a positive finite number")
+        clamped_cd = max(PROACTIVE_ABILITY_MIN_COOLDOWN_HOURS, min(PROACTIVE_ABILITY_MAX_COOLDOWN_HOURS, float(cooldown_hours)))
+        if (
+            isinstance(probability, bool)
+            or not isinstance(probability, (int, float))
+            or not math.isfinite(probability)
+            or not (0.0 <= float(probability) <= 1.0)
+        ):
+            raise ValueError("probability must be a finite number in [0.0, 1.0]")
+        timeout = _validate_timeout(timeout_seconds)
+
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("proactive ability registry is closed")
+            token = f"pab:{clean_id}:{uuid4().hex}"
+            self._entries[clean_id] = ProactiveAbilityEntry(
+                ability_id=clean_id,
+                token=token,
+                plugin_id=clean_plugin,
+                label=clean_label,
+                purpose=clean_purpose,
+                description=clean_desc,
+                when=clean_when,
+                avoid=clean_avoid,
+                cooldown_hours=clamped_cd,
+                probability=float(probability),
+                is_available=is_available,
+                build_material=build_material,
+                is_active=is_active,
+                timeout_seconds=timeout,
+            )
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        with self._lock:
+            removed_id: str | None = None
+            if token_or_id in self._entries:
+                removed_id = token_or_id
+                del self._entries[token_or_id]
+            else:
+                for aid, entry in tuple(self._entries.items()):
+                    if entry.token == token_or_id:
+                        removed_id = aid
+                        del self._entries[aid]
+                        break
+            if removed_id is not None:
+                for key in tuple(self._last_triggered):
+                    if key[0] == removed_id:
+                        self._last_triggered.pop(key, None)
+                return True
+            return False
+
+    def list_abilities(self) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        with self._lock:
+            ordered = sorted(self._entries.values(), key=lambda e: e.ability_id)
+        return [
+            {
+                "ability_id": entry.ability_id,
+                "plugin_id": entry.plugin_id,
+                "label": entry.label,
+                "purpose": entry.purpose,
+                "description": entry.description,
+                "when": entry.when,
+                "avoid": entry.avoid,
+                "cooldown_hours": entry.cooldown_hours,
+                "probability": entry.probability,
+                "active": (not self._closed and self._host_active() and _check_is_active(entry.is_active)),
+            }
+            for entry in ordered
+        ]
+
+    def mark_triggered(self, ability_id: str, *, context_key: str = "", now: float | None = None) -> None:
+        now_ts = float(now if now is not None else time.time())
+        with self._lock:
+            if not self._closed:
+                self._last_triggered[(ability_id, str(context_key or ""))] = now_ts
+
+    def _cooldown_ready(self, ability_id: str, context_key: str, cooldown_hours: float, now_ts: float) -> bool:
+        with self._lock:
+            last = self._last_triggered.get((ability_id, str(context_key or "")))
+        if last is None:
+            return True
+        return (now_ts - last) >= (cooldown_hours * 3600.0)
+
+    @staticmethod
+    def _probability_passes(ability_id: str, context_key: str, rng_seed: str, probability: float) -> bool:
+        if probability >= 1.0:
+            return True
+        if probability <= 0.0:
+            return False
+        raw = f"{ability_id}|{context_key}|{rng_seed}".encode("utf-8")
+        unit = int(hashlib.sha256(raw).hexdigest()[:8], 16) / float(0xFFFFFFFF)
+        return unit < probability
+
+    async def evaluate(
+        self,
+        readonly_ctx: Mapping[str, Any] | None,
+        *,
+        context_key: str = "",
+        now: float | None = None,
+        rng_seed: str = "",
+        max_candidates: int = 2,
+    ) -> list[dict[str, Any]]:
+        """Evaluate registered proactive abilities with timeout, error, cooldown, and probability isolation."""
+        if self._closed or not self._entries:
+            return []
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            ordered = sorted(self._entries.values(), key=lambda e: e.ability_id)
+        active = [entry for entry in ordered if _check_is_active(entry.is_active)]
+        if not active:
+            return []
+
+        now_ts = float(now if now is not None else time.time())
+        safe_ctx = deepcopy(dict(readonly_ctx)) if isinstance(readonly_ctx, Mapping) else {}
+        seed = str(rng_seed or f"{int(now_ts // 60)}")
+        cap = max(1, min(8, int(max_candidates)))
+        candidates: list[dict[str, Any]] = []
+
+        for entry in active:
+            if len(candidates) >= cap:
+                break
+            if not self._cooldown_ready(entry.ability_id, context_key, entry.cooldown_hours, now_ts):
+                continue
+            try:
+                arity = _positional_arity(entry.is_available)
+                args = (deepcopy(safe_ctx),) if arity >= 1 else ()
+                avail = await _invoke_with_timeout(
+                    entry.is_available,
+                    *args,
+                    timeout_seconds=min(entry.timeout_seconds, 2.0),
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[ExtensionBus] proactive ability '%s' is_available skipped: %s",
+                    entry.ability_id,
+                    type(exc).__name__,
+                )
+                continue
+            if avail is not True:
+                continue
+            if not self._probability_passes(entry.ability_id, context_key, seed, entry.probability):
+                continue
+            try:
+                m_arity = _positional_arity(entry.build_material)
+                m_args = (deepcopy(safe_ctx),) if m_arity >= 1 else ()
+                raw_mat = await _invoke_with_timeout(
+                    entry.build_material,
+                    *m_args,
+                    timeout_seconds=entry.timeout_seconds,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "[ExtensionBus] proactive ability '%s' build_material skipped: %s",
+                    entry.ability_id,
+                    type(exc).__name__,
+                )
+                continue
+            if raw_mat in (None, "", {}):
+                continue
+            if isinstance(raw_mat, str):
+                summary = _clean_text(raw_mat, 500)
+                facts: dict[str, Any] = {}
+            elif isinstance(raw_mat, Mapping):
+                summary = _clean_text(
+                    raw_mat.get("summary") or raw_mat.get("prompt_hint") or raw_mat.get("text") or raw_mat.get("caption"),
+                    500,
+                )
+                facts = _sanitize_bounded_mapping(
+                    raw_mat.get("facts") if isinstance(raw_mat.get("facts"), Mapping) else raw_mat,
+                    max_keys=24,
+                    max_depth=3,
+                    max_str=160,
+                    max_bytes=2048,
+                )
+            else:
+                continue
+            if not summary and not facts:
+                continue
+            self.mark_triggered(entry.ability_id, context_key=context_key, now=now_ts)
+            candidates.append({
+                "signal_id": f"ability:{entry.ability_id}:{int(now_ts)}",
+                "ability_id": entry.ability_id,
+                "source_plugin": entry.plugin_id,
+                "label": entry.label,
+                "purpose": entry.purpose,
+                "description": entry.description,
+                "when": entry.when,
+                "avoid": entry.avoid,
+                "summary": summary or _compact_mapping_text(facts, max_chars=240),
+                "facts": facts,
+                "urgency": "ambient",
+                "ttl_seconds": 1800,
+            })
+        return candidates
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+            self._last_triggered.clear()
+
+
+class ProactiveSignalLedger:
+    """Thread-safe, TTL-bounded idempotency & contact-status tracker for pushed proactive signals."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._idem: dict[tuple[str, str, str], tuple[str, float]] = {}
+        self._by_contact: dict[str, dict[str, Any]] = {}
+
+    def _prune_locked(self, now_ts: float) -> None:
+        for k, (_cid, exp) in tuple(self._idem.items()):
+            if exp <= now_ts:
+                self._idem.pop(k, None)
+        for cid, rec in tuple(self._by_contact.items()):
+            # Retain status slightly past signal TTL so polling sees 'skipped/expired' cleanly.
+            if float(rec.get("retain_until") or 0.0) <= now_ts:
+                self._by_contact.pop(cid, None)
+
+    def lookup_duplicate(
+        self,
+        *,
+        user_id: str,
+        source_plugin: str,
+        idempotency_key: str,
+        now: float | None = None,
+    ) -> str | None:
+        now_ts = float(now if now is not None else time.time())
+        with self._lock:
+            self._prune_locked(now_ts)
+            existing = self._idem.get((user_id, source_plugin, idempotency_key))
+            if existing is not None and existing[1] > now_ts:
+                return existing[0]
+        return None
+
+    def record(
+        self,
+        *,
+        contact_id: str,
+        origin_key: str,
+        user_id: str,
+        signal_id: str,
+        source_plugin: str,
+        idempotency_key: str,
+        urgency: str,
+        ttl_seconds: float,
+        now: float | None = None,
+    ) -> None:
+        now_ts = float(now if now is not None else time.time())
+        expires_at = now_ts + float(ttl_seconds)
+        with self._lock:
+            self._prune_locked(now_ts)
+            self._idem[(user_id, source_plugin, idempotency_key)] = (contact_id, expires_at)
+            self._by_contact[contact_id] = {
+                "contact_id": contact_id,
+                "origin_key": origin_key,
+                "user_id": user_id,
+                "signal_id": signal_id,
+                "source_plugin": source_plugin,
+                "urgency": urgency,
+                "status": "pending",
+                "reason": "queued_in_schedule",
+                "linked_contact_id": "",
+                "created_at": now_ts,
+                "expires_at": expires_at,
+                "retain_until": expires_at + 3600.0,
+            }
+            if len(self._by_contact) > PROACTIVE_SIGNAL_LEDGER_MAX:
+                oldest = min(self._by_contact.items(), key=lambda p: float(p[1].get("created_at") or 0.0))[0]
+                if oldest != contact_id:
+                    self._by_contact.pop(oldest, None)
+
+    def link_dispatched(self, contact_id: str, *, linked_contact_id: str = "", status: str = "pending", reason: str = "") -> None:
+        if not contact_id:
+            return
+        with self._lock:
+            rec = self._by_contact.get(contact_id)
+            if rec is None:
+                return
+            if linked_contact_id:
+                rec["linked_contact_id"] = str(linked_contact_id)
+            if status:
+                rec["status"] = str(status)
+            if reason:
+                rec["reason"] = str(reason)
+
+    def get_for_origin(self, *, origin_key: str, contact_id: str, now: float | None = None) -> dict[str, Any] | None:
+        if not origin_key or not contact_id:
+            return None
+        now_ts = float(now if now is not None else time.time())
+        with self._lock:
+            self._prune_locked(now_ts)
+            rec = self._by_contact.get(contact_id)
+            if rec is None or rec.get("origin_key") != origin_key:
+                return None
+            out = dict(rec)
+        if out.get("status") == "pending" and not out.get("linked_contact_id") and float(out.get("expires_at") or 0.0) <= now_ts:
+            out["status"] = "skipped"
+            out["reason"] = "signal_expired"
+        return out
+
+    def close(self) -> None:
+        with self._lock:
+            self._idem.clear()
+            self._by_contact.clear()
+
+
 class CompanionExtensionBus:
-    """Unified CEP v1 microkernel coordinating all five extension registries."""
+    """Unified CEP v2 microkernel coordinating all extension registries."""
 
     protocol_version = CEP_PROTOCOL_VERSION
 
@@ -2167,6 +3810,20 @@ class CompanionExtensionBus:
         self.mobile_game_providers = MobileGameProviderRegistry(host_active=self.is_live)
         self.media_resolvers = MediaResolverRegistry(host_active=self.is_live)
         self.mobile_actions = MobileActionRegistry(host_active=self.is_live)
+        self.external_states = ExternalStateRegistry(
+            host_active=self.is_live,
+            emit_event=self.emit_event_nowait,
+        )
+        self.activity_leases = ActivityLeaseRegistry(
+            host_active=self.is_live,
+            emit_event=self.emit_event_nowait,
+        )
+        self.afterglows = ExternalAfterglowRegistry(
+            host_active=self.is_live,
+            emit_event=self.emit_event_nowait,
+        )
+        self.proactive_abilities = ProactiveAbilityRegistry(host_active=self.is_live)
+        self.proactive_signals = ProactiveSignalLedger()
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -2447,6 +4104,377 @@ class CompanionExtensionBus:
             "game_providers": game_list,
         }
 
+    # CEP v2: companion.external-state.v1
+    def put_external_state(
+        self,
+        namespace: str,
+        slot: str,
+        payload: Mapping[str, Any],
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
+        priority: int = 50,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.external_states.put(
+            namespace,
+            slot,
+            payload,
+            user_id=user_id,
+            role_id=role_id,
+            scope=scope,
+            ttl_seconds=ttl_seconds,
+            priority=priority,
+            token=token,
+            now=now,
+        )
+
+    def clear_external_state(
+        self,
+        namespace: str | None = None,
+        slot: str | None = None,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str | None = None,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        return self.external_states.clear(
+            namespace,
+            slot,
+            user_id=user_id,
+            role_id=role_id,
+            scope=scope,
+            token=token,
+            now=now,
+        )
+
+    def list_external_states(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        action: str | list[str] | tuple[str, ...] | set[str] | frozenset[str] | None = None,
+        usage_hint: str | None = None,
+        namespace: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.external_states.list_states(
+            user_id=user_id,
+            role_id=role_id,
+            scope=scope,
+            action=action,
+            usage_hint=usage_hint,
+            namespace=namespace,
+            now=now,
+        )
+
+    def begin_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        label: str,
+        ttl_seconds: float = ACTIVITY_LEASE_DEFAULT_TTL_SECONDS,
+        metadata: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.activity_leases.begin(
+            lease_id,
+            user_id=user_id,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            now=now,
+        )
+
+    def heartbeat_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        ttl_seconds: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.activity_leases.heartbeat(
+            lease_id,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            user_id=user_id,
+            now=now,
+        )
+
+    def end_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        outcome: str = "completed",
+        summary: str = "",
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.activity_leases.end(
+            lease_id,
+            outcome=outcome,
+            summary=summary,
+            user_id=user_id,
+            now=now,
+        )
+
+    def active_activity_leases(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.activity_leases.active_leases(
+            user_id=user_id,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            scope=scope,
+            now=now,
+        )
+
+    def record_external_afterglow(
+        self,
+        event_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        summary: str,
+        mood_cue: str = "",
+        invite_interest: float | bool | None = None,
+        ttl_seconds: float = AFTERGLOW_DEFAULT_TTL_SECONDS,
+        metadata: Mapping[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.afterglows.record(
+            event_id,
+            user_id=user_id,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            summary=summary,
+            mood_cue=mood_cue,
+            invite_interest=invite_interest,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            now=now,
+        )
+
+    def recent_external_afterglows(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.afterglows.recent(
+            user_id=user_id,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            scope=scope,
+            limit=limit,
+            now=now,
+        )
+
+    # CEP v2: companion.external-proactive.v1 (pull abilities)
+    def register_proactive_ability(
+        self,
+        ability_id: str,
+        *,
+        plugin: Any,
+        label: str,
+        purpose: str,
+        description: str,
+        when: str,
+        avoid: str = "",
+        cooldown_hours: float = 6.0,
+        probability: float = 0.3,
+        is_available: Callable[..., Any],
+        build_material: Callable[..., Any],
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    ) -> str:
+        return self.proactive_abilities.register(
+            ability_id,
+            plugin=plugin,
+            label=label,
+            purpose=purpose,
+            description=description,
+            when=when,
+            avoid=avoid,
+            cooldown_hours=cooldown_hours,
+            probability=probability,
+            is_available=is_available,
+            build_material=build_material,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def unregister_proactive_ability(self, token_or_id: str) -> bool:
+        return self.proactive_abilities.unregister(token_or_id)
+
+    def list_proactive_abilities(self) -> list[dict[str, Any]]:
+        return self.proactive_abilities.list_abilities()
+
+    def has_external_scene_data(self) -> bool:
+        return (
+            self.external_states.has_states()
+            or self.activity_leases.has_leases()
+            or self.afterglows.has_afterglows()
+        )
+
+    def is_external_busy(self, *, user_id: str = "", role_id: str = "", now: float | None = None) -> bool:
+        if self._closed:
+            return False
+        if self.activity_leases.is_busy(user_id=user_id, role_id=role_id, now=now):
+            return True
+        return self.external_states.has_hard_busy(user_id=user_id, role_id=role_id, now=now)
+
+    def build_scene_snapshot(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        action: str | list[str] | tuple[str, ...] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Collect bounded Zone C scene snapshot (O(1) empty return when idle)."""
+        if self._closed or not self.has_external_scene_data():
+            return {}
+        states = self.list_external_states(
+            user_id=user_id,
+            role_id=role_id,
+            scope=scope,
+            action=action,
+            now=now,
+        )
+        activities = (
+            self.active_activity_leases(user_id=user_id, role_id=role_id, scope=scope, now=now)
+            if (scope == "private" and user_id)
+            else []
+        )
+        afterglows = (
+            self.recent_external_afterglows(user_id=user_id, role_id=role_id, scope=scope, limit=4, now=now)
+            if (scope == "private" and user_id)
+            else []
+        )
+        if not states and not activities and not afterglows:
+            return {}
+        scene: dict[str, Any] = {}
+        if states:
+            scene["external_states"] = [
+                {
+                    "slot": f"{item['namespace']}.{item['slot']}",
+                    **({"summary": item["summary"]} if item.get("summary") else {}),
+                    **({"room_category": item["room_category"]} if item.get("room_category") else {}),
+                    **({"busy_hint": item["busy_hint"]} if item.get("busy_hint") not in ("", "none") else {}),
+                    **({"facts": item["facts"]} if item.get("facts") else {}),
+                }
+                for item in states[:6]
+            ]
+        if activities:
+            scene["active_activities"] = [
+                {
+                    "kind": item["kind"],
+                    "label": item["label"],
+                    "source": item["source_plugin"],
+                }
+                for item in activities[:4]
+            ]
+        if afterglows:
+            scene["recent_afterglows"] = [
+                {
+                    "kind": item["kind"],
+                    "summary": item["summary"],
+                    **({"mood_cue": item["mood_cue"]} if item.get("mood_cue") else {}),
+                    "decay_weight": item["decay_weight"],
+                }
+                for item in afterglows[:4]
+            ]
+        return scene
+
+    async def collect_visual_brief_v2(
+        self,
+        request_ctx: Any = None,
+        *,
+        scope: str = "private",
+        user_id: str = "",
+        role_id: str = "",
+        action: str | list[str] | tuple[str, ...] = "",
+        max_chars: int = 160,
+        now: float | None = None,
+    ) -> str:
+        """Collect action-aware visual brief honoring ``exclude_actions`` (O(1) when idle)."""
+        if self._closed:
+            return ""
+        has_states = self.external_states.has_states()
+        has_providers = self.context_providers.has_providers()
+        if not has_states and not has_providers:
+            return ""
+        action_tags = set(_clean_tag_tuple(action, max_items=16, max_len=48, lowercase=True))
+        budget = max(32, int(max_chars))
+        chunks: list[str] = []
+
+        if has_states:
+            states = self.list_external_states(
+                user_id=user_id,
+                role_id=role_id,
+                scope=scope,
+                action=list(action_tags) if action_tags else None,
+                now=now,
+            )
+            for item in states:
+                hints = item.get("usage_hints") or ()
+                if hints and not any(h in hints for h in ("daily_selfie", "visual_brief", "image", "image.generate")):
+                    continue
+                summary = item.get("summary") or ""
+                if summary:
+                    chunks.append(summary[:120])
+
+        # Legacy CEP v1 visual brief providers do not carry explicit exclude_actions;
+        # suppress them on edit/cosplay intents so room scenes never pollute edits.
+        if has_providers and not action_tags.intersection({"image.edit", "image.mask_edit", "cosplay"}):
+            enriched_ctx = dict(request_ctx) if isinstance(request_ctx, Mapping) else {}
+            if action_tags:
+                enriched_ctx["actions"] = sorted(action_tags)
+                enriched_ctx["action"] = sorted(action_tags)[0]
+            legacy_brief = await self.context_providers.collect_visual_brief(
+                enriched_ctx,
+                scope=scope,
+                max_chars=budget,
+            )
+            if legacy_brief:
+                chunks.append(legacy_brief)
+
+        return " | ".join(dict.fromkeys(c for c in chunks if c))[:budget]
+
     def close(self) -> None:
         self._closed = True
         self.context_providers.close()
@@ -2456,6 +4484,11 @@ class CompanionExtensionBus:
         self.mobile_game_providers.close()
         self.media_resolvers.close()
         self.mobile_actions.close()
+        self.external_states.close()
+        self.activity_leases.close()
+        self.afterglows.close()
+        self.proactive_abilities.close()
+        self.proactive_signals.close()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
@@ -2498,7 +4531,18 @@ def shared_extension_bus(
 
 
 __all__ = [
+    "ACTIVITY_LEASE_DEFAULT_TTL_SECONDS",
+    "ACTIVITY_LEASE_MAX_TTL_SECONDS",
+    "ACTIVITY_LEASE_MIN_TTL_SECONDS",
+    "AFTERGLOW_DEFAULT_TTL_SECONDS",
+    "AFTERGLOW_MAX_MOOD_CUE_CHARS",
+    "AFTERGLOW_MAX_SUMMARY_CHARS",
+    "AFTERGLOW_MAX_TTL_SECONDS",
+    "ALLOWED_BUSY_HINTS",
     "ALLOWED_FURNITURE_MODELS",
+    "ALLOWED_PROACTIVE_URGENCIES",
+    "ActivityLeaseEntry",
+    "ActivityLeaseRegistry",
     "CEP_PROTOCOL_VERSION",
     "CompanionExtensionBus",
     "ContextProviderEntry",
@@ -2507,9 +4551,19 @@ __all__ = [
     "DEFAULT_DEFERRED_EVENT_LIMIT",
     "DEFAULT_PROVIDER_TIMEOUT_SECONDS",
     "DEFAULT_WORLD_GLOBE_STATION_ID",
+    "EXTENSION_ARTIFACT_PROTOCOL_VERSION",
     "EXTENSION_BUS_ATTRIBUTE",
+    "EXTERNAL_PROACTIVE_PROTOCOL_VERSION",
+    "EXTERNAL_STATE_DEFAULT_TTL_SECONDS",
+    "EXTERNAL_STATE_MAX_SUMMARY_CHARS",
+    "EXTERNAL_STATE_PROTOCOL_VERSION",
     "EventSubscription",
     "ExtensionEventBus",
+    "ExternalAfterglowEntry",
+    "ExternalAfterglowRegistry",
+    "ExternalStateEntry",
+    "ExternalStateRegistry",
+    "GAME_SESSION_PROTOCOL_VERSION",
     "GROUP_PRIVATE_FIELD_NAMES",
     "GatewayExtensionEntry",
     "GatewayExtensionRegistry",
@@ -2517,6 +4571,9 @@ __all__ = [
     "MobileActionRegistry",
     "MobileGameProviderEntry",
     "MobileGameProviderRegistry",
+    "ProactiveAbilityEntry",
+    "ProactiveAbilityRegistry",
+    "ProactiveSignalLedger",
     "RESERVED_GATEWAY_PREFIXES",
     "STANDARD_EVENT_TOPICS",
     "UIExtensionCardEntry",

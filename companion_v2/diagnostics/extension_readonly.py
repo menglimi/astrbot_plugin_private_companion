@@ -566,6 +566,17 @@ def read_role_context_snapshot(
                         pass
                 except Exception:
                     pass
+                if not pstat["foreground_busy"]:
+                    ext_busy_fn = (
+                        getattr(application, "has_external_busy_lease", None)
+                        or getattr(runtime, "has_external_busy_lease", None)
+                    )
+                    if callable(ext_busy_fn):
+                        try:
+                            if ext_busy_fn(context):
+                                pstat["foreground_busy"] = True
+                        except Exception:
+                            pass
 
             proactive_svc = getattr(application, "proactive", None)
             prefs = None

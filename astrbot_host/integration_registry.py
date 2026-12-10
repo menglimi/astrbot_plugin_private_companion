@@ -18,6 +18,7 @@ from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, shared_memory_provider_registry)
 from companion_v2.diagnostics.extension_readonly import (
+    PROACTIVE_CONTACT_STATUS_SCHEMA,
     READONLY_CONTEXT_API_VERSION,
     read_proactive_contact_status,
     read_role_context_snapshot,
@@ -31,7 +32,12 @@ from companion_v2.relationships.emotion_event_bridge import (
 )
 from .content_access import CONTENT_EXTENSION, content_authorization_status
 from .extension_bus import (
+    ALLOWED_PROACTIVE_URGENCIES,
     CEP_PROTOCOL_VERSION,
+    EXTENSION_ARTIFACT_PROTOCOL_VERSION,
+    EXTERNAL_PROACTIVE_PROTOCOL_VERSION,
+    EXTERNAL_STATE_PROTOCOL_VERSION,
+    GAME_SESSION_PROTOCOL_VERSION,
     desensitize_for_group,
     extension_bus_for,
     shared_extension_bus,
@@ -411,6 +417,10 @@ class UnifiedCompanionExtensionAPI:
     cep_version = CEP_PROTOCOL_VERSION
     memory_provider_api_version = PROVIDER_API_VERSION
     readonly_context_api_version = READONLY_CONTEXT_API_VERSION
+    external_state_api_version = EXTERNAL_STATE_PROTOCOL_VERSION
+    external_proactive_api_version = EXTERNAL_PROACTIVE_PROTOCOL_VERSION
+    game_session_api_version = GAME_SESSION_PROTOCOL_VERSION
+    artifact_read_api_version = EXTENSION_ARTIFACT_PROTOCOL_VERSION
 
     def __init__(self, controller, *, claim=False):
         self.controller = controller
@@ -682,6 +692,756 @@ class UnifiedCompanionExtensionAPI:
         if not callable(broadcaster):
             return 0
         return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
+
+    def _has_configured_private_targets(self) -> bool:
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        if session is None:
+            return False
+        app = getattr(session, "application", None)
+        _sess, _app, _rt, candidates = self._collect_private_snapshot_candidates(session, app, req_user="")
+        return bool(candidates)
+
+    def _enforce_user_scope(self, user_id: str, *, required: bool = False) -> str:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        clean_user = str(user_id or "").strip() if isinstance(user_id, str) else ""
+        if user_id not in (None, "") and not isinstance(user_id, str):
+            raise ValueError("user_id must be a string")
+        if not clean_user:
+            if required:
+                raise ValueError("user_id is required")
+            return ""
+        if len(clean_user) > 160 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean_user):
+            raise ValueError("invalid user_id")
+        if self._has_configured_private_targets():
+            if self._verified_private_target(clean_user) is not None:
+                return clean_user
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            app = getattr(session, "application", None)
+            _sess, _app, _rt, candidates = self._collect_private_snapshot_candidates(session, app, req_user=clean_user)
+            if any(self._context_user_id(cand) == clean_user for cand in candidates):
+                return clean_user
+            raise PermissionError("unauthorized_user_scope")
+        return clean_user
+
+    # CEP v2: companion.external-state.v1
+    def put_external_state(
+        self,
+        namespace: str,
+        slot: str,
+        payload,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        ttl_seconds: float = 900,
+        priority: int = 50,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_user = self._enforce_user_scope(user_id, required=False)
+        return self._extension_bus.put_external_state(
+            namespace,
+            slot,
+            payload,
+            user_id=clean_user,
+            role_id=role_id,
+            scope=scope,
+            ttl_seconds=ttl_seconds,
+            priority=priority,
+            token=token,
+            now=now,
+        )
+
+    def clear_external_state(
+        self,
+        namespace: str | None = None,
+        slot: str | None = None,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str | None = None,
+        token: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else ""
+        return self._extension_bus.clear_external_state(
+            namespace,
+            slot,
+            user_id=clean_user,
+            role_id=role_id,
+            scope=scope,
+            token=token,
+            now=now,
+        )
+
+    def list_external_states(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        scope: str = "private",
+        action=None,
+        usage_hint: str | None = None,
+        namespace: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else ""
+        return self._extension_bus.list_external_states(
+            user_id=clean_user,
+            role_id=role_id,
+            scope=scope,
+            action=action,
+            usage_hint=usage_hint,
+            namespace=namespace,
+            now=now,
+        )
+
+    def begin_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        label: str,
+        ttl_seconds: float = 300,
+        metadata=None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_user = self._enforce_user_scope(user_id, required=True)
+        return self._extension_bus.begin_activity_lease(
+            lease_id,
+            user_id=clean_user,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            now=now,
+        )
+
+    def heartbeat_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        ttl_seconds: float | None = None,
+        metadata=None,
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "reason": "lifecycle_stopped"}
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else None
+        return self._extension_bus.heartbeat_activity_lease(
+            lease_id,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            user_id=clean_user,
+            now=now,
+        )
+
+    def end_activity_lease(
+        self,
+        lease_id: str,
+        *,
+        outcome: str = "completed",
+        summary: str = "",
+        user_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else None
+        return self._extension_bus.end_activity_lease(
+            lease_id,
+            outcome=outcome,
+            summary=summary,
+            user_id=clean_user,
+            now=now,
+        )
+
+    def active_activity_leases(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else ""
+        return self._extension_bus.active_activity_leases(
+            user_id=clean_user,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            scope=scope,
+            now=now,
+        )
+
+    def record_external_afterglow(
+        self,
+        event_id: str,
+        *,
+        user_id: str,
+        role_id: str = "",
+        source_plugin: str,
+        kind: str,
+        summary: str,
+        mood_cue: str = "",
+        invite_interest=None,
+        ttl_seconds: float = 7200,
+        metadata=None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_user = self._enforce_user_scope(user_id, required=True)
+        return self._extension_bus.record_external_afterglow(
+            event_id,
+            user_id=clean_user,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            summary=summary,
+            mood_cue=mood_cue,
+            invite_interest=invite_interest,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+            now=now,
+        )
+
+    def recent_external_afterglows(
+        self,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        source_plugin: str = "",
+        kind: str = "",
+        scope: str = "private",
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        clean_user = self._enforce_user_scope(user_id, required=False) if user_id else ""
+        return self._extension_bus.recent_external_afterglows(
+            user_id=clean_user,
+            role_id=role_id,
+            source_plugin=source_plugin,
+            kind=kind,
+            scope=scope,
+            limit=limit,
+            now=now,
+        )
+
+    # CEP v2: companion.extension-artifact.v1
+    def _resolve_native_image_store(self, application: Any):
+        candidates = []
+        native_ext = getattr(self.controller, "native_extensions", None)
+        if native_ext is not None:
+            candidates.append(native_ext)
+        native_port = getattr(application, "native_tool_port", None) if application is not None else None
+        if native_port is not None:
+            candidates.append(native_port)
+            candidates.extend(getattr(native_port, "ports", ()) or ())
+        for port in candidates:
+            for attr in ("image_extension_api", "active_service"):
+                getter = getattr(port, attr, None)
+                if not callable(getter):
+                    continue
+                try:
+                    svc = getter() if attr == "image_extension_api" else getter("image")
+                except Exception:
+                    continue
+                if svc is None:
+                    continue
+                owner = getattr(svc, "owner", None) or svc
+                store = getattr(owner, "store", None) or getattr(svc, "store", None)
+                if store is not None and callable(getattr(store, "artifact", None)):
+                    return store
+        return None
+
+    def read_extension_artifact(
+        self,
+        artifact_id: str,
+        *,
+        user_id: str = "",
+        scope: str = "private",
+    ) -> dict[str, Any]:
+        """Safe read-only artifact bytes & metadata facade without cross-plugin SQLite access."""
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "lifecycle_stopped"}
+        if not isinstance(artifact_id, str):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "invalid_artifact_id"}
+        aid = artifact_id.strip()
+        if (
+            not aid
+            or len(aid) > 160
+            or any(bad in aid for bad in ("/", "\\", "..", "\x00", "\r", "\n"))
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in aid)
+        ):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "invalid_artifact_id"}
+
+        normalized_scope = str(scope or "private").strip().lower()
+        if normalized_scope not in ("private", "group"):
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "invalid_scope"}
+        if normalized_scope != "private":
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "group_scope_forbidden"}
+
+        req_user = str(user_id or "").strip() if isinstance(user_id, str) else ""
+        application = None
+        runtime = None
+        target_ctx = None
+        if req_user:
+            verified = self._verified_private_target(req_user)
+            if verified is not None:
+                application, target_ctx = verified
+                runtime = getattr(application, "runtime", None) or getattr(self.controller, "runtime", None)
+            else:
+                session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+                app = getattr(session, "application", None)
+                _s, application, runtime, cand = self._resolve_snapshot_target_context(session, app, user_id=req_user)
+                if cand is not None and self._context_user_id(cand) == req_user:
+                    target_ctx = cand
+        else:
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            app = getattr(session, "application", None)
+            _s, application, runtime, target_ctx = self._resolve_snapshot_target_context(session, app)
+
+        if target_ctx is None:
+            return {"ok": False, "schema": self.artifact_read_api_version, "error": "target_unavailable"}
+
+        origin_key = str(getattr(target_ctx, "key", "") or "").strip()
+        scope_key = str(getattr(getattr(target_ctx, "scope", None), "key", "") or "").strip()
+
+        # 1. External album artifacts (external-image:<origin8>:<hash16>)
+        if aid.startswith("external-image:") and runtime is not None:
+            try:
+                from companion_v2.conversation.media.external_generated_album import (
+                    allowed_origin_keys,
+                    image as read_external_image,
+                )
+                allowed_keys = set(allowed_origin_keys(runtime, target_ctx))
+                if origin_key:
+                    allowed_keys.add(origin_key)
+                loaded = read_external_image(runtime, aid, allowed_origin_keys=tuple(sorted(allowed_keys)))
+                if isinstance(loaded, tuple) and len(loaded) >= 2:
+                    desc, raw_bytes = loaded[0], loaded[1]
+                    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+                        raw = bytes(raw_bytes)
+                        return {
+                            "ok": True,
+                            "schema": self.artifact_read_api_version,
+                            "artifact_id": aid,
+                            "source": "external_album",
+                            "media_type": str(getattr(desc, "mime_type", "image/png") or "image/png"),
+                            "width": getattr(desc, "width", None),
+                            "height": getattr(desc, "height", None),
+                            "size_bytes": len(raw),
+                            "sha256": str(getattr(desc, "content_hash", "") or ""),
+                            "content": raw,
+                            "metadata": {
+                                "media_type": str(getattr(desc, "mime_type", "image/png") or "image/png"),
+                                "width": getattr(desc, "width", None),
+                                "height": getattr(desc, "height", None),
+                                "size_bytes": len(raw),
+                                "sha256": str(getattr(desc, "content_hash", "") or ""),
+                            },
+                        }
+            except Exception:
+                pass
+
+        # 2. Native image store artifacts (scoped strictly to target_ctx.scope.key & origin_key)
+        store = self._resolve_native_image_store(application)
+        if store is not None and scope_key:
+            try:
+                metadata, raw_bytes = store.artifact(scope_key, aid, load_content=True)
+                if not isinstance(metadata, dict) or not isinstance(raw_bytes, (bytes, bytearray)):
+                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found"}
+                art_origin = str(metadata.get("origin_key") or "").strip()
+                art_scope = str(metadata.get("scope_key") or "").strip()
+                if (origin_key and art_origin and art_origin != origin_key) or (art_scope and art_scope != scope_key):
+                    return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found"}
+                raw = bytes(raw_bytes)
+                return {
+                    "ok": True,
+                    "schema": self.artifact_read_api_version,
+                    "artifact_id": aid,
+                    "source": "native_image",
+                    "media_type": str(metadata.get("media_type") or "image/png"),
+                    "width": metadata.get("width"),
+                    "height": metadata.get("height"),
+                    "size_bytes": len(raw),
+                    "sha256": str(metadata.get("sha256") or ""),
+                    "content": raw,
+                    "metadata": {
+                        "operation": str(metadata.get("operation") or ""),
+                        "ordinal": int(metadata.get("ordinal") or 0),
+                        "media_type": str(metadata.get("media_type") or "image/png"),
+                        "width": metadata.get("width"),
+                        "height": metadata.get("height"),
+                        "size_bytes": len(raw),
+                        "sha256": str(metadata.get("sha256") or ""),
+                    },
+                }
+            except Exception:
+                return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found"}
+
+        return {"ok": False, "schema": self.artifact_read_api_version, "error": "artifact_not_found"}
+
+    # CEP v2: companion.external-proactive.v1
+    def register_proactive_ability(
+        self,
+        ability_id: str,
+        *,
+        plugin,
+        label: str,
+        purpose: str,
+        description: str,
+        when: str,
+        avoid: str = "",
+        cooldown_hours: float = 6.0,
+        probability: float = 0.3,
+        is_available,
+        build_material,
+        is_active=None,
+        timeout_seconds: float = 3.0,
+    ) -> str:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.register_proactive_ability(
+            ability_id,
+            plugin=plugin,
+            label=label,
+            purpose=purpose,
+            description=description,
+            when=when,
+            avoid=avoid,
+            cooldown_hours=cooldown_hours,
+            probability=probability,
+            is_available=is_available,
+            build_material=build_material,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def unregister_proactive_ability(self, token_or_id: str) -> bool:
+        return self._extension_bus.unregister_proactive_ability(token_or_id)
+
+    def list_proactive_abilities(self) -> list[dict[str, Any]]:
+        if getattr(self.controller, "_terminated", False):
+            return []
+        return self._extension_bus.list_proactive_abilities()
+
+    def _active_reality_service(self, application: Any):
+        candidates = []
+        native_ext = getattr(self.controller, "native_extensions", None)
+        if native_ext is not None:
+            candidates.append(native_ext)
+        native_port = getattr(application, "native_tool_port", None) if application is not None else None
+        if native_port is not None:
+            candidates.append(native_port)
+            candidates.extend(getattr(native_port, "ports", ()) or ())
+        for port in candidates:
+            getter = getattr(port, "active_service", None)
+            if callable(getter):
+                try:
+                    svc = getter("reality")
+                    if svc is not None:
+                        return svc
+                except Exception:
+                    continue
+        return None
+
+    async def submit_proactive_signal(
+        self,
+        signal_id: str,
+        *,
+        user_id: str,
+        source_plugin: str,
+        purpose: str,
+        summary: str,
+        facts=None,
+        urgency: str = "ambient",
+        media_ref=None,
+        ttl_seconds: int = 1800,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Accept objective external proactive material and enforce unified host gates."""
+        import asyncio
+        from collections.abc import Mapping
+        from datetime import datetime, timezone
+        from companion_v2.execution.models import digest
+        from .extension_bus import _clean_text, _sanitize_bounded_mapping
+
+        sid = _clean_text(signal_id, 120) if isinstance(signal_id, str) else ""
+        if getattr(self.controller, "_terminated", False):
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "lifecycle_stopped"}
+        if not sid:
+            return {"accepted": False, "signal_id": "", "contact_id": "", "reason": "invalid_signal_id"}
+        src_plugin = _clean_text(source_plugin, 80) if isinstance(source_plugin, str) else ""
+        if not src_plugin:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "invalid_source_plugin"}
+        clean_urgency = str(urgency or "ambient").strip().lower()
+        if clean_urgency not in ALLOWED_PROACTIVE_URGENCIES:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "invalid_urgency"}
+        clean_summary = _clean_text(summary, 500) if isinstance(summary, str) else ""
+        clean_summary = clean_summary.replace("<", "‹").replace(">", "›").strip()
+        if not clean_summary:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "empty_summary"}
+        clean_purpose = _clean_text(purpose, 40).lower() if isinstance(purpose, str) else "chat"
+        clean_purpose = clean_purpose or "chat"
+        clean_facts = _sanitize_bounded_mapping(facts, max_keys=24, max_depth=3, max_str=160, max_bytes=2048) if isinstance(facts, Mapping) else {}
+        clean_media = (
+            _clean_text(media_ref, 512)
+            if isinstance(media_ref, str)
+            else (_sanitize_bounded_mapping(media_ref, max_keys=12, max_depth=2, max_str=200, max_bytes=1024) if isinstance(media_ref, Mapping) else None)
+        )
+        try:
+            ttl_val = max(60, min(7200, int(ttl_seconds)))
+        except (TypeError, ValueError):
+            ttl_val = 1800
+        idem = _clean_text(idempotency_key, 128) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"{src_plugin}:{sid}"
+
+        # Strict private target verification (rejects cross-user spoofing).
+        req_user = str(user_id or "").strip() if isinstance(user_id, str) else ""
+        if not req_user:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "target_unavailable"}
+        resolved = self._verified_private_target(req_user)
+        if resolved is None:
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            app = getattr(session, "application", None)
+            _s, app2, _rt, cand = self._resolve_snapshot_target_context(session, app, user_id=req_user)
+            if cand is not None and app2 is not None and self._context_user_id(cand) == req_user:
+                resolved = (app2, cand)
+        if resolved is None:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "target_unavailable"}
+        application, context = resolved
+        runtime = getattr(application, "runtime", None)
+        origin_key = str(getattr(context, "key", "") or "")
+        role_id = self._context_role_id(context)
+        now = (
+            application.tasks.now()
+            if getattr(application, "tasks", None) is not None and callable(getattr(application.tasks, "now", None))
+            else datetime.now(timezone.utc)
+        )
+        now_ts = now.timestamp() if hasattr(now, "timestamp") else __import__("time").time()
+
+        # Idempotency deduplication before invoking any gate or schedule write.
+        prev_cid = self._extension_bus.proactive_signals.lookup_duplicate(
+            user_id=req_user,
+            source_plugin=src_plugin,
+            idempotency_key=idem,
+            now=now_ts,
+        )
+        if prev_cid is not None:
+            return {
+                "accepted": False,
+                "deduplicated": True,
+                "signal_id": sid,
+                "contact_id": prev_cid,
+                "reason": "duplicate_idempotency_key",
+            }
+
+        # Unified host gates (NEVER bypass sleep / DND / busy / budget!).
+        if clean_urgency != "user_explicit":
+            # 1. Car-Bluetooth driving quiet-shield gate
+            reality_svc = self._active_reality_service(application)
+            is_driving_fn = getattr(reality_svc, "is_driving_quiet_active", None) if reality_svc is not None else None
+            if callable(is_driving_fn):
+                try:
+                    if is_driving_fn(req_user):
+                        enq_fn = getattr(reality_svc, "enqueue_car_quiet_notice", None)
+                        if callable(enq_fn):
+                            enq_fn(req_user, {"signal_id": sid, "source_plugin": src_plugin, "purpose": clean_purpose, "summary": clean_summary[:160]})
+                        return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "driving_quiet_shield"}
+                except Exception:
+                    pass
+
+            # 2. External activity lease / hard busy gate
+            if self._extension_bus.is_external_busy(user_id=req_user, role_id=role_id, now=now_ts):
+                return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "external_activity_busy"}
+
+        # 3. Unified readonly snapshot gate check (foreground_busy, sleep, quiet_hours, budget, policy)
+        try:
+            run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
+            if callable(run_async):
+                snap = await run_async(read_role_context_snapshot, application, context, purpose=clean_purpose, now=now)
+            else:
+                snap = await asyncio.to_thread(read_role_context_snapshot, application, context, purpose=clean_purpose, now=now)
+        except Exception:
+            snap = None
+
+        if isinstance(snap, dict):
+            pstat = snap.get("proactive_status") if isinstance(snap.get("proactive_status"), dict) else {}
+            sleep_exec = snap.get("sleep_execution") if isinstance(snap.get("sleep_execution"), dict) else {}
+            if pstat.get("proactive_denied") is True:
+                return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "proactive_denied"}
+            if clean_urgency != "user_explicit":
+                if pstat.get("foreground_busy") is True:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "foreground_busy"}
+                if str(sleep_exec.get("state") or "").lower() == "sleeping":
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "role_sleeping"}
+                if pstat.get("quiet_hours_active") is True:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "quiet_hours"}
+                policy_reason = str(pstat.get("proactive_policy_reason") or "").strip()
+                if policy_reason:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": policy_reason}
+                daily_limit = int(pstat.get("daily_limit") or 0)
+                daily_used = int(pstat.get("daily_used") or 0)
+                if daily_limit > 0 and daily_used >= daily_limit:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "daily_budget_exhausted"}
+                if clean_urgency == "ambient" and pstat.get("unanswered_paused") is True:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "unanswered_paused"}
+
+        # Check health-source sleep quiet window on ContactSchedule as well.
+        schedule = getattr(application, "contact_schedule", None)
+        if clean_urgency != "user_explicit" and schedule is not None:
+            try:
+                from companion_v2.proactive.sleep_gate import from_health_source
+                sleep = from_health_source(getattr(schedule, "health_source", None), now)
+                if sleep is not None and sleep.quiet_until > now:
+                    return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "role_sleeping"}
+            except Exception:
+                pass
+
+        enqueue_fn = getattr(schedule, "enqueue_extension_proactive_signal", None) if schedule is not None else None
+        if not callable(enqueue_fn):
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "schedule_unavailable"}
+
+        contact_id = "ext-contact-" + digest([origin_key or req_user, src_plugin, idem])[:16]
+        signal_doc = {
+            "signal_id": sid,
+            "contact_id": contact_id,
+            "idempotency_key": idem,
+            "source_plugin": src_plugin,
+            "kind": "external_proactive_signal",
+            "purpose": clean_purpose,
+            "summary": clean_summary,
+            "facts": clean_facts,
+            "urgency": clean_urgency,
+            "media_ref": clean_media,
+            "role_id": role_id,
+            "user_id": req_user,
+            "created_at": now.isoformat() if hasattr(now, "isoformat") else "",
+            "ttl_seconds": ttl_val,
+        }
+        queued = bool(enqueue_fn(signal_doc, context=context, now=now))
+        if not queued:
+            return {"accepted": False, "signal_id": sid, "contact_id": "", "reason": "duplicate_or_rejected"}
+
+        self._extension_bus.proactive_signals.record(
+            contact_id=contact_id,
+            origin_key=origin_key,
+            user_id=req_user,
+            signal_id=sid,
+            source_plugin=src_plugin,
+            idempotency_key=idem,
+            urgency=clean_urgency,
+            ttl_seconds=ttl_val,
+            now=now_ts,
+        )
+        if clean_urgency in ("timely", "user_explicit"):
+            wake_fn = getattr(schedule, "mark_urgent_reminder", None)
+            if callable(wake_fn):
+                try:
+                    wake_fn()
+                except Exception:
+                    pass
+        return {
+            "accepted": True,
+            "signal_id": sid,
+            "contact_id": contact_id,
+            "reason": "queued",
+            "urgency": clean_urgency,
+        }
+
+    # CEP v2: companion.game-session.v1
+    async def get_role_public_identity(
+        self,
+        user_id: str = "",
+        platform_id: str = "",
+        account_id: str = "",
+    ) -> dict[str, Any]:
+        """Return pure public role identity (never exposes raw persona prompt or secrets)."""
+        import asyncio
+
+        empty = {
+            "schema": "companion.role-public-identity.v1",
+            "available": False,
+            "role_id": "",
+            "display_name": "",
+            "persona_name": "",
+            "avatar_url": "",
+        }
+        if getattr(self.controller, "_terminated", False):
+            return empty
+
+        req_user = str(user_id or "").strip() if isinstance(user_id, str) else ""
+        req_platform = str(platform_id or "").strip() if isinstance(platform_id, str) else ""
+        req_account = str(account_id or "").strip() if isinstance(account_id, str) else ""
+
+        def _resolve_sync():
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            app = getattr(session, "application", None)
+            _s, _app, runtime, candidates = self._collect_private_snapshot_candidates(session, app, req_user=req_user)
+            filtered = list(candidates)
+            if req_user:
+                filtered = [c for c in filtered if self._context_user_id(c) == req_user]
+            if req_platform:
+                filtered = [
+                    c for c in filtered
+                    if str(getattr(getattr(c, "scope", None), "platform", "") or "").strip() == req_platform
+                ]
+            if req_account:
+                filtered = [
+                    c for c in filtered
+                    if str(getattr(getattr(c, "scope", None), "account_id", "") or "").strip() == req_account
+                ]
+            if not filtered:
+                return None
+            if len(filtered) > 1 and not req_user:
+                role_ids = {self._context_role_id(c) for c in filtered if self._context_role_id(c)}
+                if len(role_ids) > 1:
+                    return None
+            target = filtered[0]
+            role_id = self._context_role_id(target)
+            if not role_id:
+                return None
+            bot_id = str(getattr(getattr(target, "scope", None), "bot_id", "") or "").strip()
+            persona_ids = self._persona_ids_for_role(bot_id, role_id)
+            display_name = self._resolve_role_display_name(runtime, target) or role_id
+            persona_name = persona_ids[0] if persona_ids else display_name
+
+            avatar_url = ""
+            if runtime is not None:
+                try:
+                    row = runtime.read_one(
+                        "SELECT value FROM runtime_metadata WHERE key = ?",
+                        (f"role.avatar_url:{role_id}",),
+                    )
+                    if row is not None and isinstance(row["value"], str):
+                        cand_url = row["value"].strip()
+                        if cand_url.startswith(("http://", "https://", "/")):
+                            avatar_url = cand_url[:512]
+                except Exception:
+                    avatar_url = ""
+            return {
+                "schema": "companion.role-public-identity.v1",
+                "available": True,
+                "role_id": role_id,
+                "display_name": str(display_name)[:80],
+                "persona_name": str(persona_name)[:80],
+                "avatar_url": avatar_url,
+            }
+
+        resolved = await asyncio.to_thread(_resolve_sync)
+        return resolved if isinstance(resolved, dict) else empty
 
     def close_extensions(self):
         self._extension_bus.close()
@@ -1373,12 +2133,23 @@ class UnifiedCompanionExtensionAPI:
         return self.turn_semantics_bus().subscribe(callback, subscriber_id=subscriber_id)
 
     def capabilities(self):
+        protocols = {
+            "cep": self.cep_version,
+            "external_memory": self.memory_provider_api_version,
+            "readonly_context": self.readonly_context_api_version,
+            "external_state": self.external_state_api_version,
+            "external_proactive": self.external_proactive_api_version,
+            "game_session": self.game_session_api_version,
+            "artifact_read": self.artifact_read_api_version,
+        }
         return {
             "api_version": self.api_version,
             "product_id": PRODUCT_ID,
             "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
             "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
             "cep_protocol_version": self._extension_bus.protocol_version,
+            **protocols,
+            "protocols": dict(protocols),
             "cep_primitives": [
                 "context_providers",
                 "event_bus",
@@ -1389,8 +2160,381 @@ class UnifiedCompanionExtensionAPI:
                 "mobile_actions",
                 "mobile_extension_catalog",
                 "mobile_event_push",
+                "record_external_album_image",
+                "submit_extension_media_moment",
+                "sync_room_state",
+                "put_external_state",
+                "begin_activity_lease",
+                "record_external_afterglow",
+                "read_extension_artifact",
+                "submit_proactive_signal",
+                "register_proactive_ability",
+                "get_role_public_identity",
             ],
         }
+
+    def record_external_album_image(
+        self,
+        payload,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """CEP primitive: persist an extension-generated image into the role's album."""
+        import base64
+        from companion_v2.conversation.media.external_generated_album import (
+            allowed_origin_keys,
+            record_external_generated_image,
+        )
+
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "error": "lifecycle_stopped"}
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "invalid_payload"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=str(user_id or payload.get("user_id") or "").strip(),
+            role_id=str(role_id or payload.get("role_id") or "").strip(),
+        )
+        if runtime is None or target_ctx is None:
+            return {"ok": False, "error": "target_unavailable"}
+
+        raw_bytes = payload.get("content") or payload.get("image_bytes")
+        if raw_bytes is None and isinstance(payload.get("image_base64"), str) and payload["image_base64"].strip():
+            try:
+                b64 = payload["image_base64"].strip()
+                if "," in b64 and b64.lower().startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception:
+                return {"ok": False, "error": "invalid_image_base64"}
+        if raw_bytes is None and isinstance(payload.get("image_path"), str) and payload["image_path"].strip():
+            try:
+                img_path = Path(payload["image_path"].strip())
+                if img_path.is_file() and img_path.stat().st_size <= 20 * 1024 * 1024:
+                    raw_bytes = img_path.read_bytes()
+            except OSError:
+                return {"ok": False, "error": "image_path_unreadable"}
+        if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+            return {"ok": False, "error": "missing_image_bytes"}
+
+        origin_key = str(getattr(target_ctx, "key", "") or "").strip()
+        if not origin_key or ":" in origin_key:
+            return {"ok": False, "error": "invalid_origin_key"}
+        try:
+            extra_keys = allowed_origin_keys(runtime, target_ctx)
+        except Exception:
+            extra_keys = ()
+        try:
+            result = record_external_generated_image(
+                runtime,
+                origin_key=origin_key,
+                content=bytes(raw_bytes),
+                created_at=payload.get("created_at"),
+                tool_name=str(payload.get("tool_name") or payload.get("action") or "extension.album"),
+                prompt=str(payload.get("prompt") or payload.get("caption") or ""),
+                model=str(payload.get("model") or ""),
+                size=str(payload.get("size") or ""),
+                source_plugin=str(payload.get("source_plugin") or payload.get("plugin_id") or ""),
+                extra_origin_keys=extra_keys,
+            )
+        except Exception as error:
+            return {"ok": False, "error": str(error)[:160]}
+        return {"ok": True, **result}
+
+    def _prepare_media_moment(
+        self,
+        payload,
+        *,
+        mode: str = "proactive",
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ):
+        from datetime import datetime, timezone
+        from companion_v2.execution.models import digest
+
+        if getattr(self.controller, "_terminated", False):
+            return None, {"ok": False, "delivered": False, "queued": False, "error": "lifecycle_stopped"}
+        if not isinstance(payload, dict):
+            return None, {"ok": False, "delivered": False, "queued": False, "error": "invalid_payload"}
+        normalized_mode = str(mode or "proactive").strip().lower()
+        if normalized_mode not in ("proactive", "active_chat"):
+            return None, {"ok": False, "delivered": False, "queued": False, "error": "invalid_mode"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, _runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=str(user_id or payload.get("user_id") or "").strip(),
+            role_id=str(role_id or payload.get("role_id") or "").strip(),
+        )
+        if target_ctx is None:
+            return None, {"ok": False, "delivered": False, "queued": False, "error": "target_unavailable"}
+
+        album_result = None
+        if payload.get("record_album") is True and any(
+            payload.get(k) for k in ("content", "image_bytes", "image_base64", "image_path")
+        ):
+            album_result = self.record_external_album_image(payload, context=target_ctx)
+
+        now = (
+            app.tasks.now()
+            if app is not None and getattr(app, "tasks", None) is not None
+            else datetime.now(timezone.utc)
+        )
+        source_plugin = str(payload.get("source_plugin") or payload.get("plugin_id") or "extension").strip()[:80]
+        caption = str(payload.get("caption") or payload.get("summary") or payload.get("text") or "").strip()[:600]
+        place_name = str(payload.get("place_name") or payload.get("location") or "").strip()[:160]
+        signal_id = str(payload.get("event_id") or payload.get("signal_id") or "").strip()[:120]
+        if not signal_id:
+            signal_id = "ext-media-" + digest([source_plugin, normalized_mode, place_name, caption, now.isoformat()])[:16]
+        signal = {
+            "signal_id": signal_id,
+            "source_plugin": source_plugin,
+            "kind": str(payload.get("kind") or "media_moment").strip()[:64],
+            "mode": normalized_mode,
+            "role_id": self._context_role_id(target_ctx),
+            "user_id": self._context_user_id(target_ctx),
+            "caption": caption,
+            "place_name": place_name,
+            "image_id": album_result.get("image_id") if isinstance(album_result, dict) and album_result.get("ok") else payload.get("image_id"),
+            "image_path": str(payload.get("image_path") or "").strip()[:512] or None,
+            "image_base64": payload.get("image_base64") if isinstance(payload.get("image_base64"), str) else None,
+            "created_at": now.isoformat(),
+            "ttl_seconds": max(60, min(7200, int(payload.get("ttl_seconds") or 1800))),
+        }
+        return (app, target_ctx, now, normalized_mode, signal_id, signal, album_result), None
+
+    def submit_extension_media_moment(
+        self,
+        payload,
+        *,
+        mode: str = "proactive",
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """Route an extension media moment with truthful ``delivered`` / ``queued`` receipts.
+
+        Never returns fake ``ok=True`` when ``mode="active_chat"`` has 0 subscribers
+        or when ``mode="proactive"`` was not queued.
+        """
+        prepared, error_result = self._prepare_media_moment(
+            payload, mode=mode, user_id=user_id, role_id=role_id, context=context,
+        )
+        if error_result is not None:
+            return error_result
+        app, target_ctx, now, normalized_mode, signal_id, signal, album_result = prepared
+
+        if normalized_mode == "proactive":
+            queued = False
+            schedule = getattr(app, "contact_schedule", None) if app is not None else None
+            enqueue_fn = getattr(schedule, "enqueue_extension_proactive_signal", None)
+            if callable(enqueue_fn):
+                queued = bool(enqueue_fn(signal, context=target_ctx, now=now))
+            self.emit_event_nowait("extension.media_moment.proactive", {**signal, "queued": queued})
+            return {
+                "ok": queued,
+                "mode": normalized_mode,
+                "signal_id": signal_id,
+                "queued": queued,
+                "delivered": False,
+                "reason": "queued" if queued else "not_queued",
+                "album": album_result,
+            }
+
+        receipt = self._extension_bus.events.emit_with_receipt("extension.media_moment.active_chat", dict(signal))
+        if receipt["subscribers"] <= 0:
+            return {
+                "ok": False,
+                "mode": normalized_mode,
+                "signal_id": signal_id,
+                "delivered": False,
+                "queued": False,
+                "reason": "no_active_chat_subscriber",
+                "album": album_result,
+            }
+        delivered = any(
+            isinstance(item, dict) and item.get("delivered") is True
+            for item in (receipt.get("results") or ())
+        )
+        queued = (not delivered) and int(receipt.get("scheduled_async") or 0) > 0
+        ok = bool(delivered or queued)
+        reason = "delivered" if delivered else ("dispatched_async" if queued else "delivery_failed")
+        return {
+            "ok": ok,
+            "mode": normalized_mode,
+            "signal_id": signal_id,
+            "delivered": delivered,
+            "queued": queued,
+            "reason": reason,
+            "album": album_result,
+        }
+
+    async def dispatch_extension_media_moment(
+        self,
+        payload,
+        *,
+        mode: str = "active_chat",
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+        timeout_seconds: float = 10.0,
+    ) -> dict[str, Any]:
+        """Async counterpart to ``submit_extension_media_moment`` awaiting real active-chat delivery."""
+        prepared, error_result = self._prepare_media_moment(
+            payload, mode=mode, user_id=user_id, role_id=role_id, context=context,
+        )
+        if error_result is not None:
+            return error_result
+        app, target_ctx, now, normalized_mode, signal_id, signal, album_result = prepared
+        if normalized_mode == "proactive":
+            return self.submit_extension_media_moment(
+                payload, mode="proactive", user_id=user_id, role_id=role_id, context=target_ctx,
+            )
+        if not self._extension_bus.events.has_active_subscribers("extension.media_moment.active_chat"):
+            return {
+                "ok": False,
+                "mode": normalized_mode,
+                "signal_id": signal_id,
+                "delivered": False,
+                "queued": False,
+                "reason": "no_active_chat_subscriber",
+                "album": album_result,
+            }
+        emitted = await self._extension_bus.emit_event(
+            "extension.media_moment.active_chat",
+            dict(signal),
+            timeout_seconds=timeout_seconds,
+        )
+        results = emitted.get("results") if isinstance(emitted, dict) else []
+        delivered = any(isinstance(item, dict) and item.get("delivered") is True for item in (results or ()))
+        return {
+            "ok": delivered,
+            "mode": normalized_mode,
+            "signal_id": signal_id,
+            "delivered": delivered,
+            "queued": False,
+            "reason": "delivered" if delivered else "delivery_failed",
+            "album": album_result,
+        }
+
+    def sync_room_state(
+        self,
+        op: str = "get",
+        payload=None,
+        *,
+        user_id: str = "",
+        role_id: str = "",
+        context=None,
+    ) -> dict[str, Any]:
+        """Unified bidirectional room-sync contract (companion.room-sync.v1) emitting ``room.state_synced``."""
+        from datetime import datetime, timezone
+        import json as _json
+        from companion_v2.execution.models import encode as _encode
+
+        if getattr(self.controller, "_terminated", False):
+            return {"ok": False, "error": "lifecycle_stopped"}
+        normalized_op = str(op or "get").strip().lower()
+        if normalized_op not in ("get", "apply"):
+            return {"ok": False, "error": "invalid_op"}
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = getattr(session, "application", None)
+        _session, app, runtime, target_ctx = self._resolve_snapshot_target_context(
+            session,
+            app,
+            context=context,
+            user_id=user_id,
+            role_id=role_id,
+        )
+        if runtime is None or target_ctx is None:
+            return {"ok": False, "error": "target_unavailable"}
+
+        target_role_id = self._context_role_id(target_ctx) or "default"
+        meta_key = f"extension.room-sync.v1:{target_role_id}"
+        current: dict[str, Any] = {
+            "schema": "companion.room-sync.v1",
+            "role_id": target_role_id,
+            "revision": 0,
+            "updated_at": None,
+            "house_style": None,
+            "room_layout": {},
+            "furniture": {},
+            "metadata": {},
+        }
+        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (meta_key,))
+        if row is not None:
+            try:
+                loaded = _json.loads(row["value"])
+                if isinstance(loaded, dict):
+                    current.update(loaded)
+            except (TypeError, ValueError):
+                pass
+        if normalized_op == "get":
+            return {"ok": True, "state": current}
+
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "invalid_payload"}
+        expected_rev = payload.get("expected_revision")
+        if expected_rev is not None and (type(expected_rev) is not int or expected_rev != current.get("revision", 0)):
+            return {"ok": False, "error": "revision_conflict", "state": current}
+
+        now = (
+            app.tasks.now()
+            if app is not None and getattr(app, "tasks", None) is not None
+            else datetime.now(timezone.utc)
+        )
+        updated = dict(current)
+        if "house_style" in payload:
+            hs = payload.get("house_style")
+            updated["house_style"] = str(hs).strip()[:120] if isinstance(hs, str) and hs.strip() else None
+        if isinstance(payload.get("room_layout"), dict):
+            merged_layout = dict(updated.get("room_layout") or {})
+            merged_layout.update(payload["room_layout"])
+            updated["room_layout"] = merged_layout
+        if isinstance(payload.get("furniture"), dict):
+            merged_furn = dict(updated.get("furniture") or {})
+            merged_furn.update(payload["furniture"])
+            updated["furniture"] = merged_furn
+        if isinstance(payload.get("metadata"), dict):
+            merged_meta = dict(updated.get("metadata") or {})
+            merged_meta.update(payload["metadata"])
+            updated["metadata"] = merged_meta
+        updated["revision"] = int(current.get("revision") or 0) + 1
+        updated["updated_at"] = now.isoformat()
+        updated["source_plugin"] = str(payload.get("source_plugin") or payload.get("plugin_id") or "").strip()[:80]
+        encoded = _encode(updated)
+        if len(encoded.encode("utf-8")) > 65536:
+            return {"ok": False, "error": "room_state_too_large"}
+        with runtime.transaction() as conn:
+            conn.execute(
+                "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (meta_key, encoded),
+            )
+        self.emit_event_nowait(
+            "room.state_synced",
+            {
+                "role_id": target_role_id,
+                "revision": updated["revision"],
+                "house_style": updated.get("house_style"),
+                "room_layout": dict(updated.get("room_layout") or {}),
+                "furniture": dict(updated.get("furniture") or {}),
+                "source_plugin": updated.get("source_plugin", ""),
+                "updated_at": updated.get("updated_at"),
+            },
+        )
+        return {"ok": True, "state": updated}
 
     @staticmethod
     def _is_private_context(cand: Any) -> bool:
@@ -1704,12 +2848,6 @@ class UnifiedCompanionExtensionAPI:
         """True when an active ``life_lease`` guards against external presence/room overrides."""
         snap = self.get_companion_snapshot(context=context, now=now)
         return snap.get("life_lease") is not None
-
-    @staticmethod
-    def _context_role_id(cand: Any) -> str:
-        return str(
-            getattr(getattr(getattr(cand, "role_binding", None), "role", None), "subject_id", "") or ""
-        ).strip()
 
     def _active_private_application_context(self, user_id: str = "", role_id: str = ""):
         cleaned_user = str(user_id or "").strip()
@@ -2029,10 +3167,46 @@ class UnifiedCompanionExtensionAPI:
         origin_key = str(getattr(context, "key", "") or "")
         run_async = getattr(runtime, "run_read_async", None) if runtime is not None else None
         if callable(run_async):
-            return await run_async(read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id)
-        return await asyncio.to_thread(
-            read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id
-        )
+            result = await run_async(read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id)
+        else:
+            result = await asyncio.to_thread(
+                read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=contact_id
+            )
+        if isinstance(result, dict) and result.get("status") == "not_found":
+            bus = getattr(self, "_extension_bus", None)
+            ledger = getattr(bus, "proactive_signals", None) if bus is not None else None
+            tasks_obj = getattr(application, "tasks", None)
+            now_dt = tasks_obj.now() if tasks_obj is not None and callable(getattr(tasks_obj, "now", None)) else None
+            now_ts = now_dt.timestamp() if hasattr(now_dt, "timestamp") else None
+            entry = (
+                ledger.get_for_origin(origin_key=origin_key, contact_id=str(contact_id or "").strip(), now=now_ts)
+                if ledger is not None
+                else None
+            )
+            if isinstance(entry, dict):
+                linked = str(entry.get("linked_contact_id") or "").strip()
+                if linked:
+                    if callable(run_async):
+                        linked_res = await run_async(read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=linked)
+                    else:
+                        linked_res = await asyncio.to_thread(
+                            read_proactive_contact_status, runtime, origin_key=origin_key, contact_id=linked
+                        )
+                    if isinstance(linked_res, dict) and linked_res.get("status") != "not_found":
+                        return {**linked_res, "contact_id": str(contact_id or "").strip()}
+                st = str(entry.get("status") or "pending")
+                reason = str(entry.get("reason") or st)
+                return {
+                    "schema": PROACTIVE_CONTACT_STATUS_SCHEMA,
+                    "contact_id": str(contact_id or "").strip(),
+                    "status": st,
+                    "delivered": st == "delivered",
+                    "reason": reason,
+                    "delivery_state": st,
+                    "judge_decision": "",
+                    "delivered_at": None,
+                }
+        return result
 
     def room_furniture_catalog(self):
         manifest = self.manifest()
