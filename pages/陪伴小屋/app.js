@@ -2187,6 +2187,54 @@ function syncStageSpace(){
 
    帧循环与尺寸在这里统一跟随「是否在首页」——放在这里而不是 render()，
    家具选择只调 renderShell()，因此帧循环与页面导航共用这个出口。 */
+let shellNavFadeObserver=null;
+let shellStickyRailObserver=null;
+function syncShellNavFade(nav=$('#shellNav')){
+  if(!nav)return;
+  const maxScroll=Math.max(0,nav.scrollWidth-nav.clientWidth);
+  if(maxScroll<=2){
+    nav.dataset.fadeLeft='0';
+    nav.dataset.fadeRight='0';
+    return;
+  }
+  nav.dataset.fadeLeft=nav.scrollLeft>2?'1':'0';
+  nav.dataset.fadeRight=nav.scrollLeft<maxScroll-2?'1':'0';
+}
+function syncShellStickyMetrics(){
+  const rail=$('#homeShell > .rail');
+  const root=document.documentElement;
+  if(!rail||!root)return;
+  const isMobile=window.innerWidth<=760;
+  if(!isMobile){
+    root.style.removeProperty('--shell-sticky-top');
+    return;
+  }
+  const rect=rail.getBoundingClientRect();
+  if(rect.height>0&&rect.width>rect.height){
+    root.style.setProperty('--shell-sticky-top',`${Math.ceil(rect.height)}px`);
+  }
+}
+function bindShellNavChrome(nav){
+  if(!nav)return;
+  if(nav.dataset.fadeBound!=='1'){
+    nav.dataset.fadeBound='1';
+    nav.addEventListener('scroll',()=>syncShellNavFade(nav),{passive:true});
+    window.addEventListener('resize',()=>{syncShellStickyMetrics();syncShellNavFade(nav);},{passive:true});
+  }
+  if(typeof ResizeObserver==='function'){
+    if(!shellNavFadeObserver){
+      shellNavFadeObserver=new ResizeObserver(()=>syncShellNavFade($('#shellNav')));
+      shellNavFadeObserver.observe(nav);
+    }
+    const rail=$('#homeShell > .rail');
+    if(rail&&!shellStickyRailObserver){
+      shellStickyRailObserver=new ResizeObserver(()=>syncShellStickyMetrics());
+      shellStickyRailObserver.observe(rail);
+    }
+  }
+  syncShellStickyMetrics();
+  syncShellNavFade(nav);
+}
 function renderShellNavigation(){
   const navigationList=$('#navigationList');
   if(navigationList){const nextNav=navigationMarkup();if(navigationList.innerHTML!==nextNav)navigationList.innerHTML=nextNav;}
@@ -2214,6 +2262,7 @@ function renderShellNavigation(){
       else link.removeAttribute('aria-current');
     });
     syncRailTierFiltering();
+    bindShellNavChrome(nav);
     window.CompanionPageMotion?.syncNavigation(nav);
     /* 手机端导航是一条横向滚动带，直接打开某个分区时当前项可能在屏幕外。
        只在选中分区真正变化时把当前项带到可见范围；数据刷新造成的重复绘制
@@ -2223,11 +2272,11 @@ function renderShellNavigation(){
       nav.dataset.selectionKey=navSelectionKey;
       requestAnimationFrame(()=>{
         if(!nav.isConnected||nav.dataset.selectionKey!==navSelectionKey)return;
-        if(nav.scrollWidth<=nav.clientWidth+1){nav.scrollLeft=0;return;}
+        if(nav.scrollWidth<=nav.clientWidth+1){nav.scrollLeft=0;syncShellNavFade(nav);return;}
         let left=0;
         if(activeNavLink?.isConnected){
           const navRect=nav.getBoundingClientRect(),linkRect=activeNavLink.getBoundingClientRect();
-          if(linkRect.left>=navRect.left+8&&linkRect.right<=navRect.right-8)return;
+          if(linkRect.left>=navRect.left+24&&linkRect.right<=navRect.right-24){syncShellNavFade(nav);return;}
           left=Math.max(0,activeNavLink.offsetLeft-(nav.clientWidth-activeNavLink.offsetWidth)/2);
         }
         const behavior=state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth';
@@ -2235,6 +2284,7 @@ function renderShellNavigation(){
           if(typeof nav.scrollTo==='function')nav.scrollTo({left,behavior});
           else nav.scrollLeft=left;
         }
+        syncShellNavFade(nav);
       });
     }
   }

@@ -677,9 +677,9 @@
   align-items: center;
   background: var(--t-surface, var(--bg));
   border-top: 1px solid var(--line);
-  padding: var(--sp-4) 0;
+  padding: var(--sp-4) 0 calc(var(--sp-4) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px)));
   margin-top: var(--sp-5);
-  z-index: 1;
+  z-index: var(--z-sticky-savebar, 20);
 }
 .native-extension-savebar p { margin: 0; color: var(--muted); font-size: var(--fs-micro); line-height: 1.7; }
 .native-extension-savebar p.is-error { color: var(--t-status-error); }
@@ -1086,8 +1086,8 @@
   .native-extension-workspace { grid-template-columns: minmax(0, 1fr); gap: var(--sp-4); }
   .native-extension-nav {
     position: sticky;
-    top: max(73px, calc(57px + env(safe-area-inset-top)));
-    z-index: 2;
+    top: var(--shell-sticky-top, calc(58px + env(safe-area-inset-top, 0px)));
+    z-index: var(--z-sticky-header, 10);
     width: 100%;
     min-width: 0;
     flex-direction: row;

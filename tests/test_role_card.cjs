@@ -14,7 +14,7 @@ const read = filename => fs.readFileSync(path.join(source, filename), "utf8");
 const stage = read("index.html").match(/<section class="stage-region"[\s\S]*?<\/section>/)[0];
 const css = ["tokens.css", "styles.css", "shell.css"].map(read).join("\n");
 const html = `<!doctype html><html data-theme-ready data-room-ready><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body>
-<div id="homeShell" data-away="true"><nav class="rail" aria-label="插件导航">导航</nav><div class="shell-body">${stage}<section class="shell-panel">配置内容</section></div></div>
+<div id="homeShell" data-away="true"><nav class="rail" aria-label="插件导航"><a href="#life" class="rail-brand" id="railBrand" aria-label="陪伴小屋，回到小屋"><span class="brand-symbol">屋</span><span>陪伴小屋</span></a></nav><div class="shell-body">${stage}<section class="shell-panel">配置内容</section></div></div>
 <script>
 (async()=>{
 const request=async(method,patch)=>{
@@ -313,10 +313,8 @@ test("小屋角色卡片浏览器交互", {skip: chromium ? false : "未安装 p
     assert.deepEqual(await page.evaluate(() => CompanionProduct.browserPreferences().room_card_position), saved);
     await page.reload();
     await page.waitForFunction(() => window.CompanionRoleCard);
-    await page.locator("[data-role-card-pill]").click();
-    await page.waitForFunction(() => !document.querySelector(".stage-region").hasAttribute("data-role-card-settling"));
-    await expectLeft();
-    await page.evaluate(() => { try { sessionStorage.removeItem("companion-mobile-pip-state.v1"); } catch (_) {} });
+    assert.equal(await page.locator("[data-role-card-pill]").isVisible(), false);
+    assert.equal(await page.locator("#homeShell").getAttribute("data-pip-mode"), "rail-brand");
     await page.setViewportSize({width:1000, height:700});
     await expectLeft();
     await moveCard("right");
@@ -460,12 +458,11 @@ test("小屋角色卡片浏览器交互", {skip: chromium ? false : "未安装 p
     await page.waitForFunction(() => window.CompanionRoleCard);
     assert.equal(await page.locator("[data-role-card-handle]").isVisible(), false);
     assert.equal(await page.locator(".stage-region").getAttribute("data-role-card-collapsed"), "true");
-    assert.equal(await page.locator("[data-role-card-pill]").isVisible(), true);
-    await page.locator("[data-role-card-pill]").click();
-    await settled(page);
-    const card = await page.locator("#stageScene").boundingBox();
-    assert.ok(card.x >= 8 && card.x + card.width <= 392);
+    assert.equal(await page.locator("[data-role-card-pill]").isVisible(), false);
+    assert.equal(await page.locator("#homeShell").getAttribute("data-pip-mode"), "rail-brand");
     await page.setViewportSize({width: 1000, height: 700});
+    const card = await page.locator("#stageScene").boundingBox();
+    assert.ok(card.x >= 8 && card.x + card.width <= 992);
   });
 
   await t.test("拖动中取消或失去捕获不会误收起", async () => {
@@ -541,83 +538,31 @@ test("小屋角色卡片浏览器交互", {skip: chromium ? false : "未安装 p
     await page.setViewportSize({width:1000, height:700});
   });
 
-  await t.test("触摸设备默认迷你胶囊不挡内容，点击展开 160×104 与 44×44 收起/切换键，拖动停靠正常", async () => {
+  await t.test("移动端离家隐藏右下角冗余胶囊，收敛回左上角 .rail-brand 且零遮挡吸底区", async () => {
     const mobile = await browser.newContext({viewport: {width: 390, height: 700}, isMobile: true, hasTouch: true});
     const phone = await mobile.newPage();
     await phone.goto(url);
-    await phone.locator("[data-role-card-pill]").waitFor({state: "visible"});
-    await phone.waitForFunction(() => document.querySelector("[data-role-card-pill-initial]")?.textContent === "角");
+    await phone.waitForFunction(() => document.querySelector("#homeShell")?.dataset.pipMode === "rail-brand");
     assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-collapsed"), "true");
     assert.equal(await phone.locator("#homeShell").getAttribute("data-pip-collapsed"), "true");
-    assert.equal(await phone.locator("[data-role-card-pill]").isVisible(), true);
-    assert.equal(await phone.locator("[data-role-card-pill-initial]").textContent(), "角");
-    const pillBox = await phone.locator("[data-role-card-pill]").boundingBox();
-    assert.ok(pillBox.height >= 44, `迷你胶囊高度应 >= 44px，实际 ${pillBox.height}`);
+    assert.equal(await phone.locator("[data-role-card-pill]").isVisible(), false);
+    assert.equal(await phone.locator(".stage-region").isVisible(), false);
     assert.equal(await phone.evaluate(() => getComputedStyle(document.querySelector("#homeShell")).getPropertyValue("--shell-pip-h").trim()), "0px");
+    assert.equal(await phone.evaluate(() => getComputedStyle(document.querySelector("#homeShell")).getPropertyValue("--shell-pip-avoid-h").trim()), "0px");
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-
-    await phone.locator("[data-role-card-pill]").tap();
-    await settled(phone);
-    await phone.locator("[data-role-card-name]").getByText("角色甲",{exact:true}).waitFor();
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-collapsed"), "false");
-    assert.equal(await phone.locator("#homeShell").getAttribute("data-pip-collapsed"), "false");
-    assert.equal(await phone.locator("#stageScene").isVisible(), true);
-    const collapseBox = await phone.locator("[data-role-card-collapse]").boundingBox();
-    const switchBox = await phone.locator("[data-role-card-switch]").boundingBox();
-    assert.ok(collapseBox.width >= 44 && collapseBox.height >= 44, "收起按钮热区应 >= 44×44px");
-    assert.ok(switchBox.width >= 44 && switchBox.height >= 44, "切换按钮热区应 >= 44×44px");
-    let box = await phone.locator("#stageScene").boundingBox();
-    assert.ok(Math.abs(box.width - 160) <= 1 && Math.abs(box.height - 104) <= 1, `手机展开预览应为 160×104，实际 ${box.width}×${box.height}`);
-
-    await phone.mouse.move(box.x + 50, box.y + 70);
-    await phone.mouse.down();
-    await phone.mouse.move(0, 0, {steps: 5});
-    await phone.mouse.up();
-    await settled(phone);
-    box = await phone.locator("#stageScene").boundingBox();
-    const navigationBottom = await phone.locator(".rail").evaluate(node => node.getBoundingClientRect().bottom);
-    assert.ok(box.y >= navigationBottom + 8);
-    assert.equal(box.x, 8);
-    assert.equal(await phone.locator("[data-role-card-switch]").evaluate(node => getComputedStyle(node).opacity), "1");
-    await phone.locator("[data-role-card-switch]").tap();
-    assert.equal(await phone.locator("#roleCardMenu").isVisible(), true);
-    await phone.locator("[data-role-card-choice]").selectOption(JSON.stringify(["bot-b", "shared-role"]));
-    assert.equal(await phone.locator("[data-role-card-name]").textContent(), "角色乙");
-    assert.equal(await phone.evaluate(() => window.homeClicks), 0);
-    const client = await mobile.newCDPSession(phone);
-    const touch = async (type, x, y) => client.send("Input.dispatchTouchEvent", {
-      type, touchPoints: type === "touchEnd" ? [] : [{x, y, id:1}],
+    const brandState = await phone.evaluate(() => {
+      const brand = document.querySelector("#railBrand");
+      const rect = brand.getBoundingClientRect();
+      return {
+        homeReturn: brand.dataset.homeReturn,
+        ariaLabel: brand.getAttribute("aria-label"),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      };
     });
-    box = await phone.locator("#stageScene").boundingBox();
-    await touch("touchStart", box.x + 20, box.y + 70);
-    await touch("touchMove", 390 - box.width / 2 + 30, box.y + 70);
-    await touch("touchEnd");
-    await settled(phone);
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-docked"), "true");
-    const handle = await phone.locator("[data-role-card-handle]").boundingBox();
-    await touch("touchStart", handle.x + handle.width / 2, handle.y + handle.height / 2);
-    await touch("touchMove", handle.x + handle.width / 2 - 30, handle.y + handle.height / 2);
-    await touch("touchEnd");
-    await settled(phone);
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-docked"), "false");
-    assert.equal(await phone.evaluate(() => window.homeClicks), 0);
-    box = await phone.locator("#stageScene").boundingBox();
-    await touch("touchStart", box.x + box.width - 20, box.y + 70);
-    await touch("touchMove", box.width / 2 - 30, box.y + 70);
-    await touch("touchEnd");
-    await settled(phone);
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-dock-side"), "left");
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-docked"), "true");
-    await phone.locator("[data-role-card-handle]").tap();
-    await phone.locator("[data-role-card-handle]").waitFor({state:"hidden",timeout:5000});
-    await settled(phone);
-    assert.equal(await phone.locator("[data-role-card-handle]").isVisible(), false);
-
-    await phone.locator("[data-role-card-collapse]").tap();
-    assert.equal(await phone.locator(".stage-region").getAttribute("data-role-card-collapsed"), "true");
-    assert.equal(await phone.locator("[data-role-card-pill]").isVisible(), true);
-    assert.equal(await phone.locator("[data-role-card-pill-initial]").textContent(), "角");
-    assert.equal(await phone.evaluate(() => window.homeClicks), 0);
+    assert.equal(brandState.homeReturn, "true");
+    assert.ok(brandState.ariaLabel.includes("角色甲"), `左上角返回徽章应含当前角色名，实际: ${brandState.ariaLabel}`);
+    assert.ok(brandState.width >= 44 && brandState.height >= 44, `左上角返回徽章热区应 >= 44×44px，实际 ${brandState.width}×${brandState.height}`);
     await mobile.close();
   });
 

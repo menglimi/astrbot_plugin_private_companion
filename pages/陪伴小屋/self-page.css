@@ -65,10 +65,11 @@
 .deck-tab.is-active{border-color:var(--t-line);background:var(--t-surface-raised);color:var(--t-accent-ink);box-shadow:var(--t-shadow)}
 .deck-panels{--self-sticky-clearance:76px;display:grid;min-height:520px;min-width:0}
 .self-workspace-panel{min-width:0}
-.section-chips{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:calc(var(--sp-1) * 1.5);min-width:0;overflow-x:auto;
+.section-chips{position:sticky;top:0;z-index:var(--z-sticky-header, 10);display:flex;align-items:center;gap:calc(var(--sp-1) * 1.5);min-width:0;overflow-x:auto;
   padding:var(--sp-2) var(--sp-3);margin:0 0 var(--sp-4);border:1px solid var(--t-line-firm);border-radius:var(--r-md);
   background:color-mix(in srgb,var(--t-surface) 96%,var(--t-canvas));backdrop-filter:blur(14px);box-shadow:var(--t-shadow);
   scrollbar-width:thin;scrollbar-color:var(--t-line-firm) transparent}
+@media (max-width:760px){.deck-panels{--self-sticky-clearance:calc(var(--shell-sticky-top, 56px) + 76px)}.section-chips{top:var(--shell-sticky-top, 56px)}}
 @container self-journal (min-width:651px){.section-chips{flex-wrap:wrap;overflow-x:visible}}
 .section-chip{flex:none;display:inline-flex;align-items:center;gap:var(--sp-1);min-height:32px;padding:var(--sp-1) var(--sp-2);
   border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-raised);color:var(--t-text-soft);

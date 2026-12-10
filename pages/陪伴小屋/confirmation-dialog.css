@@ -18,7 +18,7 @@
 .confirmation-mark svg { width: 20px; height: 20px; }
 .confirmation-copy h2 { margin: 1px 0 var(--sp-2); color: var(--t-text-strong); font-size: var(--fs-title); line-height: 1.45; }
 .confirmation-copy p { color: var(--t-text-soft); font-size: var(--fs-body); line-height: 1.8; overflow-wrap: anywhere; }
-.confirmation-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-4) var(--sp-6); border-top: 1px solid var(--t-line); background: var(--t-surface-soft); }
+.confirmation-actions { display: flex; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-4) var(--sp-6) calc(var(--sp-4) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px))); border-top: 1px solid var(--t-line); background: var(--t-surface-soft); }
 .confirmation-actions { flex-wrap: wrap; position: sticky; bottom: 0; }
 .confirmation-details { margin-top: var(--sp-4); max-height: 240px; overflow-y: auto; overflow-wrap: anywhere; }
 .confirmation-details h3 { margin: var(--sp-3) 0 var(--sp-1); font-size: var(--fs-body); color: var(--t-text-strong); }
@@ -35,5 +35,5 @@
 @media (max-width: 560px) {
   .confirmation-dialog { width: calc(100vw - 24px); }
   .confirmation-copy { gap: var(--sp-3); padding: var(--sp-5); }
-  .confirmation-actions { padding: var(--sp-3) var(--sp-5); }
+  .confirmation-actions { padding: var(--sp-3) var(--sp-5) calc(var(--sp-3) + var(--shell-safe-bottom, env(safe-area-inset-bottom, 0px))); }
 }
