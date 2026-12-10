@@ -43,6 +43,12 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/image", self.album_image, ["GET"], "Read one full-resolution generated album image"),
             (PREFIX + "/album/export", self.export_album, ["POST"], "Export selected generated images as a ZIP archive"),
             (PREFIX + "/album/hide", self.hide_album, ["POST"], "Remove selected generated images from the album"),
+            (PREFIX + "/album/purge", self.purge_album, ["POST"], "Permanently purge selected generated images and release disk space"),
+            (PREFIX + "/album/retention", self.album_retention, ["GET"], "Read album retention policy"),
+            (PREFIX + "/album/retention/save", self.save_album_retention, ["POST"], "Update album retention policy"),
+            (PREFIX + "/album/retention/apply", self.apply_album_retention, ["POST"], "Apply configured album retention policy"),
+            (PREFIX + "/album/orphans/scan", self.scan_album_orphans, ["POST"], "Preview unreferenced orphan image files and reclaimable size"),
+            (PREFIX + "/album/orphans/cleanup", self.cleanup_album_orphans, ["POST"], "Remove verified unreferenced orphan image files"),
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
             (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
@@ -146,6 +152,32 @@ class ImageMaterialsWebAPI:
                     return manager.export_album(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "hide_album":
                     return manager.hide_album_images(operator, ctx, at=observed_at, image_ids=body["image_ids"])
+                if action == "purge_album":
+                    return manager.purge_album_images(
+                        operator, ctx, at=observed_at,
+                        image_ids=body["image_ids"],
+                        force=bool(body.get("force", False)),
+                    )
+                if action == "album_retention":
+                    return manager.album_retention_policy(operator, ctx, at=observed_at)
+                if action == "save_album_retention":
+                    return manager.save_album_retention_policy(
+                        operator, ctx, at=observed_at,
+                        retention_days=body["retention_days"],
+                        retention_max_count=body["retention_max_count"],
+                    )
+                if action == "apply_album_retention":
+                    return manager.apply_album_retention(
+                        operator, ctx, at=observed_at,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                if action == "scan_album_orphans":
+                    return manager.scan_orphan_image_files(operator, ctx, at=observed_at)
+                if action == "cleanup_album_orphans":
+                    return manager.cleanup_orphan_image_files(
+                        operator, ctx, at=observed_at,
+                        scan_token=body.get("scan_token"),
+                    )
                 if action == "open_album_folder":
                     return manager.open_album_folder(operator, ctx, at=observed_at, role_id=body.get("role_id"))
                 if action == "register_reference":
@@ -338,6 +370,27 @@ class ImageMaterialsWebAPI:
 
     async def hide_album(self):
         return await self._post("hide_album", {"image_ids"})
+
+    async def purge_album(self):
+        return await self._post("purge_album", {"image_ids"}, optional={"force"})
+
+    async def album_retention(self):
+        if request.query:
+            from .web_api import outcome_response
+            return outcome_response(Outcome.failed("image_material_request_invalid", "unexpected query fields"))
+        return await self._run("album_retention")
+
+    async def save_album_retention(self):
+        return await self._post("save_album_retention", {"retention_days", "retention_max_count"})
+
+    async def apply_album_retention(self):
+        return await self._post("apply_album_retention", set(), optional={"dry_run"})
+
+    async def scan_album_orphans(self):
+        return await self._post("scan_album_orphans", set())
+
+    async def cleanup_album_orphans(self):
+        return await self._post("cleanup_album_orphans", set(), optional={"scan_token"})
 
     async def open_album_folder(self):
         return await self._post("open_album_folder", set(), optional={"role_id"})

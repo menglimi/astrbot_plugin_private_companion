@@ -160,10 +160,10 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
             before_bytes = source_file.read_bytes()
 
             entry = _album_entry("generated-image:inv-link:0", png)
-            result = sync_generated_album_folder(data_root, [entry], role_id="kazusa")
+            result = sync_generated_album_folder(data_root, [entry], role_id="demo_role")
 
             album_dir = Path(result["path"])
-            self.assertEqual(album_dir, generated_album_root(data_root) / "kazusa")
+            self.assertEqual(album_dir, generated_album_root(data_root) / "demo_role")
             self.assertEqual(result["synced_count"], 1)
             self.assertEqual(result["total_count"], 1)
 
@@ -172,12 +172,25 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
             materialized = files[0]
             self.assertRegex(materialized.name, r"^20261012-040506-generate-[0-9a-f]{12}\.png$")
             self.assertEqual(materialized.read_bytes(), png)
-            self.assertFalse(os.path.samefile(source_file, materialized))
+            # Same-filesystem materialization uses a zero-duplication hardlink;
+            # unlinking the album entry leaves the canonical source untouched.
+            self.assertTrue(os.path.samefile(source_file, materialized))
+            self.assertEqual(result["hardlinked_count"], 1)
+            materialized.unlink()
+            self.assertTrue(source_file.is_file())
+            self.assertEqual(source_file.read_bytes(), before_bytes)
 
+            # Fallback copy mode (prefer_hardlink=False or cross-device OSError)
+            # yields an independent editable copy via shutil.copy2.
+            copied = sync_generated_album_folder(data_root, [entry], role_id="demo_role", prefer_hardlink=False)
+            self.assertEqual(copied["synced_count"], 1)
+            self.assertEqual(copied["hardlinked_count"], 0)
+            materialized = next(album_dir.iterdir())
+            self.assertFalse(os.path.samefile(source_file, materialized))
             edited = _image_bytes("#bb1122")
             materialized.write_bytes(edited)
             self.assertEqual(source_file.read_bytes(), before_bytes)
-            same = sync_generated_album_folder(data_root, [entry], role_id="kazusa")
+            same = sync_generated_album_folder(data_root, [entry], role_id="demo_role")
             self.assertEqual(same["synced_count"], 0)
             self.assertEqual(materialized.read_bytes(), edited)
             materialized.unlink()
@@ -185,7 +198,7 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
             self.assertEqual(source_file.read_bytes(), before_bytes)
 
             # Re-running sync restores only the missing file cleanly.
-            resynced = sync_generated_album_folder(data_root, [entry], role_id="kazusa")
+            resynced = sync_generated_album_folder(data_root, [entry], role_id="demo_role")
             self.assertEqual(resynced["synced_count"], 1)
             self.assertEqual(resynced["total_count"], 1)
             self.assertEqual(next(album_dir.iterdir()).read_bytes(), png)
@@ -359,7 +372,7 @@ class ReferenceManagementOpenAlbumFolderTests(unittest.TestCase):
             materialized = sorted(expected_dir.iterdir(), key=lambda p: p.name)
             self.assertEqual(len(materialized), 2)
             self.assertTrue(any(path.suffix == ".png" and path.read_bytes() == marker_png for path in materialized))
-            self.assertFalse(any(os.path.samefile(source_marker, path) for path in materialized))
+            self.assertTrue(any(os.path.samefile(source_marker, path) for path in materialized))
             self.assertTrue(any(path.suffix == ".jpg" and path.read_bytes() == blob_jpg for path in materialized))
             self.assertFalse(any(album_short_id("generated-image:inv-h:0") in path.name for path in materialized))
 
@@ -557,7 +570,7 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 files = sorted(expected_dir.iterdir(), key=lambda p: p.name)
                 self.assertEqual(len(files), 2)
                 self.assertTrue(any(p.suffix == ".png" and p.read_bytes() == marker_png for p in files))
-                self.assertFalse(any(os.path.samefile(source_file, p) for p in files))
+                self.assertTrue(any(os.path.samefile(source_file, p) for p in files))
                 self.assertTrue(any(p.suffix == ".jpg" and p.read_bytes() == blob_jpg for p in files))
                 self.assertEqual(source_file.read_bytes(), marker_png)
 
@@ -684,7 +697,7 @@ class RealNativeAlbumFolderTest(CoreReplyImagesTests):
         by_bytes = {p.read_bytes(): p for p in materialized}
         self.assertIn(red_bytes, by_bytes)
         self.assertIn(blue_bytes, by_bytes)
-        self.assertFalse(os.path.samefile(red_source, by_bytes[red_bytes]))
+        self.assertTrue(os.path.samefile(red_source, by_bytes[red_bytes]))
         self.assertIn("-generate-", by_bytes[red_bytes].name)
         self.assertIn("-edit-", by_bytes[blue_bytes].name)
         # Immutable hash store and native_image.sqlite3 were not mutated.

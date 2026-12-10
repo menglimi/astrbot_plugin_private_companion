@@ -30,6 +30,9 @@ window.CompanionOutputPage=(()=>{
     generated_album_export_too_large:"选中的图片总大小超过导出上限，请少选几张。",
     generated_album_folder_unavailable:"产出图库目录当前不可用。",
     generated_album_open_failed:"无法打开产出图库目录，请检查运行环境权限。",
+    generated_album_retention_invalid:"图库保留天数或数量上限超出有效范围。",
+    generated_album_orphan_scan_stale:"孤儿文件列表已变化，请重新扫描后再执行清理。",
+    album_image_protected:"选中的图片正被头像、参考图、未撤回说说或作品封面引用，已阻止彻底删除。",
     generated_image_missing:"选中的图片已经不在图库中，请刷新后重试。",
     photo_reference_disabled:"参考图功能当前关闭，请先在「参考图与衣柜」里开启。",
     reference_roles_invalid:"请至少选择一个参考用途。",
@@ -442,7 +445,7 @@ window.CompanionOutputPage=(()=>{
     if(albumItems.length){
       const selected=visibleSelectedIds().length;
       const all=visible.length>0&&visible.every(item=>albumSelectedIds.has(item.image_id));
-      body+='<div class="output-album-toolbar"><label class="output-album-check"><input type="checkbox" data-output-album-select-all'+(all?' checked':'')+' aria-label="全选产出图片">全选</label><span class="output-album-selected">已选 <b>'+selected+'</b> 张</span><div class="output-album-actions"><button type="button" class="button small primary" data-output-native-action="album-export"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='export'?'正在导出…':'导出选中')+'</button><button type="button" class="button small" data-output-native-action="album-reference"'+(selected===1&&!albumBusy?'':' disabled')+'>加入参考图</button><button type="button" class="button small danger" data-output-native-action="album-hide"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='hide'?'正在删除…':'删除选中')+'</button><button type="button" class="button small" data-output-native-action="album-open-folder"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='folder'?'正在打开…':'打开图库目录')+'</button></div></div>';
+      body+='<div class="output-album-toolbar"><label class="output-album-check"><input type="checkbox" data-output-album-select-all'+(all?' checked':'')+' aria-label="全选产出图片">全选</label><span class="output-album-selected">已选 <b>'+selected+'</b> 张</span><div class="output-album-actions"><button type="button" class="button small primary" data-output-native-action="album-export"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='export'?'正在导出…':'导出选中')+'</button><button type="button" class="button small" data-output-native-action="album-reference"'+(selected===1&&!albumBusy?'':' disabled')+'>加入参考图</button><button type="button" class="button small danger" data-output-native-action="album-hide"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='hide'?'正在删除…':'删除选中')+'</button><button type="button" class="button small danger" data-output-native-action="album-purge"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='purge'?'正在彻底删除…':'彻底删除')+'</button><button type="button" class="button small" data-output-native-action="album-orphan-scan"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='orphan'?'正在清理孤儿…':'清理孤儿文件')+'</button><button type="button" class="button small" data-output-native-action="album-open-folder"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='folder'?'正在打开…':'打开图库目录')+'</button></div></div>';
     }
     body+=renderAlbumReference();
     if(albumNotice)body+='<div class="output-album-notice'+(albumError?' is-error':'')+'" role="status">'+esc(albumNotice)+'</div>';
@@ -917,6 +920,73 @@ window.CompanionOutputPage=(()=>{
       albumNotice=`已从图库删除 ${count} 张图片${albumError?`；部分删除未确认：${albumError}`:""}`;
       updatePreviewFromAlbum();
     }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"删除失败";albumNotice=albumError;}}
+    finally{if(live(id)){albumBusy="";renderAlbum();}}
+  }
+  async function purgeAlbum(){
+    const ids=visibleSelectedIds();
+    if(albumBusy||!ids.length)return;
+    const id=ticket;
+    const confirmed=await window.CompanionConfirm?.({title:"彻底删除并释放磁盘空间",
+      message:`确定彻底删除选中的 ${ids.length} 张图片？此操作会移除图库记录并删除未被引用的本地图片文件（被头像、参考图、未撤回说说或作品封面引用的图片会自动受保护阻止），且无法恢复。`,
+      confirmText:"彻底删除",cancelText:"取消",danger:true});
+    if(!live(id)||albumBusy)return;
+    if(confirmed==null){albumError="当前页面无法弹出确认框，未执行彻底删除。";albumNotice=albumError;renderAlbum();return;}
+    const currentIds=visibleSelectedIds();
+    if(confirmed!==true||ids.length!==currentIds.length||ids.some((imageId,index)=>imageId!==currentIds[index]))return;
+    albumBusy="purge";albumNotice="正在彻底删除并释放磁盘空间…";albumError="";renderAlbum();
+    try{
+      const groups=selectedAlbumGroups();let count=0,freedBytes=0,errors=[];
+      for(const [endpoint,imageIds] of groups){
+        try{
+          const data=await product().request("POST",endpoint+"/purge",{image_ids:imageIds});
+          if(!live(id))return;
+          const removed=new Set(imageIds);albumItems=albumItems.filter(item=>!removed.has(item.image_id));
+          for(const imageId of imageIds){albumSelectedIds.delete(imageId);evictFullImage(imageId);}
+          const removedCount=Number(data?.purged)||imageIds.length;
+          freedBytes+=Number(data?.freed_bytes)||0;
+          const matchedSource=albumSources.find(source=>source.endpoint===endpoint);
+          if(matchedSource&&typeof matchedSource.total==="number")matchedSource.total=Math.max(0,matchedSource.total-removedCount);
+          count+=removedCount;
+        }catch(error){errors.push(ERRORS[error?.code]||error?.message||"彻底删除失败");}
+        if(!live(id))return;
+      }
+      if(!albumItems.some(item=>item.image_id===albumSelectedId)){albumSelectedId="";albumZoomed=false;}
+      syncAlbumSelectedIndex();
+      albumTotal=computeAlbumTotal(albumSources);
+      albumError=errors.join("；");
+      const freedMb=(freedBytes/(1024*1024)).toFixed(2);
+      albumNotice=`已彻底删除 ${count} 张图片，释放约 ${freedMb} MB${albumError?`；部分未完成：${albumError}`:""}`;
+      updatePreviewFromAlbum();
+    }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"彻底删除失败";albumNotice=albumError;}}
+    finally{if(live(id)){albumBusy="";renderAlbum();}}
+  }
+  async function scanAndCleanupAlbumOrphans(){
+    if(albumBusy)return;
+    const id=ticket;albumBusy="orphan";albumNotice="正在扫描未引用的孤儿图片文件…";albumError="";renderAlbum();
+    try{
+      const scan=await product().request("POST",albumEndpoint()+"/orphans/scan",{});
+      if(!live(id))return;
+      const count=Number(scan?.orphan_count)||0;
+      const totalMb=Number(scan?.total_mb||0).toFixed(2);
+      if(count<=0){
+        albumNotice="未发现可清理的孤儿图片文件。";
+        return;
+      }
+      const confirmed=await window.CompanionConfirm?.({title:"清理未引用孤儿图片文件",
+        message:`扫描发现 ${count} 个未被引用的孤儿图片文件，预计可释放 ${totalMb} MB 磁盘空间。确认执行清理？`,
+        confirmText:"确认清理",cancelText:"取消",danger:true});
+      if(!live(id))return;
+      if(confirmed!==true){
+        albumNotice=`已扫描到 ${count} 个孤儿文件（约 ${totalMb} MB），未执行清理。`;
+        return;
+      }
+      albumNotice="正在清理未引用孤儿图片文件…";renderAlbum();
+      const cleaned=await product().request("POST",albumEndpoint()+"/orphans/cleanup",{scan_token:scan?.scan_token||""});
+      if(!live(id))return;
+      const removed=Number(cleaned?.removed_count)||0;
+      const freedMb=Number(cleaned?.freed_mb||0).toFixed(2);
+      albumNotice=`已清理 ${removed} 个孤儿图片文件，释放约 ${freedMb} MB 磁盘空间。`;
+    }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"孤儿文件清理失败";albumNotice=albumError;}}
     finally{if(live(id)){albumBusy="";renderAlbum();}}
   }
   async function openAlbumFolder(){
@@ -1857,6 +1927,8 @@ window.CompanionOutputPage=(()=>{
     if(action==="album-refresh"){void loadAlbum(false);return;}
     if(action==="album-export"){void exportAlbum();return;}
     if(action==="album-hide"){void hideAlbum();return;}
+    if(action==="album-purge"){void purgeAlbum();return;}
+    if(action==="album-orphan-scan"){void scanAndCleanupAlbumOrphans();return;}
     if(action==="album-reference"){openAlbumReference();return;}
     if(action==="album-reference-close"){closeAlbumReference();return;}
     if(action==="album-reference-save"){void saveAlbumReference();return;}

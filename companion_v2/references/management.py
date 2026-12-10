@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import inspect
 from io import BytesIO
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -60,9 +62,24 @@ from companion_v2.references.wardrobe import (
     configuration_fields as wardrobe_fields,
     seed_starter_wardrobe,
 )
+from companion_v2.storage.fs_paths import remove_file
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, sync_generated_album_folder,
+    ALBUM_HIDDEN_KEY_PREFIX,
+    ALBUM_PURGED_KEY_PREFIX,
+    album_filename,
+    album_short_id,
+    all_purged_album_ids,
+    generated_album_root,
+    hidden_album_ids,
+    purged_album_ids,
+    read_album_retention_policy,
+    record_purged_album_ids,
+    remove_album_files_for_ids,
+    sync_generated_album_folder,
+    validate_album_retention_policy,
+    write_album_retention_policy,
 )
+from companion_v2.storage.image_payloads import MARKER_PREFIX, image_extension, image_root, is_marker
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
 
@@ -665,6 +682,9 @@ class ReferenceMaterialManagement:
     def _hidden_album_ids(self, context):
         return hidden_album_ids(self.runtime, context)
 
+    def _excluded_album_ids(self, context, *, owner=None):
+        return set(self._hidden_album_ids(context)) | purged_album_ids(self.runtime, context, owner=owner)
+
     def _hide_album_ids(self, context, image_ids):
         key = ALBUM_HIDDEN_KEY_PREFIX + context.key
         with self.runtime.transaction() as connection:
@@ -679,6 +699,759 @@ class ReferenceMaterialManagement:
                 "INSERT INTO runtime_metadata(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, payload))
         return hidden
+
+    def _native_image_roots(self) -> list[Path]:
+        data_root = Path(self.runtime.data_root).resolve()
+        candidates = (
+            data_root / "extensions" / "image" / "native_v2",
+            data_root / "native_v2",
+            data_root.parent / "extensions" / "image" / "native_v2",
+            data_root.parent / "native_v2",
+        )
+        roots: list[Path] = []
+        seen: set[Path] = set()
+        for candidate in candidates:
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            if (resolved / "media" / "images").is_dir() or (resolved / "native_image.sqlite3").is_file():
+                seen.add(resolved)
+                roots.append(resolved)
+        return roots
+
+    def _avatar_content_hashes(self, context, at) -> set[str]:
+        hashes: set[str] = set()
+        stores = [self.runtime]
+        cfg_store = getattr(self.runtime, "configuration_store", None)
+        if cfg_store is not None and cfg_store is not self.runtime:
+            stores.append(cfg_store)
+        for store in stores:
+            read_all = getattr(store, "read_all", None)
+            if not callable(read_all):
+                continue
+            try:
+                rows = read_all(
+                    "SELECT value_json FROM configuration_values "
+                    "WHERE field_id IN ('role.profile.avatar_data_url', 'role_profile.avatar_data_url')",
+                    (),
+                )
+            except sqlite3.OperationalError:
+                rows = ()
+            for row in rows:
+                try:
+                    val = json.loads(row["value_json"])
+                except (TypeError, ValueError):
+                    continue
+                if type(val) is not str or not val.startswith("data:") or ";base64," not in val:
+                    continue
+                _, _, encoded = val.partition(";base64,")
+                try:
+                    raw = base64.b64decode(encoded, validate=False)
+                except Exception:
+                    continue
+                if raw:
+                    hashes.add(sha256(raw).hexdigest().lower())
+        return hashes
+
+    def _active_work_cover_hashes_and_assets(self) -> tuple[set[str], set[str]]:
+        hashes: set[str] = set()
+        asset_ids: set[str] = set()
+        rows = self.runtime.read_all(
+            "SELECT value FROM runtime_metadata WHERE key >= 'content.work.cover' AND key < 'content.work.coves'",
+            (),
+        )
+        for row in rows:
+            try:
+                doc = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(doc, dict) or doc.get("state") != "active":
+                continue
+            c_hash = doc.get("content_hash")
+            if isinstance(c_hash, str) and _HEX64_RE.fullmatch(c_hash.lower()):
+                hashes.add(c_hash.lower())
+            aid = doc.get("asset_id")
+            if isinstance(aid, str) and aid:
+                asset_ids.add(aid)
+            image_ref = doc.get("image")
+            if isinstance(image_ref, dict):
+                ih = image_ref.get("content_hash")
+                if isinstance(ih, str) and _HEX64_RE.fullmatch(ih.lower()):
+                    hashes.add(ih.lower())
+                ia = image_ref.get("asset_id")
+                if isinstance(ia, str) and ia:
+                    asset_ids.add(ia)
+        return hashes, asset_ids
+
+    def _active_reference_hashes_and_refs(self) -> tuple[set[str], set[str]]:
+        hashes: set[str] = set()
+        media_refs: set[str] = set()
+        try:
+            rows = self.runtime.read_all(
+                "SELECT content_hash, media_ref FROM reference_assets WHERE state = 'active'",
+                (),
+            )
+        except sqlite3.OperationalError:
+            rows = ()
+        for row in rows:
+            ch = row["content_hash"]
+            if isinstance(ch, str) and _HEX64_RE.fullmatch(ch.lower()):
+                hashes.add(ch.lower())
+            mr = row["media_ref"]
+            if isinstance(mr, str) and mr:
+                media_refs.add(mr)
+        return hashes, media_refs
+
+    def _unrevoked_qzone_hashes_and_ids(self) -> tuple[set[str], set[str]]:
+        hashes: set[str] = set()
+        image_ids: set[str] = set()
+        try:
+            rows = self.runtime.read_all(
+                "SELECT content_hash FROM sources WHERE state = 'active' AND owner LIKE 'qzone%'",
+                (),
+            )
+        except sqlite3.OperationalError:
+            rows = ()
+        for row in rows:
+            ch = row["content_hash"]
+            if isinstance(ch, str) and _HEX64_RE.fullmatch(ch.lower()):
+                hashes.add(ch.lower())
+        try:
+            task_rows = self.runtime.read_all(
+                "SELECT record_json FROM execution_tasks WHERE kind = 'qzone.life_image' AND state = 'succeeded'",
+                (),
+            )
+        except sqlite3.OperationalError:
+            task_rows = ()
+        for row in task_rows:
+            try:
+                rec = json.loads(row["record_json"])
+            except (TypeError, ValueError):
+                continue
+            req_ref = rec.get("result_ref") or (rec.get("spec") or {}).get("request_ref")
+            if isinstance(req_ref, str) and req_ref:
+                image_ids.add(f"generated-image:{req_ref}:0")
+        return hashes, image_ids
+
+    def _protection_reasons(self, image_id: str, item, *, content_hash: str,
+                            avatar_hashes: set[str], ref_hashes: set[str], ref_media_refs: set[str],
+                            qzone_hashes: set[str], qzone_ids: set[str],
+                            cover_hashes: set[str], cover_assets: set[str]) -> list[str]:
+        reasons: list[str] = []
+        ch = content_hash.lower() if isinstance(content_hash, str) else ""
+        if ch and ch in avatar_hashes:
+            reasons.append("avatar")
+        if (ch and ch in ref_hashes) or any(image_id in mr for mr in ref_media_refs):
+            reasons.append("reference_photo")
+        origin_kind = getattr(item, "origin_kind", "") if item is not None else ""
+        action = getattr(item, "action", "") if item is not None else ""
+        if (origin_kind == "qzone" or action == "qzone.life_image"
+                or image_id in qzone_ids or (ch and ch in qzone_hashes)):
+            reasons.append("unrevoked_qzone")
+        if ch and ch in cover_hashes:
+            reasons.append("active_work_cover")
+        elif item is not None:
+            desc_asset = getattr(getattr(item, "descriptor", None), "asset_id", None)
+            if isinstance(desc_asset, str) and desc_asset in cover_assets:
+                reasons.append("active_work_cover")
+        return reasons
+
+    @staticmethod
+    def _item_content_hash(item) -> str:
+        raw_hash = getattr(getattr(item, "descriptor", None), "content_hash", "")
+        if isinstance(raw_hash, str) and _HEX64_RE.fullmatch(raw_hash.lower()):
+            return raw_hash.lower()
+        content = getattr(item, "content", None)
+        if isinstance(content, bytes) and content:
+            return sha256(content).hexdigest().lower()
+        return ""
+
+    def _delete_db_index_for_image(self, connection, owner: str, image_id: str, *, content_hash: str) -> list[str]:
+        """Remove SQLite index rows for one purged album image; return candidate hashes to GC."""
+        candidates: list[str] = []
+        if content_hash and _HEX64_RE.fullmatch(content_hash):
+            candidates.append(content_hash)
+
+        if image_id.startswith("generated-image:"):
+            parts = image_id.split(":", 2)
+            if len(parts) == 3:
+                inv_id, pos_text = parts[1], parts[2]
+                if pos_text.isdigit():
+                    pos = int(pos_text)
+                    parent_id = "generated-images-" + digest(inv_id)
+                    rows = connection.execute(
+                        "SELECT content, descriptor_json FROM conversation_image_payloads "
+                        "WHERE parent_id = ? AND position = ?",
+                        (parent_id, pos),
+                    ).fetchall()
+                    for r in rows:
+                        val = r["content"]
+                        if is_marker(val):
+                            name = bytes(val)[len(MARKER_PREFIX):].decode("ascii", errors="ignore")
+                            stem = name.split(".", 1)[0].lower()
+                            if _HEX64_RE.fullmatch(stem):
+                                candidates.append(stem)
+                        try:
+                            d = json.loads(r["descriptor_json"] or "{}")
+                            dh = str(d.get("content_hash") or "").lower()
+                            if _HEX64_RE.fullmatch(dh):
+                                candidates.append(dh)
+                        except ValueError:
+                            pass
+                    connection.execute(
+                        "DELETE FROM conversation_image_payloads WHERE parent_id = ? AND position = ?",
+                        (parent_id, pos),
+                    )
+                    nat_rows = connection.execute(
+                        "SELECT key, value FROM runtime_metadata "
+                        "WHERE key >= 'astrbot.core-tool.' AND key < 'astrbot.core-tool/' "
+                        "AND value LIKE ?",
+                        (f"%{inv_id}%",),
+                    ).fetchall()
+                    for nrow in nat_rows:
+                        try:
+                            doc = json.loads(nrow["value"])
+                        except ValueError:
+                            continue
+                        if not isinstance(doc, dict) or doc.get("invocation_id") != inv_id:
+                            continue
+                        raw_parent = doc.get("result_source_json")
+                        if raw_parent:
+                            try:
+                                pdoc = json.loads(raw_parent)
+                                pid = pdoc.get("source_id")
+                                if isinstance(pid, str) and pid:
+                                    prows = connection.execute(
+                                        "SELECT content FROM conversation_image_payloads "
+                                        "WHERE parent_id = ? AND position = ?",
+                                        (pid, pos),
+                                    ).fetchall()
+                                    for pr in prows:
+                                        if is_marker(pr["content"]):
+                                            stem = bytes(pr["content"])[len(MARKER_PREFIX):].decode("ascii", errors="ignore").split(".", 1)[0].lower()
+                                            if _HEX64_RE.fullmatch(stem):
+                                                candidates.append(stem)
+                                    connection.execute(
+                                        "DELETE FROM conversation_image_payloads WHERE parent_id = ? AND position = ?",
+                                        (pid, pos),
+                                    )
+                            except ValueError:
+                                pass
+        elif image_id.startswith("external-image:"):
+            parts = image_id.split(":", 2)
+            if len(parts) == 3:
+                hash16 = parts[2].lower()
+                ext_rows = connection.execute(
+                    "SELECT key, value FROM runtime_metadata "
+                    "WHERE key >= 'external-generated-album.v1:' AND key < 'external-generated-album.v1;'",
+                ).fetchall()
+                for erow in ext_rows:
+                    try:
+                        doc = json.loads(erow["value"])
+                    except ValueError:
+                        continue
+                    if not isinstance(doc, dict):
+                        continue
+                    doc_id = doc.get("image_id")
+                    doc_hash = str(doc.get("content_hash") or "").lower()
+                    if doc_id == image_id or (doc_hash and doc_hash.startswith(hash16)):
+                        if _HEX64_RE.fullmatch(doc_hash):
+                            candidates.append(doc_hash)
+                        connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (erow["key"],))
+        elif image_id.startswith(DAILY_OUTFIT_IMAGE_PREFIX):
+            outfit_rows = connection.execute(
+                "SELECT key, value FROM runtime_metadata "
+                "WHERE key >= 'daily-outfit-photo.v1:' AND key < 'daily-outfit-photo.v1;'",
+            ).fetchall()
+            for orow in outfit_rows:
+                try:
+                    doc = json.loads(orow["value"])
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                photo = doc.get("photo") if isinstance(doc.get("photo"), dict) else {}
+                doc_hash = str(photo.get("content_hash") or "").lower()
+                if doc.get("image_id") == image_id or (content_hash and doc_hash == content_hash):
+                    if _HEX64_RE.fullmatch(doc_hash):
+                        candidates.append(doc_hash)
+                    connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (orow["key"],))
+        return list(dict.fromkeys(candidates))
+
+    def _collect_live_content_hashes(self, connection=None) -> set[str]:
+        """Collect every content hash still referenced by any active DB row."""
+        def _query_all(sql, params=()):
+            try:
+                if connection is not None:
+                    return connection.execute(sql, params).fetchall()
+                return self.runtime.read_all(sql, params)
+            except sqlite3.OperationalError:
+                return ()
+
+        live: set[str] = set()
+        for row in _query_all("SELECT content, descriptor_json FROM conversation_image_payloads"):
+            val = row["content"]
+            if is_marker(val):
+                stem = bytes(val)[len(MARKER_PREFIX):].decode("ascii", errors="ignore").split(".", 1)[0].lower()
+                if _HEX64_RE.fullmatch(stem):
+                    live.add(stem)
+            try:
+                d = json.loads(row["descriptor_json"] or "{}")
+                dh = str(d.get("content_hash") or "").lower()
+                if _HEX64_RE.fullmatch(dh):
+                    live.add(dh)
+            except ValueError:
+                pass
+        for row in _query_all("SELECT content_hash FROM reference_assets WHERE state = 'active'"):
+            ch = str(row["content_hash"] or "").lower()
+            if _HEX64_RE.fullmatch(ch):
+                live.add(ch)
+        for row in _query_all("SELECT content_hash FROM sources WHERE state = 'active' AND owner LIKE 'qzone%'"):
+            ch = str(row["content_hash"] or "").lower()
+            if _HEX64_RE.fullmatch(ch):
+                live.add(ch)
+        for prefix, end in (
+            ("external-generated-album.v1:", "external-generated-album.v1;"),
+            ("daily-outfit-photo.v1:", "daily-outfit-photo.v1;"),
+            ("content.work.cover", "content.work.coves"),
+        ):
+            for row in _query_all("SELECT value FROM runtime_metadata WHERE key >= ? AND key < ?", (prefix, end)):
+                try:
+                    doc = json.loads(row["value"])
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                if prefix == "content.work.cover" and doc.get("state") != "active":
+                    continue
+                for candidate in (
+                    doc.get("content_hash"),
+                    (doc.get("photo") or {}).get("content_hash") if isinstance(doc.get("photo"), dict) else None,
+                    (doc.get("image") or {}).get("content_hash") if isinstance(doc.get("image"), dict) else None,
+                ):
+                    if isinstance(candidate, str) and _HEX64_RE.fullmatch(candidate.lower()):
+                        live.add(candidate.lower())
+        live.update(self._avatar_content_hashes(None, None))
+        return live
+
+    def _evict_thumbnail_cache(self, content_hashes: set[str]) -> None:
+        if not content_hashes:
+            return
+        with _ALBUM_THUMBNAIL_LOCK:
+            for key in [k for k in _ALBUM_THUMBNAIL_MEMORY if k[0] in content_hashes]:
+                _ALBUM_THUMBNAIL_MEMORY.pop(key, None)
+        cache_dir = _thumbnail_cache_dir(getattr(self.runtime, "data_root", None))
+        if cache_dir is None or not cache_dir.is_dir():
+            return
+        for ch in content_hashes:
+            for suffix in (f"{ch}-{ALBUM_THUMBNAIL_SIZE}.jpg", f"{ch}.jpg"):
+                try:
+                    remove_file(cache_dir / suffix)
+                except OSError:
+                    pass
+
+    def _purge_unreferenced_disk_payloads(self, unreferenced_hashes: set[str]) -> tuple[int, int, int]:
+        """Remove unreferenced payload files from conversation-images and native_v2/media/images."""
+        if not unreferenced_hashes:
+            return 0, 0, 0
+        removed_payload = 0
+        removed_native = 0
+        freed_bytes = 0
+        data_root = Path(self.runtime.data_root).resolve()
+        conv_root = image_root(data_root)
+        if conv_root.is_dir() and not conv_root.is_symlink():
+            for ch in unreferenced_hashes:
+                for ext in (".png", ".jpg", ".webp", ".gif", ".bin"):
+                    target = conv_root / f"{ch}{ext}"
+                    try:
+                        if not target.is_file() or target.is_symlink():
+                            continue
+                        st = target.stat(follow_symlinks=False)
+                        if remove_file(target):
+                            removed_payload += 1
+                            if getattr(st, "st_nlink", 1) <= 1:
+                                freed_bytes += int(st.st_size)
+                    except OSError:
+                        continue
+        for native_root in self._native_image_roots():
+            native_media = native_root / "media" / "images"
+            native_db = native_root / "native_image.sqlite3"
+            if native_db.is_file():
+                try:
+                    with sqlite3.connect(native_db, timeout=5.0) as conn:
+                        conn.row_factory = sqlite3.Row
+                        for ch in unreferenced_hashes:
+                            conn.execute(
+                                "DELETE FROM artifacts WHERE json_extract(metadata, '$.sha256') = ?",
+                                (ch,),
+                            )
+                        conn.commit()
+                except sqlite3.Error:
+                    pass
+            if native_media.is_dir() and not native_media.is_symlink():
+                for ch in unreferenced_hashes:
+                    bucket = native_media / ch[:2]
+                    if not bucket.is_dir() or bucket.is_symlink():
+                        continue
+                    for ext in (".png", ".jpg", ".webp", ".gif", ".bin"):
+                        target = bucket / f"{ch}{ext}"
+                        try:
+                            if not target.is_file() or target.is_symlink():
+                                continue
+                            st = target.stat(follow_symlinks=False)
+                            if remove_file(target):
+                                removed_native += 1
+                                if getattr(st, "st_nlink", 1) <= 1:
+                                    freed_bytes += int(st.st_size)
+                        except OSError:
+                            continue
+        return removed_payload, removed_native, freed_bytes
+
+    def purge_album_images(self, operator, context, *, at, image_ids, force: bool = False):
+        """Permanently purge selected album images with protection checks, tombstone, and disk cleanup."""
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        avatar_hashes = self._avatar_content_hashes(context, at)
+        ref_hashes, ref_media_refs = self._active_reference_hashes_and_refs()
+        qzone_hashes, qzone_ids = self._unrevoked_qzone_hashes_and_ids()
+        cover_hashes, cover_assets = self._active_work_cover_hashes_and_assets()
+
+        resolved_items: dict[str, tuple[object | None, str]] = {}
+        protected: list[dict] = []
+        for image_id in identifiers:
+            item = None
+            try:
+                item = self._resolve_album_item(owner, context, at, image_id)
+            except TaskError:
+                item = None
+            ch = self._item_content_hash(item)
+            resolved_items[image_id] = (item, ch)
+            reasons = self._protection_reasons(
+                image_id, item, content_hash=ch,
+                avatar_hashes=avatar_hashes, ref_hashes=ref_hashes, ref_media_refs=ref_media_refs,
+                qzone_hashes=qzone_hashes, qzone_ids=qzone_ids,
+                cover_hashes=cover_hashes, cover_assets=cover_assets,
+            )
+            if reasons and not force:
+                protected.append({"image_id": image_id, "reasons": reasons})
+
+        if protected:
+            summary = ", ".join(f"{entry['image_id']}({','.join(entry['reasons'])})" for entry in protected[:4])
+            raise TaskError(
+                "album_image_protected",
+                f"protected images cannot be purged while still referenced: {summary}",
+                details={"protected": protected},
+            )
+
+        candidate_hashes: set[str] = set()
+        with self.runtime.transaction() as connection:
+            record_purged_album_ids(self.runtime, context, identifiers, owner=owner, connection=connection)
+            hidden_key = ALBUM_HIDDEN_KEY_PREFIX + context.key
+            hrow = connection.execute("SELECT value FROM runtime_metadata WHERE key=?", (hidden_key,)).fetchone()
+            try:
+                hidden_set = set(json.loads(hrow["value"])) if hrow is not None else set()
+            except (TypeError, ValueError):
+                hidden_set = set()
+            hidden_set.update(identifiers)
+            connection.execute(
+                "INSERT INTO runtime_metadata(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (hidden_key, json.dumps(sorted(hidden_set), ensure_ascii=True, separators=(",", ":"))),
+            )
+            for image_id in identifiers:
+                _item, ch = resolved_items[image_id]
+                candidate_hashes.update(
+                    self._delete_db_index_for_image(connection, owner, image_id, content_hash=ch)
+                )
+            still_live = self._collect_live_content_hashes(connection=connection)
+            unreferenced_hashes = candidate_hashes - still_live
+
+        bound_role = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        album_rm = remove_album_files_for_ids(
+            Path(self.runtime.data_root).resolve(),
+            identifiers,
+            role_id=bound_role if isinstance(bound_role, str) and bound_role.strip() else None,
+            owner=owner,
+        )
+        removed_payload, removed_native, payload_freed = self._purge_unreferenced_disk_payloads(unreferenced_hashes)
+        self._evict_thumbnail_cache(unreferenced_hashes)
+        freed_bytes = album_rm["freed_bytes"] + payload_freed
+        return {
+            "purged": len(identifiers),
+            "tombstoned": len(identifiers),
+            "removed_album_files": album_rm["removed_files"],
+            "removed_payload_files": removed_payload,
+            "removed_native_files": removed_native,
+            "freed_bytes": freed_bytes,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        }
+
+    def album_retention_policy(self, operator, context, *, at) -> dict:
+        owner = self._admit(operator, context, at)
+        return read_album_retention_policy(self.runtime, owner)
+
+    def save_album_retention_policy(self, operator, context, *, at, retention_days: int = 0,
+                                    retention_max_count: int = 0) -> dict:
+        owner = self._admit(operator, context, at)
+        try:
+            validate_album_retention_policy(retention_days, retention_max_count)
+        except ValueError as error:
+            raise TaskError("generated_album_retention_invalid", str(error)) from error
+        return write_album_retention_policy(
+            self.runtime, owner, retention_days=retention_days, retention_max_count=retention_max_count,
+        )
+
+    def apply_album_retention(self, operator, context, *, at, dry_run: bool = False) -> dict:
+        owner = self._admit(operator, context, at)
+        policy = read_album_retention_policy(self.runtime, owner)
+        retention_days = int(policy["retention_days"])
+        retention_max_count = int(policy["retention_max_count"])
+        if retention_days <= 0 and retention_max_count <= 0:
+            return {
+                "enabled": False,
+                "dry_run": bool(dry_run),
+                "candidate_count": 0,
+                "purged": 0,
+                "skipped_protected": 0,
+                "freed_bytes": 0,
+                "freed_mb": 0.0,
+            }
+        items = list(self._iter_album_items(context, at, owner=owner))
+        items.sort(key=lambda item: str(getattr(item, "created_at", "") or ""), reverse=True)
+        cutoff = (at.astimezone(timezone.utc) if at.tzinfo else at.replace(tzinfo=timezone.utc)) - timedelta(days=retention_days)
+        avatar_hashes = self._avatar_content_hashes(context, at)
+        ref_hashes, ref_media_refs = self._active_reference_hashes_and_refs()
+        qzone_hashes, qzone_ids = self._unrevoked_qzone_hashes_and_ids()
+        cover_hashes, cover_assets = self._active_work_cover_hashes_and_assets()
+
+        candidates: list[str] = []
+        skipped_protected = 0
+        for index, item in enumerate(items):
+            expired = False
+            if retention_days > 0:
+                raw_ts = str(getattr(item, "created_at", "") or "").strip()
+                try:
+                    parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    else:
+                        parsed = parsed.astimezone(timezone.utc)
+                    expired = parsed < cutoff
+                except ValueError:
+                    expired = False
+            over_cap = retention_max_count > 0 and index >= retention_max_count
+            if not (expired or over_cap):
+                continue
+            ch = self._item_content_hash(item)
+            reasons = self._protection_reasons(
+                item.image_id, item, content_hash=ch,
+                avatar_hashes=avatar_hashes, ref_hashes=ref_hashes, ref_media_refs=ref_media_refs,
+                qzone_hashes=qzone_hashes, qzone_ids=qzone_ids,
+                cover_hashes=cover_hashes, cover_assets=cover_assets,
+            )
+            if reasons:
+                skipped_protected += 1
+                continue
+            candidates.append(item.image_id)
+
+        if dry_run or not candidates:
+            return {
+                "enabled": True,
+                "dry_run": bool(dry_run),
+                "candidate_count": len(candidates),
+                "purged": 0,
+                "skipped_protected": skipped_protected,
+                "freed_bytes": 0,
+                "freed_mb": 0.0,
+            }
+        purged_total = 0
+        freed_bytes = 0
+        for start in range(0, len(candidates), ALBUM_SELECTION_LIMIT):
+            chunk = candidates[start:start + ALBUM_SELECTION_LIMIT]
+            res = self.purge_album_images(operator, context, at=at, image_ids=chunk, force=False)
+            purged_total += res["purged"]
+            freed_bytes += res["freed_bytes"]
+        return {
+            "enabled": True,
+            "dry_run": False,
+            "candidate_count": len(candidates),
+            "purged": purged_total,
+            "skipped_protected": skipped_protected,
+            "freed_bytes": freed_bytes,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+        }
+
+    def _find_orphan_files(self) -> dict:
+        """Read-only scan for unreferenced image files across all three storage buckets."""
+        live_hashes = self._collect_live_content_hashes()
+        purged_ids = all_purged_album_ids(self.runtime)
+        purged_short_ids = {album_short_id(iid) for iid in purged_ids}
+        data_root = Path(self.runtime.data_root).resolve()
+
+        buckets: dict[str, list[tuple[Path, int]]] = {
+            "conversation_images": [],
+            "generated_album": [],
+            "native_images": [],
+        }
+
+        conv_root = image_root(data_root)
+        if conv_root.is_dir() and not conv_root.is_symlink():
+            try:
+                with os.scandir(conv_root) as entries:
+                    for entry in entries:
+                        if entry.name.startswith("."):
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            stem = Path(entry.name).stem.lower()
+                            if not _HEX64_RE.fullmatch(stem):
+                                continue
+                            if stem in live_hashes:
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            buckets["conversation_images"].append((Path(entry.path).resolve(), int(st.st_size)))
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+
+        album_base = generated_album_root(data_root)
+        if album_base.is_dir() and not album_base.is_symlink():
+            for base_dir, dirnames, filenames in os.walk(album_base, followlinks=False):
+                dirnames[:] = [d for d in dirnames if not (Path(base_dir) / d).is_symlink()]
+                for fname in filenames:
+                    if fname.startswith("."):
+                        continue
+                    fpath = Path(base_dir) / fname
+                    try:
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
+                        resolved = fpath.resolve()
+                        if not resolved.is_relative_to(album_base):
+                            continue
+                        stem = fpath.stem
+                        short_match = re.search(r"-([0-9a-f]{12})$", stem)
+                        is_purged_tombstone = bool(short_match and short_match.group(1) in purged_short_ids)
+                        if not is_purged_tombstone:
+                            with resolved.open("rb") as stream:
+                                file_hash = sha256(stream.read()).hexdigest().lower()
+                            if file_hash in live_hashes:
+                                continue
+                        st = resolved.stat(follow_symlinks=False)
+                        buckets["generated_album"].append((resolved, int(st.st_size)))
+                    except OSError:
+                        continue
+
+        for native_root in self._native_image_roots():
+            native_live = set(live_hashes)
+            native_db = native_root / "native_image.sqlite3"
+            if native_db.is_file():
+                try:
+                    with sqlite3.connect(native_db, timeout=5.0) as conn:
+                        for (meta_raw,) in conn.execute("SELECT metadata FROM artifacts").fetchall():
+                            try:
+                                meta = json.loads(meta_raw or "{}")
+                                nh = str(meta.get("sha256") or "").lower()
+                                if _HEX64_RE.fullmatch(nh):
+                                    native_live.add(nh)
+                            except ValueError:
+                                pass
+                except sqlite3.Error:
+                    pass
+            native_media = native_root / "media" / "images"
+            if native_media.is_dir() and not native_media.is_symlink():
+                for base_dir, dirnames, filenames in os.walk(native_media, followlinks=False):
+                    dirnames[:] = [d for d in dirnames if not (Path(base_dir) / d).is_symlink()]
+                    for fname in filenames:
+                        if fname.startswith("."):
+                            continue
+                        fpath = Path(base_dir) / fname
+                        try:
+                            if fpath.is_symlink() or not fpath.is_file():
+                                continue
+                            stem = fpath.stem.lower()
+                            if not _HEX64_RE.fullmatch(stem) or stem in native_live:
+                                continue
+                            resolved = fpath.resolve()
+                            if not resolved.is_relative_to(native_media.resolve()):
+                                continue
+                            st = resolved.stat(follow_symlinks=False)
+                            buckets["native_images"].append((resolved, int(st.st_size)))
+                        except OSError:
+                            continue
+        return buckets
+
+    def scan_orphan_image_files(self, operator, context, *, at) -> dict:
+        """Phase 1 (read-only): preview unreferenced orphan image files and reclaimable MB."""
+        self._admit(operator, context, at)
+        buckets = self._find_orphan_files()
+        summary_buckets = {}
+        total_count = 0
+        total_bytes = 0
+        token_items = []
+        for name, items in buckets.items():
+            b_bytes = sum(size for _p, size in items)
+            summary_buckets[name] = {
+                "count": len(items),
+                "bytes": b_bytes,
+                "mb": round(b_bytes / (1024 * 1024), 2),
+            }
+            total_count += len(items)
+            total_bytes += b_bytes
+            token_items.extend(sorted(str(p) for p, _s in items))
+        return {
+            "orphan_count": total_count,
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "buckets": summary_buckets,
+            "scan_token": digest(["album-orphan-scan.v1", sorted(token_items)]),
+        }
+
+    def cleanup_orphan_image_files(self, operator, context, *, at, scan_token: str | None = None) -> dict:
+        """Phase 2: safely unlink verified unreferenced orphan image files."""
+        self._admit(operator, context, at)
+        buckets = self._find_orphan_files()
+        token_items = [str(p) for items in buckets.values() for p, _s in items]
+        current_token = digest(["album-orphan-scan.v1", sorted(token_items)])
+        if scan_token is not None and scan_token != current_token:
+            raise TaskError(
+                "generated_album_orphan_scan_stale",
+                "orphan file list changed since preview; scan again before cleanup",
+            )
+        removed_buckets = {}
+        removed_count = 0
+        freed_bytes = 0
+        for name, items in buckets.items():
+            b_removed = 0
+            b_freed = 0
+            for fpath, size in items:
+                try:
+                    if not fpath.is_file() or fpath.is_symlink():
+                        continue
+                    st = fpath.stat(follow_symlinks=False)
+                    if remove_file(fpath):
+                        b_removed += 1
+                        if getattr(st, "st_nlink", 1) <= 1:
+                            b_freed += int(st.st_size)
+                except OSError:
+                    continue
+            removed_buckets[name] = {
+                "removed_count": b_removed,
+                "freed_bytes": b_freed,
+                "freed_mb": round(b_freed / (1024 * 1024), 2),
+            }
+            removed_count += b_removed
+            freed_bytes += b_freed
+        return {
+            "removed_count": removed_count,
+            "freed_bytes": freed_bytes,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 2),
+            "buckets": removed_buckets,
+        }
 
     def _resolve_album_item(self, owner, context, at, image_id):
         if isinstance(image_id, str) and image_id.startswith(DAILY_OUTFIT_IMAGE_PREFIX):
@@ -729,7 +1502,7 @@ class ReferenceMaterialManagement:
         return {"hidden": len(identifiers), "hidden_total": len(hidden)}
 
     def _iter_album_items(self, context, at, *, owner=None):
-        hidden = self._hidden_album_ids(context)
+        hidden = self._excluded_album_ids(context, owner=owner)
         cursor = None
         seen_cursors = set()
         seen_ids = set()
@@ -779,8 +1552,11 @@ class ReferenceMaterialManagement:
         else:
             effective_role_id = bound_role if isinstance(bound_role, str) and bound_role.strip() else None
         try:
+            purged = purged_album_ids(self.runtime, context, owner=owner)
             entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
-            synced = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
+            synced = sync_generated_album_folder(
+                root, entries, role_id=effective_role_id, owner=owner, purged_ids=purged,
+            )
         except (OSError, ValueError) as error:
             raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be prepared") from error
         target = Path(clean_windows_path(synced["path"]) if os.name == "nt" else synced["path"])
@@ -943,7 +1719,7 @@ class ReferenceMaterialManagement:
             normalized_scope = origin_scope_id or None
         else:
             normalized_scope = None
-        hidden = self._hidden_album_ids(context)
+        hidden = self._excluded_album_ids(context, owner=owner)
         include_outfits = normalized_kind in (None, "daily_outfit") and normalized_scope is None
         outfit_records = list_daily_outfit_records(self.runtime, owner, hidden_ids=hidden) if include_outfits else []
         gen_cursor, gen_done, outfit_offset, gen_skip, saved_gen_limit, is_merged = _decode_merged_album_cursor(cursor)
@@ -1083,7 +1859,7 @@ class ReferenceMaterialManagement:
         owner = self._admit(operator, context, at)
         if type(image_id) is not str or not 1 <= len(image_id) <= 180:
             raise TaskError("generated_image_missing", "select one image from this role's album")
-        if image_id in self._hidden_album_ids(context):
+        if image_id in self._excluded_album_ids(context, owner=owner):
             raise TaskError("generated_image_missing", "the selected album image is unavailable")
         item = self._resolve_album_item(owner, context, at, image_id)
         payload = item.content
