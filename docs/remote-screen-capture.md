@@ -48,24 +48,33 @@ ssh -N -L 127.0.0.1:6192:127.0.0.1:6191 your-user@linux-address
 
 ## 后台在场探测（`GET /presence`）
 
-除原有的 `GET /health` 与 `POST /capture`（`companion.screen-capture.v1`）外，采集端还提供零截图、低开销的 `GET /presence`（协议版本 `companion.screen-presence.v1`），用于在私聊场景下感知电脑是否活跃、观影、空闲、挂机、锁屏或熄屏。`/presence` **绝不抓取像素、绝不调用截图接口或 Wayland 授权门户**。该接口与 `/health`、`/capture` 共享同一套鉴权：必须携带相同的 `Authorization: Bearer <token>`，拒绝带 `Origin` 头的浏览器跨域请求，且仅接受精确路径 `/presence`（带查询参数返回 `404`），响应头固定包含 `Cache-Control: no-store` 与 `Connection: close`。
+除原有的 `GET /health` 与 `POST /capture`（`companion.screen-capture.v1`）外，采集端还提供零截图、低开销的 `GET /presence`（默认协议版本 `companion.screen-presence.v1`，携带请求头 `X-Companion-Presence-Schema: 2` 时协商返回 `companion.screen-presence.v2`），用于在私聊场景下感知电脑是否活跃、观影、空闲、挂机、锁屏或熄屏。`/presence` **绝不抓取像素、绝不调用截图接口或 Wayland 授权门户**。该接口与 `/health`、`/capture` 共享同一套鉴权：必须携带相同的 `Authorization: Bearer <token>`，拒绝带 `Origin` 头的浏览器跨域请求，且仅接受精确路径 `/presence`（带查询参数返回 `404`），响应头固定包含 `Cache-Control: no-store` 与 `Connection: close`。
 
-返回 JSON 固定包含 14 个字段：
+默认（`companion.screen-presence.v1`）返回 JSON 固定包含 14 个字段：
 
-- `schema`：固定为 `"companion.screen-presence.v1"`。
+- `schema`：默认为 `"companion.screen-presence.v1"`；协商 `v2` 时为 `"companion.screen-presence.v2"`。
 - `device_id`：与配置一致的设备名称。
 - `captured_at`：UTC 时区 ISO-8601 采样时间。
 - `state`：在场状态，取值为 `active`、`watching_media`、`idle`、`afk`、`locked`、`screen_off` 或 `unknown`。
-- `idle_seconds`：距上次键鼠输入的秒数（整数，上限 30 天）或 `null`。
+- `idle_seconds`：距上次有效输入（Windows 侧优先采用真实物理键鼠/手柄空闲秒数，未确认时回退 `GetLastInputInfo`）的秒数（整数，上限 30 天）或 `null`。
 - `display_power`：显示器电源状态（`on`、`off`、`dim` 或 `unknown`）。
 - `app_category`：粗粒度前台应用类别（`coding`、`browser`、`video`、`music`、`game`、`reading`、`office`、`chat`、`system`、`private`、`other` 或 `unknown`）。
 - `app_name`：友好前台应用名（最多 80 字）或 `null`；需开启 `presence_share_app_name`。
 - `window_title`：脱敏后的前台窗口标题（最多 80 字）或 `null`；需开启 `presence_share_window_title`，且聊天/邮件类应用恒为 `null`。
 - `privacy_redacted`：是否命中隐私脱敏标记（布尔值）。
-- `media_active`：是否检测到实际音频播放、SMTC 播放或全屏媒体/演示状态（布尔值）。
+- `media_active`：是否检测到实际未静音的媒体音频播放（排除游戏、聊天软件、动态壁纸及远控客户端）或未静音的 SMTC 播放状态（布尔值）。
 - `media`：媒体播放摘要或 `null`（需开启 `presence_share_media`）；非空时固定含 4 个字段：`status`（`playing` / `paused` / `stopped` / `unknown`）、`title`、`artist`、`source_app`（字符串均脱敏且不超过 80 字）。
 - `power`：电源与电池状态或 `null`（默认开启 `presence_share_power`）；非空时固定含 5 个字段：`has_battery`、`on_ac`、`battery_percent`（`0..100` 或 `null`）、`charging`、`battery_saver`。
 - `gaps`：探测缺口说明列表（最多 16 条）。
+
+当请求头携带 `X-Companion-Presence-Schema: 2`（或本机调用 `probe_presence(..., schema_version=2)`）时，返回 20 字段的 `companion.screen-presence.v2` 负载，在以上 14 个字段基础上额外提供 6 个桌面物理在场字段：
+
+- `input_source`：当前输入来源分类，取值为 `physical`（真实物理键鼠）、`gamepad`（XInput 手柄）、`remote_or_synthetic`（远控或虚拟注入输入）、`legacy_os`（启动初期尚未观测到物理 Raw Input 时的系统空闲回退）、`none`（空闲无输入）或 `unknown`。
+- `physical_idle_seconds`：仅由真实物理硬件输入（排除 `hDevice == 0` 注入、虚拟 HID 与 < 12 px 防误触桌面微震）刷新的空闲秒数（整数，上限 30 天）或 `null`。
+- `display_topology`：当前活动显示器拓扑，取值为 `physical_internal`（仅内屏）、`physical_external`（仅外接物理屏）、`physical_dual`（内外双屏）、`virtual_only`（仅虚拟显示器，如 UU 远程/MttVDD）、`none` 或 `unknown`。
+- `lid_state`：笔记本合盖状态，取值为 `open`、`closed` 或 `unknown`（配合 `display_topology` 区分内屏合盖熄屏与外接合盖模式）。
+- `mic_active`：是否存在非系统、非后台守护进程的未静音麦克风采集会话（布尔值或 `null`）。
+- `gamepad_active`：XInput 手柄近期是否存在有效按键/扳机/摇杆输入（布尔值或 `null`；仅虚拟屏模式时自动抑制）。
 
 ### 隐私分级开关与脱敏规则
 
@@ -87,9 +96,9 @@ ssh -N -L 127.0.0.1:6192:127.0.0.1:6191 your-user@linux-address
 
 无需安装任何新增 Python 依赖（纯标准库实现；仅 `/capture` 沿用既有 Pillow / 可选 `dbus-next`）：
 
-- **Windows**：纯标准库 `ctypes` 零子进程探测——输入空闲时长（`GetLastInputInfo`）、锁屏/会话状态（`OpenInputDesktop` 与 `WTSQuerySessionInformationW`）、显示器电源广播（`GUID_CONSOLE_DISPLAY_STATE`）、电池/电源状态（`GetSystemPowerStatus`）、`version.dll` 友好应用名与 UWP `ApplicationFrameHost` 子窗口解析、COM WASAPI 音频峰值/静音检测（主音量或会话静音不误报）、WinRT SMTC（`combase.dll`）媒体状态，以及全屏 D3D/演示提示（不以 `QUNS_BUSY` 单独误判播放）。
+- **Windows**：纯标准库 `ctypes` 零子进程探测——Win32 Raw Input 物理/虚拟输入源区分与防误触过滤（`RegisterRawInputDevices` / `GetRawInputDeviceInfoW`，结合 `GetLastInputInfo`）、XInput 手柄状态（`xinput1_4.dll`）、显示拓扑与虚拟屏识别（`QueryDisplayConfig` + `EnumDisplayDevicesW`）、锁屏/会话状态（`OpenInputDesktop` 与 `WTSQuerySessionInformationW`）、显示器电源与合盖状态广播（`GUID_CONSOLE_DISPLAY_STATE` / `GUID_LIDSWITCH_STATE_CHANGE`）、电池/电源状态（`GetSystemPowerStatus`）、`version.dll` 友好应用名与 UWP `ApplicationFrameHost` 子窗口解析、COM WASAPI 播放与麦克风采集会话检测（过滤游戏/聊天/动态壁纸/远控客户端及主音量静音门控），以及 WinRT SMTC（`combase.dll`）媒体状态。
 - **macOS**：CoreGraphics 输入空闲时长、`ioreg` 显示器电源状态与 `pmset -g batt` 电池状态；权限不足或调用失败时平滑降级为 `unknown` / `null` 并记录到 `gaps`。
-- **Linux**：通过 `/sys/class/power_supply` 读取电池与交流电状态，并优先通过可选的 `dbus-next`（`login1` / `ScreenSaver` / `Mutter.IdleMonitor` / MPRIS2）或 X11 `libXss.so.1` 获取锁屏、空闲与媒体状态；绝不触发 Wayland 门户弹窗。桌面接口不可用时平滑降级，不影响 `/capture`。
+- **Linux**：通过 `/sys/class/power_supply` 读取电池与交流电状态、`/proc/acpi/button/lid/*/state` 读取合盖状态，并优先通过可选的 `dbus-next`（`login1` / `ScreenSaver` / `Mutter.IdleMonitor` / MPRIS2）或 X11 `libXss.so.1` 获取锁屏、空闲与媒体状态；绝不触发 Wayland 门户弹窗。桌面接口不可用时平滑降级，不影响 `/capture`。
 - 若远端仍运行未包含 `/presence` 的旧版采集端，`/presence` 会返回 `404`，主机侧自动降级而不影响原有 `/capture` 截图功能。
 
 ## 故障排查

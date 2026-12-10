@@ -31,6 +31,7 @@ from uuid import uuid4
 
 PROTOCOL = "companion.screen-capture.v1"
 PRESENCE_PROTOCOL = "companion.screen-presence.v1"
+PRESENCE_PROTOCOL_V2 = "companion.screen-presence.v2"
 MAX_BYTES = 5 * 1024 * 1024
 MAX_IDLE_SECONDS = 30 * 24 * 3600  # 2592000 (30-day clamp)
 MAX_PRESENCE_GAPS = 16
@@ -41,6 +42,13 @@ ALLOWED_PRESENCE_STATES = frozenset((
     "active", "watching_media", "idle", "afk", "locked", "screen_off", "unknown",
 ))
 ALLOWED_DISPLAY_POWER = frozenset(("on", "off", "dim", "unknown"))
+ALLOWED_INPUT_SOURCES = frozenset((
+    "physical", "gamepad", "remote_or_synthetic", "legacy_os", "none", "unknown",
+))
+ALLOWED_DISPLAY_TOPOLOGIES = frozenset((
+    "physical_internal", "physical_external", "physical_dual", "virtual_only", "none", "unknown",
+))
+ALLOWED_LID_STATES = frozenset(("open", "closed", "unknown"))
 ALLOWED_APP_CATEGORIES = frozenset((
     "coding", "browser", "video", "music", "game", "reading",
     "office", "chat", "system", "private", "other", "unknown",
@@ -57,6 +65,11 @@ PRESENCE_RESPONSE_KEYS = frozenset((
     "display_power", "app_category", "app_name", "window_title",
     "privacy_redacted", "media_active", "media", "power", "gaps",
 ))
+PRESENCE_V2_EXTRA_KEYS = frozenset((
+    "input_source", "physical_idle_seconds", "display_topology",
+    "lid_state", "mic_active", "gamepad_active",
+))
+PRESENCE_V2_RESPONSE_KEYS = PRESENCE_RESPONSE_KEYS | PRESENCE_V2_EXTRA_KEYS
 _OTP_WORD_RE = re.compile(r"(?:^|[\s\-_:|/()\[\]])(?:otp|totp|2fa|mfa)(?:$|[\s\-_:|/()\[\]])")
 _DOTENV_RE = re.compile(r"""(?:^|[\s/\\(\["'`])\.env(?:\.[a-z0-9_-]+)?(?:$|[\s/\\)\]"'`:,\-*])""")
 _IOREG_POWER_RE = re.compile(r'"DevicePowerState"\s*=\s*(\d+)')
@@ -380,12 +393,23 @@ _APP_NAME_CACHE: dict[tuple[str, int], str | None] = {}
 
 _WIN_POWER_MONITOR_LOCK = threading.Lock()
 _WIN_POWER_MONITOR = None
+_WIN_RAW_INPUT_MONITOR_LOCK = threading.Lock()
+_WIN_RAW_INPUT_MONITOR = None
+_WIN_XINPUT_LOCK = threading.Lock()
+_WIN_XINPUT_SLOTS: dict[int, tuple[int, int, int, int, int, int, int, int]] = {}
+_WIN_XINPUT_LAST_ACTIVE_MONO: float | None = None
 
 
 def _reset_presence_state():
-    """Clear in-memory telemetry caches (primarily for deterministic tests)."""
+    """Clear in-memory telemetry caches and Windows background monitors (primarily for deterministic tests)."""
     with _APP_NAME_CACHE_LOCK:
         _APP_NAME_CACHE.clear()
+    with _WIN_XINPUT_LOCK:
+        _WIN_XINPUT_SLOTS.clear()
+        global _WIN_XINPUT_LAST_ACTIVE_MONO
+        _WIN_XINPUT_LAST_ACTIVE_MONO = None
+    _shutdown_windows_display_monitor()
+    _shutdown_windows_raw_input_monitor()
 
 
 def _strip_zero_width(text: str) -> str:
@@ -791,24 +815,40 @@ def classify_presence(
     app_category: str,
     privacy_redacted: bool,
     media_active: bool,
+    physical_idle_seconds: int | None = None,
+    display_topology: str = "unknown",
+    lid_state: str = "unknown",
+    mic_active: bool | None = None,
+    gamepad_active: bool | None = None,
 ) -> str:
-    """Classify desktop presence from normalized OS signals using deterministic priority rules."""
+    """Classify desktop presence from normalized OS and hardware signals using deterministic priority rules."""
     if locked:
         return "locked"
-    if display_power == "off":
-        return "screen_off"
-    if idle_seconds is None or isinstance(idle_seconds, bool):
-        return "unknown"
-    seconds = max(0, int(idle_seconds))
-    if seconds < 180:
-        return "active"
-    effective_category = "private" if privacy_redacted else app_category
-    if seconds < 1800 and (
-        media_active
-        or effective_category in ("video", "music")
+    if display_power == "off" or (
+        lid_state == "closed"
+        and display_topology in ("physical_internal", "virtual_only", "none")
     ):
+        return "screen_off"
+    if display_topology == "virtual_only":
+        return "afk"
+
+    if physical_idle_seconds is not None and not isinstance(physical_idle_seconds, bool):
+        eff_idle: int | None = max(0, int(physical_idle_seconds))
+    elif idle_seconds is not None and not isinstance(idle_seconds, bool):
+        eff_idle = max(0, int(idle_seconds))
+    else:
+        eff_idle = None
+
+    if eff_idle is None:
+        return "unknown"
+    if mic_active is True and display_power != "off":
+        return "active"
+    active_cutoff = 60 if display_power == "dim" else 180
+    if eff_idle < active_cutoff or (gamepad_active is True and display_topology != "virtual_only"):
+        return "active"
+    if eff_idle < 1800 and media_active:
         return "watching_media"
-    if seconds < 900:
+    if eff_idle < 900:
         return "idle"
     return "afk"
 
@@ -895,11 +935,12 @@ def capture_desktop(config):
 
 
 class _WindowsDisplayPowerMonitor:
-    """Message-only window listening for GUID_CONSOLE_DISPLAY_STATE on Windows."""
+    """Message-only window listening for GUID_CONSOLE_DISPLAY_STATE and GUID_LIDSWITCH_STATE_CHANGE on Windows."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._state = "unknown"
+        self._lid_state = "unknown"
         self._ready = threading.Event()
         self._waited_once = False
         self._closed = False
@@ -917,7 +958,7 @@ class _WindowsDisplayPowerMonitor:
             )
             self._thread.start()
 
-    def get_state(self) -> str:
+    def _ensure_ready(self):
         self.start()
         should_wait = False
         with self._lock:
@@ -926,8 +967,16 @@ class _WindowsDisplayPowerMonitor:
                 should_wait = True
         if should_wait:
             self._ready.wait(timeout=0.5)
+
+    def get_state(self) -> str:
+        self._ensure_ready()
         with self._lock:
             return self._state
+
+    def get_lid_state(self) -> str:
+        self._ensure_ready()
+        with self._lock:
+            return self._lid_state
 
     def close(self):
         with self._lock:
@@ -1033,10 +1082,18 @@ class _WindowsDisplayPowerMonitor:
             (ctypes.c_ubyte * 8)(0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47),
         )
         guid_console_bytes = bytes(guid_console)
+        # GUID_LIDSWITCH_STATE_CHANGE {BA3E0F4D-B817-4094-A2D1-D56379E6A0F3}
+        guid_lid = _GUID(
+            0xBA3E0F4D, 0xB817, 0x4094,
+            (ctypes.c_ubyte * 8)(0xA2, 0xD1, 0xD5, 0x63, 0x79, 0xE6, 0xA0, 0xF3),
+        )
+        guid_lid_bytes = bytes(guid_lid)
         state_map = {0: "off", 1: "on", 2: "dim"}
+        lid_map = {0: "closed", 1: "open"}
 
         atom = 0
         hnotif = None
+        hnotif_lid = None
         hinst = None
         cls_name = f"CompanionDisplayPower_{os.getpid()}_{id(self)}"
         try:
@@ -1047,11 +1104,16 @@ class _WindowsDisplayPowerMonitor:
                 if msg == WM_POWERBROADCAST and wparam == PBT_POWERSETTINGCHANGE and lparam:
                     try:
                         setting = ctypes.cast(lparam, ctypes.POINTER(_POWERBROADCAST_SETTING)).contents
-                        if bytes(setting.PowerSetting) == guid_console_bytes and setting.DataLength >= 4:
+                        setting_guid = bytes(setting.PowerSetting)
+                        if setting_guid == guid_console_bytes and setting.DataLength >= 4:
                             mapped = state_map.get(int(setting.Data), "unknown")
                             with self._lock:
                                 self._state = mapped
                             self._ready.set()
+                        elif setting_guid == guid_lid_bytes and setting.DataLength >= 4:
+                            mapped_lid = lid_map.get(int(setting.Data), "unknown")
+                            with self._lock:
+                                self._lid_state = mapped_lid
                     except Exception:
                         pass
                     return 1
@@ -1088,6 +1150,9 @@ class _WindowsDisplayPowerMonitor:
                 self._ready.set()
                 user32.DestroyWindow(hwnd)
                 return
+            hnotif_lid = user32.RegisterPowerSettingNotification(
+                hwnd, ctypes.byref(guid_lid), DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
             if self._closed:
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             msg = wintypes.MSG()
@@ -1098,6 +1163,11 @@ class _WindowsDisplayPowerMonitor:
             self._ready.set()
         finally:
             self._ready.set()
+            if hnotif_lid:
+                try:
+                    user32.UnregisterPowerSettingNotification(hnotif_lid)
+                except Exception:
+                    pass
             if hnotif:
                 try:
                     user32.UnregisterPowerSettingNotification(hnotif)
@@ -1112,6 +1182,15 @@ class _WindowsDisplayPowerMonitor:
                     pass
 
 
+def _get_windows_power_monitor() -> _WindowsDisplayPowerMonitor:
+    global _WIN_POWER_MONITOR
+    with _WIN_POWER_MONITOR_LOCK:
+        if _WIN_POWER_MONITOR is None:
+            _WIN_POWER_MONITOR = _WindowsDisplayPowerMonitor()
+            atexit.register(_shutdown_windows_display_monitor)
+        return _WIN_POWER_MONITOR
+
+
 def _shutdown_windows_display_monitor():
     global _WIN_POWER_MONITOR
     with _WIN_POWER_MONITOR_LOCK:
@@ -1122,16 +1201,989 @@ def _shutdown_windows_display_monitor():
 
 
 def _probe_windows_display_power() -> str:
-    global _WIN_POWER_MONITOR
     try:
-        with _WIN_POWER_MONITOR_LOCK:
-            if _WIN_POWER_MONITOR is None:
-                _WIN_POWER_MONITOR = _WindowsDisplayPowerMonitor()
-                atexit.register(_shutdown_windows_display_monitor)
-            monitor = _WIN_POWER_MONITOR
-        return monitor.get_state()
+        return _get_windows_power_monitor().get_state()
     except Exception:
         return "unknown"
+
+
+def _probe_windows_lid_state() -> str:
+    try:
+        return _get_windows_power_monitor().get_lid_state()
+    except Exception:
+        return "unknown"
+
+
+_VIRTUAL_INPUT_PATH_TOKENS = (
+    "VID_5E2A&PID_71B4",
+    "VIRTUAL_DIGITIZER",
+    "MICROSOFT KEYBOARD RID",
+    "ROOT\\",
+    "ROOT#",
+    "FEIZVKB",
+    "FEIZVMO",
+    "ORAY",
+)
+_VIRTUAL_DISPLAY_MARKERS = (
+    "gameviewer",
+    "deld0e6",
+    "mttvdd",
+    "mtt1337",
+    "virtual display",
+    "iddcx",
+    "root#display#",
+    "root\\display",
+)
+_INTERNAL_OUTPUT_TECHNOLOGIES = frozenset((0x80000000, 6, 11, 13))
+
+
+def _classify_raw_input_device_path(device_path: object) -> bool:
+    """Return True if a Raw Input device path appears to be physical hardware."""
+    if not isinstance(device_path, str):
+        return False
+    cleaned = device_path.strip().upper()
+    if not cleaned:
+        return False
+    return not any(token in cleaned for token in _VIRTUAL_INPUT_PATH_TOKENS)
+
+
+def _reconcile_windows_input(
+    *,
+    os_idle_seconds: int | None,
+    raw_physical_idle_seconds: int | None,
+    monitor_uptime_seconds: float,
+    synthetic_seen_recently: bool,
+    gamepad_idle_seconds: int | None,
+    uu_virtual_active: bool,
+    raw_input_available: bool = True,
+) -> tuple[str, int | None]:
+    """Reconcile Raw Input, XInput, and GetLastInputInfo into (input_source, physical_idle_seconds)."""
+    gp_idle = (
+        max(0, min(MAX_IDLE_SECONDS, int(gamepad_idle_seconds)))
+        if gamepad_idle_seconds is not None and not isinstance(gamepad_idle_seconds, bool)
+        else None
+    )
+    if not raw_input_available:
+        if gp_idle is not None and gp_idle < 180:
+            return ("gamepad", gp_idle)
+        if os_idle_seconds is None:
+            return ("unknown", None)
+        if os_idle_seconds < 180:
+            return ("remote_or_synthetic" if uu_virtual_active else "legacy_os", None)
+        return ("none", None)
+
+    if raw_physical_idle_seconds is not None:
+        best_phys = max(0, min(MAX_IDLE_SECONDS, int(raw_physical_idle_seconds)))
+        phys_source = "physical"
+        if gp_idle is not None and gp_idle < best_phys:
+            best_phys = gp_idle
+            phys_source = "gamepad"
+        if best_phys < 180:
+            return (phys_source, best_phys)
+        if (
+            synthetic_seen_recently
+            or uu_virtual_active
+            or (os_idle_seconds is not None and os_idle_seconds < 180 and os_idle_seconds + 5 < best_phys)
+        ):
+            return ("remote_or_synthetic", best_phys)
+        return ("none", best_phys)
+
+    if gp_idle is not None and gp_idle < 180:
+        return ("gamepad", gp_idle)
+
+    os_reset_without_physical = (
+        os_idle_seconds is not None
+        and os_idle_seconds < 180
+        and (
+            uu_virtual_active
+            or monitor_uptime_seconds >= 180.0
+            or (monitor_uptime_seconds > 5.0 and os_idle_seconds + 5 < monitor_uptime_seconds)
+        )
+    )
+    if synthetic_seen_recently or os_reset_without_physical:
+        inferred_phys = max(180, min(MAX_IDLE_SECONDS, int(monitor_uptime_seconds)))
+        return ("remote_or_synthetic", inferred_phys)
+
+    if monitor_uptime_seconds >= 180.0:
+        inferred_idle = int(monitor_uptime_seconds)
+        if os_idle_seconds is not None:
+            inferred_idle = max(inferred_idle, int(os_idle_seconds))
+        return ("none", min(MAX_IDLE_SECONDS, inferred_idle))
+
+    if os_idle_seconds is None:
+        return ("unknown", None)
+    if os_idle_seconds < 180:
+        return ("legacy_os", None)
+    return ("none", None)
+
+
+class _WindowsRawInputMonitor:
+    """Message-only window listening for physical vs synthetic WM_INPUT on Windows."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+        self._waited_once = False
+        self._closed = False
+        self._raw_input_ok = False
+        self._started_mono: float | None = None
+        self._hwnd = None
+        self._thread = None
+        self._wndproc_ref = None
+        self._user32 = None
+        self._device_physical_cache: dict[int, bool] = {}
+        self._device_resolver = None
+        self._last_physical_input_mono: float | None = None
+        self._last_synthetic_input_mono: float | None = None
+        self._prev_os_idle: int | None = None
+        self._move_window: list[tuple[float, int]] = []
+        self._abs_positions: dict[int, tuple[int, int]] = {}
+
+    def start(self):
+        with self._lock:
+            if self._closed or self._thread is not None:
+                return
+            self._thread = threading.Thread(
+                target=self._run, name="companion-win-raw-input", daemon=True,
+            )
+            self._thread.start()
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            hwnd = self._hwnd
+            user32 = self._user32
+            thread = self._thread
+        if hwnd and user32 is not None:
+            try:
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+
+    def process_input_event(
+        self,
+        *,
+        dw_type: int,
+        h_device: int,
+        us_flags: int = 0,
+        us_button_flags: int = 0,
+        last_x: int = 0,
+        last_y: int = 0,
+        vkey: int = 0,
+        now_mono: float | None = None,
+    ) -> bool:
+        """Process a Raw Input packet; return True iff it resets physical desk idle."""
+        ts = time.monotonic() if now_mono is None else float(now_mono)
+        resolver = None
+        with self._lock:
+            if h_device == 0:
+                self._last_synthetic_input_mono = ts
+                return False
+            is_physical = self._device_physical_cache.get(h_device)
+            if is_physical is None:
+                resolver = self._device_resolver
+        if is_physical is None and resolver is not None:
+            try:
+                resolved = resolver(h_device)
+            except Exception:
+                resolved = False
+            with self._lock:
+                self._device_physical_cache[h_device] = bool(resolved)
+                is_physical = bool(resolved)
+
+        with self._lock:
+            if not is_physical:
+                self._last_synthetic_input_mono = ts
+                return False
+            if dw_type == 1:  # RIM_TYPEKEYBOARD
+                if int(vkey) not in (0, 0xFF):
+                    self._last_physical_input_mono = ts
+                    self._move_window.clear()
+                    return True
+                return False
+            if dw_type == 0:  # RIM_TYPEMOUSE
+                if int(us_button_flags) & 0x0FFF:
+                    self._last_physical_input_mono = ts
+                    self._move_window.clear()
+                    return True
+                if int(us_flags) & 0x0001:  # MOUSE_MOVE_ABSOLUTE
+                    prev_xy = self._abs_positions.get(h_device)
+                    cur_x, cur_y = int(last_x), int(last_y)
+                    self._abs_positions[h_device] = (cur_x, cur_y)
+                    if prev_xy is None:
+                        return False
+                    raw_dx = abs(cur_x - prev_xy[0])
+                    raw_dy = abs(cur_y - prev_xy[1])
+                    if max(cur_x, cur_y, prev_xy[0], prev_xy[1]) > 4096:
+                        dx = max(1 if raw_dx else 0, (raw_dx * 1920) // 65535)
+                        dy = max(1 if raw_dy else 0, (raw_dy * 1080) // 65535)
+                    else:
+                        dx, dy = raw_dx, raw_dy
+                else:
+                    dx = abs(int(last_x))
+                    dy = abs(int(last_y))
+                delta = dx + dy
+                if delta <= 0:
+                    return False
+                self._move_window = [(t, d) for (t, d) in self._move_window if (ts - t) <= 2.0]
+                self._move_window.append((ts, delta))
+                total_delta = sum(d for _, d in self._move_window)
+                if total_delta >= 12 or (len(self._move_window) >= 3 and total_delta >= 6):
+                    self._last_physical_input_mono = ts
+                    self._move_window.clear()
+                    return True
+                return False
+            return False
+
+    def get_input_snapshot(
+        self,
+        *,
+        os_idle_seconds: int | None,
+        gamepad_idle_seconds: int | None,
+        uu_virtual_active: bool,
+    ) -> tuple[str, int | None]:
+        self.start()
+        should_wait = False
+        with self._lock:
+            if not self._waited_once:
+                self._waited_once = True
+                should_wait = True
+        if should_wait:
+            self._ready.wait(timeout=0.35)
+
+        now_mono = time.monotonic()
+        with self._lock:
+            raw_ok = self._raw_input_ok
+            uptime = max(0.0, now_mono - self._started_mono) if self._started_mono is not None else 0.0
+            if os_idle_seconds is not None:
+                if (
+                    self._prev_os_idle is not None
+                    and os_idle_seconds + 2 < self._prev_os_idle
+                    and (
+                        self._last_physical_input_mono is None
+                        or (now_mono - self._last_physical_input_mono) > (os_idle_seconds + 3)
+                    )
+                ):
+                    self._last_synthetic_input_mono = now_mono
+                elif (
+                    uptime > 5.0
+                    and (os_idle_seconds + 5) < uptime
+                    and (
+                        self._last_physical_input_mono is None
+                        or (now_mono - self._last_physical_input_mono) > (os_idle_seconds + 3)
+                    )
+                ):
+                    self._last_synthetic_input_mono = now_mono
+            self._prev_os_idle = os_idle_seconds
+
+            raw_phys_idle = (
+                max(0, min(MAX_IDLE_SECONDS, int(now_mono - self._last_physical_input_mono)))
+                if self._last_physical_input_mono is not None
+                else None
+            )
+            synthetic_recent = (
+                self._last_synthetic_input_mono is not None
+                and (now_mono - self._last_synthetic_input_mono) < 180.0
+            )
+        return _reconcile_windows_input(
+            os_idle_seconds=os_idle_seconds,
+            raw_physical_idle_seconds=raw_phys_idle,
+            monitor_uptime_seconds=uptime,
+            synthetic_seen_recently=synthetic_recent,
+            gamepad_idle_seconds=gamepad_idle_seconds,
+            uu_virtual_active=uu_virtual_active,
+            raw_input_available=raw_ok,
+        )
+
+    def _run(self):
+        from ctypes import wintypes
+
+        WM_DESTROY = 0x0002
+        WM_CLOSE = 0x0010
+        WM_INPUT_DEVICE_CHANGE = 0x00FE
+        WM_INPUT = 0x00FF
+        RIDEV_REMOVE = 0x00000001
+        RIDEV_INPUTSINK = 0x00000100
+        RIDEV_DEVNOTIFY = 0x00002000
+        RID_INPUT = 0x10000003
+        RIDI_DEVICENAME = 0x20000007
+        HWND_MESSAGE = ctypes.c_void_p(-3)
+
+        LRESULT = ctypes.c_ssize_t
+        WPARAM = ctypes.c_size_t
+        LPARAM = ctypes.c_ssize_t
+        WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+        class _WNDCLASSW(ctypes.Structure):
+            _fields_ = [
+                ("style", wintypes.UINT),
+                ("lpfnWndProc", WNDPROC),
+                ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE),
+                ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE),
+                ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR),
+                ("lpszClassName", wintypes.LPCWSTR),
+            ]
+
+        class _RAWINPUTDEVICE(ctypes.Structure):
+            _fields_ = [
+                ("usUsagePage", wintypes.USHORT),
+                ("usUsage", wintypes.USHORT),
+                ("dwFlags", wintypes.DWORD),
+                ("hwndTarget", wintypes.HWND),
+            ]
+
+        class _RAWINPUTDEVICELIST(ctypes.Structure):
+            _fields_ = [
+                ("hDevice", wintypes.HANDLE),
+                ("dwType", wintypes.DWORD),
+            ]
+
+        class _RAWINPUTHEADER(ctypes.Structure):
+            _fields_ = [
+                ("dwType", wintypes.DWORD),
+                ("dwSize", wintypes.DWORD),
+                ("hDevice", wintypes.HANDLE),
+                ("wParam", WPARAM),
+            ]
+
+        class _RAWMOUSE_BUTTONS(ctypes.Structure):
+            _fields_ = [
+                ("usButtonFlags", wintypes.USHORT),
+                ("usButtonData", wintypes.USHORT),
+            ]
+
+        class _RAWMOUSE_UNION(ctypes.Union):
+            _anonymous_ = ("_buttons",)
+            _fields_ = [
+                ("ulButtons", wintypes.ULONG),
+                ("_buttons", _RAWMOUSE_BUTTONS),
+            ]
+
+        class _RAWMOUSE(ctypes.Structure):
+            _anonymous_ = ("_u",)
+            _fields_ = [
+                ("usFlags", wintypes.USHORT),
+                ("_pad", wintypes.USHORT),
+                ("_u", _RAWMOUSE_UNION),
+                ("ulRawButtons", wintypes.ULONG),
+                ("lLastX", wintypes.LONG),
+                ("lLastY", wintypes.LONG),
+                ("ulExtraInformation", wintypes.ULONG),
+            ]
+
+        class _RAWKEYBOARD(ctypes.Structure):
+            _fields_ = [
+                ("MakeCode", wintypes.USHORT),
+                ("Flags", wintypes.USHORT),
+                ("Reserved", wintypes.USHORT),
+                ("VKey", wintypes.USHORT),
+                ("Message", wintypes.UINT),
+                ("ExtraInformation", wintypes.ULONG),
+            ]
+
+        class _RAWINPUT_DATA(ctypes.Union):
+            _fields_ = [
+                ("mouse", _RAWMOUSE),
+                ("keyboard", _RAWKEYBOARD),
+            ]
+
+        class _RAWINPUT(ctypes.Structure):
+            _fields_ = [
+                ("header", _RAWINPUTHEADER),
+                ("data", _RAWINPUT_DATA),
+            ]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+        user32.DefWindowProcW.restype = LRESULT
+        user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+        user32.RegisterClassW.restype = wintypes.ATOM
+        user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+        user32.UnregisterClassW.restype = wintypes.BOOL
+        user32.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        user32.CreateWindowExW.restype = wintypes.HWND
+        user32.DestroyWindow.argtypes = [wintypes.HWND]
+        user32.DestroyWindow.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+        user32.PostQuitMessage.argtypes = [ctypes.c_int]
+        user32.PostQuitMessage.restype = None
+        user32.GetMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.TranslateMessage.restype = wintypes.BOOL
+        user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+        user32.DispatchMessageW.restype = LRESULT
+        user32.GetRawInputDeviceList.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT,
+        ]
+        user32.GetRawInputDeviceList.restype = wintypes.UINT
+        user32.GetRawInputDeviceInfoW.argtypes = [
+            wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT),
+        ]
+        user32.GetRawInputDeviceInfoW.restype = wintypes.UINT
+        user32.RegisterRawInputDevices.argtypes = [
+            ctypes.POINTER(_RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT,
+        ]
+        user32.RegisterRawInputDevices.restype = wintypes.BOOL
+        user32.GetRawInputData.argtypes = [
+            wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p,
+            ctypes.POINTER(wintypes.UINT), wintypes.UINT,
+        ]
+        user32.GetRawInputData.restype = wintypes.UINT
+        kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+        def _query_device_physical(hdev_int: int) -> bool:
+            if not hdev_int:
+                return False
+            chars = wintypes.UINT(0)
+            h_arg = ctypes.c_void_p(hdev_int)
+            user32.GetRawInputDeviceInfoW(h_arg, RIDI_DEVICENAME, None, ctypes.byref(chars))
+            if not chars.value or chars.value > 4096:
+                return False
+            buf = ctypes.create_unicode_buffer(chars.value + 1)
+            rc = user32.GetRawInputDeviceInfoW(h_arg, RIDI_DEVICENAME, buf, ctypes.byref(chars))
+            if rc == 0xFFFFFFFF:
+                return False
+            return _classify_raw_input_device_path(buf.value)
+
+        def _refresh_devices():
+            count = wintypes.UINT(0)
+            elem_size = ctypes.sizeof(_RAWINPUTDEVICELIST)
+            if user32.GetRawInputDeviceList(None, ctypes.byref(count), elem_size) == 0xFFFFFFFF:
+                return
+            if not count.value:
+                with self._lock:
+                    self._device_physical_cache.clear()
+                return
+            arr = (_RAWINPUTDEVICELIST * count.value)()
+            got = user32.GetRawInputDeviceList(arr, ctypes.byref(count), elem_size)
+            if got == 0xFFFFFFFF:
+                return
+            mapping: dict[int, bool] = {}
+            for idx in range(min(int(got), len(arr))):
+                hdev_int = int(arr[idx].hDevice or 0)
+                if hdev_int:
+                    mapping[hdev_int] = _query_device_physical(hdev_int)
+            with self._lock:
+                self._device_physical_cache = mapping
+
+        with self._lock:
+            self._device_resolver = _query_device_physical
+
+        atom = 0
+        hinst = None
+        registered = False
+        cls_name = f"CompanionRawInput_{os.getpid()}_{id(self)}"
+        header_size = ctypes.sizeof(_RAWINPUTHEADER)
+        try:
+            _refresh_devices()
+            hinst = kernel32.GetModuleHandleW(None)
+
+            @WNDPROC
+            def wndproc(hwnd, msg, wparam, lparam):
+                if msg == WM_INPUT:
+                    try:
+                        size = wintypes.UINT(0)
+                        if (
+                            user32.GetRawInputData(lparam, RID_INPUT, None, ctypes.byref(size), header_size) == 0
+                            and size.value >= header_size
+                            and size.value <= 4096
+                        ):
+                            buf = ctypes.create_string_buffer(size.value)
+                            copied = user32.GetRawInputData(
+                                lparam, RID_INPUT, buf, ctypes.byref(size), header_size,
+                            )
+                            if copied != 0xFFFFFFFF and copied >= header_size:
+                                raw = ctypes.cast(buf, ctypes.POINTER(_RAWINPUT)).contents
+                                hdev = int(raw.header.hDevice or 0)
+                                dtype = int(raw.header.dwType)
+                                if dtype == 0:
+                                    self.process_input_event(
+                                        dw_type=0,
+                                        h_device=hdev,
+                                        us_flags=int(raw.data.mouse.usFlags),
+                                        us_button_flags=int(raw.data.mouse.usButtonFlags),
+                                        last_x=int(raw.data.mouse.lLastX),
+                                        last_y=int(raw.data.mouse.lLastY),
+                                    )
+                                elif dtype == 1:
+                                    self.process_input_event(
+                                        dw_type=1,
+                                        h_device=hdev,
+                                        vkey=int(raw.data.keyboard.VKey),
+                                    )
+                    except Exception:
+                        pass
+                    return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+                if msg == WM_INPUT_DEVICE_CHANGE:
+                    try:
+                        _refresh_devices()
+                    except Exception:
+                        pass
+                    return 0
+                if msg == WM_CLOSE:
+                    user32.DestroyWindow(hwnd)
+                    return 0
+                if msg == WM_DESTROY:
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+            self._wndproc_ref = wndproc
+            wc = _WNDCLASSW()
+            wc.lpfnWndProc = wndproc
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            atom = user32.RegisterClassW(ctypes.byref(wc))
+            if not atom:
+                self._ready.set()
+                return
+            hwnd = user32.CreateWindowExW(
+                0, cls_name, "", 0, 0, 0, 0, 0, HWND_MESSAGE, None, hinst, None,
+            )
+            if not hwnd:
+                self._ready.set()
+                return
+            with self._lock:
+                self._hwnd = hwnd
+                self._user32 = user32
+
+            rid = (_RAWINPUTDEVICE * 2)(
+                _RAWINPUTDEVICE(0x01, 0x02, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd),
+                _RAWINPUTDEVICE(0x01, 0x06, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, hwnd),
+            )
+            registered = bool(user32.RegisterRawInputDevices(rid, 2, ctypes.sizeof(_RAWINPUTDEVICE)))
+            with self._lock:
+                self._raw_input_ok = registered
+                self._started_mono = time.monotonic()
+            self._ready.set()
+            if not registered:
+                user32.DestroyWindow(hwnd)
+                return
+            if self._closed:
+                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self._ready.set()
+        finally:
+            self._ready.set()
+            if registered:
+                try:
+                    rem = (_RAWINPUTDEVICE * 2)(
+                        _RAWINPUTDEVICE(0x01, 0x02, RIDEV_REMOVE, None),
+                        _RAWINPUTDEVICE(0x01, 0x06, RIDEV_REMOVE, None),
+                    )
+                    user32.RegisterRawInputDevices(rem, 2, ctypes.sizeof(_RAWINPUTDEVICE))
+                except Exception:
+                    pass
+            with self._lock:
+                self._hwnd = None
+            if atom and hinst:
+                try:
+                    user32.UnregisterClassW(cls_name, hinst)
+                except Exception:
+                    pass
+
+
+def _get_windows_raw_input_monitor() -> _WindowsRawInputMonitor:
+    global _WIN_RAW_INPUT_MONITOR
+    with _WIN_RAW_INPUT_MONITOR_LOCK:
+        if _WIN_RAW_INPUT_MONITOR is None:
+            _WIN_RAW_INPUT_MONITOR = _WindowsRawInputMonitor()
+            atexit.register(_shutdown_windows_raw_input_monitor)
+        return _WIN_RAW_INPUT_MONITOR
+
+
+def _shutdown_windows_raw_input_monitor():
+    global _WIN_RAW_INPUT_MONITOR
+    with _WIN_RAW_INPUT_MONITOR_LOCK:
+        monitor = _WIN_RAW_INPUT_MONITOR
+        _WIN_RAW_INPUT_MONITOR = None
+    if monitor is not None:
+        monitor.close()
+
+
+def _probe_windows_raw_input(
+    *,
+    os_idle_seconds: int | None,
+    gamepad_idle_seconds: int | None,
+    uu_virtual_active: bool,
+) -> tuple[str, int | None]:
+    try:
+        return _get_windows_raw_input_monitor().get_input_snapshot(
+            os_idle_seconds=os_idle_seconds,
+            gamepad_idle_seconds=gamepad_idle_seconds,
+            uu_virtual_active=uu_virtual_active,
+        )
+    except Exception:
+        if gamepad_idle_seconds is not None and gamepad_idle_seconds < 180:
+            return ("gamepad", gamepad_idle_seconds)
+        if os_idle_seconds is None:
+            return ("unknown", None)
+        if os_idle_seconds < 180:
+            return ("remote_or_synthetic" if uu_virtual_active else "legacy_os", None)
+        return ("none", None)
+
+
+def _classify_display_topology(paths: list[dict]) -> tuple[str, bool]:
+    """Classify active display paths into (display_topology, uu_virtual_active)."""
+    if not paths:
+        return ("none", False)
+    has_internal = False
+    has_external = False
+    has_virtual = False
+    uu_virtual_active = False
+    for path in paths:
+        if not isinstance(path, dict):
+            continue
+        combined = " ".join(
+            str(path.get(key) or "")
+            for key in ("friendly_name", "target_path", "adapter_path", "gdi_string", "gdi_id")
+        ).lower()
+        is_uu = "gameviewer" in combined or "deld0e6" in combined
+        if is_uu:
+            uu_virtual_active = True
+        is_virtual = is_uu or any(marker in combined for marker in _VIRTUAL_DISPLAY_MARKERS)
+        if is_virtual:
+            has_virtual = True
+        else:
+            tech = path.get("output_technology")
+            if isinstance(tech, int) and tech in _INTERNAL_OUTPUT_TECHNOLOGIES:
+                has_internal = True
+            else:
+                has_external = True
+    if has_internal and has_external:
+        return ("physical_dual", uu_virtual_active)
+    if has_internal:
+        return ("physical_internal", uu_virtual_active)
+    if has_external:
+        return ("physical_external", uu_virtual_active)
+    if has_virtual:
+        return ("virtual_only", uu_virtual_active)
+    return ("unknown", uu_virtual_active)
+
+
+def _probe_windows_display_topology() -> tuple[str, bool]:
+    """Query active Windows display paths via QueryDisplayConfig + EnumDisplayDevicesW."""
+    from ctypes import wintypes
+
+    class _LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class _DISPLAYCONFIG_RATIONAL(ctypes.Structure):
+        _fields_ = [("Numerator", wintypes.UINT), ("Denominator", wintypes.UINT)]
+
+    class _DISPLAYCONFIG_PATH_SOURCE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("adapterId", _LUID),
+            ("id", wintypes.UINT),
+            ("modeInfoIdx", wintypes.UINT),
+            ("statusFlags", wintypes.UINT),
+        ]
+
+    class _DISPLAYCONFIG_PATH_TARGET_INFO(ctypes.Structure):
+        _fields_ = [
+            ("adapterId", _LUID),
+            ("id", wintypes.UINT),
+            ("modeInfoIdx", wintypes.UINT),
+            ("outputTechnology", wintypes.UINT),
+            ("rotation", wintypes.UINT),
+            ("scaling", wintypes.UINT),
+            ("refreshRate", _DISPLAYCONFIG_RATIONAL),
+            ("scanLineOrdering", wintypes.UINT),
+            ("targetAvailable", wintypes.BOOL),
+            ("statusFlags", wintypes.UINT),
+        ]
+
+    class _DISPLAYCONFIG_PATH_INFO(ctypes.Structure):
+        _fields_ = [
+            ("sourceInfo", _DISPLAYCONFIG_PATH_SOURCE_INFO),
+            ("targetInfo", _DISPLAYCONFIG_PATH_TARGET_INFO),
+            ("flags", wintypes.UINT),
+        ]
+
+    class _DISPLAYCONFIG_MODE_INFO(ctypes.Structure):
+        _fields_ = [("_raw", ctypes.c_byte * 64)]
+
+    class _DISPLAYCONFIG_DEVICE_INFO_HEADER(ctypes.Structure):
+        _fields_ = [
+            ("type", wintypes.UINT),
+            ("size", wintypes.UINT),
+            ("adapterId", _LUID),
+            ("id", wintypes.UINT),
+        ]
+
+    class _DISPLAYCONFIG_SOURCE_DEVICE_NAME(ctypes.Structure):
+        _fields_ = [
+            ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+            ("viewGdiDeviceName", wintypes.WCHAR * 32),
+        ]
+
+    class _DISPLAYCONFIG_TARGET_DEVICE_NAME(ctypes.Structure):
+        _fields_ = [
+            ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+            ("flags", wintypes.UINT),
+            ("outputTechnology", wintypes.UINT),
+            ("edidManufactureId", wintypes.USHORT),
+            ("edidProductCodeId", wintypes.USHORT),
+            ("connectorInstance", wintypes.UINT),
+            ("monitorFriendlyDeviceName", wintypes.WCHAR * 64),
+            ("monitorDevicePath", wintypes.WCHAR * 128),
+        ]
+
+    class _DISPLAYCONFIG_ADAPTER_NAME(ctypes.Structure):
+        _fields_ = [
+            ("header", _DISPLAYCONFIG_DEVICE_INFO_HEADER),
+            ("adapterDevicePath", wintypes.WCHAR * 128),
+        ]
+
+    class _DISPLAY_DEVICEW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("DeviceName", wintypes.WCHAR * 32),
+            ("DeviceString", wintypes.WCHAR * 128),
+            ("StateFlags", wintypes.DWORD),
+            ("DeviceID", wintypes.WCHAR * 128),
+            ("DeviceKey", wintypes.WCHAR * 128),
+        ]
+
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetDisplayConfigBufferSizes.argtypes = [
+            wintypes.UINT, ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT),
+        ]
+        user32.GetDisplayConfigBufferSizes.restype = wintypes.LONG
+        user32.QueryDisplayConfig.argtypes = [
+            wintypes.UINT, ctypes.POINTER(wintypes.UINT), ctypes.c_void_p,
+            ctypes.POINTER(wintypes.UINT), ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        user32.QueryDisplayConfig.restype = wintypes.LONG
+        user32.DisplayConfigGetDeviceInfo.argtypes = [ctypes.c_void_p]
+        user32.DisplayConfigGetDeviceInfo.restype = wintypes.LONG
+        user32.EnumDisplayDevicesW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(_DISPLAY_DEVICEW), wintypes.DWORD,
+        ]
+        user32.EnumDisplayDevicesW.restype = wintypes.BOOL
+
+        gdi_map: dict[str, tuple[str, str]] = {}
+        idx = 0
+        while idx < 32:
+            dd = _DISPLAY_DEVICEW()
+            dd.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
+            if not user32.EnumDisplayDevicesW(None, idx, ctypes.byref(dd), 0):
+                break
+            idx += 1
+            if dd.StateFlags & 0x00000001:  # DISPLAY_DEVICE_ACTIVE
+                mon = _DISPLAY_DEVICEW()
+                mon.cb = ctypes.sizeof(_DISPLAY_DEVICEW)
+                mon_id = dd.DeviceID
+                mon_str = dd.DeviceString
+                if user32.EnumDisplayDevicesW(dd.DeviceName, 0, ctypes.byref(mon), 0):
+                    mon_str = f"{dd.DeviceString} {mon.DeviceString}".strip()
+                    mon_id = f"{dd.DeviceID} {mon.DeviceID}".strip()
+                gdi_map[dd.DeviceName.upper()] = (mon_str, mon_id)
+
+        QDC_ONLY_ACTIVE_PATHS = 0x00000002
+        npaths = wintypes.UINT(0)
+        nmodes = wintypes.UINT(0)
+        rc1 = user32.GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, ctypes.byref(npaths), ctypes.byref(nmodes))
+        if rc1 == 0:
+            if npaths.value == 0:
+                return ("none", False)
+            paths = (_DISPLAYCONFIG_PATH_INFO * npaths.value)()
+            modes = (_DISPLAYCONFIG_MODE_INFO * max(1, nmodes.value))()
+            rc2 = user32.QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS, ctypes.byref(npaths), paths, ctypes.byref(nmodes), modes, None,
+            )
+            if rc2 == 0:
+                parsed: list[dict] = []
+                for p_idx in range(npaths.value):
+                    p = paths[p_idx]
+                    src = _DISPLAYCONFIG_SOURCE_DEVICE_NAME()
+                    src.header.type = 1
+                    src.header.size = ctypes.sizeof(src)
+                    src.header.adapterId = p.sourceInfo.adapterId
+                    src.header.id = p.sourceInfo.id
+                    gdi_name = ""
+                    if user32.DisplayConfigGetDeviceInfo(ctypes.byref(src)) == 0:
+                        gdi_name = src.viewGdiDeviceName
+
+                    tgt = _DISPLAYCONFIG_TARGET_DEVICE_NAME()
+                    tgt.header.type = 2
+                    tgt.header.size = ctypes.sizeof(tgt)
+                    tgt.header.adapterId = p.targetInfo.adapterId
+                    tgt.header.id = p.targetInfo.id
+                    friendly = ""
+                    target_path = ""
+                    if user32.DisplayConfigGetDeviceInfo(ctypes.byref(tgt)) == 0:
+                        friendly = tgt.monitorFriendlyDeviceName
+                        target_path = tgt.monitorDevicePath
+
+                    adp = _DISPLAYCONFIG_ADAPTER_NAME()
+                    adp.header.type = 4
+                    adp.header.size = ctypes.sizeof(adp)
+                    adp.header.adapterId = p.targetInfo.adapterId
+                    adapter_path = ""
+                    if user32.DisplayConfigGetDeviceInfo(ctypes.byref(adp)) == 0:
+                        adapter_path = adp.adapterDevicePath
+
+                    gdi_str, gdi_id = gdi_map.get(gdi_name.upper(), ("", ""))
+                    parsed.append({
+                        "output_technology": int(p.targetInfo.outputTechnology),
+                        "friendly_name": friendly,
+                        "target_path": target_path,
+                        "adapter_path": adapter_path,
+                        "gdi_string": gdi_str,
+                        "gdi_id": gdi_id,
+                    })
+                return _classify_display_topology(parsed)
+
+        if gdi_map:
+            fallback_paths = [
+                {
+                    "output_technology": None,
+                    "friendly_name": "",
+                    "target_path": "",
+                    "adapter_path": "",
+                    "gdi_string": gdi_str,
+                    "gdi_id": gdi_id,
+                }
+                for gdi_str, gdi_id in gdi_map.values()
+            ]
+            return _classify_display_topology(fallback_paths)
+        return ("unknown", False)
+    except Exception:
+        return ("unknown", False)
+
+
+def _process_xinput_slot(
+    slot: int,
+    packet_number: int,
+    buttons: int,
+    left_trigger: int,
+    right_trigger: int,
+    thumb_lx: int,
+    thumb_ly: int,
+    thumb_rx: int,
+    thumb_ry: int,
+    *,
+    now_mono: float,
+) -> bool:
+    """Update per-slot XInput tracker; return True iff meaningful input changed after initial connect."""
+    cur = (
+        int(packet_number), int(buttons), int(left_trigger), int(right_trigger),
+        int(thumb_lx), int(thumb_ly), int(thumb_rx), int(thumb_ry),
+    )
+    global _WIN_XINPUT_LAST_ACTIVE_MONO
+    with _WIN_XINPUT_LOCK:
+        prev = _WIN_XINPUT_SLOTS.get(slot)
+        _WIN_XINPUT_SLOTS[slot] = cur
+        if prev is None:
+            return False
+        if cur[0] == prev[0]:
+            return False
+        meaningful = (
+            cur[1] != 0
+            or cur[1] != prev[1]
+            or cur[2] > 30
+            or cur[3] > 30
+            or abs(cur[4]) > 8689
+            or abs(cur[5]) > 8689
+            or abs(cur[6]) > 8689
+            or abs(cur[7]) > 8689
+        )
+        if meaningful:
+            _WIN_XINPUT_LAST_ACTIVE_MONO = float(now_mono)
+            return True
+        return False
+
+
+def _probe_windows_gamepad(*, display_topology: str = "unknown", uu_virtual_active: bool = False) -> tuple[bool, int | None]:
+    """Poll XInput (0..3) and return (gamepad_active, gamepad_idle_seconds)."""
+    from ctypes import wintypes
+
+    class _XINPUT_GAMEPAD(ctypes.Structure):
+        _fields_ = [
+            ("wButtons", wintypes.WORD),
+            ("bLeftTrigger", ctypes.c_ubyte),
+            ("bRightTrigger", ctypes.c_ubyte),
+            ("sThumbLX", ctypes.c_short),
+            ("sThumbLY", ctypes.c_short),
+            ("sThumbRX", ctypes.c_short),
+            ("sThumbRY", ctypes.c_short),
+        ]
+
+    class _XINPUT_STATE(ctypes.Structure):
+        _fields_ = [
+            ("dwPacketNumber", wintypes.DWORD),
+            ("Gamepad", _XINPUT_GAMEPAD),
+        ]
+
+    xinput = None
+    for dll_name in ("xinput1_4", "xinput9_1_0"):
+        try:
+            xinput = ctypes.WinDLL(dll_name, use_last_error=True)
+            break
+        except OSError:
+            continue
+    if xinput is None:
+        return (False, None)
+
+    xinput.XInputGetState.argtypes = [wintypes.DWORD, ctypes.POINTER(_XINPUT_STATE)]
+    xinput.XInputGetState.restype = wintypes.DWORD
+
+    now_mono = time.monotonic()
+    for slot in range(4):
+        state = _XINPUT_STATE()
+        rc = xinput.XInputGetState(slot, ctypes.byref(state))
+        if rc == 0:
+            gp = state.Gamepad
+            _process_xinput_slot(
+                slot,
+                int(state.dwPacketNumber),
+                int(gp.wButtons),
+                int(gp.bLeftTrigger),
+                int(gp.bRightTrigger),
+                int(gp.sThumbLX),
+                int(gp.sThumbLY),
+                int(gp.sThumbRX),
+                int(gp.sThumbRY),
+                now_mono=now_mono,
+            )
+        else:
+            with _WIN_XINPUT_LOCK:
+                _WIN_XINPUT_SLOTS.pop(slot, None)
+
+    if display_topology == "virtual_only" or uu_virtual_active:
+        return (False, None)
+
+    with _WIN_XINPUT_LOCK:
+        last_active = _WIN_XINPUT_LAST_ACTIVE_MONO
+    if last_active is None:
+        return (False, None)
+    gp_idle = max(0, min(MAX_IDLE_SECONDS, int(now_mono - last_active)))
+    return (gp_idle < 180, gp_idle)
 
 
 def _tick_delta_seconds(now_tick: int, last_input_tick: int) -> int:
@@ -1605,6 +2657,46 @@ def _probe_windows_foreground(
 
 
 _SESSION_EXE_RE = re.compile(r"([^\\/|:%]+?\.exe)", re.IGNORECASE)
+_WASAPI_RENDER_EXCLUDED_PROCESSES = frozenset((
+    "wallpaper32", "wallpaper64", "ui32",
+    "audiodg", "svchost", "explorer", "searchhost", "searchapp",
+    "shellexperiencehost", "startmenuexperiencehost", "textinputhost",
+    "ctfmon", "dwm", "lockapp", "runtimebroker", "systemsettings",
+    "mstsc", "parsec", "parsecd", "sunshine", "moonlight",
+    "todesk", "sunloginclient", "anydesk", "teamviewer",
+))
+_WASAPI_CAPTURE_EXCLUDED_PROCESSES = frozenset((
+    "audiodg", "svchost", "rtkauduservice64", "nvcontainer",
+    "nvidia broadcast", "nvidia_broadcast",
+    "voicemeeter", "voicemeeterpro", "voicemeeter8",
+    "searchhost", "textinputhost", "ctfmon",
+))
+
+
+def _is_excluded_wasapi_render_process(proc_stem: str) -> bool:
+    """Return True if an active WASAPI render session belongs to a non-media app/game/chat/remote client."""
+    stem = _normalize_process_stem(proc_stem)
+    if not stem:
+        return False
+    if stem in _GAME_PROCESSES or stem.endswith("-win64-shipping") or stem.endswith("-win64-test"):
+        return True
+    if stem in _CHAT_PROCESSES or stem in _WASAPI_RENDER_EXCLUDED_PROCESSES:
+        return True
+    if stem.startswith("gameviewer"):
+        return True
+    return False
+
+
+def _is_excluded_wasapi_capture_process(proc_stem: str) -> bool:
+    """Return True if an active WASAPI capture session belongs to a background audio/OS daemon."""
+    stem = _normalize_process_stem(proc_stem)
+    if not stem:
+        return False
+    if stem in _WASAPI_CAPTURE_EXCLUDED_PROCESSES:
+        return True
+    if "nvidia broadcast" in stem or "voicemeeter" in stem:
+        return True
+    return False
 
 
 def _win_com_guid(guid_text: str):
@@ -1640,8 +2732,8 @@ def _win_com_release(ptr):
             pass
 
 
-def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
-    """Check active unmuted WASAPI render audio sessions with peak > 0.001 and unmuted master."""
+def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None, bool]:
+    """Check active unmuted WASAPI render audio sessions; return (active, source_app, master_muted)."""
     from ctypes import wintypes
 
     ole32 = ctypes.WinDLL("ole32", use_last_error=True)
@@ -1679,15 +2771,16 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
         if ole32.CoCreateInstance(
             ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(enumerator),
         ) != 0 or not enumerator.value:
-            return (False, None)
+            return (False, None, False)
 
         # eRender = 0, eMultimedia = 1
         if _win_com_vt(
             enumerator, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p),
         )(enumerator, 0, 1, ctypes.byref(device)) != 0 or not device.value:
-            return (False, None)
+            return (False, None, False)
 
         # Master mute gate: muted endpoint never counts as active audible media.
+        is_master_muted = False
         if _win_com_vt(
             device, 3, ctypes.c_long, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
         )(device, ctypes.byref(iid_ep_vol), 23, None, ctypes.byref(ep_vol)) == 0 and ep_vol.value:
@@ -1695,23 +2788,24 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
             if _win_com_vt(ep_vol, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
                 ep_vol, ctypes.byref(master_muted),
             ) == 0 and master_muted.value:
-                return (False, None)
+                is_master_muted = True
+                return (False, None, True)
 
         if _win_com_vt(
             device, 3, ctypes.c_long, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
         )(device, ctypes.byref(iid_mgr2), 23, None, ctypes.byref(mgr2)) != 0 or not mgr2.value:
-            return (False, None)
+            return (False, None, is_master_muted)
 
         if _win_com_vt(mgr2, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
             mgr2, ctypes.byref(sess_enum),
         ) != 0 or not sess_enum.value:
-            return (False, None)
+            return (False, None, is_master_muted)
 
         count = ctypes.c_int(0)
         if _win_com_vt(sess_enum, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
             sess_enum, ctypes.byref(count),
         ) != 0 or count.value <= 0:
-            return (False, None)
+            return (False, None, is_master_muted)
 
         best_peak = 0.0
         best_source = None
@@ -1741,16 +2835,8 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
                     ) == 0 and sess_muted.value:
                         continue
 
-                peak = ctypes.c_float(0.0)
-                if _win_com_vt(ctrl, 0, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
-                    ctrl, ctypes.byref(iid_meter), ctypes.byref(meter),
-                ) != 0 or not meter.value:
-                    continue
-                if _win_com_vt(meter, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_float))(
-                    meter, ctypes.byref(peak),
-                ) != 0 or float(peak.value) <= 0.001:
-                    continue
-
+                # Resolve session identity BEFORE peak promotion and exclude games/chat/wallpaper/remote.
+                raw_proc = ""
                 source_candidate = None
                 if _win_com_vt(ctrl, 0, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
                     ctrl, ctypes.byref(iid_ctrl2), ctypes.byref(ctrl2),
@@ -1764,8 +2850,9 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
                     ) == 0 and spid.value:
                         exe_path = _windows_process_image_path(kernel32, int(spid.value))
                         if exe_path:
-                            source_candidate = _windows_friendly_app_name(exe_path) or os.path.basename(exe_path)
-                    if not source_candidate:
+                            raw_proc = os.path.basename(exe_path)
+                            source_candidate = _windows_friendly_app_name(exe_path) or raw_proc
+                    if not raw_proc:
                         sid_ptr = ctypes.c_void_p()
                         if _win_com_vt(ctrl2, 12, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
                             ctrl2, ctypes.byref(sid_ptr),
@@ -1774,9 +2861,23 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
                                 sid_text = ctypes.wstring_at(sid_ptr.value)
                                 match = _SESSION_EXE_RE.search(sid_text)
                                 if match:
-                                    source_candidate = match.group(1)
+                                    raw_proc = match.group(1)
+                                    source_candidate = source_candidate or raw_proc
                             finally:
                                 ole32.CoTaskMemFree(sid_ptr.value)
+
+                if raw_proc and _is_excluded_wasapi_render_process(raw_proc):
+                    continue
+
+                peak = ctypes.c_float(0.0)
+                if _win_com_vt(ctrl, 0, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                    ctrl, ctypes.byref(iid_meter), ctypes.byref(meter),
+                ) != 0 or not meter.value:
+                    continue
+                if _win_com_vt(meter, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_float))(
+                    meter, ctypes.byref(peak),
+                ) != 0 or float(peak.value) <= 0.001:
+                    continue
 
                 if float(peak.value) > best_peak:
                     best_peak = float(peak.value)
@@ -1787,15 +2888,203 @@ def _probe_windows_wasapi_in_apartment() -> tuple[bool, str | None]:
                 _win_com_release(vol)
                 _win_com_release(ctrl)
 
-        return (best_peak > 0.001, best_source)
+        return (best_peak > 0.001, best_source, is_master_muted)
     except Exception:
-        return (False, None)
+        return (False, None, False)
     finally:
         _win_com_release(sess_enum)
         _win_com_release(mgr2)
         _win_com_release(ep_vol)
         _win_com_release(device)
         _win_com_release(enumerator)
+
+
+def _probe_windows_wasapi_capture_in_apartment() -> bool | None:
+    """Return True if an active unmuted capture endpoint has a non-system non-daemon session."""
+    from ctypes import wintypes
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    clsid_enum = _win_com_guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+    iid_enum = _win_com_guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+    iid_ep_vol = _win_com_guid("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+    iid_mgr2 = _win_com_guid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")
+    iid_ctrl2 = _win_com_guid("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+    iid_vol = _win_com_guid("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
+
+    enumerator = ctypes.c_void_p()
+    collection = ctypes.c_void_p()
+    try:
+        if ole32.CoCreateInstance(
+            ctypes.byref(clsid_enum), None, 23, ctypes.byref(iid_enum), ctypes.byref(enumerator),
+        ) != 0 or not enumerator.value:
+            return None
+
+        # eCapture = 1, DEVICE_STATE_ACTIVE = 1
+        if _win_com_vt(
+            enumerator, 3, ctypes.c_long, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        )(enumerator, 1, 1, ctypes.byref(collection)) != 0 or not collection.value:
+            return None
+
+        ep_count = wintypes.UINT(0)
+        if _win_com_vt(collection, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+            collection, ctypes.byref(ep_count),
+        ) != 0:
+            return None
+
+        for ep_idx in range(min(int(ep_count.value), 16)):
+            device = ctypes.c_void_p()
+            ep_vol = ctypes.c_void_p()
+            mgr2 = ctypes.c_void_p()
+            sess_enum = ctypes.c_void_p()
+            try:
+                if _win_com_vt(collection, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))(
+                    collection, ep_idx, ctypes.byref(device),
+                ) != 0 or not device.value:
+                    continue
+
+                if _win_com_vt(
+                    device, 3, ctypes.c_long, ctypes.c_void_p, wintypes.DWORD,
+                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                )(device, ctypes.byref(iid_ep_vol), 23, None, ctypes.byref(ep_vol)) == 0 and ep_vol.value:
+                    ep_muted = wintypes.BOOL(0)
+                    if _win_com_vt(ep_vol, 15, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+                        ep_vol, ctypes.byref(ep_muted),
+                    ) == 0 and ep_muted.value:
+                        continue
+
+                if _win_com_vt(
+                    device, 3, ctypes.c_long, ctypes.c_void_p, wintypes.DWORD,
+                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                )(device, ctypes.byref(iid_mgr2), 23, None, ctypes.byref(mgr2)) != 0 or not mgr2.value:
+                    continue
+
+                if _win_com_vt(mgr2, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                    mgr2, ctypes.byref(sess_enum),
+                ) != 0 or not sess_enum.value:
+                    continue
+
+                sess_count = ctypes.c_int(0)
+                if _win_com_vt(sess_enum, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                    sess_enum, ctypes.byref(sess_count),
+                ) != 0 or sess_count.value <= 0:
+                    continue
+
+                for idx in range(min(int(sess_count.value), 64)):
+                    ctrl = ctypes.c_void_p()
+                    vol = ctypes.c_void_p()
+                    ctrl2 = ctypes.c_void_p()
+                    try:
+                        if _win_com_vt(sess_enum, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(
+                            sess_enum, idx, ctypes.byref(ctrl),
+                        ) != 0 or not ctrl.value:
+                            continue
+
+                        state = ctypes.c_int(0)
+                        if _win_com_vt(ctrl, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                            ctrl, ctypes.byref(state),
+                        ) != 0 or state.value != 1:  # AudioSessionStateActive == 1
+                            continue
+
+                        if _win_com_vt(ctrl, 0, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                            ctrl, ctypes.byref(iid_vol), ctypes.byref(vol),
+                        ) == 0 and vol.value:
+                            sess_muted = wintypes.BOOL(0)
+                            if _win_com_vt(vol, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))(
+                                vol, ctypes.byref(sess_muted),
+                            ) == 0 and sess_muted.value:
+                                continue
+
+                        if _win_com_vt(ctrl, 0, ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                            ctrl, ctypes.byref(iid_ctrl2), ctypes.byref(ctrl2),
+                        ) == 0 and ctrl2.value:
+                            if _win_com_vt(ctrl2, 15, ctypes.c_long)(ctrl2) == 0:
+                                continue
+                            raw_proc = ""
+                            spid = wintypes.DWORD(0)
+                            if _win_com_vt(ctrl2, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(
+                                ctrl2, ctypes.byref(spid),
+                            ) == 0 and spid.value:
+                                exe_path = _windows_process_image_path(kernel32, int(spid.value))
+                                if exe_path:
+                                    raw_proc = os.path.basename(exe_path)
+                            if not raw_proc:
+                                sid_ptr = ctypes.c_void_p()
+                                if _win_com_vt(ctrl2, 12, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                                    ctrl2, ctypes.byref(sid_ptr),
+                                ) == 0 and sid_ptr.value:
+                                    try:
+                                        sid_text = ctypes.wstring_at(sid_ptr.value)
+                                        match = _SESSION_EXE_RE.search(sid_text)
+                                        if match:
+                                            raw_proc = match.group(1)
+                                    finally:
+                                        ole32.CoTaskMemFree(sid_ptr.value)
+                            if raw_proc and _is_excluded_wasapi_capture_process(raw_proc):
+                                continue
+                        return True
+                    finally:
+                        _win_com_release(ctrl2)
+                        _win_com_release(vol)
+                        _win_com_release(ctrl)
+            finally:
+                _win_com_release(sess_enum)
+                _win_com_release(mgr2)
+                _win_com_release(ep_vol)
+                _win_com_release(device)
+
+        return False
+    except Exception:
+        return None
+    finally:
+        _win_com_release(collection)
+        _win_com_release(enumerator)
+
+
+def _probe_windows_mic_active() -> bool | None:
+    try:
+        combase = ctypes.WinDLL("combase", use_last_error=True)
+        combase.RoInitialize.argtypes = [ctypes.c_int]
+        combase.RoInitialize.restype = ctypes.c_long
+        combase.RoUninitialize.argtypes = []
+        combase.RoUninitialize.restype = None
+
+        hr_init = combase.RoInitialize(1)  # RO_INIT_MULTITHREADED
+        if (hr_init & 0xFFFFFFFF) == 0x80010106:  # RPC_E_CHANGED_MODE
+            box: list[bool | None] = []
+
+            def _worker():
+                box.append(_probe_windows_mic_active())
+
+            thread = threading.Thread(target=_worker, name="companion-win-mic", daemon=True)
+            thread.start()
+            thread.join(timeout=1.5)
+            return box[0] if box else None
+
+        should_uninit = hr_init in (0, 1)
+        try:
+            return _probe_windows_wasapi_capture_in_apartment()
+        finally:
+            if should_uninit:
+                combase.RoUninitialize()
+    except Exception:
+        return None
 
 
 def _probe_windows_smtc_in_apartment(timeout: float = 0.45) -> dict | None:
@@ -2004,15 +3293,19 @@ def _probe_windows_media_once() -> tuple[bool, dict | None]:
 
     should_uninit = hr_init in (0, 1)
     try:
-        wasapi_active, wasapi_source = _probe_windows_wasapi_in_apartment()
+        wasapi_res = _probe_windows_wasapi_in_apartment()
+        if len(wasapi_res) == 3:
+            wasapi_active, wasapi_source, master_muted = wasapi_res
+        else:
+            wasapi_active, wasapi_source = wasapi_res
+            master_muted = False
         smtc_media = _probe_windows_smtc_in_apartment()
     finally:
         if should_uninit:
             combase.RoUninitialize()
 
-    fullscreen_hint = _probe_windows_fullscreen_hint()
     smtc_status = smtc_media.get("status") if isinstance(smtc_media, dict) else None
-    media_active = bool(wasapi_active or (smtc_status == "playing") or fullscreen_hint)
+    media_active = bool(wasapi_active or (smtc_status == "playing" and not master_muted))
 
     media_info = smtc_media
     if wasapi_active and smtc_status != "playing":
@@ -2037,7 +3330,7 @@ def _probe_windows_media() -> tuple[bool, dict | None]:
     try:
         return _probe_windows_media_once()
     except Exception:
-        return (_probe_windows_fullscreen_hint(), None)
+        return (False, None)
 
 
 def _probe_windows(
@@ -2051,10 +3344,10 @@ def _probe_windows(
 ) -> dict:
     gaps = []
     try:
-        idle_seconds = _probe_windows_idle_seconds()
+        os_idle_seconds = _probe_windows_idle_seconds()
     except Exception:
-        idle_seconds = None
-    if idle_seconds is None:
+        os_idle_seconds = None
+    if os_idle_seconds is None:
         gaps.append("windows idle time unavailable")
 
     locked_result = _probe_windows_locked()
@@ -2068,6 +3361,18 @@ def _probe_windows(
     if display_power == "unknown":
         gaps.append("windows display power unavailable")
 
+    display_topology, uu_virtual_active = _probe_windows_display_topology()
+    lid_state = _probe_windows_lid_state()
+    gamepad_active, gamepad_idle_seconds = _probe_windows_gamepad(
+        display_topology=display_topology,
+        uu_virtual_active=uu_virtual_active,
+    )
+    input_source, physical_idle_seconds = _probe_windows_raw_input(
+        os_idle_seconds=os_idle_seconds,
+        gamepad_idle_seconds=gamepad_idle_seconds,
+        uu_virtual_active=uu_virtual_active,
+    )
+    mic_active = _probe_windows_mic_active()
     media_active, raw_media = _probe_windows_media()
 
     try:
@@ -2096,7 +3401,7 @@ def _probe_windows(
 
     return {
         "locked": locked,
-        "idle_seconds": idle_seconds,
+        "idle_seconds": os_idle_seconds,
         "display_power": display_power,
         "app_category": app_category,
         "app_name": app_name,
@@ -2106,6 +3411,12 @@ def _probe_windows(
         "media": raw_media if share_media else None,
         "power": power,
         "gaps": gaps,
+        "input_source": input_source,
+        "physical_idle_seconds": physical_idle_seconds,
+        "display_topology": display_topology,
+        "lid_state": lid_state,
+        "mic_active": mic_active,
+        "gamepad_active": gamepad_active,
     }
 
 
@@ -2235,6 +3546,10 @@ def _probe_macos(
         except Exception:
             power = None
 
+    input_source = "unknown"
+    if idle_seconds is not None:
+        input_source = "legacy_os" if idle_seconds < 180 else "none"
+
     return {
         "locked": False,
         "idle_seconds": idle_seconds,
@@ -2247,6 +3562,12 @@ def _probe_macos(
         "media": None,
         "power": power,
         "gaps": gaps,
+        "input_source": input_source,
+        "physical_idle_seconds": None,
+        "display_topology": "unknown",
+        "lid_state": "unknown",
+        "mic_active": None,
+        "gamepad_active": None,
     }
 
 
@@ -2529,6 +3850,28 @@ def _probe_linux_mpris() -> tuple[bool, dict | None]:
         return (False, None)
 
 
+def _probe_linux_lid_state(lid_dir: Path | str = "/proc/acpi/button/lid") -> str:
+    """Read Linux ACPI lid switch state from /proc/acpi/button/lid/*/state."""
+    root = Path(lid_dir)
+    try:
+        if not root.is_dir():
+            return "unknown"
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return "unknown"
+    for entry in entries:
+        state_file = entry / "state"
+        try:
+            text = state_file.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            continue
+        if "closed" in text:
+            return "closed"
+        if "open" in text:
+            return "open"
+    return "unknown"
+
+
 def _probe_linux(
     *,
     share_app_name: bool = False,
@@ -2547,6 +3890,10 @@ def _probe_linux(
 
     media_active, raw_media = _probe_linux_mpris()
     power = _probe_linux_power() if share_power else None
+    lid_state = _probe_linux_lid_state()
+    input_source = "unknown"
+    if idle_seconds is not None:
+        input_source = "legacy_os" if idle_seconds < 180 else "none"
 
     return {
         "locked": bool(locked is True),
@@ -2560,6 +3907,12 @@ def _probe_linux(
         "media": raw_media if share_media else None,
         "power": power,
         "gaps": gaps,
+        "input_source": input_source,
+        "physical_idle_seconds": None,
+        "display_topology": "unknown",
+        "lid_state": lid_state,
+        "mic_active": None,
+        "gamepad_active": None,
     }
 
 
@@ -2590,8 +3943,12 @@ def _sanitize_gaps(items) -> list[str]:
     return result
 
 
-def probe_presence(config=None, *, now=None) -> dict:
+def probe_presence(config=None, *, now=None, schema_version: int = 1) -> dict:
     """Probe zero-screenshot desktop presence with strict opt-in sharing and ordered privacy gates."""
+    if schema_version not in (1, 2, "1", "2") or isinstance(schema_version, bool):
+        raise ValueError("unsupported presence schema version")
+    target_version = 2 if int(schema_version) == 2 else 1
+
     cfg = config if isinstance(config, dict) else {}
     raw_device = cfg.get("device_id")
     device_id = raw_device.strip()[:256] if isinstance(raw_device, str) and raw_device.strip() else "local"
@@ -2648,6 +4005,12 @@ def probe_presence(config=None, *, now=None) -> dict:
             "media": None,
             "power": None,
             "gaps": ["presence probe unsupported on this platform"],
+            "input_source": "unknown",
+            "physical_idle_seconds": None,
+            "display_topology": "unknown",
+            "lid_state": "unknown",
+            "mic_active": None,
+            "gamepad_active": None,
         }
 
     locked = bool(raw.get("locked", False))
@@ -2656,6 +4019,30 @@ def probe_presence(config=None, *, now=None) -> dict:
         idle_seconds = max(0, min(MAX_IDLE_SECONDS, raw_idle))
     else:
         idle_seconds = None
+
+    raw_phys_idle = raw.get("physical_idle_seconds")
+    if type(raw_phys_idle) is int:
+        physical_idle_seconds = max(0, min(MAX_IDLE_SECONDS, raw_phys_idle))
+    else:
+        physical_idle_seconds = None
+
+    input_source = raw.get("input_source", "unknown")
+    if input_source not in ALLOWED_INPUT_SOURCES:
+        input_source = "unknown"
+
+    display_topology = raw.get("display_topology", "unknown")
+    if display_topology not in ALLOWED_DISPLAY_TOPOLOGIES:
+        display_topology = "unknown"
+
+    lid_state = raw.get("lid_state", "unknown")
+    if lid_state not in ALLOWED_LID_STATES:
+        lid_state = "unknown"
+
+    raw_mic = raw.get("mic_active")
+    mic_active = raw_mic if type(raw_mic) is bool else None
+
+    raw_gp = raw.get("gamepad_active")
+    gamepad_active = raw_gp if type(raw_gp) is bool else None
 
     display_power = raw.get("display_power", "unknown")
     if display_power not in ALLOWED_DISPLAY_POWER:
@@ -2709,6 +4096,11 @@ def probe_presence(config=None, *, now=None) -> dict:
         app_category=app_category,
         privacy_redacted=privacy_redacted,
         media_active=media_active,
+        physical_idle_seconds=physical_idle_seconds,
+        display_topology=display_topology,
+        lid_state=lid_state,
+        mic_active=mic_active,
+        gamepad_active=gamepad_active,
     )
     if state not in ALLOWED_PRESENCE_STATES:
         state = "unknown"
@@ -2776,13 +4168,14 @@ def probe_presence(config=None, *, now=None) -> dict:
         )
 
     power = _sanitize_power_info(raw.get("power")) if share_power else None
+    reported_idle = physical_idle_seconds if physical_idle_seconds is not None else idle_seconds
 
-    return {
+    payload = {
         "schema": PRESENCE_PROTOCOL,
         "device_id": device_id,
         "captured_at": captured_at,
         "state": state,
-        "idle_seconds": idle_seconds,
+        "idle_seconds": reported_idle,
         "display_power": display_power,
         "app_category": app_category,
         "app_name": app_name,
@@ -2793,19 +4186,32 @@ def probe_presence(config=None, *, now=None) -> dict:
         "power": power,
         "gaps": _sanitize_gaps(gaps),
     }
+    if target_version == 2:
+        payload["schema"] = PRESENCE_PROTOCOL_V2
+        payload["input_source"] = input_source
+        payload["physical_idle_seconds"] = physical_idle_seconds
+        payload["display_topology"] = display_topology
+        payload["lid_state"] = lid_state
+        payload["mic_active"] = mic_active
+        payload["gamepad_active"] = gamepad_active
+    return payload
 
 
-def _invoke_presence(fn, config, now):
+def _invoke_presence(fn, config, now, schema_version: int = 1):
     try:
         params = inspect.signature(fn).parameters
-        accepts_now = "now" in params or any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
+        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        accepts_now = "now" in params or has_varkw
+        accepts_schema = "schema_version" in params or has_varkw
     except (TypeError, ValueError):
         accepts_now = True
+        accepts_schema = False
+    kwargs = {}
     if accepts_now:
-        return fn(config, now=now)
-    return fn(config)
+        kwargs["now"] = now
+    if schema_version == 2 and accepts_schema:
+        kwargs["schema_version"] = 2
+    return fn(config, **kwargs)
 
 
 class Collector:
@@ -2851,11 +4257,22 @@ class Collector:
                 self.results.popitem(last=False)
             return code, body
 
-    def observe_presence(self):
+    def observe_presence(self, schema_version: int = 1):
         with self.presence_lock:
             try:
-                body = _invoke_presence(self.presence, self.config, self.now)
-                if type(body) is not dict or set(body) != PRESENCE_RESPONSE_KEYS:
+                body = _invoke_presence(
+                    self.presence, self.config, self.now, schema_version=schema_version,
+                )
+                if type(body) is not dict:
+                    raise ValueError("invalid presence response payload")
+                keys = set(body)
+                if schema_version == 2:
+                    if not (
+                        (keys == PRESENCE_V2_RESPONSE_KEYS and body.get("schema") == PRESENCE_PROTOCOL_V2)
+                        or (keys == PRESENCE_RESPONSE_KEYS and body.get("schema") == PRESENCE_PROTOCOL)
+                    ):
+                        raise ValueError("invalid presence v2 response payload")
+                elif keys != PRESENCE_RESPONSE_KEYS:
                     raise ValueError("invalid presence response payload")
                 return 200, body
             except Exception as error:
@@ -2893,7 +4310,9 @@ def make_server(config, *, capture=capture_desktop, presence=probe_presence, now
             if self.path == "/health":
                 return self.reply(200, {"status": "ready", "device_id": config["device_id"]})
             if self.path == "/presence":
-                code, result = collector.observe_presence()
+                req_schema = self.headers.get("X-Companion-Presence-Schema", "").strip()
+                schema_version = 2 if req_schema == "2" else 1
+                code, result = collector.observe_presence(schema_version=schema_version)
                 return self.reply(code, result)
             return self.reply(404, {"error": "not_found"})
 
@@ -2952,6 +4371,7 @@ def main():
     finally:
         server.server_close()
         _shutdown_windows_display_monitor()
+        _shutdown_windows_raw_input_monitor()
 
 
 if __name__ == "__main__":
