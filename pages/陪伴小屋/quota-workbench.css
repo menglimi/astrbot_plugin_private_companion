@@ -1527,7 +1527,7 @@
 .qw-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--z-modal, 50);
   display: grid;
   place-items: center;
   padding: var(--sp-4);
@@ -1545,7 +1545,7 @@
 
 .qw-modal {
   width: min(640px, 100%);
-  max-height: min(88vh, 840px);
+  max-height: min(88dvh, 840px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--t-line-firm);
@@ -2246,7 +2246,6 @@
     padding-bottom: max(var(--sp-2), env(safe-area-inset-bottom));
   }
   .qw-modal {
-    max-height: 92vh;
     max-height: 92dvh;
     border-radius: var(--r-md);
   }
@@ -2289,11 +2288,11 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .qw-conv-segment button {
-    min-height: 34px;
+    min-height: 44px;
     padding: 0 var(--sp-1);
   }
   .qw-preset-chip {
-    min-height: 32px;
+    min-height: 44px;
     display: inline-flex;
     align-items: center;
   }
@@ -2311,7 +2310,11 @@
   }
   .qw-modal-foot .qw-btn {
     flex: 1 1 auto;
-    min-height: 38px;
+    min-height: 44px;
+  }
+  .qw-modal-close {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -2344,7 +2347,7 @@
     min-height: 44px;
   }
   .qw-unit-switch button {
-    min-height: 32px;
+    min-height: 44px;
   }
 }
 

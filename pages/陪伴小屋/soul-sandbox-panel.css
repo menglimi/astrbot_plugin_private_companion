@@ -455,3 +455,9 @@
     min-width: 100%;
   }
 }
+@media (max-width: 760px), (pointer: coarse) {
+  .sandbox-btn,
+  .sandbox-field select {
+    min-height: 44px;
+  }
+}

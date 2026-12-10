@@ -321,7 +321,7 @@
   .state-config-page .state-feature-icon{width:36px;height:36px}
   .state-config-page .state-feature-head-aside{grid-column:2;order:initial;flex-wrap:wrap;min-width:0;max-width:none;width:100%;margin-left:0;justify-content:space-between}
   .state-config-page .state-feature-scope-pill{white-space:normal;overflow-wrap:anywhere;min-width:0;max-width:100%;line-height:1.4}
-  .state-config-page .state-feature-back,.state-config-page .state-feature-close{width:38px;height:38px}
+  .state-config-page .state-feature-back,.state-config-page .state-feature-close{width:44px;height:44px}
   .state-config-page .state-workspace-overview{grid-template-columns:minmax(0,1fr);gap:var(--sp-3);padding:var(--sp-3);margin-bottom:var(--sp-3)}
   .state-config-page .state-workspace-overview[data-value-kind="narrative"] .state-workspace-current{padding:var(--sp-3) var(--sp-4)}
   .state-config-page .state-workspace-overview[data-value-kind="metric"] .state-workspace-current{padding:0 0 var(--sp-2);border-right:0}
@@ -335,8 +335,9 @@
   .state-config-page .state-config-row:not(.state-config-switch)>:is(input,select){width:120px;max-width:50%}
   .state-config-page .state-config-row.state-config-tile:not(.state-config-switch)>:is(input,select){width:100%;max-width:none}
   .state-config-page .state-config-stepper{margin-left:auto}
-  .state-config-page .state-config-actions{padding:var(--sp-3) 0;gap:var(--sp-2)}
+  .state-config-page .state-config-actions{position:sticky;bottom:0;z-index:var(--z-sticky-savebar,20);padding:var(--sp-3) 0 calc(var(--sp-3) + env(safe-area-inset-bottom,0px));gap:var(--sp-2)}
   .state-config-page .state-config-actions .memory-button{min-height:44px;min-width:72px;padding:var(--sp-2) var(--sp-3)}
+  .state-config-page .state-config-stepper button{min-width:44px;min-height:44px}
   .state-config-page .state-config-draft-hint{flex-basis:100%}
   .state-config-page .state-config-link{gap:var(--sp-3);padding:var(--sp-3)}
   .state-config-page .state-config-note{padding:var(--sp-3);margin:var(--sp-3) 0}
@@ -406,8 +407,10 @@
   .state-home-settings h3{font-size:var(--fs-lead)}
   .state-home-settings .state-config-body{padding:var(--sp-4);scrollbar-gutter:auto}
   .state-home-settings .state-home-settings-body:not(:has(#state-edit-form)){padding:var(--sp-4)}
-  .state-home-settings .state-config-actions{padding:var(--sp-3) var(--sp-4);gap:var(--sp-2)}
-  .state-home-settings .state-config-actions .memory-button{min-height:42px;min-width:76px;padding:var(--sp-2) var(--sp-3)}
+  .state-home-settings .state-config-actions{padding:var(--sp-3) var(--sp-4) calc(var(--sp-3) + env(safe-area-inset-bottom,0px));gap:var(--sp-2)}
+  .state-home-settings .state-config-actions .memory-button{min-height:44px;min-width:76px;padding:var(--sp-2) var(--sp-3)}
+  .state-home-settings .state-feature-close,
+  .state-title-settings{width:44px;height:44px}
   .state-home-settings .state-config-group{padding:var(--sp-3)}
   .state-home-settings .state-home-feature{grid-template-columns:minmax(0,1fr);gap:var(--sp-3)}
   .state-home-settings .state-home-feature-copy p{max-width:none}

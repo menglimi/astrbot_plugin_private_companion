@@ -353,15 +353,15 @@
 .home-vital[data-visual="disabled"] .home-vital-glyph::after{content:"";position:absolute;width:27px;height:1px;background:currentColor;transform:rotate(-45deg)}
 .home-vital-mark{position:absolute;right:-3px;top:-3px;font-size:var(--fs-micro);font-weight:600;line-height:1.3;background:var(--t-canvas);padding:1px 2px;border-radius:var(--r-2xs)}
 .home-vital-tooltip{
-  position:absolute;z-index:60;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);
-  display:block;width:max-content;min-width:140px;max-width:220px;padding:var(--sp-2) var(--sp-3);
+  position:absolute;z-index:var(--z-popover,60);bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);
+  display:block;width:max-content;min-width:140px;max-width:min(220px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-3);
   border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);
   color:var(--t-text);text-align:left;white-space:normal;overflow-wrap:anywhere;
   opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--dur-fast),visibility var(--dur-fast);
 }
 .home-vital:first-child .home-vital-tooltip{left:0;transform:none}
 .home-vital:last-child .home-vital-tooltip{left:auto;right:0;transform:none}
-.home-vital:is(:hover,:focus) .home-vital-tooltip{opacity:1;visibility:visible}
+.home-vital:is(:hover,:focus,:focus-within,[data-tooltip-open="true"]) .home-vital-tooltip{opacity:1;visibility:visible}
 .home-vital-tooltip strong{display:block;font-size:var(--fs-tiny);line-height:1.65;font-weight:600}
 .home-vital-tooltip>span{display:block;margin-top:var(--sp-1);font-size:var(--fs-tiny);line-height:1.7;color:var(--t-text-soft)}
 .home-vital-tooltip meter{display:block;appearance:none;width:100%;height:4px;margin-top:var(--sp-2);border:0;border-radius:var(--r-pill);background:var(--t-surface-sunken)}
@@ -453,7 +453,7 @@
 .home-state-point[data-tone="warn"]>strong{color:var(--t-warn-ink)}
 .home-state-point[data-tone="risk"]>strong{color:var(--t-risk-ink)}
 .home-state-point[data-visual="unknown"]>strong{color:var(--t-text-faint);font-weight:500}
-.home-state-tooltip{position:absolute;z-index:60;bottom:calc(100% + 7px);left:50%;display:grid;gap:3px;width:max-content;min-width:116px;max-width:205px;padding:var(--sp-2) var(--sp-2);transform:translateX(-50%);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);color:var(--t-text);text-align:left;white-space:normal;overflow-wrap:anywhere;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--dur-fast),visibility var(--dur-fast)}
+.home-state-tooltip{position:absolute;z-index:var(--z-popover,60);bottom:calc(100% + 7px);left:50%;display:grid;gap:3px;width:max-content;min-width:116px;max-width:min(205px,calc(100vw - 32px));padding:var(--sp-2) var(--sp-2);transform:translateX(-50%);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised);box-shadow:var(--t-shadow-lift);color:var(--t-text);text-align:left;white-space:normal;overflow-wrap:anywhere;opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--dur-fast),visibility var(--dur-fast)}
 .home-state-point:nth-child(4n+1) .home-state-tooltip,.home-state-point:nth-child(4n+2) .home-state-tooltip{left:0;transform:none;max-width:min(205px,calc(300% + 8px))}
 .home-state-point:nth-child(4n+3) .home-state-tooltip,.home-state-point:nth-child(4n) .home-state-tooltip{left:auto;right:0;transform:none;max-width:min(205px,calc(300% + 8px))}
 .home-state-point:hover .home-state-tooltip,
@@ -474,6 +474,8 @@
 }
 @media(max-width:760px){
   .home-side-action{min-height:44px}
+  .home-state-open{width:36px;height:36px;right:var(--sp-2);top:var(--sp-2)}
+  .home-state-point{cursor:pointer}
   /* 手机上不再把今日安排套进第二个滚动容器。原来的 420px 内层滚动区
      会截住页面的连续下滑手势，用户要在一张小卡片里再滑一次才能看完；
      日程直接跟随页面滚动，内容只多出被折叠的那一小段。 */

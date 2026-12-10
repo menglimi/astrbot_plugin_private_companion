@@ -256,10 +256,13 @@
 .setup-upgrade-shell > .setup-notice { margin:0; }
 .setup-upgrade-shell > .setup-actions { margin:0; }
 @media (max-width:560px) {
-  .setup-upgrade-steps { gap:var(--sp-2); }
-  .setup-upgrade-steps li { flex-direction:column; text-align:center; font-size:var(--fs-tiny); }
+  .setup-upgrade-steps { grid-template-columns:minmax(0,1fr); gap:var(--sp-2); }
+  .setup-upgrade-steps li,
+  .setup-upgrade-steps li + li,
+  .setup-upgrade-steps li:last-child { justify-content:flex-start; flex-direction:row; text-align:left; font-size:var(--fs-tiny); }
   .setup-upgrade-facts { grid-template-columns:minmax(0,1fr); }
-  .setup-upgrade-review-actions .button { width:100%; }
+  .setup-upgrade-review-actions .button { width:100%; min-height:44px; }
+  .setup-migration-wizard button { min-height:44px; }
 }
 .setup-upgrade-card h3 { margin:var(--sp-1) 0; color:var(--ink); font-size:var(--fs-lead); line-height:1.4; }
 .setup-upgrade-card ol { margin:0; padding-left:var(--sp-5); color:var(--ink); font-size:var(--fs-tiny); line-height:1.6; }

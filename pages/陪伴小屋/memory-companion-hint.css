@@ -96,7 +96,6 @@
 
 .mc-hint-dialog {
   width: min(640px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
   max-height: calc(100dvh - 32px);
   padding: 0;
   border: 1px solid var(--t-line-firm);

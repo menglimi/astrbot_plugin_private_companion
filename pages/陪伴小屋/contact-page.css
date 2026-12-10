@@ -1565,7 +1565,16 @@
     scrollbar-width:none;
   }
   .ct-rail::-webkit-scrollbar{display:none}
-  .ct-rail button{flex:0 0 auto;padding:var(--sp-2) var(--sp-3)}
+  .ct-rail button{flex:0 0 auto;min-height:44px;padding:var(--sp-2) var(--sp-3)}
+}
+@media (max-width:640px),(pointer:coarse){
+  .ct-rail{
+    display:flex;flex-wrap:nowrap;overflow-x:auto;gap:var(--sp-1);
+    scrollbar-width:none;-webkit-overflow-scrolling:touch;
+  }
+  .ct-rail::-webkit-scrollbar{display:none}
+  .ct-rail button{flex:0 0 auto;min-height:44px;padding:var(--sp-2) var(--sp-3)}
+  .ct-btn{min-height:44px}
 }
 @container ct-src-group (max-width:660px){
   .ct-src-rows.is-paired{grid-template-columns:minmax(0,1fr)}

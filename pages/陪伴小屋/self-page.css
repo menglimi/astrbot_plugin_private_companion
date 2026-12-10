@@ -670,3 +670,35 @@ body.reduce-motion .self-page .wb-section-panel:not([hidden]){animation:none}
 :root:is([data-motion="low"],[data-motion="off"]) :is(.section-chip,.self-relationship-field :is(input,textarea,select)),
 body.reduce-motion :is(.section-chip,.self-relationship-field :is(input,textarea,select)){transition:none}
 
+/* 移动端 44px 触控热区加固（与 PR-1 顶部 sticky 偏移解耦） */
+@media (max-width:760px), (pointer:coarse){
+  .section-chip,
+  .deck-tab,
+  .self-role-switch select,
+  .profile-avatar-upload,
+  .self-relationship-picker select,
+  .self-affect-select select,
+  .self-page .wb-journal .wb-chip-opt,
+  .self-page .wb-journal .wb-date-flag,
+  .self-page .wb-journal .wb-date-text,
+  .self-page .wb-journal .wb-date input[type=date],
+  .self-page .wb-journal .wb-date-lunar :is(input,select),
+  .self-page .wb-journal .wb-tag-form input[type=text],
+  .self-page .wb-journal [data-wb-section-panel="expression_learning"] .wb-segmented-option span{
+    min-height:44px;
+  }
+  .self-relationship-refresh,
+  .self-page .wb-journal .wb-date-clear{
+    width:44px;
+    height:44px;
+    min-width:44px;
+    min-height:44px;
+  }
+  .portrait{width:76px}
+  .portrait-upload,
+  .portrait-remove{
+    min-width:44px;
+    min-height:44px;
+  }
+}
+
