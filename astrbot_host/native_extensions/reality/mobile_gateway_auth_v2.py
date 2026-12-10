@@ -72,6 +72,33 @@ def _clean_device_id(value: Any) -> str:
     return re.sub(r'[^a-zA-Z0-9._:-]+', '', raw)[:64]
 
 
+SUPPORTED_CLIENT_PLATFORMS = ('android', 'ios', 'desktop', 'web')
+_PLATFORM_DEFAULT_NAMES = {
+    'android': '陪伴终端 Android',
+    'ios': '陪伴终端 iOS',
+    'desktop': '陪伴桌面端',
+    'web': '陪伴网页端',
+}
+
+
+def _clean_client_platform(value: Any, *, default: str = 'android') -> str:
+    """Normalize client platform identifier (android/ios/desktop/web)."""
+    raw = _clean_text(value, 32).lower()
+    if raw in {'android', 'android_native', 'android-v1'}:
+        return 'android'
+    if raw in {'ios', 'ios_native', 'ios-v1', 'iphone', 'ipad', 'ipados'}:
+        return 'ios'
+    if raw in {'desktop', 'macos', 'windows', 'linux'}:
+        return 'desktop'
+    if raw in {'web', 'browser', 'pwa'}:
+        return 'web'
+    return default
+
+
+def _default_device_name_for_platform(platform: str) -> str:
+    return _PLATFORM_DEFAULT_NAMES.get(platform, '陪伴终端')
+
+
 def _is_loopback_host(host: str) -> bool:
     """Return True if *host* refers to localhost or a loopback IP address."""
     cleaned = _clean_text(host, 120).strip().strip('[]').rstrip('.').lower()
@@ -572,11 +599,13 @@ class MobileGatewayAuthV2Mixin:
         *,
         device_name: str,
         device_id: str = '',
+        platform: str = '',
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(time.time() if now is None else now)
         resolved_device_id = _clean_device_id(device_id) or f'dev_{secrets.token_hex(8)}'
-        resolved_name = _clean_text(device_name, 100) or '陪伴终端 Android'
+        resolved_platform = _clean_client_platform(platform, default='android')
+        resolved_name = _clean_text(device_name, 100) or _default_device_name_for_platform(resolved_platform)
         session_token = secrets.token_urlsafe(32)
         refresh_token = secrets.token_urlsafe(48)
         session_expires_at = ts + self._mobile_session_ttl()
@@ -586,6 +615,7 @@ class MobileGatewayAuthV2Mixin:
             'user_id': user_id,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
             'created_at': ts,
             'last_seen_at': ts,
             'expires_at': session_expires_at,
@@ -596,6 +626,7 @@ class MobileGatewayAuthV2Mixin:
             'user_id': user_id,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
             'created_at': ts,
             'last_used_at': ts,
             'expires_at': refresh_expires_at,
@@ -612,6 +643,7 @@ class MobileGatewayAuthV2Mixin:
             'refresh_expires_at': refresh_expires_at,
             'device_id': resolved_device_id,
             'device_name': resolved_name,
+            'platform': resolved_platform,
         }
 
     def _mobile_verify_v2_pairing_user(
@@ -736,7 +768,13 @@ class MobileGatewayAuthV2Mixin:
             return host_err
 
         device_id = stored_device_id or req_device_id or f'dev_{secrets.token_hex(8)}'
-        device_name = req_device_name or _clean_text(matched_entry.get('device_name'), 100) or '陪伴终端 Android'
+        req_platform = payload.get('platform') or payload.get('client_platform') or matched_entry.get('platform')
+        resolved_platform = _clean_client_platform(req_platform, default='android')
+        device_name = (
+            req_device_name
+            or _clean_text(matched_entry.get('device_name'), 100)
+            or _default_device_name_for_platform(resolved_platform)
+        )
         with self._mobile_state_lock:
             self._mobile_refresh_tokens.pop(matched_hash, None)
             self._mobile_rotated_refresh_devices[matched_hash] = device_id
@@ -755,6 +793,7 @@ class MobileGatewayAuthV2Mixin:
             user_id,
             device_name=device_name,
             device_id=device_id,
+            platform=resolved_platform,
             now=now,
         )
         self._mobile_pair_rate_limited(succeeded=True)
@@ -765,6 +804,7 @@ class MobileGatewayAuthV2Mixin:
                 'user_id': user_id,
                 'device_id': creds['device_id'],
                 'device_name': creds['device_name'],
+                'platform': creds['platform'],
                 'session_token': creds['session_token'],
                 'session_expires_at': creds['session_expires_at'],
                 'refresh_token': creds['refresh_token'],
@@ -809,9 +849,11 @@ class MobileGatewayAuthV2Mixin:
                 )
                 row = by_device.get(dev_id)
                 if row is None:
+                    sess_platform = _clean_client_platform(session.get('platform'), default='android')
                     by_device[dev_id] = {
                         'device_id': dev_id,
-                        'device_name': _clean_text(session.get('device_name'), 100) or 'Android 设备',
+                        'device_name': _clean_text(session.get('device_name'), 100) or _default_device_name_for_platform(sess_platform),
+                        'platform': sess_platform,
                         'created_at': created_at,
                         'paired_at': created_at,
                         'last_seen_at': last_seen or None,
@@ -852,9 +894,11 @@ class MobileGatewayAuthV2Mixin:
                 rt_created = _safe_num(rt.get('created_at'), now)
                 row = by_device.get(dev_id)
                 if row is None:
+                    rt_platform = _clean_client_platform(rt.get('platform'), default='android')
                     by_device[dev_id] = {
                         'device_id': dev_id,
-                        'device_name': _clean_text(rt.get('device_name'), 100) or 'Android 设备',
+                        'device_name': _clean_text(rt.get('device_name'), 100) or _default_device_name_for_platform(rt_platform),
+                        'platform': rt_platform,
                         'created_at': rt_created,
                         'paired_at': rt_created,
                         'last_seen_at': rt_used or None,
@@ -1303,10 +1347,15 @@ class MobileGatewayAuthV2Mixin:
         if host_err is not None:
             return host_err
 
+        req_platform = _clean_client_platform(
+            payload.get('platform') or payload.get('client_platform'),
+            default='android',
+        )
         creds = self._mobile_issue_device_credentials(
             configured_user,
-            device_name=_clean_text(payload.get('device_name'), 100) or '陪伴终端 Android',
+            device_name=_clean_text(payload.get('device_name'), 100) or _default_device_name_for_platform(req_platform),
             device_id=_clean_device_id(payload.get('device_id')),
+            platform=req_platform,
             now=now,
         )
         with self._mobile_state_lock:
@@ -1322,6 +1371,7 @@ class MobileGatewayAuthV2Mixin:
         result['data']['refresh_token'] = creds['refresh_token']
         result['data']['refresh_expires_at'] = creds['refresh_expires_at']
         result['data']['device_id'] = creds['device_id']
+        result['data']['platform'] = creds['platform']
         result['data']['api_version'] = MOBILE_API_VERSION_V2
         result['data']['role_name'] = _clean_text(persona_info.get('bot_name'), 24)
         logger.info(
