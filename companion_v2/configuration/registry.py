@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 import math
@@ -137,6 +138,23 @@ class FieldRegistry:
         if group_id not in self.groups:
             raise ConfigurationError("unknown_configuration_group", "configuration group is not registered")
         return self.groups[group_id]
+
+    def with_defaults(self, updates: Mapping[str, Scalar]) -> FieldRegistry:
+        """Return a fresh immutable registry with updated field defaults and fingerprint."""
+        if not updates:
+            return self
+        changed = False
+        rebuilt: list[FieldDefinition] = []
+        for field in self.fields.values():
+            if field.field_id in updates:
+                new_default = field.validate(updates[field.field_id])
+                if new_default != field.default:
+                    field = replace(field, default=new_default)
+                    changed = True
+            rebuilt.append(field)
+        if not changed:
+            return self
+        return FieldRegistry(version=self.version, fields=tuple(rebuilt))
 
 
 class LegacyProbabilityUnit(str, Enum):

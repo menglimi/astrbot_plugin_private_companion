@@ -473,13 +473,19 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     def _save_plugin_config(self, candidate: dict[str, Any]) -> None:
         previous = dict(self.config)
-        self.config.clear()
-        self.config.update(candidate)
+        # Update keys in place before removing obsolete keys so concurrent readers
+        # on the event loop never observe a clear() empty-dict window.
+        for key, value in candidate.items():
+            self.config[key] = value
+        for stale_key in [key for key in tuple(self.config.keys()) if key not in candidate]:
+            self.config.pop(stale_key, None)
         try:
             self.config.save_config()
         except Exception:
-            self.config.clear()
-            self.config.update(previous)
+            for key, value in previous.items():
+                self.config[key] = value
+            for stale_key in [key for key in tuple(self.config.keys()) if key not in previous]:
+                self.config.pop(stale_key, None)
             raise
 
     def _record_no_reply(self, event, reason_code, *, origin_key=None, channel=None, event_ref=None,
