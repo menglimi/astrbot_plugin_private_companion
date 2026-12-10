@@ -14,8 +14,13 @@ here reads storage, calls a model, or sends.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import re
+from typing import Any
 import unicodedata
+
+from companion_v2.decision.prototype_router import (
+    OFFLINE_DEBOUNCE_HOLD_ROUTES,
+    SemanticPrototypeRouter,
+)
 
 
 SEMANTIC_MODES = frozenset({"off", "onnx", "laya"})
@@ -70,14 +75,9 @@ BARE_IMAGE_WAIT_PRESETS = frozenset({"balanced", "patient"})
 
 _UNSET = object()
 
-_DEFERRAL_OR_MEDIA_CUE_RE = re.compile(
-    r"(?:"
-    r"等一下|等会儿?|稍等一下?|先别回|先别说|先别|别急|先不要回|"
-    r"我发个?图?|发个?图|发张图|发几张图?|发给你看|发你看一下?|"
-    r"截个?图|拍个?照|你看下|你看一下|马上发|等我发|等我一下|"
-    r"我找一下|我翻一下|先听我说|我?还没说完|等我补充"
-    r")"
-)
+DEBOUNCE_HOLD_PROTOTYPE_THRESHOLD: float = 0.60
+_DEFAULT_DEFERRAL_ROUTER: SemanticPrototypeRouter | None = None
+
 _TERMINAL_PUNCTUATION = ("。", "！", "？", "!", "?", "\n")
 _HARD_INCOMPLETE_SUFFIXES = (
     "...", "……", "…", "，", ",", "、", "；", ";", "：", ":", "—", "--",
@@ -85,6 +85,17 @@ _HARD_INCOMPLETE_SUFFIXES = (
 _SOFT_TRAILING_SUFFIXES = ("~", "～")
 _INCOMPLETE_SUFFIXES = _HARD_INCOMPLETE_SUFFIXES + _SOFT_TRAILING_SUFFIXES
 _SOFT_SUFFIX_COMPLETE_MIN_CHARS = 15
+
+
+def set_default_deferral_router(router: SemanticPrototypeRouter | None) -> None:
+    """Install (or clear) the embedding prototype router for deferral/media-hold detection."""
+    global _DEFAULT_DEFERRAL_ROUTER
+    _DEFAULT_DEFERRAL_ROUTER = router
+
+
+def get_default_deferral_router() -> SemanticPrototypeRouter | None:
+    """Return the active deferral/media-hold prototype router, if built."""
+    return _DEFAULT_DEFERRAL_ROUTER
 
 
 def infer_preset(min_ms: int, max_ms: int, total_ms: int, semantic_mode: str) -> str:
@@ -252,12 +263,32 @@ def content_characters(text) -> int:
     return count
 
 
-def has_deferral_or_media_cue(text) -> bool:
-    """Whether the message explicitly signals a pause or upcoming image/attachment."""
+def has_deferral_or_media_cue(
+    text,
+    *,
+    debounce_hold: bool | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
+    threshold: float = DEBOUNCE_HOLD_PROTOTYPE_THRESHOLD,
+) -> bool:
+    """Whether the message signals a pause or upcoming image/attachment (zero-wordlist Fail-Open).
+
+    Authoritative signal order:
+    1. Explicit Laya ``debounce_hold`` boolean signal when provided.
+    2. Embedding ``SemanticPrototypeRouter`` against ``OFFLINE_DEBOUNCE_HOLD_ROUTES``
+       (``<0.3 ms``, Fail-Open below ``threshold``).
+    3. Strict Fail-Open ``False`` when neither semantic signal is available.
+    """
+    if type(debounce_hold) is bool:
+        return debounce_hold
     stripped = str(text or "").strip()
-    if not stripped:
+    if not stripped and query_vector is None:
         return False
-    return bool(_DEFERRAL_OR_MEDIA_CUE_RE.search(stripped))
+    active_router = prototype_router if prototype_router is not None else _DEFAULT_DEFERRAL_ROUTER
+    if active_router is None or not active_router.is_ready or query_vector is None:
+        return False
+    match = active_router.route_vector(query_vector, threshold=threshold)
+    return bool(match.matched and match.route == "deferral_hold")
 
 
 def ends_incomplete(text) -> bool:
@@ -310,12 +341,21 @@ def classify_turn_signal(
     input_count: int = 1,
     has_attachment: bool = False,
     deferral_satisfied: bool = False,
+    debounce_hold: bool | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
 ) -> str:
     """Classify the latest burst input into a signal tier for adaptive endpointing."""
     stripped = str(text or "").strip()
-    if deferral_satisfied and not has_deferral_or_media_cue(stripped):
+    deferral_cue = has_deferral_or_media_cue(
+        stripped,
+        debounce_hold=debounce_hold,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    if deferral_satisfied and not deferral_cue:
         return "deferral_released"
-    if has_deferral_or_media_cue(stripped):
+    if deferral_cue:
         return "deferral_cue"
     if not stripped:
         return "attachment_only" if has_attachment else "short_ambiguous"
@@ -338,11 +378,14 @@ def quiet_seconds(
     deferral_satisfied: bool = False,
     settle_override_seconds: float | None = None,
     image_only_burst: bool | None = None,
+    debounce_hold: bool | None = None,
+    prototype_router: SemanticPrototypeRouter | None = None,
+    query_vector: Any = None,
 ):
     """Return the signal-tiered adaptive quiet window for the latest message in the burst.
 
     Ordinary utterances stay within ``policy.min_seconds..policy.max_seconds``;
-    explicit deferral/media-coming cues expand up to ``6.0..8.0s`` (bounded by
+    semantic deferral/media-coming holds expand up to ``6.0..8.0s`` (bounded by
     ``policy.total_seconds``) and auto-release rapidly once the attachment arrives.
     Pure image bursts use the independent image debounce wait when enabled.
     """
@@ -354,6 +397,9 @@ def quiet_seconds(
         input_count=input_count,
         has_attachment=has_attachment,
         deferral_satisfied=deferral_satisfied,
+        debounce_hold=debounce_hold,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
     )
     if signal == "attachment_only":
         pure_image = (input_count <= 1) if image_only_burst is None else bool(image_only_burst)
