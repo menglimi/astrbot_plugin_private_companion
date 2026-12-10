@@ -53,6 +53,7 @@ async def receive_reset_command(controller, event, *, target=None):
     if not callable(prepare) or controller.session is None:
         return None
     route = None
+    reset_executed = False
     try:
         route = authenticate_notice_route(controller, event, ScopeKind.PRIVATE, expected_post="message")
         if route is None:
@@ -67,7 +68,7 @@ async def receive_reset_command(controller, event, *, target=None):
         if not is_core_subject(session.runtime, context.actor.subject):
             text = "未执行：全部重置只允许安装核心管理员执行。"
         else:
-            text = _decide(command, context, session)
+            text, reset_executed = _decide(command, context, session)
     except TaskError as error:
         if route is None:
             return None
@@ -76,7 +77,7 @@ async def receive_reset_command(controller, event, *, target=None):
     if receipt.get("state") != "delivered":
         return Outcome.failed("reset_command_reply_not_sent",
                               "the reset receipt could not be delivered")
-    return Outcome.success({"handled": True, "text": text})
+    return Outcome.success({"handled": True, "text": text, "reset_executed": reset_executed})
 
 
 def _decide(command, context, session):
@@ -85,26 +86,26 @@ def _decide(command, context, session):
     management = MemoryManagement(application.memory, None)
     preview = management.preview_clear(context)
     if preview.failure is not None:
-        return f"未执行：读取记忆预览失败（{_failure_reason(preview.failure)}）。"
+        return f"未执行：读取记忆预览失败（{_failure_reason(preview.failure)}）。", False
     value = preview.unwrap()
     counts, token = value["counts"], value["revision_token"]
     code = reset_confirmation_code(window, token)
     supplied = confirmation_code(command.argument)
     if not supplied:
-        return _preview_text(counts) + f"确认请回复「陪伴 全部重置 确认 {code}」。"
+        return _preview_text(counts) + f"确认请回复「陪伴 全部重置 确认 {code}」。", False
     if supplied != code:
-        return "未执行：确认码不匹配或记忆内容已变化。请重新发送「陪伴 全部重置」获取新的确认码。"
+        return "未执行：确认码不匹配或记忆内容已变化。请重新发送「陪伴 全部重置」获取新的确认码。", False
 
     reset_id = "chat-reset-" + digest([window.key, token])
     reset = application.reset_conversation_window(window, reset_id=reset_id)
     if reset.failure is not None:
-        return f"未执行：会话窗口重置失败（{_failure_reason(reset.failure)}），记忆没有清理。"
+        return f"未执行：会话窗口重置失败（{_failure_reason(reset.failure)}），记忆没有清理。", False
     batches = len(reset.unwrap().get("batches") or ())
     cleared = management.clear(context, expected_revision_token=token,
                                operation_key="chat-reset-" + digest([window.key, token]))
     if cleared.failure is not None:
         return (f"部分完成：会话窗口已重置（取消 {batches} 个批次），"
-                f"但记忆清理未完成（{_failure_reason(cleared.failure)}）。")
+                f"但记忆清理未完成（{_failure_reason(cleared.failure)}）。"), True
     return (f"已执行：重置会话窗口（取消 {batches} 个批次），"
             f"{cleared.unwrap()['forgotten_count']} 条记忆事实标记为遗忘。"
-            "人格、模型与连接配置、日历和关系资料未改动，平台消息与日志未物理删除。")
+            "人格、模型与连接配置、日历和关系资料未改动，平台消息与日志未物理删除。"), True

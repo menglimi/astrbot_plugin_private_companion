@@ -43,6 +43,10 @@ window.CompanionReplyPage = (() => {
       laya: "复用 Laya 决策模型",
       onnx: "本地 ONNX 小模型",
     },
+    private_debounce_image_mode: {
+      timed: "限时等待（超时后送入对话）",
+      infinite: "无限图片防抖（等补文字或凑满 8 张）",
+    },
       streaming_mode: {buffered: "收齐后分段发送", incremental: "边生成边分段发送"},
       rule_mode: {words: "词列表", regex: "正则表达式", sentences: "按句子", paragraphs: "按段落"},
       part_gap_mode: {fixed: "固定", random: "随机", log: "按文本长度"},
@@ -157,12 +161,16 @@ window.CompanionReplyPage = (() => {
       group_burst_merge_seconds: "高峰合并等待时长（秒）",
       group_burst_max_messages: "高峰单次合并条数上限",
       private_debounce_enabled: "启用私聊连续输入防抖",
+      private_debounce_text_enabled: "启用文本消息防抖",
       private_debounce_preset: "防抖节奏预设",
       private_debounce_semantic_mode: "语义补话判断",
       private_debounce_semantic_enabled: "本地 ONNX 补话判断（旧开关）",
       private_debounce_min_ms: "最短静默（毫秒）",
       private_debounce_max_ms: "最长静默（毫秒）",
       private_debounce_total_ms: "单轮总上限（毫秒）",
+      private_debounce_image_enabled: "启用纯图片防抖",
+      private_debounce_image_mode: "纯图片防抖模式",
+      private_debounce_image_wait_ms: "纯图片防抖等待（毫秒）",
       group_conversation_followup_enabled: "允许非点名续接",
       group_conversation_followup_seconds: "续接有效时间（秒）",
       group_conversation_followup_max_turns: "每次唤醒最多自动续接轮数",
@@ -360,13 +368,17 @@ window.CompanionReplyPage = (() => {
       group_burst_rate_threshold: "统计窗口内达到这么多条群消息时，自动进入高峰合并模式（默认 4 条，范围 2–30）。",
       group_burst_merge_seconds: "高峰刷屏期合并连发消息的等待时长（默认 6 秒，范围 4–8）。",
       group_burst_max_messages: "高峰期单轮最多合并多少条消息，达到上限立刻放行不继续死等（默认 8 条，范围 2–16）。",
-      private_debounce_enabled: "开启后，短时间内连发的多条文字、引用回复与图片会自然收齐为一轮再回复；首字发出前追发也会自动合并，不拆成两轮答复。语音、视频、文件与命令仍立即处理。",
+      private_debounce_enabled: "开启后，短时间内连发的多条文字、引用回复与图片会自然收齐为一轮再回复；首字发出前追发也会自动合并，不拆成两轮答复。可在下方独立开关文本消息防抖与纯图片防抖；语音、视频、文件与命令仍立即处理。",
+      private_debounce_text_enabled: "控制私聊纯文本与混合消息的连发防抖（含下方节奏预设、语义补话判断与毫秒等待）。关闭后纯文本立即进入回复，不影响下方纯图片防抖；若之前已暂存了纯图片，发来文字仍会一并带入本轮对话。",
       private_debounce_preset: "新手直接选预设即可，默认推荐「平衡·推荐」：兼顾约 1.2 秒快速回应、等待期后台预热与首字前自动合并；只有选「高级自定义」时才需要手动填写下方毫秒数。",
       private_debounce_semantic_mode: "对方把一句话拆成几条连发时，于收到消息瞬间在后台并行判断是否说完，不额外拖慢完整消息。「复用 Laya 决策模型」结合近两轮对话理解「？」等短回复，无需额外部署；「本地 ONNX 小模型」独立于 Laya 运行，需在 AstrBot 插件配置「私聊语义防抖」填写模型目录并安装依赖。延长等待仍受「单轮总上限」限制（默认 10 秒）。",
       private_debounce_semantic_enabled: "旧版布尔兼容项；请优先通过「语义补话判断」选择关闭、复用 Laya 或本地 ONNX 模型。",
       private_debounce_min_ms: "完整句子的基础等待时间；与最长静默相同时使用固定等待，推荐 900–1800 毫秒。",
       private_debounce_max_ms: "极短消息、单标点或未完半句的静默上限；实际窗口还受单轮总上限约束，默认 3000 毫秒。",
       private_debounce_total_ms: "从第一条消息开始计算，达到该时间后不再等待新消息；默认 10000 毫秒，不能小于最长静默。含发图提示或语义延长也不会超过这个总上限。",
+      private_debounce_image_enabled: "仅针对私聊单独发出的普通静态图片生效（不影响群聊）。开启后收到纯图会先等待你补发文字或多图，再合并为一轮回复；表情包、贴纸与 GIF 动图始终直接放行，不会被挂起。",
+      private_debounce_image_mode: "「限时等待」按下方独立等待时长收齐后自动送入对话；「无限图片防抖」会持续暂存普通静态图，直到你补发文字、引用回复或合并转发，或累计凑满 8 张普通静态图时自动触发回复。表情包、贴纸与 GIF 动图自动直通且不影响已暂存图片；撤回已暂存图片或执行会话重置（/new、/reset、「陪伴 全部重置」）会自动清空对应暂存。",
+      private_debounce_image_wait_ms: "仅在纯图片防抖选择「限时等待」时生效，独立于上方文本防抖的毫秒设置（默认 1800 毫秒，范围 10–120000 毫秒）；等待期间补发文字会立即合并进入回复。",
       group_conversation_followup_enabled: "开启后，可由决策模型判断是否回应上一轮互动后的非点名发言；关闭后仅按独立唤醒策略参与。",
       group_conversation_followup_seconds: "距上次实际回复多久内可以续接，默认 120 秒。等待补充或选择旁听不会延长已回复链的有效时间。",
       group_conversation_followup_max_turns: "默认最多自动续接 3 轮，最初唤醒的回复不计入。按宿主发送调用正常返回的回复事件计数，分段与工具循环只算一轮；等待、旁听、失败或结果未知不消耗轮数。到限后停止自动续接及弱触发，明确 @、引用或直呼可重新开启；仅调整窗口时不影响其他群。",
@@ -454,9 +466,11 @@ window.CompanionReplyPage = (() => {
                 "group_burst_enabled", "group_burst_merge_scope",
                 "group_burst_window_seconds", "group_burst_rate_threshold",
                 "group_burst_merge_seconds", "group_burst_max_messages"]},
-      {id: "private_debounce", title: "私聊节奏 · 连续输入", help: "默认推荐「平衡·推荐」：完整消息约 1.2 秒快速回应，等待期后台预热，首字发出前追发文字、引用或图片自动合并为一轮。",
-       fields: ["private_debounce_enabled", "private_debounce_preset", "private_debounce_semantic_mode",
-                "private_debounce_min_ms", "private_debounce_max_ms", "private_debounce_total_ms"]},
+      {id: "private_debounce", title: "私聊节奏 · 连续输入", help: "默认推荐「平衡·推荐」：完整消息约 1.2 秒快速回应，等待期后台预热，首字发出前追发文字、引用或图片自动合并为一轮；文本与纯图片防抖可独立开关。",
+       fields: ["private_debounce_enabled", "private_debounce_text_enabled", "private_debounce_preset",
+                "private_debounce_semantic_mode", "private_debounce_min_ms", "private_debounce_max_ms",
+                "private_debounce_total_ms", "private_debounce_image_enabled",
+                "private_debounce_image_mode", "private_debounce_image_wait_ms"]},
       {id: "private_reply_decision", title: "私聊接话判断",
        fields: ["private_reply_decision_enabled", "private_reply_decision_min_confidence",
                 "private_reply_decision_wait_seconds", "private_reply_decision_max_silent_per_hour"]},
@@ -576,11 +590,15 @@ window.CompanionReplyPage = (() => {
       group_burst_rate_threshold: {group_debounce_enabled: true, group_debounce_preset: "custom", group_burst_enabled: true},
       group_burst_merge_seconds: {group_debounce_enabled: true, group_debounce_preset: "custom", group_burst_enabled: true},
       group_burst_max_messages: {group_debounce_enabled: true, group_debounce_preset: "custom", group_burst_enabled: true},
-      private_debounce_preset: {private_debounce_enabled: true},
-      private_debounce_semantic_mode: {private_debounce_enabled: true},
-      private_debounce_min_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
-      private_debounce_max_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
-      private_debounce_total_ms: {private_debounce_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_text_enabled: {private_debounce_enabled: true},
+      private_debounce_preset: {private_debounce_enabled: true, private_debounce_text_enabled: true},
+      private_debounce_semantic_mode: {private_debounce_enabled: true, private_debounce_text_enabled: true},
+      private_debounce_min_ms: {private_debounce_enabled: true, private_debounce_text_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_max_ms: {private_debounce_enabled: true, private_debounce_text_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_total_ms: {private_debounce_enabled: true, private_debounce_text_enabled: true, private_debounce_preset: "custom"},
+      private_debounce_image_enabled: {private_debounce_enabled: true},
+      private_debounce_image_mode: {private_debounce_enabled: true, private_debounce_image_enabled: true},
+      private_debounce_image_wait_ms: {private_debounce_enabled: true, private_debounce_image_enabled: true, private_debounce_image_mode: "timed"},
       multimodal_gate_engine: {voice_gate_engine: undefined, sticker_gate_engine: undefined, visual_gate_engine: undefined},
     },
     listFields: {
@@ -640,6 +658,10 @@ window.CompanionReplyPage = (() => {
         "群聊防抖", "高峰合并范围", "按发言人隔离", "全群背景聚合", "发言人主权",
         "group_burst_merge_scope",
       ],
+      private_debounce_text_enabled: [
+        "文本消息防抖", "文本防抖", "文字防抖", "纯文本防抖", "私聊文本防抖",
+        "private_debounce_text_enabled",
+      ],
       private_debounce_preset: [
         "防抖预设", "防抖节奏", "疾速", "平衡", "耐心", "高级自定义", "首字前合并", "后台预热",
         "连续输入防抖", "private_debounce_preset",
@@ -647,6 +669,18 @@ window.CompanionReplyPage = (() => {
       private_debounce_semantic_mode: [
         "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖",
         "private_debounce_semantic_mode",
+      ],
+      private_debounce_image_enabled: [
+        "图片防抖", "纯图片防抖", "私聊图片防抖", "发图防抖", "多图合并",
+        "private_debounce_image_enabled",
+      ],
+      private_debounce_image_mode: [
+        "无限图片防抖", "图片防抖模式", "无限等待图片", "无限挂起", "限时等待", "凑满 8 张",
+        "表情包直通", "动图直通", "private_debounce_image_mode",
+      ],
+      private_debounce_image_wait_ms: [
+        "图片防抖等待", "纯图片防抖等待", "图片等待时长", "发图等待毫秒",
+        "private_debounce_image_wait_ms",
       ],
       private_reply_decision_enabled: [
         "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
@@ -1415,6 +1449,7 @@ window.CompanionReplyPage = (() => {
     if (!draft) return "";
     const group = scope === "group";
     const privateWarning = draft.private_debounce_enabled === true
+      && draft.private_debounce_text_enabled !== false
       ? debounceOrderWarning(draft.private_debounce_min_ms, draft.private_debounce_max_ms, draft.private_debounce_total_ms, "私聊")
       : "";
     const meta = group ? groupDebouncePreviewMeta(draft)
@@ -1485,6 +1520,10 @@ window.CompanionReplyPage = (() => {
         && Object.hasOwn(draft, "private_debounce_semantic_enabled")) {
       draft.private_debounce_semantic_mode = draft.private_debounce_semantic_enabled ? "onnx" : "off";
     }
+    if (draft && !Object.hasOwn(draft, "private_debounce_text_enabled")
+        && Object.hasOwn(draft, "private_debounce_enabled")) {
+      draft.private_debounce_text_enabled = true;
+    }
     if (draft && !Object.hasOwn(draft, "private_debounce_preset")) {
       draft.private_debounce_preset = inferDebouncePreset(draft);
     }
@@ -1548,6 +1587,31 @@ window.CompanionReplyPage = (() => {
       + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
   }
 
+  /* 纯图片防抖模式的实时状态徽标：按当前选项与独立等待时长说明限时等待或无限挂起行为。 */
+  function debounceImageModeStatusMeta(mode, draft) {
+    const resolved = mode === "infinite" ? "infinite" : "timed";
+    if (resolved === "infinite") {
+      return {
+        tone: "ok",
+        iconName: "infinity",
+        text: "无限图片防抖：普通静态图持续暂存，等你补发文字、引用或合并转发，或凑满 8 张时自动送入对话；表情包、贴纸与 GIF 动图立即直通，撤回或会话重置自动清空暂存。",
+      };
+    }
+    const rawWait = Number(draft?.private_debounce_image_wait_ms);
+    const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 1800;
+    return {
+      tone: "muted",
+      iconName: "clock-3",
+      text: `限时等待：纯静态图独立等待 ${formatSecondsText(waitMs)} 秒（${waitMs} 毫秒），超时后送入对话，期间补发文字立即合并；表情包、贴纸与 GIF 动图直接放行，凑满 8 张自动触发。`,
+    };
+  }
+
+  function debounceImageModeBadgeMarkup(mode, draft) {
+    const meta = debounceImageModeStatusMeta(mode, draft);
+    return `<span class="reply-debounce-badge is-${e(meta.tone)}" data-reply-debounce-image-badge data-tone="${e(meta.tone)}" role="status" aria-live="polite">`
+      + `${icon(meta.iconName)}<span>${e(meta.text)}</span></span>`;
+  }
+
   /* 日常对话防单调节奏引擎的只读就绪徽标：按当前选项反馈 Laya JEV、任务路由或纯规则状态。 */
   function passiveCadenceStatusMeta(engine, statusPayload) {
     const resolved = ["auto_jev", "llm", "rules_only"].includes(engine) ? engine : "auto_jev";
@@ -1604,6 +1668,11 @@ window.CompanionReplyPage = (() => {
     }
     if (status?.settings) {
       const targetDraft = instance?.state?.draft || status.settings;
+      if (!Object.hasOwn(status.settings, "private_debounce_text_enabled")
+          && Object.hasOwn(status.settings, "private_debounce_enabled")) {
+        if (instance?.state?.draft) instance.state.draft.private_debounce_text_enabled = true;
+        if (instance?.state?.base) instance.state.base.private_debounce_text_enabled = true;
+      }
       const inferred = inferDebouncePreset(targetDraft);
       if (!Object.hasOwn(status.settings, "private_debounce_preset")) {
         if (instance?.state?.draft) instance.state.draft.private_debounce_preset = inferred;
@@ -2164,6 +2233,16 @@ window.CompanionReplyPage = (() => {
     }
   }
 
+  function refreshDebounceImageModeBadge() {
+    const noteSlot = root?.querySelector?.('[data-wb-field-note="private_debounce_image_mode"]')
+      || root?.querySelector?.('[data-wb-row="private_debounce_image_mode"]')?.querySelector?.("[data-wb-field-note]");
+    const draft = instance?.state?.draft || draftSettings();
+    if (noteSlot && draft) {
+      noteSlot.innerHTML = debounceImageModeBadgeMarkup(draft.private_debounce_image_mode, draft);
+      window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
+    }
+  }
+
   function applyGroupDebouncePreset(presetKey) {
     if (syncingGroupDebouncePreset) return;
     const presetCfg = GROUP_DEBOUNCE_PRESETS[presetKey];
@@ -2331,11 +2410,13 @@ window.CompanionReplyPage = (() => {
           window.lucide?.createIcons?.({nodes: presetNote.querySelectorAll?.("[data-lucide]")});
         }
       }
-      for (const timingField of DEBOUNCE_TIMING_FIELDS) {
-        const timingRow = root?.querySelector?.(`[data-wb-row="${timingField}"]`);
-        if (timingRow) {
-          timingRow.hidden = false;
-          timingRow.removeAttribute?.("hidden");
+      if (draft.private_debounce_text_enabled !== false) {
+        for (const timingField of DEBOUNCE_TIMING_FIELDS) {
+          const timingRow = root?.querySelector?.(`[data-wb-row="${timingField}"]`);
+          if (timingRow) {
+            timingRow.hidden = false;
+            timingRow.removeAttribute?.("hidden");
+          }
         }
       }
       syncDebounceWorkbenchBar();
@@ -2371,8 +2452,12 @@ window.CompanionReplyPage = (() => {
       } else if (DEBOUNCE_CHILD_FIELDS.includes(el.dataset.wbField)) {
         syncDebouncePresetFromChild(el.dataset.wbField);
         refreshDebounceOrderNote("private");
-      } else if (el.dataset.wbField === "private_debounce_enabled") {
+      } else if (el.dataset.wbField === "private_debounce_enabled"
+                 || el.dataset.wbField === "private_debounce_text_enabled") {
         refreshDebounceOrderNote("private");
+      } else if (el.dataset.wbField === "private_debounce_image_mode"
+                 || el.dataset.wbField === "private_debounce_image_wait_ms") {
+        refreshDebounceImageModeBadge();
       } else if (el.dataset.wbField === "group_debounce_enabled") {
         const draft = instance?.state?.draft;
         if (draft && draft.group_debounce_enabled === true && draft.group_debounce_preset === "off") {
@@ -2749,6 +2834,8 @@ window.CompanionReplyPage = (() => {
         private_debounce_preset: value => debouncePresetBadgeMarkup(value),
         private_debounce_semantic_mode: (value, wbState) =>
           debounceSemanticBadgeMarkup(value, wbState?.status || state.status),
+        private_debounce_image_mode: (value, wbState) =>
+          debounceImageModeBadgeMarkup(value, wbState?.draft || draftSettings()),
         passive_cadence_engine: (value, wbState) =>
           passiveCadenceBadgeMarkup(value, wbState?.status || state.status),
       },
@@ -2839,6 +2926,7 @@ window.CompanionReplyPage = (() => {
     groupDebouncePreviewMeta, groupDebouncePreviewBadgeMarkup,
     debouncePresetStatusMeta, debouncePresetBadgeMarkup,
     debounceSemanticStatusMeta, debounceSemanticBadgeMarkup,
+    debounceImageModeStatusMeta, debounceImageModeBadgeMarkup,
     passiveCadenceStatusMeta, passiveCadenceBadgeMarkup,
     get state() { return {instance, example: state.example, imageCount: state.imageCount,
       status: state.status, preview: state.preview, notice: state.notice, bad: state.bad}; }};
