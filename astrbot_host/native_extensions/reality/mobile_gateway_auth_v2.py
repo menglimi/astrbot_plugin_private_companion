@@ -1572,6 +1572,79 @@ class MobileGatewayAuthV2Mixin:
                         elif mtype == 'request_presence':
                             presence = await self._mobile_build_presence(user_id)
                             await ws.send_json({'type': 'presence_update', 'data': presence})
+                        elif mtype == 'ext_action':
+                            ns = _clean_text(parsed.get('namespace'), 64).lower()
+                            act = _clean_text(parsed.get('action'), 64)
+                            req_id = _clean_text(parsed.get('request_id'), 80)
+                            act_payload = parsed.get('data') if isinstance(parsed.get('data'), dict) else {}
+                            bus = self._mobile_extension_bus() if callable(getattr(self, '_mobile_extension_bus', None)) else None
+                            if not ns or not act or bus is None or not callable(getattr(bus, 'invoke_mobile_action', None)):
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': False,
+                                    'code': 'extension_action_not_found',
+                                    'message': '未注册该扩展动作或扩展未激活',
+                                })
+                                continue
+                            auth_ctx = self._mobile_build_extension_auth_ctx(
+                                ns,
+                                auth=auth,
+                                session_token='',
+                                headers={},
+                            ) if callable(getattr(self, '_mobile_build_extension_auth_ctx', None)) else {'authenticated': True, 'user_id': user_id, 'device_id': device_id}
+                            try:
+                                act_result = await bus.invoke_mobile_action(ns, act, act_payload, auth_ctx=auth_ctx)
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': True,
+                                    'data': act_result,
+                                })
+                            except KeyError:
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': False,
+                                    'code': 'extension_action_not_found',
+                                    'message': '未注册该扩展动作或扩展未激活',
+                                })
+                            except asyncio.TimeoutError:
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': False,
+                                    'code': 'extension_action_timeout',
+                                    'message': '扩展动作执行超时',
+                                })
+                            except ValueError as exc:
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': False,
+                                    'code': 'invalid_argument',
+                                    'message': _clean_text(str(exc), 200) or '参数无效',
+                                })
+                            except Exception:
+                                await ws.send_json({
+                                    'type': 'ext_action_result',
+                                    'request_id': req_id,
+                                    'namespace': ns,
+                                    'action': act,
+                                    'ok': False,
+                                    'code': 'extension_action_failed',
+                                    'message': '扩展动作执行失败',
+                                })
                 elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                     break
         except asyncio.CancelledError:

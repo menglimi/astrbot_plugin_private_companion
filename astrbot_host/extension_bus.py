@@ -13,7 +13,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import inspect
 import json
@@ -99,6 +99,8 @@ RESERVED_GATEWAY_PREFIXES = frozenset({
     "/ws",
     "/moment",
     "/travel",
+    "/extensions",
+    "/ext",
 })
 
 GROUP_PRIVATE_FIELD_NAMES = frozenset({
@@ -149,6 +151,7 @@ GROUP_PRIVATE_FIELD_NAMES = frozenset({
 })
 
 _NAMESPACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+_ACTION_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _ICON_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _COORD_TEXT_RE = re.compile(r"(?<!\d)-?\d{1,3}\.\d{3,}\s*[,，]\s*-?\d{1,3}\.\d{3,}(?!\d)")
 _BATTERY_TEXT_RE = re.compile(r"(?:电量|电池|battery)\s*[:：=]?\s*\d{1,3}\s*%", re.IGNORECASE)
@@ -160,6 +163,45 @@ def _clean_text(value: Any, limit: int = 240) -> str:
     if not isinstance(value, str):
         return ""
     return " ".join(value.replace("\x00", " ").split())[:limit]
+
+def _derive_namespace(provider_id: str, explicit: str | None = None) -> str:
+    candidate = str(explicit or "").strip().lower()
+    if candidate:
+        if not _NAMESPACE_RE.fullmatch(candidate):
+            raise ValueError("namespace must match ^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+        return candidate
+    head = str(provider_id or "").strip().split(".", 1)[0].lower()
+    return head if _NAMESPACE_RE.fullmatch(head) else ""
+
+
+def _normalize_mobile_manifest(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    display_name = _clean_text(raw.get("display_name"), 64)
+    if display_name:
+        out["display_name"] = display_name
+    subtitle = _clean_text(raw.get("subtitle"), 120)
+    if subtitle:
+        out["subtitle"] = subtitle
+    icon = _clean_text(raw.get("icon"), 48).lower()
+    if icon and _ICON_RE.fullmatch(icon):
+        out["icon"] = icon
+    version = _clean_text(raw.get("version"), 32)
+    if version:
+        out["version"] = version
+    for key in ("entry_path", "ws_path"):
+        val = _clean_text(raw.get(key), 120)
+        if val and val.startswith("/") and "://" not in val:
+            out[key] = val
+    caps_raw = raw.get("capabilities")
+    if isinstance(caps_raw, (list, tuple)):
+        caps = [_clean_text(item, 48) for item in caps_raw[:16]]
+        caps = [item for item in caps if item]
+        if caps:
+            out["capabilities"] = caps
+    return out
+
 
 
 def _validate_timeout(value: Any, label: str = "timeout_seconds") -> float:
@@ -1078,6 +1120,7 @@ class GatewayExtensionEntry:
     capabilities_key: str = ""
     feature_key: str = ""
     is_active: Callable[[], Any] | None = None
+    mobile_manifest: dict[str, Any] = field(default_factory=dict)
 
 
 class GatewayExtensionRegistry:
@@ -1101,6 +1144,7 @@ class GatewayExtensionRegistry:
         capabilities_key: str | None = None,
         feature_key: str | None = None,
         is_active: Callable[[], Any] | None = None,
+        mobile_manifest: Mapping[str, Any] | None = None,
     ) -> str:
         if not isinstance(namespace, str) or not _NAMESPACE_RE.fullmatch(namespace):
             raise ValueError("namespace must match ^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -1131,6 +1175,7 @@ class GatewayExtensionRegistry:
                 capabilities_key=cap_key,
                 feature_key=feat_key,
                 is_active=is_active,
+                mobile_manifest=_normalize_mobile_manifest(mobile_manifest),
             )
             return token
 
@@ -1676,6 +1721,130 @@ class MobileGameProviderEntry:
     provider: Any
     priority: int = 50
     is_active: Callable[[], Any] | None = None
+    namespace: str = ""
+
+
+@dataclass(slots=True)
+class MediaResolverProviderEntry:
+    provider_id: str
+    token: str
+    resolve_fn: Callable[..., Any]
+    can_handle_fn: Callable[[str], Any] | None
+    priority: int
+    is_active: Callable[[], Any] | None
+    timeout_seconds: float
+    namespace: str = ""
+    description: str = ""
+
+
+class MediaResolverRegistry:
+    """Thread-safe CEP v1 registry for optional external media URL resolvers."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+        self._host_active = host_active
+        self._lock = threading.RLock()
+        self._entries: dict[str, MediaResolverProviderEntry] = {}
+        self._closed = False
+
+    def register(
+        self,
+        provider_id: str,
+        *,
+        resolve: Callable[..., Any],
+        can_handle: Callable[[str], Any] | None = None,
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = 20.0,
+        namespace: str | None = None,
+        description: str = "",
+    ) -> str:
+        if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
+            raise ValueError("provider_id must be a non-blank string")
+        pid = provider_id
+        if not callable(resolve):
+            raise ValueError("resolve must be callable")
+        if can_handle is not None and not callable(can_handle):
+            raise ValueError("can_handle must be callable or None")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        prio = _validate_priority(priority)
+        timeout = max(1.0, min(60.0, float(timeout_seconds)))
+        ns = _derive_namespace(pid, namespace)
+        desc = _clean_text(description, 160)
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("media resolver registry is closed")
+            token = f"media:{pid}:{uuid4().hex}"
+            self._entries[pid] = MediaResolverProviderEntry(
+                provider_id=pid,
+                token=token,
+                resolve_fn=resolve,
+                can_handle_fn=can_handle,
+                priority=prio,
+                is_active=is_active,
+                timeout_seconds=timeout,
+                namespace=ns,
+                description=desc,
+            )
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        with self._lock:
+            if token_or_id in self._entries:
+                del self._entries[token_or_id]
+                return True
+            for pid, entry in tuple(self._entries.items()):
+                if entry.token == token_or_id:
+                    del self._entries[pid]
+                    return True
+            return False
+
+    def active_providers(self) -> list[MediaResolverProviderEntry]:
+        if self._closed or not self._entries:
+            return []
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.provider_id))
+        return [entry for entry in ordered if _check_is_active(entry.is_active)]
+
+    async def resolve_media(self, url: str, *, context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """Try registered media resolvers in priority order; returns normalized dict or None."""
+        cleaned = _clean_text(url, 2000)
+        if not cleaned:
+            return None
+        ctx_copy = dict(context) if isinstance(context, Mapping) else {}
+        for entry in self.active_providers():
+            if entry.can_handle_fn is not None:
+                try:
+                    if not bool(entry.can_handle_fn(cleaned)):
+                        continue
+                except Exception:
+                    continue
+            try:
+                if _accepts_kwarg(entry.resolve_fn, "context"):
+                    raw = entry.resolve_fn(cleaned, context=ctx_copy)
+                else:
+                    raw = entry.resolve_fn(cleaned)
+                if inspect.isawaitable(raw):
+                    raw = await asyncio.wait_for(raw, timeout=entry.timeout_seconds)
+                if isinstance(raw, Mapping) and str(raw.get("source_url") or "").strip():
+                    result = dict(raw)
+                    result.setdefault("provider_id", entry.provider_id)
+                    return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("CEP media resolver failed id=%s error=%s", entry.provider_id, type(exc).__name__)
+                continue
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
 
 
 class MobileGameProviderRegistry:
@@ -1694,6 +1863,7 @@ class MobileGameProviderRegistry:
         *,
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
+        namespace: str | None = None,
     ) -> str:
         if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
             raise ValueError("provider_id must be a non-blank string")
@@ -1704,6 +1874,7 @@ class MobileGameProviderRegistry:
         if is_active is not None and not callable(is_active):
             raise ValueError("is_active must be callable or None")
         prio = _validate_priority(priority)
+        ns = _derive_namespace(provider_id, namespace)
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("mobile game provider registry is closed")
@@ -1714,6 +1885,7 @@ class MobileGameProviderRegistry:
                 provider=provider,
                 priority=prio,
                 is_active=is_active,
+                namespace=ns,
             )
             return token
 
@@ -1730,14 +1902,142 @@ class MobileGameProviderRegistry:
                     return True
             return False
 
-    def active_providers(self) -> list[tuple[str, Any]]:
+    def active_entries(self) -> list[MobileGameProviderEntry]:
         if self._closed or not self._entries:
             return []
         with self._lock:
             if self._closed or not self._entries or not self._host_active():
                 return []
             ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.provider_id))
-        return [(entry.provider_id, entry.provider) for entry in ordered if _check_is_active(entry.is_active)]
+        return [entry for entry in ordered if _check_is_active(entry.is_active)]
+
+    def active_providers(self) -> list[tuple[str, Any]]:
+        return [(entry.provider_id, entry.provider) for entry in self.active_entries()]
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
+
+@dataclass(slots=True)
+class MobileActionEntry:
+    namespace: str
+    action: str
+    token: str
+    handler: Callable[..., Any]
+    description: str = ""
+    timeout_seconds: float = 15.0
+    is_active: Callable[[], Any] | None = None
+
+
+class MobileActionRegistry:
+    """Thread-safe CEP v1 RPC registry allowing server-less plugins to expose mobile actions."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._entries: dict[tuple[str, str], MobileActionEntry] = {}
+        self._closed = False
+
+    def register(
+        self,
+        namespace: str,
+        action: str,
+        *,
+        handler: Callable[..., Any],
+        description: str = "",
+        timeout_seconds: float = 15.0,
+        is_active: Callable[[], Any] | None = None,
+    ) -> str:
+        ns = str(namespace or "").strip().lower()
+        act = str(action or "").strip()
+        if not ns or not _NAMESPACE_RE.fullmatch(ns):
+            raise ValueError("namespace must match ^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+        if not act or not _ACTION_NAME_RE.fullmatch(act):
+            raise ValueError("action must match ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+        if not callable(handler):
+            raise ValueError("handler must be callable")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        timeout = max(1.0, min(60.0, _validate_timeout(timeout_seconds)))
+        desc = _clean_text(description, 160)
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("mobile action registry is closed")
+            token = f"act:{ns}:{act}:{uuid4().hex}"
+            self._entries[(ns, act)] = MobileActionEntry(
+                namespace=ns,
+                action=act,
+                token=token,
+                handler=handler,
+                description=desc,
+                timeout_seconds=timeout,
+                is_active=is_active,
+            )
+            return token
+
+    def unregister(self, token_or_key: str) -> bool:
+        if not isinstance(token_or_key, str) or not token_or_key:
+            return False
+        with self._lock:
+            for key, entry in tuple(self._entries.items()):
+                if entry.token == token_or_key or f"{key[0]}.{key[1]}" == token_or_key or f"{key[0]}:{key[1]}" == token_or_key:
+                    del self._entries[key]
+                    return True
+            return False
+
+    def has_actions(self) -> bool:
+        return not self._closed and bool(self._entries)
+
+    def active_actions(self, namespace: str | None = None) -> list[MobileActionEntry]:
+        if self._closed or not self._entries:
+            return []
+        ns_filter = str(namespace or "").strip().lower() if namespace is not None else None
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            ordered = sorted(self._entries.values(), key=lambda e: (e.namespace, e.action))
+        return [
+            entry
+            for entry in ordered
+            if (ns_filter is None or entry.namespace == ns_filter) and _check_is_active(entry.is_active)
+        ]
+
+    def has_namespace(self, namespace: str) -> bool:
+        ns = str(namespace or "").strip().lower()
+        return bool(ns) and any(True for _ in self.active_actions(ns))
+
+    async def invoke(
+        self,
+        namespace: str,
+        action: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        auth_ctx: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        ns = str(namespace or "").strip().lower()
+        act = str(action or "").strip()
+        if not ns or not act or self._closed or not self._entries:
+            raise KeyError(f"unknown_extension_action:{ns}.{act}")
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise KeyError(f"unknown_extension_action:{ns}.{act}")
+            entry = self._entries.get((ns, act))
+        if entry is None or not _check_is_active(entry.is_active):
+            raise KeyError(f"unknown_extension_action:{ns}.{act}")
+        body = dict(payload) if isinstance(payload, Mapping) else {}
+        ctx = dict(auth_ctx) if isinstance(auth_ctx, Mapping) else {}
+        if _accepts_kwarg(entry.handler, "auth_ctx"):
+            raw = entry.handler(body, auth_ctx=ctx)
+        else:
+            raw = entry.handler(body)
+        if inspect.isawaitable(raw):
+            raw = await asyncio.wait_for(raw, timeout=entry.timeout_seconds)
+        if isinstance(raw, Mapping):
+            return dict(raw)
+        return {"result": raw}
 
     def close(self) -> None:
         with self._lock:
@@ -1767,6 +2067,8 @@ class CompanionExtensionBus:
         self.gateway_extensions = GatewayExtensionRegistry(host_active=self.is_live)
         self.ui_cards = UIExtensionCardRegistry(host_active=self.is_live)
         self.mobile_game_providers = MobileGameProviderRegistry(host_active=self.is_live)
+        self.media_resolvers = MediaResolverRegistry(host_active=self.is_live)
+        self.mobile_actions = MobileActionRegistry(host_active=self.is_live)
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -1860,6 +2162,7 @@ class CompanionExtensionBus:
         capabilities_key: str | None = None,
         feature_key: str | None = None,
         is_active: Callable[[], Any] | None = None,
+        mobile_manifest: Mapping[str, Any] | None = None,
     ) -> str:
         return self.gateway_extensions.register(
             namespace,
@@ -1871,6 +2174,7 @@ class CompanionExtensionBus:
             capabilities_key=capabilities_key,
             feature_key=feature_key,
             is_active=is_active,
+            mobile_manifest=mobile_manifest,
         )
 
     def unregister_gateway_extension(self, token_or_namespace: str) -> bool:
@@ -1912,16 +2216,137 @@ class CompanionExtensionBus:
         *,
         priority: int = 50,
         is_active: Callable[[], Any] | None = None,
+        namespace: str | None = None,
     ) -> str:
         return self.mobile_game_providers.register(
             provider_id,
             provider,
             priority=priority,
             is_active=is_active,
+            namespace=namespace,
         )
 
     def unregister_mobile_game_provider(self, token_or_id: str) -> bool:
         return self.mobile_game_providers.unregister(token_or_id)
+
+    # External Media Resolver Provider Hook
+    def register_media_resolver(
+        self,
+        provider_id: str,
+        *,
+        resolve: Callable[..., Any],
+        can_handle: Callable[[str], Any] | None = None,
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = 20.0,
+        namespace: str | None = None,
+        description: str = "",
+    ) -> str:
+        return self.media_resolvers.register(
+            provider_id,
+            resolve=resolve,
+            can_handle=can_handle,
+            priority=priority,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+            namespace=namespace,
+            description=description,
+        )
+
+    def unregister_media_resolver(self, token_or_id: str) -> bool:
+        return self.media_resolvers.unregister(token_or_id)
+
+    async def resolve_external_media(self, url: str, *, context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        return await self.media_resolvers.resolve_media(url, context=context)
+
+
+    # External Mobile Action RPC Hook
+    def register_mobile_action(
+        self,
+        namespace: str,
+        action: str,
+        *,
+        handler: Callable[..., Any],
+        description: str = "",
+        timeout_seconds: float = 15.0,
+        is_active: Callable[[], Any] | None = None,
+    ) -> str:
+        return self.mobile_actions.register(
+            namespace,
+            action,
+            handler=handler,
+            description=description,
+            timeout_seconds=timeout_seconds,
+            is_active=is_active,
+        )
+
+    def unregister_mobile_action(self, token_or_key: str) -> bool:
+        return self.mobile_actions.unregister(token_or_key)
+
+    async def invoke_mobile_action(
+        self,
+        namespace: str,
+        action: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        auth_ctx: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self.mobile_actions.invoke(namespace, action, payload, auth_ctx=auth_ctx)
+
+    def has_active_namespace(self, namespace: str) -> bool:
+        ns = str(namespace or "").strip().lower()
+        if not ns:
+            return False
+        if any(entry.namespace.lower() == ns for entry in self.gateway_extensions.active_extensions()):
+            return True
+        if self.mobile_actions.has_namespace(ns):
+            return True
+        if any(entry.namespace.lower() == ns for entry in self.media_resolvers.active_providers()):
+            return True
+        if any(entry.namespace.lower() == ns for entry in self.mobile_game_providers.active_entries()):
+            return True
+        return False
+
+    def mobile_extension_catalog(self) -> dict[str, Any]:
+        gw_list = [
+            {
+                "namespace": entry.namespace,
+                "prefix": entry.prefix,
+                "capabilities_key": entry.capabilities_key,
+                "feature_key": entry.feature_key,
+                "has_ws": entry.ws_handler is not None,
+                "manifest": dict(entry.mobile_manifest),
+            }
+            for entry in self.gateway_extensions.active_extensions()
+        ]
+        actions_by_ns: dict[str, list[dict[str, str]]] = {}
+        for entry in self.mobile_actions.active_actions():
+            actions_by_ns.setdefault(entry.namespace, []).append(
+                {"action": entry.action, "description": entry.description}
+            )
+        media_list = [
+            {
+                "provider_id": entry.provider_id,
+                "namespace": entry.namespace,
+                "description": entry.description,
+                "priority": entry.priority,
+            }
+            for entry in self.media_resolvers.active_providers()
+        ]
+        game_list = [
+            {
+                "provider_id": entry.provider_id,
+                "namespace": entry.namespace,
+            }
+            for entry in self.mobile_game_providers.active_entries()
+        ]
+        return {
+            "cep_version": self.protocol_version,
+            "gateway_extensions": gw_list,
+            "actions": actions_by_ns,
+            "media_resolvers": media_list,
+            "game_providers": game_list,
+        }
 
     def close(self) -> None:
         self._closed = True
@@ -1930,6 +2355,8 @@ class CompanionExtensionBus:
         self.gateway_extensions.close()
         self.ui_cards.close()
         self.mobile_game_providers.close()
+        self.media_resolvers.close()
+        self.mobile_actions.close()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)

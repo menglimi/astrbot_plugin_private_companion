@@ -72,6 +72,7 @@ class ResolvedMedia:
     request_headers: dict[str, str] = field(default_factory=dict)
     subtitle_cues: list[dict[str, Any]] = field(default_factory=list)
     subtitle_language: str = ""
+    source: str = "bilibili"
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
 
