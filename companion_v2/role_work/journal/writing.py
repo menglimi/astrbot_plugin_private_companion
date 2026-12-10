@@ -41,7 +41,10 @@ DREAM_KIND = "role.journal.dream"
 DERIVE_KIND = "role.journal.derive"
 SELECT_KIND = "role.journal.select"
 WRITING_KINDS = frozenset({DIARY_KIND, DREAM_KIND, DERIVE_KIND, SELECT_KIND})
-JOURNAL_BUDGET_SECONDS = 180
+# Writing can include a reasoning pass and a larger material set. Keep the
+# supervisor budget comfortably above the provider timeout so the task-level
+# deadline remains the final guard instead of truncating normal requests.
+JOURNAL_BUDGET_SECONDS = 360
 JOURNAL_MARGIN_SECONDS = 30
 JOURNAL_PROVIDER_TIMEOUT_SECONDS = JOURNAL_BUDGET_SECONDS - JOURNAL_MARGIN_SECONDS
 

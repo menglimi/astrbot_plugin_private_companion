@@ -77,6 +77,7 @@ from .persona_catalog import available_personas, persona_choices
 
 logger = logging.getLogger(__name__)
 DRAFT_TEXT_TIMEOUT_SECONDS = 180
+ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS = 360
 LONG_STANDARDIZE_TIMEOUT_SECONDS = 240
 MAX_WORKSHOP_BODY_BYTES = 1024 * 1024
 DEFAULT_FALLBACK_MAX_TOKENS = 4096
@@ -1104,7 +1105,7 @@ class PersonaWorkshopWebAPI:
                     username=operator_username,
                     request_id=request_id,
                     operation="profile_draft",
-                    timeout_seconds=DRAFT_TEXT_TIMEOUT_SECONDS,
+                    timeout_seconds=ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
                     runner=lambda deadline: _text_chat_with_fallback(
                         provider, prompt=prompt, max_tokens=6800,
                         deadline=deadline, operation="profile_draft", provider_id=provider_id,
@@ -1113,7 +1114,7 @@ class PersonaWorkshopWebAPI:
             except asyncio.TimeoutError as error:
                 logger.warning(
                     "[CompanionV2] 角色档案草稿请求超时 provider_id=%s timeout_s=%s",
-                    provider_id or "default", DRAFT_TEXT_TIMEOUT_SECONDS,
+                    provider_id or "default", ROLE_PROFILE_DRAFT_TIMEOUT_SECONDS,
                 )
                 raise TaskError("role_profile_draft_timeout", "the profile draft request timed out") from error
             raw_text = getattr(response, "completion_text", response)
