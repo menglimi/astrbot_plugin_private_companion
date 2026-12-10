@@ -810,7 +810,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
         settings = {name: snapshot.values[GROUP + "." + name]
                     for name in ("style_prompt", "prompt_style_mode", "enable_humanized_expression",
-                                 "humanized_expression_prompt")}
+                                 "humanized_expression_prompt", "reply_length_preference",
+                                 "attention_drift_level")
+                    if (GROUP + "." + name) in snapshot.values}
         instruction = text_policy(settings).instruction
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
 
@@ -1473,6 +1475,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 application, context, perception_settings(), at)
         except Exception:
             static_contract_features = None
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     if "reply_life" in prompt_overrides and not is_group_scope:
         static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
     if "reply_time_style" in prompt_overrides:

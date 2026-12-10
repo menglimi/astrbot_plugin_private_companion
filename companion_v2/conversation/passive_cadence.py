@@ -24,6 +24,11 @@ import re
 import unicodedata
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.conversation.humanized_expression import (
+    DEFAULT_REPLY_LENGTH_PREFERENCE,
+    REPLY_LENGTH_PREFERENCES,
+    resolve_reply_length_policy,
+)
 from companion_v2.conversation.text_processing import strip_internal_expression_protocol
 from companion_v2.conversation.voice_reply import strip_voice_markup
 
@@ -94,6 +99,7 @@ class PassiveCadenceSettings:
 
     enabled: bool = True
     engine: str = DEFAULT_ENGINE
+    reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -106,6 +112,11 @@ class PassiveCadenceSettings:
                 "reply_configuration_invalid",
                 "passive cadence engine must be auto_jev, llm, or rules_only",
             )
+        if type(self.reply_length_preference) is not str or self.reply_length_preference not in REPLY_LENGTH_PREFERENCES:
+            raise ConfigurationError(
+                "reply_configuration_invalid",
+                "reply_length_preference must be concise, balanced, detailed, or custom",
+            )
 
     @classmethod
     def from_values(cls, values=None) -> "PassiveCadenceSettings":
@@ -113,6 +124,7 @@ class PassiveCadenceSettings:
         return cls(
             enabled=values.get("passive_cadence_enabled", DEFAULTS["passive_cadence_enabled"]),
             engine=values.get("passive_cadence_engine", DEFAULTS["passive_cadence_engine"]),
+            reply_length_preference=values.get("reply_length_preference", DEFAULT_REPLY_LENGTH_PREFERENCE),
         )
 
 
@@ -203,6 +215,7 @@ class CadenceSignals:
     recent_assistant_avg_chars: int
     latest_assistant_chars: int
     current_user_chars: int
+    essay_comfort_extreme_chars: int = ESSAY_COMFORT_EXTREME_CHARS
 
     @property
     def any_rule_triggered(self) -> bool:
@@ -245,7 +258,7 @@ class CadenceSignals:
             pass
         elif posture == "emotional_comfort":
             # Keep emotional comfort unhurried unless replies drifted into extreme walls of text.
-            if self.essay_drift_candidate and self.latest_assistant_chars >= ESSAY_COMFORT_EXTREME_CHARS:
+            if self.essay_drift_candidate and self.latest_assistant_chars >= self.essay_comfort_extreme_chars:
                 items.append("essay_drift")
         elif posture in ("casual_banter", "brief_ack"):
             if self.essay_drift_candidate:
@@ -262,8 +275,10 @@ def detect_passive_cadence_streaks(
     current_user_text: str = "",
     recent_user_turns=(),
     window: int = INSPECT_ASSISTANT_TURNS,
+    reply_length_preference: str = DEFAULT_REPLY_LENGTH_PREFERENCE,
 ) -> CadenceSignals:
     """Inspect the last 3-5 sent assistant turns in 0ms for monotony streaks."""
+    length_spec = resolve_reply_length_policy(reply_length_preference).spec()
     cap = max(1, min(int(window), INSPECT_ASSISTANT_TURNS))
     assistant_clean = [
         text for item in (recent_assistant_turns or ())
@@ -317,18 +332,23 @@ def detect_passive_cadence_streaks(
     service_closer_triggered = bool(latest_closer_hits) or closer_turn_count >= 2
 
     # 4. Sustained essay-length drift during short casual user turns
+    # Thresholds dynamically follow reply_length_preference (concise=90, balanced=180, detailed=360).
+    essay_min_chars = length_spec.essay_assistant_min_chars
+    essay_latest_min_chars = length_spec.essay_assistant_latest_min_chars
     lengths = [visible_char_count(reply) for reply in assistant_clean]
     latest_chars = lengths[-1]
     tail_for_avg = lengths[-3:]
     avg_chars = round(sum(tail_for_avg) / len(tail_for_avg))
     sustained_essay = False
-    if len(lengths) >= 2 and lengths[-1] >= ESSAY_ASSISTANT_MIN_CHARS and lengths[-2] >= ESSAY_ASSISTANT_MIN_CHARS:
+    if length_spec.single_turn_casual_trigger and lengths[-1] > essay_min_chars:
+        sustained_essay = True
+    elif len(lengths) >= 2 and lengths[-1] >= essay_min_chars and lengths[-2] >= essay_min_chars:
         sustained_essay = True
     elif (
         len(lengths) >= 3
-        and lengths[-1] >= ESSAY_ASSISTANT_LATEST_MIN_CHARS
-        and avg_chars >= ESSAY_ASSISTANT_MIN_CHARS
-        and sum(1 for size in lengths[-3:] if size >= ESSAY_ASSISTANT_MIN_CHARS) >= 2
+        and lengths[-1] >= essay_latest_min_chars
+        and avg_chars >= essay_min_chars
+        and sum(1 for size in lengths[-3:] if size >= essay_min_chars) >= 2
     ):
         sustained_essay = True
 
@@ -359,6 +379,7 @@ def detect_passive_cadence_streaks(
         recent_assistant_avg_chars=avg_chars,
         latest_assistant_chars=latest_chars,
         current_user_chars=current_user_chars,
+        essay_comfort_extreme_chars=length_spec.essay_comfort_extreme_chars,
     )
 
 

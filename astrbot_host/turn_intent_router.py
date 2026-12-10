@@ -685,14 +685,20 @@ async def prepare_turn_intent_bundle(
             if service is not None:
                 prepared["_laya_bundle_service"] = service
 
+    voice_lang_suffix = (
+        f" voice_lang={bundle.voice_lang}"
+        if bundle.has_head("voice_lang") and bundle.voice_lang not in (None, "auto")
+        else ""
+    )
     logger.info(
-        "[CompanionV2] Laya 单次意图路由完成 scope=%s heads=%d posture=%s media=%s tone=%s recall=%s elapsed_ms=%s",
+        "[CompanionV2] Laya 单次意图路由完成 scope=%s heads=%d posture=%s media=%s tone=%s recall=%s%s elapsed_ms=%s",
         bundle.scope_kind,
         len(bundle.evaluated_heads),
         bundle.turn_posture,
         bundle.media_request,
         bundle.turn_tone,
         bundle.memory_recall_need,
+        voice_lang_suffix,
         elapsed_ms,
     )
     return bundle

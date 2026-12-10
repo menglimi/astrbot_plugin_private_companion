@@ -14,12 +14,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Protocol
 
 from .private_debounce import Policy
 
 
-PRESET_MODES = frozenset({"off", "standard", "speaker_burst", "group_burst", "custom"})
+PRESET_MODES = frozenset({"off", "standard", "speaker_burst", "group_burst", "smart_natural", "custom"})
 BURST_MERGE_SCOPES = frozenset({"speaker", "group"})
 
 DEFAULT_MIN_MS = 800
@@ -30,6 +31,18 @@ DEFAULT_BURST_RATE_THRESHOLD = 4
 DEFAULT_BURST_MERGE_SECONDS = 6
 DEFAULT_BURST_MAX_MESSAGES = 8
 MAX_GROUP_INPUTS = 16
+
+SMART_NATURAL_QUIET_SECONDS = 2.0
+SMART_NATURAL_ACTIVE_SECONDS = 4.5
+SMART_NATURAL_SAME_SPEAKER_EXTEND_SECONDS = 2.0
+SMART_NATURAL_SPEAKER_CHANGE_EXTEND_SECONDS = 0.8
+SMART_NATURAL_BARE_IMAGE_MIN_SECONDS = 4.0
+SMART_NATURAL_TOTAL_CAP_SECONDS = 10.0
+SMART_NATURAL_MENTION_CAP_SECONDS = 1.8
+SMART_NATURAL_MIN_MS = 2000
+SMART_NATURAL_MAX_MS = 4500
+SMART_NATURAL_TOTAL_MS = 10000
+SMART_NATURAL_BURST_MERGE_SECONDS = 5
 
 PRESET_CONFIGS: dict[str, dict[str, object]] = {
     "off": {
@@ -78,6 +91,18 @@ PRESET_CONFIGS: dict[str, dict[str, object]] = {
         "group_burst_window_seconds": DEFAULT_BURST_WINDOW_SECONDS,
         "group_burst_rate_threshold": DEFAULT_BURST_RATE_THRESHOLD,
         "group_burst_merge_seconds": DEFAULT_BURST_MERGE_SECONDS,
+        "group_burst_max_messages": DEFAULT_BURST_MAX_MESSAGES,
+    },
+    "smart_natural": {
+        "group_debounce_enabled": True,
+        "group_debounce_min_ms": SMART_NATURAL_MIN_MS,
+        "group_debounce_max_ms": SMART_NATURAL_MAX_MS,
+        "group_debounce_total_ms": SMART_NATURAL_TOTAL_MS,
+        "group_burst_enabled": True,
+        "group_burst_merge_scope": "group",
+        "group_burst_window_seconds": DEFAULT_BURST_WINDOW_SECONDS,
+        "group_burst_rate_threshold": DEFAULT_BURST_RATE_THRESHOLD,
+        "group_burst_merge_seconds": SMART_NATURAL_BURST_MERGE_SECONDS,
         "group_burst_max_messages": DEFAULT_BURST_MAX_MESSAGES,
     },
 }
@@ -134,6 +159,17 @@ def infer_preset(
             return "standard"
         return "custom"
     if (
+        min_ms == SMART_NATURAL_MIN_MS
+        and max_ms == SMART_NATURAL_MAX_MS
+        and total_ms == SMART_NATURAL_TOTAL_MS
+        and burst_merge_scope == "group"
+        and burst_window_seconds == DEFAULT_BURST_WINDOW_SECONDS
+        and burst_rate_threshold == DEFAULT_BURST_RATE_THRESHOLD
+        and burst_merge_seconds == SMART_NATURAL_BURST_MERGE_SECONDS
+        and burst_max_messages == DEFAULT_BURST_MAX_MESSAGES
+    ):
+        return "smart_natural"
+    if (
         min_ms == DEFAULT_MIN_MS
         and max_ms == DEFAULT_MAX_MS
         and total_ms == DEFAULT_TOTAL_MS
@@ -147,6 +183,151 @@ def infer_preset(
         if burst_merge_scope == "group":
             return "group_burst"
     return "custom"
+
+
+@dataclass(frozen=True)
+class GroupDebounceTurnContext:
+    """Pure structural signals describing one group debounce arrival."""
+
+    is_active_group: bool = False
+    is_followup: bool = False
+    is_same_speaker_followup: bool = False
+    is_speaker_change_followup: bool = False
+    is_bare_image_without_text: bool = False
+    is_pure_sticker: bool = False
+    is_mentioned: bool = False
+    elapsed_seconds: float = 0.0
+    current_remaining_seconds: float = 0.0
+
+
+@dataclass(frozen=True)
+class GroupDebounceWaitPlan:
+    """Resolved wait budget for one group debounce arrival."""
+
+    wait_seconds: float
+    extend_batch: bool
+    cap_seconds: float
+    reason: str
+
+
+class GroupDebounceTimingPolicy(Protocol):
+    """Boundary policy computing per-arrival debounce wait and extension rules."""
+
+    def plan_wait(
+        self,
+        settings: "GroupDebounceSettings",
+        turn: GroupDebounceTurnContext,
+    ) -> GroupDebounceWaitPlan: ...
+
+
+class StandardGroupDebounceTimingPolicy:
+    """Classic fixed/burst group debounce timing."""
+
+    def plan_wait(
+        self,
+        settings: "GroupDebounceSettings",
+        turn: GroupDebounceTurnContext,
+    ) -> GroupDebounceWaitPlan:
+        if not settings.active:
+            return GroupDebounceWaitPlan(0.0, False, 0.0, "disabled")
+        cap = settings.total_seconds
+        base = settings.max_seconds if turn.is_active_group else settings.min_seconds
+        remaining_cap = max(0.0, cap - max(0.0, float(turn.elapsed_seconds)))
+        return GroupDebounceWaitPlan(
+            wait_seconds=min(base, remaining_cap),
+            extend_batch=True,
+            cap_seconds=cap,
+            reason="standard",
+        )
+
+
+class SmartNaturalGroupDebounceTimingPolicy:
+    """Clean-room situational natural group debounce timing.
+
+    - Quiet group initial wait: 2.0s; active group initial wait: 4.5s
+    - Same-speaker continuation: +2.0s; speaker switch: +0.8s
+    - Bare image without text: >= 4.0s to capture trailing caption
+    - Pure sticker/emoji follow-up: does not extend the open batch
+    - Whole-batch hard cap: 10.0s
+    - Explicit @mention: fast 1.8s response cap
+    """
+
+    def plan_wait(
+        self,
+        settings: "GroupDebounceSettings",
+        turn: GroupDebounceTurnContext,
+    ) -> GroupDebounceWaitPlan:
+        if not settings.active:
+            return GroupDebounceWaitPlan(0.0, False, 0.0, "disabled")
+        elapsed = max(0.0, float(turn.elapsed_seconds))
+        cap = min(SMART_NATURAL_TOTAL_CAP_SECONDS, settings.total_seconds)
+        remaining_cap = max(0.0, cap - elapsed)
+        if turn.is_mentioned:
+            mention_wait = min(SMART_NATURAL_MENTION_CAP_SECONDS, remaining_cap)
+            return GroupDebounceWaitPlan(
+                wait_seconds=mention_wait,
+                extend_batch=True,
+                cap_seconds=SMART_NATURAL_MENTION_CAP_SECONDS,
+                reason="mentioned_fast",
+            )
+        if turn.is_pure_sticker and turn.is_followup:
+            return GroupDebounceWaitPlan(
+                wait_seconds=max(0.0, min(float(turn.current_remaining_seconds), remaining_cap)),
+                extend_batch=False,
+                cap_seconds=cap,
+                reason="pure_sticker_no_extend",
+            )
+        if turn.is_bare_image_without_text:
+            wait = min(max(SMART_NATURAL_BARE_IMAGE_MIN_SECONDS, settings.min_seconds), remaining_cap)
+            return GroupDebounceWaitPlan(
+                wait_seconds=wait,
+                extend_batch=True,
+                cap_seconds=cap,
+                reason="bare_image_wait_caption",
+            )
+        if turn.is_followup:
+            if turn.is_same_speaker_followup:
+                base = SMART_NATURAL_SAME_SPEAKER_EXTEND_SECONDS
+                reason = "same_speaker_extend"
+            elif turn.is_speaker_change_followup:
+                base = SMART_NATURAL_SPEAKER_CHANGE_EXTEND_SECONDS
+                reason = "speaker_change_extend"
+            else:
+                base = SMART_NATURAL_QUIET_SECONDS
+                reason = "followup_default"
+            return GroupDebounceWaitPlan(
+                wait_seconds=min(base, remaining_cap),
+                extend_batch=True,
+                cap_seconds=cap,
+                reason=reason,
+            )
+        base = SMART_NATURAL_ACTIVE_SECONDS if turn.is_active_group else SMART_NATURAL_QUIET_SECONDS
+        reason = "active_group_open" if turn.is_active_group else "quiet_group_open"
+        return GroupDebounceWaitPlan(
+            wait_seconds=min(base, remaining_cap),
+            extend_batch=True,
+            cap_seconds=cap,
+            reason=reason,
+        )
+
+
+_STANDARD_TIMING = StandardGroupDebounceTimingPolicy()
+_SMART_NATURAL_TIMING = SmartNaturalGroupDebounceTimingPolicy()
+
+GROUP_DEBOUNCE_TIMING_REGISTRY: MappingProxyType[str, GroupDebounceTimingPolicy] = MappingProxyType({
+    "off": _STANDARD_TIMING,
+    "standard": _STANDARD_TIMING,
+    "speaker_burst": _STANDARD_TIMING,
+    "group_burst": _STANDARD_TIMING,
+    "custom": _STANDARD_TIMING,
+    "smart_natural": _SMART_NATURAL_TIMING,
+})
+
+
+def resolve_group_debounce_timing_policy(preset: str | None) -> GroupDebounceTimingPolicy:
+    """Resolve the group debounce timing strategy from ``GROUP_DEBOUNCE_TIMING_REGISTRY``."""
+    key = str(preset or "standard").strip().lower()
+    return GROUP_DEBOUNCE_TIMING_REGISTRY.get(key, _STANDARD_TIMING)
 
 
 @dataclass(frozen=True)

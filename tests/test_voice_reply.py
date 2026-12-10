@@ -788,3 +788,63 @@ class VoiceCooldownTests(unittest.TestCase):
         self.assertNotIn("cooldown_key", following)
         self.delivery.release(following, "next-part")
         self.assertIsNone(self.delivery.claim(self.envelope("next-reply")))
+
+
+class ModelTagVoiceLanguageOwnershipTests(unittest.TestCase):
+    def test_detected_speech_language_strips_bracketed_performance_cues_before_script_check(self):
+        # Japanese drama-3 performance tags wrapping Chinese dialogue MUST detect as "zh", not "ja".
+        self.assertEqual(detected_speech_language("[落ち着いた声で]早啊，才刚醒没多久呢"), "zh")
+        self.assertEqual(
+            detected_speech_language("[落ち着いた声で][気だるげに]怎么了，半天也没见你说话"),
+            "zh",
+        )
+        self.assertEqual(detected_speech_language("[落ち着いた声で]おはよう、よく眠れた？"), "ja")
+        self.assertEqual(detected_speech_language("[落ち着いた声で]Good morning."), "en")
+        self.assertEqual(detected_speech_language("[softly]<whisper>Hello there.</whisper>"), "en")
+
+    def test_model_tag_keeps_configured_language_against_laya_voice_lang_misfire(self):
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle, compose_turn_intent_questions
+
+        policy = VoiceReplyPolicy(
+            trigger_mode="always",
+            generation_mode="model_tag",
+            language="ja",
+            foreign_text_mode="translation",
+        )
+        misfire_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("turn_posture", "media_request", "voice_lang"),
+            media_request="none",
+            voice_lang="zh",
+        )
+        for text in ("从音源库放一首你的钢琴", "怎么说中文了？？？", "随便放一首周杰伦的歌"):
+            with self.subTest(text=text):
+                resolved = voice_policy_for_turn(policy, text, turn_intent_bundle=misfire_bundle)
+                self.assertEqual(resolved.language, "ja")
+        # Static instruction tells main LLM to stay on default for song/complaint turns and use lang="zh" only on explicit request
+        self.assertIn('lang="zh"', policy.instruction)
+        self.assertIn("点歌", policy.instruction)
+        self.assertIn("维持默认朗读语种（日语）", policy.instruction)
+        # _VOICE_LANG_QUESTION also scopes to current utterance and maps song/complaint to auto
+        qs = compose_turn_intent_questions(active_capabilities=("voice",))
+        vl_q = qs["voice_lang"]
+        self.assertIn("仅依据当前消息", vl_q["instructions"])
+        self.assertIn("auto", vl_q["instructions"])
+
+    def test_model_tag_explicit_lang_attribute_routes_provider_precisely(self):
+        policy = VoiceReplyPolicy(
+            trigger_mode="always",
+            generation_mode="model_tag",
+            language="ja",
+            foreign_text_mode="translation",
+            ja_provider_id="tts-ja",
+            zh_provider_id="tts-zh",
+            en_provider_id="tts-en",
+        )
+        visible, spans = separate_spoken('<pc_tts lang="zh">[落ち着いた声で]好呀，这次用中文跟你说。</pc_tts>', policy)
+        self.assertEqual(visible, "好呀，这次用中文跟你说。")
+        self.assertEqual(len(spans), 1)
+        speech = spans[0][1]
+        self.assertEqual(getattr(speech, "lang", ""), "zh")
+        self.assertEqual(detected_speech_language(speech), "zh")
+        self.assertEqual(policy.provider_for_language("private", language=detected_speech_language(speech)), "tts-zh")

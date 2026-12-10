@@ -21,7 +21,8 @@ from .group_debounce_settings import (
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
 from .multimodal_gate import MEDIA_GATE_FIELDS, MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
-from .outbound_plan import component_order
+from .group_high_intensity import DEFAULT_GROUP_AIR_GUARD_MODE, GROUP_AIR_GUARD_MODES
+from .outbound_plan import DEFAULT_REPLY_QUOTE_POLICY, REPLY_QUOTE_POLICIES, component_order
 from .passive_cadence import DEFAULTS as PASSIVE_CADENCE_DEFAULTS
 from .passive_cadence import PassiveCadenceSettings
 from .private_closing import DEFAULTS as PRIVATE_CLOSING_DEFAULTS
@@ -39,7 +40,7 @@ from .private_debounce import infer_preset as infer_private_debounce_preset
 from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
 from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
 from .private_reply_decision import Settings as PrivateReplyDecisionSettings
-from .text_processing import FALLBACK_COPY_FIELDS, TEXT_DEFAULTS, text_policy
+from .text_processing import FALLBACK_COPY_FIELDS, OPTIONAL_TEXT_FIELDS, TEXT_DEFAULTS, text_policy
 from .voice_reply import VoiceReplyPolicy
 from .media.understanding import (
     DEFAULTS as UNDERSTANDING_DEFAULTS,
@@ -60,7 +61,9 @@ VOICE_FIELDS = tuple(key for key in asdict(VoiceReplyPolicy())
                                     "private_cooldown_seconds", "group_cooldown_seconds"))
 GROUP_AIR_DEFAULTS = {"group_air_guard_enabled": True, "group_air_guard_window_seconds": 60,
                       "group_air_guard_max_bot_replies": 3, "group_air_guard_cooldown_seconds": 150,
-                      "group_air_guard_polite_loop_limit": 2, "group_high_intensity_enabled": False}
+                      "group_air_guard_polite_loop_limit": 2, "group_high_intensity_enabled": False,
+                      "group_air_guard_mode": DEFAULT_GROUP_AIR_GUARD_MODE}
+GROUP_AIR_OPTIONAL_FIELDS = frozenset(("group_air_guard_mode",))
 GROUP_AIR_LIMITS = {"group_air_guard_window_seconds": (30, 1800),
                     "group_air_guard_max_bot_replies": (1, 20),
                     "group_air_guard_cooldown_seconds": (0, 1800),
@@ -163,7 +166,8 @@ SILENCE_DEFAULTS = {"recall_silence_enabled": True}
 # switches are off by default for the same reason V1's master switch was off.
 OUTBOUND_DEFAULTS = {"component_order": "[]", "reply_quote_enabled": False,
                      "reply_quote_group_enabled": True, "reply_quote_first_part_only": True,
-                     "reply_quote_skip_chars": 0, "reply_mention_speaker_enabled": False}
+                     "reply_quote_skip_chars": 0, "reply_quote_policy": DEFAULT_REPLY_QUOTE_POLICY,
+                     "reply_mention_speaker_enabled": False}
 OUTBOUND_LIMITS = {"reply_quote_skip_chars": (0, 120)}
 OUTBOUND_BOOLEAN_FIELDS = ("reply_quote_enabled", "reply_quote_group_enabled",
                            "reply_quote_first_part_only", "reply_mention_speaker_enabled")
@@ -259,6 +263,8 @@ def outbound_settings(values):
     for key, (minimum, maximum) in OUTBOUND_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid", "invalid outbound quote setting")
+    if type(settings["reply_quote_policy"]) is not str or settings["reply_quote_policy"] not in REPLY_QUOTE_POLICIES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid reply quote policy")
     try:
         component_order(settings)
     except ValueError as error:
@@ -290,6 +296,8 @@ def group_air_settings(values):
     if (type(settings["group_air_guard_enabled"]) is not bool
             or type(settings["group_high_intensity_enabled"]) is not bool):
         raise ConfigurationError("reply_configuration_invalid", "group air guard enabled must be boolean")
+    if type(settings["group_air_guard_mode"]) is not str or settings["group_air_guard_mode"] not in GROUP_AIR_GUARD_MODES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group air guard mode")
     for key, (minimum, maximum) in GROUP_AIR_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid", "invalid group air guard setting")
@@ -448,6 +456,7 @@ def validate(values):
     legacy_required = expected - {"split_words", "match_width_variants", "rule_regex", "streaming_mode"}
     voice = set(voice_settings())
     air = set(GROUP_AIR_DEFAULTS)
+    air_core = air - GROUP_AIR_OPTIONAL_FIELDS
     continuation = set(GROUP_CONTINUATION_DEFAULTS)
     group_debounce = set(GROUP_DEBOUNCE_DEFAULTS)
     private_closing = set(PRIVATE_CLOSING_DEFAULTS)
@@ -468,7 +477,7 @@ def validate(values):
     outbound = set(OUTBOUND_DEFAULTS)
     forward = set(FORWARD_DEFAULTS)
     presentation = set(TEXT_DEFAULTS)
-    presentation_core = presentation - FALLBACK_COPY_FIELDS
+    presentation_core = presentation - FALLBACK_COPY_FIELDS - OPTIONAL_TEXT_FIELDS
     captions = set(CONTEXT_IMAGE_DEFAULTS)
     image_narration = set(IMAGE_NARRATION_DEFAULTS)
     understanding = set(UNDERSTANDING_DEFAULTS)
@@ -488,7 +497,7 @@ def validate(values):
             - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
             or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
             or any(optional & block and not block <= optional for block in
-                   (air, continuation, private_closing, private_debounce_timing, presentation_core))
+                   (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
             or optional & spacing not in (set(), spacing)
             or optional & forward not in (set(), forward)
             or wakeup_fields not in (set(), GROUP_WAKEUP_LEGACY_FIELDS, GROUP_WAKEUP_PREVIOUS_FIELDS,
