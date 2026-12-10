@@ -7,7 +7,6 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.planning_config import (
-    SCHEDULE_MODE_ORCHESTRATED,
     configured_annual_calendars,
     configured_weekly_schedule,
     planning_values,
@@ -484,7 +483,7 @@ class RoleLifeRuntime:
     def _weekly_alarm_starts(self, context, start, end):
         """Project configured classes and shifts before daily planning runs."""
         settings = planning_values(self.app.role_state.settings(context)[0])
-        if not settings["calendar_enabled"] or settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
+        if not settings["calendar_enabled"]:
             return
         weekly = configured_weekly_schedule(settings["planning_weekly_schedule"])
         if weekly is None:

@@ -6,19 +6,18 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.messages import event_from_document
 from companion_v2.conversation.date_context import FIXED_HOLIDAYS, project_local_date
-from companion_v2.execution.models import TaskError, digest, encode, require, stamp
+from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
-from .calendar import event_data
-from .models import Schedule
 from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
                               configured_annual_calendars, configured_weather_location,
                               configured_weather_max_age, configured_weekly_schedule,
                               planning_values, resolve_planning_timezone)
 from .weather_material import planning_weather_material
+from .weekly_sync import human_touched_weekly_slot_keys, weekly_item_event, weekly_slot_key
 
 
 MATERIAL_CHARS = 16384
@@ -708,33 +707,25 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 holiday_enabled=perception["holiday_enabled"],
                 holiday_country=perception["holiday_country"],
             )
+            human_touched = human_touched_weekly_slot_keys(
+                app, context, local_day=daily_at.date(), zone=zone, effective_tz=effective_tz,
+            )
             fixed_summary_items = []
             for item in resolved_day.items:
-                start_dt = datetime.combine(daily_at.date(), item.start, zone)
-                end_dt = start_dt + timedelta(minutes=item.minutes)
+                start_dt, end_dt, event = weekly_item_event(item, daily_at.date(), zone, effective_tz)
                 if end_dt <= at or start_dt >= end:
                     continue
                 fixed_weekly_windows.append((start_dt, end_dt))
-                detail = (
-                    f"地点：{item.location}；{item.detail}"
-                    if item.location and item.detail
-                    else f"地点：{item.location}" if item.location else item.detail
-                )
-                event = event_data({
-                    "kind": "role_plan",
-                    "title": item.title,
-                    "detail": detail,
-                    "schedule": json.loads(encode(Schedule(start_dt, effective_tz))),
-                    "duration_minutes": item.minutes,
-                    "presence": item.presence,
-                })
+                slot_key = weekly_slot_key(effective_tz, daily_at.date(), item.start, item.minutes, item.title)
                 signature = (event["title"], event["schedule"]["anchor"], event["duration_minutes"])
-                if at <= start_dt and end_dt <= end and signature not in existing:
+                if end_dt <= end and signature not in existing and slot_key not in human_touched:
                     fixed_weekly_items.append((event, {
                         "mode": mode,
                         "slot": slot,
                         "source": "weekly_schedule",
                         "fixed": True,
+                        "local_date": daily_at.date().isoformat(),
+                        "weekly_slot_key": slot_key,
                         "interruptibility": item.interruptibility,
                     }))
                 fixed_summary_items.append({
