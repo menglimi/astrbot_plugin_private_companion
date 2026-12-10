@@ -14,15 +14,21 @@ from companion_v2.conversation.multimodal_gate import (
     evaluate_sticker_turn_gate,
     resolve_gate_engine,
 )
+from companion_v2.conversation.trailing_meta import extract_trailing_meta
+from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
-from companion_v2.conversation.voice_reply import VoiceReplyPolicy, separate_spoken
 from companion_v2.expression.reactions import MAX_REVIEW_ATTEMPTS
 from companion_v2.expression.reply_intent import (
     INSTRUCTION, TURN_INSTRUCTION, authored_reply_decision, extract_reply_intent,
     extract_reply_reaction_meta, reply_context_intent,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .qq_pre_reply_reaction import (
+    DEFERRED_BUBBLE_REACT_EXTRA,
+    STATE_EXTRA as QQ_PRE_REPLY_STATE_EXTRA,
+    apply_pc_meta_bubble_reaction,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -223,6 +229,112 @@ def _trailing_meta_reaction(core):
     return reaction if isinstance(reaction, dict) else None
 
 
+def _trailing_meta_bubble_react(core):
+    meta = core.get("_trailing_meta") if isinstance(core, dict) else None
+    if meta is None:
+        prepared = core.get("prepared") if isinstance(core, dict) else None
+        meta = prepared.get("trailing_meta") if isinstance(prepared, dict) else None
+    if meta is None:
+        return None
+    bubble = getattr(meta, "bubble_react", None) if not isinstance(meta, dict) else meta.get("bubble_react")
+    return bubble if isinstance(bubble, dict) else None
+
+
+def _resolve_semantic_embed_fn(core):
+    """Build a lightweight async embed_fn from the active SemanticService gateway when available."""
+    reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
+    semantic = reaction.get("semantic") if isinstance(reaction, dict) else None
+    if semantic is None:
+        prepared = core.get("prepared") if isinstance(core, dict) else None
+        semantic = prepared.get("semantic") if isinstance(prepared, dict) else None
+    if semantic is None:
+        return None, ""
+    gateway = getattr(semantic, "gateway", None)
+    store = getattr(semantic, "store", None)
+    embed_call = getattr(gateway, "embed", None)
+    if not callable(embed_call) or store is None:
+        return None, ""
+    try:
+        cfg = store.settings()
+        if not cfg.get("enabled", True):
+            return None, ""
+        provider_id = str(cfg.get("embedding_provider") or "")
+        owner = "qq-bubble-react"
+        model_id = ""
+        port = getattr(gateway, "port", None)
+        if port is not None and callable(getattr(port, "binding", None)):
+            try:
+                model_id = str(port.binding(provider_id, "embedding") or "")
+            except Exception:
+                model_id = provider_id
+    except Exception:
+        return None, ""
+
+    async def _embed(texts):
+        _binding, vectors = await embed_call(owner, list(texts), provider_id)
+        return vectors
+
+    return _embed, model_id
+
+
+async def dispatch_core_bubble_reaction(
+    event,
+    *,
+    config=None,
+    embed_fn=None,
+    prototype_router=None,
+    query_vector=None,
+    model_id="",
+    threshold=0.60,
+    min_margin=0.02,
+):
+    """Route captured ``<pc_meta>.bubble_react`` via Embedding prototypes to OneBot ``emotional_keep``."""
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    if not isinstance(core, dict):
+        return {"applied": False, "reason": "no_core_context"}
+    existing_task = core.get("_bubble_react_task")
+    if existing_task is not None and embed_fn is None and prototype_router is None and query_vector is None:
+        try:
+            return await existing_task
+        except Exception:
+            return {"applied": False, "reason": "bubble_react_task_failed"}
+    bubble_react = core.get("_bubble_react")
+    if not isinstance(bubble_react, dict):
+        bubble_react = _trailing_meta_bubble_react(core)
+    if not isinstance(bubble_react, dict):
+        return {"applied": False, "reason": "no_bubble_react"}
+    prepared = core.get("prepared") if isinstance(core.get("prepared"), dict) else {}
+    user_text = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
+    bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    active_embed = embed_fn
+    active_model = model_id
+    if active_embed is None and (prototype_router is None or query_vector is None):
+        active_embed, inferred_model = _resolve_semantic_embed_fn(core)
+        if not active_model:
+            active_model = inferred_model
+    result = await apply_pc_meta_bubble_reaction(
+        event,
+        bubble_react,
+        config=config,
+        core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
+        turn_intent_bundle=bundle,
+        user_text=user_text,
+        embed_fn=active_embed,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+        model_id=active_model,
+        threshold=threshold,
+        min_margin=min_margin,
+    )
+    core["_bubble_react_result"] = result
+    return result
+
+
+def _observe_bubble_react_completion(task):
+    if not task.cancelled():
+        task.exception()
+
+
 def _capture_reply_intent(core, text):
     reaction = core.get("_reaction_reply")
     if not isinstance(reaction, dict) or not reaction.get("enabled") or reaction.get("attempted"):
@@ -261,6 +373,7 @@ def observe_core_reaction_response(event, response):
             or getattr(response, "role", None) != "assistant"):
         return
     source = getattr(response, "completion_text", "") or ""
+    _, direct_meta = extract_trailing_meta(source)
     cleaned, intent, appropriate, decided = extract_reply_reaction_meta(source)
     # Strip before any side effect: capture/logging used to abort on a missing
     # reason and leave the protocol in text AstrBot was about to send.
@@ -269,6 +382,36 @@ def observe_core_reaction_response(event, response):
         for part in getattr(getattr(response, "result_chain", None), "chain", ()):
             if isinstance(part, Plain):
                 part.text = extract_reply_intent(part.text)[0]
+    bubble_react = direct_meta.bubble_react if direct_meta.bubble_react is not None else _trailing_meta_bubble_react(core)
+    if (
+        isinstance(bubble_react, dict)
+        and not getattr(response, "tools_call_name", ())
+    ):
+        core["_bubble_react"] = dict(bubble_react)
+        has_qq_context = (
+            event.get_extra(DEFERRED_BUBBLE_REACT_EXTRA) is not None
+            or event.get_extra(QQ_PRE_REPLY_STATE_EXTRA) is not None
+        )
+        if (
+            has_qq_context
+            and bubble_react.get("appropriate") is not False
+            and bubble_react.get("intent")
+            and core.get("_bubble_react_task") is None
+        ):
+            embed_fn, inferred_model = _resolve_semantic_embed_fn(core)
+            if embed_fn is not None:
+                try:
+                    loop = asyncio.get_running_loop()
+                    task = loop.create_task(
+                        dispatch_core_bubble_reaction(
+                            event, embed_fn=embed_fn, model_id=inferred_model,
+                        ),
+                        name="companion:pc-meta-bubble-react",
+                    )
+                    core["_bubble_react_task"] = task
+                    task.add_done_callback(_observe_bubble_react_completion)
+                except RuntimeError:
+                    pass
     reaction = core.get("_reaction_reply")
     try:
         if (intent and appropriate is not False and isinstance(reaction, dict) and reaction.get("enabled")

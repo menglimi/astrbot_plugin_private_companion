@@ -2,14 +2,22 @@
 
 import asyncio
 import base64
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
 import inspect
 import json
 import logging
+import math
+import random
 import threading
 import time
 import uuid
+
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover - stdlib fallback when numpy is absent
+    _np = None
 
 from companion_v2.conversation.foreground import PromptMaterial
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, PromptImage, fits_budget
@@ -54,7 +62,346 @@ LOW_LATENCY_CACHE_LIMIT = 64
 MAX_REVIEW_ATTEMPTS = 3
 VISION_REVIEW_MAX_TOKENS = 256
 VISION_REVIEW_TIMEOUT_WARN_THRESHOLD = 3
+
+# Clean-room dual-space vector & temperature Softmax anti-repeat parameters.
+DUAL_SPACE_EMOTION_WEIGHT = 0.55
+DUAL_SPACE_CONTENT_WEIGHT = 0.45
+SOFTMAX_TOP_K = 10
+SOFTMAX_MARGIN = 0.10
+SOFTMAX_WIDENED_MARGIN = 0.18
+SOFTMAX_WIDENED_FLOOR = 0.30
+SOFTMAX_TEMPERATURE = 0.05
+COOLDOWN_SECONDS_SCALE = 600.0
+COOLDOWN_TURNS_SCALE = 2.0
+HIGH_CONFIDENCE_VLM_SKIP_SIMILARITY = 0.78
+HIGH_CONFIDENCE_VLM_SKIP_MARGIN = 0.08
 logger = logging.getLogger(__name__)
+
+
+def _l2_normalize_f32(vector):
+    """Normalize a 1-D finite numeric vector to unit length in float32."""
+    if vector is None:
+        return None
+    if _np is not None:
+        try:
+            arr = _np.asarray(vector, dtype=_np.float32)
+        except (TypeError, ValueError):
+            return None
+        if arr.ndim != 1 or arr.size == 0 or not bool(_np.all(_np.isfinite(arr))):
+            return None
+        norm = float(_np.linalg.norm(arr))
+        if not math.isfinite(norm) or norm <= 1e-12:
+            return None
+        return arr / norm
+    if isinstance(vector, (str, bytes, bytearray)) or not isinstance(vector, Sequence) or not vector:
+        return None
+    vals = []
+    for item in vector:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        fval = float(item)
+        if not math.isfinite(fval):
+            return None
+        vals.append(fval)
+    norm_sq = sum(v * v for v in vals)
+    if not math.isfinite(norm_sq) or norm_sq <= 1e-12:
+        return None
+    inv = 1.0 / math.sqrt(norm_sq)
+    return tuple(v * inv for v in vals)
+
+
+def cosine_f32(vec_a, vec_b) -> float | None:
+    """Compute normalized float32 cosine similarity, returning None on invalid/mismatched inputs."""
+    na = _l2_normalize_f32(vec_a)
+    nb = _l2_normalize_f32(vec_b)
+    if na is None or nb is None:
+        return None
+    if _np is not None and isinstance(na, _np.ndarray) and isinstance(nb, _np.ndarray):
+        if na.shape != nb.shape:
+            return None
+        val = float(_np.dot(na, nb))
+        return val if math.isfinite(val) else None
+    if len(na) != len(nb):
+        return None
+    val = float(sum(a * b for a, b in zip(na, nb)))
+    return val if math.isfinite(val) else None
+
+
+def build_dual_space_texts(payload: Mapping) -> tuple[str, str]:
+    """Build separated ``(emotion_text, content_text)`` representations from reaction metadata."""
+    if not isinstance(payload, Mapping):
+        return "", ""
+
+    def _join(keys):
+        parts = []
+        for key in keys:
+            raw = payload.get(key)
+            if isinstance(raw, (list, tuple)):
+                chunk = "；".join(str(x).strip() for x in raw if str(x).strip())
+            elif isinstance(raw, str):
+                chunk = raw.strip()
+            else:
+                chunk = ""
+            if chunk:
+                parts.append(chunk)
+        return "；".join(parts)[:1500]
+
+    emotion_text = _join(("emotion_tags", "emotions", "intents"))
+    content_text = _join(("content_tags", "description", "tags", "visible_text", "name"))
+    return emotion_text, content_text
+
+
+def dual_space_similarity(
+    *,
+    query_emotion_vector=None,
+    query_content_vector=None,
+    item_emotion_vector=None,
+    item_content_vector=None,
+    fallback_score: float = 0.0,
+    emotion_weight: float = DUAL_SPACE_EMOTION_WEIGHT,
+    content_weight: float = DUAL_SPACE_CONTENT_WEIGHT,
+) -> float:
+    """Blend normalized float32 ``emotion`` and ``content`` cosine similarities.
+
+    Backward compatible: when dual-space vectors are absent on an item or query,
+    gracefully returns ``fallback_score`` unchanged.
+    """
+    q_emo = query_emotion_vector if query_emotion_vector is not None else query_content_vector
+    q_cnt = query_content_vector if query_content_vector is not None else query_emotion_vector
+    sim_e = cosine_f32(q_emo, item_emotion_vector) if (q_emo is not None and item_emotion_vector is not None) else None
+    sim_c = cosine_f32(q_cnt, item_content_vector) if (q_cnt is not None and item_content_vector is not None) else None
+    if sim_e is not None and sim_c is not None:
+        total_w = max(1e-6, float(emotion_weight) + float(content_weight))
+        return (float(emotion_weight) * sim_e + float(content_weight) * sim_c) / total_w
+    if sim_e is not None:
+        return sim_e if fallback_score == 0.0 else (0.65 * sim_e + 0.35 * float(fallback_score))
+    if sim_c is not None:
+        return sim_c if fallback_score == 0.0 else (0.65 * sim_c + 0.35 * float(fallback_score))
+    return float(fallback_score)
+
+
+def score_candidates_dual_space(
+    candidates: Sequence[Mapping],
+    *,
+    query_emotion_vector=None,
+    query_content_vector=None,
+    emotion_weight: float = DUAL_SPACE_EMOTION_WEIGHT,
+    content_weight: float = DUAL_SPACE_CONTENT_WEIGHT,
+) -> list[dict]:
+    """Attach ``dual_score`` to candidates using dual-space float32 vectors with single-vector fallback."""
+    enriched: list[dict] = []
+    for raw in candidates:
+        item = dict(raw)
+        payload = item.get("payload") if isinstance(item.get("payload"), Mapping) else {}
+        item_emo = item.get("emotion_vector") if item.get("emotion_vector") is not None else payload.get("emotion_vector")
+        item_cnt = item.get("content_vector") if item.get("content_vector") is not None else payload.get("content_vector")
+        base_score = float(item.get("score", 0.0) or 0.0)
+        sim_val = item.get("similarity")
+        fallback = float(sim_val) if (base_score == 0.0 and isinstance(sim_val, (int, float))) else base_score
+        scored = dual_space_similarity(
+            query_emotion_vector=query_emotion_vector,
+            query_content_vector=query_content_vector,
+            item_emotion_vector=item_emo,
+            item_content_vector=item_cnt,
+            fallback_score=fallback,
+            emotion_weight=emotion_weight,
+            content_weight=content_weight,
+        )
+        item["dual_score"] = round(float(scored), 6)
+        if item_emo is not None or item_cnt is not None:
+            if item.get("similarity") is None and (query_emotion_vector is not None or query_content_vector is not None):
+                item["similarity"] = round(float(scored), 6)
+        enriched.append(item)
+    return enriched
+
+
+def dual_cooldown_recovery(
+    *,
+    seconds_since_last: float | None,
+    turns_since_last: int | float | None,
+    seconds_scale: float = COOLDOWN_SECONDS_SCALE,
+    turns_scale: float = COOLDOWN_TURNS_SCALE,
+) -> float:
+    """Compute dual-cooldown recovery factor in ``[0.2, 1.0]``.
+
+    Formula: ``0.2 + 0.8 * min(1.0, min(seconds_since_last / 600.0, turns_since_last / 2.0))``.
+    Unused items (``seconds_since_last is None``) return ``1.0``.
+    """
+    if seconds_since_last is None:
+        return 1.0
+    sec_ratio = max(0.0, float(seconds_since_last)) / max(1e-6, float(seconds_scale))
+    if turns_since_last is None:
+        progress = min(1.0, sec_ratio)
+    else:
+        turn_ratio = max(0.0, float(turns_since_last)) / max(1e-6, float(turns_scale))
+        progress = min(1.0, min(sec_ratio, turn_ratio))
+    return 0.2 + 0.8 * progress
+
+
+def sample_candidates_softmax_antirepeat(
+    candidates: Sequence[Mapping],
+    usage: Mapping,
+    affinity: Mapping,
+    now: float,
+    *,
+    turns_since: Mapping[str, int] | None = None,
+    top_k: int = SOFTMAX_TOP_K,
+    margin: float = SOFTMAX_MARGIN,
+    widened_margin: float = SOFTMAX_WIDENED_MARGIN,
+    widened_floor: float = SOFTMAX_WIDENED_FLOOR,
+    temperature: float = SOFTMAX_TEMPERATURE,
+    rng: random.Random | None = None,
+) -> list[dict]:
+    """Clean-room anti-repeat selection using adaptive margin window + dual cooldown + Softmax(T=0.05).
+
+    1. Rank by relevance (+ affinity) and take top-10 candidates.
+    2. Retain candidates within ``<= 0.10`` of top-1; if top-1 was recently used and is
+       the sole candidate inside the narrow window, automatically widen margin to ``0.18``
+       with score floor ``0.30`` to prevent lock-in.
+    3. Multiply scores by dual-cooldown recovery factor
+       ``0.2 + 0.8 * min(1.0, min(seconds_since_last / 600.0, turns_since_last / 2.0))``.
+    4. Sample without replacement via numerically stable temperature Softmax (``T = 0.05``).
+    """
+    if not candidates:
+        return []
+    turns_map = turns_since or {}
+    prepared = []
+    for raw in candidates:
+        item = dict(raw)
+        cid = item["id"]
+        u = usage.get(cid, (0, 0.0))
+        if len(u) >= 3:
+            count, last, item_turns = int(u[0]), float(u[1] or 0.0), u[2]
+        else:
+            count, last = int(u[0]), float(u[1] or 0.0)
+            item_turns = turns_map.get(cid)
+        aff = max(-3, min(3, int(affinity.get(cid, 0) or 0)))
+        raw_base = float(item.get("dual_score", item.get("score", 0.0)) or 0.0)
+        base = raw_base + aff * 0.08 - min(count, 20) * 0.002
+        sec_since = max(0.0, float(now) - last) if last > 0 else None
+        recovery = dual_cooldown_recovery(seconds_since_last=sec_since, turns_since_last=item_turns)
+        adjusted = base * recovery if base > 0 else base / max(recovery, 0.2)
+        prepared.append({
+            "candidate": item,
+            "id": cid,
+            "base": base,
+            "affinity": aff,
+            "recovery": recovery,
+            "recently_used": recovery < 1.0,
+            "adjusted": adjusted,
+        })
+
+    prepared.sort(key=lambda row: (-row["base"], row["id"]))
+    top_pool = prepared[: max(1, int(top_k))]
+    top1 = top_pool[0]
+    best_base = top1["base"]
+    top1_non_negative_aff = top1["affinity"] >= 0
+
+    def _collect_window(allowed_margin: float, floor_val: float | None = None) -> list[dict]:
+        cutoff = best_base - allowed_margin
+        if floor_val is not None:
+            cutoff = max(floor_val, cutoff)
+        selected = [
+            row for row in top_pool
+            if row["base"] >= cutoff and (not top1_non_negative_aff or row["affinity"] >= 0)
+        ]
+        return selected or [top1]
+
+    window = _collect_window(float(margin))
+    if top1["recently_used"] and len(window) <= 1:
+        widened = _collect_window(float(widened_margin), floor_val=float(widened_floor))
+        if len(widened) > len(window):
+            window = widened
+
+    temp = max(1e-4, float(temperature))
+    generator = rng if rng is not None else random.Random()
+    remaining = list(window)
+    ordered_window: list[dict] = []
+    while remaining:
+        if len(remaining) == 1:
+            ordered_window.append(remaining.pop(0))
+            break
+        max_adj = max(row["adjusted"] for row in remaining)
+        weights = [math.exp(max(-700.0, min(700.0, (row["adjusted"] - max_adj) / temp))) for row in remaining]
+        total_w = sum(weights)
+        if not math.isfinite(total_w) or total_w <= 0.0:
+            chosen_idx = 0
+        else:
+            pick = generator.random() * total_w
+            acc = 0.0
+            chosen_idx = len(remaining) - 1
+            for idx, weight in enumerate(weights):
+                acc += weight
+                if pick <= acc:
+                    chosen_idx = idx
+                    break
+        ordered_window.append(remaining.pop(chosen_idx))
+
+    window_ids = {row["id"] for row in ordered_window}
+    tail = sorted(
+        (row for row in top_pool if row["id"] not in window_ids),
+        key=lambda row: (-row["adjusted"], row["id"]),
+    )
+    return [row["candidate"] for row in (*ordered_window, *tail)]
+
+
+def _extract_anti_scenarios(payload: Mapping) -> tuple[str, ...]:
+    if not isinstance(payload, Mapping):
+        return ()
+    raw = payload.get("anti_scenarios")
+    if isinstance(raw, str):
+        parts = [seg.strip() for seg in raw.replace("；", ";").replace("，", ",").split(";") if seg.strip()]
+        return tuple(parts)
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(seg).strip() for seg in raw if str(seg).strip())
+    return ()
+
+
+def should_bypass_vlm_review(
+    candidate: Mapping,
+    item: Mapping,
+    *,
+    second_similarity: float | None = None,
+    intent: str = "",
+    anti_scenario_conflict: bool = False,
+    min_similarity: float = HIGH_CONFIDENCE_VLM_SKIP_SIMILARITY,
+    min_margin: float = HIGH_CONFIDENCE_VLM_SKIP_MARGIN,
+) -> tuple[bool, str]:
+    """Determine whether a high-confidence vector match can safely skip online VLM ``_review()``."""
+    if anti_scenario_conflict or bool(candidate.get("anti_scenario_conflict")):
+        return False, "anti_scenario_conflict"
+    sim_raw = candidate.get("similarity")
+    if sim_raw is None:
+        sim_raw = candidate.get("dual_score")
+    if isinstance(sim_raw, bool) or not isinstance(sim_raw, (int, float)) or not math.isfinite(sim_raw):
+        return False, "no_vector_similarity"
+    top1_sim = float(sim_raw)
+    if top1_sim < float(min_similarity):
+        return False, "below_high_confidence_threshold"
+    if second_similarity is not None and not isinstance(second_similarity, bool):
+        if math.isfinite(float(second_similarity)) and (top1_sim - float(second_similarity)) < float(min_margin):
+            return False, "ambiguous_top2_margin"
+    payload = item.get("payload") if isinstance(item, Mapping) else None
+    if not isinstance(payload, Mapping):
+        return False, "missing_payload"
+    if payload.get("analysis") not in {"analyzed", "auto_reviewed"}:
+        return False, "no_vlm_ingest_tags"
+    has_desc = bool(str(payload.get("description") or "").strip())
+    has_tags = any(
+        bool(payload.get(k))
+        for k in ("emotions", "intents", "tags", "emotion_tags", "content_tags")
+    )
+    if not (has_desc and has_tags):
+        return False, "incomplete_vlm_ingest_tags"
+    # Check explicit anti_scenarios conflict against intent (substring or vector flag).
+    anti_list = _extract_anti_scenarios(payload)
+    if anti_list and intent:
+        intent_folded = str(intent).casefold()
+        for anti in anti_list:
+            anti_folded = anti.casefold()
+            if len(anti_folded) >= 2 and anti_folded in intent_folded:
+                return False, "anti_scenario_conflict"
+    return True, "high_confidence_vlm_bypass"
 
 
 def _upload_display_name(raw):
@@ -186,6 +533,21 @@ class ReactionLibrary:
         if not payload["text"].strip("；"):
             payload["name"] = "待标注表情"
             payload["text"] = "待标注表情"
+        for opt_list_key in ("emotion_tags", "content_tags", "anti_scenarios"):
+            raw_opt = metadata.get(opt_list_key)
+            if isinstance(raw_opt, (list, tuple)):
+                cleaned_opt = [str(v).strip()[:120] for v in raw_opt if str(v).strip()][:8]
+                if cleaned_opt:
+                    payload[opt_list_key] = cleaned_opt
+            elif isinstance(raw_opt, str) and raw_opt.strip():
+                payload[opt_list_key] = raw_opt.strip()[:400]
+        for vec_key in ("emotion_vector", "content_vector"):
+            raw_vec = metadata.get(vec_key)
+            normed_vec = _l2_normalize_f32(raw_vec)
+            if normed_vec is not None:
+                payload[vec_key] = (
+                    normed_vec.tolist() if (_np is not None and isinstance(normed_vec, _np.ndarray)) else list(normed_vec)
+                )
 
         identifier = image.descriptor.content_hash
         cfg = self.store.settings()
@@ -513,6 +875,7 @@ class ReactionLibrary:
         user_text="",
         reply_text="",
         laya_decision=None,
+        turn_intent_bundle=None,
         gate_engine=None,
         explicit_request=False,
         laya_service=None,
@@ -530,6 +893,7 @@ class ReactionLibrary:
             user_text=user_text,
             reply_text=reply_text,
             laya_decision=laya_decision,
+            turn_intent_bundle=turn_intent_bundle,
             gate_engine=gate_engine,
             explicit_request=explicit_request,
             laya_service=laya_service,
@@ -637,11 +1001,16 @@ class ReactionLibrary:
         user_text="",
         reply_text="",
         laya_decision=None,
+        turn_intent_bundle=None,
         gate_engine=None,
         explicit_request=False,
         diagnostic=False,
         laya_service=None,
         llm_caller=None,
+        query_emotion_vector=None,
+        query_content_vector=None,
+        use_softmax=None,
+        rng=None,
     ):
         check(context)
         if not gate_checked:
@@ -653,6 +1022,7 @@ class ReactionLibrary:
                 reply_text=reply_text,
                 intent_text=intent,
                 laya_decision=laya_decision,
+                turn_intent_bundle=turn_intent_bundle,
                 engine=engine,
                 application=app,
                 context=context,
@@ -702,8 +1072,47 @@ class ReactionLibrary:
         def _prepare_candidates_sync():
             now_ts = self.service.app.now().timestamp()
             affinity_val = self.service.reaction_preferences.scores(context)
-            usage_val = self._usage(owner, [candidate["id"] for candidate in result["items"]])
-            ranked = self._ranked(result["items"], usage_val, affinity_val, now_ts, self._duplicate_window())
+            raw_items = list(result["items"])
+            usage_val = self._usage(owner, [candidate["id"] for candidate in raw_items])
+            has_vector_signal = any(
+                candidate.get("similarity") is not None
+                or candidate.get("basis") in ("embedding", "hybrid")
+                or candidate.get("emotion_vector") is not None
+                or candidate.get("content_vector") is not None
+                for candidate in raw_items
+            )
+            should_use_softmax = (
+                bool(use_softmax)
+                if use_softmax is not None
+                else (has_vector_signal or query_emotion_vector is not None or query_content_vector is not None)
+            )
+            if should_use_softmax and raw_items:
+                enriched_items = score_candidates_dual_space(
+                    raw_items,
+                    query_emotion_vector=query_emotion_vector,
+                    query_content_vector=query_content_vector,
+                )
+                turns_since_val = self._turns_since_last_use(owner, usage_val)
+                ranked = sample_candidates_softmax_antirepeat(
+                    enriched_items,
+                    usage_val,
+                    affinity_val,
+                    now_ts,
+                    turns_since=turns_since_val,
+                    rng=rng,
+                )
+            else:
+                ranked = self._ranked(raw_items, usage_val, affinity_val, now_ts, self._duplicate_window())
+            sim_values = sorted(
+                (
+                    float(c.get("similarity") if c.get("similarity") is not None else c.get("dual_score"))
+                    for c in raw_items
+                    if isinstance(c.get("similarity") if c.get("similarity") is not None else c.get("dual_score"), (int, float))
+                    and not isinstance(c.get("similarity") if c.get("similarity") is not None else c.get("dual_score"), bool)
+                ),
+                reverse=True,
+            )
+            second_sim = sim_values[1] if len(sim_values) >= 2 else None
             prepared_items = []
             invalidate_cache = False
             for candidate in ranked[:max(1, min(MAX_REVIEW_ATTEMPTS, settings.candidate_limit))]:
@@ -719,15 +1128,18 @@ class ReactionLibrary:
                     continue
                 if not validate(item_val, context):
                     continue
-                prepared_items.append((candidate, item_val))
+                prepared_items.append((candidate, item_val, second_sim))
             return prepared_items, invalidate_cache
 
         prepared_candidates, should_invalidate = await asyncio.to_thread(_prepare_candidates_sync)
         if should_invalidate and cache_key is not None:
             self.lookups.pop(cache_key, None)
         accepted = []
-        for candidate, item in prepared_candidates:
-            review = await self._review(context, settings, candidate, item, intent, review_reply=review_reply)
+        for candidate, item, second_sim in prepared_candidates:
+            review = await self._review(
+                context, settings, candidate, item, intent,
+                review_reply=review_reply, second_similarity=second_sim,
+            )
             if review["state"] == "rejected":
                 continue
             valid = await asyncio.to_thread(lambda it=item: (check(context), validate(it, context))[1])
@@ -737,15 +1149,14 @@ class ReactionLibrary:
             break
         return accepted, result
 
-    async def _review(self, context, settings, candidate, item, intent, *, review_reply=False):
+    async def _review(self, context, settings, candidate, item, intent, *, review_reply=False, second_similarity=None):
         """Pre-send look at one candidate; V1's off/embedding/always modes.
 
-        ``embedding`` reviews only when the vector layer supplied the match basis,
-        ``always`` reviews every candidate, ``off`` never reviews.  A rejection
-        advances to the next ranked candidate instead of dropping the turn's
-        image entirely: V2 offers exactly one image per call and its contract is
-        "the offered original is the one that may be sent", so a fail-open
-        fallback keeps an otherwise valid reply intact.
+        ``embedding`` reviews only when the vector layer supplied the match basis
+        and bypasses redundant online VLM review for high-confidence hits
+        (``similarity >= 0.78`` with clear top-2 margin and existing VLM ingest
+        tags without ``anti_scenarios`` conflict). ``always`` reviews every
+        candidate, ``off`` never reviews.
         """
         cfg = await asyncio.to_thread(self.store.settings)
         mode = settings.vision_verify_mode
@@ -753,6 +1164,19 @@ class ReactionLibrary:
             return {"state": "not_requested"}
         if not review_reply and mode != "always" and candidate.get("basis") != "embedding":
             return {"state": "not_requested"}
+        if not review_reply and mode == "embedding":
+            bypass, bypass_code = should_bypass_vlm_review(
+                candidate,
+                item,
+                second_similarity=second_similarity,
+                intent=intent,
+            )
+            if bypass:
+                return {
+                    "state": "skipped_high_confidence",
+                    "code": bypass_code,
+                    "similarity": round(float(candidate.get("similarity") or candidate.get("dual_score") or 0.0), 4),
+                }
         provider_id = str(cfg.get("vision_review_provider") or cfg.get("analysis_provider") or "").strip()
         fallback_id = str(cfg.get("vision_review_fallback_provider") or "").strip()
         timeout_seconds = cfg.get("vision_review_timeout_seconds", cfg["timeout_seconds"])
@@ -844,6 +1268,23 @@ class ReactionLibrary:
                               "WHERE owner=? AND id IN (" + placeholders + ") GROUP BY id",
                               (owner, *identifiers)).fetchall()
         return {row["id"]: (row["uses"], row["last"] or 0.0) for row in rows}
+
+    def _turns_since_last_use(self, owner, usage):
+        """Count how many reaction turns elapsed after each used item's last delivery."""
+        used_items = {cid: last for cid, (_count, last) in usage.items() if last and last > 0}
+        if not used_items:
+            return {}
+        with self.store.db() as db:
+            recent_batches = db.execute(
+                "SELECT batch, MAX(used_at) AS at FROM uses WHERE owner=? "
+                "GROUP BY batch ORDER BY at DESC LIMIT 32",
+                (owner,),
+            ).fetchall()
+        batch_times = [float(row["at"] or 0.0) for row in recent_batches]
+        return {
+            cid: sum(1 for ts in batch_times if ts > last)
+            for cid, last in used_items.items()
+        }
 
     def _duplicate_window(self):
         return max(DUPLICATE_WINDOW_FLOOR, float(self.store.settings()["reactions_cooldown_seconds"]) * 3)

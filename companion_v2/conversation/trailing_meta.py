@@ -34,11 +34,22 @@ from .voice_markup import VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT
 BOUNDARY_LEVELS = frozenset({"push", "harassment"})
 USER_FEEDBACK_TARGETS = frozenset({"sticker", "style", "address"})
 USER_FEEDBACK_POLARITIES = frozenset({"pos", "neg"})
+USER_FEEDBACK_PREFERENCES = frozenset({"opt_out", "opt_in"})
 _POLARITY_ALIASES = {
     "pos": "pos",
     "positive": "pos",
     "neg": "neg",
     "negative": "neg",
+}
+_PREFERENCE_ALIASES = {
+    "opt_out": "opt_out",
+    "disable": "opt_out",
+    "pause": "opt_out",
+    "off": "opt_out",
+    "opt_in": "opt_in",
+    "enable": "opt_in",
+    "resume": "opt_in",
+    "on": "opt_in",
 }
 
 TRAILING_META_STATIC_INSTRUCTION = (
@@ -46,11 +57,12 @@ TRAILING_META_STATIC_INSTRUCTION = (
     "<pc_meta>{...}</pc_meta>（发送前自动剥离，严禁放正文前面或正文中，严禁在可见正文提及该标签）；"
     "所有键均可选，无变化或为 null 的键直接省略，全无信号时整个块省略以省 token。"
     "可用键："
+    "bubble_react（{\"intent\":\"4到12字情绪态度\",\"appropriate\":true/false}，可选：觉得值得给对方本条消息气泡贴一个 QQ 表情时填写，尤其适合看完对方图片或表情包后顺手贴表情；严肃/冲突/不适合时省略或 appropriate=false）、"
     "reaction（{\"intent\":\"简短交流意图\",\"appropriate\":true/false}，仅在本轮图库表情开启时填写，不适合时 appropriate=false）、"
     "closing（true/false，仅私聊自然收尾且不追问时填 true）、"
     "boundary（\"push\"或\"harassment\"，仅对方持续试探/越界骚扰时填写，普通玩笑不填）、"
     "state_delta（{\"needs_maintain\":true/false,\"mood_shift\":\"简短变化\",\"activity\":\"简短活动\"}，普通闲聊/谐音/冷笑话/热搜等非真实状态变化可标 needs_maintain=false）、"
-    "user_feedback（{\"target\":\"sticker|style|address\",\"polarity\":\"pos|neg\"}，仅用户认真评价本角色表情/说话风格/称呼时填写，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、"
+    "user_feedback（{\"target\":\"sticker|style|address\",\"polarity\":\"pos|neg\",\"preference\":\"opt_out|opt_in\"}，仅用户认真评价本角色表情/说话风格/称呼或开关自动表情时填写，preference 可选，玩笑打趣如“你闭嘴啦哈哈”或评述他人不填）、"
     "room_hint（{\"room\":\"房间或地点\",\"mood\":\"氛围\",\"surprise\":\"小意外\"}，可选轻提示）、"
     "life_lease（{\"activity\":\"简短活动\",\"minutes\":5到240整数}或结束时{\"done\":true}，仅当本轮明确说明自己正在/正准备进行有自然持续时间的活动时填写，普通闲聊省略）。"
 )
@@ -97,6 +109,29 @@ def _decode_json_dict(raw_body: str) -> dict[str, Any] | None:
     if sap.ok and type(sap.value) is dict:
         return sap.value
     return None
+
+
+def _normalize_bubble_react(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, str):
+        cleaned = _clean_text(raw, limit=160)
+        if not cleaned:
+            return None
+        return {"intent": cleaned, "appropriate": True}
+    if not isinstance(raw, Mapping):
+        return None
+    appropriate = raw.get("appropriate") if type(raw.get("appropriate")) is bool else None
+    parts = [raw.get(key, "") for key in ("intent", "emotion", "attitude", "mood", "query")]
+    has_intent_key = any(isinstance(raw.get(key), str) for key in ("intent", "emotion", "attitude", "mood", "query"))
+    intent = "；".join(_clean_text(part, limit=120) for part in parts if isinstance(part, str) and _clean_text(part, limit=120))[:160]
+    if appropriate is None and not has_intent_key:
+        return None
+    if appropriate is False:
+        intent = ""
+    elif not intent and appropriate is None:
+        return None
+    elif appropriate is None and intent:
+        appropriate = True
+    return {"intent": intent, "appropriate": appropriate}
 
 
 def _normalize_reaction(raw: Any) -> dict[str, Any] | None:
@@ -150,10 +185,20 @@ def _normalize_user_feedback(raw: Any) -> dict[str, str] | None:
     if not isinstance(raw, Mapping):
         return None
     target = str(raw.get("target") or "").strip().lower()
-    polarity = _POLARITY_ALIASES.get(str(raw.get("polarity") or "").strip().lower(), "")
-    if target not in USER_FEEDBACK_TARGETS or polarity not in USER_FEEDBACK_POLARITIES:
+    if target not in USER_FEEDBACK_TARGETS:
         return None
-    return {"target": target, "polarity": polarity}
+    polarity = _POLARITY_ALIASES.get(str(raw.get("polarity") or "").strip().lower(), "")
+    pref_raw = raw.get("preference") if raw.get("preference") is not None else raw.get("action")
+    preference = _PREFERENCE_ALIASES.get(str(pref_raw or "").strip().lower(), "")
+    if polarity not in USER_FEEDBACK_POLARITIES:
+        if target == "sticker" and preference in USER_FEEDBACK_PREFERENCES:
+            polarity = "neg" if preference == "opt_out" else "pos"
+        else:
+            return None
+    normalized = {"target": target, "polarity": polarity}
+    if target == "sticker" and preference in USER_FEEDBACK_PREFERENCES:
+        normalized["preference"] = preference
+    return normalized
 
 
 def _normalize_room_hint(raw: Any) -> dict[str, str] | None:
@@ -176,6 +221,7 @@ def _normalize_life_lease(raw: Any) -> dict[str, Any] | None:
 class TrailingMeta:
     """Validated structured signals extracted from trailing ``<pc_meta>`` or legacy tags."""
 
+    bubble_react: dict[str, Any] | None = None
     reaction: dict[str, Any] | None = None
     closing: bool | None = None
     boundary: str | None = None
@@ -191,6 +237,8 @@ class TrailingMeta:
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {}
+        if self.bubble_react is not None:
+            payload["bubble_react"] = dict(self.bubble_react)
         if self.reaction is not None:
             payload["reaction"] = dict(self.reaction)
         if self.closing is not None:
@@ -239,6 +287,7 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
         return text, EMPTY_TRAILING_META
 
     masked, _restore = _mask_control_code_spans(text)
+    bubble_react: dict[str, Any] | None = None
     reaction: dict[str, Any] | None = None
     closing: bool | None = None
     boundary: str | None = None
@@ -256,6 +305,10 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
         if parsed is None:
             continue
         from_pc_meta = True
+        if "bubble_react" in parsed and parsed["bubble_react"] is not None:
+            norm_bubble = _normalize_bubble_react(parsed["bubble_react"])
+            if norm_bubble is not None:
+                bubble_react = norm_bubble
         if "reaction" in parsed and parsed["reaction"] is not None:
             norm_reaction = _normalize_reaction(parsed["reaction"])
             if norm_reaction is not None:
@@ -315,6 +368,7 @@ def extract_trailing_meta(text: str) -> tuple[str, TrailingMeta]:
         else "none"
     )
     meta = TrailingMeta(
+        bubble_react=bubble_react,
         reaction=reaction,
         closing=closing,
         boundary=boundary,
@@ -337,6 +391,7 @@ __all__ = [
     "TRAILING_META_STATIC_INSTRUCTION",
     "TRAILING_META_TAG_NAME",
     "USER_FEEDBACK_POLARITIES",
+    "USER_FEEDBACK_PREFERENCES",
     "USER_FEEDBACK_TARGETS",
     "TrailingMeta",
     "extract_trailing_meta",

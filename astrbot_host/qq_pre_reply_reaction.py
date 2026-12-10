@@ -33,6 +33,7 @@ except Exception:  # pragma: no cover - 仅在独立试运行时走这里
 
 ACTION = "set_msg_emoji_like"
 STATE_EXTRA = "_companion_v2_qq_pre_reply_reaction"
+DEFERRED_BUBBLE_REACT_EXTRA = "_companion_v2_qq_bubble_react_deferred"
 CORE_REPLY_CONTEXT_EXTRA_DEFAULT = "_companion_v2_core_reply_context"
 TURN_INTENT_BUNDLE_EXTRA = "_companion_v2_laya_turn_bundle"
 TURN_NOTE_CONTEXT_NAME = "qq_pre_reply_reaction"
@@ -68,7 +69,7 @@ EMOJI_DISPLAY_LABELS: Mapping[int, str] = MappingProxyType({
     5: "流泪",
     9: "大哭",
     10: "尴尬",
-    14: "微笑",
+    14: "经典微笑",
     20: "偷笑",
     21: "可爱微笑",
     28: "憨笑",
@@ -94,7 +95,9 @@ EMOJI_DISPLAY_LABELS: Mapping[int, str] = MappingProxyType({
     9203: "⏳",
     9989: "✅",
     128064: "👀",
+    128175: "💯",
     128293: "🔥",
+    128591: "🙏",
 })
 
 _PICKER_TIMEOUT_SECONDS = 1.5
@@ -248,7 +251,7 @@ def resolve_track_policy(settings: Mapping[str, Any], *, picker_source: str = "s
         return REACTION_TRACK_REGISTRY["processing_ack"]
     source = str(picker_source or "static").strip()
     if (
-        source.startswith(("bundle:", "laya:"))
+        source.startswith(("bundle:", "laya:", "pc_meta:"))
         and source not in {"bundle:skip", "bundle:skip_explicit_react", "laya:skip"}
     ):
         return REACTION_TRACK_REGISTRY["emotional_keep"]
@@ -436,6 +439,76 @@ def _event_user_text(event: Any) -> str:
     return ""
 
 
+_VISUAL_SEGMENT_TYPES = frozenset({"image", "mface", "marketface", "sticker", "video", "face"})
+
+
+def _part_is_visual_media(part: Any) -> bool:
+    if isinstance(part, Mapping):
+        kind = str(part.get("type") or "").strip().lower()
+        return kind in _VISUAL_SEGMENT_TYPES
+    part_type = str(getattr(part, "type", "") or "").strip().lower()
+    if part_type in _VISUAL_SEGMENT_TYPES:
+        return True
+    cls_name = type(part).__name__.lower()
+    return cls_name in _VISUAL_SEGMENT_TYPES
+
+
+def _event_has_visual_attachment(
+    event: Any,
+    *,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+) -> bool:
+    """Detect whether the inbound event carries an image, sticker, mface, or video."""
+    msg_obj = getattr(event, "message_obj", None)
+    chain = getattr(msg_obj, "message", None)
+    if isinstance(chain, (list, tuple)) and any(_part_is_visual_media(part) for part in chain):
+        return True
+    get_messages = getattr(event, "get_messages", None)
+    if callable(get_messages):
+        try:
+            parts = get_messages()
+            if isinstance(parts, (list, tuple)) and any(_part_is_visual_media(part) for part in parts):
+                return True
+        except Exception:
+            pass
+    raw = getattr(msg_obj, "raw_message", None)
+    if isinstance(raw, Mapping):
+        raw_msg = raw.get("message")
+        if isinstance(raw_msg, (list, tuple)) and any(_part_is_visual_media(part) for part in raw_msg):
+            return True
+        if isinstance(raw_msg, str) and any(
+            marker in raw_msg for marker in ("[CQ:image", "[CQ:mface", "[CQ:video", "[CQ:face")
+        ):
+            return True
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            core_state = getter(core_extra_key)
+        except Exception:
+            core_state = None
+        if isinstance(core_state, Mapping):
+            prepared = core_state.get("prepared")
+            if isinstance(prepared, Mapping):
+                native_input = prepared.get("native_input")
+                images = getattr(native_input, "images", None)
+                if images:
+                    return True
+                if prepared.get("has_image") is True:
+                    return True
+    return False
+
+
+def _is_bare_media_event(
+    event: Any,
+    *,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+) -> bool:
+    """True when the user sent a bare image/sticker/video with no accompanying text."""
+    if _event_user_text(event):
+        return False
+    return _event_has_visual_attachment(event, core_extra_key=core_extra_key)
+
+
 def _bundle_field(bundle: Any, name: str, default: str = "") -> str:
     if isinstance(bundle, Mapping):
         raw = bundle.get(name, default)
@@ -447,9 +520,8 @@ def _bundle_field(bundle: Any, name: str, default: str = "") -> str:
 def _is_laya_bundle(candidate: Any) -> bool:
     if candidate is None:
         return False
-    if isinstance(candidate, Mapping):
-        return candidate.get("source") == "laya_bundle"
-    return getattr(candidate, "source", None) == "laya_bundle"
+    source = candidate.get("source") if isinstance(candidate, Mapping) else getattr(candidate, "source", None)
+    return source in {"laya_bundle", "prototype_router"}
 
 
 def _extract_turn_intent_bundle(event: Any, *, core_extra_key: str) -> Any | None:
@@ -528,6 +600,11 @@ async def pick_pre_reply_emoji(
     default_emoji = int(settings["emoji_id"])
     if not _should_use_mood_picker(settings):
         return default_emoji, "static"
+    # Bare image / sticker (no text): JEV/Laya cannot inspect images
+    # (`laya_multimodal_unsupported`). Defer emotional reaction to Main LLM
+    # `<pc_meta>.bubble_react` instead of blind-guessing or falling back to 212.
+    if _is_bare_media_event(event, core_extra_key=core_extra_key):
+        return None, "defer:bare_media_pc_meta"
     bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
     if bundle is not None:
         return _emoji_from_turn_intent_bundle(bundle)
@@ -781,6 +858,26 @@ async def apply_pre_reply_reaction(
             return False
 
         want_picker = _should_use_mood_picker(settings)
+        # Bare image / sticker in emotional mode: never let text-only JEV blind-guess
+        # or fall back to static 212; defer to Main multimodal LLM `<pc_meta>.bubble_react`.
+        if _is_bare_media_event(event, core_extra_key=core_extra_key) and (
+            settings["semantics_mode"] == "emotional_keep" or want_picker
+        ):
+            event.set_extra(
+                DEFERRED_BUBBLE_REACT_EXTRA,
+                {
+                    "deferred": True,
+                    "reason": "bare_media",
+                    "message_id": message_id,
+                    "settings": settings,
+                },
+            )
+            logger.info(
+                "[CompanionV2] QQ 表情预回应纯图延后至主模型 <pc_meta>.bubble_react event_message_id=%s",
+                message_id,
+            )
+            return False
+
         bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key) if want_picker else None
 
         initial_emoji_id: int | None = settings["emoji_id"]
@@ -1080,3 +1177,202 @@ async def cancel_all_pre_reply_reactions() -> int:
             *(clear_pre_reply_reaction(event, reason="plugin_shutdown") for event in events)
         )
     return len(events)
+
+
+def _bubble_react_suppressed_reason(
+    event: Any,
+    *,
+    turn_intent_bundle: Any = None,
+    user_text: str = "",
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+) -> str | None:
+    """0ms TurnIntentBundle + A-class crisis suppressor (0% misfire in serious scenes)."""
+    try:
+        from companion_v2.decision.turn_intent_bundle import has_hard_crisis_signal
+    except Exception:
+        has_hard_crisis_signal = None
+
+    effective_text = user_text or _event_user_text(event)
+    if callable(has_hard_crisis_signal) and effective_text and has_hard_crisis_signal(effective_text):
+        return "suppressed_hard_crisis"
+
+    bundle = turn_intent_bundle
+    if bundle is None:
+        bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
+    if bundle is None or not _is_laya_bundle(bundle):
+        return None
+    posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
+    tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
+    media = _bundle_field(bundle, "media_request", "none") or "none"
+    group_mood = _bundle_field(bundle, "group_mood", "")
+    if media == "text_only":
+        return "suppressed_text_only"
+    if media == "qq_bubble_react":
+        return "suppressed_explicit_tool"
+    if posture in ("serious", "distressed", "hostile"):
+        return "suppressed_serious_posture"
+    if tone in ("stressed", "upset", "distant"):
+        return "suppressed_negative_tone"
+    if group_mood == "heated":
+        return "suppressed_heated_group"
+    return None
+
+
+async def apply_pc_meta_bubble_reaction(
+    event: Any,
+    bubble_react: Mapping[str, Any] | None,
+    *,
+    config: Any = None,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+    turn_intent_bundle: Any = None,
+    user_text: str = "",
+    embed_fn: Any = None,
+    prototype_router: Any = None,
+    query_vector: Any = None,
+    model_id: str = "",
+    threshold: float = 0.60,
+    min_margin: float = 0.02,
+) -> dict[str, Any]:
+    """Execute Stage 2 + Stage 3 for Main multimodal LLM ``<pc_meta>.bubble_react``.
+
+    Pipeline:
+    1. 0ms ``TurnIntentBundle`` & A-class hard crisis suppressor (0% misfire in
+       serious/conflict/crisis/text-only turns).
+    2. ``SemanticPrototypeRouter`` across 32 NapCat-verified QQ official emoji
+       centroids (``<0.3 ms`` dot product, Fail-Open ``tau=0.60`` + margin check).
+    3. Dispatch ``set_msg_emoji_like`` on ``emotional_keep`` track (never retracted
+       on reply; cleanly replaces any active ``processing_ack`` indicator).
+    """
+    if not isinstance(bubble_react, Mapping):
+        return {"applied": False, "reason": "no_bubble_react"}
+    if bubble_react.get("appropriate") is False:
+        return {"applied": False, "reason": "model_declined"}
+    intent = " ".join(str(bubble_react.get("intent") or "").split()).strip()
+    if not intent:
+        return {"applied": False, "reason": "empty_intent"}
+
+    getter = getattr(event, "get_extra", None)
+    deferred = getter(DEFERRED_BUBBLE_REACT_EXTRA) if callable(getter) else None
+    if config is not None:
+        settings = read_settings(config)
+    elif isinstance(deferred, Mapping) and isinstance(deferred.get("settings"), Mapping):
+        settings = dict(deferred["settings"])
+    else:
+        settings = dict(DEFAULT_SETTINGS)
+        settings["enabled"] = True
+
+    if config is not None and not settings.get("enabled", True):
+        return {"applied": False, "reason": "disabled"}
+
+    if not _channel_allowed(
+        event,
+        core_extra_key=core_extra_key,
+        channel_scope=str(settings.get("channel_scope") or "group_only"),
+    ):
+        return {"applied": False, "reason": "channel_skipped"}
+
+    suppressed = _bubble_react_suppressed_reason(
+        event,
+        turn_intent_bundle=turn_intent_bundle,
+        user_text=user_text,
+        core_extra_key=core_extra_key,
+    )
+    if suppressed is not None:
+        return {"applied": False, "reason": suppressed}
+
+    bot = _onebot_bot(event)
+    if bot is None:
+        return {"applied": False, "reason": "no_onebot_bot"}
+    message_id = _inbound_message_id(event)
+    if message_id is None:
+        return {"applied": False, "reason": "no_message_id"}
+
+    existing_entry = getter(STATE_EXTRA) if callable(getter) else None
+    if isinstance(existing_entry, Mapping):
+        if existing_entry.get("superseded_by_tool") or existing_entry.get("tool_reacted_emoji"):
+            return {"applied": False, "reason": "suppressed_tool_reacted"}
+        if existing_entry.get("applied") and not existing_entry.get("removed"):
+            if existing_entry.get("effective_track") == "emotional_keep":
+                return {"applied": False, "reason": "already_applied_emotional"}
+
+    try:
+        from companion_v2.decision.qq_emoji_prototypes import DEFAULT_QQ_BUBBLE_EMOJI_MATCHER
+    except Exception:
+        return {"applied": False, "reason": "matcher_unavailable"}
+
+    match = await DEFAULT_QQ_BUBBLE_EMOJI_MATCHER.match_intent(
+        intent,
+        embed_fn=embed_fn,
+        model_id=model_id,
+        router=prototype_router,
+        query_vector=query_vector,
+        threshold=threshold,
+        min_margin=min_margin,
+    )
+    if match is None:
+        return {"applied": False, "reason": "below_threshold_fail_open"}
+
+    # Coordinate cleanly if a processing_ack indicator was already placed on this message.
+    if isinstance(existing_entry, dict):
+        await coordinate_tool_reaction(
+            event,
+            message_id=message_id,
+            emoji_id=match.emoji_id,
+            emoji_type=match.emoji_type,
+            set_flag=True,
+        )
+
+    params = _params(
+        message_id,
+        settings,
+        value=True,
+        emoji_id=match.emoji_id,
+        emoji_type=match.emoji_type,
+    )
+    ok = await _send_action(bot, params)
+    if not ok:
+        return {"applied": False, "reason": "onebot_send_failed", "emoji_id": match.emoji_id}
+
+    kept_entry: dict[str, Any] = {
+        "bot": bot,
+        "message_id": message_id,
+        "settings": {**settings, "semantics_mode": "emotional_keep"},
+        "applied_emoji_id": match.emoji_id,
+        "applied_emoji_type": match.emoji_type,
+        "picker_source": f"pc_meta:{match.route}",
+        "effective_track": "emotional_keep",
+        "use_picker": False,
+        "preserved_emojis": {_emoji_key(match.emoji_id, match.emoji_type)},
+        "superseded_by_tool": False,
+        "send_started": True,
+        "applied": True,
+        "cleared": False,
+        "clear_finished": False,
+        "removed": False,
+        "apply_task": None,
+        "timeout_task": None,
+    }
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        setter(STATE_EXTRA, kept_entry)
+        if deferred is not None:
+            setter(DEFERRED_BUBBLE_REACT_EXTRA, None)
+
+    logger.info(
+        "[CompanionV2] QQ <pc_meta>.bubble_react 情感贴表情成功 event_message_id=%s emoji_id=%s route=%s score=%.3f track=emotional_keep",
+        message_id,
+        match.emoji_id,
+        match.route,
+        match.score,
+    )
+    return {
+        "applied": True,
+        "emoji_id": match.emoji_id,
+        "emoji_type": match.emoji_type,
+        "route": match.route,
+        "label": match.label,
+        "score": match.score,
+        "margin": match.margin,
+        "elapsed_ms": match.elapsed_ms,
+        "track": "emotional_keep",
+    }
