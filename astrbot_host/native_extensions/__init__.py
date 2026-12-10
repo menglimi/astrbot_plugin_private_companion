@@ -489,6 +489,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
             application.daily_outfit.port = self
         if getattr(application, "qzone_life_images", None) is not None:
             application.qzone_life_images.port = self
+        if getattr(application, "work_covers", None) is not None:
+            application.work_covers.port = self
         generated_images = getattr(getattr(application, "messages", None), "generated_images", None)
         if generated_images is not None:
             generated_images.read_qzone_life_image = self.read_qzone_life_image
