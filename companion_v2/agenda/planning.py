@@ -7,6 +7,7 @@ import logging
 import re
 from zoneinfo import ZoneInfo
 
+from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import encode_prompt
 from companion_v2.conversation.foreground import BackgroundPromptTrigger, PromptMaterial, PromptRequest, SealedForegroundContext
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
@@ -61,6 +62,7 @@ from .planning_output import (
     planning_schema_hint,
 )
 from .models import AgendaError
+from .weekly_sync import sync_daily_weekly_schedule
 logger = logging.getLogger(__name__)
 
 
@@ -106,6 +108,7 @@ class CalendarPlanning:
         self.weather_port = weather_port
         self.operations = OperationRepository(runtime)
         self.pending, self.workers, self.results, self.next_checks = {}, {}, {}, {}
+        self._weekly_sync_next_checks = {}
         self._config_backoff = ConfigErrorBackoff(base_seconds=300, max_seconds=3600, log_interval_seconds=3600)
         self.committed = set()
         self.invocations = set()
@@ -190,9 +193,71 @@ class CalendarPlanning:
         role_key = self.app.calendar.records.role_key(context)
         self.next_checks.pop(role_key, None)
         self._config_backoff.clear(role_key)
+        weekly_checks = getattr(self, "_weekly_sync_next_checks", None)
+        if isinstance(weekly_checks, dict):
+            weekly_checks.pop(role_key, None)
         for bound, _, _ in self._role_bindings().get(role_key, ()):
             self.next_checks.pop(bound.key, None)
+            if isinstance(weekly_checks, dict):
+                weekly_checks.pop(bound.key, None)
         self.next_checks.pop(context.key, None)
+        if isinstance(weekly_checks, dict):
+            weekly_checks.pop(context.key, None)
+
+    def sync_weekly_schedule(self, context, *, at=None):
+        """Synchronize today's configured fixed weekly schedule without any LLM calls."""
+        return sync_daily_weekly_schedule(self.app, context, at=self.tasks.now() if at is None else at)
+
+    def _best_effort_weekly_sync(self, context):
+        if self.closed:
+            return None
+        try:
+            return self.sync_weekly_schedule(context)
+        except (TaskError, AgendaError, ConfigurationError, ValueError) as error:
+            if getattr(error, "code", None) in ("supervisor_fenced", "supervisor_generation_conflict"):
+                raise
+            return None
+
+    def _role_planning_in_flight(self, role_key):
+        if role_key in getattr(self, "workers", ()):
+            return True
+        for job in tuple(getattr(self, "pending", {}).values()):
+            job_context = job.get("context") if isinstance(job, dict) else None
+            if job_context is not None and self.app.calendar.records.role_key(job_context) == role_key:
+                return True
+        return False
+
+    def _weekly_sync_due(self, role_key, role_bindings, at):
+        if self._role_planning_in_flight(role_key):
+            return False
+        checks = getattr(self, "_weekly_sync_next_checks", None)
+        if isinstance(checks, dict) and (checks.get(role_key) or at) > at:
+            return False
+        backoff = getattr(self, "_config_backoff", None)
+        in_llm_backoff = backoff is not None and backoff.blocked_until(role_key, at) is not None
+        if not in_llm_backoff and (self._next_check(role_key, role_bindings) or at) > at:
+            return False
+        return True
+
+    def _sync_due_weekly_schedules(self, roles):
+        if self.closed or not roles:
+            return
+        checks = getattr(self, "_weekly_sync_next_checks", None)
+        if not isinstance(checks, dict):
+            checks = {}
+            self._weekly_sync_next_checks = checks
+        cursor = getattr(self, "cursor", 0)
+        for offset in range(min(16, len(roles))):
+            index = (cursor + offset) % len(roles)
+            role_key, role_bindings = roles[index]
+            context, _instruction, _ = self._role_anchor(role_bindings)
+            at = self.tasks.now()
+            if not self._weekly_sync_due(role_key, role_bindings, at):
+                continue
+            checks[role_key] = at + timedelta(seconds=30)
+            if self.app.state_maintenance.foreground_busy(context):
+                continue
+            self._best_effort_weekly_sync(context)
 
     def _next_check(self, role_key, bindings):
         candidates = [self.next_checks.get(role_key)]
@@ -375,9 +440,13 @@ class CalendarPlanning:
         if prior_task_id is not None:
             return {"state": "already_attempted", "mode": mode, "task_id": prior_task_id, "replayed": True}
         if KIND not in self.gateway.router.profiles:
+            if mode == "daily":
+                self._best_effort_weekly_sync(context)
             raise TaskError("model_task_unregistered", "planning needs its background profile")
         deferred = self.gateway.ledger.background_deferral(context, KIND, at=self.tasks.now())
         if deferred:
+            if mode == "daily":
+                self._best_effort_weekly_sync(context)
             report = {**deferred, "mode": mode}
             self._set_result(context, report)
             return report
@@ -433,8 +502,14 @@ class CalendarPlanning:
                 report.update(saved=saved_result.get("saved", 0),
                               rejected=saved_result.get("rejected", []),
                               replaced=saved_result.get("replaced", 0))
+            elif mode == "daily" and not self.closed:
+                self._best_effort_weekly_sync(context)
             self._set_result(context, report)
             return report
+        except Exception:
+            if mode == "daily" and identifier not in self.committed and not self.closed:
+                self._best_effort_weekly_sync(context)
+            raise
         finally:
             self.pending.pop(identifier, None)
             self.committed.discard(identifier)
@@ -596,10 +671,15 @@ class CalendarPlanning:
                     cutover = self.tasks.now()
                     cutover_utc = cutover.astimezone(timezone.utc)
                     if job["refresh_plans"]:
-                        items = [(event, basis) for event, basis in items
-                                 if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
+                        items = [
+                            (event, basis) for event, basis in items
+                            if (datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover
+                                or ((basis.get("fixed") is True or basis.get("source") == "weekly_schedule")
+                                    and datetime.fromisoformat(event["schedule"]["anchor"])
+                                    + timedelta(minutes=event["duration_minutes"]) > cutover))
+                        ]
                     cancelled_ids = set()
-                    if job["refresh_plans"]:
+                    if job["refresh_plans"] and items:
                         for selected in job["refresh_plans"]:
                             is_foreign = bool(selected.get("foreign_timezone"))
                             if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
@@ -910,12 +990,17 @@ class CalendarPlanning:
             ),
             label="calendar_planning",
         )
-        if self.workers or KIND not in self.gateway.router.profiles:
+        if not getattr(getattr(self, "app", None), "state_maintenance", None) or not self.app.state_maintenance.bindings:
             return
         groups = self._role_bindings()
         if not groups:
             return
         roles = sorted(groups.items())
+        # Phase 1: 0-token deterministic daily sync for configured fixed weekly schedules.
+        # Runs independently of LLM profile availability, planning_enabled, schedule mode, or backoff.
+        self._sync_due_weekly_schedules(roles)
+        if self.workers or KIND not in self.gateway.router.profiles:
+            return
         current_sig = self._routing_signature()
         # Rotate across roles; private windows sharing one role form a single scheduler entry.
         for offset in range(min(16, len(roles))):

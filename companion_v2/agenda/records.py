@@ -247,6 +247,8 @@ class CalendarRecords(VersionedRecords):
         return tuple(
             record for _, record in sorted(records.items())
             if record["state"] == "accepted" and (record.get("planning") or {}).get("mode") == "daily"
+            and (record.get("planning") or {}).get("fixed") is not True
+            and (record.get("planning") or {}).get("source") != "weekly_schedule"
             and record["schedule"]["frequency"] == "once" and not record["exceptions"]
             and not record.get("reminder_id") and (record.get("changed_by") or {}).get("kind") != "human"
             and start <= datetime.fromisoformat(record["schedule"]["anchor"]) < end
