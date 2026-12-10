@@ -27,13 +27,20 @@ LAYA_UNCERTAIN_EXTENSION_SECONDS = 1.2
 _TERMINAL_PUNCTUATION = ("。", "！", "？", "!", "?")
 
 
-def fast_path_complete_reason(text, remaining) -> str | None:
+def fast_path_complete_reason(
+    text,
+    remaining,
+    *,
+    debounce_hold: bool | None = None,
+    prototype_router=None,
+    query_vector=None,
+) -> str | None:
     """Return a non-empty skip reason when a burst can proceed without calling Laya.
 
     Any truthy return value means the burst is treated as complete in 0ms with
     zero network/model overhead. Never fast-paths ultra-short fragments
     (``visible_len <= 4``), bare punctuation (e.g. ``？`` / ``...``), trailing
-    incomplete markers, or explicit deferral/media-coming cues.
+    incomplete markers, or explicit deferral/media-coming semantic hold signals.
     """
     if remaining is not None:
         try:
@@ -45,7 +52,12 @@ def fast_path_complete_reason(text, remaining) -> str | None:
     stripped = str(text or "").strip()
     if not stripped:
         return "empty"
-    if has_deferral_or_media_cue(stripped):
+    if has_deferral_or_media_cue(
+        stripped,
+        debounce_hold=debounce_hold,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    ):
         return None
     if ends_incomplete(stripped):
         return None
@@ -343,6 +355,9 @@ class LayaTurnCompleteness:
         elapsed_ms=None,
         input_count=None,
         attachment_kinds=(),
+        debounce_hold: bool | None = None,
+        prototype_router=None,
+        query_vector=None,
     ) -> dict | None:
         """Return tri-state turn completeness dict or None on fail-open.
 
@@ -351,13 +366,27 @@ class LayaTurnCompleteness:
         """
         if self.closed:
             return None
-        skip_reason = fast_path_complete_reason(text, remaining)
+        skip_reason = fast_path_complete_reason(
+            text,
+            remaining,
+            debounce_hold=debounce_hold,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+        )
         if skip_reason is not None:
             logger.debug("[CompanionV2] 私聊 Laya 补话判断直通放行 reason=%s", skip_reason)
             return {"turn_state": "complete", "fast_path": True, "reason": skip_reason}
         has_image = any(str(kind) == "Image" for kind in (attachment_kinds or ()))
-        if has_deferral_or_media_cue(text) and not has_image:
-            logger.debug("[CompanionV2] 私聊补话命中显式等待/发图提示，强制判定未说完")
+        if (
+            has_deferral_or_media_cue(
+                text,
+                debounce_hold=debounce_hold,
+                prototype_router=prototype_router,
+                query_vector=query_vector,
+            )
+            and not has_image
+        ):
+            logger.debug("[CompanionV2] 私聊补话命中语义等待/发图保持信号，判定未说完")
             return {"turn_state": "unfinished", "fast_path": True, "reason": "deferral_cue"}
         service = self.service_resolver(context) if callable(self.service_resolver) else None
         if service is None:
@@ -414,7 +443,12 @@ class LayaTurnCompleteness:
             kinds = [str(kind).strip()[:24] for kind in attachment_kinds if str(kind).strip()][:6]
             if kinds:
                 facts["attachment_kinds"] = kinds
-        if has_deferral_or_media_cue(text):
+        if has_deferral_or_media_cue(
+            text,
+            debounce_hold=debounce_hold,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+        ):
             facts["deferral_cue"] = True
         started = time.monotonic()
         try:
