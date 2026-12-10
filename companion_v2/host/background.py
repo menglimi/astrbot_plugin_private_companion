@@ -77,7 +77,12 @@ class BackgroundCoordinator:
     def next_wake(self):
         if self._closed or len(self._workers) >= self.tasks.limits.background_slots:
             return None
-        return self.delivery.next_wake(excluded=tuple(self._workers))
+        candidates = [self.delivery.next_wake(excluded=tuple(self._workers))]
+        for planner in self.planners:
+            planner_wake = getattr(planner, "next_wake", None)
+            if callable(planner_wake):
+                candidates.append(planner_wake())
+        return min((at for at in candidates if at is not None), default=None)
 
     def cancel(self):
         self._closed = True

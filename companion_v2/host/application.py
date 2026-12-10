@@ -425,6 +425,7 @@ class CompanionApplication:
         ), concurrency=limits.background_slots)
         self.outbound.on_delivered = self._mark_contact_sent
         self.outbound.on_receipt = self._record_contact_delivery_receipt
+        self.outbound.on_terminal_failure = self._record_delivery_terminal_failure
         # The review executor only needs the runtime until its app is attached; the
         # conversation owner binds the real review instance once messages exist.
         self.image_review_service = GroupImageReviewService(runtime, notify=self.notify)
@@ -620,6 +621,7 @@ class CompanionApplication:
             on_pending=_on_reminder_voice_pending,
         )
         self.agenda_background.reminder_voice = self.reminder_events
+        self.agenda_background.proactive_preferences = self.proactive.preferences
         self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
@@ -1265,18 +1267,30 @@ class CompanionApplication:
         self.proactive.delivery_confirmed(delivery_id)
         reaction_ok = self._record_reaction_sent(delivery_id)
         if not live_delivery:
+            self.agenda_background.release_queue_pressure(at=self.now())
             return reaction_ok
         if self._spawn_post_delivery_task(
             self._run_live_delivery_post_hooks(delivery_id),
             label="live_delivery_post_hooks",
         ) is None:
             self._run_live_delivery_post_hooks_sync(delivery_id)
+        self.agenda_background.release_queue_pressure(at=self.now())
         self.notify()
         return reaction_ok
 
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
+        elif request.owner == AGENDA_OWNER and receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
+            self.agenda_background.on_delivery_terminal_failure(
+                request, reason=receipt.failure_code or receipt.status, at=self.now(),
+            )
+
+    def _record_delivery_terminal_failure(self, request, reason):
+        if request.owner == AGENDA_OWNER:
+            self.agenda_background.on_delivery_terminal_failure(request, reason=reason, at=self.now())
+        elif request.owner == CONTACT_GROUP:
+            self.proactive.record_delivery_terminal_failure(request, reason=reason)
 
     def _checkpoint_wal_stores(self):
         """Checkpoint main runtime WAL and any attached split configuration store."""

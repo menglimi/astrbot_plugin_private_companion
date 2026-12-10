@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import logging
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.agenda.models import AgendaError
+from companion_v2.agenda.recovery import record_dispatch_notice
 from companion_v2.conversation.native_turns import foreground_busy, private_window_input_after
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef, normalize_utc
@@ -19,6 +21,8 @@ from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 
 
+logger = logging.getLogger(__name__)
+
 SOURCE_OWNER = "proactive.reminder"
 FOLLOWUP_TABLE = "agenda_reminder_followups"
 MAX_FOLLOWUP_WINDOW = timedelta(hours=4)
@@ -26,6 +30,19 @@ FOLLOWUP_WINDOW_PADDING = timedelta(minutes=30)
 FOLLOWUP_OPPORTUNITY_TTL = timedelta(minutes=3)
 TRANSIENT_RETRY_LIMIT = 2
 TRANSIENT_RETRY_DELAY = timedelta(seconds=5)
+MODEL_TRANSIENT_RETRY_LIMIT = 1
+MODEL_TRANSIENT_RETRY_DELAY = timedelta(seconds=10)
+MODEL_TRANSIENT_RETRY_ERRORS = frozenset({
+    "model_rate_limited",
+    "model_timeout",
+    "worker_error",
+    "provider_timeout",
+    "provider_error",
+    "rate_limited",
+    "contact_schedule_failed",
+    "proactive_platform_cooldown",
+    "host_account_offline",
+})
 VALID_STATES = (
     "pending_initial",
     "active",
@@ -240,7 +257,17 @@ class ReminderVoiceEvents:
         instruction, _, _ = self._resolve_persona_origin(active_schedule, context, at)
         return instruction is not None
 
-    def register_due(self, context: TaskContext, *, row, reminder, prepared, at: datetime) -> bool:
+    def register_due(
+        self,
+        context: TaskContext,
+        *,
+        row,
+        reminder,
+        prepared,
+        at: datetime,
+        expires_at: datetime | None = None,
+        late_minutes: int = 0,
+    ) -> bool:
         """Persist a due prepared occurrence for persona-voiced delivery on the existing loop."""
         ensure_reminder_followup_schema(self.runtime)
         settings = self.settings_for(context, at)
@@ -250,7 +277,10 @@ class ReminderVoiceEvents:
             else 0
         )
         interval_minutes = settings["reminder_followup_interval_minutes"]
-        initial_expires = prepared.due_at + timedelta(seconds=self.agenda_background.policy.lateness_seconds)
+        if expires_at is not None:
+            initial_expires = normalize_utc(expires_at, field="reminder initial expiry")
+        else:
+            initial_expires = prepared.due_at + timedelta(seconds=self.agenda_background.policy.effective_window_seconds)
         at_stamp = stamp(at)
         with self.runtime.transaction() as connection:
             inserted = connection.execute(
@@ -333,11 +363,25 @@ class ReminderVoiceEvents:
         return cancel_active_followups_for_scope(self.runtime, scope, at=at)
 
     @staticmethod
-    def _material(row, reminder, *, kind: str, at: datetime, followup_index: int = 0, max_followups: int = 0) -> dict:
+    def _material(
+        row,
+        reminder,
+        *,
+        kind: str,
+        at: datetime,
+        followup_index: int = 0,
+        max_followups: int = 0,
+        lateness_seconds: int = 300,
+    ) -> dict:
         zone, tz_name = _zone_for(reminder)
         due_at = datetime.fromisoformat(row["due_at"])
         if kind == "reminder_due":
-            return {
+            delay_seconds = (
+                normalize_utc(at, field="reminder material time")
+                - normalize_utc(due_at, field="reminder due time")
+            ).total_seconds()
+            is_late = delay_seconds > max(1, int(lateness_seconds))
+            material = {
                 "event": "reminder_due",
                 "reminder_id": row["reminder_id"],
                 "occurrence_id": row["occurrence_id"],
@@ -350,6 +394,18 @@ class ReminderVoiceEvents:
                     "结合近期聊天语境自然表达，不要照搬机械通知模板，也不声称对方已经完成或赴约。"
                 ),
             }
+            if is_late:
+                late_minutes = max(1, int(round(delay_seconds / 60.0)))
+                scheduled_local = due_at.astimezone(zone).strftime("%H:%M")
+                material["delivery_mode"] = "late_catchup"
+                material["late_minutes"] = late_minutes
+                material["scheduled_local_time"] = scheduled_local
+                material["meaning"] = (
+                    f"这是用户明确设定的到期私聊提醒，因刚才耽搁迟到了约 {late_minutes} 分钟（原定 {scheduled_local}）；"
+                    "请按角色自然口吻补发提醒并顺口带一句耽搁了，不要编造具体故障理由、不暴露内部错误码，"
+                    "也不声称对方已经完成或赴约。"
+                )
+            return material
         last_reminded_at = datetime.fromisoformat(row["last_reminded_at"])
         elapsed_minutes = max(1, int(round((at - last_reminded_at).total_seconds() / 60.0)))
         is_final = followup_index >= max_followups
@@ -385,6 +441,7 @@ class ReminderVoiceEvents:
                  followup_index: int = 0, max_followups: int = 0) -> SourceRef:
         material = self._material(
             row, reminder, kind=kind, at=at, followup_index=followup_index, max_followups=max_followups,
+            lateness_seconds=self.agenda_background.policy.lateness_seconds,
         )
         reference = self._source_ref(
             context, row["occurrence_id"], kind, followup_index, row["retry_count"], at,
@@ -461,30 +518,66 @@ class ReminderVoiceEvents:
             calendar.validate_reminder(context, reminder_id, at)
         return preparation
 
+    def _refresh_continuous_context(self, row, reminder, context: TaskContext, at: datetime) -> TaskContext:
+        try:
+            refreshed = self.agenda_background._resolve_context(reminder, at)
+        except TaskError:
+            return context
+        if refreshed != context:
+            with self.runtime.transaction() as connection:
+                connection.execute(
+                    f"""UPDATE {FOLLOWUP_TABLE}
+                        SET origin_key = ?, context_json = ?, updated_at = ?
+                        WHERE occurrence_id = ?""",
+                    (refreshed.key, encode(refreshed), stamp(at), row["occurrence_id"]),
+                )
+            return refreshed
+        return context
+
+    def _block_initial_row(self, occurrence_id: str, *, reason: str, at: datetime) -> None:
+        self._set_terminal_state(occurrence_id, "expired", at=at, allowed_states=("pending_initial",))
+        self.agenda_background.record_blocked_if_undispatched(occurrence_id, reason=reason, at=at)
+
     def plan_row(self, row, at: datetime, *, schedule):
         """Evaluate one due reminder/follow-up row and build a ContactSchedule plan, or None."""
         occurrence_id = row["occurrence_id"]
+        is_initial = row["state"] == "pending_initial"
         context = TaskContext.restore(json.loads(row["context_json"]))
         if context.scope.kind is not ScopeKind.PRIVATE or not context.scope.is_resolved:
-            self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
-            return None
-        if not self.tasks.authorize_context(context, action="reminder.deliver", observed_at=at).is_success:
-            self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
+            if is_initial:
+                self._block_initial_row(occurrence_id, reason="reminder_private_route_required", at=at)
+            else:
+                self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
             return None
         reminder = self.agenda.repository.reminder(row["reminder_id"])
         if reminder is None or reminder.state != "active" or reminder.revision != row["reminder_revision"]:
             self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
             return None
+        auth = self.tasks.authorize_context(context, action="reminder.deliver", observed_at=at)
+        if auth.failure is not None and auth.failure.code == "role_binding_changed":
+            refreshed = self._refresh_continuous_context(row, reminder, context, at)
+            if refreshed != context:
+                context = refreshed
+                auth = self.tasks.authorize_context(context, action="reminder.deliver", observed_at=at)
+        if auth.failure is not None:
+            if is_initial:
+                self._block_initial_row(occurrence_id, reason=auth.failure.code, at=at)
+            else:
+                self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
+            return None
         try:
             self._validate_agenda_liveness(context, occurrence_id, row["reminder_id"], at)
-        except TaskError:
-            self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
+        except TaskError as error:
+            if is_initial and error.code not in ("preparation_unavailable", "occurrence_superseded"):
+                self._block_initial_row(occurrence_id, reason=error.code, at=at)
+            else:
+                self._set_terminal_state(occurrence_id, "cancelled_by_user", at=at)
             return None
 
         expires_at = datetime.fromisoformat(row["expires_at"])
         if at > expires_at:
             self._set_terminal_state(occurrence_id, "expired", at=at)
-            if row["state"] == "pending_initial":
+            if is_initial:
                 self.agenda_background.record_missed_deadline_if_undispatched(occurrence_id, at=at)
             return None
 
@@ -792,8 +885,8 @@ class ReminderVoiceEvents:
                         ),
                     )
 
-    def on_delivery_failed(self, *, marker: dict, at: datetime) -> None:
-        """Handle terminal delivery failure without looping or duplicating sends."""
+    def on_delivery_failed(self, *, marker: dict, at: datetime, reason: str = "delivery_failed") -> None:
+        """Handle terminal delivery failure: attempt one static fallback within catchup window."""
         if not table_exists(self.runtime, FOLLOWUP_TABLE):
             return
         at = normalize_utc(at, field="delivery failure time")
@@ -803,7 +896,34 @@ class ReminderVoiceEvents:
             return
         if marker["kind"] == "reminder_due":
             if row["state"] == "pending_initial":
+                queued = self.agenda_background.queue_static_fallback(
+                    occurrence_id, at=at, allow_replace_failed_voice=True,
+                )
+                if queued:
+                    self._set_terminal_state(occurrence_id, "completed", at=at, allowed_states=("pending_initial",))
+                    logger.warning(
+                        "V2 agenda persona reminder delivery failed; queued static fallback occurrence=%s reminder=%s reason=%s",
+                        occurrence_id[:16], row["reminder_id"][:32], reason,
+                    )
+                    return
                 self._set_terminal_state(occurrence_id, "expired", at=at, allowed_states=("pending_initial",))
+                logger.warning(
+                    "V2 agenda persona reminder delivery failed without fallback occurrence=%s reminder=%s reason=%s",
+                    occurrence_id[:16], row["reminder_id"][:32], reason,
+                )
+                reminder = self.agenda.repository.reminder(row["reminder_id"])
+                if reminder is not None and reminder.state == "active":
+                    record_dispatch_notice(
+                        self.runtime,
+                        occurrence_id=occurrence_id,
+                        reminder_id=reminder.reminder_id,
+                        target=reminder.target,
+                        kind="delivery_failed",
+                        reason_code=reason,
+                        due_at=datetime.fromisoformat(row["due_at"]),
+                        now=at,
+                        ttl_seconds=self.agenda_background.policy.notice_ttl_seconds,
+                    )
             return
         if marker["kind"] == "reminder_followup" and row["state"] == "active":
             exp_at = datetime.fromisoformat(row["expires_at"])
@@ -838,6 +958,10 @@ class ReminderVoiceEvents:
         elif outcome is not None and getattr(outcome, "is_success", False):
             run_result = outcome.unwrap()
             failure_code = getattr(run_result, "failure_code", None) or getattr(run_result, "refused", None)
+            if failure_code is None:
+                task = getattr(run_result, "task", None)
+                if getattr(task, "state", None) in ("failed", "expired", "dead_letter"):
+                    failure_code = getattr(task, "reason", None) or "worker_error"
 
         if marker["kind"] == "reminder_due":
             dispatch = self.runtime.read_one(
@@ -857,6 +981,22 @@ class ReminderVoiceEvents:
                             WHERE occurrence_id = ? AND state = 'pending_initial'""",
                         (stamp(at + TRANSIENT_RETRY_DELAY), stamp(at), occurrence_id),
                     )
+                return
+            if (failure_code in MODEL_TRANSIENT_RETRY_ERRORS
+                    and row["retry_count"] < MODEL_TRANSIENT_RETRY_LIMIT
+                    and at + MODEL_TRANSIENT_RETRY_DELAY < exp_at):
+                retry_at = at + MODEL_TRANSIENT_RETRY_DELAY
+                with self.runtime.transaction() as connection:
+                    connection.execute(
+                        f"""UPDATE {FOLLOWUP_TABLE}
+                            SET retry_count = retry_count + 1, next_followup_at = ?, updated_at = ?
+                            WHERE occurrence_id = ? AND state = 'pending_initial'""",
+                        (stamp(retry_at), stamp(at), occurrence_id),
+                    )
+                logger.warning(
+                    "V2 agenda persona reminder transient compose failure retry scheduled occurrence=%s reminder=%s reason=%s next_at=%s",
+                    occurrence_id[:16], row["reminder_id"][:32], failure_code, stamp(retry_at),
+                )
                 return
             self.fallback_to_static(occurrence_id, at=at)
             return

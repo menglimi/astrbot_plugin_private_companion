@@ -1642,6 +1642,10 @@ class CoreReplyToolSession:
                        "reminder.read": app.agenda.read_reminder, "reminder.list": app.agenda.list_reminders,
                        "operation.lookup": app.agenda.receipt}
             payload = require(readers[action](context.actor, target=target, observed_at=app.tasks.now(), **parameters))
+            if action == "reminder.read":
+                payload = app.agenda.present_reminder(payload)
+            elif action == "reminder.list":
+                payload = tuple(app.agenda.present_reminder(item) for item in payload)
             return {"state": "succeeded", "effect": "none", "payload": payload}
         if owner == "memory":
             memory = app.tools.memory
