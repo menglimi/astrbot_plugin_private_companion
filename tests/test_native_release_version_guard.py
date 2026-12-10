@@ -35,12 +35,12 @@ class NativeReleaseVersionGuardTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"VALUE = 1\n")
 
-    def test_baseline_tracks_all_seven_runtime_artifact_hashes(self):
+    def test_baseline_tracks_all_six_runtime_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.source_tree(root)
             hashes = native_artifact_hashes(native_artifact_source_files(root))
-            self.assertEqual(set(hashes), {"content", "game", "image", "live", "reality", "screen", "together"})
+            self.assertEqual(set(hashes), {"content", "image", "live", "reality", "screen", "together"})
             baseline = native_baseline_document("2.1.1", hashes)
             verify_native_baseline("2.1.1", hashes, baseline)
 

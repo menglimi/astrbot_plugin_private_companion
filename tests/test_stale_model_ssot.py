@@ -206,7 +206,6 @@ class StaleModelSSOTContractTests(unittest.TestCase):
                 for ext_name, doc in (
                     ("together", {"conversation": {"chat_provider_id": "stale-x", "vision_provider_id": "stale-x"}}),
                     ("reality", {"vision_provider_id": "stale-x"}),
-                    ("game", {"draw_guess": {"vision_provider_id": "stale-x"}}),
                 ):
                     p = root / "extensions" / ext_name / "config.json"
                     p.parent.mkdir(parents=True, exist_ok=True)
@@ -242,8 +241,7 @@ class StaleModelSSOTContractTests(unittest.TestCase):
                     detached_rooms={},
                 )
                 reality_svc = NS(config={"vision_provider_id": "stale-x"}, plugin_vision_provider_id="stale-x")
-                game_svc = NS(config={"draw_guess": {"vision_provider_id": "stale-x"}}, draw_guess_vision_provider_id="stale-x")
-                services = {"together": together_svc, "reality": reality_svc, "game": game_svc}
+                services = {"together": together_svc, "reality": reality_svc}
                 native_ext = NS(
                     service=lambda name: services.get(name),
                     together_execution={"model_provider_id": "stale-x"},
@@ -310,7 +308,6 @@ class StaleModelSSOTContractTests(unittest.TestCase):
                         "search",
                         "together",
                         "reality",
-                        "game",
                         "runtime_memory",
                     }.issubset(scopes),
                     f"missing scopes: {scopes}",

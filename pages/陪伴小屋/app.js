@@ -1509,7 +1509,7 @@ function renderFurniturePanel(id){
   const actions=[];
   if(entry.tab)actions.push(`<button type="button" data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
   else if(entry.detail)actions.push(`<button type="button" class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
-  if(entry.cap&&['screen','reality','image','together','game','live','content'].includes(entry.cap)){
+  if(entry.cap&&['screen','reality','image','together','live','content'].includes(entry.cap)){
     const section=({content:'output',image:'output',screen:'perception',reality:'perception'})[entry.cap]||'action';
     const targetAttr=entry.cap==='content'?' data-output-target="creation"':'';
     actions.push(`<button type="button" data-go="manage" data-manage="${section}"${targetAttr}>相关配置 ${I('arrow-up-right')}</button>`);
@@ -2653,7 +2653,7 @@ const directory=[
   {id:'content',station:'shelf',icon:'library-big',name:'创作书架',text:'原稿、作品与内容版本',detail:'books',cap:'content'},
   {id:'image',station:'image',icon:'camera',name:'画面工作室',text:'生成画面与素材设置',detail:'cap-image',cap:'image',color:'rose'},
   {id:'together',station:'together',icon:'phone',name:'共处电话',text:'通话、一起看与一起读小说',detail:'cap-together',cap:'together',color:'green'},
-  {id:'game',station:'game',icon:'dices',name:'游戏棋桌',text:'共同游玩与对局',detail:'cap-game',cap:'game',color:'amber'},
+  {id:'game-companion',station:'game',icon:'dices',name:'游戏棋桌',text:'外部游戏扩展；需安装星光游戏伴侣',detail:'cap-game_companion',cap:'game_companion',color:'amber'},
   {id:'screen',station:'ext-000000000000000000000001',model:'monitor',accent:'#7e91b5',icon:'monitor',name:'屏幕台',text:'屏幕来源与观察范围',detail:'cap-screen',cap:'screen'},
   {id:'reality',station:'ext-000000000000000000000002',model:'pedestal',accent:'#84a091',icon:'radio-tower',name:'现实设备台',text:'真实设备、场所与动作结果',detail:'cap-reality',cap:'reality',color:'green'},
   {id:'live',icon:'mic-vocal',name:'直播与表演',text:'节目、场景与角色呈现',detail:'cap-live',cap:'live'},
@@ -3050,7 +3050,7 @@ function renderPerceptionProvider(spec){
 /* 感知首页只展示仪表盘，点击区域后在下方选择一个真实配置面板。
    角色级主动联系条件与主动联系页共用配置合同和保存服务；
    余额数据源与联系条件共用余额面板的两个子分区。 */
-/* 配置分区目录与七个面板一一对应。
+/* 配置分区目录与八个面板一一对应。
    子面板入口由 activatePerceptionTab 统一选择、聚焦和定位。
    目录仍用于校验外部跳转目标；感知页本身不再重复渲染一条横向导航。 */
 const perceptionToc=[
@@ -3460,7 +3460,7 @@ function renderDecisionOriginal(){
 }
 const actionDomains=[
   {id:'together',provider:'together',icon:'heart-handshake',title:'共处与陪伴',destination:'action'},
-  {id:'game',provider:'game',icon:'dices',title:'游玩与棋局',
+  {id:'game',provider:'game_companion',icon:'dices',title:'游玩与棋局',
    destination:'contact',destinationLabel:'邀请与联系节奏',destinationIcon:'heart-handshake'},
   {id:'reality',provider:'reality',icon:'radio',title:'现实设备',
    destination:'perception',destinationLabel:'设备接入与授权',destinationIcon:'scan-eye'}
@@ -6165,7 +6165,6 @@ const allFeatureDomainOf=Object.fromEntries(
 );
 const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation']);
 const ALL_FEATURE_NATIVE_EXTENSIONS=[
-  {id:'game',name:'游戏棋桌',icon:'dices',desc:'聊天内游戏、网页房间与棋类引擎',defaultBoolCount:27,detail:'cap-game'},
   {id:'live',name:'直播与表演',icon:'mic-vocal',desc:'VTube Studio、Live2D、OBS 与字幕表演',defaultBoolCount:59,detail:'cap-live'},
   {id:'reality',name:'现实触及',icon:'radio-tower',desc:'本机语音叫醒、摄像头、米家家居与手机端',defaultBoolCount:19,detail:'cap-reality'},
   {id:'together',name:'一起房间',icon:'phone',desc:'实时语音房间、一起看视频与一起读小说',defaultBoolCount:17,detail:'cap-together'},
@@ -7419,7 +7418,7 @@ function contentAssembleButton(){
 }
 function capabilitySurface(key){
   if(['content','image','screen'].includes(key))return bundledCapabilitySurface(key);
-  if(['reality','together','game','live'].includes(key))return `${key==='game'?'<div data-game-access-host></div>':''}<div data-native-extension-host="${key}">${consoleLoading('正在读取内置能力设置…')}</div>`;
+  if(['reality','together','live'].includes(key))return `<div data-native-extension-host="${key}">${consoleLoading('正在读取内置能力设置…')}</div>`;
   return '';
 }
 function definitions(rows){return `<dl class="definition-list">${rows.map(([label,value])=>`<div class="definition-row"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;}
@@ -7506,8 +7505,8 @@ function showDetail(id){
      一张只有「Content 授权：未装配」的静态卡片上，再也找不到装配按钮。 */
   if(id==='books'){openDetailDialog('创作书架',contentWorkspaceSurface());return;}
   const cap=id==='books'?'content':id==='album'?'image':id==='discoveries'?'news':id.startsWith('cap-')?id.slice(4):null;
-  if(['reality','together','game','live'].includes(cap)){
-    const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',game:'游戏棋桌',live:'直播与表演'})[cap];
+  if(['reality','together','live'].includes(cap)){
+    const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',live:'直播与表演'})[cap];
     openDetailDialog(label,capabilitySurface(cap));return;
   }
   if(cap&&![].includes(cap)){
@@ -7527,7 +7526,6 @@ function openDetailDialog(title,body){
   identityDialogMount=null;
   allFeatureDialogMount?.unmount?.();
   allFeatureDialogMount=null;
-  window.CompanionGameAccess?.unmount();
   const previousNativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');
   if(previousNativeHost)window.CompanionNativeExtensionPanel?.unmount(previousNativeHost);
   dialog.classList.remove('detail-dialog-settings','detail-dialog-native-extension');
@@ -7535,8 +7533,6 @@ function openDetailDialog(title,body){
   lastDetail=title;
   $('#dialogContent').innerHTML=`<header class="dialog-head"><h2 id="dialogTitle">${escapeHTML(title)}</h2><button class="icon-button" data-close-detail aria-label="关闭详情">${I('x')}</button></header><div class="dialog-body">${body}</div>`;
   const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');
-  const gameAccessHost=$('#dialogContent').querySelector('[data-game-access-host]');
-  if(gameAccessHost)window.CompanionGameAccess?.mount(gameAccessHost);
   if(nativeHost){
     dialog.classList.add('detail-dialog-native-extension');
     window.CompanionNativeExtensionPanel?.mount(nativeHost,{extensionId:nativeHost.dataset.nativeExtensionHost});
@@ -9836,7 +9832,7 @@ document.addEventListener('submit',event=>{
      弹窗里现在不会有 data-form 表单，保留这条兜底防止未捕获的提交刷新页面。 */
   const form=event.target;if(!form.dataset.form)return;event.preventDefault();
 });
-$('#detailDialog').addEventListener('close',()=>{identityDialogMount?.unmount?.();identityDialogMount=null;allFeatureDialogMount?.unmount?.();allFeatureDialogMount=null;window.CompanionGameAccess?.unmount();const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');if(nativeHost)window.CompanionNativeExtensionPanel?.unmount(nativeHost);const d=$('#detailDialog');const finishClasses=()=>{if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}if(!d.open)d.classList.remove('detail-dialog-settings','detail-dialog-native-extension');};const reduced=document.documentElement?.dataset?.motion==='off'||document.body?.classList?.contains?.('reduce-motion')||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;if(reduced){finishClasses();}else{if(detailCloseTimer)clearTimeout(detailCloseTimer);d.addEventListener('transitionend',event=>{if(event.target===d&&event.propertyName==='transform'&&!d.open)finishClasses();},{once:true});detailCloseTimer=setTimeout(finishClasses,260);}if(dialogReturnFocus?.isConnected)dialogReturnFocus.focus({preventScroll:true});else if(dialogReturnFurniture)document.querySelector('[data-furniture="'+dialogReturnFurniture+'"]')?.focus({preventScroll:true});else document.querySelector('[data-detail="'+lastDetail+'"]')?.focus({preventScroll:true});});
+$('#detailDialog').addEventListener('close',()=>{identityDialogMount?.unmount?.();identityDialogMount=null;allFeatureDialogMount?.unmount?.();allFeatureDialogMount=null;const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');if(nativeHost)window.CompanionNativeExtensionPanel?.unmount(nativeHost);const d=$('#detailDialog');const finishClasses=()=>{if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}if(!d.open)d.classList.remove('detail-dialog-settings','detail-dialog-native-extension');};const reduced=document.documentElement?.dataset?.motion==='off'||document.body?.classList?.contains?.('reduce-motion')||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;if(reduced){finishClasses();}else{if(detailCloseTimer)clearTimeout(detailCloseTimer);d.addEventListener('transitionend',event=>{if(event.target===d&&event.propertyName==='transform'&&!d.open)finishClasses();},{once:true});detailCloseTimer=setTimeout(finishClasses,260);}if(dialogReturnFocus?.isConnected)dialogReturnFocus.focus({preventScroll:true});else if(dialogReturnFurniture)document.querySelector('[data-furniture="'+dialogReturnFurniture+'"]')?.focus({preventScroll:true});else document.querySelector('[data-detail="'+lastDetail+'"]')?.focus({preventScroll:true});});
 $('#detailDialog').addEventListener('click',event=>{if(event.target!==event.currentTarget)return;const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeDetail();});
 $('#searchDialog')?.addEventListener?.('cancel',event=>{
   event.preventDefault();

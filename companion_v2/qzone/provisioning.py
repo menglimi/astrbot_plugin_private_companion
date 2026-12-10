@@ -1,7 +1,7 @@
 """Idempotent private-route provisioning and static tool gating for QQ Zone.
 
-Follows the exact same contract as ``companion_v2.conversation.content.provisioning``
-and ``astrbot_host.game_access``:
+Follows the same private-route provisioning contract as
+``companion_v2.conversation.content.provisioning``:
 
 * When ``qzone.enabled`` is ``False`` (the default), nothing is provisioned and
   no Qzone tool is exposed to the model (zero prompt or KV-cache overhead).

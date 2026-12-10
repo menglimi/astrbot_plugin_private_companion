@@ -57,7 +57,7 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         reality._reality_touch_query_audio_devices = lambda: self.fail('status must not scan devices')
         result = await self.call()
         self.assertEqual(result["status"], "ok", result)
-        self.assertEqual(set(result["data"]["extensions"]), {"reality", "together", "game", "live"})
+        self.assertEqual(set(result["data"]["extensions"]), {"reality", "together", "live"})
         self.assertIn("management", result["data"]["extensions"]["reality"])
         live = result["data"]["extensions"]["live"]
         self.assertFalse(live["management"]["connected"])

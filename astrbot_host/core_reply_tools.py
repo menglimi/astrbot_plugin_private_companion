@@ -40,13 +40,6 @@ from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE
 from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-from .core_reply_tool_consolidation import (
-    active_game_kinds_for_session,
-    authorized_game_kinds,
-    game_kind_for_action,
-    gate_game_tools,
-    resolve_game_open_call,
-)
 from .core_reply_tool_execution import executor_for, supports_native_external
 
 
@@ -127,11 +120,6 @@ def clear_core_reply_tool_caches() -> None:
     except Exception:
         pass
     try:
-        from .game_access import clear_game_access_cache
-        clear_game_access_cache()
-    except Exception:
-        pass
-    try:
         from companion_v2.conversation.content.provisioning import clear_content_access_cache
         clear_content_access_cache()
     except Exception:
@@ -178,6 +166,7 @@ LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
     "tavily_",
     "bsk_search",
     "bsk_fetch",
+    "game_companion_",
 )
 
 
@@ -673,7 +662,7 @@ class CoreReplyToolSession:
                 pass
         return False
 
-    def _manifest_cache_key(self, *, include_gated_games: bool):
+    def _manifest_cache_key(self):
         runtime = getattr(self.application, "runtime", None)
         epoch_token = capability_config_epoch_token(runtime)
         if epoch_token is None:
@@ -683,12 +672,6 @@ class CoreReplyToolSession:
         role_id = getattr(getattr(context, "role_binding", None), "role", None)
         scope = getattr(context, "scope", None)
         omit_choose = self._omit_group_participation_choose() if scope.kind is ScopeKind.GROUP else False
-        static_tools = bool(_field(self.prepared, "static_window_tools", False))
-        active_games = (
-            frozenset()
-            if (include_gated_games or static_tools or scope.kind is ScopeKind.GROUP and self.group_tool_profile in ("lean", "standard"))
-            else active_game_kinds_for_session(self)
-        )
         tools = getattr(app, "tools", None)
         external = getattr(tools, "external", None)
         ext_providers = getattr(external, "providers", None)
@@ -742,9 +725,6 @@ class CoreReplyToolSession:
             self.private_tool_profile,
             self.private_tool_groups,
             omit_choose,
-            include_gated_games,
-            static_tools,
-            active_games,
             platform_name,
             ext_key,
             tools_catalog_actions,
@@ -754,23 +734,21 @@ class CoreReplyToolSession:
             _field(self.prepared, "native_input") is not None,
         )
 
-    def catalog(self, *, include_gated_games: bool = False):
+    def catalog(self):
         turn_cache = getattr(self, "_catalog_cache", None)
-        if isinstance(turn_cache, dict) and include_gated_games in turn_cache:
-            return turn_cache[include_gated_games]
+        if turn_cache is not None:
+            return turn_cache
         app = self.application
         app.require_running()
-        cache_key = self._manifest_cache_key(include_gated_games=include_gated_games)
+        cache_key = self._manifest_cache_key()
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=False)
                 cached = app_bucket.get(cache_key) if app_bucket is not None else None
             if cached is not None:
-                if not isinstance(turn_cache, dict):
-                    self._catalog_cache = {}
-                self._catalog_cache[include_gated_games] = cached
+                self._catalog_cache = cached
                 return cached
-        result = self._build_catalog(include_gated_games=include_gated_games)
+        result = self._build_catalog()
         if cache_key is not None:
             with _MANIFEST_CACHE_LOCK:
                 app_bucket = _manifest_cache_bucket(app, create=True)
@@ -779,12 +757,10 @@ class CoreReplyToolSession:
                         oldest = next(iter(app_bucket))
                         app_bucket.pop(oldest, None)
                     app_bucket[cache_key] = result
-        if not isinstance(turn_cache, dict):
-            self._catalog_cache = {}
-        self._catalog_cache[include_gated_games] = result
+        self._catalog_cache = result
         return result
 
-    def _build_catalog(self, *, include_gated_games: bool = False):
+    def _build_catalog(self):
         app, context = self.application, self.context
         tools = app.tools
         offered = []
@@ -903,14 +879,6 @@ class CoreReplyToolSession:
             # Execution-time admission strictly enforces core-admin permission.
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
             return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
-        if not include_gated_games:
-            static_tools = bool(_field(self.prepared, "static_window_tools", False))
-            active_games = frozenset() if static_tools else active_game_kinds_for_session(self)
-            offered = gate_game_tools(
-                offered,
-                active_kinds=active_games,
-                wrap_offered=_OfferedTool,
-            )
         if self.context.scope.kind is ScopeKind.PRIVATE:
             offered = self._prune_disabled_private_relay(offered)
             offered = self._prune_disabled_private_qzone(offered)
@@ -1236,14 +1204,6 @@ class CoreReplyToolSession:
             if offered is None:
                 if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
                     offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
-                else:
-                    gated_kind = game_kind_for_action(action)
-                    if gated_kind is not None and gated_kind in active_game_kinds_for_session(self):
-                        offered = next(
-                            (item for item in self.catalog(include_gated_games=True)
-                             if item.spec.action == action),
-                            None,
-                        )
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
             schema = json.loads(offered.spec.parameters_json)
@@ -1280,22 +1240,6 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
-            elif offered.owner == "game_launcher":
-                full_offered = self.catalog(include_gated_games=True)
-                create_action, create_args = resolve_game_open_call(
-                    arguments,
-                    authorized_kinds=frozenset(authorized_game_kinds(full_offered)),
-                )
-                external = getattr(self.application.tools, "external", None)
-                provider = external.providers.get(create_action) if external is not None else None
-                if provider is not None:
-                    external.admit(provider.descriptor, self.context, self.application.tasks.now())
-                call_id = native_call_id(wrapper, action, arguments)
-                result = await executor_for(self.application).execute(self, call_id, create_action, create_args)
-                if isinstance(result, dict) and result.get("state") == "succeeded":
-                    active_kinds = self.state.setdefault("_active_game_kinds", set())
-                    if isinstance(active_kinds, set):
-                        active_kinds.add(arguments["game_type"])
             elif offered.owner == "agenda":
                 try:
                     canonical_action, canonical_args = resolve_agenda_action(action, arguments)
@@ -1772,8 +1716,6 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
                 and (profile == "full" or "extensions" in custom_groups)):
             from .content_access import ensure_content_access
             ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
-            from .game_access import ensure_game_access
-            ensure_game_access(application.runtime, session.context, observed_at=application.tasks.now())
             from .qzone_access import ensure_qzone_access
             ensure_qzone_access(application, session.context, observed_at=application.tasks.now())
         media_enabled = (
@@ -1903,8 +1845,6 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
         if ext_enabled:
             from .content_access import ensure_content_access
             ensure_content_access(application.runtime, session.context, observed_at=now)
-            from .game_access import ensure_game_access
-            ensure_game_access(application.runtime, session.context, observed_at=now)
             from .qzone_access import ensure_qzone_access
             ensure_qzone_access(application, session.context, observed_at=now)
         from .image_access import ensure_image_access, is_chat_image_effectively_enabled

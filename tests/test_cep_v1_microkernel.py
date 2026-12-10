@@ -62,7 +62,7 @@ def _system_hash(text: str) -> str:
 
 
 class _StubGateway(MobileGatewayMixin):
-    def __init__(self, api, *, context=None, builtin_game=None):
+    def __init__(self, api, *, context=None):
         if not hasattr(api, "reality_mobile_context"):
             api.reality_mobile_context = lambda uid: {
                 "schema": "companion.reality-mobile-context.v1",
@@ -75,7 +75,6 @@ class _StubGateway(MobileGatewayMixin):
             }
         self.api = api
         self.context = context if context is not None else NS(get_all_stars=lambda: ())
-        self._builtin_game = builtin_game
         self._mobile_gateway_init()
         self._cfg_map = {
             "mobile.enabled": True,
@@ -99,8 +98,6 @@ class _StubGateway(MobileGatewayMixin):
         return self.api
 
     def native_extension(self, extension_id: str):
-        if extension_id == "game":
-            return self._builtin_game
         return None
 
     def store_test_session(self, token: str, user_id: str, device_name: str = "TestPhone") -> None:
@@ -163,7 +160,6 @@ class CepV1StaticHygieneTests(unittest.TestCase):
 
     FORBIDDEN_TOKENS = (
         "map_companion",
-        "game_companion",
         "astrbot_plugin_map_companion",
         "astrbot_plugin_game_companion",
     )
@@ -333,10 +329,10 @@ class Matrix1ZeroExtensionsTests(unittest.IsolatedAsyncioTestCase):
         resp = await gw._mobile_extension_dispatch(fake_req)
         self.assertEqual(resp.status, 404)
 
-        # /status reports native_v2 only and no stray features
+        # /status reports no game provider and no stray features
         status_body = await gw._mobile_status_response({"user_id": "u1"}, session_token=TOKEN)
         data = status_body["data"]
-        self.assertEqual(data["games"]["providers"], ["native_v2"])
+        self.assertEqual(data["games"]["providers"], [])
         self.assertNotIn("features", data)
 
         # /health stays lightweight
@@ -353,6 +349,7 @@ class Matrix1ZeroExtensionsTests(unittest.IsolatedAsyncioTestCase):
                 "qr_redeem": True,
                 "device_management": True,
                 "events_ws": True,
+                "health_snapshot": True,
                 "map_proxy": False,
             },
         )
@@ -707,11 +704,10 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         ext_calls = []
 
         class _FakeExternalGameProvider:
-            room_server = NS(local_base_url="http://127.0.0.1:6331")
-
-            def mobile_status(self, user_id):
+            def mobile_status(self, user_id, *, via_mobile_gateway=False):
                 return {
                     "available": True,
+                    "enabled": True,
                     "ready": True,
                     "running": True,
                     "games": [
@@ -738,7 +734,7 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
                 ext_calls.append((user_id, game_type, via_mobile_gateway, request_id))
                 return {
                     "room_id": "ext-room-99",
-                    "url": "http://127.0.0.1:6331/room/tok99?visitor_token=vis_secret_42&embed=1",
+                    "url": "http://127.0.0.1:6331/room/tok99?visitor_token=[SECRET]",
                     "game_type": game_type,
                     "engine": "external_plugin",
                     "reused_room": False,
@@ -746,33 +742,57 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
                     "uncertain": False,
                 }
 
-        ext_provider = _FakeExternalGameProvider()
-        builtin_calls = []
+            def local_base_url(self):
+                return "http://127.0.0.1:6331"
 
-        async def builtin_create(session_token, req_id, game_type, *, via_mobile_gateway=False):
-            builtin_calls.append((req_id, game_type, via_mobile_gateway))
+        ext_provider = _FakeExternalGameProvider()
+        game_tok = api.register_mobile_game_provider("external_plugin", ext_provider)
+
+        def game_status(session_token):
+            registered = api.extension_bus.mobile_game_providers.active_providers()
+            if not registered:
+                return {
+                    "matched": True,
+                    "available": False,
+                    "enabled": False,
+                    "running": False,
+                    "ready": False,
+                    "games": [],
+                    "game_items": [],
+                    "providers": [],
+                    "blockers": ["移动游戏 Provider 未注册"],
+                    "reason": "external_game_plugin_missing",
+                }
+            provider_id, provider = registered[0]
+            result = provider.mobile_status("u-7", via_mobile_gateway=True)
+            items = result.get("games", [])
             return {
-                "state": "succeeded",
-                "result": {
-                    "url": "http://127.0.0.1:6323/native/nat_tok_1",
-                    "room_id": "nat-1",
-                    "game_type": game_type,
-                    "engine": "native_v2",
-                },
+                "matched": True,
+                **result,
+                "provider_id": provider_id,
+                "game_items": items,
             }
 
-        builtin_game = NS(room_server=NS(local_base_url="http://127.0.0.1:6323"))
+        async def game_create(session_token, request_id, game_type, *, via_mobile_gateway=False):
+            registered = api.extension_bus.mobile_game_providers.active_providers()
+            if not registered:
+                raise RuntimeError("mobile game provider unavailable")
+            _provider_id, provider = registered[0]
+            result = await provider.mobile_create_room(
+                "u-7",
+                game_type.removeprefix("native_v2:"),
+                via_mobile_gateway=via_mobile_gateway,
+                request_id=request_id,
+            )
+            return {"state": "succeeded", "result": result}
+
         gw_api = NS(
             extension_bus=api.extension_bus,
-            companion_v2_mobile_game_status=lambda _tok: {
-                "matched": True,
-                "available": True,
-                "enabled": True,
-                "running": True,
-                "ready": True,
-                "games": ["gomoku"],
-            },
-            companion_v2_mobile_game_create=builtin_create,
+            companion_v2_external_game_available=lambda: bool(
+                api.extension_bus.mobile_game_providers.active_providers()
+            ),
+            companion_v2_mobile_game_status=game_status,
+            companion_v2_mobile_game_create=game_create,
             companion_v2_mobile_together_status=lambda _tok, via_mobile_gateway=False: {
                 "matched": True,
                 "available": False,
@@ -781,27 +801,20 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
                 "modes": [],
             },
         )
-        gw = _StubGateway(gw_api, context=host_ctx, builtin_game=builtin_game)
+        gw = _StubGateway(gw_api, context=host_ctx)
         gw.store_test_session(TOKEN, "u-7", "PhoneG")
 
-        # Register external game provider via CEP v1 API
-        game_tok = api.register_mobile_game_provider("external_plugin", ext_provider)
-
-        # GET /status merges providers and metadata
         status_body = await gw._mobile_status_response({"user_id": "u-7"}, session_token=TOKEN)
         games_block = status_body["data"]["games"]
         self.assertTrue(games_block["available"])
         self.assertTrue(games_block["ready"])
-        self.assertEqual(games_block["providers"], ["native_v2", "external_plugin"])
+        self.assertEqual(games_block["providers"], ["external_plugin"])
         by_type = {item["game_type"]: item for item in games_block["games"]}
-        self.assertIn("native_v2:gomoku", by_type)
         self.assertIn("werewolf", by_type)
         self.assertNotIn("disabled_game", by_type)
         for key in ("label", "title", "enabled", "engine", "source", "category", "tags", "icon", "description", "min_players", "max_players", "supports_lite_ui"):
-            self.assertIn(key, by_type["native_v2:gomoku"])
             self.assertIn(key, by_type["werewolf"])
 
-        # POST /game/room/create for external game preserves ?visitor_token=
         ext_state = _MobileRequestState(
             headers={"authorization": f"Bearer {TOKEN}"},
             payload={"game_type": "werewolf", "request_id": "req-ext-1"},
@@ -818,7 +831,7 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ext_data["engine"], "external_plugin")
         self.assertEqual(
             ext_data["url"],
-            "https://companion.example.test:6322/room/tok99?visitor_token=vis_secret_42&embed=1",
+            "https://companion.example.test:6322/room/tok99?visitor_token=[SECRET]",
         )
         self.assertEqual(ext_data["room_url"], ext_data["url"])
         self.assertFalse(ext_data["reused_room"])
@@ -826,24 +839,8 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ext_data["uncertain"])
         self.assertEqual(ext_calls, [("u-7", "werewolf", True, "req-ext-1")])
 
-        # POST /game/room/create for native_v2:gomoku dispatches to built-in
-        nat_state = _MobileRequestState(
-            headers={"authorization": f"Bearer {TOKEN}"},
-            payload={"game_type": "native_v2:gomoku", "request_id": "req-nat-1"},
-        )
-        t_ctx2 = _mobile_request_state.set(nat_state)
-        try:
-            nat_body, nat_code = await gw.mobile_create_game_room()
-        finally:
-            _mobile_request_state.reset(t_ctx2)
-        self.assertEqual(nat_code, 200)
-        self.assertEqual(nat_body["data"]["engine"], "native_v2")
-        self.assertEqual(nat_body["data"]["room_url"], "https://companion.example.test:6322/native/nat_tok_1")
-        self.assertEqual(builtin_calls, [("req-nat-1", "native_v2:gomoku", True)])
-
-        # Proxy physical isolation: /room/* & /api/room/* & Referer:/room/ -> ext_game; /native/* -> game
         self.assertEqual(gw._mobile_room_upstream("ext_game"), "http://127.0.0.1:6331")
-        self.assertEqual(gw._mobile_room_upstream("game"), "http://127.0.0.1:6323")
+        self.assertEqual(gw._mobile_room_upstream("game"), "http://127.0.0.1:6331")
 
         routed_services = []
 
@@ -855,29 +852,24 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
             await gw._mobile_game_room_proxy(NS(raw_path="/room/tok99", headers={}))
             await gw._mobile_game_room_proxy(NS(raw_path="/api/room/tok99/state", headers={}))
             await gw._mobile_room_assets_proxy(NS(raw_path="/assets/app.js", headers={"Referer": "https://x/room/tok99"}))
-            await gw._mobile_room_assets_proxy(NS(raw_path="/assets/app.js", headers={"Referer": "https://x/native/nat1"}))
         self.assertEqual(
             routed_services,
             [
                 ("/room/tok99", "ext_game"),
                 ("/api/room/tok99/state", "ext_game"),
                 ("/assets/app.js", "ext_game"),
-                ("/assets/app.js", "game"),
             ],
         )
 
-        # Hot unregister restores built-in fallback & providers == ["native_v2"]
         self.assertTrue(api.unregister_mobile_game_provider(game_tok))
         self.assertEqual(gw._mobile_room_upstream("ext_game"), "")
         after_status = await gw._mobile_status_response({"user_id": "u-7"}, session_token=TOKEN)
-        self.assertEqual(after_status["data"]["games"]["providers"], ["native_v2"])
+        self.assertFalse(after_status["data"]["games"]["available"])
+        self.assertEqual(after_status["data"]["games"]["providers"], [])
 
-        # Duck-typing discovery without explicit registration also works without plugin name hardcoding
         duck_star = NS(root_dir_name="third_party_board_pack", activated=True, star_cls=ext_provider)
         gw.context = NS(get_all_stars=lambda: (duck_star,))
-        discovered = gw._discover_external_game_provider()
-        self.assertIsNotNone(discovered)
-        self.assertIs(discovered[1], ext_provider)
+        self.assertIsNone(gw._discover_external_game_provider())
 
 
 class TravelFusionEngineTests(unittest.IsolatedAsyncioTestCase):
@@ -1852,6 +1844,9 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
         class _LoopbackBoundGameProvider:
             room_server = NS(local_base_url="http://127.0.0.1:6331")
 
+            def local_base_url(self):
+                return self.room_server.local_base_url
+
             def mobile_status(self, via_mobile_gateway=False):
                 seen_kwargs.append(via_mobile_gateway)
                 if not via_mobile_gateway:
@@ -1874,7 +1869,9 @@ class CepV1SynergyRegressionTests(unittest.IsolatedAsyncioTestCase):
                 "enabled": True,
                 "running": True,
                 "ready": True,
-                "games": ["gomoku"],
+                "provider_id": "starlight_ext",
+                "game_items": _LoopbackBoundGameProvider().mobile_status(via_mobile_gateway=True)["games"],
+                "games": ["avalon"],
             },
             companion_v2_mobile_together_status=lambda _tok, via_mobile_gateway=False: {
                 "matched": True,
@@ -2345,12 +2342,33 @@ class CepV1NeutralSnapshotAndEventTests(unittest.IsolatedAsyncioTestCase):
 
             # 2. CalendarPlanning.generate() emits kind="schedule" with canonical role_id + normalized items
             planner = CalendarPlanning(runtime)
+            calendar_rows = []
+
+            def calendar_occurrences(_context, **_kwargs):
+                return {"items": list(calendar_rows)}
+
+            def calendar_command(_context, *, identifier, action, data=None, planning=None, **_kwargs):
+                if action == "create" and isinstance(data, dict):
+                    anchor = datetime.fromisoformat(data["schedule"]["anchor"]).astimezone(timezone.utc)
+                    end = anchor + timedelta(minutes=data["duration_minutes"])
+                    calendar_rows.append({
+                        "id": "planned-piano",
+                        "kind": data["kind"],
+                        "state": "accepted",
+                        "title": data["title"],
+                        "interruptibility": (planning or {}).get("interruptibility", ""),
+                        "start": anchor.isoformat(),
+                        "end": end.isoformat(),
+                    })
+                return {"ok": True}
+
             planner.app = NS(
                 runtime=runtime,
                 tasks=NS(now=lambda: now),
                 calendar=NS(
                     records=NS(role_key=lambda _c: "rk-1"),
-                    command=lambda *a, **kw: {"ok": True},
+                    occurrences=calendar_occurrences,
+                    command=calendar_command,
                 ),
                 role_state=NS(settings=lambda _c: ({"planning_timezone": "Asia/Shanghai"}, "tok")),
                 state_maintenance=NS(bindings={}, mark_calendar_changed=lambda *a, **kw: None),

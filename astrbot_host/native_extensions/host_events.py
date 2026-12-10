@@ -24,8 +24,6 @@ def _events(controller, name):
     if owner is None:
         if name == "live":
             from .live.host_events import LiveHostEvents as EventOwner
-        elif name == "game":
-            from .game.host_events import GameHostEvents as EventOwner
         else:
             from .reality.host_events import RealityHostEvents as EventOwner
         owner = EventOwner(runtime, lambda: _active(controller, name) is runtime)
@@ -34,7 +32,7 @@ def _events(controller, name):
 
 
 def _dispatch(controller, method, *args):
-    for name in ("game", "reality", "live"):
+    for name in ("reality", "live"):
         try:
             owner = _events(controller, name)
             callback = getattr(owner, method, None)

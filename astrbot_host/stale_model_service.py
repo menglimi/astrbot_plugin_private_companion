@@ -210,7 +210,6 @@ _DEFAULT_WRITABLE_SCOPES = frozenset({
     "search",
     "together",
     "reality",
-    "game",
     "runtime_memory",
 })
 
@@ -223,7 +222,6 @@ _EXTENSION_FIELD_SPECS: tuple[tuple[str, str, str, tuple[str, ...], str], ...] =
     ("ext.together.chat_provider_id", "together", "conversation.chat_provider_id", ("text",), "一起房间 · 对话模型"),
     ("ext.together.vision_provider_id", "together", "conversation.vision_provider_id", ("text", "image"), "一起房间 · 视觉模型"),
     ("ext.reality.vision_provider_id", "reality", "vision_provider_id", ("text", "image"), "现实触及 · 视觉模型"),
-    ("ext.game.draw_guess.vision_provider_id", "game", "draw_guess.vision_provider_id", ("text", "image"), "你画我猜 · 视觉模型"),
 )
 
 
@@ -472,18 +470,6 @@ PROVIDER_REF_DESCRIPTORS: tuple[ProviderRefDescriptor, ...] = (
         "现实触及 · 视觉模型",
         ("text", "image"),
         "reality.vision_provider_id",
-    ),
-    ProviderRefDescriptor(
-        "ext.game.draw_guess.vision_provider_id",
-        "game",
-        "json_file",
-        "vision",
-        "set_empty",
-        True,
-        "extensions/game/config.json",
-        "你画我猜 · 视觉模型",
-        ("text", "image"),
-        "game.draw_guess.vision_provider_id",
     ),
     ProviderRefDescriptor(
         "ext.together.live_rooms",
@@ -1903,7 +1889,7 @@ def _scan_extensions(
     ext_root = data_root / "extensions"
     loaded_by_ext: dict[str, dict[str, Any]] = {}
 
-    for ext_name in ("together", "reality", "game"):
+    for ext_name in ("together", "reality"):
         cfg_path = ext_root / ext_name / "config.json"
         if cfg_path.is_file():
             try:
@@ -2262,7 +2248,7 @@ def _normalize_scopes(scopes: Any) -> set[str]:
         if name == "configuration":
             expanded.update({"model_tasks", "replacement_rules", "image_review", "image_output"})
         elif name == "extensions":
-            expanded.update({"together", "reality", "game"})
+            expanded.update({"together", "reality"})
         else:
             expanded.add(name)
     if not expanded:
@@ -3339,9 +3325,6 @@ def _replace_extensions(
             elif ext_name == "reality":
                 if "vision_provider_id" in allowed_keys and getattr(svc, "plugin_vision_provider_id", None) == from_pid:
                     setattr(svc, "plugin_vision_provider_id", to_pid)
-            elif ext_name == "game":
-                if "draw_guess.vision_provider_id" in allowed_keys and getattr(svc, "draw_guess_vision_provider_id", None) == from_pid:
-                    setattr(svc, "draw_guess_vision_provider_id", to_pid)
 
     if "together" in active_scopes:
         together_svc = _extension_service(controller, "together")
@@ -3755,7 +3738,7 @@ def replace_stale_provider(
         details.extend(search_details)
         skipped.extend(search_skipped)
 
-    if active_scopes & {"together", "reality", "game"}:
+    if active_scopes & {"together", "reality"}:
         ext_details, ext_skipped = _replace_extensions(
             controller,
             data_root,

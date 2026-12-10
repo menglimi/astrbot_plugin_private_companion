@@ -39,7 +39,7 @@ token = api.register_media_resolver(
 
 ## 3. 外部游戏接入（`register_mobile_game_provider`）
 
-适用于 `astrbot_plugin_game_companion` 等游戏插件，实现 `mobile_status` 与 `mobile_create_room`（可选 `mobile_rematch_room`）后直接注册到 `extension_api.register_mobile_game_provider(...)`，手机端大厅 `/status` 自动聚合其游戏目录并经主网关代理房间 HTTP/WS。
+游戏插件先检查 `extension_api.capabilities()["cep_primitives"]` 是否包含 `mobile_game_providers`，再将实现 `mobile_status` 和 `mobile_create_room` 的 Provider 注册到 `extension_api.register_mobile_game_provider(provider_id, provider, priority=50, is_active=...)`。可选实现 `mobile_rematch_room` 与 `local_base_url`。手机端 `/status` 聚合已注册 Provider 的游戏目录，建房和房间 HTTP/WS 由主网关代理。停用或重载时须通过 `unregister_mobile_game_provider(token)` 注销，宿主不扫描第三方插件模块或 Star 对象。
 
 ## 4. 命名空间隔离的移动端实时推送（`push_mobile_event`）
 

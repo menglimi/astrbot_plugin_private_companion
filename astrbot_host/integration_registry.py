@@ -1123,6 +1123,11 @@ class UnifiedCompanionExtensionAPI:
             "camera_authorized": camera_authorized,
         }
 
+    def companion_v2_external_game_available(self) -> bool:
+        if getattr(self.controller, "_terminated", False):
+            return False
+        return self._mobile_game.available()
+
     def companion_v2_mobile_game_status(self, session_token):
         return self._mobile_game.status(session_token)
 

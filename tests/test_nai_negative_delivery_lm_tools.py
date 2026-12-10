@@ -451,32 +451,13 @@ class LivingMemoryAndLeanToolsTests(unittest.TestCase):
         self.assertIn("recall_long_term_memory", injected)
         self.assertIn("不要调用已让位隐藏的 companion_v2_memory_query", injected)
 
-    def test_multi_session_wires_private_interrupt_mode_and_preserves_active_game_tools(self):
+    def test_multi_session_wires_private_interrupt_mode_without_forcing_static_tools(self):
         src = Path(__file__).resolve().parents[1] / "astrbot_host" / "multi_session.py"
         text = src.read_text(encoding="utf-8")
         self.assertIn('segmentation_settings["private_interrupt_mode"]', text)
         # Never force static_window_tools=True globally (would block active game move/close tools).
         self.assertNotIn('"static_window_tools": True', text)
 
-        # Verify idle turns keep invariant game.open-only surface while active rooms mount game.<kind>.*
-        from astrbot_host.core_reply_tool_consolidation import GAME_OPEN_ACTION, gate_game_tools
-        from astrbot_host.core_reply_tools import _OfferedTool
-        from companion_v2.model_gateway.models import ToolSpec
-
-        raw = [
-            _OfferedTool(ToolSpec("game.gomoku.create", "create", "{}"), "external"),
-            _OfferedTool(ToolSpec("game.gomoku.move", "move", "{}"), "external"),
-            _OfferedTool(ToolSpec("game.gomoku.close", "close", "{}"), "external"),
-            _OfferedTool(ToolSpec("game.gomoku.snapshot", "snap", "{}"), "external"),
-        ]
-        idle1 = gate_game_tools(raw, active_kinds=frozenset(), wrap_offered=_OfferedTool)
-        idle2 = gate_game_tools(raw, active_kinds=frozenset(), wrap_offered=_OfferedTool)
-        self.assertEqual([i.spec.action for i in idle1], [GAME_OPEN_ACTION])
-        self.assertEqual([i.spec.action for i in idle1], [i.spec.action for i in idle2])
-
-        active = gate_game_tools(raw, active_kinds=frozenset({"gomoku"}), wrap_offered=_OfferedTool)
-        self.assertIn("game.gomoku.move", {i.spec.action for i in active})
-        self.assertIn("game.gomoku.close", {i.spec.action for i in active})
 
 
 if __name__ == "__main__":
