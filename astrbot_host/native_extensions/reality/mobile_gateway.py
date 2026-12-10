@@ -978,6 +978,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'user_id': user_id,
                 'device_id': _clean_device_id(item.get('device_id')),
                 'device_name': _clean(item.get('device_name'), 120),
+                'platform': _clean(item.get('platform'), 24).lower() or 'android',
                 'created_at': _number(item.get('created_at'), now),
                 'last_seen_at': _number(item.get('last_seen_at'), now),
                 'expires_at': expires_at,
@@ -1009,6 +1010,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'user_id': user_id,
                 'device_id': _clean_device_id(rt_item.get('device_id')),
                 'device_name': _clean(rt_item.get('device_name'), 120),
+                'platform': _clean(rt_item.get('platform'), 24).lower() or 'android',
                 'created_at': _number(rt_item.get('created_at'), now),
                 'last_used_at': _number(rt_item.get('last_used_at'), now),
                 'expires_at': expires_at,
@@ -1264,6 +1266,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'user_id': user_id,
                     'device_id': _clean_device_id(entry.get('device_id')) or f'sess_{token_hash[:12]}',
                     'device_name': _clean(entry.get('device_name'), 120),
+                    'platform': _clean(entry.get('platform'), 24).lower() or 'android',
                     'created_at': _number(entry.get('created_at'), now),
                     'last_seen_at': _number(entry.get('last_seen_at'), now),
                     'expires_at': expires_at,
@@ -1315,6 +1318,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     'user_id': user_id,
                     'device_id': _clean_device_id(rt_entry.get('device_id')) or f'rt_{rt_hash[:12]}',
                     'device_name': _clean(rt_entry.get('device_name'), 120),
+                    'platform': _clean(rt_entry.get('platform'), 24).lower() or 'android',
                     'created_at': _number(rt_entry.get('created_at'), now),
                     'last_used_at': _number(rt_entry.get('last_used_at'), now),
                     'expires_at': expires_at,
@@ -2199,6 +2203,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'owner': 'astrbot_plugin_private_companion',
             'execution_path': 'v2_native',
             'gateway_version': PRODUCT_VERSION,
+            'supported_platforms': ['android', 'ios'],
             'capabilities': capabilities,
         }
         _ext_bodies, ext_caps, ext_features = await self._mobile_collect_extension_statuses(
@@ -2302,10 +2307,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 or host_context.get('user_id') != user_id):
             return self._mobile_json_error('该用户没有可验证的 V2 私聊身份', 403)
         now = time.time()
+        req_platform = _clean(payload.get('platform') or payload.get('client_platform'), 24)
         creds = self._mobile_issue_device_credentials(
             user_id,
-            device_name=_clean(payload.get('device_name'), 100) or '陪伴终端 Android',
+            device_name=_clean(payload.get('device_name'), 100),
             device_id=_clean_device_id(payload.get('device_id')),
+            platform=req_platform,
             now=now,
         )
         self._mobile_pair_rate_limited(succeeded=True)
@@ -2318,8 +2325,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         result['data']['refresh_token'] = creds['refresh_token']
         result['data']['refresh_expires_at'] = creds['refresh_expires_at']
         result['data']['device_id'] = creds['device_id']
+        result['data']['platform'] = creds['platform']
         result['data']['api_version'] = MOBILE_API_VERSION
-        logger.info('[RealityCompanion] Android 移动端已配对: user=%s device=%s', user_id, creds['device_name'])
+        logger.info('[RealityCompanion] 移动端已配对: user=%s platform=%s device=%s', user_id, creds['platform'], creds['device_name'])
         return (result, 200)
 
     async def mobile_status(self) -> tuple[dict[str, Any], int]:
@@ -2477,7 +2485,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             async with self._mobile_room_start_lock:
                 try:
                     access = await self._mobile_prepare_together_access(together)
-                    native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+                    native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
                     access_base = self._mobile_external_origin() if self._mobile_proxy_rooms_enabled() else str(access.get('url') or '')
                     native_local_allowed = native_client and self._mobile_proxy_rooms_enabled()
                     if mode == 'call' and (not native_local_allowed) and (not access_base or urlsplit(access_base).scheme.lower() != 'https'):
@@ -2510,7 +2518,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 )
             room = result.get('result', {}).get('room', {})
             room_url = self._mobile_room_url_via_gateway(str(room.get('url') or ''))
-            native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+            native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
             if mode == 'call' and urlsplit(room_url).scheme.lower() != 'https' and (not (native_client and self._mobile_proxy_rooms_enabled())):
                 return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409)
             bus = self._mobile_extension_bus()
@@ -2600,7 +2608,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if together is None or not callable(callback):
             return self._mobile_json_error('V2 一起房间服务不可用', 503)
         request_id = payload.get('request_id')
-        native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+        native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
         async with self._mobile_room_start_lock:
             try:
                 access = await self._mobile_prepare_together_access(together)

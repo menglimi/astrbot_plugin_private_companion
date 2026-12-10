@@ -63,6 +63,29 @@ window.CompanionNativeExtensionPanel = (() => {
     return h === "localhost" || h === "localhost.localdomain" || h === "0.0.0.0"
       || h === "::" || h === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h);
   }
+  function isPrivateOrTailscaleHost(hostname) {
+    const h = String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return false;
+    if (h.endsWith(".local")) return true;
+    const parts = h.split(".");
+    if (parts.length !== 4 || parts.some(p => !/^\d+$/.test(p))) return false;
+    const nums = parts.map(Number);
+    if (nums.some(n => n < 0 || n > 255)) return false;
+    const [a, b] = nums;
+    return a === 10
+      || (a === 192 && b === 168)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 100 && b >= 64 && b <= 127)
+      || (a === 169 && b === 254);
+  }
+  function mobilePlatformLabel(platform) {
+    const key = String(platform || "").trim().toLowerCase();
+    if (key === "ios") return "iOS";
+    if (key === "android") return "Android";
+    if (key === "desktop") return "桌面端";
+    if (key === "web") return "网页端";
+    return "";
+  }
   function evaluateMobileQrUrlWarning(raw, boundPort = 6322) {
     const text = String(raw || "").trim();
     if (!text) {
@@ -78,6 +101,9 @@ window.CompanionNativeExtensionPanel = (() => {
     const expectedPort = Number(boundPort) || 6322;
     if (parsed.port === 6185 && expectedPort !== 6185) {
       return {level:"error", block:true, text:`检测到端口 6185（AstrBot 管理面板端口），手机端应连接移动网关端口 ${expectedPort}。`};
+    }
+    if (!parsed.isHttps && !isPrivateOrTailscaleHost(parsed.hostname)) {
+      return {level:"warn", block:false, text:"检测到公网 HTTP 地址：Android 可直连，但 iOS 受系统 ATS 限制要求公网地址使用 https://（frp 隧道开启自动 HTTPS 并关闭「反代至 HTTPS」即可）。"};
     }
     if (parsed.explicitPort !== null && !parsed.isHttps && expectedPort > 0 && parsed.explicitPort !== expectedPort) {
       return {level:"warn", block:false, text:`当前地址端口（${parsed.explicitPort}）与移动网关监听端口（${expectedPort}）不一致；若未配置反代或端口映射请核对。`};
@@ -682,6 +708,9 @@ window.CompanionNativeExtensionPanel = (() => {
         try {
           qrSvgMarkup = window.CompanionLocalQr?.renderSvg?.(this.mobileQr.qr_uri, {ariaLabel:"手机扫码配对二维码"}) || "";
         } catch (_) { qrSvgMarkup = ""; }
+        if (!qrSvgMarkup && typeof this.mobileQr.qr_data_uri === "string" && this.mobileQr.qr_data_uri.startsWith("data:image/")) {
+          qrSvgMarkup = `<img class="mobile-qr-svg" src="${escape(this.mobileQr.qr_data_uri)}" alt="手机扫码配对二维码" width="220" height="220">`;
+        }
       }
       const qrChipsMarkup = netInfo.suggestions.length
         ? `<div class="mobile-qr-chips" role="group" aria-label="快速切换手机访问地址">${netInfo.suggestions.map(item => {
@@ -764,7 +793,9 @@ window.CompanionNativeExtensionPanel = (() => {
           }));
       const devicesListMarkup = rawDevices.length
         ? `<ul class="mobile-devices-list">${rawDevices.map(item => {
-            const devName = String(item.device_name || "Android 设备").trim() || "Android 设备";
+            const platformBadge = mobilePlatformLabel(item.platform);
+            const fallbackName = platformBadge ? `${platformBadge} 设备` : "移动端设备";
+            const devName = String(item.device_name || fallbackName).trim() || fallbackName;
             const devId = String(item.device_id || "").trim();
             const isOnline = item.online === true;
             const isPending = item.pending_host_validation === true;
@@ -780,6 +811,7 @@ window.CompanionNativeExtensionPanel = (() => {
               <div class="mobile-device-main">
                 <div class="mobile-device-title-row">
                   <strong>${escape(devName)}</strong>
+                  ${platformBadge ? `<span class="mobile-scope-pill">${escape(platformBadge)}</span>` : ""}
                   <span class="native-extension-status ${badgeTone}">${escape(badgeText)}</span>
                 </div>
                 <p class="mobile-device-meta">${escape(metaParts.join(" · "))}</p>
