@@ -1,0 +1,221 @@
+/* B站 配置页。布局照 astrbot_plugin_bili_scroll 的 pages/config：
+   顶栏（标题 + 搜索 + 展开收起 + 未保存计数 + 撤销 + 保存）+ 可折叠分组。
+   配色不走原版那套 741 行自有令牌，改用小屋的 --t-* / --sp-* / --fs-*，
+   免得 :root 里的通用名（--bg / --surface / --text）污染整个小屋。 */
+.bilicfg{display:flex;flex-direction:column;gap:var(--sp-4);}
+
+.bilicfg-bar{
+  display:flex;align-items:flex-end;gap:var(--sp-4);flex-wrap:wrap;
+  padding-bottom:var(--sp-3);border-bottom:1px solid var(--t-line);
+}
+.bilicfg-copy{min-width:0;flex:1;}
+.bilicfg-eyebrow{
+  display:block;font-size:var(--fs-micro);letter-spacing:.12em;text-transform:uppercase;
+  color:var(--t-text-faint);margin-bottom:2px;
+}
+.bilicfg-copy h3{font-size:var(--fs-title);font-weight:650;color:var(--t-text-strong);}
+.bilicfg-meta{font-size:var(--fs-micro);color:var(--t-text-faint);margin-top:2px;}
+
+.bilicfg-tools{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;}
+.bilicfg-search{display:flex;align-items:center;}
+.bilicfg-search input{
+  width:220px;padding:var(--sp-1) var(--sp-2);font-size:var(--fs-tiny);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface);color:var(--t-text);
+}
+.bilicfg-search input:focus{outline:none;border-color:var(--t-accent-ink);box-shadow:0 0 0 2px var(--t-accent-quiet);}
+/* 按钮统一用 pc 的 .button.small / .button.primary，不再另造一套。 */
+
+.bilicfg-dirty{
+  font-size:var(--fs-micro);color:var(--t-warn-ink);background:var(--t-warn-quiet);
+  border-radius:999px;padding:1px 9px;
+}
+
+.bilicfg-list{display:flex;flex-direction:column;gap:var(--sp-3);}
+.bilicfg-skeleton{
+  height:64px;border-radius:var(--r-md);
+  background:linear-gradient(90deg,var(--t-surface-soft),var(--t-surface-sunken),var(--t-surface-soft));
+  background-size:200% 100%;animation:bilicfg-shimmer 1.4s ease-in-out infinite;
+}
+@keyframes bilicfg-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+
+/* 分组：<details> 折叠，摘要行带组名与可见条目数。 */
+.bilicfg-group{
+  border:1px solid var(--t-line);border-radius:var(--r-md);
+  background:var(--t-surface);overflow:hidden;
+}
+.bilicfg-group-head{
+  display:flex;align-items:center;gap:var(--sp-2);
+  padding:var(--sp-3) var(--sp-4);cursor:pointer;list-style:none;
+  background:var(--t-surface-soft);
+}
+.bilicfg-group-head::-webkit-details-marker{display:none;}
+.bilicfg-group-head::after{
+  content:"";width:7px;height:7px;margin-left:auto;flex:none;
+  border-right:1.5px solid var(--t-text-faint);border-bottom:1.5px solid var(--t-text-faint);
+  transform:rotate(-45deg);transition:transform var(--dur-fast);
+}
+.bilicfg-group[open] > .bilicfg-group-head::after{transform:rotate(45deg);}
+.bilicfg-group-name{font-size:var(--fs-tiny);font-weight:650;color:var(--t-text-strong);}
+.bilicfg-group-count{
+  font-size:var(--fs-micro);color:var(--t-text-faint);font-variant-numeric:tabular-nums;
+}
+.bilicfg-group-body{padding:0 var(--sp-4);}
+
+/* 每行：标签 + 键名 + 未保存点 / 控件 / 说明。 */
+.bilicfg-row{
+  display:grid;grid-template-columns:minmax(0,1fr) auto;
+  gap:var(--sp-1) var(--sp-4);align-items:center;
+  padding:var(--sp-3) 0;border-top:1px solid var(--t-line);
+}
+.bilicfg-group-body > .bilicfg-row:first-child{border-top:0;}
+.bilicfg-row-head{display:flex;align-items:center;gap:var(--sp-2);min-width:0;}
+.bilicfg-label{font-size:var(--fs-tiny);color:var(--t-text-strong);}
+.bilicfg-key{
+  font-size:var(--fs-micro);color:var(--t-text-faint);
+  font-family:ui-monospace,Consolas,monospace;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40%;
+}
+.bilicfg-mark{
+  width:6px;height:6px;flex:none;border-radius:50%;background:transparent;
+  transition:background var(--dur-fast);
+}
+.bilicfg-mark.is-on{background:var(--t-warn-ink);}
+.bilicfg-row-control{display:flex;align-items:center;justify-content:flex-end;gap:var(--sp-2);}
+.bilicfg-row-hint{
+  grid-column:1 / -1;font-size:var(--fs-micro);line-height:1.6;color:var(--t-text-faint);
+}
+.bilicfg-row input[type=text],.bilicfg-row input[type=password],.bilicfg-row input[type=number],
+.bilicfg-row select,.bilicfg-row textarea{
+  min-width:180px;max-width:320px;padding:var(--sp-1) var(--sp-2);
+  font-size:var(--fs-tiny);border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface);color:var(--t-text);
+}
+.bilicfg-row textarea{min-height:64px;resize:vertical;line-height:1.6;}
+.bilicfg-row input:focus,.bilicfg-row select:focus,.bilicfg-row textarea:focus{
+  outline:none;border-color:var(--t-accent-ink);box-shadow:0 0 0 2px var(--t-accent-quiet);
+}
+.bilicfg-num{text-align:right;font-variant-numeric:tabular-nums;}
+
+/* 开关用 pc 的 .native-extension-switch（在 bundle.css 里），这里不再另定义一套。 */
+
+
+.bilicfg-empty,.bilicfg-fail{
+  padding:var(--sp-5);border:1px dashed var(--t-line-firm);border-radius:var(--r-md);
+  background:var(--t-surface-soft);font-size:var(--fs-tiny);color:var(--t-text-soft);
+}
+.bilicfg-fail strong{display:block;color:var(--t-text-strong);margin-bottom:var(--sp-1);}
+
+.bilicfg-toast{
+  position:sticky;bottom:0;align-self:center;margin-top:var(--sp-2);
+  padding:var(--sp-2) var(--sp-4);border-radius:var(--r-md);
+  background:var(--t-surface-raised);border:1px solid var(--t-line-firm);
+  box-shadow:var(--t-shadow-lift);font-size:var(--fs-tiny);color:var(--t-text-strong);
+  opacity:0;transform:translateY(6px);pointer-events:none;
+  transition:opacity var(--dur-fast),transform var(--dur-fast);
+}
+.bilicfg-toast.is-on{opacity:1;transform:translateY(0);}
+.bilicfg-toast.is-error{color:var(--t-warn-ink);border-color:var(--t-warn);}
+
+@media (max-width:760px){
+  .bilicfg-row{grid-template-columns:minmax(0,1fr);}
+  .bilicfg-row-control{justify-content:flex-start;}
+  .bilicfg-search input{width:100%;}
+}
+
+/* 组内小框：把同一组里「同一件事」的几项圈在一起。
+   项数少的组不出现这一层（buildList 里 inner.size > 1 才分）。 */
+.bilicfg-sub{
+  margin:var(--sp-3) 0;
+  padding:var(--sp-3) var(--sp-3) var(--sp-1);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.bilicfg-sub:first-child{margin-top:0;}
+.bilicfg-sub:last-child{margin-bottom:var(--sp-3);}
+.bilicfg-sub-head{
+  font-size:var(--fs-micro);font-weight:650;color:var(--t-text-soft);
+  letter-spacing:.02em;margin-bottom:var(--sp-1);
+}
+.bilicfg-sub-body > .bilicfg-row:first-child{border-top:0;}
+.bilicfg-sub-body .bilicfg-row{border-top-color:color-mix(in srgb,var(--t-line) 70%,transparent);}
+/* 小框里的行不再重复画组级的粗分隔线。 */
+.bilicfg-group-body > .bilicfg-sub + .bilicfg-sub{margin-top:var(--sp-2);}
+/* 嵌在其他页面里时不重复显示自己的标题块。 */
+.bilicfg.is-scoped .bilicfg-copy{display:none;}
+.bilicfg.is-scoped .bilicfg-bar{border-bottom:0;padding-bottom:0;justify-content:flex-end;}
+/* ── 顶部状态卡：模块启停 / 账号 / 外部工具 ─────────────────────────
+   形状照 game 的引擎卡：状态点 + 一句后果 + 按钮，而不是只报「检测失败」。 */
+.bilicfg-status{display:flex;flex-direction:column;gap:var(--sp-2);}
+.bilicfg-card{
+  border:1px solid var(--t-line);border-radius:var(--r-md);
+  background:var(--t-surface);padding:var(--sp-3) var(--sp-4);
+}
+.bilicfg-card-row{display:flex;align-items:center;gap:var(--sp-3);}
+.bilicfg-card-head{
+  display:flex;align-items:center;gap:var(--sp-2);
+  padding-bottom:var(--sp-2);margin-bottom:var(--sp-1);
+  border-bottom:1px solid var(--t-line);
+}
+.bilicfg-card-head strong{font-size:var(--fs-tiny);color:var(--t-text-strong);}
+.bilicfg-card-head .button{margin-left:auto;}
+.bilicfg-tool-total{
+  font-size:var(--fs-micro);color:var(--t-text-faint);
+  background:var(--t-surface-sunken);border-radius:999px;padding:1px 8px;
+}
+.bilicfg-card-copy{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1;}
+.bilicfg-card-copy strong{font-size:var(--fs-tiny);color:var(--t-text-strong);}
+.bilicfg-card-copy span{font-size:var(--fs-micro);color:var(--t-text-faint);}
+.bilicfg-card-actions{display:flex;gap:var(--sp-2);flex:none;}
+.bilicfg-card-hint{
+  margin-top:var(--sp-2);font-size:var(--fs-micro);line-height:1.6;color:var(--t-text-faint);
+}
+
+/* 状态点：绿=就绪、橙=要注意、灰=未启用 */
+.bilicfg-dot{
+  width:8px;height:8px;border-radius:50%;flex:none;
+  background:var(--t-text-faint);
+}
+.bilicfg-dot.is-on{background:var(--t-ok-ink, var(--t-accent-ink));box-shadow:0 0 0 3px var(--t-accent-quiet);}
+.bilicfg-dot.is-warn{background:var(--t-warn-ink);box-shadow:0 0 0 3px var(--t-warn-quiet);}
+.bilicfg-dot.is-off{background:var(--t-surface-sunken);border:1px solid var(--t-line-firm);}
+
+/* 外部工具逐行 */
+.bilicfg-tool{
+  display:flex;align-items:center;gap:var(--sp-3);
+  padding:var(--sp-2) 0;border-top:1px solid var(--t-line);
+}
+.bilicfg-tool:first-of-type{border-top:0;}
+.bilicfg-tool-dot{width:6px;height:6px;border-radius:50%;flex:none;background:var(--t-text-faint);}
+.bilicfg-tool.is-ready .bilicfg-tool-dot{background:var(--t-ok-ink, var(--t-accent-ink));}
+.bilicfg-tool.is-missing .bilicfg-tool-dot{background:var(--t-warn-ink);}
+.bilicfg-tool-copy{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1;}
+.bilicfg-tool-copy strong{font-size:var(--fs-micro);color:var(--t-text-strong);font-family:ui-monospace,Consolas,monospace;}
+.bilicfg-tool-copy span{font-size:var(--fs-micro);color:var(--t-text-faint);}
+.bilicfg-tool-state{font-size:var(--fs-micro);flex:none;color:var(--t-text-faint);}
+.bilicfg-tool.is-ready .bilicfg-tool-state{color:var(--t-accent-ink);}
+.bilicfg-tool.is-missing .bilicfg-tool-state{color:var(--t-warn-ink);}
+
+@media (max-width:760px){
+  .bilicfg-card-row{flex-wrap:wrap;}
+  .bilicfg-card-actions{width:100%;justify-content:flex-end;}
+}
+/* 扫码登录的二维码：居中、白底（二维码在深色主题下也要能扫）。 */
+.bilicfg-qr{
+  display:flex;flex-direction:column;align-items:center;gap:var(--sp-2);
+  margin-top:var(--sp-3);padding:var(--sp-3);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.bilicfg-qr img{
+  border-radius:var(--r-2xs);background:#fff;padding:6px;
+}
+.bilicfg-qr p{font-size:var(--fs-micro);color:var(--t-text-faint);}
+/* 搜索/深链定位到某一项时的短暂高亮。 */
+.bilicfg-row.is-highlight{
+  background:var(--t-accent-quiet);
+  box-shadow:inset 3px 0 0 var(--t-accent-ink);
+  border-radius:var(--r-2xs);
+  animation:bilicfg-flash 1.6s var(--ease-out, ease);
+}
+@keyframes bilicfg-flash{0%,60%{background:var(--t-accent-quiet)}100%{background:transparent}}

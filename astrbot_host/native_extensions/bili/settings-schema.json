@@ -1,0 +1,395 @@
+{
+  "enabled": {
+    "description": "启用 B 站能力",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时不会发起任何 B 站请求；主动刷视频与看视频记录都依赖它"
+  },
+  "sessdata": {
+    "description": "B 站登录凭据 SESSDATA",
+    "type": "string",
+    "hint": "留空时只能读取公开内容；填写后才可访问需登录的接口"
+  },
+  "bili_jct": {
+    "description": "B 站 CSRF 凭据 bili_jct",
+    "type": "string",
+    "hint": "与 SESSDATA 成对出现，评论、点赞等写操作必须带上它；只读不需要"
+  },
+  "watch_keyword": {
+    "description": "日程刷视频时的搜索方向",
+    "type": "string",
+    "hint": "日程排到「刷会儿视频」时，她按这个词去找没看过的视频；留空则用「日常」"
+  },
+  "watch_shared_links": {
+    "description": "看她发来的 B 站链接",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启后，私聊里发来的 B 站链接会被她当作一次看视频理解，并用她自己的话说一句；不发解析卡片、不发视频"
+  },
+  "shared_link_daily_limit": {
+    "description": "每天最多看几条分享链接",
+    "type": "int",
+    "hint": "留空用默认 3。防的是连着丢十个链接把额度烧光；同一条链接 12 小时内不重复看"
+  },
+  "enable_visual": {
+    "description": "看视频时分析画面",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭，只读字幕与观众反响。开启后需要下载与抽帧（要系统有 ffmpeg 和 yt-dlp），并配好下面的视觉模型；缺任何一项都会自动退回字幕模式。注意：有可用字幕时仍优先用字幕，画面分析只在字幕不足以判断内容时才启用——这是为了省 token，不是开关失效。"
+  },
+  "video_vision_provider_id": {
+    "description": "视觉分析用的宿主模型",
+    "type": "string",
+    "hint": "填 AstrBot 里已配置的视觉模型 provider id；与下面的独立端点二选一，优先用这个"
+  },
+  "video_vision_api_base": {
+    "description": "独立视觉端点地址",
+    "type": "string",
+    "hint": "OpenAI 兼容地址，留空走默认值；不用独立端点时忽略"
+  },
+  "video_vision_api_key": {
+    "description": "独立视觉端点密钥",
+    "type": "string",
+    "hint": "与 model 同时填写才会启用独立端点"
+  },
+  "video_vision_model": {
+    "description": "独立视觉端点模型名",
+    "type": "string",
+    "hint": "例如某个支持图片输入的模型名；与 api_key 同时填写才生效"
+  },
+  "live_danmaku_room_id": {
+    "description": "发弹幕的直播间房间号",
+    "type": "string",
+    "hint": "只有显式调用发弹幕时才用；留空则该能力直接拒绝。监听直播由插件自带的 live 能力负责，这里不重复监听。"
+  },
+  "enable_watch_pace": {
+    "description": "刷视频前先问她一句想不想刷",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，日程排到「刷会儿视频」时会先用模型判断她此刻有没有兴致（困了、刚看过、想干别的都能说不），而不是到点就刷。每次多一次很小的模型调用。"
+  },
+  "auto_install_tools": {
+    "description": "缺外部工具时自动补装",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。画面分析要 yt-dlp 与 ffmpeg；打开后启动时会用当前解释器 pip install yt-dlp（会联网）。关闭时只记日志并把缺什么写进状态"
+  },
+  "enabled_write_actions": {
+    "description": "允许评论、点赞等对外写操作",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启后才会真的改动 B 站账号状态，且受写闸门与风控熔断约束"
+  },
+  "write_limit_like": {
+    "description": "点赞、投币、收藏、关注的每日上限",
+    "type": "int",
+    "hint": "留空用默认 50；填 0 表示这类动作完全禁止。分享同一额度，按天重置"
+  },
+  "write_limit_comment": {
+    "description": "发评论、发弹幕的每日上限",
+    "type": "int",
+    "hint": "留空用默认 10；填 0 表示这类动作完全禁止。对外发言共用这一个额度"
+  },
+  "write_risk_cooldown_minutes": {
+    "description": "撞上 B 站风控后的冷却分钟数",
+    "type": "int",
+    "hint": "留空用默认 60。命中 -352/-412/-403/-509 时进入冷却，期间所有写操作都会被拒"
+  },
+  "proactive_video_pools": {
+    "description": "自己刷视频时从哪些池里挑",
+    "type": "list",
+    "hint": "可填 popular/热门、rcmd/首页推荐、weekly/每周必看、precious/入站必刷、ranking/排行榜、newlist/分区最新，也可写「ranking:游戏」指定分区。留空等于只用热门",
+    "default": [
+      "popular",
+      "rcmd"
+    ]
+  },
+  "proactive_fav_folders": {
+    "description": "优先看这些收藏夹里的视频",
+    "type": "list",
+    "hint": "填收藏夹 media_id 或带 fid= 的分享链接。这里的视频按收藏顺序排在最前，不参与口味排序",
+    "default": []
+  },
+  "proactive_follow_uids": {
+    "description": "特别关注的 UP 主",
+    "type": "list",
+    "hint": "填 B 站 UID。特关只看「最新一条没看过」，不要求今天发布；普通关注要求今天更新",
+    "default": []
+  },
+  "proactive_search_keywords": {
+    "description": "自己刷视频时的搜索方向",
+    "type": "string",
+    "hint": "逗号分隔，最多用前 3 个。留空则从最近的口味里反推分区名和喜欢的作品名",
+    "default": ""
+  },
+  "proactive_exploration_ratio": {
+    "description": "陌生方向的比例",
+    "type": "float",
+    "hint": "0 到 1，默认 0.3。这部分候选即使不完全对口也会被抬到可接受的分数，让新方向有机会冒出来",
+    "default": 0.3
+  },
+  "proactive_pool_weights": {
+    "description": "各个池保留多少比例",
+    "type": "list",
+    "hint": "形如 popular:3、rcmd:1；不填则各池原样保留",
+    "default": []
+  },
+  "proactive_taste_window_days": {
+    "description": "口味统计看最近几天",
+    "type": "int",
+    "hint": "默认 7 天。太短会被一两条带偏，太长会压掉最近的兴趣变化",
+    "default": 7
+  },
+  "proactive_taste_rank_enable": {
+    "description": "按口味给候选排序",
+    "type": "bool",
+    "hint": "开启后，命中偏好分区与具体兴趣的排前面，命中厌倦的排后面。只调顺序，不会把候选丢掉",
+    "default": true
+  },
+  "dedupe_similar_titles": {
+    "description": "标题太像的只留一条",
+    "type": "bool",
+    "hint": "默认关。开启后在公开池里按标题相似度去重，收藏夹与搜索结果不受影响",
+    "default": false
+  },
+  "reply_comments_enabled": {
+    "description": "回别人的评论和 @",
+    "type": "bool",
+    "hint": "默认关闭。开启后她会看自己评论下的回复与 @，值得回就回一句；不回也是一种决定，不会反复重试同一条",
+    "default": false
+  },
+  "reply_comments_probability": {
+    "description": "有多大概率回",
+    "type": "int",
+    "hint": "0 到 100，默认 100。调低可以让大部分评论只看不回",
+    "default": 100
+  },
+  "reply_comments_daily_limit": {
+    "description": "每天最多回几条",
+    "type": "int",
+    "hint": "默认 20。配 0 是一条都不回，不是不限",
+    "default": 20
+  },
+  "reply_comments_filter_low_value": {
+    "description": "跳过没内容的评论",
+    "type": "bool",
+    "hint": "像「顶」「666」「哈哈哈」这种，回了比不回更像机器人",
+    "default": true
+  },
+  "reply_comments_filter_ads": {
+    "description": "跳过广告与拉客",
+    "type": "bool",
+    "hint": "含微信/QQ 号、外链、代刷兼职这类内容的直接忽略",
+    "default": true
+  },
+  "reply_comments_filter_duplicates": {
+    "description": "跳过当天说过的话",
+    "type": "bool",
+    "hint": "同一句回复当天不重复发",
+    "default": true
+  },
+  "bangumi_result_limit": {
+    "description": "番剧搜索返回几条",
+    "type": "int",
+    "hint": "默认 8。搜出来的结果会直接进她的上下文，太多反而看不清",
+    "default": 8
+  },
+  "bangumi_timeline_days": {
+    "description": "放送表往后看几天",
+    "type": "int",
+    "hint": "默认 7 天。只影响查询范围，不改变任何行为",
+    "default": 7
+  },
+  "dynamics_max_items": {
+    "description": "看关注动态时最多看几条",
+    "type": "int",
+    "hint": "默认 20。只读关注的人发的动态，不会替她发",
+    "default": 20
+  },
+  "private_messages_enabled": {
+    "description": "回 B 站私信",
+    "type": "bool",
+    "hint": "默认关闭。开启后她会看谁给她发了私信，值得回就回一句；不回也是一种决定，不会对同一条反复重试",
+    "default": false
+  },
+  "private_messages_daily_limit": {
+    "description": "每天最多回几条私信",
+    "type": "int",
+    "hint": "默认 10。配 0 是一条都不回，不是不限",
+    "default": 10
+  },
+  "private_messages_per_poll": {
+    "description": "每轮最多看几条",
+    "type": "int",
+    "hint": "默认 3。私信接口有账号级频控，一次拉太多容易撞 -509",
+    "default": 3
+  },
+  "private_messages_filter_low_value": {
+    "description": "跳过没内容的私信",
+    "type": "bool",
+    "hint": "像「在吗」「你好」这种，回了比不回更像客服",
+    "default": true
+  },
+  "private_messages_filter_ads": {
+    "description": "跳过广告与拉客",
+    "type": "bool",
+    "hint": "含微信号、外链、代刷兼职这类内容的直接忽略",
+    "default": true
+  },
+  "private_messages_filter_duplicates": {
+    "description": "跳过当天说过的话",
+    "type": "bool",
+    "hint": "同一句回复当天不重复发",
+    "default": true
+  },
+  "auto_interact_enabled": {
+    "description": "看完视频后按评分点赞等",
+    "type": "bool",
+    "hint": "默认关闭。开启后她看完一条视频，分数到线就会留下痕迹——点赞 6 分、收藏 8 分、投币 8 分、关注 9 分。只对第一次看生效，重复看不会重复点。写操作仍受额度与风控闸门约束",
+    "default": false
+  },
+  "auto_interact_actions": {
+    "description": "允许哪些动作",
+    "type": "list",
+    "hint": "可选 like / favorite / coin / follow。默认只点赞——投币与关注更重，自己加。评论不在这里：公开内容单独判断",
+    "default": [
+      "like"
+    ]
+  },
+  "watch_prefilter_enabled": {
+    "description": "看之前先问一句想不想看",
+    "type": "bool",
+    "hint": "默认关闭。开启后她在挑片时会让模型看一眼标题与简介，觉得没意思就换下一条（最多换 3 条）。模型调用失败就一定放行——宁可多看一个，也不该因为一次调用失败就没视频看",
+    "default": false
+  },
+  "watch_prefilter_max_rejects": {
+    "description": "最多换几条",
+    "type": "int",
+    "hint": "默认 3。换到上限还没遇到想看的，就退回排第一的那条",
+    "default": 3
+  },
+  "reply_context_enabled": {
+    "description": "回评论前先查资料",
+    "type": "bool",
+    "hint": "默认关闭。开启后她在回一条评论前可以先查这个视频的字幕、热评，或者问一句视频模型（最多几轮由 COMMENT_CONTEXT_MAX_CALLS 控制）。查询失败会自动退回「不查直接回」",
+    "default": false
+  },
+  "reply_similarity_threshold": {
+    "description": "和说过的太像就不再说",
+    "type": "float",
+    "hint": "默认 0（不检查）。填 0.85 左右能抓住大部分复读——当天已经说过的话、相似度超过这个值就跳过。字符级比较，不是语义级",
+    "default": 0.0
+  },
+  "reply_history_enabled": {
+    "description": "回评论时带上今天聊过什么",
+    "type": "bool",
+    "hint": "默认关闭。开启后回复前会看一眼她今天跟这个人说过什么，避免重复问同一件事。用的是她自己的台账，不另外调记忆系统",
+    "default": false
+  },
+  "search_query_dedup_enabled": {
+    "description": "搜索词去重，别反复搜同一方向",
+    "type": "bool",
+    "hint": "默认关闭。开启后她会按「和最近看过的题材有多像」重排搜索词，并给陌生方向留一次机会。只影响口味反推出的搜索词，手工配的 watch_keyword 与搜索词不受影响",
+    "default": false
+  },
+  "private_bili_lookup_enabled": {
+    "description": "私信里提到视频就先查一眼",
+    "type": "bool",
+    "hint": "默认关闭。开启后对方在私信里发了 BV 号，她会先查标题与 UP 再回，并且被告知「没看过内容」——不会假装看过。只查详情，不下载不分析",
+    "default": false
+  },
+  "private_messages_backoff_minutes": {
+    "description": "撞频控后停多久",
+    "type": "int",
+    "hint": "默认 30 分钟。私信接口有账号级频控（-509），撞上之后继续轮询只会更狠。配 0 是不退避",
+    "default": 30
+  },
+  "recommend_owner_enabled": {
+    "description": "看完觉得好就跟你说一句",
+    "type": "bool",
+    "hint": "默认关闭。开启后她看到 7 分以上的视频会记一条「值得跟你提」的回执，由原有的主动联系链决定怎么开口——不是看完就播报，也不会自己发消息。这个开关不写 B 站，所以不受「允许写操作」那道开关约束",
+    "default": false
+  },
+  "recommend_owner_daily_limit": {
+    "description": "每天最多推荐几条",
+    "type": "int",
+    "hint": "默认 3。配 0 是不限。推荐占的是你的时间，给个上限比较像正常人",
+    "default": 3
+  },
+  "refresh_token": {
+    "description": "登录态续期凭据 REFRESH_TOKEN",
+    "type": "string",
+    "hint": "扫码登录后自动写入，不用手填。它只用来在 SESSDATA 快过期时换一张新的；缺了它就只能等过期后重新扫码。"
+  },
+  "dede_user_id": {
+    "description": "当前登录的 B 站 UID",
+    "type": "string",
+    "hint": "扫码登录后自动写入。她自己发评论、回私信时要靠它认出「哪条是我说的」，手填容易填错。"
+  },
+  "auto_comment_enabled": {
+    "description": "看完之后去评论区说一句",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启后她看完一条，分数过线就把自己写的那句评论真的发出去。只用她自己的那句话，不另调模型。公开内容比点赞重得多：先确认「允许写操作」也开着。"
+  },
+  "auto_comment_min_score": {
+    "description": "多少分才值得说一句",
+    "type": "int",
+    "hint": "默认 7。低于这个分就不发——评论占的是别人的版面，草率不得。",
+    "default": 7
+  },
+  "auto_comment_daily_limit": {
+    "description": "每天最多说几句",
+    "type": "int",
+    "hint": "默认 2，配 0 是一句都不说。同一条视频一辈子只说一次，不看这个额度。",
+    "default": 2
+  },
+  "auto_dynamic_enabled": {
+    "description": "让她自己发 B 站动态",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启后她每隔几小时看一眼「有没有新东西想说」，有就写一条动态，没有就不发。动态会留在你的主页上、撤不回来，比评论更重；配图另有一个开关。"
+  },
+  "auto_dynamic_daily_limit": {
+    "description": "每天最多发几条",
+    "type": "int",
+    "hint": "默认 1，配 0 是一条都不发。发太多就像运营号了。",
+    "default": 1
+  },
+  "auto_dynamic_min_interval_hours": {
+    "description": "两条之间至少隔几小时",
+    "type": "int",
+    "hint": "默认 4。防止一天的名额在同一个小时里用光。",
+    "default": 4
+  },
+  "auto_comment_per_video": {
+    "description": "同一条视频最多说几次",
+    "type": "int",
+    "default": 1,
+    "hint": "默认 1，配 0 是一条视频都不说。调高要有理由——同一条下面反复出现是最像机器人的行为。"
+  },
+  "watch_batch_count": {
+    "description": "日程刷视频一次看几条",
+    "type": "int",
+    "hint": "默认 1。想让她一次看一会儿就填 2 或 3；每条都会单独评价、单独记账。",
+    "default": 1
+  },
+  "auto_dynamic_image_enabled": {
+    "description": "发动态时配一张图",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭。开启后她在写动态时可以选择配一张自己生成的图，画面由她按当下的心情决定。要生成得出来需要配好生图模型；生成失败只发文字，不会因此不发。"
+  },
+  "auto_dynamic_image_daily_limit": {
+    "description": "每天最多配几张图",
+    "type": "int",
+    "default": 1,
+    "hint": "默认 1，配 0 是不配图。生图要花额度和时间，别让一天里每条动态都带图。"
+  },
+  "auto_dynamic_image_allow_character": {
+    "description": "配图里可以画她自己",
+    "type": "bool",
+    "default": false,
+    "hint": "默认关闭——只画场景与物件。开启后她会按自己的形象出现在图里，前提是形象模型已经配好。"
+  }
+}

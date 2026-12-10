@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import base64
 import inspect
 import time
@@ -334,6 +335,59 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
     if getter("provider_request") is not None:
         return True
     return _has_populated_event_result(event)
+
+
+# B 站视频链接：BV 号或 av 号，允许省略协议与 www/m 前缀。
+_BILI_VIDEO_LINK = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av\d+)",
+    re.IGNORECASE)
+# 短链：b23.tv / bili2233.cn 后面只跟一串码，从链接本身看不出是哪个视频。
+_BILI_SHORT_LINK = re.compile(
+    r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+",
+    re.IGNORECASE)
+
+_SHARED_INFLIGHT_MAX = 8
+"""同时在途的分享链接上限。短链要先联网展开，没有这个上限，一串链接就能把
+一次旁听放大成一串外发请求。"""
+
+
+def _active_bili_service(plugin):
+    """从 running application 里找 bili 原生服务；拿不到就 None。
+
+    找法收在 ``companion_v2/host/native_lookup.py``——可选 tool port 会包一层
+    ``CompositeAstrBotToolPort``，真正的 registry 藏在 ``ports`` 链里，tick 那边
+    要用同一套，不然两边会漂移。
+    """
+    from companion_v2.host.native_lookup import active_native_service
+
+    try:
+        session = plugin.staging.session
+        application = getattr(session, "application", None)
+    except Exception:
+        return None
+    if application is None or getattr(application, "state", None) != "running":
+        return None
+    return active_native_service(application, "bili")
+
+
+async def _watch_shared_bili(service, *, bvid: str = "", share_url: str = ""):
+    """看一眼这条链接：短链先展开，再问额度，最后才真的去看。
+
+    展开放在这里而不是旁听回调里，是因为它要联网：回调本身必须在事件循环里
+    立刻返回，否则一条私聊会卡住回复。
+    """
+    try:
+        if not bvid:
+            from .companion_v2.bili.shortlink import expand_short_link
+
+            bvid = await expand_short_link(share_url)
+            if not bvid:
+                return
+        if not service.shared_link_allowed(bvid):
+            return
+        await service.watch_shared_link(bvid)
+    except Exception as error:  # noqa: BLE001 - 后台任务失败只记日志
+        logger.warning("[CompanionV2] 看分享链接失败 error_type=%s", type(error).__name__)
 
 
 @register(
@@ -1818,6 +1872,44 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def receive_companion_dsh_command(self, event: AstrMessageEvent):
         from .astrbot_host.dsh.commands import handle_command
         await handle_command(self, event)
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=-100000)
+    async def observe_shared_bili_link(self, event: AstrMessageEvent):
+        """旁听私聊里的 B 站链接，让她看一眼。
+
+        **不 stop_event、不改回复**——这条只写她自己的时间线，正常对话照旧。
+        开关关着、额度用完、或这条刚看过，就什么都不做。
+        """
+        text = getattr(event, "message_str", "") or ""
+        match = _BILI_VIDEO_LINK.search(text)
+        if match is not None:
+            bvid, share_url = match.group(1), ""
+            key = bvid
+        else:
+            short = _BILI_SHORT_LINK.search(text)
+            if short is None:
+                return
+            bvid = ""
+            share_url = short.group(0)
+            if not share_url.lower().startswith("http"):
+                share_url = "https://" + share_url
+            key = share_url.lower()
+        service = _active_bili_service(self)
+        if service is None:
+            return
+        # 同一条链接连着发两次时，「展开 → 查额度 → 开始看」之间隔着两次 await，
+        # 两次旁听会都通过检查、各跑一遍模型。用一个进程内的在途集合补上这个窗口
+        # ——它是同步的，在同一个事件循环调度里不会被插队。
+        # 短链在展开前还不知道 BV 号，所以去重键用原始链接文本。
+        inflight = getattr(self, "_shared_inflight", None)
+        if inflight is None:
+            inflight = self._shared_inflight = set()
+        if key in inflight or len(inflight) >= _SHARED_INFLIGHT_MAX:
+            return
+        inflight.add(key)
+        task = asyncio.create_task(
+            _watch_shared_bili(service, bvid=bvid, share_url=share_url))
+        task.add_done_callback(lambda _t, k=key: inflight.discard(k))
 
     def _core_reply_owner_token(self):
         # The token captures the running shared host session as well as this

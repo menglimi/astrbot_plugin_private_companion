@@ -1,0 +1,382 @@
+/* 陪伴小屋 · B站 视图样式。
+ *
+ * 全部取小屋令牌（--t-* / --r-* / --sp-* / --fs-*），不写裸色值：
+ * 六套主题、圆角档、密度档、字号档、动效档都会自动跟着变。
+ * 二级导航形状照 maintenance-page.css 的 .maint-subnav。
+ * 类名统一 bili- 前缀，避免与 bundle.css 里的通用类互相污染。
+ */
+
+.bili-page{display:flex;flex-direction:column;gap:var(--sp-4);}
+
+/* ── 二级导航：横向 tab 条，可滚 ───────────────────────────────── */
+.bili-subnav{
+  display:flex;align-items:center;gap:var(--sp-1);
+  min-width:0;overflow-x:auto;
+  padding:var(--sp-1) 0 var(--sp-2);
+  border-bottom:1px solid var(--t-line);
+  scrollbar-width:thin;
+}
+.bili-subnav button{
+  flex:0 0 auto;min-height:32px;padding:0 var(--sp-3);
+  appearance:none;border:1px solid transparent;background:transparent;cursor:pointer;
+  font-size:var(--fs-tiny);color:var(--t-text-soft);
+  border-radius:var(--r-sm);
+  transition:background var(--dur-fast),color var(--dur-fast),border-color var(--dur-fast);
+}
+.bili-subnav button:hover{color:var(--t-text-strong);background:var(--t-surface-soft);}
+.bili-subnav button[aria-current="page"]{
+  border-color:var(--t-line);color:var(--t-accent-ink);background:var(--t-accent-quiet);font-weight:600;
+}
+/* 数据来源标记：实时记录 vs 导出快照。两者时效不同，颜色要能一眼分开。 */
+.bili-source{
+  margin-left:auto;flex:none;
+  font-size:var(--fs-micro);border-radius:999px;padding:1px 9px;
+  border:1px solid var(--t-line);
+}
+.bili-source.is-live{color:var(--t-ok-ink);background:var(--t-ok-quiet);border-color:color-mix(in srgb,var(--t-ok) 26%,transparent);}
+/* 能力设置页：整页交给 native-extension-panel（它自己带分组与保存条），
+   这里只保证它铺满可用宽度、不被别的卡片样式挤窄。 */
+.bili-config-page{min-height:320px;}
+.bili-config-page > *{max-width:none;}
+/* 动态配图：缩略图能点开看大图；原图被清理时给一行说明，不假装没配过图。 */
+.bili-dyn-image{
+  appearance:none;border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-sunken);padding:0;cursor:zoom-in;overflow:hidden;
+  display:block;max-width:320px;margin:var(--sp-1) 0 var(--sp-2);
+  transition:border-color var(--dur-fast),transform var(--dur-fast);
+}
+.bili-dyn-image:hover{border-color:var(--t-line-firm);transform:scale(1.01);}
+.bili-dyn-image img{display:block;width:100%;height:auto;}
+.bili-dyn-missing{
+  font-size:var(--fs-micro);color:var(--t-warn-ink);
+  background:var(--t-warn-quiet);border-radius:var(--r-2xs);
+  padding:2px 8px;display:inline-block;margin:var(--sp-1) 0 var(--sp-2);
+}
+.bili-source.is-snapshot{color:var(--t-warn-ink);background:var(--t-warn-quiet);border-color:color-mix(in srgb,var(--t-warn) 26%,transparent);}
+
+.bili-body{display:flex;flex-direction:column;gap:var(--sp-3);}
+
+/* ── 卡片 ───────────────────────────────────────────────────────── */
+.bili-card{
+  padding:var(--sp-4);border-radius:var(--r-md);
+  background:var(--t-surface);border:1px solid var(--t-line);
+  box-shadow:var(--t-shadow);
+}
+.bili-card-head{display:flex;align-items:center;gap:var(--sp-2);margin-bottom:var(--sp-3);flex-wrap:wrap;}
+.bili-card-head h3{font-size:var(--fs-lead);font-weight:650;color:var(--t-text-strong);}
+.bili-card-note{margin-left:auto;font-size:var(--fs-micro);color:var(--t-text-faint);}
+
+
+/* ── 定义列表（总览的账号卡在用） ───────────────────────────────── */
+.bili-facts{display:flex;flex-direction:column;gap:var(--sp-2);}
+.bili-facts>div{display:flex;gap:var(--sp-3);align-items:baseline;}
+.bili-facts dt{flex:none;width:3.5em;font-size:var(--fs-tiny);color:var(--t-text-faint);}
+.bili-facts dd{font-size:var(--fs-tiny);color:var(--t-text);}
+/* ── 状态胶囊 ───────────────────────────────────────────────────── */
+.bili-pill{font-size:var(--fs-micro);border-radius:999px;padding:1px 8px;border:1px solid var(--t-line);}
+.bili-pill.is-on{color:var(--t-ok-ink);background:var(--t-ok-quiet);border-color:color-mix(in srgb,var(--t-ok) 28%,transparent);}
+.bili-pill.is-off{color:var(--t-risk-ink);background:var(--t-risk-quiet);border-color:color-mix(in srgb,var(--t-risk) 28%,transparent);}
+
+/* ── 总览：三个数字 ─────────────────────────────────────────────── */
+.bili-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-2);}
+.bili-metric{
+  display:flex;flex-direction:column;gap:2px;
+  padding:var(--sp-3);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);border:1px solid var(--t-line);
+}
+.bili-metric strong{
+  font-size:var(--fs-head);font-weight:650;color:var(--t-text-strong);
+  font-variant-numeric:tabular-nums;line-height:1.2;
+}
+.bili-metric span{font-size:var(--fs-micro);color:var(--t-text-faint);}
+.bili-metric.is-risk strong{color:var(--t-risk-ink);}
+
+.bili-warnings{margin:0;padding-left:1.2em;display:flex;flex-direction:column;gap:var(--sp-1);}
+.bili-warnings li{font-size:var(--fs-tiny);color:var(--t-warn-ink);}
+
+/* ── 总览：最近三条 ─────────────────────────────────────────────── */
+.bili-mini{display:flex;flex-direction:column;}
+.bili-mini-row{
+  display:flex;align-items:center;gap:var(--sp-3);
+  padding:var(--sp-2) 0;border-top:1px solid var(--t-line);
+}
+.bili-mini-row:first-child{border-top:0;padding-top:0;}
+.bili-mini-title{
+  flex:1;min-width:0;font-size:var(--fs-tiny);color:var(--t-text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.bili-mini-row time{font-size:var(--fs-micro);color:var(--t-text-faint);flex:none;}
+
+/* ── 看视频：卡片网格 ──────────────────────────────────────────────
+   形状照原插件 history.js 的观看出页（244px 起、16:9 封面、分数角标压在
+   封面右上）。扫读靠的是「封面能认出是哪条 + 标题两行 + 理由两行」，
+   行列表只能读标题，认不出来。 */
+
+.bili-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fill,minmax(232px,1fr));
+  gap:var(--sp-3);
+  align-items:start;
+}
+.bili-vwrap{min-width:0;}
+/* 选中的卡片描边高亮。详情不在卡片里展开——卡片一占满整行，
+   16:9 封面会被拉成整屏大图，正文全被挤下去。 */
+.bili-vwrap.is-active .bili-vcard{
+  border-color:var(--t-accent-ink);
+  box-shadow:0 0 0 1px var(--t-accent-quiet),var(--t-shadow);
+}
+.bili-vcard{
+  display:flex;flex-direction:column;width:100%;
+  appearance:none;border:1px solid var(--t-line);border-radius:var(--r-md);
+  background:var(--t-surface);cursor:pointer;text-align:left;padding:0;overflow:hidden;
+  transition:border-color var(--dur-fast),box-shadow var(--dur-fast),transform var(--dur-fast);
+}
+.bili-vcard:hover{
+  border-color:var(--t-line-firm);box-shadow:var(--t-shadow);transform:translateY(-2px);
+}
+/* 封面：16:9。没有封面时留一块渐变底，不至于塌成一条线。 */
+.bili-thumb{
+  position:relative;display:block;aspect-ratio:16/9;overflow:hidden;
+  background:linear-gradient(135deg,var(--t-surface-sunken),var(--t-surface-muted));
+}
+.bili-thumb img{
+  width:100%;height:100%;object-fit:cover;display:block;
+  transition:transform var(--dur-slow);
+}
+.bili-vcard:hover .bili-thumb img{transform:scale(1.04);}
+/* 分数角标压在封面右上。深底白字保证在任何封面上都读得出来。 */
+.bili-badge{
+  position:absolute;top:6px;right:6px;
+  min-width:34px;padding:1px 7px;border-radius:999px;
+  font-size:var(--fs-micro);font-weight:650;text-align:center;
+  background:rgba(0,0,0,.58);color:#fff;font-variant-numeric:tabular-nums;
+}
+.bili-badge.is-high{background:rgba(95,127,82,.92);}
+.bili-badge.is-low{background:rgba(168,96,85,.92);}
+.bili-badge.is-muted{background:rgba(0,0,0,.42);font-weight:500;}
+
+.bili-vbody{display:flex;flex-direction:column;gap:3px;padding:var(--sp-2) var(--sp-3) var(--sp-3);}
+.bili-vtitle{
+  font-size:var(--fs-tiny);font-weight:600;line-height:1.45;color:var(--t-text-strong);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.bili-vmeta{
+  font-size:var(--fs-micro);color:var(--t-text-faint);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.bili-vwhy{
+  font-size:var(--fs-micro);line-height:1.55;color:var(--t-text-soft);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+}
+.bili-vtags{display:flex;flex-wrap:wrap;gap:4px;margin-top:1px;}
+.bili-tag-plain{
+  font-size:var(--fs-micro);padding:0 6px;border-radius:var(--r-2xs);
+  background:var(--t-surface-sunken);color:var(--t-text-soft);
+}
+.bili-tag-plain.is-accent{background:var(--t-accent-quiet);color:var(--t-accent-ink);}
+
+/* ── 详情里的失败列表 ─────────────────────────────────────────────
+   抽屉本体用小屋的 .detail-dialog（右侧 440px），这里只补它没有的。 */
+.bili-warnings{
+  margin:0 0 var(--sp-3);padding-left:var(--sp-4);
+  font-size:var(--fs-micro);line-height:1.8;color:var(--t-text-soft);
+}
+.bili-warnings li{margin-bottom:3px;word-break:break-word;}
+.bili-warnings li::marker{color:var(--t-warn-ink);}
+.bili-detail-section h4{
+  font-size:var(--fs-tiny);font-weight:650;color:var(--t-text-strong);margin-bottom:4px;
+}
+.bili-detail-section p{
+  font-size:var(--fs-tiny);line-height:1.7;color:var(--t-text);
+  white-space:pre-wrap;word-break:break-word;
+}
+.bili-link.is-block{margin-left:0;align-self:flex-start;}
+
+/* ── 列表行（回复用；评论/动态走卡片） ──────────────────────────── */
+.bili-list{display:flex;flex-direction:column;gap:var(--sp-2);}
+.bili-row{
+  border-radius:var(--r-md);background:var(--t-surface);border:1px solid var(--t-line);
+  overflow:hidden;
+}
+.bili-row.is-flat{padding:var(--sp-3) var(--sp-4);}
+.bili-row-head{
+  display:flex;align-items:center;gap:var(--sp-3);width:100%;
+  appearance:none;border:0;background:transparent;cursor:pointer;text-align:left;
+  padding:var(--sp-3) var(--sp-4);
+  transition:background var(--dur-fast);
+}
+.bili-row-head:hover{background:var(--t-surface-soft);}
+.bili-row.is-open .bili-row-head{background:var(--t-surface-soft);}
+.bili-row-main{min-width:0;flex:1;}
+.bili-row-main h3{
+  font-size:var(--fs-body);font-weight:600;color:var(--t-text-strong);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.bili-row-meta{
+  margin-top:2px;font-size:var(--fs-micro);color:var(--t-text-faint);
+  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+}
+.bili-row-meta time{color:var(--t-text-faint);}
+.bili-row-side{flex:none;display:flex;flex-direction:column;align-items:flex-end;gap:2px;}
+.bili-row-side time{font-size:var(--fs-micro);color:var(--t-text-faint);}
+
+.bili-row-detail{
+  padding:var(--sp-3) var(--sp-4);
+  border-top:1px solid var(--t-line);background:var(--t-surface-soft);
+  display:flex;flex-direction:column;gap:var(--sp-2);
+}
+.bili-row-detail p{font-size:var(--fs-tiny);line-height:1.65;color:var(--t-text);}
+.bili-tag{
+  display:inline-block;margin-right:var(--sp-2);
+  font-size:var(--fs-micro);color:var(--t-text-faint);
+  padding:0 6px;border-radius:var(--r-2xs);background:var(--t-surface-sunken);
+}
+
+/* ── 评分 ───────────────────────────────────────────────────────── */
+.bili-score{
+  font-size:var(--fs-body);font-weight:650;color:var(--t-accent-ink);
+  font-variant-numeric:tabular-nums;flex:none;
+}
+
+/* ── 她说的话（评论 / 动态 / 回复） ─────────────────────────────── */
+.bili-quote{
+  padding:var(--sp-3) var(--sp-4);border-radius:var(--r-md);
+  background:var(--t-surface);border:1px solid var(--t-line);
+}
+.bili-quote-text{
+  font-size:var(--fs-body);line-height:1.7;color:var(--t-text-strong);
+  white-space:pre-wrap;word-break:break-word;
+}
+.bili-quote-text+.bili-row-meta{margin-top:var(--sp-2);}
+
+/* ── 回复结果 ───────────────────────────────────────────────────── */
+.bili-outcome{font-size:var(--fs-micro);}
+.bili-outcome.is-ok{color:var(--t-ok-ink);}
+.bili-outcome.is-risk{color:var(--t-risk-ink);}
+.bili-outcome.is-muted{color:var(--t-text-faint);}
+
+/* ── 口味：横向条 + 关键词 ──────────────────────────────────────── */
+.bili-bars{display:flex;flex-direction:column;gap:var(--sp-2);}
+.bili-bar-row{display:grid;grid-template-columns:5.5em minmax(0,1fr) 2.6em 3.2em;align-items:center;gap:var(--sp-2);}
+.bili-bar-label{
+  font-size:var(--fs-tiny);color:var(--t-text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.bili-bar-track{height:8px;border-radius:999px;background:var(--t-surface-sunken);overflow:hidden;}
+.bili-bar-track i{display:block;height:100%;border-radius:999px;background:var(--t-accent);}
+.bili-bar-value{font-size:var(--fs-tiny);font-weight:650;color:var(--t-text-strong);text-align:right;font-variant-numeric:tabular-nums;}
+.bili-bar-count{font-size:var(--fs-micro);color:var(--t-text-faint);text-align:right;}
+
+.bili-chips{display:flex;flex-wrap:wrap;gap:6px;}
+.bili-chip{
+  display:inline-flex;align-items:center;gap:5px;
+  font-size:var(--fs-micro);padding:2px 9px;border-radius:999px;
+  border:1px solid var(--t-line);background:var(--t-surface-soft);color:var(--t-text-soft);
+}
+.bili-chip em{font-style:normal;font-size:var(--fs-micro);opacity:.75;}
+.bili-chip-ok{color:var(--t-ok-ink);background:var(--t-ok-quiet);border-color:color-mix(in srgb,var(--t-ok) 26%,transparent);}
+.bili-chip-accent{color:var(--t-accent-ink);background:var(--t-accent-quiet);border-color:color-mix(in srgb,var(--t-accent) 26%,transparent);}
+.bili-chip-risk{color:var(--t-risk-ink);background:var(--t-risk-quiet);border-color:color-mix(in srgb,var(--t-risk) 22%,transparent);}
+.bili-chip-muted{color:var(--t-text-faint);}
+
+/* ── 文字按钮 / 提示 / 空态 ─────────────────────────────────────── */
+.bili-link{
+  margin-left:auto;appearance:none;border:0;background:transparent;cursor:pointer;
+  font-size:var(--fs-micro);color:var(--t-accent-ink);
+  text-decoration:underline;text-underline-offset:2px;
+}
+.bili-hint{font-size:var(--fs-micro);line-height:1.7;color:var(--t-text-faint);}
+.bili-hint+.bili-hint{margin-top:var(--sp-1);}
+.bili-empty{
+  padding:var(--sp-6);text-align:center;border-radius:var(--r-md);
+  border:1px dashed var(--t-line-firm);color:var(--t-text-soft);font-size:var(--fs-tiny);
+}
+.bili-notice{
+  padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm);
+  background:var(--t-warn-quiet);color:var(--t-warn-ink);font-size:var(--fs-micro);
+}
+
+@media (max-width:700px){
+  .bili-metrics{gap:var(--sp-1);}
+  .bili-bar-row{grid-template-columns:4.5em minmax(0,1fr) 2.4em 2.8em;}
+  .bili-source{margin-left:0;}
+}
+
+/* ── 兴趣画像（可编辑的意向清单） ─────────────────────────────────
+   和下面的分区统计视觉上要分开：那部分是只读的实时计算，这部分是人填的。 */
+.bili-profile-section{padding:var(--sp-3) 0;border-top:1px solid var(--t-line);}
+.bili-profile-section:first-of-type{border-top:0;padding-top:var(--sp-2);}
+.bili-profile-section h4{
+  display:flex;align-items:center;gap:var(--sp-2);
+  font-size:var(--fs-tiny);font-weight:650;color:var(--t-text-strong);
+}
+.bili-profile-section h4 em{
+  font-style:normal;font-size:var(--fs-micro);color:var(--t-text-faint);
+  background:var(--t-surface-sunken);border-radius:999px;padding:0 7px;
+}
+.bili-hint-muted{color:var(--t-text-faint);}
+.bili-chip-draft{
+  display:inline-flex;align-items:center;gap:4px;
+  border:1px solid var(--t-line);background:var(--t-surface);
+}
+.bili-chip-x{
+  appearance:none;border:0;background:transparent;cursor:pointer;
+  color:var(--t-text-faint);font-size:13px;line-height:1;padding:0 2px;
+  border-radius:var(--r-2xs);
+}
+.bili-chip-x:hover{color:var(--t-risk-ink);background:var(--t-risk-quiet);}
+.bili-profile-add{display:flex;gap:var(--sp-2);margin-top:var(--sp-2);}
+.bili-profile-add input{
+  flex:1;min-width:0;max-width:320px;padding:var(--sp-1) var(--sp-2);
+  font-size:var(--fs-tiny);border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface);color:var(--t-text);
+}
+.bili-profile-add input:focus{outline:none;border-color:var(--t-accent-ink);box-shadow:0 0 0 2px var(--t-accent-quiet);}
+.bili-btn-small{
+  appearance:none;border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface);color:var(--t-text-soft);
+  font-size:var(--fs-tiny);padding:var(--sp-1) var(--sp-3);cursor:pointer;
+  transition:background var(--dur-fast),color var(--dur-fast),border-color var(--dur-fast);
+}
+.bili-btn-small:hover:not(:disabled){background:var(--t-surface-soft);color:var(--t-text-strong);border-color:var(--t-line-firm);}
+.bili-btn-small:disabled{opacity:.5;cursor:not-allowed;}
+.bili-btn-small.is-primary{
+  background:var(--t-accent-quiet);border-color:var(--t-accent-ink);color:var(--t-accent-ink);font-weight:600;
+}
+.bili-profile-preview{margin-top:var(--sp-3);}
+.bili-profile-preview summary{
+  cursor:pointer;font-size:var(--fs-tiny);color:var(--t-text-soft);
+}
+.bili-profile-preview pre{
+  margin-top:var(--sp-2);padding:var(--sp-3);border-radius:var(--r-sm);
+  background:var(--t-surface-sunken);border:1px solid var(--t-line);
+  font-size:var(--fs-micro);line-height:1.7;color:var(--t-text);
+  white-space:pre-wrap;word-break:break-word;font-family:inherit;
+}
+.bili-profile-actions{
+  display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;
+  margin-top:var(--sp-4);padding-top:var(--sp-3);border-top:1px solid var(--t-line);
+}
+.bili-profile-notice{font-size:var(--fs-micro);color:var(--t-text-faint);}
+/* 从人设总结出来的候选，还没并进画像。用醒目一点的边把它和正式条目分开。 */
+.bili-profile-candidate{
+  margin:var(--sp-3) 0;padding:var(--sp-3);
+  border:1px dashed var(--t-accent-ink);border-radius:var(--r-sm);
+  background:var(--t-accent-quiet);
+}
+.bili-profile-candidate-head{
+  font-size:var(--fs-tiny);font-weight:650;color:var(--t-accent-ink);margin-bottom:var(--sp-1);
+}
+.bili-profile-candidate .bili-profile-actions{margin-top:var(--sp-2);padding-top:0;border-top:0;}
+/* 候选条目：可勾选的 chip。未选是描边，选中是实心淡底 + 蓝框。 */
+.bili-chip-pick{
+  appearance:none;cursor:pointer;
+  border:1px solid var(--t-line);background:var(--t-surface);
+  color:var(--t-text-soft);font:inherit;font-size:var(--fs-micro);
+  border-radius:var(--r-sm);padding:var(--sp-1) var(--sp-2);
+  transition:background var(--dur-fast),border-color var(--dur-fast),color var(--dur-fast);
+}
+.bili-chip-pick:hover{border-color:var(--t-line-firm);color:var(--t-text-strong);}
+.bili-chip-pick.is-picked{
+  background:var(--t-accent-quiet);border-color:var(--t-accent-ink);color:var(--t-accent-ink);
+}

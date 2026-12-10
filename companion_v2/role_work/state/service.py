@@ -47,6 +47,8 @@ STATE_CHAIN_OWNERS = frozenset({"role.state", "role.state.cycle"})
 MAX_ROLE_STATE_ANCESTOR_DEPTH = 16
 ROLE_STATE_DEPENDENCY_WINDOW = timedelta(days=3)
 MAX_ROLE_STATE_CHECKPOINT_SOURCES = 64
+ACTIVITY_NOTE_CHARS = 160
+"""活动摘要进状态轮材料时截到多少字。状态轮每次都要重发这份材料，全文会把预算吃光。"""
 
 
 def bound_state_dependencies(
@@ -544,6 +546,11 @@ class RoleStateService:
                     continue
             items.append({"id": a.activity_id, "revision": a.revision, "state": a.state.value,
                 "kind": a.work.kind if a.work else "activity", "description": a.description,
+                # 只有标题时，状态轮无从判断这件事带来什么感受——「看了《夜航船》」和
+                # 「看了一部纪录片」对心情的影响并不一样。带上她自己留下的那句话，
+                # 但**必须有界**：这一份材料要塞进每次状态轮的提示词，16 条活动各带
+                # 一份全文就会把预算吃光。
+                "note": " ".join(str(a.checkpoint or "").split())[:ACTIVITY_NOTE_CHARS],
                 "started_at": stamp(a.started_at), "updated_at": stamp(a.updated_at),
                 "due_at": stamp(a.work.due_at) if a.work and a.work.due_at else None,
                 "sources": json.loads(encode((a.work.source,))) if a.work and a.work.source else []})

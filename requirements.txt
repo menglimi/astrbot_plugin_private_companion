@@ -46,3 +46,6 @@ requests>=2.28,<3.0
 quickjs-ng>=0.18.0.1,<0.19
 # Dedicated HTTP CONNECT / SOCKS5 transport for balance queries only.
 aiohttp-socks>=0.10,<0.13
+# B 站扫码登录要把登录地址编码成本地二维码（astrbot_host/native_extensions/bili/management.py）。
+# 纯 Python、不碰 Pillow 的 C 扩展；缺了它登录面板只剩一条纯链接。
+qrcode>=8,<9

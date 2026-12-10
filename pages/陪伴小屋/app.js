@@ -33,7 +33,7 @@ const initial = {
   role:'chengxi', view:'scene', scene:'day', sceneMode:'auto', weather:'clear', labels:true, largeText:false, reduceMotion:false,
   roomLayouts:{}, roomHouseStyle:'classic',
   configSnapshotVersion:configSnapshot.version,
-  modules:{content:'unknown',image:'unknown',together:'unknown',game:'unknown',screen:'unknown',reality:'unknown',live:'unknown',...configuredModules},
+  modules:{content:'unknown',image:'unknown',together:'unknown',game:'unknown',screen:'unknown',reality:'unknown',live:'unknown',bili:'unknown',...configuredModules},
   notes:'下次去书店，想找一本有关植物的随笔。',
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
@@ -335,7 +335,10 @@ function navigationDestination(next,tab='',subtab=''){
       :tab==='state'&&['energy','health','hunger','sleep','cycle','busy','location','mood','planning','weather','datetime','patrol','presentation'].includes(subtab)?subtab
         :'';
   }else if(next==='manage'){
-    tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
+    /* B站 是独立 section（不在 manageTabs 的十七个页签里），但它是从 manage
+       这套导航进来的，且有自己的渲染分支。不放行的话搜索/深链会把 bili
+       兜底成 host，点了没反应。 */
+    tab=manageTabs.some(item=>item[0]===tab)?tab:(tab==='bili'?'bili':'host');
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
       :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
       :tab==='decision'?(['overview','laya','response','tempo','safety','guard','group'].includes(subtab)?subtab:'')
@@ -1139,7 +1142,7 @@ function renderFurniturePanel(id){
   const actions=[];
   if(entry.tab)actions.push(`<button type="button" data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
   else if(entry.detail)actions.push(`<button type="button" class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
-  if(entry.cap&&['screen','reality','image','together','game','live','content'].includes(entry.cap)){
+  if(entry.cap&&['screen','reality','image','together','game','live','content','bili'].includes(entry.cap)){
     const section=({content:'output',image:'output',screen:'perception',reality:'perception'})[entry.cap]||'action';
     const targetAttr=entry.cap==='content'?' data-output-target="creation"':'';
     actions.push(`<button type="button" data-go="manage" data-manage="${section}"${targetAttr}>相关配置 ${I('arrow-up-right')}</button>`);
@@ -1154,6 +1157,11 @@ function renderFurniturePanel(id){
 /* 默认面板（没选家具也没选分区）：小屋总览。
    这是「点进页面先看到什么」的答案——小屋与它的家具，
    而不是一屏配置表。 */
+/* B站 页：内容全部交给 bili-page.js 自己渲染，这里只给容器。
+   它和「主动与联系」一样是自带版式的整页模块，挂载在 mountPanelWorkspaces。 */
+function renderBiliPage(){
+  return `<section id="biliWorkspace" class="bili-workspace" aria-label="B站 工作区"></section>`;
+}
 function renderHomePanel(){
   return '';
 }
@@ -1163,7 +1171,7 @@ function renderHomePanel(){
    重写只会引入新的字段漂移。 */
 function renderSectionPanel(id){
   if(id==='all')return `<div class="shell-panel-body">${renderAllFunctionsPage()}</div>`;
-  const label=manageTabs.find(([tid])=>tid===id)?.[2]||'配置';
+  const label=id==='bili'?'B站':(manageTabs.find(([tid])=>tid===id)?.[2]||'配置');
   const subtitle=manageSubtitles[id]??'当前对象与角色的专题设置。';
   const heading=id==='understanding'?'理解 · <span data-understanding-heading>总览</span>':id==='data'?'资料与维护':label;
   const renderer={perception:renderPerception,understanding:renderUnderstanding,decision:renderDecision,action:renderAction,
@@ -1172,6 +1180,7 @@ function renderSectionPanel(id){
     'identity-access':renderIdentityAccessPage,'identity-feelings':renderIdentityFeelingsPage,
     contact:renderContactPage,memory:renderMemoryPage,
     models:renderModelsPage,maintenance:renderMaintenancePage,learning:renderLearningPage,
+    bili:renderBiliPage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
     setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,
     all:renderAllFunctionsPage,
@@ -1339,6 +1348,71 @@ function guarded(label,run){
   try{ run(); }
   catch(failure){ console.warn('[陪伴小屋] 工作区挂载失败：'+label,failure); }
 }
+/* 「刷 B站」的模型分配。只写一个键：video_vision_provider_id。
+   留空 = bili 自己挑 AstrBot 里能看图的模型；选了就固定用那个。
+   样式复用模型页的 model-rgroup / model-rrow，和上面的任务卡片是一套。 */
+let biliWatchBusy=false;
+async function mountBiliWatchModels(){
+  const host=$('#biliWatchWorkspace');
+  if(!host||biliWatchBusy)return;
+  if(host.dataset.ready==='1')return;
+  biliWatchBusy=true;
+  try{
+    const [snapshot,routing]=await Promise.all([
+      product.request("GET","extensions"),
+      product.request("GET","setup/model-tasks").catch(()=>null),
+    ]);
+    const record=snapshot?.extensions?.bili;
+    if(!record){host.textContent='B站 能力尚未加载';return;}
+    const current=String(record.settings?.video_vision_provider_id||"");
+    const providers=(routing?.providers||[]).filter(p=>(p.capabilities||[]).includes("image"));
+    const options=['<option value="">自动挑（推荐）</option>'].concat(
+      providers.map(p=>`<option value="${escapeHTML(p.id)}"${p.id===current?' selected':''}>${escapeHTML(p.name||p.id)}</option>`)
+    ).join("");
+    host.innerHTML=`<section class="model-rgroup">
+      <header class="model-rgroup-head">
+        <button type="button" class="model-rgroup-toggle" aria-expanded="true">
+          <span class="model-rgroup-chev" aria-hidden="true">▾</span>
+          <b>刷 B站</b>
+          <span class="model-rgroup-meta">1 项</span>
+        </button>
+      </header>
+      <div class="model-rgroup-body"><div class="model-rgroup-inner"><ul class="model-rlist">
+        <li class="model-rrow">
+          <div class="model-rrow-main">
+            <span class="model-rrow-head"><b>画面分析</b><span class="model-tag n">后台</span></span>
+            <small class="model-rrow-desc">看视频时分析画面；挑不到能看图的模型就退回只读字幕</small>
+          </div>
+          <div class="model-rrow-route">
+            <span class="model-msel"><select data-bili-vision-provider aria-label="画面分析用的模型">${options}</select></span>
+          </div>
+        </li>
+      </ul></div></div>
+    </section>`;
+    host.dataset.ready='1';
+    host.querySelector('[data-bili-vision-provider]')?.addEventListener('change',async event=>{
+      const value=String(event.target.value||"");
+      event.target.disabled=true;
+      try{
+        await product.request("POST","extensions/configure",{
+          extension_id:"bili",
+          updates:{video_vision_provider_id:value},
+          revision:String(record.revision??""),
+        });
+        toast(value?'刷 B站 的画面分析已指定模型':'刷 B站 会自己挑能看图的模型');
+      }catch(error){
+        toast(product.errorLabel(error?.code)||'保存没有完成，请重新读取后再试。');
+        event.target.value=current;
+      }finally{
+        event.target.disabled=false;
+      }
+    });
+  }catch(error){
+    host.textContent='刷 B站 的模型配置读取失败：'+(product.errorLabel(error?.code)||'请重新读取');
+  }finally{
+    biliWatchBusy=false;
+  }
+}
 function mountPanelWorkspaces(){
   /* 自带版式的整页模块：容器在就挂，不在就卸。
      这两页此前只挂在老的 manage 路由（下面 render() 里那两行），而外壳重排后
@@ -1346,6 +1420,10 @@ function mountPanelWorkspaces(){
      <section id="contactWorkspace">，钟面永远不出现；「学习与反思」同理。
      卸的那一路同样不能少：面板是整块 innerHTML 替换的，切走时不卸载的话
      联系页那条 80ms 的涟漪推进链会继续往已经丢弃的节点上写。 */
+  const biliHost=$('#biliWorkspace');
+  guarded('B站',()=>biliHost
+    ?window.CompanionBiliPage?.mount(biliHost)
+    :window.CompanionBiliPage?.unmount());
   const contactHost=$('#contactWorkspace');
   guarded('主动与联系',()=>contactHost
     ?window.CompanionContactPage?.mount(contactHost)
@@ -1821,6 +1899,7 @@ function render(){
   window.CompanionRealityAccess?.unmount();
   window.CompanionScreenObservation?.unmount();
   window.CompanionModelsPage?.unmount();
+  window.CompanionBiliPage?.unmount();
   window.CompanionExpressionLearningPage?.unmount();
   window.CompanionExpressionSignalsPage?.unmount();
   window.CompanionExpressionSamplesPage?.unmount();
@@ -4759,7 +4838,7 @@ function renderMemoryPageOriginal(){return consoleSections([
 ]);}
 /* 模型页自带页头、页签与刷新控件；不再套配置控制台的子类统计与边界卡，
    避免「模型分配」说明块与真实工作区重复占据首屏。只保留分区卡片容器。 */
-function renderModelsPage(){return `<div class="models-management-page"><section id="modelWorkspace" class="console-section" aria-label="任务模型配置">${consoleLoading('正在读取任务模型配置…')}</section><section class="models-budget-section" aria-labelledby="models-budget-heading"><header class="models-budget-head"><div class="models-budget-copy"><span class="models-budget-eyebrow">全局保护 · 每日 Token 软限额</span><h2 id="models-budget-heading">后台任务预算</h2><p>默认关闭；全局开启后角色设置才生效。达到限额后暂缓启动新的可选后台任务，已运行任务会正常收尾，交互回复不受影响。</p></div><span class="models-budget-status" data-budget-status="off" aria-live="polite">已关闭</span></header>${configEditors('budgetConfigWorkspace',['budget'],'后台任务预算')}</section></div>`;}
+function renderModelsPage(){return `<div class="models-management-page"><section id="modelWorkspace" class="console-section" aria-label="任务模型配置">${consoleLoading('正在读取任务模型配置…')}</section><section id="biliWatchWorkspace" class="models-bili-section" aria-label="刷 B站 模型配置"></section><section class="models-budget-section" aria-labelledby="models-budget-heading"><header class="models-budget-head"><div class="models-budget-copy"><span class="models-budget-eyebrow">全局保护 · 每日 Token 软限额</span><h2 id="models-budget-heading">后台任务预算</h2><p>默认关闭；全局开启后角色设置才生效。达到限额后暂缓启动新的可选后台任务，已运行任务会正常收尾，交互回复不受影响。</p></div><span class="models-budget-status" data-budget-status="off" aria-live="polite">已关闭</span></header>${configEditors('budgetConfigWorkspace',['budget'],'后台任务预算')}</section></div>`;}
 /* 治理与维护 = 账号与会话运行状态 + 备份与还原。风控与用量那两块本来就没有可写端点，
    旧版各放一张 boundaryCard 解释「为什么没有开关」；按「接不上就删」直接去掉。 */
 function renderPhoneUsage(){
@@ -5043,6 +5122,9 @@ function renderConfigEditors(){
   }));
   if($('#outputVisualSaveDock'))mountOutputVisualSaveDock();
   if($('#reactionConfigWorkspace'))configEditorMounts.push(mountConfigEditor('reactionConfigWorkspace',['reaction']));
+  /* 刷 B站：只做模型分配，照「其他任务」那种分组卡片的形状，
+     免得在一个全是紧凑行的页面里突然插一块大标题+搜索框。 */
+  mountBiliWatchModels();
   if($('#budgetConfigWorkspace')){
     if(budgetStatusCleanup){budgetStatusCleanup();budgetStatusCleanup=null;}
     const budgetHost=$('#budgetConfigWorkspace');
@@ -6536,7 +6618,7 @@ function renderManage(){
     action:renderAction,output:renderOutput,expression:renderExpression,governance:renderGovernance,
     identity:renderIdentityPage,'identity-people':renderIdentityPeoplePage,'identity-groups':renderIdentityGroupsPage,
     'identity-access':renderIdentityAccessPage,'identity-feelings':renderIdentityFeelingsPage,
-    contact:renderContactPage,memory:renderMemoryPage,models:renderModelsPage,maintenance:renderMaintenancePage,
+    contact:renderContactPage,memory:renderMemoryPage,models:renderModelsPage,maintenance:renderMaintenancePage,bili:renderBiliPage,
     phone:renderPhoneUsage,mobile:renderMobileConnection,
     learning:renderLearningPage,setup:renderSetupPage,host:renderHostPage,appearance:renderAppearancePage,data:renderData,
   };
@@ -6777,6 +6859,14 @@ function showDetail(id){
      一张只有「Content 授权：未装配」的静态卡片上，再也找不到装配按钮。 */
   if(id==='books'){openDetailDialog('创作书架',contentWorkspaceSurface());return;}
   const cap=id==='books'?'content':id==='album'?'image':id==='discoveries'?'news':id.startsWith('cap-')?id.slice(4):null;
+  /* B站 有自己的整页配置页（记录 + 能力设置），能力目录不再开通用面板弹窗——
+     同一份配置两套界面只会让人在两处之间对不上。这里直接落到 B站 页的能力设置。 */
+  if(cap==='bili'){
+    if(typeof chooseSection==='function')chooseSection('bili');
+    navigate('manage','bili');
+    setTimeout(()=>document.querySelector('[data-bili-tab="config"]')?.click(),400);
+    return;
+  }
   if(['reality','together','game','live'].includes(cap)){
     const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',game:'游戏棋桌',live:'直播与表演'})[cap];
     openDetailDialog(label,capabilitySurface(cap));return;
@@ -8171,6 +8261,22 @@ async function openSearchSetting(result){
   }
   const jump=++tokenTaskSettingsJump;
   const targetSubtab=location.modelsTab||location.subtab||(location.memoryRoute||'');
+  /* B站 页不在 manage 的渲染分发里：navigate 只把壳和 hash 切过去，内容仍然是空的。
+     左栏点击走的是 chooseSection，这里照同一条路先真正把页面渲染出来。 */
+  if(location.tab==='bili'&&typeof chooseSection==='function'){
+    chooseSection('bili');
+    /* 搜的是配置项就顺手切到「能力设置」，否则会停在总览、目标字段根本不在 DOM 里。
+       bili 页是挂载后才渲染 tab 的，所以要等一拍再点。 */
+    if(String(location.selector||'').includes('data-key=')){
+      const fieldKey=String(location.selector).match(/data-key="([^"]+)"/)?.[1]||'';
+      setTimeout(()=>{
+        document.querySelector('[data-bili-tab="config"]')?.click();
+        /* 等配置页挂载渲染完再定位。字段被 condition 藏着时 focusField 会回溯到
+           父开关并说明要先打开哪一项，不干滚到一个不存在的元素上。 */
+        if(fieldKey)setTimeout(()=>window.CompanionBiliConfigPage?.focusField?.(fieldKey),700);
+      },400);
+    }
+  }
   const nav=navigate(location.next,location.tab,targetSubtab);
   const navigationTicket=navigationIntent;
   const allowed=nav&&typeof nav.then==='function'?await nav:nav;

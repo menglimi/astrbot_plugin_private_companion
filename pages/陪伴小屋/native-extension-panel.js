@@ -1,12 +1,13 @@
 /* Settings and lifecycle for capability services owned by the V2 plugin. */
 "use strict";
 window.CompanionNativeExtensionPanel = (() => {
-  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演"};
+  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演", bili:"B站"};
   const descriptions = {
     reality:"连接手机、摄像头和家居设备；在当前会话中按授权使用。",
     together:"配置实时房间、语音、一起看和一起阅读。",
     game:"管理聊天内游戏、网页房间与棋类引擎。",
     live:"连接 VTube Studio、直播间、OBS 和字幕，调整角色的表演。",
+    bili:"搜索、看视频、评价与写操作开关；凭据、画面分析与日程刷视频。",
   };
   /* mobile config groups */
   const MOBILE_SETTING_GROUPS = [
@@ -80,9 +81,28 @@ window.CompanionNativeExtensionPanel = (() => {
       if (/^(bilibili_|bili_live_|laplace_|part_id$|area_id$)/.test(key)) return ["bilibili", "B站直播"];
       return ["connection", "连接与基本设置"];
     };
+    /* bili 的 67 个键全是扁平标量，按 key 归组——分组口径对齐原 B站 插件的
+       分组页（账号 / 模型 / 回复 / 主动 / 私信 / 安全），顺序也照它。
+       注意 `enabled` 必须精确匹配：写成 /^enabled/ 会把 enabled_write_actions
+       也吞进账号组。
+       兜底归「主动与日常」：那一组吃下刷视频、番剧、动态、调度这些日常行为，
+       是数量最多的一组，也是最该放在后面的。 */
+    const biliGroup = key => {
+      if (/^(enabled|sessdata|bili_jct|refresh_token|dede_user_id|auto_install_tools)$/.test(key))
+        return ["account", "基础与账号"];
+      if (/^(enable_visual$|video_vision_|enable_watch_pace$)/.test(key))
+        return ["vision", "模型与能力"];
+      if (/^(enabled_write_actions|write_limit_|write_risk_)/.test(key))
+        return ["security", "安全与写操作"];
+      if (/^(private_|watch_shared_links$|shared_link_daily_limit$|watch_in_groups$|group_shared_link_daily_limit$|group_local_file_daily_limit$)/.test(key))
+        return ["private", "私信与分享"];
+      if (/^(reply_|auto_interact_|recommend_owner_|auto_comment_|watch_prefilter_)/.test(key))
+        return ["reply", "回复与互动"];
+      return ["proactive", "主动与日常"];
+    };
     for (const [key, field] of Object.entries(schema)) {
       const [id, title] = field.type === "object" ? [key, label(field, key)]
-        : name === "live" ? liveGroup(key) : ["general", "基本设置"];
+        : name === "live" ? liveGroup(key) : name === "bili" ? biliGroup(key) : ["general", "基本设置"];
       if (!groups.has(id)) groups.set(id, {id, title, fields:[], hint:field.type === "object" ? field.hint : ""});
       groups.get(id).fields.push([key, field]);
     }
@@ -95,6 +115,15 @@ window.CompanionNativeExtensionPanel = (() => {
       const connection = groups.get("connection");
       groups.delete("connection");
       return [connection, ...groups.values()];
+    }
+    if (name === "bili") {
+      /* Map 的插入顺序跟着 schema 走，直接展示会变成「账号、主动、模型…」乱序。
+         按固定顺序排：账号在前（首次配置先填凭据），写操作放最后（改坏代价最高）。 */
+      const order = ["account", "vision", "reply", "proactive", "private", "security"];
+      return [...groups.values()].sort((a, b) => {
+        const ai = order.indexOf(a.id), bi = order.indexOf(b.id);
+        return (ai < 0 ? order.length : ai) - (bi < 0 ? order.length : bi);
+      });
     }
     return [...groups.values()];
   }
@@ -259,7 +288,7 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<header class="native-extension-head"><div><span class="native-extension-kicker">V2 内置能力</span><h3>${escape(names[this.name])}</h3><p>${escape(descriptions[this.name])}</p></div><div data-native-runtime></div></header><div class="native-extension-lifecycle" data-native-lifecycle></div>`;
       const mobileLink = this.name === "reality" && !mobileOnly && this.record.schema.mobile
         ? '<button class="button small native-extension-device-link" type="button" data-go="manage" data-manage="mobile"><i data-lucide="link-2" aria-hidden="true"></i>手机端连接</button>' : "";
-      const management = !mobileOnly && ["reality", "live", "game"].includes(this.name)
+      const management = !mobileOnly && ["reality", "live", "game", "bili"].includes(this.name)
         ? '<div data-native-management></div>' : "";
       const searchLabel = mobileOnly ? "查找手机端连接设置项" : `查找${names[this.name]}设置项`;
       const search = mobileOnly

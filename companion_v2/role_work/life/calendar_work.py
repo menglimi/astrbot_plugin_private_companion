@@ -14,13 +14,15 @@ _READING = re.compile(r"阅读|读书|读小说|读原文|读一(?:页|段|章)|
 _WRITING = re.compile(
     r"续写|创作|写作|写文|写稿|码字|写小说|写故事|写短篇|写散文|写诗|动笔"
 )
+# 刷视频只认结构化 routine，不从标题猜——标题里的「看」太容易和正事混起来。
+ROUTINES = ("reading", "writing", "bili_watch")
 
 
 def routine_for(occurrence):
     if occurrence["kind"] != "role_plan" or occurrence["state"] != "accepted":
         return None
     routine = (occurrence.get("planning") or {}).get("routine")
-    if routine in ("reading", "writing"):
+    if routine in ROUTINES:
         return routine
     title = occurrence["title"]
     if title.startswith(("取消", "暂停", "停止", "暂不", "不再")):
@@ -64,6 +66,7 @@ def reserve_routine_slot(
     default_title, default_detail, default_presence = {
         "reading": ("书架阅读", "按顺序继续书架中的未读片段。", "阅读中"),
         "writing": ("续写未完成作品", "从已有候选稿接着写，保留原有正文与人物设定。", "写作中"),
+        "bili_watch": ("刷会儿视频", "按当前兴趣找一条没看过的看，看完记下内容。", "看视频中"),
     }[routine]
     title = title or default_title
     detail = detail or default_detail

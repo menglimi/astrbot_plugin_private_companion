@@ -62,6 +62,11 @@ BUNDLED_EXTENSIONS: tuple[dict[str, Any], ...] = (
         "description": "V2 本体内置的直播事件、Live2D、SoulLink 和角色呈现拓展。",
         "furniture": {"id": "live", "name": "直播与表演", "panel_id": "live"},
     },
+    {
+        "extension_id": "bili", "capability_id": "bili", "label": "B站",
+        "description": "V2 本体内置的 B 站浏览、视频理解与看视频记录拓展。",
+        "furniture": {"id": "bili", "name": "B站", "panel_id": "bili"},
+    },
 )
 
 # Compatibility import for older callers. Runtime discovery uses the explicit

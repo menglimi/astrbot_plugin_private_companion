@@ -115,11 +115,11 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             registry = NativeExtensionRegistry(context, bundled_extensions=leases,
                 managed_extensions=MANAGED_EXTENSIONS)
             try:
-                self.assertEqual(len(leases), 7)
+                self.assertEqual(len(leases), 8)
                 self.assertTrue(all(lease.star is None for lease in leases))
                 declarations = registry.declarations()
                 self.assertEqual({item.descriptor.package.extension_id for item in declarations},
-                    {"content", "image", "companion.screen.native", "reality", "together", "game", "live"})
+                    {"content", "image", "companion.screen.native", "reality", "together", "game", "live", "bili"})
                 for item in declarations:
                     package = item.descriptor.package
                     base, separator, build = package.package_version.partition("+")
@@ -135,7 +135,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
                 value = IntegrationRegistry(context).snapshot(native_extensions=registry)
                 bundled = value["extensions"]
                 self.assertEqual({item["capability_id"] for item in bundled},
-                    {"content", "image", "screen", "reality", "together", "game", "live"})
+                    {"content", "image", "screen", "reality", "together", "game", "live", "bili"})
                 for item in bundled:
                     self.assertEqual(item["kind"], "native_extension")
                     self.assertEqual(item["owner"], "companion_v2")
@@ -180,7 +180,7 @@ class ExternalProviderCatalogTests(unittest.TestCase):
                             for value in entry["furniture"].values()))
 
     def test_video_vision_stays_out_of_the_bundled_catalog(self):
-        self.assertEqual(len(BUNDLED_EXTENSIONS), 7)
+        self.assertEqual(len(BUNDLED_EXTENSIONS), 8)
         self.assertNotIn("video_vision", {item["capability_id"] for item in BUNDLED_EXTENSIONS})
 
     def test_snapshot_lists_installed_provider_without_inventing_status(self):
