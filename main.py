@@ -3361,6 +3361,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if not isinstance(state, dict):
             prepare_native_host_request(self.staging, event, req)
+            from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
+            inject_pre_reply_reaction_turn_note(event, req)
             return
         state["_core_request_seen"] = True
         from .astrbot_host.dsh.provenance import is_internal
@@ -3499,6 +3501,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
             from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
             inject_qq_emoji_react_tool(event, req)
+            from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
+            inject_pre_reply_reaction_turn_note(event, req)
             from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
             capture_core_reply_tool_names(event, req)
             lifecycle = getattr(self, "_private_turn_lifecycle_tracker", None)

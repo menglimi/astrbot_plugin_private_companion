@@ -28,6 +28,8 @@ from .qq_pre_reply_reaction import (
     STATE_EXTRA as PRE_REPLY_REACTION_STATE_EXTRA,
     _inbound_message_id,
     _onebot_bot,
+    coordinate_tool_reaction,
+    preserve_pre_reply_emoji,
 )
 
 
@@ -61,8 +63,8 @@ TOOL_PARAMETERS: dict[str, Any] = {
         "emoji": {
             "type": "string",
             "description": (
-                "表情名称或 QQ 数字 emoji_id（如：赞、点赞、爱心、比心、笑哭、微笑、思考、"
-                "ok、收到、庆祝、鼓掌、玫瑰、惊讶、拥抱、加油、狗头、星星眼，或数字如 76、66、212）。"
+                "表情名称或 QQ 数字 emoji_id（如：赞、点赞、爱心、比心、笑哭、微笑、可爱、思考、"
+                "ok、收到、打勾、庆祝、鼓掌、玫瑰、惊讶、拥抱、加油、狗头、星星眼、吃糖、敲敲，或数字如 76、66、124、212）。"
             ),
         },
         "message_id": {
@@ -78,36 +80,45 @@ TOOL_PARAMETERS: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-# OneBot v11 / NapCat / QQNT 常用系统表情 ID（emoji_type="1"）。
-_EMOJI_ALIAS_GROUPS: tuple[tuple[int, tuple[str, ...]], ...] = (
-    (76, ("赞", "点赞", "强", "棒", "好棒", "thumbs_up", "thumbsup", "like", "good", "👍")),
-    (66, ("爱心", "心", "红心", "喜欢", "比心", "heart", "love", "❤", "♥", "💖", "💗")),
-    (182, ("笑哭", "破涕为笑", "哈哈", "哈哈哈", "大笑", "joy", "laugh", "lol", "😂", "🤣")),
-    (14, ("微笑", "笑", "开心", "微笑脸", "smile", "happy", "🙂")),
-    (212, ("思考", "想想", "托腮", "沉思", "think", "thinking", "hmm", "🤔")),
-    (324, ("ok", "收到", "好的", "没问题", "行", "👌")),
-    (32, ("打勾", "勾", "完成", "对勾", "check", "done", "✅")),
-    (319, ("庆祝", "撒花", "礼花", "干杯", "party", "celebrate", "tada", "🎉")),
-    (99, ("鼓掌", "拍手", "掌声", "clap", "👏")),
-    (63, ("玫瑰", "花", "送花", "鲜花", "rose", "flower", "🌹")),
-    (0, ("惊讶", "吃惊", "震惊", "哇", "surprised", "wow", "😲", "😮")),
-    (5, ("流泪", "哭", "难过", "伤心", "cry", "sad", "😢")),
-    (9, ("大哭", "泪奔", "呜呜", "sob", "😭")),
-    (20, ("偷笑", "捂嘴笑", "憋笑", "chuckle", "giggle", "🤭")),
-    (21, ("可爱", "卖萌", "害羞", "cute", "blush", "😊")),
-    (28, ("尴尬", "汗", "流汗", "无语", "sweat", "awkward", "😅")),
-    (30, ("加油", "奋斗", "冲", "fight", "💪")),
-    (49, ("拥抱", "抱抱", "贴贴", "hug", "🤗")),
-    (109, ("亲亲", "么么哒", "飞吻", "kiss", "😘")),
-    (175, ("调皮", "眨眼", "坏笑", "wink", "😉")),
-    (179, ("狗头", "doge", "🐶")),
-    (318, ("崇拜", "星星眼", "期待", "star", "🤩", "✨")),
-    (351, ("厉害", "666", "牛", "fire", "🔥")),
+# OneBot v11 / NapCat / QQNT 官方校验常用表情映射：(emoji_id, emoji_type, aliases)。
+# emoji_type="1" 为 QQ 系统表情（EmojiType=1 / NapCat QSid），emoji_type="2" 为标准 Unicode 码点。
+_EMOJI_ALIAS_GROUPS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
+    (76, "1", ("赞", "点赞", "强", "棒", "好棒", "厉害", "666", "牛", "thumbs_up", "thumbsup", "like", "good", "👍")),
+    (66, "1", ("爱心", "心", "红心", "喜欢", "heart", "love", "❤", "♥", "💖", "💗")),
+    (319, "1", ("比心", "finger_heart", "🫰")),
+    (182, "1", ("笑哭", "破涕为笑", "哈哈", "哈哈哈", "大笑", "joy", "laugh", "lol", "😂", "🤣")),
+    (21, "1", ("微笑", "笑", "开心", "可爱", "smile", "happy", "cute", "blush", "😊", "🙂")),
+    (14, "1", ("死亡微笑", "假笑", "经典微笑", "classic_smile")),
+    (212, "1", ("思考", "想想", "托腮", "沉思", "think", "thinking", "hmm", "🤔")),
+    (124, "1", ("ok", "收到", "好的", "没问题", "👌")),
+    (9989, "2", ("打勾", "勾", "完成", "对勾", "check", "done", "✅")),
+    (32, "1", ("疑问", "问号", "困惑", "question", "❓", "❔")),
+    (320, "1", ("庆祝", "撒花", "礼花", "干杯", "party", "celebrate", "tada", "🎉")),
+    (144, "1", ("喝彩", "欢呼", "cheers")),
+    (324, "1", ("吃糖", "糖", "candy", "🍬")),
+    (351, "1", ("敲敲", "敲", "knock", "🔨")),
+    (99, "1", ("鼓掌", "拍手", "掌声", "clap", "👏")),
+    (63, "1", ("玫瑰", "花", "送花", "鲜花", "rose", "flower", "🌹")),
+    (0, "1", ("惊讶", "吃惊", "震惊", "哇", "surprised", "wow", "😲", "😮")),
+    (5, "1", ("流泪", "哭", "难过", "伤心", "cry", "sad", "😢")),
+    (9, "1", ("大哭", "泪奔", "呜呜", "sob", "😭")),
+    (20, "1", ("偷笑", "捂嘴笑", "憋笑", "chuckle", "giggle", "🤭")),
+    (28, "1", ("憨笑", "傻笑", "grin", "😁")),
+    (10, "1", ("尴尬", "汗", "流汗", "无语", "sweat", "awkward", "😅")),
+    (30, "1", ("加油", "奋斗", "冲", "fight", "💪")),
+    (49, "1", ("拥抱", "抱抱", "贴贴", "hug", "🤗")),
+    (109, "1", ("亲亲", "么么哒", "飞吻", "kiss", "😘")),
+    (175, "1", ("卖萌", "调皮", "眨眼", "wink", "😉")),
+    (179, "1", ("狗头", "doge", "🐶")),
+    (318, "1", ("崇拜", "星星眼", "期待", "star", "🤩", "✨")),
+    (128064, "2", ("围观", "在看", "已读", "eyes", "👀")),
+    (9203, "2", ("等待", "处理中", "沙漏", "hourglass", "⏳")),
+    (128293, "2", ("fire", "🔥")),
 )
 
-_EMOJI_ALIASES: dict[str, int] = {
-    alias.casefold(): emoji_id
-    for emoji_id, aliases in _EMOJI_ALIAS_GROUPS
+_EMOJI_ALIASES: dict[str, tuple[int, str]] = {
+    alias.casefold(): (emoji_id, emoji_type)
+    for emoji_id, emoji_type, aliases in _EMOJI_ALIAS_GROUPS
     for alias in aliases
 }
 
@@ -127,7 +138,7 @@ def resolve_qq_emoji(raw_emoji: Any) -> tuple[int, str] | None:
         return None
     alias_hit = _EMOJI_ALIASES.get(cleaned.casefold())
     if alias_hit is not None:
-        return alias_hit, "1"
+        return alias_hit
     if cleaned.isascii() and cleaned.isdecimal():
         emoji_id = int(cleaned)
         if 0 <= emoji_id <= 0x10FFFF:
@@ -160,17 +171,19 @@ def parse_onebot_message_id(value: Any) -> int | None:
     return None
 
 
-def _preserve_pre_reply_if_same_emoji(event: Any, message_id: int, emoji_id: int) -> None:
+def _preserve_pre_reply_if_same_emoji(
+    event: Any,
+    message_id: int,
+    emoji_id: int,
+    emoji_type: str = "1",
+) -> bool:
     """Avoid having after_message_sent clear the exact emoji the model just stuck."""
-    getter = getattr(event, "get_extra", None)
-    entry = getter(PRE_REPLY_REACTION_STATE_EXTRA) if callable(getter) else None
-    if not isinstance(entry, dict):
-        return
-    settings = entry.get("settings")
-    if (entry.get("message_id") == message_id
-            and isinstance(settings, Mapping)
-            and settings.get("emoji_id") == emoji_id):
-        entry["settings"] = {**settings, "clear_after_reply": False}
+    return preserve_pre_reply_emoji(
+        event,
+        message_id=message_id,
+        emoji_id=emoji_id,
+        emoji_type=emoji_type,
+    )
 
 
 def _check_onebot_response(response: Any) -> tuple[bool, Any, str]:
@@ -371,9 +384,21 @@ class QQEmojiReactTool(FunctionTool):
 
         if set_flag:
             reacted[target_mid] = emoji_id
-            _preserve_pre_reply_if_same_emoji(self._event, target_mid, emoji_id)
         else:
             reacted.pop(target_mid, None)
+        try:
+            await coordinate_tool_reaction(
+                self._event,
+                message_id=target_mid,
+                emoji_id=emoji_id,
+                emoji_type=emoji_type,
+                set_flag=set_flag,
+            )
+        except Exception as coord_error:
+            logger.debug(
+                "[CompanionV2] QQ 贴表情预回应协调跳过 message_id=%s error_type=%s",
+                target_mid, type(coord_error).__name__,
+            )
         logger.info(
             "[CompanionV2] QQ 消息贴表情成功 message_id=%s emoji_id=%s emoji_type=%s set=%s",
             target_mid, emoji_id, emoji_type, set_flag,

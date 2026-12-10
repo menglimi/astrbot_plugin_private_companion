@@ -553,6 +553,44 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(bad["message"], "host_options_invalid")
 
+        # Dual-track semantics, channel_scope, turn_note_enabled, and Unicode emoji_id
+        items = schema["qq_pre_reply_reaction"]["items"]
+        self.assertEqual(items["semantics_mode"]["options"], ["auto", "emotional_keep", "processing_ack"])
+        self.assertEqual(items["semantics_mode"]["default"], "auto")
+        self.assertEqual(items["channel_scope"]["options"], ["group_only", "all"])
+        self.assertEqual(items["channel_scope"]["default"], "group_only")
+        self.assertIs(items["turn_note_enabled"]["default"], True)
+        self.assertEqual(current["qq_pre_reply_reaction"]["semantics_mode"], "auto")
+        self.assertEqual(current["qq_pre_reply_reaction"]["channel_scope"], "group_only")
+        self.assertIs(current["qq_pre_reply_reaction"]["turn_note_enabled"], True)
+
+        saved_plan_b = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {
+                "semantics_mode": "processing_ack",
+                "channel_scope": "all",
+                "turn_note_enabled": False,
+                "emoji_id": 128064,
+            },
+        })
+        self.assertEqual(saved_plan_b["status"], "ok", saved_plan_b)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["semantics_mode"], "processing_ack")
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["channel_scope"], "all")
+        self.assertIs(self.config["qq_pre_reply_reaction"]["turn_note_enabled"], False)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["emoji_id"], 128064)
+
+        for invalid_changes in (
+            {"semantics_mode": "bad_track"},
+            {"channel_scope": "private_only"},
+            {"turn_note_enabled": "yes"},
+            {"emoji_id": 0x110000},
+        ):
+            rejected = await self.call("qq_pre_reply_reaction", {
+                "edit_token": saved_plan_b["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+                "changes": invalid_changes,
+            })
+            self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
+
 
 if __name__ == "__main__":
     unittest.main()
