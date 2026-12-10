@@ -1667,7 +1667,31 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 normalized, prompt_safe=True, precise_location=allow_precise_coords,
             ) if normalized else {'available': False, 'reason': 'user_missing'}
         device_snapshot = self._mobile_device_snapshot(normalized) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}
-        return {'available': bool(snapshot.get('available')), 'user_id': normalized, 'location': snapshot, 'device': device_snapshot, 'activity': self._mobile_activity_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'telemetry': self._mobile_telemetry_snapshot(normalized, prompt_safe=True) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}, 'privacy': {'coordinates_rounded': not allow_precise_coords, 'allow_prompt_coordinates': allow_precise_coords, 'foreground_only': True, 'device_status_short_lived': True, 'telemetry_short_lived': True, 'telemetry_prompt_safe_projection': True, 'expires_after_seconds': self._mobile_location_ttl(), 'telemetry_expires_after_seconds': self._mobile_telemetry_ttl(), 'activity_expires_after_seconds': self._mobile_activity_ttl()}}
+        health_daily = self._mobile_health_daily_records(normalized) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else []
+        return {
+            'available': bool(snapshot.get('available')),
+            'user_id': normalized,
+            'location': snapshot,
+            'device': device_snapshot,
+            'activity': self._mobile_activity_snapshot(normalized, prompt_safe=True)
+            if normalized and not self._mobile_runtime_stopped and self._mobile_enabled()
+            else {'available': False, 'reason': 'mobile_gateway_disabled'},
+            'telemetry': self._mobile_telemetry_snapshot(normalized, prompt_safe=True)
+            if normalized and not self._mobile_runtime_stopped and self._mobile_enabled()
+            else {'available': False, 'reason': 'mobile_gateway_disabled'},
+            'health_daily': health_daily,
+            'privacy': {
+                'coordinates_rounded': not allow_precise_coords,
+                'allow_prompt_coordinates': allow_precise_coords,
+                'foreground_only': True,
+                'device_status_short_lived': True,
+                'telemetry_short_lived': True,
+                'telemetry_prompt_safe_projection': True,
+                'expires_after_seconds': self._mobile_location_ttl(),
+                'telemetry_expires_after_seconds': self._mobile_telemetry_ttl(),
+                'activity_expires_after_seconds': self._mobile_activity_ttl(),
+            },
+        }
 
     def _mobile_activity_snapshot(self, user_id: str, *, prompt_safe: bool=False) -> dict[str, Any]:
         if not self._mobile_activity_enabled():
@@ -2113,6 +2137,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'life_signals': True,
             'travel': True,
             'telemetry': self._mobile_telemetry_enabled(),
+            'health_snapshot': True,
             'activity': self._mobile_activity_enabled(),
             'screen_upload': self._mobile_screen_upload_enabled(),
             'games': bool(game_status.get('ready')),
@@ -2193,6 +2218,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'qr_redeem': True,
             'device_management': True,
             'events_ws': True,
+            'health_snapshot': True,
             'map_proxy': False,
         }
         data: dict[str, Any] = {
@@ -2217,6 +2243,78 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             features.update(ext_features)
         data['features'] = features
         return ({'ok': True, 'data': data}, 200)
+
+    def _mobile_health_store(self) -> Any:
+        store = getattr(self, '_mobile_unified_health_store', None)
+        if store is not None:
+            return store
+        directory = getattr(self, 'data_dir', None)
+        if directory is None:
+            return None
+        from astrbot_host.unified_health import UnifiedHealthStore
+        store = UnifiedHealthStore(Path(directory) / 'unified_health.db')
+        self._mobile_unified_health_store = store
+        return store
+
+    def _mobile_health_daily_records(self, user_id: str) -> list[dict[str, Any]]:
+        if not user_id:
+            return []
+        store = self._mobile_health_store()
+        if store is None:
+            return []
+        try:
+            return store.list_recent(user_id, limit=14)
+        except Exception:
+            return []
+
+    async def mobile_health_snapshot(self) -> tuple[dict[str, Any], int]:
+        """Platform-agnostic daily health snapshot ingestion (POST /health/snapshot)."""
+        from datetime import datetime, timezone
+        from companion_v2.conversation.unified_health import (
+            HealthSnapshotError,
+            validate_health_snapshot_request,
+        )
+
+        if self._mobile_runtime_stopped or not self._mobile_enabled():
+            return self._mobile_json_error('移动端网关未启用', 503)
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error('未授权的移动端请求', 401)
+        user_id = _clean(auth.get('user_id'), 120)
+        if not user_id:
+            return self._mobile_json_error('未授权的移动端请求', 401)
+        payload = await self._mobile_request_payload()
+        now_dt = datetime.now(timezone.utc)
+        try:
+            validated = validate_health_snapshot_request(payload, now=now_dt)
+        except HealthSnapshotError as exc:
+            return self._mobile_json_error(exc.message, exc.status)
+        store = self._mobile_health_store()
+        if store is None:
+            return self._mobile_json_error('健康快照存储不可用', 503)
+        try:
+            receipt = await asyncio.to_thread(
+                store.upsert_batch,
+                user_id=user_id,
+                validated=validated,
+                now=now_dt,
+            )
+        except Exception as exc:
+            logger.warning('[RealityCompanion] 健康快照存储失败: %s', type(exc).__name__)
+            return self._mobile_json_error('服务端处理失败', 500)
+        bus = self._mobile_extension_bus()
+        if bus is not None and receipt.get('accepted') and bus.events.has_subscribers('device.context_updated'):
+            bus.emit_event_nowait(
+                'device.context_updated',
+                {
+                    'kind': 'health_snapshot',
+                    'user_id': user_id,
+                    'source': validated['source'],
+                    'days_written': receipt['days_written'],
+                    'captured_at': validated['captured_at'],
+                },
+            )
+        return ({'ok': True, 'data': receipt}, 200)
 
     async def mobile_moment(self) -> tuple[dict[str, Any], int]:
         """Accept a mobile moment payload and fan out to subscribed extensions."""
@@ -4411,7 +4509,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('POST', '/travel/event', self.mobile_travel_event),
             ('GET', '/travel/plan', self.mobile_get_travel_plan),
             ('POST', '/travel/plan', self.mobile_set_travel_plan),
-            ('DELETE', '/travel/plan', self.mobile_delete_travel_plan),            ('POST', '/telemetry', self.mobile_telemetry),
+            ('DELETE', '/travel/plan', self.mobile_delete_travel_plan),
+            ('POST', '/health/snapshot', self.mobile_health_snapshot),
+            ('POST', '/telemetry', self.mobile_telemetry),
             ('POST', '/screen/heartbeat', self.mobile_screen_heartbeat),
             ('POST', '/session/close', self.mobile_close_session),
         )
