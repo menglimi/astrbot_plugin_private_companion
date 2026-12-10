@@ -15,22 +15,61 @@ from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
 from .voice_markup import (
-    BREEZE_BODY_CUES, VOICE_LANGUAGES, VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN,
-    canonical_voice_tag, extract_voice_language, slice_speech, strip_coverage_cues,
+    BREEZE_BODY_CUES, DEFAULT_VOICE_DELIVERY_CUE, VOICE_LANGUAGES, VOICE_PROTOCOL_GT,
+    VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, VoiceDeliveryCue,
+    canonical_voice_tag, extract_voice_delivery_cue, extract_voice_language,
+    merge_voice_delivery_cues, slice_speech, strip_coverage_cues,
     strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
     visible_speech,
 )
 
 
 class AuthoredSpeech(str):
-    """A model-authored spoken span that optionally carries an explicit lang='ja|en|zh' hint."""
+    """A model-authored spoken span carrying optional lang and VoiceDeliveryCue metadata."""
 
-    __slots__ = ("lang",)
+    __slots__ = ("lang", "cue")
 
-    def __new__(cls, text, *, lang=""):
+    def __new__(cls, text, *, lang="", cue=None):
         obj = super().__new__(cls, text)
-        obj.lang = lang if lang in VOICE_LANGUAGES else ""
+        if isinstance(cue, VoiceDeliveryCue):
+            resolved_lang = lang if lang in VOICE_LANGUAGES else cue.lang
+            resolved_cue = cue if resolved_lang == cue.lang else replace(cue, lang=resolved_lang)
+        else:
+            resolved_lang = lang if lang in VOICE_LANGUAGES else ""
+            resolved_cue = (
+                VoiceDeliveryCue(lang=resolved_lang) if resolved_lang else DEFAULT_VOICE_DELIVERY_CUE
+            )
+        obj.lang = resolved_lang
+        obj.cue = resolved_cue
         return obj
+
+
+def speech_delivery_cue(speech) -> VoiceDeliveryCue:
+    """Return the immutable ``VoiceDeliveryCue`` attached to ``speech``, or the default cue."""
+    cue = getattr(speech, "cue", None)
+    if isinstance(cue, VoiceDeliveryCue):
+        return cue
+    explicit_lang = getattr(speech, "lang", "")
+    if isinstance(explicit_lang, str) and explicit_lang in VOICE_LANGUAGES:
+        return VoiceDeliveryCue(lang=explicit_lang)
+    return DEFAULT_VOICE_DELIVERY_CUE
+
+
+def wrap_authored_speech(text, *, lang="", cue=None):
+    """Attach non-default lang/delivery metadata to ``text``, leaving plain speech untouched."""
+    if not isinstance(text, str) or not text:
+        return text
+    if isinstance(cue, VoiceDeliveryCue):
+        resolved_lang = lang if lang in VOICE_LANGUAGES else cue.lang
+        resolved_cue = cue if resolved_lang == cue.lang else replace(cue, lang=resolved_lang)
+    else:
+        resolved_lang = lang if lang in VOICE_LANGUAGES else ""
+        resolved_cue = (
+            VoiceDeliveryCue(lang=resolved_lang) if resolved_lang else DEFAULT_VOICE_DELIVERY_CUE
+        )
+    if resolved_cue.is_default:
+        return str(text)
+    return AuthoredSpeech(text, lang=resolved_lang, cue=resolved_cue)
 
 
 _TAG = re.compile(
@@ -356,8 +395,18 @@ class VoiceReplyPolicy:
     extra_prompt: str = ""
     # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio、Breeze。
     direction_mode: str = "auto"
+    # ASMR 沉浸语音适配（默认关闭：关闭时零额外提示词、零开销、零行为改变）。
+    asmr_enabled: bool = False
+    asmr_mode: str = "auto"
+    asmr_reference_id: str = ""
+    asmr_dsp_profile: str = "close_whisper"
+    asmr_ear_motion: str = "auto"
+    asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
+    asmr_room_tone: str = "off"
 
     def __post_init__(self):
+        if type(self.asmr_enabled) is not bool:
+            raise ValueError("voice reply asmr switch must be boolean")
         choices = ((self.trigger_mode, {"always", "request", "adaptive"}),
                    (self.generation_mode, {"plain", "model_tag"}),
                    (self.conversion_scope, {"full", "partial"}),
@@ -366,7 +415,12 @@ class VoiceReplyPolicy:
                    (self.position, {"after_media", "after_text", "before_text"}),
                    (self.language, {"zh", "ja", "en"}),
                    (self.foreign_text_mode, {"original", "translation", "bilingual"}),
-                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio", "breeze"}))
+                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio", "breeze"}),
+                   (self.asmr_mode, {"auto", "always", "manual"}),
+                   (self.asmr_dsp_profile, {"off", "close_whisper", "binaural_ear"}),
+                   (self.asmr_ear_motion, {"auto", "gentle_sway", "center_close"}),
+                   (self.asmr_qq_stereo_mode, {"voice_bubble_mono_safe", "stereo_file"}),
+                   (self.asmr_room_tone, {"off", "night_quiet"}))
         if any(value not in options for value, options in choices):
             raise ValueError("voice reply mode is unsupported")
         for value in (self.probability, self.private_probability, self.group_probability,
@@ -389,7 +443,8 @@ class VoiceReplyPolicy:
                              (self.en_provider_id, 512), (self.private_zh_provider_id, 512),
                              (self.private_ja_provider_id, 512), (self.private_en_provider_id, 512),
                              (self.group_zh_provider_id, 512), (self.group_ja_provider_id, 512),
-                             (self.group_en_provider_id, 512), (self.extra_prompt, 2000)):
+                             (self.group_en_provider_id, 512), (self.extra_prompt, 2000),
+                             (self.asmr_reference_id, 512)):
             if not isinstance(value, str) or len(value) > limit:
                 raise ValueError("voice reply text setting is invalid")
         words = tuple(word.strip() for word in re.split(r"[,，;；\n]+", self.primary_mention_keywords)
@@ -465,6 +520,19 @@ class VoiceReplyPolicy:
         # for the lyrics (or an honest refusal) instead of a false claim.
         prompt += ("用户本轮明确要求唱歌时，把实际要唱的内容（歌词，至少副歌几句）写进语音标签本身，"
                    "不要只在正文里声称已经唱过；不会唱或没有把握就直说，不要假称唱过。")
+        if self.asmr_enabled:
+            if self.asmr_mode == "manual":
+                prompt += (
+                    '对方要求轻柔耳语或 ASMR 时，可在 <pc_tts> 标 mode="asmr"'
+                    ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
+                    '压低放慢用气声，属性不写进可见文字。'
+                )
+            else:
+                prompt += (
+                    '语境自然进入深夜轻哄或耳边低语时，可在 <pc_tts> 标 mode="asmr"'
+                    ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
+                    '压低放慢用气声，属性不写进可见文字。'
+                )
         if self.extra_prompt.strip():
             prompt += "\n" + self.extra_prompt.strip()
         return prompt
@@ -1315,9 +1383,9 @@ def separate_spoken(text, policy, *, singsing=False):
         body_before = _body_text(text[cursor:match.start()], singsing=singsing)
         raw_speech = _voice_payload(text, match, singsing=singsing)
         speech = raw_speech.strip()
-        tag_lang = extract_voice_language(match.group("attrs"))
-        if speech and tag_lang:
-            speech = AuthoredSpeech(speech, lang=tag_lang)
+        tag_cue = extract_voice_delivery_cue(match.group("attrs"))
+        if speech and not tag_cue.is_default:
+            speech = AuthoredSpeech(speech, lang=tag_cue.lang, cue=tag_cue)
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         following = text[match.end():end]
         first_run = next(markdown_code_runs(following), (False, ""))
@@ -1510,8 +1578,8 @@ def _join_authored(items):
     joined = "\n".join(items)
     if not joined:
         return ""
-    langs = {getattr(item, "lang", "") for item in items if getattr(item, "lang", "")}
-    return AuthoredSpeech(joined, lang=next(iter(langs))) if len(langs) == 1 else joined
+    merged = merge_voice_delivery_cues(items)
+    return wrap_authored_speech(joined, cue=merged)
 
 
 def speech_candidates(visible, parts, spans, policy):
@@ -1598,7 +1666,8 @@ def estimate_speech_seconds(text):
     """Estimate synthesized audio duration in seconds, weighting whispers and pauses."""
     if not isinstance(text, str) or not text.strip():
         return 0.0
-    slow = bool(_SLOW_SPEECH_CUES.search(text))
+    cue = speech_delivery_cue(text)
+    slow = bool(_SLOW_SPEECH_CUES.search(text)) or cue.is_asmr or cue.pace == "slow" or cue.closeness == "whisper"
     spoken = visible_speech(text)
     cjk_count = len(_CJK_SPEECH_CHAR.findall(spoken))
     latin_words = len(_LATIN_SPEECH_WORD.findall(spoken))
@@ -1611,7 +1680,7 @@ def estimate_speech_seconds(text):
 
 def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
     """Split at spoken pauses while keeping performance directions intact."""
-    explicit_lang = getattr(text, "lang", "") if isinstance(text, str) else ""
+    explicit_cue = speech_delivery_cue(text) if isinstance(text, str) else DEFAULT_VOICE_DELIVERY_CUE
     chunks = []
     source = strip_turn_instructions(text).strip()
     remaining = visible_speech(source)
@@ -1633,7 +1702,7 @@ def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
             remaining = tail.lstrip()
         if remaining:
             chunks.append(slice_speech(source, start, start + len(remaining)).strip())
-    chunks = [AuthoredSpeech(chunk, lang=explicit_lang) if explicit_lang else chunk for chunk in chunks if chunk]
+    chunks = [wrap_authored_speech(chunk, cue=explicit_cue) for chunk in chunks if chunk]
     if max_estimated_seconds is None or max_estimated_seconds <= 0 or _depth >= 4:
         return tuple(chunks)
     bounded = []

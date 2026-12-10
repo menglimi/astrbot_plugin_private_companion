@@ -18,12 +18,19 @@ import wave
 
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
 
+from companion_v2.conversation.asmr_adapters import (
+    DEFAULT_ASMR_ADAPTER_REGISTRY,
+    AsmrRuntimeConfig,
+    AsmrSynthesisContext,
+    resolve_effective_voice_cue,
+)
 from companion_v2.conversation.voice_markup import (
     MAX_PC_INSTRUCTION_CHARS, SINGING_PROVIDER_CUE, contains_pc_instruction, extract_pc_instructions,
     prepare_s3_pro_speech, strip_singing_provider_cue, strip_turn_instructions,
 )
 from companion_v2.conversation.voice_reply import (
-    VoiceReplyPolicy, parse_tts_provider_chain, requested_voice_language, with_voice_override,
+    VoiceReplyPolicy, detected_speech_language, parse_tts_provider_chain,
+    requested_voice_language, with_voice_override, wrap_authored_speech,
 )
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.runtime.windows_job_object import attach_process_to_host_job
@@ -31,7 +38,7 @@ from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 from .breeze_audio import is_breeze
 from .fish_audio import (
     S3ProHTTPError, fish_provider_model, normalize_fish_emotion_cues,
-    s3_pro_model, supports_singsing, synthesize_s3_pro,
+    provider_model_name, s3_pro_model, supports_singsing, synthesize_s3_pro,
 )
 from .live_provider_catalog import get_live_provider, list_live_tts_providers, provider_id_of
 
@@ -416,8 +423,8 @@ def _tts_provider_allows_model_override(config, model):
     return "model" in config
 
 
-def _provider_with_overrides(provider, model="", voice="", instructions=""):
-    """Clone one loaded provider with per-turn model/voice/instruction fields when supported.
+def _provider_with_overrides(provider, model="", voice="", instructions="", extra_config=None):
+    """Clone one loaded provider with per-turn model/voice/instruction/extra fields when supported.
 
     ``instructions`` is Breeze-only: the provider reads that field once at
     construction and again on every request, so a per-turn note rides the cloned
@@ -431,7 +438,12 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
     杜绝并发请求触发 ``Session is closed``。
     """
     note = str(instructions or "").strip()[:MAX_PC_INSTRUCTION_CHARS]
-    if not model and not voice and not note:
+    cleaned_extra = tuple(
+        (str(k).strip(), str(v).strip())
+        for k, v in (extra_config.items() if isinstance(extra_config, Mapping) else ())
+        if str(k).strip() and str(v).strip()
+    )
+    if not model and not voice and not note and not cleaned_extra:
         return provider
     config = getattr(provider, "provider_config", None)
     settings = getattr(provider, "provider_settings", None)
@@ -468,15 +480,22 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
                 if "fishaudio-tts-reference-id" in candidate:
                     candidate["fishaudio-tts-reference-id"] = ""
             applied = True
+        elif "reference_id" in candidate:
+            candidate["reference_id"] = voice
+            applied = True
         elif keys:
             candidate[keys[0]] = voice
             applied = True
-        elif not breeze and not applied:
+        elif not breeze and not applied and not cleaned_extra:
             return provider
     if breeze:
         # The field is one string per request: this turn's <pc_instr> note is its
         # whole content (any legacy static value in the config is ignored).
         candidate["breezeblue-tts-instructions"] = note
+        applied = True
+    if cleaned_extra:
+        for extra_key, extra_val in cleaned_extra:
+            candidate[extra_key] = extra_val
         applied = True
     if not applied:
         return provider
@@ -484,7 +503,7 @@ def _provider_with_overrides(provider, model="", voice="", instructions=""):
         # 覆盖值与原配置一致，无需克隆（克隆体只会白白占一个 HTTP 会话）。
         return provider
     clones = _clone_cache(provider)
-    key = (applied_model, voice, note if breeze else "")
+    key = (applied_model, voice, note if breeze else "", cleaned_extra)
     cached = clones.get(key)
     if cached is not None:
         # Refresh LRU order on cache hit.
@@ -986,15 +1005,28 @@ class NativeVoiceReply:
         style = str(mimo_style_prompt or instructions or base.style_prompt or "").strip()
         return MimoVoiceConfig(tool_name=tool, voice_name=voice, style_prompt=style)
 
-    async def _synthesize(self, provider, text, timeout_seconds, *, allow_data=False):
+    async def _synthesize(self, provider, text, timeout_seconds, *, allow_data=False, extra_params=None):
         if provider is None:
             return None
         async def synthesize():
             method = getattr(provider, "get_audio", None) or getattr(provider, "synthesize_text", None)
             if not callable(method):
                 return None
-            result = method(text.strip()) if inspect.iscoroutinefunction(method) else await asyncio.to_thread(
-                method, text.strip())
+            call_kwargs = {}
+            if isinstance(extra_params, Mapping) and extra_params:
+                try:
+                    sig = inspect.signature(method)
+                    for key, value in extra_params.items():
+                        if key in sig.parameters and value:
+                            call_kwargs[key] = value
+                except (TypeError, ValueError):
+                    call_kwargs = {}
+            if call_kwargs:
+                result = method(text.strip(), **call_kwargs) if inspect.iscoroutinefunction(method) else await asyncio.to_thread(
+                    method, text.strip(), **call_kwargs)
+            else:
+                result = method(text.strip()) if inspect.iscoroutinefunction(method) else await asyncio.to_thread(
+                    method, text.strip())
             path = await result if inspect.isawaitable(result) else result
             if isinstance(path, (list, tuple)):
                 path = path[0] if path else None
@@ -1004,7 +1036,8 @@ class NativeVoiceReply:
     async def render(self, task_context, text, *, provider_id="", fallback_provider_ids=(),
                      timeout_seconds=120, model_override="", voice_override="",
                      singing=False, singing_umo="", singing_config_umo=None,
-                     instructions=None, mimo_voice_name="", mimo_style_prompt="", mimo_tool_name=""):
+                     instructions=None, mimo_voice_name="", mimo_style_prompt="", mimo_tool_name="",
+                     asmr_config=None):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -1041,6 +1074,30 @@ class NativeVoiceReply:
                     candidates.append((session_id, session_provider))
 
             instructions, base_text = _replay_note_for_payload(text, instructions)
+            resolved_asmr_cfg = None
+            if not singing:
+                if isinstance(asmr_config, AsmrRuntimeConfig):
+                    resolved_asmr_cfg = asmr_config
+                elif isinstance(asmr_config, Mapping) and asmr_config.get("enabled"):
+                    resolved_asmr_cfg = AsmrRuntimeConfig(
+                        enabled=True,
+                        mode=str(asmr_config.get("mode", "auto") or "auto"),
+                        reference_id=str(asmr_config.get("reference_id", "") or "").strip(),
+                        dsp_profile=str(asmr_config.get("dsp_profile", "close_whisper") or "close_whisper"),
+                        ear_motion=str(asmr_config.get("ear_motion", "auto") or "auto"),
+                        qq_stereo_mode=str(asmr_config.get("qq_stereo_mode", "voice_bubble_mono_safe") or "voice_bubble_mono_safe"),
+                        room_tone=str(asmr_config.get("room_tone", "off") or "off"),
+                        platform=str(asmr_config.get("platform", getattr(scope, "platform", "")) or "").strip().lower(),
+                        emo_audio=str(asmr_config.get("emo_audio", "") or "").strip(),
+                        hrir_path=str(asmr_config.get("hrir_path", "") or "").strip(),
+                    )
+            effective_cue = (
+                resolve_effective_voice_cue(text, resolved_asmr_cfg)
+                if resolved_asmr_cfg is not None and resolved_asmr_cfg.enabled
+                else None
+            )
+            asmr_active = bool(effective_cue is not None and effective_cue.is_asmr)
+            speech_lang = detected_speech_language(text) if asmr_active else ""
             # Breeze 的 34 个中文方括号标签必须内联在送引擎的朗读文本里：官方语义下
             # 删掉标签就没有对应的非语言声音（docs/BREEZE_SUPPORT.md §1.3），所以
             # 朗读侧不剥。可见正文侧才按引擎清洗，见 core_reply_segmentation 的
@@ -1051,15 +1108,49 @@ class NativeVoiceReply:
                 provider = raw_provider
                 if singing and not supports_singsing(provider):
                     continue
-                if provider is not None:
-                    provider = _provider_with_overrides(provider, model_override, voice_override,
-                                                        instructions=instructions)
+                attempt_voice_override = voice_override
+                attempt_instructions = instructions
+                attempt_extra_params = None
                 render_text = base_text
+                if asmr_active and provider is not None:
+                    raw_cfg = getattr(raw_provider, "provider_config", None)
+                    raw_cfg = raw_cfg if isinstance(raw_cfg, dict) else {}
+                    emo_audio = (
+                        resolved_asmr_cfg.emo_audio
+                        or str(raw_cfg.get("voice_asmr_emo_audio") or raw_cfg.get("emo_audio_prompt") or "").strip()
+                    )
+                    adapted = DEFAULT_ASMR_ADAPTER_REGISTRY.adapt(
+                        base_text,
+                        AsmrSynthesisContext(
+                            cue=effective_cue,
+                            language=speech_lang,
+                            provider_type=str(_provider_type(raw_provider) or ""),
+                            model=model_override or provider_model_name(raw_provider),
+                            asmr_reference_id=resolved_asmr_cfg.reference_id,
+                            asmr_emo_audio=emo_audio,
+                            existing_instructions=instructions,
+                            existing_voice_override=voice_override,
+                        ),
+                    )
+                    render_text = wrap_authored_speech(adapted.text, cue=effective_cue) if adapted.text else ""
+                    attempt_voice_override = adapted.voice_override
+                    attempt_instructions = adapted.instructions
+                    attempt_extra_params = adapted.extra_params_dict() or None
+                if provider is not None:
+                    provider = _provider_with_overrides(
+                        provider,
+                        model_override,
+                        attempt_voice_override,
+                        instructions=attempt_instructions,
+                        extra_config=attempt_extra_params,
+                    )
                 if singing:
                     render_text = strip_singing_provider_cue(base_text).strip()
                     if not render_text or not supports_singsing(provider):
                         continue
                     render_text = SINGING_PROVIDER_CUE + render_text
+                elif not render_text.strip():
+                    continue
                 started = perf_counter()
                 try:
                     with _OverrideCloneGuard(provider, raw_provider):
@@ -1072,7 +1163,9 @@ class NativeVoiceReply:
                         else:
                             fish_model = fish_provider_model(provider) if not singing else ""
                             spoken = normalize_fish_emotion_cues(render_text, fish_model) if fish_model else render_text
-                            audio = await self._synthesize(provider, spoken, timeout_seconds)
+                            audio = await self._synthesize(
+                                provider, spoken, timeout_seconds, extra_params=attempt_extra_params
+                            )
                 except VoiceAudioTooLargeError as error:
                     logger.warning(
                         "[CompanionV2] 语音合成结果超过体积上限，已放弃发送 provider=%s actual_bytes=%d "

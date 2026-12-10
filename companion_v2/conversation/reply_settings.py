@@ -455,6 +455,16 @@ def validate(values):
     expected = set(segmentation_defaults) | {"streaming", "part_gap_ms"}
     legacy_required = expected - {"split_words", "match_width_variants", "rule_regex", "streaming_mode"}
     voice = set(voice_settings())
+    optional_voice_fields = {
+        "voice_conversion_scope",
+        "voice_asmr_enabled",
+        "voice_asmr_mode",
+        "voice_asmr_reference_id",
+        "voice_asmr_dsp_profile",
+        "voice_asmr_ear_motion",
+        "voice_asmr_qq_stereo_mode",
+        "voice_asmr_room_tone",
+    }
     air = set(GROUP_AIR_DEFAULTS)
     air_core = air - GROUP_AIR_OPTIONAL_FIELDS
     continuation = set(GROUP_CONTINUATION_DEFAULTS)
@@ -495,7 +505,7 @@ def validate(values):
             or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
             - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration
             - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - passive_cadence
-            or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
+            or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
                    (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
             or optional & spacing not in (set(), spacing)

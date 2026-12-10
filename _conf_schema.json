@@ -867,6 +867,71 @@
         "min": -1,
         "max": 86400,
         "hint": "-1 继承基础会话冷却；0 不等待。"
+      },
+      "asmr_enabled": {
+        "description": "启用 ASMR 语音适配",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，角色在轻柔低语或深夜轻哄等语境下可通过结构化标签切换为贴耳气声与声学适配；关闭时零额外开销、零行为改变。"
+      },
+      "asmr_mode": {
+        "description": "ASMR 触发方式",
+        "type": "string",
+        "options": [
+          "auto",
+          "always",
+          "manual"
+        ],
+        "default": "auto",
+        "hint": "auto 按聊天氛围由模型自然决定；always 本窗口始终以轻柔 ASMR 风格朗读；manual 仅在对方主动要求时启用。"
+      },
+      "asmr_reference_id": {
+        "description": "ASMR 专属轻声音色 ID",
+        "type": "string",
+        "default": "",
+        "hint": "选填。填写轻声/气声参考音色 ID 后，ASMR 轮次自动切换、日常对话自动切回主音色；留空则无缝复用主音色。"
+      },
+      "asmr_dsp_profile": {
+        "description": "声学贴耳处理",
+        "type": "string",
+        "options": [
+          "off",
+          "close_whisper",
+          "binaural_ear"
+        ],
+        "default": "close_whisper",
+        "hint": "off 关闭后处理；close_whisper 贴耳温润降齿音单声道母带（兼容 QQ 语音条）；binaural_ear 近场双耳 3D 空间立体声（耳机体验最佳）。"
+      },
+      "asmr_ear_motion": {
+        "description": "双耳声像方位",
+        "type": "string",
+        "options": [
+          "auto",
+          "gentle_sway",
+          "center_close"
+        ],
+        "default": "auto",
+        "hint": "auto 由角色按语境自动决定左右耳与缓移；gentle_sway 轻柔左右耳缓缓移动；center_close 保持正中贴耳。"
+      },
+      "asmr_qq_stereo_mode": {
+        "description": "QQ 端双耳发送方式",
+        "type": "string",
+        "options": [
+          "voice_bubble_mono_safe",
+          "stereo_file"
+        ],
+        "default": "voice_bubble_mono_safe",
+        "hint": "voice_bubble_mono_safe 发 QQ 语音条并自动转单声道贴耳母带（避免 SILK 单声道混音相位抵消）；stereo_file 以立体声 MP3 音频文件发送以保留真双耳左右声道。"
+      },
+      "asmr_room_tone": {
+        "description": "静室氛围微底噪",
+        "type": "string",
+        "options": [
+          "off",
+          "night_quiet"
+        ],
+        "default": "off",
+        "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
       }
     }
   },
