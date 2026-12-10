@@ -834,6 +834,13 @@
 .model-global-readonly{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2)}
 .model-global-ro-item{display:inline-flex;align-items:center;gap:var(--sp-2);font-size:var(--fs-tiny);color:var(--m-ink3)}
 .model-global-ro-item i{font-style:normal}
+/* ---- 温度高级设置：复用全局卡片的壳 / .model-switch 拨动开关 / Laya 滑块 / .model-alert 提示 ---- */
+.model-temp-card{border-color:var(--m-line);background:var(--m-card)}
+.model-temp-list{display:grid;gap:var(--sp-3);padding:var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:var(--m-card2);min-width:0}
+.model-temp-line{display:flex;align-items:flex-start;gap:var(--sp-3);min-width:0}
+.model-temp-line>.model-switch{margin-top:2px}
+.model-temp-line>.model-cap{flex:1;min-width:0}
+.model-temp-body{display:flex;flex-direction:column;gap:var(--sp-1);flex:1;min-width:0}
 .model-global-follow-bar{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-2) var(--sp-3);border:1px solid var(--m-line);border-radius:var(--r-sm);background:color-mix(in srgb,var(--m-card) 82%,var(--m-card2))}
 .model-global-follow-stat{font-size:var(--fs-tiny);color:var(--m-ink2)}
 .model-global-follow-stat b{color:var(--m-ink);font-weight:650;font-family:var(--numeric-font)}
