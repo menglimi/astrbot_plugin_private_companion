@@ -10,7 +10,7 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Mapping
 
-from companion_v2.foundation.weather_codes import wmo_adverse_level
+from companion_v2.foundation.weather_codes import wmo_adverse_level, wmo_condition_group
 
 
 @dataclass(frozen=True)
@@ -46,6 +46,11 @@ class WeatherSnapshot:
     wind_kph: float | None
     alerts: tuple[WeatherAlert, ...]
     weather_code: int | None = None
+    code: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.code is None and self.weather_code is not None:
+            object.__setattr__(self, "code", wmo_condition_group(self.weather_code))
 
     @property
     def adverse_level(self) -> int | None:
