@@ -2120,21 +2120,42 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
     from .extension_bus import extension_bus_for
 
     ext_bus = extension_bus_for(native_context) or extension_bus_for(application)
-    if ext_bus is not None and ext_bus.context_providers.has_providers() and context is not None:
+    if ext_bus is not None and context is not None:
         scope_kind = getattr(getattr(context, "scope", None), "kind", None)
         ext_scope = "group" if scope_kind is ScopeKind.GROUP else "private"
         ext_role_id = str(
             getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
         ).strip()
-        tasks["extension_context"] = ext_bus.context_providers.collect_context(
-            {
-                "context": context,
-                "scope": ext_scope,
-                "scope_kind": ext_scope,
-                "role_id": ext_role_id,
-                "query": str(query_text or "")[:300],
-            },
-            scope=ext_scope,
+        ext_user_id = str(
+            getattr(getattr(context, "scope", None), "native_scope_id", "")
+            or getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "")
+            or ""
+        ).strip() if ext_scope == "private" else ""
+        if ext_bus.context_providers.has_providers():
+            tasks["extension_context"] = ext_bus.context_providers.collect_context(
+                {
+                    "context": context,
+                    "scope": ext_scope,
+                    "scope_kind": ext_scope,
+                    "role_id": ext_role_id,
+                    "user_id": ext_user_id,
+                    "query": str(query_text or "")[:300],
+                },
+                scope=ext_scope,
+            )
+        if ext_bus.has_external_scene_data():
+            async def _load_external_scene():
+                return ext_bus.build_scene_snapshot(
+                    user_id=ext_user_id,
+                    role_id=ext_role_id,
+                    scope=ext_scope,
+                )
+            tasks["companion_scene"] = _load_external_scene()
+
+    if application is not None and context is not None and getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+        from .core_reply_mobile import life_signals_scene_snapshot
+        tasks["mobile_life_signals"] = asyncio.to_thread(
+            life_signals_scene_snapshot, application, context, None,
         )
 
     if not tasks:
@@ -2564,6 +2585,26 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 details.get("conversation") or details.get("expression_guidance")
                 or details.get("image_reference_material") or details.get("private_reply_context")
                 or details.get("astrbot_animated_image_understanding"))
+
+    # Zone C ephemeral <companion_scene> block (CEP v2 external states / activity leases /
+    # afterglows + active mobile life signals). Zero bytes when idle; never mutates system_prompt.
+    scene_payload: dict[str, Any] = {}
+    ext_scene = prefetched.get("companion_scene")
+    if isinstance(ext_scene, Mapping) and ext_scene:
+        scene_payload.update(ext_scene)
+    mobile_ls = prefetched.get("mobile_life_signals")
+    if isinstance(mobile_ls, Mapping) and isinstance(mobile_ls.get("ephemeral_line"), str) and mobile_ls["ephemeral_line"].strip():
+        scene_payload["mobile_life_signals"] = mobile_ls["ephemeral_line"].strip()
+    if scene_payload:
+        try:
+            scene_text = _SCENE_PREFIX + json.dumps(
+                scene_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+            ) + _SCENE_SUFFIX
+        except (TypeError, ValueError):
+            scene_text = ""
+        if scene_text:
+            parts.append(TextPart(text=scene_text).mark_as_temp())
+            dynamic_context_chars += len(scene_text)
     if application is not None:
         try:
             from companion_v2.conversation.live_injection_inspector import record_core_reply_live_injection

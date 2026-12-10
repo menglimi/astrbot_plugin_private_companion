@@ -642,7 +642,9 @@ async def prefetch_image_scene_context(session):
         or extension_bus_for(getattr(session, "native_context", None))
         or extension_bus_for(app)
     )
-    if ext_bus is not None and ext_bus.context_providers.has_providers():
+    if ext_bus is not None and (
+        ext_bus.context_providers.has_providers() or ext_bus.external_states.has_states()
+    ):
         try:
             ctx = getattr(session, "context", None)
             scope_kind = getattr(getattr(ctx, "scope", None), "kind", None)
@@ -650,14 +652,32 @@ async def prefetch_image_scene_context(session):
             ext_role_id = str(
                 getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", "") or ""
             ).strip()
-            ext_brief = await ext_bus.context_providers.collect_visual_brief(
+            ext_user_id = str(
+                getattr(getattr(ctx, "scope", None), "native_scope_id", "")
+                or getattr(getattr(getattr(ctx, "actor", None), "principal", None), "native_account_id", "")
+                or ""
+            ).strip() if ext_scope == "private" else ""
+            cmd = state.get("functional_command")
+            cmd_intent = str(getattr(cmd, "intent", "") or "").strip().lower()
+            action_tags = ["image.edit"] if cmd_intent == "image_edit" else ["image.generate"]
+            state["_image_scene_ext_bus_ref"] = {
+                "bus": ext_bus,
+                "scope": ext_scope,
+                "role_id": ext_role_id,
+                "user_id": ext_user_id,
+            }
+            ext_brief = await ext_bus.collect_visual_brief_v2(
                 {
                     "context": ctx,
                     "scope": ext_scope,
                     "scope_kind": ext_scope,
                     "role_id": ext_role_id,
+                    "user_id": ext_user_id,
                 },
                 scope=ext_scope,
+                user_id=ext_user_id,
+                role_id=ext_role_id,
+                action=action_tags,
                 max_chars=160,
             )
             if ext_brief:

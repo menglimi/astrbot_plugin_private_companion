@@ -243,6 +243,15 @@ class RealityExtensionAPI:
     def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
         return self._plugin.mobile_context(user_id, precise_location=precise_location)
 
+    def is_driving_quiet_active(self, user_id: str = "") -> bool:
+        return self._plugin.is_driving_quiet_active(user_id)
+
+    def enqueue_car_quiet_notice(self, user_id: str, notice: dict[str, Any]) -> bool:
+        return self._plugin.enqueue_car_quiet_notice(user_id, notice)
+
+    def drain_car_quiet_notices(self, user_id: str = "") -> list[dict[str, Any]]:
+        return self._plugin.drain_car_quiet_notices(user_id)
+
     def wakeup_snapshot(self, user_id: str='') -> dict[str, Any]:
         """Return only the wake session state; never message bodies or feedback text."""
         user = self._plugin._user(user_id, create=False)

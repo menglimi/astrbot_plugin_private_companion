@@ -766,14 +766,37 @@ class MultiHostSession:
             def _has_extension_proactive_providers():
                 from .extension_bus import extension_bus_for
                 bus = extension_bus_for(native_context)
-                return bool(bus is not None and bus.context_providers.has_providers())
+                return bool(
+                    bus is not None
+                    and (bus.context_providers.has_providers() or bus.proactive_abilities.has_abilities())
+                )
 
             async def _poll_extension_proactive(req_ctx, *, scope="private"):
                 from .extension_bus import extension_bus_for
                 bus = extension_bus_for(native_context)
-                if bus is None or not bus.context_providers.has_providers():
+                if bus is None:
                     return []
-                return await bus.context_providers.poll_proactive(req_ctx, scope=scope)
+                results = []
+                if bus.context_providers.has_providers():
+                    results.extend(await bus.context_providers.poll_proactive(req_ctx, scope=scope))
+                if scope == "private" and bus.proactive_abilities.has_abilities():
+                    ctx_obj = req_ctx.get("context") if isinstance(req_ctx, dict) else None
+                    if ctx_obj is not None:
+                        try:
+                            from companion_v2.diagnostics.extension_readonly import read_role_context_snapshot
+                            run_async = getattr(self.runtime, "run_read_async", None)
+                            if callable(run_async):
+                                ro_ctx = await run_async(read_role_context_snapshot, self.application, ctx_obj, purpose="chat")
+                            else:
+                                ro_ctx = await asyncio.to_thread(read_role_context_snapshot, self.application, ctx_obj, purpose="chat")
+                        except Exception:
+                            ro_ctx = {}
+                        ability_signals = await bus.proactive_abilities.evaluate(
+                            ro_ctx,
+                            context_key=str(getattr(ctx_obj, "key", "") or ""),
+                        )
+                        results.extend(ability_signals)
+                return results
 
             self.application.contact_schedule.bind_extension_proactive_poller(
                 _poll_extension_proactive,
@@ -791,10 +814,97 @@ class MultiHostSession:
             if bus is not None and bus.events.has_subscribers(topic):
                 bus.emit_event_nowait(topic, payload)
 
+        def _has_external_busy_lease(context):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is None or context is None:
+                return False
+            scope = getattr(context, "scope", None)
+            uid = str(
+                getattr(scope, "native_scope_id", "")
+                or getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "")
+                or ""
+            ).strip()
+            rid = str(
+                getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+            ).strip()
+            return bus.is_external_busy(user_id=uid, role_id=rid)
+
+        def _external_afterglows_for(context):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is None or context is None or not bus.afterglows.has_afterglows():
+                return []
+            scope = getattr(context, "scope", None)
+            if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+                return []
+            uid = str(
+                getattr(scope, "native_scope_id", "")
+                or getattr(getattr(getattr(context, "actor", None), "principal", None), "native_account_id", "")
+                or ""
+            ).strip()
+            rid = str(
+                getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+            ).strip()
+            return bus.recent_external_afterglows(user_id=uid, role_id=rid, scope="private", limit=4)
+
+        def _proactive_life_signals_for(context):
+            from .core_reply_mobile import life_signals_scene_snapshot
+            if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+                return None
+            return life_signals_scene_snapshot(self.application, context, None)
+
+        def _proactive_driving_quiet_check(context, notice=None):
+            if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+                return False
+            registry = getattr(self, "native_tool_port", None)
+            getter = getattr(registry, "active_service", None) if registry is not None else None
+            svc = getter("reality") if callable(getter) else None
+            if svc is None:
+                return False
+            principal = getattr(getattr(context, "actor", None), "principal", None)
+            uid = str(getattr(principal, "native_account_id", "") or getattr(getattr(context, "scope", None), "native_scope_id", "") or "").strip()
+            if not uid:
+                return False
+            check_fn = getattr(svc, "is_driving_quiet_active", None)
+            if not callable(check_fn) or not check_fn(uid):
+                return False
+            if isinstance(notice, dict):
+                enq_fn = getattr(svc, "enqueue_car_quiet_notice", None)
+                if callable(enq_fn):
+                    try:
+                        enq_fn(uid, notice)
+                    except Exception:
+                        pass
+            return True
+
+        def _link_extension_proactive_contact(signal_contact_id, *, linked_contact_id="", status="", reason=""):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is not None and signal_contact_id:
+                bus.proactive_signals.link_dispatched(
+                    signal_contact_id,
+                    linked_contact_id=linked_contact_id,
+                    status=status,
+                    reason=reason,
+                )
+
         self.application.has_extension_subscribers = _has_extension_subscribers
         self.runtime.has_extension_subscribers = _has_extension_subscribers
         self.application.emit_extension_event = _emit_extension_event
         self.runtime.emit_extension_event = _emit_extension_event
+        self.application.has_external_busy_lease = _has_external_busy_lease
+        self.runtime.has_external_busy_lease = _has_external_busy_lease
+        self.application.external_afterglows_for = _external_afterglows_for
+        self.runtime.external_afterglows_for = _external_afterglows_for
+        self.application.proactive_life_signals_for = _proactive_life_signals_for
+        self.runtime.proactive_life_signals_for = _proactive_life_signals_for
+        self.application.proactive_driving_quiet_check = _proactive_driving_quiet_check
+        self.runtime.proactive_driving_quiet_check = _proactive_driving_quiet_check
+        self.application.link_extension_proactive_contact = _link_extension_proactive_contact
+        self.runtime.link_extension_proactive_contact = _link_extension_proactive_contact
+        self._extension_bus_tokens = []
+        self._bind_extension_media_moment_subscriber(native_context)
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -2871,7 +2981,144 @@ class MultiHostSession:
                 if self.application.semantics is not None else "image")
         return await sender.send(envelope)
 
+    def _resolve_active_chat_origin(self, *, user_id: str = "", role_id: str = "") -> str:
+        req_user = str(user_id or "").strip()
+        req_role = str(role_id or "").strip()
+        candidates = []
+        app = getattr(self, "application", None)
+        if app is not None:
+            bindings = getattr(getattr(app, "state_maintenance", None), "bindings", None) or {}
+            if isinstance(bindings, dict):
+                for entry in bindings.values():
+                    cand = entry[0] if isinstance(entry, tuple) and entry else None
+                    if cand is not None and getattr(getattr(cand, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                        candidates.append(cand)
+            routines = getattr(getattr(app, "life_runtime", None), "routines", None) or {}
+            if isinstance(routines, dict):
+                for routine in routines.values():
+                    cand = getattr(routine, "context", None)
+                    if cand is not None and getattr(getattr(cand, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                        candidates.append(cand)
+        matched = None
+        for cand in candidates:
+            scope = getattr(cand, "scope", None)
+            cand_user = str(getattr(scope, "native_scope_id", "") or "").strip()
+            cand_role = str(getattr(getattr(getattr(cand, "role_binding", None), "role", None), "subject_id", "") or "").strip()
+            if req_user and cand_user != req_user:
+                continue
+            if req_role and cand_role and cand_role != req_role:
+                continue
+            matched = cand
+            break
+        if matched is not None:
+            scope = getattr(matched, "scope", None)
+            platform = str(getattr(scope, "platform", "") or "").strip()
+            session_id = str(getattr(scope, "session_id", "") or getattr(scope, "native_scope_id", "") or "").strip()
+            bridge = getattr(self, "bridge", None)
+            if bridge is not None and callable(getattr(bridge, "_umo", None)) and platform and session_id:
+                try:
+                    origin = str(bridge._umo(platform, session_id) or "")
+                    if origin:
+                        return origin
+                except Exception:
+                    pass
+            if platform and session_id:
+                return f"{platform}:FriendMessage:{session_id}"
+        return ""
+
+    async def _handle_active_chat_media_moment(self, payload, *, native_context=None) -> dict:
+        """Dispatch an active-chat extension media moment via the host outbound path."""
+        if not isinstance(payload, dict):
+            return {"delivered": False, "reason": "invalid_payload"}
+        host = native_context if native_context is not None else getattr(getattr(self, "bridge", None), "context", None)
+        send_fn = getattr(host, "send_message", None) if host is not None else None
+        if not callable(send_fn):
+            return {"delivered": False, "reason": "send_unavailable"}
+        origin = str(payload.get("origin") or "").strip() or self._resolve_active_chat_origin(
+            user_id=str(payload.get("user_id") or ""),
+            role_id=str(payload.get("role_id") or ""),
+        )
+        if not origin:
+            return {"delivered": False, "reason": "target_origin_unavailable"}
+
+        import base64
+        from pathlib import Path
+        from astrbot.api.message_components import Image, Plain
+        from astrbot.core.message.message_event_result import MessageChain
+
+        chain = []
+        image_added = False
+        img_path_raw = str(payload.get("image_path") or "").strip()
+        if img_path_raw:
+            try:
+                p = Path(img_path_raw)
+                if p.is_file():
+                    chain.append(Image.fromFileSystem(str(p)))
+                    image_added = True
+            except Exception:
+                pass
+        if not image_added and isinstance(payload.get("image_base64"), str) and payload["image_base64"].strip():
+            try:
+                b64 = payload["image_base64"].strip()
+                if "," in b64 and b64.lower().startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                base64.b64decode(b64, validate=True)
+                chain.append(Image.fromBase64(b64))
+                image_added = True
+            except Exception:
+                pass
+        if not image_added and isinstance(payload.get("image_id"), str) and payload["image_id"].startswith("external-image:"):
+            try:
+                from companion_v2.conversation.media.external_generated_album import image as read_ext_image
+                loaded = read_ext_image(self.runtime, payload["image_id"])
+                if isinstance(loaded, tuple) and len(loaded) >= 2 and isinstance(loaded[1], (bytes, bytearray)):
+                    b64 = base64.b64encode(bytes(loaded[1])).decode("ascii")
+                    chain.append(Image.fromBase64(b64))
+                    image_added = True
+            except Exception:
+                pass
+        caption = str(payload.get("caption") or "").strip()
+        if caption:
+            chain.append(Plain(caption))
+        if not chain:
+            return {"delivered": False, "reason": "empty_media_moment"}
+        try:
+            res = send_fn(origin, MessageChain(chain=chain))
+            if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                res = await res
+            if res is False:
+                return {"delivered": False, "reason": "send_rejected"}
+            return {"delivered": True, "origin": origin, "signal_id": str(payload.get("signal_id") or "")}
+        except Exception as error:
+            logger.debug("[CompanionV2] 主动扩展媒体瞬间下发失败 error_type=%s", type(error).__name__)
+            return {"delivered": False, "reason": "send_failed"}
+
+    def _bind_extension_media_moment_subscriber(self, native_context) -> None:
+        from .extension_bus import extension_bus_for
+        bus = extension_bus_for(native_context)
+        if bus is None:
+            return
+        async def _on_active_chat_media_moment(payload):
+            return await self._handle_active_chat_media_moment(payload, native_context=native_context)
+        try:
+            token = bus.subscribe_event(
+                "extension.media_moment.active_chat",
+                _on_active_chat_media_moment,
+                subscriber_id="companion_host.active_chat_media_moment",
+                is_active=lambda: not getattr(self.application, "closed", False),
+            )
+            self._extension_bus_tokens.append((bus, token))
+        except Exception:
+            pass
+
     async def close(self, *, grace_seconds=0.5):
+        for bus, token in tuple(getattr(self, "_extension_bus_tokens", ()) or ()):
+            try:
+                bus.unsubscribe_event(token)
+            except Exception:
+                pass
+        if hasattr(self, "_extension_bus_tokens"):
+            self._extension_bus_tokens.clear()
         await self.account_recovery.close()
         await self.core_reply_maintenance.close()
         from .core_reply_tools import close_core_reply_tools

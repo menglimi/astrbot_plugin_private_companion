@@ -175,6 +175,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         self._mobile_revoked_session_keys: dict[str, float] = {}
         self._mobile_user_cookie_epoch: dict[str, int] = {}
         self._mobile_life_signals: dict[str, dict[str, Any]] = {}
+        from .mobile_life_signals_helper import LifeSignalBuffer
+        self._mobile_life_signal_buffer = LifeSignalBuffer()
         self._mobile_trip_plans: dict[str, dict[str, Any]] = {}
         self._mobile_travel: dict[str, dict[str, Any]] = {}
         from .mobile_snapshot_owner import MobileSnapshotOwner
@@ -1620,6 +1622,48 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             snapshot['activity_note'] = activity_note
         return snapshot
 
+    def _mobile_life_signals_snapshot(self, user_id: str, *, active_trip_active: bool = False) -> dict[str, Any]:
+        normalized = _clean(user_id, 120)
+        if not normalized or self._mobile_runtime_stopped or not self._mobile_enabled():
+            return {'available': False, 'reason': 'mobile_gateway_disabled'}
+        buf = getattr(self, '_mobile_life_signal_buffer', None)
+        if buf is None:
+            return {'available': False, 'cards': [], 'system_context': None, 'driving_quiet_shield': False, 'ephemeral_line': ''}
+        from .mobile_life_signals_helper import MAX_EPHEMERAL_TOKENS, render_ephemeral_life_signals_line
+        cards = buf.active_cards(normalized)
+        sys_ctx = buf.system_context(normalized)
+        line = render_ephemeral_life_signals_line(
+            cards,
+            sys_ctx,
+            max_tokens=MAX_EPHEMERAL_TOKENS,
+            active_trip_active=active_trip_active,
+        )
+        return {
+            'available': bool(cards or sys_ctx),
+            'cards': cards,
+            'system_context': sys_ctx,
+            'driving_quiet_shield': bool(sys_ctx and sys_ctx.get('driving_quiet_shield') is True),
+            'ephemeral_line': line,
+        }
+
+    def is_driving_quiet_active(self, user_id: str) -> bool:
+        buf = getattr(self, '_mobile_life_signal_buffer', None)
+        if buf is None:
+            return False
+        return bool(buf.is_driving_quiet_active(_clean(user_id, 120)))
+
+    def enqueue_car_quiet_notice(self, user_id: str, notice: dict[str, Any]) -> bool:
+        buf = getattr(self, '_mobile_life_signal_buffer', None)
+        if buf is None or not isinstance(notice, dict):
+            return False
+        return bool(buf.enqueue_car_quiet_notice(_clean(user_id, 120), notice))
+
+    def drain_car_quiet_notices(self, user_id: str) -> list[dict[str, Any]]:
+        buf = getattr(self, '_mobile_life_signal_buffer', None)
+        if buf is None:
+            return []
+        return list(buf.drain_car_quiet_notices(_clean(user_id, 120)))
+
     def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
         """Return mobile facts for the authorized private window."""
         normalized = _clean(user_id, 120)
@@ -1632,6 +1676,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ) if normalized else {'available': False, 'reason': 'user_missing'}
         device_snapshot = self._mobile_device_snapshot(normalized) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}
         health_daily = self._mobile_health_daily_records(normalized) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else []
+        trip_active = isinstance(snapshot.get('travel'), dict) and snapshot['travel'].get('active') is True
+        life_signals_snapshot = self._mobile_life_signals_snapshot(normalized, active_trip_active=trip_active) if normalized and (not self._mobile_runtime_stopped) and self._mobile_enabled() else {'available': False, 'reason': 'mobile_gateway_disabled'}
         return {
             'available': bool(snapshot.get('available')),
             'user_id': normalized,
@@ -1644,6 +1690,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if normalized and not self._mobile_runtime_stopped and self._mobile_enabled()
             else {'available': False, 'reason': 'mobile_gateway_disabled'},
             'health_daily': health_daily,
+            'life_signals': life_signals_snapshot,
             'privacy': {
                 'coordinates_rounded': not allow_precise_coords,
                 'allow_prompt_coordinates': allow_precise_coords,
@@ -2257,38 +2304,206 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             )
         return ({'ok': True, 'data': receipt}, 200)
 
+    @staticmethod
+    def _classify_mobile_moment_media(raw_payload: dict[str, Any]) -> tuple[str, str, str]:
+        """Classify a moment payload as ``voice``, ``photo``, or ``none`` without mislabeling voice as photo."""
+        kind = _clean(raw_payload.get('kind') or raw_payload.get('type') or raw_payload.get('media_type'), 32).lower()
+        mime = _clean(
+            raw_payload.get('media_mime') or raw_payload.get('mime_type') or raw_payload.get('content_type'),
+            64,
+        ).lower()
+        audio_b64 = str(raw_payload.get('audio_base64') or raw_payload.get('voice_base64') or '').strip()
+        image_b64 = str(raw_payload.get('image_base64') or '').strip()
+        media_b64 = str(raw_payload.get('media_base64') or '').strip()
+
+        is_voice = (
+            kind in {'voice', 'audio', 'voice_note', 'voice_moment'}
+            or mime.startswith('audio/')
+            or bool(audio_b64)
+        )
+        if is_voice:
+            return 'voice', (audio_b64 or media_b64), (mime or 'audio/m4a')
+        is_photo = (
+            kind in {'photo', 'image', 'picture'}
+            or mime.startswith('image/')
+            or bool(image_b64 or media_b64)
+        )
+        if is_photo:
+            return 'photo', (image_b64 or media_b64), (mime or 'image/jpeg')
+        return 'none', '', ''
+
+    async def _mobile_transcribe_moment_audio(self, audio_b64: str, mime_type: str = 'audio/m4a') -> str:
+        """Best-effort transcription via available audio/STT hook; never crashes when unavailable."""
+        if not audio_b64:
+            return ''
+        import base64
+        import tempfile
+        try:
+            payload = audio_b64.split(',', 1)[1] if (',' in audio_b64 and audio_b64.lower().startswith('data:')) else audio_b64
+            raw_bytes = base64.b64decode(payload, validate=True)
+        except Exception:
+            return ''
+        if not raw_bytes or len(raw_bytes) > 10 * 1024 * 1024:
+            return ''
+
+        # 1. Optional explicit audio transcription hook on gateway or host API
+        for candidate in (
+            getattr(self, '_mobile_transcribe_audio_hook', None),
+            getattr(self.v2_host_api(), 'transcribe_mobile_audio', None) if callable(getattr(self, 'v2_host_api', None)) else None,
+        ):
+            if callable(candidate):
+                try:
+                    out = candidate(raw_bytes, mime_type=mime_type)
+                    if inspect.isawaitable(out):
+                        out = await asyncio.wait_for(out, timeout=15.0)
+                    cleaned = _clean(out, 600)
+                    if cleaned:
+                        return cleaned
+                except Exception:
+                    continue
+
+        # 2. Optional AstrBot host STT provider (`get_using_stt_provider().get_text(file_path)`)
+        ctx = getattr(self, 'context', None)
+        getter = getattr(ctx, 'get_using_stt_provider', None) if ctx is not None else None
+        if not callable(getter):
+            return ''
+        try:
+            stt_provider = getter()
+        except Exception:
+            return ''
+        get_text = getattr(stt_provider, 'get_text', None) if stt_provider is not None else None
+        if not callable(get_text):
+            return ''
+        ext_map = {
+            'audio/wav': '.wav',
+            'audio/x-wav': '.wav',
+            'audio/ogg': '.ogg',
+            'audio/mpeg': '.mp3',
+            'audio/mp3': '.mp3',
+            'audio/mp4': '.m4a',
+            'audio/m4a': '.m4a',
+            'audio/aac': '.aac',
+            'audio/amr': '.amr',
+            'audio/webm': '.webm',
+        }
+        suffix = ext_map.get(str(mime_type or '').lower(), '.m4a')
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(prefix='mobile-moment-', suffix=suffix, delete=False) as handle:
+                handle.write(raw_bytes)
+                tmp_path = handle.name
+            out = get_text(tmp_path)
+            if inspect.isawaitable(out):
+                out = await asyncio.wait_for(out, timeout=15.0)
+            return _clean(out, 600)
+        except Exception:
+            return ''
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     async def mobile_moment(self) -> tuple[dict[str, Any], int]:
-        """Accept a mobile moment payload and fan out to subscribed extensions."""
+        """Accept a mobile moment payload, label voice/photo accurately, and fan out to subscribers."""
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         payload = await self._mobile_request_payload()
         user_id = _clean(auth.get('user_id'), 120)
         raw_payload = dict(payload) if isinstance(payload, dict) else {}
+        media_kind, media_b64, media_mime = self._classify_mobile_moment_media(raw_payload)
+        caption = _clean(raw_payload.get('caption') or raw_payload.get('text'), 1000)
+        transcript = _clean(
+            raw_payload.get('transcript') or raw_payload.get('voice_transcript') or raw_payload.get('speech_text'),
+            600,
+        )
+        if media_kind == 'voice' and not transcript and media_b64:
+            transcript = await self._mobile_transcribe_moment_audio(media_b64, mime_type=media_mime)
+
+        media_label = '[附带手机语音]' if media_kind == 'voice' else ('[附带手机照片]' if media_kind == 'photo' else '')
+        summary_parts: list[str] = []
+        if caption:
+            summary_parts.append(caption)
+        if media_label:
+            summary_parts.append(media_label)
+        if media_kind == 'voice' and transcript:
+            summary_parts.append(f'转写：{transcript}')
+        duration_sec = _number(raw_payload.get('duration_seconds'))
+        if duration_sec is None:
+            dur_ms = _number(raw_payload.get('duration_ms'))
+            if dur_ms is not None and dur_ms > 0:
+                duration_sec = round(dur_ms / 1000.0, 1)
+        if media_kind == 'voice' and duration_sec is not None and duration_sec > 0:
+            summary_parts.append(f'{int(round(duration_sec))}秒')
+        loc = raw_payload.get('location')
+        if isinstance(loc, dict):
+            loc_label = _clean(loc.get('label') or loc.get('place_name') or loc.get('city'), 60)
+            if loc_label:
+                summary_parts.append(f'地点：{loc_label}')
+        weather_hint = _clean(raw_payload.get('weather_hint'), 80)
+        if weather_hint:
+            summary_parts.append(f'天气：{weather_hint}')
+        kind_tag = _clean(raw_payload.get('kind'), 32) or (media_kind if media_kind != 'none' else 'moment')
+        summary_text = (
+            f'[手机此刻动态/{kind_tag}] ' + ' · '.join(summary_parts)
+            if summary_parts
+            else f'[手机此刻动态/{kind_tag}]'
+        )
+
         bus = self._mobile_extension_bus()
         emitted: dict[str, Any] = {'results': [], 'merged': {}}
         if bus is not None and bus.events.has_subscribers('moment.created'):
             event_payload: dict[str, Any] = {
                 **raw_payload,
                 'user_id': user_id,
+                'media_kind': media_kind,
+                'media_label': media_label,
+                'summary_text': summary_text,
                 'payload': raw_payload,
                 'created_at': time.time(),
             }
-            if not event_payload.get('caption') and isinstance(raw_payload.get('text'), str) and raw_payload['text'].strip():
-                event_payload['caption'] = raw_payload['text'].strip()
-            if not event_payload.get('text') and isinstance(raw_payload.get('caption'), str) and raw_payload['caption'].strip():
-                event_payload['text'] = raw_payload['caption'].strip()
-            if raw_payload.get('media_base64') and not event_payload.get('image_base64'):
-                event_payload['image_base64'] = raw_payload['media_base64']
-            elif raw_payload.get('image_base64') and not event_payload.get('media_base64'):
-                event_payload['media_base64'] = raw_payload['image_base64']
+            if transcript:
+                event_payload['transcript'] = transcript
+            if caption:
+                event_payload.setdefault('caption', caption)
+                event_payload.setdefault('text', caption)
+            if media_kind == 'voice':
+                if media_b64:
+                    event_payload['audio_base64'] = media_b64
+                # Never misclassify voice audio bytes as an image payload.
+                event_payload.pop('image_base64', None)
+            elif media_kind == 'photo' and media_b64:
+                event_payload.setdefault('image_base64', media_b64)
+                event_payload.setdefault('media_base64', media_b64)
             emitted = await bus.emit_event('moment.created', event_payload)
+
+        delivered_to_chat = False
+        if raw_payload.get('deliver_to_chat') is True:
+            try:
+                api = self.v2_host_api() if callable(getattr(self, 'v2_host_api', None)) else None
+                rec_fn = getattr(api, 'record_reality_touch_output', None) if api is not None else None
+                if callable(rec_fn):
+                    rec = rec_fn(user_id, summary_text, source='mobile_moment', delivered_at=time.time())
+                    if inspect.isawaitable(rec):
+                        rec = await rec
+                    if isinstance(rec, dict) and (rec.get('recorded') is True or rec.get('ok') is True):
+                        delivered_to_chat = True
+            except Exception:
+                pass
+
         merged = emitted.get('merged') if isinstance(emitted.get('merged'), dict) else {}
         results = emitted.get('results') if isinstance(emitted.get('results'), list) else []
         pinned = bool(merged.get('pinned') or merged.get('pinned_to_map'))
         pin_id = str(merged.get('pin_id') or merged.get('map_pin_id') or '')
         data: dict[str, Any] = {
             **merged,
+            'media_kind': media_kind,
+            'media_label': media_label,
+            'transcript': transcript,
+            'summary_text': summary_text,
+            'delivered_to_chat': delivered_to_chat,
             'pinned': pinned,
             'pin_id': pin_id,
             'pinned_to_map': pinned,
@@ -3932,8 +4147,37 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         wifi_anchor = body.get('wifi_anchor') if body.get('wifi_anchor') is not None else stored_anchor
         return (device_travel or None), trip_plan, wifi_anchor
 
+    @staticmethod
+    def _infer_life_signal_source(card: dict[str, Any]) -> tuple[str, str]:
+        """Infer normalized ``(source, transport_mode)`` from card fields & ``app_package``."""
+        src = _clean(card.get('eta_source') or card.get('source') or card.get('provider') or card.get('app'), 32).lower()
+        pkg = _clean(card.get('app_package') or card.get('package'), 120).lower()
+        kind = _clean(card.get('kind') or card.get('card_type') or card.get('category') or card.get('type'), 40).lower()
+        mode = _clean(card.get('mode') or card.get('transport_mode'), 32).lower()
+        if not src and pkg:
+            if 'didi' in pkg or 'caocao' in pkg or 't3go' in pkg or 'uber' in pkg:
+                src = 'didi'
+            elif 'autonavi' in pkg or 'minimap' in pkg or 'amap' in pkg:
+                src = 'amap'
+            elif 'mobileticket' in pkg or '12306' in pkg:
+                src = '12306'
+            elif 'baidumap' in pkg:
+                src = 'baidu_map'
+            else:
+                src = pkg[:32]
+        if not mode:
+            if kind in {'rail', 'train', 'train_ticket'} or src == '12306':
+                mode = 'rail'
+            elif kind in {'flight', 'flight_ticket'}:
+                mode = 'flight'
+            elif kind in {'ride', 'ride_hailing', 'ridehail', 'taxi'} or src == 'didi':
+                mode = 'taxi'
+            elif kind in {'navigation', 'nav'} or src in {'amap', 'amap_nav', 'gaode', 'baidu_map'}:
+                mode = 'driving'
+        return src, mode
+
     async def mobile_life_signals(self) -> tuple[dict[str, Any], int]:
-        """Lightweight companion.life-signal.v1 ingestion forwarded to TravelFusionEngine + extension bus."""
+        """companion.life-signal.v1 ingestion aligned with stage, app_package, ride, and removed_card_keys."""
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
@@ -3945,56 +4189,74 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         raw_cards = payload.get('cards')
         if raw_cards is None and isinstance(payload.get('card'), dict):
             raw_cards = [payload['card']]
-        cards: list[dict[str, Any]] = []
+        incoming_cards: list[dict[str, Any]] = []
         if isinstance(raw_cards, list):
             for entry in raw_cards[:32]:
                 if isinstance(entry, dict):
-                    cards.append(dict(entry))
+                    incoming_cards.append(dict(entry))
+        raw_removed = payload.get('removed_card_keys')
+        removed_keys = list(raw_removed[:64]) if isinstance(raw_removed, (list, tuple)) else []
         system_ctx = dict(payload.get('system_context')) if isinstance(payload.get('system_context'), dict) else {}
         wifi_anchor = payload.get('wifi_anchor')
         if wifi_anchor is None and 'wifi_anchor' in system_ctx:
             wifi_anchor = system_ctx.get('wifi_anchor')
-        detail_level = _clean(payload.get('detail_level'), 32) or 'standard'
+        elif wifi_anchor is not None and 'wifi_anchor' not in system_ctx:
+            system_ctx['wifi_anchor'] = wifi_anchor
+        detail_level = _clean(payload.get('detail_level'), 32) or 'balanced'
         proactive_mode = _clean(payload.get('proactive_travel_mode'), 32) or 'milestones'
 
+        from .mobile_life_signals_helper import (
+            LifeSignalBuffer,
+            MAX_EPHEMERAL_TOKENS,
+            render_ephemeral_life_signals_line,
+        )
+        if not hasattr(self, '_mobile_life_signal_buffer') or self._mobile_life_signal_buffer is None:
+            self._mobile_life_signal_buffer = LifeSignalBuffer()
+        updated = self._mobile_life_signal_buffer.apply_update(
+            user_id,
+            raw_cards=incoming_cards,
+            removed_card_keys=removed_keys,
+            system_context=system_ctx if system_ctx else None,
+            now=now,
+            default_detail_level=detail_level,
+        )
+        active_cards: list[dict[str, Any]] = list(updated['cards'])
+        active_sys = updated['system_context']
+        removed_count = int(updated['removed_count'])
+
+        travel_kinds = {
+            'navigation', 'nav', 'ride', 'ride_hailing', 'ridehail', 'taxi',
+            'commute', 'transit', 'travel', 'rail', 'train', 'train_ticket',
+            'flight', 'flight_ticket', 'travel_tickets',
+        }
         derived_travel: dict[str, Any] = {}
         derived_plan: dict[str, Any] | None = None
-        for card in cards:
-            kind = _clean(card.get('card_type') or card.get('kind') or card.get('category') or card.get('type'), 40).lower()
-            status = _clean(card.get('status') or card.get('phase') or card.get('current_phase'), 32).lower()
-            if status in {'dismissed', 'removed', 'ended', 'cancelled'}:
-                continue
+        for card in active_cards:
+            kind = _clean(card.get('kind') or card.get('card_type') or card.get('category') or card.get('type'), 40).lower()
+            stage = _clean(card.get('stage') or card.get('status') or card.get('phase') or card.get('current_phase'), 32).lower()
             eta_min = card.get('eta_minutes')
-            dest = _clean(card.get('destination') or card.get('dest_city') or card.get('to_station') or card.get('title'), 80)
-            src = _clean(card.get('eta_source') or card.get('source') or card.get('provider') or card.get('app'), 32).lower()
-            mode = _clean(card.get('mode') or card.get('transport_mode'), 32).lower()
-            prog = card.get('progress_pct') if card.get('progress_pct') is not None else card.get('progress_percent')
-            if kind in {'navigation', 'nav', 'ridehail', 'taxi', 'commute', 'transit', 'travel', 'rail', 'train', 'flight'} or eta_min is not None:
-                if not mode:
-                    if kind in {'rail', 'train'} or src == '12306':
-                        mode = 'rail'
-                    elif kind == 'flight':
-                        mode = 'flight'
-                    elif kind in {'ridehail', 'taxi'} or src == 'didi':
-                        mode = 'taxi'
-                    elif kind in {'navigation', 'nav'} or src in {'amap', 'amap_nav', 'gaode'}:
-                        mode = 'driving'
+            dest = _clean(card.get('destination') or card.get('dest_city') or card.get('to_station') or card.get('summary') or card.get('raw_title'), 80)
+            src, mode = self._infer_life_signal_source(card)
+            prog = card.get('progress_percent') if card.get('progress_percent') is not None else card.get('progress_pct')
+            if kind in travel_kinds or eta_min is not None:
                 derived_travel.update({
                     'active': True,
+                    'source': 'life_signal',
                     **({'mode': mode} if mode else {}),
-                    **({'current_phase': status} if status else {'current_phase': 'en_route'}),
+                    **({'current_phase': stage} if stage and stage != 'active' else {'current_phase': 'en_route'}),
                     **({'destination': dest} if dest else {}),
                     **({'eta_minutes': eta_min} if eta_min is not None else {}),
                     **({'eta_at': card.get('eta_at')} if card.get('eta_at') else {}),
                     **({'eta_source': src} if src else {}),
+                    **({'app_package': card.get('app_package')} if card.get('app_package') else {}),
                     **({'progress_pct': prog} if prog is not None else {}),
                 })
-                if kind in {'rail', 'train', 'flight'} or src == '12306':
+                if kind in {'rail', 'train', 'train_ticket', 'flight', 'flight_ticket', 'travel_tickets'} or src == '12306':
                     derived_plan = {
                         'plan_id': _clean(card.get('card_key') or card.get('plan_id') or card.get('id'), 80) or f'ls_{uuid4().hex[:10]}',
-                        'title': dest or _clean(card.get('title'), 80) or '行程卡片',
-                        'mode': mode or ('flight' if kind == 'flight' else 'rail'),
-                        'status': status or 'in_transit',
+                        'title': dest or _clean(card.get('summary') or card.get('raw_title'), 80) or '行程卡片',
+                        'mode': mode or ('flight' if 'flight' in kind else 'rail'),
+                        'status': stage or 'in_transit',
                         'dest_city': _clean(card.get('dest_city') or dest, 40),
                         'destination': dest,
                         'departure_at': card.get('departure_at'),
@@ -4005,8 +4267,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
         with self._mobile_state_lock:
             self._mobile_life_signals[user_id] = {
-                'cards': cards,
-                'system_context': system_ctx,
+                'cards': active_cards,
+                'system_context': active_sys or {},
                 'detail_level': detail_level,
                 'proactive_travel_mode': proactive_mode,
                 'updated_at': now,
@@ -4015,8 +4277,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 self._mobile_device_status[user_id]['wifi_anchor'] = wifi_anchor
             if derived_travel:
                 self._mobile_travel[user_id] = {**self._mobile_travel.get(user_id, {}), **derived_travel, 'updated_at': now}
+            elif removed_count > 0:
+                existing_travel = self._mobile_travel.get(user_id)
+                if isinstance(existing_travel, dict) and existing_travel.get('source') == 'life_signal':
+                    self._mobile_travel.pop(user_id, None)
             if derived_plan is not None:
                 self._mobile_trip_plans[user_id] = derived_plan
+            elif removed_count > 0:
+                existing_plan = self._mobile_trip_plans.get(user_id)
+                if isinstance(existing_plan, dict) and existing_plan.get('source') in {'life_signal', '12306'}:
+                    self._mobile_trip_plans.pop(user_id, None)
 
         bus = self._mobile_extension_bus()
         merged_travel, merged_plan, merged_anchor = self._mobile_collect_travel_inputs(
@@ -4032,16 +4302,24 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             device=self._mobile_device_snapshot(user_id),
             now=now,
         )
+        ephemeral_line = render_ephemeral_life_signals_line(
+            active_cards,
+            active_sys,
+            max_tokens=MAX_EPHEMERAL_TOKENS,
+            active_trip_active=bool(isinstance(fused, dict) and fused.get('active')),
+        )
         return ({
             'ok': True,
             'data': {
                 'accepted': True,
-                'count': len(cards),
-                'active_count': len(cards),
-                'removed_count': 0,
+                'count': len(incoming_cards),
+                'active_count': len(active_cards),
+                'removed_count': removed_count,
                 'detail_level': detail_level,
                 'proactive_travel_mode': proactive_mode,
-                'car_bluetooth_connected': bool(system_ctx.get('car_bluetooth_connected')),
+                'car_bluetooth_connected': bool(updated['car_bluetooth_connected']),
+                'driving_quiet_shield': bool(updated['driving_quiet_shield']),
+                'ephemeral_line': ephemeral_line,
                 'auto_trip_plans_synced': 1 if derived_plan is not None else 0,
                 'travel': fused,
             },
@@ -4052,16 +4330,20 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
         user_id = _clean(auth.get('user_id'), 120)
+        snap = self._mobile_life_signals_snapshot(user_id)
         with self._mobile_state_lock:
             entry = dict(self._mobile_life_signals.get(user_id) or {})
-        cards = list(entry.get('cards') or [])
+        cards = list(snap.get('cards') or [])
+        sys_ctx = snap.get('system_context')
         return ({
             'ok': True,
             'data': {
-                'available': bool(cards or entry.get('system_context')),
+                'available': bool(cards or sys_ctx),
                 'active_count': len(cards),
                 'cards': cards,
-                'system_context': entry.get('system_context') or None,
+                'system_context': sys_ctx,
+                'driving_quiet_shield': bool(snap.get('driving_quiet_shield')),
+                'ephemeral_line': str(snap.get('ephemeral_line') or ''),
                 'proactive_travel_mode': entry.get('proactive_travel_mode') or 'milestones',
             },
         }, 200)
@@ -4610,6 +4892,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                         )
                         if callable(clear_signals):
                             clear_signals()
+                    if hasattr(self, '_mobile_life_signal_buffer') and self._mobile_life_signal_buffer is not None:
+                        clear_buf = getattr(self._mobile_life_signal_buffer, 'clear_all', None)
+                        if callable(clear_buf):
+                            clear_buf()
                     if hasattr(self, '_mobile_trip_plans'):
                         self._mobile_trip_plans.clear()
                     if hasattr(self, '_mobile_travel'):

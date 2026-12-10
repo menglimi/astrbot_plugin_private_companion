@@ -137,6 +137,56 @@ def device_scene_snapshot(application, context, at):
         return None
 
 
+def life_signals_scene_snapshot(application, context, at=None, *, active_trip_active: bool = False):
+    """Return a token-capped ephemeral mobile life-signals summary for private chat only.
+
+    Uses the shared private-window authorization gate (group chats and
+    unauthorized windows always get ``None``). Returns ``None`` when idle so
+    zero prompt tokens are added; when active, caps output at ``<= 150`` tokens.
+    """
+    del at
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    snapshot = authorized_mobile_snapshot(application, context)
+    if not isinstance(snapshot, Mapping):
+        return None
+    raw_signals = snapshot.get("life_signals")
+    if not isinstance(raw_signals, Mapping):
+        return None
+    if not raw_signals.get("available"):
+        return None
+    try:
+        from .native_extensions.reality.mobile_life_signals_helper import (
+            MAX_EPHEMERAL_TOKENS,
+            render_ephemeral_life_signals_line,
+        )
+
+        cards = raw_signals.get("cards") if isinstance(raw_signals.get("cards"), (list, tuple)) else ()
+        sys_ctx = raw_signals.get("system_context") if isinstance(raw_signals.get("system_context"), Mapping) else None
+        trip_active = bool(active_trip_active)
+        if not trip_active:
+            loc = snapshot.get("location")
+            if isinstance(loc, Mapping) and isinstance(loc.get("travel"), Mapping) and loc["travel"].get("active") is True:
+                trip_active = True
+        line = render_ephemeral_life_signals_line(
+            cards,
+            sys_ctx,
+            max_tokens=MAX_EPHEMERAL_TOKENS,
+            active_trip_active=trip_active,
+        )
+        if not line:
+            return None
+        return {
+            "ephemeral_line": line,
+            "active_count": len(cards),
+            "driving_quiet_shield": bool(sys_ctx and sys_ctx.get("driving_quiet_shield") is True),
+        }
+    except Exception as error:
+        logger.warning("[CompanionV2] 核心回复手机生活信号降级 error_type=%s", type(error).__name__)
+        return None
+
+
 def screen_scene_snapshot(application, context, at):
     """Return the newest desensitized desktop screen summary within 15 min for private owner chat only.
 
@@ -337,6 +387,7 @@ __all__ = [
     "desktop_presence_snapshot",
     "desktop_presence_window_capable",
     "device_scene_snapshot",
+    "life_signals_scene_snapshot",
     "location_scene_snapshot",
     "phone_scene_snapshot",
     "screen_observer_for",
