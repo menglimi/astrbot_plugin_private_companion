@@ -372,16 +372,19 @@ class PresenceCoordinator:
             if reply is not None:
                 return {"desired": reply, "reason": None}
         now = self.app.now()
+        calendar_partial = False
         if "presence_enabled" in available:
             try:
                 window = self.app.calendar.occurrences(context, start=now, end=now + timedelta(seconds=1))
                 current = [row for row in window["items"] if row["kind"] == "role_plan" and row["state"] == "accepted" and row["presence"]]
-                if window["partial"] or len(current) > 1:
-                    return {"desired": None, "reason": "presence_calendar_partial" if window["partial"] else "presence_plan_conflict"}
+                if len(current) > 1:
+                    return {"desired": None, "reason": "presence_plan_conflict"}
                 if current:
                     row = current[0]
                     return {"desired": {"wording": row["presence"], "basis": "calendar_plan",
-                            "reference": [row["id"], row["revision"], row["sequence"]]}, "reason": None}
+                            "reference": [row["id"], row["revision"], row["sequence"]]},
+                            "reason": "calendar_degraded" if window["partial"] else None}
+                calendar_partial = bool(window["partial"])
             except TaskError:
                 pass
         if state is not None:
@@ -402,11 +405,12 @@ class PresenceCoordinator:
                     online_choice = {
                         "desired": {"mode": mode, "basis": "role_simulation",
                                     "reference": [state["revision"]]},
-                        "reason": None,
+                        "reason": "calendar_degraded" if calendar_partial else None,
                     }
             custom_choice = (
                 {"desired": {"wording": wording, "basis": "role_simulation",
-                             "reference": [state["revision"]]}, "reason": None}
+                             "reference": [state["revision"]]},
+                 "reason": "calendar_degraded" if calendar_partial else None}
                 if "presence_enabled" in available and wording else None
             )
             priority = values.get("presence_priority", "custom_first")
@@ -414,6 +418,8 @@ class PresenceCoordinator:
             for choice in ordered:
                 if choice is not None:
                     return choice
+        if calendar_partial:
+            return {"desired": None, "reason": "presence_calendar_partial"}
         return {"desired": None, "reason": "presence_no_public_wording"}
 
     def _candidates(self):

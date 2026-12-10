@@ -189,7 +189,14 @@ class CoreReplyObservations:
         if CALENDAR_INTERVENTION not in capabilities:
             return {}
         try:
-            inventory = self.session.application.calendar.inventory(context, limit=30)
+            inventory = self.session.application.calendar.inventory(
+                context,
+                limit=30,
+                kinds=("role_plan",),
+                active_since=at - timedelta(days=1),
+                include_cancelled=False,
+                order_by="schedule",
+            )
         except Exception:
             return {"calendar_unavailable": True}
         plans = []

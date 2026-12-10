@@ -98,8 +98,15 @@ class StateManagement:
             state = {"state": "unavailable", "revision": original["revision"] if original else 0, "code": error.code}
         state["view_token"] = self.token(operator, access, "current", state["revision"])
         state["maintain_token"] = self.maintain_token(operator, state["revision"])
-        calendar = self.app.calendar.inventory(self.context, after_id=after_id, limit=limit,
-                                               operator=operator)
+        calendar = self.app.calendar.inventory(
+            self.context,
+            after_id=after_id,
+            limit=limit,
+            operator=operator,
+            active_since=now - timedelta(days=1),
+            include_cancelled=False,
+            order_by="schedule",
+        )
         for item in calendar["items"]:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
         schedule = self.app.runtime.read_one("SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",

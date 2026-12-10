@@ -367,25 +367,19 @@ def _occupied_role_plan_occurrences(app, context, *, start, end, refresh_ids, ro
 
 
 def _daily_replacements(app, context, start, end, *, at, effective_tz=None):
-    replacements = []
-    seen = set()
-    for record in app.calendar.records.pending_daily_plans(context, start=start, end=end):
-        try:
-            app.calendar.access.evidence(context, record["sources"], at=at)
-        except TaskError:
-            continue
-        seen.add(record["id"])
-        replacements.append({"id": record["id"], "revision": record["revision"],
-                             "start": record["schedule"]["anchor"]})
+    # Pending generated daily role_plans belong to the role schedule and may be
+    # superseded via action="cancel" even if legacy sources were revoked.
+    replacements = [
+        {"id": record["id"], "revision": record["revision"],
+         "start": record["schedule"]["anchor"]}
+        for record in app.calendar.records.pending_daily_plans(context, start=start, end=end)
+    ]
+    seen = {item["id"] for item in replacements}
     if isinstance(effective_tz, str) and effective_tz.strip():
         finder = getattr(app.calendar.records, "in_progress_foreign_timezone_daily_plans", None)
         if callable(finder):
             for record in finder(context, at=at, effective_tz=effective_tz):
                 if record["id"] in seen:
-                    continue
-                try:
-                    app.calendar.access.evidence(context, record["sources"], at=at)
-                except TaskError:
                     continue
                 seen.add(record["id"])
                 replacements.append({
@@ -471,7 +465,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         len(json.dumps({"today_already_scheduled": today_scheduled, "free_from": free_from_iso}, ensure_ascii=False))
         if (today_scheduled or in_progress_end > at_utc) else 0
     )
-    sources, calendar, goals, memories, inputs = [], [], [], [], []
+    sources, reference_hints, seen_hints = [], [], set()
+    calendar, goals, memories, inputs = [], [], [], []
     intervention_dialogue = (_intervention_dialogue(app, context, at)
                              if mode == "intervention" else ())
     intervention_dialogue_fingerprint = _dialogue_fingerprint(intervention_dialogue)
@@ -502,23 +497,36 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             current_weather = None
             coverage["material_limited"] = True
 
-    def include(references):
+    def record_reference_hints(references, *, hint_kind):
+        if not references:
+            return True
         refs = tuple(source_ref(ref) if type(ref) is dict else ref for ref in references)
-        combined = tuple(dict.fromkeys((*sources, *refs)))
-        if len(combined) > 8 or any(ref.scope != context.scope for ref in refs):
+        if any(ref.scope != context.scope for ref in refs):
             coverage["evidence_limited"] = True
             return False
-        app.calendar.access.evidence(context, combined, at=at)
-        sources[:] = combined
+        app.calendar.access.evidence(context, refs, at=at)
+        for ref in refs:
+            key = (hint_kind, ref.source_id, stamp(ref.issued_at))
+            if key in seen_hints:
+                continue
+            if len(reference_hints) >= 16:
+                coverage["evidence_limited"] = True
+                break
+            seen_hints.add(key)
+            reference_hints.append({
+                "kind": hint_kind,
+                "source_id": ref.source_id,
+                "issued_at": stamp(ref.issued_at),
+            })
         return True
 
-    def offer(bucket, value, references):
+    def offer(bucket, value, references, *, hint_kind="reference"):
         nonlocal used_chars
         size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size > MATERIAL_CHARS:
             coverage["material_limited"] = True
             return False
-        if not include(references):
+        if references and not record_reference_hints(references, hint_kind=hint_kind):
             return False
         bucket.append(value)
         used_chars += size
@@ -528,7 +536,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         original = app.calendar.read(context, occurrence["id"])
         if original["revision"] != occurrence["revision"] or original["kind"] != "role_plan" or original["state"] != "accepted":
             raise TaskError("planning_target_changed", "the selected role plan changed")
-        include(original["sources"])
+        record_reference_hints(original["sources"], hint_kind="occurrence")
 
     # Ordinary planning keeps its small report window. Intervention planning uses
     # the complete validated user/assistant dialogue below, so it never falls back
@@ -542,7 +550,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             event = event_from_document(json.loads(row["event_json"]), context)
             try:
                 record = app.messages._read_source(event.source, context, event.capability, at)
-                offer(inputs, record.payload[:2048], (event.source,))
+                offer(inputs, record.payload[:2048], (event.source,), hint_kind="conversation_input")
                 if len(record.payload) > 2048:
                     coverage["inputs_partial"] = True
             except TaskError:
@@ -555,7 +563,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             try:
                 item = body(app.messages, reference(row), context, at)
                 original = source_ref(json.loads(row["source_json"]))
-                offer(inputs, item["text"][:2048], (original,))
+                offer(inputs, item["text"][:2048], (original,), hint_kind="native_input")
                 if len(item["text"]) > 2048:
                     coverage["inputs_partial"] = True
             except TaskError:
@@ -581,7 +589,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         projected["exceptions"] = item["exceptions"]
         if len(item["detail"]) > 512 or item.get("details"):
             coverage["calendar_details_partial"] = True
-        if offer(calendar, projected, item["sources"]):
+        if offer(calendar, projected, item["sources"], hint_kind="calendar"):
             calendar_refs[item["id"]] = {"id": item["id"], "revision": item["revision"]}
     try:
         reader = app.role_growth_context.reader
@@ -598,7 +606,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 if len(value[key]) > 512:
                     coverage["goals_partial"] = True
                 value[key] = value[key][:512]
-            if offer(goals, {**value, **candidate.reference}, record.sources):
+            if offer(goals, {**value, **candidate.reference}, record.sources, hint_kind="growth"):
                 growth_refs.append(candidate.reference)
                 if value["kind"] == "goal" and value["state"] == "active":
                     goal_refs[record.growth_id] = candidate.reference
@@ -619,7 +627,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     for reference in snapshot["references"][:4]:
         try:
             item = require(app.memory.writer.read(context, AtomRef(**reference)))
-            if offer(memories, visible_fact(item), (item["source"],)):
+            if offer(memories, visible_fact(item), (item["source"],), hint_kind="memory"):
                 memory_refs.append(reference)
         except TaskError:
             coverage["memory_partial"] = True
@@ -628,7 +636,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             item = require(app.memory.experiences.read(context, reference["view_id"], expected_revision=reference["revision"]))
             projected = {"basis": "recorded_experience", "view_id": reference["view_id"],
                 "statements": [{"text": s["text"], "kind": s.get("kind")} for s in item["statements"]]}
-            if offer(memories, projected, (item["source"],)):
+            if offer(memories, projected, (item["source"],), hint_kind="experience"):
                 experience_refs.append(reference)
         except TaskError:
             coverage["memory_partial"] = True
@@ -772,7 +780,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 break
         material["recent_daily_plans"] = recent_daily_plans
     return {"context": context, "instruction": instruction, "mode": mode, "slot": slot, "at": at, "end": end,
-        "settings": settings, "sources": tuple(sources),
+        "settings": settings, "sources": (), "reference_hints": tuple(reference_hints),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
          "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
          "replace_daily": replace_daily, "fixed_weekly_items": tuple(fixed_weekly_items),

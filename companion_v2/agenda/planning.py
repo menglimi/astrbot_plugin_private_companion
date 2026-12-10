@@ -566,6 +566,7 @@ class CalendarPlanning:
                         (self._outfit_key(context, role_global=job["role_global"]),
                          encode({"local_date": day, "planned_at": stamp(job["at"]), **outfit})),
                     )
+                reference_hints = list(job.get("reference_hints") or ())
                 if job.get("intervention"):
                     for index, change in enumerate(items):
                         if change["action"] == "create":
@@ -574,21 +575,23 @@ class CalendarPlanning:
                             for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
                                 if field in change:
                                     planning_meta[field] = change[field]
+                            if reference_hints:
+                                planning_meta["reference_hints"] = reference_hints
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=job["sources"],
+                                data=change["data"], sources=(),
                                 planning=planning_meta)
                         else:
                             self.app.calendar.command(context, identifier=change["id"],
                                 action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],
                                 expected_revision=change["expected_revision"],
                                 operation_key=run.task.task_id + ":" + str(index),
-                                data=change["data"], sources=job["sources"])
+                                data=change["data"], sources=())
                 elif job["mode"] == "refine":
                     selected = job["occurrence"]
                     receipts.append(self.app.calendar.command(context, identifier=selected["id"], action="refine",
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
-                        data={"sequence": selected["sequence"], "detail": items}, sources=job["sources"]))
+                        data={"sequence": selected["sequence"], "detail": items}, sources=()))
                 else:
                     cutover = self.tasks.now()
                     cutover_utc = cutover.astimezone(timezone.utc)
@@ -604,7 +607,7 @@ class CalendarPlanning:
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
-                                sources=job["sources"]))
+                                sources=()))
                             cancelled_ids.add(selected["id"])
                             if is_foreign:
                                 cancelled_foreign_tz = True
@@ -676,14 +679,17 @@ class CalendarPlanning:
                                     context, identifier=stale_rec["id"], action="cancel",
                                     expected_revision=stale_rec["revision"],
                                     operation_key=run.task.task_id + ":overlap:" + stale_rec["id"],
-                                    sources=job["sources"],
+                                    sources=(),
                                 ))
                                 cancelled_ids.add(stale_rec["id"])
                                 replaced += 1
                             identifier = "planned-" + digest([run.task.task_id, index])
+                            plan_meta = dict(basis)
+                            if reference_hints and event.get("kind") == "role_plan":
+                                plan_meta["reference_hints"] = reference_hints
                             receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                                data=event, sources=job["sources"], planning=basis))
+                                data=event, sources=(), planning=plan_meta))
                             committed_spans.append((cand_start, cand_end))
                             saved_items.append((event, basis))
                     items = saved_items

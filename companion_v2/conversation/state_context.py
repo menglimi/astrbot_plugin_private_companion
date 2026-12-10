@@ -356,8 +356,16 @@ class ConversationStateContext:
 
     @staticmethod
     def _invalid_calendar_snapshot(calendar):
-        return (type(calendar) is not dict or set(calendar) != {"items", "partial", "skipped"}
-            or type(calendar.get("items")) is not list or len(calendar["items"]) > 64
+        if type(calendar) is not dict:
+            return True
+        keys = set(calendar)
+        if keys - {"out_of_window_skipped"} != {"items", "partial", "skipped"}:
+            return True
+        if "out_of_window_skipped" in calendar and (
+            type(calendar["out_of_window_skipped"]) is not int or calendar["out_of_window_skipped"] < 0
+        ):
+            return True
+        return (type(calendar.get("items")) is not list or len(calendar["items"]) > 64
             or type(calendar.get("partial")) is not bool or type(calendar.get("skipped")) is not int
             or calendar["skipped"] < 0
             or any(type(item) is not dict or not {"kind", "state", "sources"} <= set(item)
