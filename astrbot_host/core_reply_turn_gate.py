@@ -41,6 +41,7 @@ withholds fragments that already reached the reader.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Mapping
 import copy
 import logging
@@ -147,6 +148,7 @@ def install_core_reply_turn(event, run_context):
         if isinstance(existing, dict):
             if (not existing.get("closed") and existing.get("runner") is runner
                     and not _turn_over(existing)):
+                _maybe_reset_for_steered_continuation(existing, trigger="reinstall")
                 return existing
             # The previous turn on this event ended without the runner reporting
             # done; drop its wrapper before this turn installs its own.
@@ -165,9 +167,13 @@ def install_core_reply_turn(event, run_context):
                 "withheld_rounds": [],
                 "emitted": False, "blank": None, "failed": False, "rounds_with_tools": 0,
                 "deferred": 0, "released": 0, "restored": False, "closed": False,
-                "had_tools": has_tools}
+                "had_tools": has_tools,
+                "seen_follow_up_seq": _follow_up_seq(runner),
+                "seen_follow_up_marker": _pending_follow_up_marker(runner),
+                "steered_continuations": 0}
 
         async def gated_responses(*args, **kwargs):
+            _maybe_reset_for_steered_continuation(gate, trigger="round_begin")
             try:
                 async for response in _turn_round(gate, source(*args, **kwargs)):
                     yield response
@@ -176,7 +182,13 @@ def install_core_reply_turn(event, run_context):
                 # That is normal: keep the wrapper and the withheld text for the
                 # tool dispatch that follows, and let the turn close out.
                 raise
-            except BaseException:
+            except BaseException as error:
+                if _is_steering_interrupt(error):
+                    # Host steering preempted this round to restart _step() with
+                    # queued follow-ups. Reset per-continuation state and keep the
+                    # gate installed so the steered continuation delivers cleanly.
+                    _reset_gate_for_steered_continuation(gate, trigger="round_steering_interrupt")
+                    raise
                 # A provider that raises ends the turn here.  The draft is the
                 # only thing the turn said, so it goes out before the error
                 # unless this turn was already discarded (soft barge-in/recall).
@@ -187,10 +199,11 @@ def install_core_reply_turn(event, run_context):
                 _finish_gate(gate)
                 raise
             finally:
-                if _done(runner):
+                if _done(runner) and not _has_pending_follow_ups(runner):
                     _finish_gate(gate)
 
         async def gated_step(*args, **kwargs):
+            _maybe_reset_for_steered_continuation(gate, trigger="step_begin")
             observed_protocol = None
             try:
                 async for item in source_step(*args, **kwargs):
@@ -211,13 +224,19 @@ def install_core_reply_turn(event, run_context):
                     yield item
             except (GeneratorExit, asyncio.CancelledError):
                 raise
-            except BaseException:
+            except BaseException as error:
+                if _is_steering_interrupt(error):
+                    _reset_gate_for_steered_continuation(gate, trigger="step_steering_interrupt")
+                    raise
                 if _is_turn_discarded(event):
                     gate["draft"] = None
                 else:
                     await _send_draft(gate, "step_error")
                 _finish_gate(gate)
                 raise
+            if _has_pending_follow_ups(runner):
+                _maybe_reset_for_steered_continuation(gate, trigger="step_end_pending_follow_up")
+                return
             if _turn_over(gate):
                 # The step budget ran out (or the runner finished) with no round
                 # left to carry the draft: say it now, once.
@@ -232,6 +251,8 @@ def install_core_reply_turn(event, run_context):
                     ):
                         yield extra
                 _finish_gate(gate)
+            else:
+                _maybe_reset_for_steered_continuation(gate, trigger="step_end")
 
         local = getattr(runner, "__dict__", {})
         gate["methods"][RESPONSE_STREAM] = (RESPONSE_STREAM in local, local.get(RESPONSE_STREAM),
@@ -377,6 +398,13 @@ async def close_core_reply_turn(event, response=None, *, release=False):
     gate = turn_gate(event)
     if not isinstance(gate, dict) or gate.get("closed"):
         return
+    runner = gate.get("runner")
+    if _has_pending_follow_ups(runner):
+        _maybe_reset_for_steered_continuation(
+            gate,
+            trigger="release_pending_follow_up" if release else "close_pending_follow_up",
+        )
+        return
     if release:
         if _is_turn_discarded(event):
             gate["draft"] = None
@@ -395,6 +423,7 @@ async def close_core_reply_turn(event, response=None, *, release=False):
                         gate.get("failed"))
     else:
         _restore_blank(gate)
+        _maybe_reset_for_steered_continuation(gate, trigger="close_continue")
 
 
 def _snapshot_chain(chain):
@@ -540,7 +569,7 @@ async def _turn_round(gate, source):
         for response in pending:
             yield response
     finally:
-        if _error_round(final):
+        if _error_round(final) and not _has_pending_follow_ups(gate.get("runner")):
             # An error response ends the turn without on_agent_done; close here so
             # the next turn on this event installs a fresh gate instead of
             # reusing this one.
@@ -854,10 +883,12 @@ async def _send_draft(gate, reason):
     if not callable(send):
         return False
     try:
-        from astrbot.core.message.message_event_result import MessageChain
         chain = draft.get("chain")
-        message = (chain if chain is not None and getattr(chain, "chain", None)
-                   else MessageChain().message(text))
+        if chain is not None and getattr(chain, "chain", None):
+            message = chain
+        else:
+            from astrbot.core.message.message_event_result import MessageChain
+            message = MessageChain().message(text)
         await send(message)
     except Exception as error:
         logger.warning("[CompanionV2] 工具轮正文释放失败 reason=send_failed error_type=%s",
@@ -1225,11 +1256,128 @@ def _turn_over(gate):
     runner = gate.get("runner")
     if _done(runner) or _aborted(runner):
         return True
+    if _has_pending_follow_ups(runner):
+        return False
     if gate.get("had_tools") and getattr(getattr(runner, "req", None), "func_tool", None) is None:
         # run_agent removes the tool set before its forced final step. A model
         # may still return tool-call fields there, but no further step follows.
         return True
     return False
+
+
+def _is_steering_interrupt(error):
+    """Whether *error* is AstrBot's internal steering preemption signal."""
+    if error is None:
+        return False
+    return any(cls.__name__ == "_ModelInterruptedBySteering" for cls in type(error).__mro__)
+
+
+def _follow_up_seq(runner):
+    """Return the runner's monotonic follow-up sequence counter when present."""
+    if runner is None:
+        return 0
+    seq = getattr(runner, "_follow_up_seq", 0)
+    return seq if type(seq) is int and seq >= 0 else 0
+
+
+def _pending_follow_up_items(runner):
+    """Return queued follow-up tickets on *runner* as a tuple, or empty tuple."""
+    if runner is None:
+        return ()
+    pending = getattr(runner, "_pending_follow_ups", None)
+    if isinstance(pending, (list, tuple, set, deque)):
+        return tuple(pending)
+    return ()
+
+
+def _pending_follow_up_marker(runner):
+    """Stable identity fingerprint of queued follow-up tickets on *runner*."""
+    items = _pending_follow_up_items(runner)
+    if not items:
+        return ()
+    return tuple(id(item) for item in items)
+
+
+def _has_pending_follow_ups(runner):
+    """Whether *runner* has queued steered follow-ups that will continue the turn."""
+    if runner is None or _done(runner) or _aborted(runner):
+        return False
+    run_context = getattr(runner, "run_context", None)
+    if getattr(run_context, "run_end_reason", None) == "max_steps":
+        return False
+    stop_check = getattr(runner, "_is_stop_requested", None)
+    if callable(stop_check):
+        try:
+            if stop_check():
+                return False
+        except Exception:
+            pass
+    if _pending_follow_up_items(runner):
+        return True
+    signal = getattr(runner, "_steering_signal", None)
+    is_set = getattr(signal, "is_set", None)
+    if callable(is_set):
+        try:
+            if is_set() is True:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _reset_gate_for_steered_continuation(gate, *, trigger="steered_continuation"):
+    """Reset per-continuation draft/emitted state without closing or detaching the gate."""
+    if not isinstance(gate, dict) or gate.get("closed"):
+        return False
+    _restore_blank(gate)
+    runner = gate.get("runner")
+    seq = _follow_up_seq(runner)
+    gate["seen_follow_up_seq"] = max(gate.get("seen_follow_up_seq", 0), seq)
+    gate["seen_follow_up_marker"] = _pending_follow_up_marker(runner)
+    gate["draft"] = None
+    gate["emitted"] = False
+    gate["failed"] = False
+    gate["steered_continuations"] = gate.get("steered_continuations", 0) + 1
+    logger.info(
+        "[CompanionV2] 工具轮文本闸门随追发续跑重置 trigger=%s seq=%s continuations=%s",
+        trigger,
+        gate["seen_follow_up_seq"],
+        gate["steered_continuations"],
+    )
+    return True
+
+
+def _maybe_reset_for_steered_continuation(gate, *, trigger="steered_continuation"):
+    """Detect newly accepted/pending steered follow-ups and reset gate continuation state."""
+    if not isinstance(gate, dict) or gate.get("closed"):
+        return False
+    runner = gate.get("runner")
+    if runner is None or _done(runner) or _aborted(runner):
+        return False
+    run_context = getattr(runner, "run_context", None)
+    if getattr(run_context, "run_end_reason", None) == "max_steps":
+        return False
+    seq = _follow_up_seq(runner)
+    seen_seq = gate.get("seen_follow_up_seq", 0)
+    pending = _has_pending_follow_ups(runner)
+    marker = _pending_follow_up_marker(runner) if pending else ()
+    seen_marker = gate.get("seen_follow_up_marker", ())
+    should_reset = False
+    if seq > seen_seq:
+        should_reset = True
+    elif pending:
+        if (
+            (marker and marker != seen_marker)
+            or gate.get("emitted")
+            or gate.get("draft") is not None
+            or gate.get("failed")
+        ):
+            should_reset = True
+    if not pending and seen_marker:
+        gate["seen_follow_up_marker"] = ()
+    if not should_reset:
+        return False
+    return _reset_gate_for_steered_continuation(gate, trigger=trigger)
 
 
 def _done(runner):

@@ -208,6 +208,175 @@ def _extract_event_scope_key(event: Any) -> tuple[str, str, str] | None:
     return (str(platform_id).strip(), str(account_id).strip(), str(peer_id).strip())
 
 
+_STEERED_EVENT_EXTRA_KEYS = (
+    "_steer_captured",
+    "_follow_up_captured",
+    "follow_up_capture",
+    "_is_steered_follow_up",
+    "_steered_follow_up",
+    "_follow_up_ticket",
+    "_steer_receipt",
+)
+_STEERED_EVENT_ATTRS = (
+    "_steer_captured",
+    "_follow_up_captured",
+    "follow_up_capture",
+    "_is_steered_follow_up",
+)
+
+
+def _extract_event_umo(event: Any) -> str:
+    if event is None:
+        return ""
+    origin = getattr(event, "unified_msg_origin", None)
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    getter = getattr(event, "get_session_id", None)
+    if callable(getter):
+        try:
+            value = getter()
+        except Exception:
+            value = None
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    value = getattr(event, "session_id", None)
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
+def _extract_event_sender_id(event: Any) -> str:
+    if event is None:
+        return ""
+    getter = getattr(event, "get_sender_id", None)
+    if callable(getter):
+        try:
+            value = getter()
+        except Exception:
+            value = None
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    sender = getattr(getattr(event, "message_obj", None), "sender", None)
+    user_id = getattr(sender, "user_id", None)
+    if user_id is not None and str(user_id).strip():
+        return str(user_id).strip()
+    return ""
+
+
+def is_steered_followup_event(event: Any) -> bool:
+    """Whether *event* is already marked as a host-steered follow-up."""
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        for key in _STEERED_EVENT_EXTRA_KEYS:
+            try:
+                if getter(key):
+                    return True
+            except Exception:
+                continue
+    for attr in _STEERED_EVENT_ATTRS:
+        try:
+            if getattr(event, attr, False):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _runner_event_of(runner: Any) -> Any:
+    if runner is None:
+        return None
+    direct = getattr(getattr(getattr(runner, "run_context", None), "context", None), "event", None)
+    if direct is not None:
+        return direct
+    turn_event = getattr(getattr(runner, "input", None), "event", None)
+    if turn_event is not None:
+        return turn_event
+    inner = getattr(getattr(runner, "session", None), "_runner", None)
+    if inner is not None and inner is not runner:
+        return getattr(getattr(getattr(inner, "run_context", None), "context", None), "event", None)
+    return None
+
+
+def _runner_is_stopped_or_done(candidate: Any) -> bool:
+    if candidate is None:
+        return True
+    done_attr = getattr(candidate, "done", None)
+    if callable(done_attr):
+        try:
+            if done_attr():
+                return True
+        except Exception:
+            pass
+    elif done_attr is True:
+        return True
+    aborted_attr = getattr(candidate, "was_aborted", None)
+    if callable(aborted_attr):
+        try:
+            if aborted_attr():
+                return True
+        except Exception:
+            pass
+    stop_check = getattr(candidate, "_is_stop_requested", None)
+    if callable(stop_check):
+        try:
+            if stop_check():
+                return True
+        except Exception:
+            pass
+    if (
+        getattr(candidate, "cancellation_requested", False)
+        or getattr(candidate, "_cancel_requested", False)
+        or getattr(candidate, "_stop_task", None) is not None
+    ):
+        return True
+    return False
+
+
+def _event_in_runner_pending_follow_ups(runner: Any, event: Any) -> bool:
+    message_id = _extract_message_id(event)
+    if not message_id or runner is None:
+        return False
+    inner = getattr(getattr(runner, "session", None), "_runner", None)
+    for candidate in (runner, inner):
+        pending = getattr(candidate, "_pending_follow_ups", None) if candidate is not None else None
+        if not isinstance(pending, (list, tuple, set)):
+            continue
+        for ticket in pending:
+            ticket_mid = getattr(ticket, "message_id", None)
+            if ticket_mid is not None and str(ticket_mid).strip() == message_id:
+                return True
+    return False
+
+
+def _host_runner_is_active_for_followup(runner: Any, incoming_event: Any) -> bool:
+    """Whether *runner* is a live host runner/turn on the same session for another event."""
+    if runner is None or _runner_is_stopped_or_done(runner):
+        return False
+    inner = getattr(getattr(runner, "session", None), "_runner", None)
+    if inner is not None and inner is not runner and _runner_is_stopped_or_done(inner):
+        return False
+    runner_event = _runner_event_of(runner)
+    if runner_event is incoming_event:
+        return False
+    if runner_event is not None:
+        getter = getattr(runner_event, "get_extra", None)
+        if callable(getter):
+            try:
+                if getter("agent_stop_requested") or getter("_companion_v2_soft_barge_in_aborted"):
+                    return False
+            except Exception:
+                pass
+        incoming_sender = _extract_event_sender_id(incoming_event)
+        active_sender = _extract_event_sender_id(runner_event)
+        if incoming_sender and active_sender and incoming_sender != active_sender:
+            return False
+        return True
+    return any(
+        hasattr(runner, attr)
+        for attr in ("done", "follow_up", "steer", "_pending_follow_ups", "step", "run_context", "input", "session")
+    )
+
+
 def _cleanup_temp_files(paths: tuple[str, ...] | list[str]) -> None:
     for path in paths:
         if not isinstance(path, str) or not path:
@@ -331,7 +500,8 @@ class PrivateDebounce:
 
     def __init__(self, policy=None, *, clock=time.monotonic, log_enabled=True,
                  resolution_timeout=DEFAULT_RESOLUTION_TIMEOUT_SECONDS,
-                 semantic=None, laya_semantic=None):
+                 semantic=None, laya_semantic=None,
+                 active_runners_getter=None, host_context=None):
         self.semantic = semantic
         self.laya_semantic = laya_semantic
         self.policy = policy
@@ -339,6 +509,8 @@ class PrivateDebounce:
         self._log_enabled = log_enabled
         self._resolution_timeout = (float(resolution_timeout)
                                     if resolution_timeout is not None and resolution_timeout > 0 else None)
+        self._active_runners_getter = active_runners_getter
+        self._host_context = host_context
         self._pending: dict[str, Pending] = {}
         self._held_images: dict[str, HeldImageSlot] = {}
         self._active_prewarm_tasks: set[asyncio.Task[Any]] = set()
@@ -346,6 +518,59 @@ class PrivateDebounce:
         self._lock = asyncio.Lock()
         self._sequence = 0
         self._closed = False
+
+    def _resolve_active_host_runners(self) -> Mapping[str, Any] | None:
+        if callable(self._active_runners_getter):
+            try:
+                runners = self._active_runners_getter()
+            except Exception:
+                return None
+            return runners if isinstance(runners, Mapping) else None
+        try:
+            from .astrbot_compat import active_host_runners
+            runners = active_host_runners(self._host_context)
+        except Exception:
+            return None
+        return runners if isinstance(runners, Mapping) else None
+
+    def has_active_host_runner(self, event: Any) -> bool:
+        """Whether AstrBot already has an active running runner for *event*'s session."""
+        if event is None:
+            return False
+        umo = _extract_event_umo(event)
+        if not umo:
+            return False
+        runners = self._resolve_active_host_runners()
+        if runners is None:
+            return False
+        try:
+            runner = runners.get(umo)
+        except Exception:
+            return False
+        if runner is None:
+            return False
+        if _event_in_runner_pending_follow_ups(runner, event):
+            return True
+        return _host_runner_is_active_for_followup(runner, event)
+
+    def should_bypass_for_active_runner(
+        self,
+        event: Any,
+        *,
+        attachments=(),
+        initial_entries=(),
+        rollback_count: int = 0,
+    ) -> bool:
+        """Whether *event* should bypass debounce to avoid dropping/clobbering host steer."""
+        if event is None:
+            return False
+        if is_steered_followup_event(event):
+            return True
+        if rollback_count > 0 or initial_entries:
+            return False
+        if attachments:
+            return False
+        return self.has_active_host_runner(event)
 
     def _is_live(self, pending):
         return self._pending.get(pending.key) is pending
@@ -521,6 +746,19 @@ class PrivateDebounce:
         policy = self.policy if policy_override is None else policy_override
         if policy is not None and not policy.any_active:
             return None
+        incoming_attachments = tuple(attachments or ())
+        if self.should_bypass_for_active_runner(
+            event,
+            attachments=incoming_attachments,
+            initial_entries=initial_entries,
+            rollback_count=rollback_count,
+        ):
+            if self._log_enabled:
+                logger.info(
+                    "[CompanionV2] 检测到活跃宿主 Runner 或追发引导消息，旁路私聊防抖 target=%s",
+                    key,
+                )
+            return None
         received = self._clock() if received_at is None else received_at
         pending = self._pending.get(key)
         created_at = getattr(event, "created_at", None)
@@ -537,7 +775,6 @@ class PrivateDebounce:
             self._pending.pop(key, None)
             pending = None
 
-        incoming_attachments = tuple(attachments or ())
         incoming_has_image = any(_attachment_kind(part) == "Image" for part in incoming_attachments)
         incoming_has_cue = has_deferral_or_media_cue(text)
         incoming_pure_image = _is_pure_image_input(text, incoming_attachments)
@@ -1058,6 +1295,23 @@ class PrivateDebounce:
                 return "bypass"
             if pending.state == "finished" or not self._is_live(pending):
                 return "finished"
+            if self.should_bypass_for_active_runner(
+                event,
+                attachments=pending.attachments,
+                rollback_count=pending.rollback_count,
+            ):
+                if not pending.is_pure_sticker_or_animated_burst:
+                    held_slot = self._held_images.pop(pending.key, None)
+                    if held_slot is not None:
+                        self._prepend_held_slot(pending, held_slot, event)
+                self._transfer_pending_files_to_owner(pending, event)
+                self._cancel_prewarm(pending)
+                pending.policy = policy
+                pending.configured = True
+                pending.state = "bypass"
+                self._detach(pending)
+                pending.wake.set()
+                return "bypass"
             if policy is None or not policy.any_active:
                 # Once one message has entered an active burst, retain its
                 # window policy so already-suppressed inputs still get a reply.
@@ -1417,6 +1671,16 @@ class PrivateDebounce:
                         return pending.state
                     if pending.force_ready:
                         return "ready"
+                    if self.should_bypass_for_active_runner(
+                        event,
+                        attachments=pending.attachments,
+                        rollback_count=pending.rollback_count,
+                    ):
+                        self._cancel_parallel_semantic(pending)
+                        self._detach(pending)
+                        pending.state = "bypass"
+                        pending.wake.set()
+                        return "bypass"
                     version = pending.version
                     policy = pending.policy
                     if policy is None:
