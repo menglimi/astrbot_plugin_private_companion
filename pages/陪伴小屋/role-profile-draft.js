@@ -176,7 +176,7 @@ window.CompanionRoleProfileDraft = (() => {
       const response = await Promise.race([
         bridge.apiPost(route, {target, supplement, persona_id: personaId, provider_id: providerId || ""}),
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(Object.assign(new Error("请求等待过久"), {code: "role_profile_draft_timeout"})), 240000);
+          timer = setTimeout(() => reject(Object.assign(new Error("请求等待过久"), {code: "role_profile_draft_timeout"})), 400000);
         }),
       ]);
       return product.unwrap(response);
