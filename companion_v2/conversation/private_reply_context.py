@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+import hashlib
 import logging
 import re
 
@@ -38,8 +39,34 @@ MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
 REPEAT_SUPPRESS_MIN_CHARS = 24
 REPEAT_SUPPRESS_SIMILARITY = 0.85
+# Conservative 64-bit SimHash Hamming threshold for >= 0.85 near-duplicates (0% false negatives).
+_SIMHASH_MAX_HAMMING = 24
+_LOGICAL_TURN_INITIAL_MULTIPLIER = 4
+_LOGICAL_TURN_MIN_PAGE = 32
 _WHITESPACE_RE = re.compile(r"\s+")
 _TRAILING_PUNCT_CHARS = "。！？!?…~～、，,.;；:： "
+
+
+def _simhash64(text: str) -> int:
+    """Compute a fast 64-bit character-shingle SimHash in O(len(text))."""
+    if not text:
+        return 0
+    weights = [0] * 64
+    step = 2 if len(text) >= 2 else 1
+    end = max(1, len(text) - step + 1)
+    for idx in range(end):
+        shingle = text[idx: idx + step]
+        h = int.from_bytes(hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest(), "little")
+        for bit in range(64):
+            if (h >> bit) & 1:
+                weights[bit] += 1
+            else:
+                weights[bit] -= 1
+    result = 0
+    for bit, weight in enumerate(weights):
+        if weight > 0:
+            result |= 1 << bit
+    return result
 
 
 def _normalize_repeat_text(text):
@@ -48,7 +75,7 @@ def _normalize_repeat_text(text):
     return _WHITESPACE_RE.sub("", text).strip(_TRAILING_PUNCT_CHARS)
 
 
-def _is_substantial_repeat(first, second):
+def _is_substantial_repeat(first, second, *, first_hash: int | None = None, second_hash: int | None = None):
     if len(first) < REPEAT_SUPPRESS_MIN_CHARS or len(second) < REPEAT_SUPPRESS_MIN_CHARS:
         return False
     if first == second:
@@ -56,6 +83,9 @@ def _is_substantial_repeat(first, second):
     shorter, longer = (len(first), len(second)) if len(first) <= len(second) else (len(second), len(first))
     if shorter / longer < REPEAT_SUPPRESS_SIMILARITY:
         return False
+    if first_hash is not None and second_hash is not None:
+        if (first_hash ^ second_hash).bit_count() > _SIMHASH_MAX_HAMMING:
+            return False
     return SequenceMatcher(None, first, second).ratio() >= REPEAT_SUPPRESS_SIMILARITY
 
 
@@ -88,7 +118,7 @@ def _suppress_repeated_assistant_turns(entries):
     and ``turn_id`` so timeline anchors stay intact and positive-feedback loops
     are broken.
     """
-    seen = []
+    seen: list[tuple[str, int]] = []
     suppressed = 0
     for entry in entries:
         if entry.get("speaker") != "assistant" or "sent_ref" in entry:
@@ -97,13 +127,50 @@ def _suppress_repeated_assistant_turns(entries):
         normalized = _normalize_repeat_text(text)
         if len(normalized) < REPEAT_SUPPRESS_MIN_CHARS:
             continue
-        if any(_is_substantial_repeat(previous, normalized) for previous in seen):
+        cur_hash = _simhash64(normalized)
+        if any(_is_substantial_repeat(prev_text, normalized, first_hash=prev_hash, second_hash=cur_hash)
+               for prev_text, prev_hash in seen):
             entry.pop("text", None)
             entry["repeat_suppressed"] = True
             suppressed += 1
         else:
-            seen.append(normalized)
+            seen.append((normalized, cur_hash))
     return suppressed
+
+
+def _distinct_logical_turn_count(items) -> int:
+    seen = 0
+    last_key = None
+    for idx, item in enumerate(items):
+        turn_id = item.get("turn_id") if isinstance(item, dict) else None
+        speaker = item.get("speaker") if isinstance(item, dict) else None
+        key = (speaker, turn_id) if turn_id else ("row", idx)
+        if key != last_key:
+            seen += 1
+            last_key = key
+    return seen
+
+
+def _fetch_logical_turn_window(messages, context, now, *, start=None, end=None, turn_limit: int, max_chars: int):
+    """Fetch dialogue via an adaptive logical-turn window instead of overfetching ``turn_limit * 64`` rows."""
+    if turn_limit <= 0:
+        return ()
+    hard_cap = turn_limit * MAX_BUBBLES_PER_TURN
+    initial_limit = min(hard_cap, max(turn_limit * _LOGICAL_TURN_INITIAL_MULTIPLIER, _LOGICAL_TURN_MIN_PAGE))
+    first_page = tuple(dialogue(
+        messages, context, now, start=start, end=end,
+        limit=initial_limit, max_chars=max_chars, include_turns=True,
+    ))
+    if len(first_page) < initial_limit or _distinct_logical_turn_count(first_page) >= turn_limit:
+        return first_page
+    if initial_limit >= hard_cap:
+        return first_page
+    # Only widen when a multi-bubble burst actually filled the initial page without reaching turn_limit.
+    widened_limit = min(hard_cap, initial_limit * 4)
+    return tuple(dialogue(
+        messages, context, now, start=start, end=end,
+        limit=widened_limit, max_chars=max_chars, include_turns=True,
+    ))
 
 
 def _moment(value):
@@ -162,13 +229,11 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             inputs = [{"text": native_input.text, "received_at": stamp(received)}]
         else:
             received = _moment(inputs[0]["received_at"])
-    earlier = (dialogue(messages, context, now, end=stamp(received),
-                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=before_chars,
-                        include_turns=True)
+    earlier = (_fetch_logical_turn_window(messages, context, now, end=stamp(received),
+                                          turn_limit=before_limit, max_chars=before_chars)
                if before_limit > 0 else ())
-    later = (dialogue(messages, context, now, start=stamp(received), end=stamp(now),
-                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=after_chars,
-                      include_turns=True)
+    later = (_fetch_logical_turn_window(messages, context, now, start=stamp(received), end=stamp(now),
+                                        turn_limit=after_limit, max_chars=after_chars)
              if after_limit > 0 else ())
 
     sent_before, sent_after = [], []

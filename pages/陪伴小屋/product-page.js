@@ -129,7 +129,20 @@ window.CompanionProduct = (() => {
     context_snapshot_storage_unavailable:"快照存储目录暂不可用，请检查插件数据目录权限。",
     conversation_manager_unavailable:"当前宿主会话管理器暂不可用，请确认 AstrBot 正在运行。",
     conversation_not_found:"未找到所选会话，请刷新会话列表。",
-    conversation_update_unavailable:"当前宿主不支持写回会话历史。"};
+    conversation_update_unavailable:"当前宿主不支持写回会话历史。",
+    soul_context_unavailable:"请先选择已初始化的私聊角色后再配置灵魂画像与预设。",
+    soul_scope_unsupported:"当前选中的是群聊专属角色，灵魂画像与主动联系预设仅对私聊角色生效。",
+    soul_target_changed:"当前角色路由已切换，为避免误写其他角色已拦截本次操作，请刷新核对。",
+    soul_profile_unavailable:"暂时读不到角色灵魂画像，请确认角色已就绪后刷新重试。",
+    soul_profile_request_invalid:"灵魂画像读取请求无效，请刷新页面后重试。",
+    soul_profile_update_invalid:"灵魂画像参数未通过校验，请核对滑块与称呼内容后再保存。",
+    soul_profile_refresh_invalid:"灵魂画像重新识别请求无效，请刷新页面后重试。",
+    soul_preset_not_found:"找不到所选的灵魂预设档位，请刷新页面后重试。",
+    soul_preset_invalid:"所选灵魂预设参数无效，原有设置未被修改。",
+    soul_preset_request_invalid:"灵魂预设读取请求无效，请刷新页面后重试。",
+    soul_preset_preview_invalid:"灵魂预设差异预览请求无效，请刷新页面后重试。",
+    soul_preset_apply_invalid:"灵魂预设应用请求无效，原有设置未被修改。",
+    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
@@ -347,6 +360,8 @@ window.CompanionProduct = (() => {
   }
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
+  let extensionCards = [];
+  let worldGlobe = null;
   const pendingGrowth = new Map();
   function readWebStorage(kind, key) {
     try {
@@ -539,6 +554,26 @@ window.CompanionProduct = (() => {
     // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
     setTimeout(() => veil.remove(), 1000);
   }
+  function broadcastThemeChanged(themeValue) {
+    const scheme = (themeValue === "night" || themeValue === "walnut") ? "dark" : "light";
+    const detail = {theme: themeValue, scheme};
+    try {
+      if (typeof CustomEvent === "function") {
+        window.dispatchEvent?.(new CustomEvent("companion:theme-changed", {detail}));
+      }
+    } catch (_) {}
+    const payload = {type: "companion:theme-changed", channel: "companion-extension", theme: themeValue, scheme};
+    for (const owner of workspaceFrames.keys()) {
+      try {
+        if (owner.isConnected) owner.contentWindow?.postMessage(payload, "*");
+      } catch (_) {}
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(payload, "*");
+      }
+    } catch (_) {}
+  }
   function setAppearance(name, value) {
     const spec = dimensions[name];
     if (!spec || !spec.values.includes(value) || appearance[name] === value) return appearance[name];
@@ -547,8 +582,12 @@ window.CompanionProduct = (() => {
     if (name !== "theme") applyAppearance();
     writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
-    if (name === "theme") sendWorkspace({kind:"theme",theme:value});
-    else sendWorkspace({kind:"appearance",name,value});
+    if (name === "theme") {
+      sendWorkspace({kind:"theme",theme:value});
+      broadcastThemeChanged(value);
+    } else {
+      sendWorkspace({kind:"appearance",name,value});
+    }
     return appearance[name];
   }
   function setFollowLight(on) {
@@ -761,6 +800,81 @@ window.CompanionProduct = (() => {
   }
   const DEFAULT_API_TIMEOUT_MS = 15000;
   const MAX_API_TIMEOUT_MS = 300000;
+  const GET_CACHE_TTL_MS = 15000;
+  const GET_CACHE_MAX_ENTRIES = 128;
+  const inFlightGets = new Map();
+  const getResponseCache = new Map();
+  let getMutationEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const cloneGetValue = value => {
+    if (value == null || typeof value !== "object") return value;
+    try {
+      if (typeof structuredClone === "function") return structuredClone(value);
+    } catch (_) {}
+    try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
+  };
+  function invalidateGetCache(prefix = "") {
+    getMutationEpoch += 1;
+    if (!prefix) {
+      getResponseCache.clear();
+      inFlightGets.clear();
+      return;
+    }
+    for (const key of [...getResponseCache.keys()]) {
+      if (key.includes(prefix)) getResponseCache.delete(key);
+    }
+    for (const key of [...inFlightGets.keys()]) {
+      if (key.includes(prefix)) inFlightGets.delete(key);
+    }
+  }
+  function dedupGet(cacheKey, fetcher, {ttlMs = GET_CACHE_TTL_MS, bypassCache = false, dedupOnly = false} = {}) {
+    if (bypassCache) {
+      return Promise.resolve().then ? (() => {
+        try { return Promise.resolve(fetcher()); } catch (syncError) { return Promise.reject(syncError); }
+      })() : Promise.resolve(fetcher());
+    }
+    if (!dedupOnly && ttlMs > 0) {
+      const cached = getResponseCache.get(cacheKey);
+      if (cached) {
+        if (Date.now() - cached.at <= ttlMs) {
+          return Promise.resolve(cloneGetValue(cached.value));
+        }
+        getResponseCache.delete(cacheKey);
+      }
+    }
+    if (inFlightGets.has(cacheKey)) {
+      return inFlightGets.get(cacheKey).then(cloneGetValue);
+    }
+    const epochAtStart = getMutationEpoch;
+    let rawPromise;
+    try {
+      rawPromise = Promise.resolve(fetcher());
+    } catch (syncError) {
+      return Promise.reject(syncError);
+    }
+    const shared = rawPromise.then(value => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      if (ttlMs > 0 && epochAtStart === getMutationEpoch) {
+        if (getResponseCache.size >= GET_CACHE_MAX_ENTRIES) {
+          const oldestKey = getResponseCache.keys().next().value;
+          if (oldestKey !== undefined) getResponseCache.delete(oldestKey);
+        }
+        getResponseCache.set(cacheKey, {at: Date.now(), value: cloneGetValue(value)});
+      }
+      return value;
+    }, error => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      throw error;
+    });
+    inFlightGets.set(cacheKey, shared);
+    return shared.then(cloneGetValue);
+  }
   const requestTimeout = options => Number.isInteger(options?.timeoutMs)
     && options.timeoutMs >= 1000
     ? Math.min(options.timeoutMs, MAX_API_TIMEOUT_MS) : DEFAULT_API_TIMEOUT_MS;
@@ -776,7 +890,7 @@ window.CompanionProduct = (() => {
     const context = await bounded(activeBridge.ready());
     if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
   }
-  async function api(method, path, body, options) {
+  async function apiRaw(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
     try {
       const activeBridge = bridge || await bridgeFor();
@@ -816,6 +930,18 @@ window.CompanionProduct = (() => {
       if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true);
       throw fail("invalid_response");
     }
+  }
+  function api(method, path, body, options) {
+    const verb = String(method || "GET").toUpperCase();
+    if (verb !== "GET") {
+      invalidateGetCache();
+      return apiRaw(verb, path, body, options).finally(() => { invalidateGetCache(); });
+    }
+    const bypassCache = options?.bypassCache === true || options?.cache === false
+      || (body && typeof body === "object" && (body.refresh === "1" || body.refresh === "true" || body.refresh === 1 || body.refresh === true));
+    const ttlMs = typeof options?.ttlMs === "number" ? options.ttlMs : (bypassCache ? 0 : GET_CACHE_TTL_MS);
+    const cacheKey = `${scopeKey()}|GET|${path}|${stableQueryKey(body)}`;
+    return dedupGet(cacheKey, () => apiRaw("GET", path, body, options), {ttlMs, bypassCache});
   }
   /* 桥的 endpoint 是**插件相对**路径：不带前导斜杠，也**不带插件目录名**。
    *
@@ -958,7 +1084,7 @@ window.CompanionProduct = (() => {
     if (target()?.scope_kind === "private") {
       names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
     }
-    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined)));
+    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined,{bypassCache:force})));
     if (ticket !== generation || request !== summaryRequest) return false;
     const fresh = {}, rejected = {}, rejectedCodes = {};
     results.forEach((result,index) => {
@@ -1008,10 +1134,11 @@ window.CompanionProduct = (() => {
       restoreAppearance();
       const settle = promise => promise.then(value => ({status:"fulfilled",value}), reason => ({status:"rejected",reason}));
       const preferencesRevision = preferencesTouched, preferencesChangedBeforeLoad = preferencesRevision > 0;
-      const preferencesTask = settle(api("GET","page/display-preferences"));
-      const browserPreferencesTask = settle(api("GET","page/browser-preferences"));
-      const manifestTask = settle(api("GET","integration/manifest"));
-      const directoryTask = settle(api("GET","page/targets"));
+      const preferencesTask = settle(api("GET","page/display-preferences",undefined,{bypassCache:true}));
+      const browserPreferencesTask = settle(api("GET","page/browser-preferences",undefined,{bypassCache:true}));
+      const manifestTask = settle(api("GET","integration/manifest",undefined,{bypassCache:true}));
+      const extensionCardsTask = settle(api("GET","page/extension-cards",undefined,{bypassCache:true}));
+      const directoryTask = settle(api("GET","page/targets",undefined,{bypassCache:true}));
       preferencesTask.then(result => {
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
         if (result.status !== "fulfilled") return;
@@ -1034,6 +1161,13 @@ window.CompanionProduct = (() => {
       const manifestResult = await manifestTask;
       if (ticket !== generation) return;
       manifest = manifestResult.status === "fulfilled" ? manifestResult.value : null;
+      if (manifest) changed({kind:"integration-refresh"});
+      const cardsResult = await extensionCardsTask;
+      if (ticket !== generation) return;
+      extensionCards = cardsResult.status === "fulfilled" && Array.isArray(cardsResult.value?.cards)
+        ? cardsResult.value.cards : [];
+      if (extensionCards.length) changed({kind:"extension-cards-refresh"});
+      if (primaryWorldProvider()) void refreshWorldGlobe();
       if (summaryTask) await summaryTask;
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
@@ -1042,8 +1176,9 @@ window.CompanionProduct = (() => {
   async function refreshDirectoryAfterMapping() {
     if (!bridgeReady || !bridge) return;
     const ticket = ++generation;
-    const results = await Promise.allSettled([api("GET", "page/targets"), api("GET", "integration/manifest"),
-      api("GET", "page/browser-preferences")]);
+    invalidateGetCache();
+    const results = await Promise.allSettled([api("GET", "page/targets", undefined, {bypassCache:true}), api("GET", "integration/manifest", undefined, {bypassCache:true}),
+      api("GET", "page/browser-preferences", undefined, {bypassCache:true})]);
     if (ticket !== generation) return;
     if (results[0].status !== "fulfilled") throw results[0].reason;
     const directory = results[0].value;
@@ -1108,9 +1243,37 @@ window.CompanionProduct = (() => {
     await refreshIntegrations();
     return result;
   }
+  async function refreshExtensionCards() {
+    try {
+      const result = await api("GET", "page/extension-cards");
+      extensionCards = Array.isArray(result?.cards) ? result.cards : [];
+    } catch (_) {
+      extensionCards = [];
+    }
+    changed({kind:"extension-cards-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
+    else if (worldGlobe?.connected) { worldGlobe = null; changed({kind:"world-globe-refresh"}); }
+    return extensionCards.map(item => ({...item}));
+  }
+  async function refreshWorldGlobe({quiet = false} = {}) {
+    if (!bridgeReady || !bridge) return worldGlobe;
+    const roleId = selected?.role_id || role()?.role_id || "";
+    const scopeKind = target()?.scope_kind === "group" ? "group" : "private";
+    const params = {scope: scopeKind};
+    if (typeof roleId === "string" && roleId.trim()) params.role_id = roleId.trim().slice(0, 160);
+    try {
+      const result = await api("GET", "page/world-globe", params);
+      worldGlobe = result && typeof result === "object" ? result : null;
+    } catch (_) {
+      worldGlobe = null;
+    }
+    if (!quiet) changed({kind:"world-globe-refresh"});
+    return worldGlobe;
+  }
   async function refreshIntegrations() {
-    manifest = await api("GET", "integration/manifest");
+    manifest = await api("GET", "integration/manifest", undefined, {bypassCache:true});
     changed({kind:"integration-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
     return manifest;
   }
   function acquaintanceDirectory() {
@@ -1127,6 +1290,7 @@ window.CompanionProduct = (() => {
     }
     const ticket = ++generation;
     selected = next; selectionNotice = "";
+    invalidateGetCache();
     const preferencesSave = persistSelection();
     data = {}; failures = {}; failureCodes = {}; growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
@@ -1134,6 +1298,7 @@ window.CompanionProduct = (() => {
     notifyScope();
     if (!quiet) changed();
     await Promise.all([loadSummary(ticket), preferencesSave]);
+    if (ticket === generation && primaryWorldProvider()) void refreshWorldGlobe();
     if(ticket === generation) {if(!quiet) changed(); else renderScope();}
     return ticket === generation;
   }
@@ -1604,6 +1769,20 @@ window.CompanionProduct = (() => {
   }
   window.addEventListener("message",async event=>{
     const message=event.data;
+    if(message && typeof message==="object" && message.type==="companion:navigate-cottage"){
+      const sameOrigin = !event.origin || event.origin==="null" || event.origin===window.location.origin;
+      if(!sameOrigin) return;
+      try{
+        document.dispatchEvent(new CustomEvent("companion:cottage-return",{detail:{
+          space_id:typeof message.space_id==="string"?message.space_id.slice(0,120):"",
+        }}));
+      }catch(_){}
+      try{
+        const ackOrigin = event.origin && event.origin!=="null" ? event.origin : (window.location.origin!=="null" ? window.location.origin : "*");
+        event.source?.postMessage?.({type:"companion:navigate-cottage-ack",channel:"companion-extension",ok:true},ackOrigin);
+      }catch(_){}
+      return;
+    }
     if(message?.channel!=="companion-workspace")return;
     const owner=[...workspaceFrames.keys()].find(frame=>event.source===frame.contentWindow);
     if(!owner)return;
@@ -1885,6 +2064,102 @@ window.CompanionProduct = (() => {
     const external = providersMarkup();
     return `<div class="settings-heading"><div><h2>能力目录</h2></div></div><div class="product-domain-grid">${(manifest?.core||[]).map(item=>`<article><strong>${e(item.label)}</strong><p>${e(item.description)}</p><span>已包含</span></article>`).join("")}</div><h3 class="product-section-title">V2 内置拓展</h3>${extensionsMarkup()}${external?`<h3 class="product-section-title">外部兼容状态</h3>${external}`:""}`;
   }
+  function appendExtensionQueryParams(rawUrl, pairs) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const entries = Object.entries(pairs || {}).filter(([, v]) => typeof v === "string" && v.trim());
+    if (!entries.length) return rawUrl;
+    try {
+      const parsed = new URL(rawUrl, typeof window !== "undefined" ? window.location.href : "http://127.0.0.1/");
+      if (parsed.hash && parsed.hash.startsWith("#/")) {
+        const hashBody = parsed.hash.slice(1);
+        const qIndex = hashBody.indexOf("?");
+        const hashPath = qIndex >= 0 ? hashBody.slice(0, qIndex) : hashBody;
+        const params = new URLSearchParams(qIndex >= 0 ? hashBody.slice(qIndex + 1) : "");
+        for (const [key, value] of entries) params.set(key, value.trim());
+        const qs = params.toString();
+        const rebuiltHash = `#${hashPath}${qs ? `?${qs}` : ""}`;
+        if (rawUrl.startsWith("/#/") || rawUrl.startsWith("#/")) {
+          return `${rawUrl.startsWith("/#/") ? "/" : ""}${rebuiltHash}`;
+        }
+        parsed.hash = rebuiltHash;
+        return parsed.href;
+      }
+      for (const [key, value] of entries) parsed.searchParams.set(key, value.trim());
+      return parsed.href;
+    } catch (_) {
+      const params = new URLSearchParams();
+      for (const [key, value] of entries) params.set(key, value.trim());
+      const qs = params.toString();
+      return qs ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}${qs}` : rawUrl;
+    }
+  }
+  function buildExtensionQuery(extraQuery = null, {supportsThemeSync = true} = {}) {
+    const pairs = {};
+    if (extraQuery && typeof extraQuery === "object") {
+      for (const [key, value] of Object.entries(extraQuery)) {
+        const cleanKey = String(key || "").trim();
+        const cleanVal = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+        if (/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(cleanKey) && /^[A-Za-z0-9_.-]{1,48}$/.test(cleanVal)) {
+          pairs[cleanKey] = cleanVal;
+        }
+      }
+    }
+    if (supportsThemeSync) {
+      const theme = typeof appearance?.theme === "string" && dimensions.theme.values.includes(appearance.theme)
+        ? appearance.theme
+        : dimensions.theme.fallback;
+      const rawRole = selected?.role_id || (typeof role === "function" ? role()?.role_id : "") || "";
+      const cleanRole = typeof rawRole === "string" ? rawRole.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120) : "";
+      pairs.theme = theme;
+      if (cleanRole) pairs.role_id = cleanRole;
+    }
+    return pairs;
+  }
+  function decorateExtensionRoute(rawRoute, {supportsThemeSync = true, extraQuery = null} = {}) {
+    const clean = typeof rawRoute === "string" ? rawRoute.trim() : "";
+    if (!clean) return "";
+    const pairs = buildExtensionQuery(extraQuery, {supportsThemeSync});
+    return Object.keys(pairs).length ? appendExtensionQueryParams(clean, pairs) : clean;
+  }
+  function worldProviders() {
+    const byId = new Map();
+    const manifestWorlds = Array.isArray(manifest?.world_providers) ? manifest.world_providers : [];
+    for (const item of manifestWorlds) {
+      if (!item || typeof item !== "object" || item.active === false) continue;
+      const key = String(item.provider_id || item.id || item.plugin_id || "").trim();
+      if (!key) continue;
+      byId.set(key, {...item, id: key, provider_id: key});
+    }
+    for (const card of extensionCards) {
+      if (!card || typeof card !== "object") continue;
+      const furn = card.furniture && typeof card.furniture === "object" ? card.furniture : null;
+      const isGlobe = Boolean(furn && (furn.kind === "world_globe" || furn.model === "globe"));
+      if (!isGlobe) continue;
+      const key = String(card.id || card.plugin_id || "").trim();
+      if (!key) continue;
+      const existing = byId.get(key) || {};
+      byId.set(key, {
+        ...existing,
+        id: key,
+        provider_id: key,
+        plugin_id: card.plugin_id || existing.plugin_id || "",
+        display_name: card.title || existing.display_name || "世界地球仪",
+        title: card.title || existing.display_name || "世界地球仪",
+        subtitle: card.subtitle || existing.subtitle || "",
+        route: card.route || existing.route || "",
+        icon: card.icon || existing.icon || "globe",
+        supports_theme_sync: furn.supports_theme_sync ?? card.supports_theme_sync ?? existing.supports_theme_sync ?? true,
+        action_label: furn.action_label || existing.action_label || "",
+        furniture: {...(existing.furniture || {}), ...furn},
+        active: true,
+      });
+    }
+    return [...byId.values()];
+  }
+  function primaryWorldProvider() {
+    const list = worldProviders();
+    return list.length ? list[0] : null;
+  }
   function providerAddress(id, preferredPage="") {
     if (bundledExtensions[id]) return "";
     const item=manifest?.providers?.find(p=>p.capability_id===id);
@@ -2003,13 +2278,13 @@ window.CompanionProduct = (() => {
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
-  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
+  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,refreshWorldGlobe,extensionCards:()=>extensionCards.map(item=>({...item})),worldProviders,primaryWorldProvider,worldGlobe:()=>worldGlobe,appendExtensionQueryParams,buildExtensionQuery,decorateExtensionRoute,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
     scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
-    request:api,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
+    request:api,dedupGet,invalidateGetCache,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,

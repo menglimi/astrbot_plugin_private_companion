@@ -6,11 +6,12 @@ import base64
 import ipaddress
 import json
 import logging
+import re
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from .comfyui_prompts import ModelCall, choose_dimensions, original_prompt_slots, parse_object, rewrite_prompts
 from .comfyui_workflows import (
@@ -209,6 +210,86 @@ def validate_comfyui_redirect(
                 base_is_lan=base_is_lan,
             )
     return next_url, _url_origin(dst) != _url_origin(base)
+
+
+_COMFY_CONTROL_CHARS = {code: " " for code in (*range(0, 32), *range(127, 160))}
+_COMFY_BEARER_RE = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
+_COMFY_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@]+@")
+_COMFY_OOM_MARKERS = (
+    "outofmemoryerror",
+    "cuda out of memory",
+    "out of memory",
+    "cudnn_status_alloc_failed",
+    "mps backend out of memory",
+    "hiperroroutofmemory",
+    "cublas_status_alloc_failed",
+    "allocation on device",
+)
+
+
+def redact_comfy_text(value: Any, secrets: tuple[str, ...] = (), *, max_chars: int = 300) -> str:
+    """Flatten, redact credentials/tokens, and bound one ComfyUI diagnostic string."""
+    text = " ".join(str(value or "").translate(_COMFY_CONTROL_CHARS).split())
+    for secret in secrets:
+        if isinstance(secret, str) and len(secret) >= 4 and secret in text:
+            text = text.replace(secret, "***")
+    text = _COMFY_USERINFO_RE.sub(r"\1***@", text)
+    text = _COMFY_BEARER_RE.sub("Bearer ***", text)
+    if len(text) > max_chars:
+        return text[: max(1, max_chars - 1)].rstrip() + "…"
+    return text
+
+
+def is_oom_error(exception_type: str = "", exception_message: str = "") -> bool:
+    combined = f"{exception_type} {exception_message}".lower()
+    return any(marker in combined for marker in _COMFY_OOM_MARKERS)
+
+
+def build_comfy_failure_result(
+    *,
+    status_name: str = "",
+    error_payload: Mapping[str, Any] | None = None,
+    interrupted: bool = False,
+    secrets: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Normalize ComfyUI execution error / interruption into a structured failed result."""
+    payload = error_payload if isinstance(error_payload, Mapping) else {}
+    node_id = redact_comfy_text(payload.get("node_id", ""), secrets, max_chars=64)
+    node_type = redact_comfy_text(payload.get("node_type", ""), secrets, max_chars=96)
+    exc_type = redact_comfy_text(payload.get("exception_type", ""), secrets, max_chars=96)
+    exc_msg = redact_comfy_text(payload.get("exception_message", ""), secrets, max_chars=300)
+    oom = is_oom_error(exc_type, exc_msg)
+    is_interrupted = interrupted or status_name in {"cancelled", "interrupted"}
+
+    if oom:
+        error_code = "comfyui_oom"
+    elif is_interrupted and not exc_msg:
+        error_code = "comfyui_execution_interrupted"
+    else:
+        error_code = "comfyui_execution_failed"
+
+    node_label = f"{node_type} (#{node_id})" if node_type and node_id else (node_type or node_id)
+    if oom:
+        prefix = f"ComfyUI 显存不足 (CUDA OOM){f' [{node_label}]' if node_label else ''}"
+        summary = f"{prefix}：{exc_msg}" if exc_msg else prefix
+    elif error_code == "comfyui_execution_interrupted":
+        summary = f"ComfyUI 任务已中断{f'（节点：{node_label}）' if node_label else ''}"
+    else:
+        parts = [p for p in (exc_type, exc_msg) if p]
+        detail_text = ": ".join(parts) if parts else (status_name or "unknown error")
+        summary = f"ComfyUI 执行失败{f' [{node_label}]' if node_label else ''}：{detail_text}"
+
+    return {
+        "status": "failed",
+        "error_code": error_code,
+        "error": redact_comfy_text(summary, secrets, max_chars=300),
+        "is_oom": oom,
+        "node_id": node_id,
+        "node_type": node_type,
+        "exception_type": exc_type,
+        "exception_message": exc_msg,
+        "outputs": [],
+    }
 
 
 def _sanitized_endpoint_label(base_url: str) -> str:
@@ -618,8 +699,167 @@ class ComfyUIService:
     async def test_connection(self) -> dict[str, Any]:
         stats = await self._request("GET", "/system_stats")
         queue = await self._request("GET", "/queue")
-        return {"ok": True, "version": stats.get("system", {}).get("comfyui_version", ""),
-                "running": len(queue.get("queue_running", [])), "pending": len(queue.get("queue_pending", []))}
+        system = stats.get("system", {}) if isinstance(stats, Mapping) else {}
+        raw_devices = stats.get("devices", []) if isinstance(stats, Mapping) else []
+        devices = []
+        if isinstance(raw_devices, list):
+            for dev in raw_devices[:4]:
+                if not isinstance(dev, Mapping):
+                    continue
+                devices.append({
+                    "name": str(dev.get("name", ""))[:120],
+                    "type": str(dev.get("type", ""))[:32],
+                    "vram_total": int(dev.get("vram_total") or 0),
+                    "vram_free": int(dev.get("vram_free") or 0),
+                    "torch_vram_total": int(dev.get("torch_vram_total") or 0),
+                    "torch_vram_free": int(dev.get("torch_vram_free") or 0),
+                })
+        return {
+            "ok": True,
+            "version": str(system.get("comfyui_version", ""))[:80],
+            "pytorch_version": str(system.get("pytorch_version", ""))[:80],
+            "devices": devices,
+            "running": len(queue.get("queue_running", []) if isinstance(queue, Mapping) else []),
+            "pending": len(queue.get("queue_pending", []) if isinstance(queue, Mapping) else []),
+        }
+
+    async def free_vram(self, *, timeout_seconds: float = 1.5) -> bool:
+        """Immediately ask ComfyUI POST /free to unload models & release VRAM (best-effort)."""
+        import aiohttp
+        try:
+            session = await self._http()
+            timeout = aiohttp.ClientTimeout(total=max(0.2, float(timeout_seconds)))
+            async with session.post(
+                self.base_url + "/free",
+                json=COMFYUI_IDLE_FREE_PAYLOAD,
+                allow_redirects=False,
+                timeout=timeout,
+            ) as response:
+                raw = bytearray()
+                async for chunk in response.content.iter_chunked(16384):
+                    raw.extend(chunk)
+                    if len(raw) > 64 * 1024:
+                        break
+                return 200 <= int(response.status) < 300
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.debug(
+                "[CompanionV2][ComfyUI] POST /free 即时释放显存未成功（已安全忽略）endpoint=%s error_type=%s",
+                _sanitized_endpoint_label(self.base_url),
+                type(exc).__name__,
+            )
+            return False
+
+    def _ws_url(self, client_id: str | None = None) -> str:
+        parsed = urlsplit(self.base_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        base_path = (parsed.path or "").rstrip("/")
+        cid = quote(str(client_id or self.client_id), safe="")
+        return urlunsplit((ws_scheme, parsed.netloc, base_path + "/ws", f"clientId={cid}", ""))
+
+    async def wait_for_task_ws(
+        self,
+        task_id: str,
+        output_node: str = "",
+        *,
+        timeout_seconds: float = 30.0,
+        client_id: str | None = None,
+        check_guard=None,
+    ) -> dict[str, Any] | None:
+        """Wait for ComfyUI completion or execution_error via native /ws?clientId=...
+
+        Returns a terminal result dict (``{"status": "completed"|"failed", ...}``)
+        when observed over WebSocket, or ``None`` if WebSocket is unavailable /
+        unsupported / disconnected so the caller smoothly falls back to
+        exponential-backoff HTTP polling.
+        """
+        import aiohttp
+
+        task_id = str(task_id or "").strip()
+        if not task_id or timeout_seconds <= 0:
+            return None
+        session = await self._http()
+        ws_connect = getattr(session, "ws_connect", None)
+        if not callable(ws_connect):
+            return None
+        if check_guard is not None:
+            await check_guard()
+        if output_node:
+            self._tasks[task_id] = output_node
+        secrets = (str(self.config.get("api_key") or ""),)
+        deadline = time.monotonic() + float(timeout_seconds)
+        ws_url = self._ws_url(client_id=client_id)
+        ws_kwargs: dict[str, Any] = {"heartbeat": 15.0}
+        ws_timeout_cls = getattr(aiohttp, "ClientWSTimeout", None)
+        if ws_timeout_cls is not None:
+            ws_kwargs["timeout"] = ws_timeout_cls(ws_close=2.0)
+        try:
+            async with ws_connect(ws_url, **ws_kwargs) as ws:
+                # Close the submit-before-WS race window with one immediate check.
+                initial = await self.get_result(task_id)
+                if initial.get("status") in {"completed", "failed"}:
+                    return initial
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    try:
+                        msg = await ws.receive(timeout=min(remaining, 10.0))
+                    except asyncio.TimeoutError:
+                        if check_guard is not None:
+                            await check_guard()
+                        continue
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        try:
+                            event = json.loads(msg.data)
+                        except ValueError:
+                            continue
+                        if not isinstance(event, Mapping):
+                            continue
+                        event_type = str(event.get("type") or "")
+                        data = event.get("data")
+                        data = data if isinstance(data, Mapping) else {}
+                        prompt_id = str(data.get("prompt_id") or "")
+                        if event_type == "execution_error" and (not prompt_id or prompt_id == task_id):
+                            self._tasks.pop(task_id, None)
+                            self._task_recorded_at.pop(task_id, None)
+                            return build_comfy_failure_result(
+                                status_name="error",
+                                error_payload=data,
+                                secrets=secrets,
+                            )
+                        if event_type == "execution_interrupted" and (not prompt_id or prompt_id == task_id):
+                            self._tasks.pop(task_id, None)
+                            self._task_recorded_at.pop(task_id, None)
+                            return build_comfy_failure_result(
+                                status_name="interrupted",
+                                error_payload=data,
+                                interrupted=True,
+                                secrets=secrets,
+                            )
+                        if event_type == "executed" and prompt_id == task_id:
+                            node = str(data.get("node") or "")
+                            if not output_node or node == output_node:
+                                result = await self.get_result(task_id)
+                                if result.get("status") in {"completed", "failed"}:
+                                    return result
+                        if event_type == "executing" and prompt_id == task_id and data.get("node") is None:
+                            result = await self.get_result(task_id)
+                            if result.get("status") in {"completed", "failed"}:
+                                return result
+                        if event_type == "status":
+                            exec_info = (data.get("status") or {}).get("exec_info", {}) if isinstance(data.get("status"), Mapping) else {}
+                            if isinstance(exec_info, Mapping) and exec_info.get("queue_remaining") == 0:
+                                result = await self.get_result(task_id)
+                                if result.get("status") in {"completed", "failed"}:
+                                    return result
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.ERROR):
+                        return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None
 
     def list_workflows(self) -> list[dict[str, Any]]:
         result = []
@@ -752,12 +992,23 @@ class ComfyUIService:
         if status_name in {"error", "failed", "cancelled", "interrupted"} or execution_errors:
             self._tasks.pop(task_id, None)
             self._task_recorded_at.pop(task_id, None)
-            nodes = [
-                str(message[1].get("node_id", ""))
-                for message in execution_errors
-                if len(message) > 1 and isinstance(message[1], dict) and message[0] == "execution_error"
-            ]
-            return {"status": "failed", "error": "ComfyUI 执行失败，节点：" + ",".join(nodes), "outputs": []}
+            primary_error: Mapping[str, Any] | None = None
+            interrupted = status_name in {"cancelled", "interrupted"}
+            for message in execution_errors:
+                if message[0] == "execution_error" and len(message) > 1 and isinstance(message[1], Mapping):
+                    primary_error = message[1]
+                    break
+                if message[0] == "execution_interrupted":
+                    interrupted = True
+                    if primary_error is None and len(message) > 1 and isinstance(message[1], Mapping):
+                        primary_error = message[1]
+            secrets = (str(self.config.get("api_key") or ""),)
+            return build_comfy_failure_result(
+                status_name=status_name,
+                error_payload=primary_error,
+                interrupted=interrupted,
+                secrets=secrets,
+            )
         if status_name and status_name not in {"success", "completed"}:
             return {"status": "pending", "task_id": task_id, "outputs": []}
         self._prune_tasks()

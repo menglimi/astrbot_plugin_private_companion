@@ -45,6 +45,13 @@ from .breeze_provider import (
     merge_breeze_template,
 )
 from .management_identity import dashboard_operator
+from .perception_summary_cache import (
+    cache_get,
+    cache_set,
+    effective_auth_policy_epoch,
+    invalidate_perception_cache,
+    operator_cache_scope,
+)
 from .core_reply_configuration import CORE_MANAGED_FIELDS, project_core_reply_configuration
 from .exchange_rate import ExchangeRateService, read_astrbot_http_proxy
 from .pricing_inventory import (
@@ -369,7 +376,7 @@ IMAGE_PROVIDER_GROUP = {
             "endpoint": {"kind": "text", "group": "connection", "label": "服务地址",
                          "help": "ComfyUI 的 HTTP 地址，例如 http://127.0.0.1:8188"},
             "workflow": {"kind": "textarea", "group": "workflow", "label": "工作流 JSON",
-                         "help": "导出 API 格式的工作流；留空则使用内置模板"},
+                         "help": "拖放或粘贴 ComfyUI API 格式工作流 JSON，也可一键套用内置零依赖模板（SDXL / Flux / 图生图 / 局部重绘）"},
             "steps": {"kind": "integer", "group": "sampling", "label": "采样步数",
                       "default": 24, "min": 1, "max": 150},
             "idle_unload_seconds": {
@@ -389,10 +396,14 @@ IMAGE_PROVIDER_GROUP = {
             # Connection fields are edited from the same saved connection object above;
             # only declare values that NativeTransportBackend accepts as request parameters.
             "sampler_name": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "采样器"},
+            "scheduler": {"kind": "text", "group": "sampling", "storage": "parameters", "label": "调度器"},
             "steps": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "采样步数",
                       "default": 28, "min": 1, "max": 150},
             "cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "CFG",
                           "default": 7, "min": 1, "max": 30, "step": 0.1},
+            "distilled_cfg_scale": {"kind": "number", "group": "sampling", "storage": "parameters",
+                                    "label": "Distilled CFG（Flux / Forge）",
+                                    "min": 0, "max": 30, "step": 0.1},
             "width": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "宽度",
                       "default": 768, "min": 64, "max": 8192, "step": 64},
             "height": {"kind": "integer", "group": "sampling", "storage": "parameters", "label": "高度",
@@ -403,6 +414,25 @@ IMAGE_PROVIDER_GROUP = {
                      "default": -1, "min": -1, "max": 4294967295},
             "denoising_strength": {"kind": "number", "group": "sampling", "storage": "parameters", "label": "重绘幅度",
                                    "default": 0.75, "min": 0, "max": 1, "step": 0.01},
+            "enable_hr": {"kind": "boolean", "group": "hires", "storage": "parameters", "label": "开启 Hires.fix 高清修复",
+                          "default": False},
+            "hr_scale": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清放大倍率",
+                         "default": 1.5, "min": 1, "max": 4, "step": 0.1},
+            "hr_upscaler": {"kind": "text", "group": "hires", "storage": "parameters", "label": "高清放大算法"},
+            "hr_second_pass_steps": {"kind": "integer", "group": "hires", "storage": "parameters", "label": "高清重绘步数",
+                                     "default": 0, "min": 0, "max": 150},
+            "hr_denoising_strength": {"kind": "number", "group": "hires", "storage": "parameters", "label": "高清重绘幅度",
+                                      "default": 0.45, "min": 0, "max": 1, "step": 0.01},
+            "mask_blur": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版羽化像素",
+                          "default": 4, "min": 0, "max": 64},
+            "inpaint_full_res": {"kind": "boolean", "group": "inpaint", "storage": "parameters", "label": "仅蒙版区域高分重绘",
+                                 "default": True},
+            "inpaint_full_res_padding": {"kind": "integer", "group": "inpaint", "storage": "parameters", "label": "蒙版周边留白像素",
+                                         "default": 32, "min": 0, "max": 256},
+            "adetailer_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 ADetailer 人脸精修",
+                                  "default": False},
+            "ip_adapter_enabled": {"kind": "boolean", "group": "extensions", "storage": "parameters", "label": "启用 IP-Adapter 参考一致性",
+                                   "default": False},
         },
     },
     "openai_images": {
@@ -451,6 +481,18 @@ def text_provider_catalog(controller):
     return providers
 
 
+def _configured_temperature(model_cfg):
+    """模型页保存的对话温度；None 表示留空、沿用 provider 默认。"""
+    raw = model_cfg.get("conversation_temperature")
+    if raw is None or raw == "" or raw == -1 or raw == "-1":
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if 0.0 <= value <= 2.0 else None
+
+
 def read_global_model_defaults(controller):
     """Read the plugin-wide primary and ordered backup providers."""
     from .model_settings import configured_fallback_ids
@@ -488,6 +530,8 @@ def read_global_model_defaults(controller):
         "effective_provider_id": effective_primary,
         "effective_fallback_provider_id": next(iter(effective_backups), ""),
         "effective_fallback_provider_ids": list(effective_backups),
+        "conversation_temperature": _configured_temperature(model_cfg),
+        "background_temperature_locked": model_cfg.get("background_temperature_locked", False) is True,
         "editable": editable,
     }
 
@@ -518,6 +562,24 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
         raise TaskError("model_defaults_invalid", "global default primary provider id is too long")
     if provider_id:
         _validate_global_text_provider(base, provider_id, allowed_provider_ids=allowed_provider_ids)
+    # 温度：缺省即"不改动"；显式给空 / -1 表示留空、沿用 provider 默认。
+    sentinel = object()
+    raw_temperature = data.get("conversation_temperature", sentinel)
+    temperature = sentinel
+    if raw_temperature is not sentinel:
+        if raw_temperature is None or raw_temperature == "" or raw_temperature in (-1, "-1"):
+            temperature = None
+        else:
+            if type(raw_temperature) not in (int, float) or isinstance(raw_temperature, bool) \
+                    or not 0.0 <= float(raw_temperature) <= 2.0:
+                raise TaskError("model_defaults_invalid", "conversation temperature must stay within 0 and 2")
+            temperature = float(raw_temperature)
+    raw_locked = data.get("background_temperature_locked", sentinel)
+    locked = sentinel
+    if raw_locked is not sentinel:
+        if type(raw_locked) is not bool:
+            raise TaskError("model_defaults_invalid", "background temperature switch must be a boolean")
+        locked = raw_locked
     config = getattr(base, "config", None)
     save = getattr(base, "save_plugin_config", None)
     if not isinstance(config, dict) or not callable(save):
@@ -537,6 +599,10 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             _validate_global_text_provider(base, item, allowed_provider_ids=allowed_provider_ids)
     model_settings["provider_id"] = provider_id
     write_fallback_ids(model_settings, selected)
+    if temperature is not sentinel:
+        model_settings["conversation_temperature"] = temperature
+    if locked is not sentinel:
+        model_settings["background_temperature_locked"] = locked
     profiles = model_settings.get("additional_providers")
     if provider_id and type(profiles) is list:
         model_settings["additional_providers"] = [
@@ -632,6 +698,10 @@ class ModelWebAPI:
             (PREFIX + "/image/output/save", self.image_output_save, ["POST"], "Save the executing V2 image backend configuration"),
             (PREFIX + "/image/output/test", self.image_output_test, ["POST"], "Test one saved image API endpoint"),
             (PREFIX + "/image/output/reconnect", self.image_output_reconnect, ["POST"], "Reload the active V2 session's native providers"),
+            (PREFIX + "/image/local/probe", self.image_local_probe, ["POST"], "Probe local ComfyUI or SD WebUI capabilities and diagnostics"),
+            (PREFIX + "/image/local/free-vram", self.image_local_free_vram, ["POST"], "Release VRAM on a local ComfyUI or SD WebUI backend"),
+            (PREFIX + "/image/comfyui/import-workflow", self.image_comfyui_import_workflow, ["POST"], "Parse raw ComfyUI API JSON and infer node mapping"),
+            (PREFIX + "/image/comfyui/templates", self.image_comfyui_templates, ["GET"], "Read built-in ComfyUI templates and local model family presets"),
             (PREFIX + "/image/observability", self.image_observability, ["GET"], "Read image invocation outcomes and Content dashboard counts"),
             (PREFIX + "/image/review/providers", self.image_review_providers, ["GET"], "List loaded image-capable V2 providers"),
             *self._quota_api.routes(PREFIX),
@@ -764,6 +834,204 @@ class ModelWebAPI:
         except Exception:
             return {}
 
+    OVERVIEW_MODEL_TASK_KINDS = (
+        "conversation.reply",
+        "vision.review",
+        "screen.interpretation",
+        "conversation.image_narration",
+        "image.generate",
+    )
+
+    def read_overview_projection(self, session, operator, *, layer="role", bypass_cache=False):
+        """Read compact model route + embedded voice/image projections for Perception overview."""
+        manager = ModelManagement(session.application, session.profile.target)
+        target_key = getattr(getattr(session, "profile", None), "target", None) and getattr(session.profile.target, "key", "")
+        runtime = getattr(session.application, "runtime", None)
+        op_scope = operator_cache_scope(operator)
+        policy_epoch = effective_auth_policy_epoch(runtime, self.controller)
+        cache_key = (target_key, layer, "overview", policy_epoch, op_scope) if op_scope is not None else None
+        if not bypass_cache and cache_key is not None:
+            hit, cached = cache_get(self.controller, "model", cache_key)
+            if hit:
+                auth_outcome = manager.authorize(operator)
+                if not auth_outcome.is_success:
+                    return auth_outcome
+                return Outcome.success(cached)
+        res = None
+        voice_proj = None
+        image_proj = None
+        snap_ctx = runtime.read_snapshot() if callable(getattr(runtime, "read_snapshot", None)) else None
+        if snap_ctx is not None:
+            with snap_ctx:
+                res = manager.overview_status(operator, layer=layer, task_kinds=self.OVERVIEW_MODEL_TASK_KINDS)
+                if not res.is_success:
+                    return res
+                try:
+                    voice_proj = self._voice_projection(session, operator)
+                except Exception:
+                    voice_proj = None
+        else:
+            res = manager.overview_status(operator, layer=layer, task_kinds=self.OVERVIEW_MODEL_TASK_KINDS)
+            if not res.is_success:
+                return res
+            try:
+                voice_proj = self._voice_projection(session, operator)
+            except Exception:
+                voice_proj = None
+        try:
+            image_proj = self._image_projection()
+        except Exception:
+            image_proj = None
+        payload = dict(res.unwrap())
+        payload["host_route"] = self._host_route(session)
+        if isinstance(voice_proj, dict):
+            payload["voice_projection"] = voice_proj
+        if isinstance(image_proj, dict):
+            payload["image_projection"] = image_proj
+        if cache_key is not None and effective_auth_policy_epoch(runtime, self.controller) == policy_epoch:
+            cache_set(self.controller, "model", cache_key, payload)
+        return Outcome.success(payload)
+
+    def read_status_projection(self, session, operator, *, layer="role", bypass_cache=False):
+        """Read model task status + embedded voice/image projections with short-TTL caching."""
+        manager = ModelManagement(session.application, session.profile.target)
+        target_key = getattr(getattr(session, "profile", None), "target", None) and getattr(session.profile.target, "key", "")
+        runtime = getattr(session.application, "runtime", None)
+        op_scope = operator_cache_scope(operator)
+        policy_epoch = effective_auth_policy_epoch(runtime, self.controller)
+        cache_key = (target_key, layer, policy_epoch, op_scope) if op_scope is not None else None
+        if not bypass_cache and cache_key is not None:
+            hit, cached = cache_get(self.controller, "model", cache_key)
+            if hit:
+                auth_outcome = manager.authorize(operator)
+                if not auth_outcome.is_success:
+                    return auth_outcome
+                return Outcome.success(cached)
+        res = None
+        voice_proj = None
+        image_proj = None
+        snap_ctx = runtime.read_snapshot() if callable(getattr(runtime, "read_snapshot", None)) else None
+        if snap_ctx is not None:
+            with snap_ctx:
+                res = manager.status(operator, layer=layer)
+                if not res.is_success:
+                    return res
+                try:
+                    voice_proj = self._voice_projection(session, operator)
+                except Exception:
+                    voice_proj = None
+        else:
+            res = manager.status(operator, layer=layer)
+            if not res.is_success:
+                return res
+            try:
+                voice_proj = self._voice_projection(session, operator)
+            except Exception:
+                voice_proj = None
+        try:
+            image_proj = self._image_projection()
+        except Exception:
+            image_proj = None
+        payload = dict(res.unwrap())
+        payload["host_route"] = self._host_route(session)
+        payload["global_defaults"] = read_global_model_defaults(self.controller)
+        payload["tab_badges"] = self._tab_badges(session, operator)
+        if isinstance(voice_proj, dict):
+            payload["voice_projection"] = voice_proj
+        if isinstance(image_proj, dict):
+            payload["image_projection"] = image_proj
+        projected = project_core_reply_configuration(payload)
+        if cache_key is not None and effective_auth_policy_epoch(runtime, self.controller) == policy_epoch:
+            cache_set(self.controller, "model", cache_key, projected)
+        return Outcome.success(projected)
+
+    async def read_balance_swr(self, session, *, force_refresh=False, allow_network=True):
+        """Read configured service balance using cache-first SWR (zero network when allow_network=False)."""
+        runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(self.controller, "runtime", None)
+        runtime_root = getattr(runtime, "data_root", None)
+        try:
+            port = configured_balance_port(
+                self.controller.config,
+                context=getattr(self.controller, "context", None),
+                runtime_root=runtime_root,
+                controller=self.controller,
+            )
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
+            return {
+                "configured": True, "available": False, "provider": "unknown",
+                "provider_label": "余额查询", "currency_label": "额度",
+                "observed_at": None, "amount": None, "state": "configuration_invalid",
+            }
+        if port is None:
+            return {
+                "configured": False, "available": False, "provider": "newapi",
+                "provider_label": "NewAPI", "currency_label": "额度",
+                "observed_at": None, "amount": None, "state": "not_configured",
+            }
+        read_cached = getattr(port, "read_cached", None)
+        schedule_bg = getattr(port, "schedule_background_refresh", None)
+        bg_scheduled = False
+        if callable(read_cached) and not force_refresh:
+            try:
+                observation, _ = await asyncio.to_thread(read_cached, schedule_refresh=False, session=session)
+            except Exception as error:
+                if callable(schedule_bg):
+                    try:
+                        bg_scheduled = bool(schedule_bg(session=session))
+                    except Exception:
+                        bg_scheduled = False
+                from .service_balance import balance_failure_data
+                meta_fn = getattr(port, "balance_metadata", None)
+                extra_meta = (await asyncio.to_thread(meta_fn, None)) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                return {"configured": True, "available": False, "provider": port.provider,
+                        "provider_label": port.provider_label, "currency_label": port.currency_label,
+                        "observed_at": None, "amount": None,
+                        "background_refresh_scheduled": bg_scheduled,
+                        **extra_meta, **balance_failure_data(error)}
+            if callable(schedule_bg):
+                try:
+                    bg_scheduled = bool(schedule_bg(session=session))
+                except Exception:
+                    bg_scheduled = False
+            from .service_balance import balance_observation_data, legacy_balance_currency_context
+            meta_fn = getattr(port, "balance_metadata", None)
+            extra_meta = (await asyncio.to_thread(meta_fn, observation)) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+            if "currency_context" not in extra_meta:
+                legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                if legacy_ctx is not None:
+                    extra_meta = {**extra_meta, "currency_context": legacy_ctx}
+            return {"configured": True, "available": True, "provider": port.provider,
+                    "provider_label": port.provider_label, "state": "available",
+                    "background_refresh_scheduled": bg_scheduled,
+                    **extra_meta, **balance_observation_data(port, observation)}
+        if not allow_network:
+            return {
+                "configured": True, "available": False, "provider": getattr(port, "provider", "newapi"),
+                "provider_label": getattr(port, "provider_label", "NewAPI"),
+                "currency_label": getattr(port, "currency_label", "额度"),
+                "observed_at": None, "amount": None, "state": "unavailable", "deferred": True,
+            }
+        async with self._balance_lock:
+            try:
+                observation = await asyncio.wait_for(port.fetch(), timeout=12)
+            except Exception as error:
+                from .service_balance import balance_failure_data
+                meta_fn = getattr(port, "balance_metadata", None)
+                extra_meta = meta_fn(None) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                return {"configured": True, "available": False, "provider": port.provider,
+                        "provider_label": port.provider_label, "currency_label": port.currency_label,
+                        "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
+            from .service_balance import balance_observation_data, legacy_balance_currency_context
+            meta_fn = getattr(port, "balance_metadata", None)
+            extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+            if "currency_context" not in extra_meta:
+                legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                if legacy_ctx is not None:
+                    extra_meta = {**extra_meta, "currency_context": legacy_ctx}
+            return {"configured": True, "available": True, "provider": port.provider,
+                    "provider_label": port.provider_label, "state": "available",
+                    **extra_meta, **balance_observation_data(port, observation)}
+
     async def _run(self, action):
         try:
             data = None
@@ -789,9 +1057,15 @@ class ModelWebAPI:
                 if session is None or runtime is None:
                     raise TaskError("staging_not_initialized", "load the V2 profile first")
             if action == "status":
-                _session, operator, manager, _status = await asyncio.to_thread(
-                    self._authorized, layer=layer, authorize=False, session=session, runtime=runtime)
-                result = await asyncio.to_thread(manager.status, operator, layer=layer)
+                def _run_status_core():
+                    sess, op, mgr, st = self._authorized(
+                        layer=layer, authorize=False, session=session, runtime=runtime)
+                    res = self.read_status_projection(sess, op, layer=layer)
+                    return sess, op, mgr, st, res
+
+                _session, operator, manager, _status, result = (
+                    await asyncio.to_thread(_run_status_core)
+                )
             elif action == "maintenance":
                 def _run_maintenance_core():
                     sess, op, mgr, st = self._authorized(
@@ -807,13 +1081,8 @@ class ModelWebAPI:
                 _session, operator, manager, _status = await asyncio.to_thread(
                     self._authorized, layer=layer, authorize=False, session=session, runtime=runtime)
                 result = await asyncio.to_thread(manager.configure, operator, {**data, "layer": layer})
-            if action in {"status", "configure"} and result.is_success:
-                if action == "status":
-                    payload = dict(result.unwrap())
-                    payload["host_route"] = self._host_route(_session)
-                    payload["global_defaults"] = read_global_model_defaults(self.controller)
-                    payload["tab_badges"] = await asyncio.to_thread(self._tab_badges, _session, operator)
-                    result = Outcome.success(payload)
+            if action == "configure" and result.is_success:
+                invalidate_perception_cache(self.controller, "model")
                 result = Outcome.success(project_core_reply_configuration(result.unwrap()))
             if action == "maintenance" and result.is_success:
                 payload = dict(result.unwrap())
@@ -1049,6 +1318,7 @@ class ModelWebAPI:
                     session=session,
                     now=observed_at,
                 )
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1075,50 +1345,13 @@ class ModelWebAPI:
 
     async def balance(self):
         try:
-            session, _op, _mgr, _status = await self._run_authorized_read()
-            runtime = getattr(getattr(session, "application", None), "runtime", None) or getattr(self.controller, "runtime", None)
-            runtime_root = getattr(runtime, "data_root", None)
-            async with self._balance_lock:
-                try:
-                    port = configured_balance_port(
-                        self.controller.config,
-                        context=getattr(self.controller, "context", None),
-                        runtime_root=runtime_root,
-                        controller=self.controller,
-                    )
-                except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
-                    return self._response(Outcome.success({
-                        "configured": True, "available": False, "provider": "unknown",
-                        "provider_label": "余额查询", "currency_label": "额度",
-                        "observed_at": None, "amount": None, "state": "configuration_invalid",
-                    }))
-                if port is None:
-                    return self._response(Outcome.success({
-                        "configured": False, "available": False, "provider": "newapi",
-                        "provider_label": "NewAPI", "currency_label": "额度",
-                        "observed_at": None, "amount": None, "state": "not_configured",
-                    }))
-                try:
-                    observation = await asyncio.wait_for(port.fetch(), timeout=12)
-                except Exception as error:
-                    from .service_balance import balance_failure_data
-                    meta_fn = getattr(port, "balance_metadata", None)
-                    extra_meta = meta_fn(None) if callable(meta_fn) else {"source_kind": "legacy_balance"}
-                    data = {"configured": True, "available": False, "provider": port.provider,
-                            "provider_label": port.provider_label, "currency_label": port.currency_label,
-                            "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
-                else:
-                    from .service_balance import balance_observation_data, legacy_balance_currency_context
-                    meta_fn = getattr(port, "balance_metadata", None)
-                    extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
-                    if "currency_context" not in extra_meta:
-                        legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
-                        if legacy_ctx is not None:
-                            extra_meta = {**extra_meta, "currency_context": legacy_ctx}
-                    data = {"configured": True, "available": True, "provider": port.provider,
-                            "provider_label": port.provider_label, "state": "available",
-                            **extra_meta, **balance_observation_data(port, observation)}
-                return self._response(Outcome.success(data))
+            try:
+                force_refresh = request.query.get("refresh") in ("1", "true")
+            except RuntimeError:
+                force_refresh = False
+            session, _op, _mgr, _status = await self._run_authorized_read(allow_query_keys=("refresh",))
+            data = await self.read_balance_swr(session, force_refresh=force_refresh, allow_network=True)
+            return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -1152,12 +1385,14 @@ class ModelWebAPI:
     async def save_defaults(self):
         try:
             data = _document_optional(await request.body(), {"provider_id"},
-                optional=("fallback_provider_id", "fallback_provider_ids"), limit=32768)
+                optional=("fallback_provider_id", "fallback_provider_ids",
+                          "conversation_temperature", "background_temperature_locked"), limit=32768)
             async with self.controller._control_lock:
                 _session, _operator, _manager, status = self._authorized(include_status=True)
                 allowed_ids = {item["id"] for item in status.get("providers", [])
                                if "text" in (item.get("capabilities") or ())}
             saved = await save_global_model_defaults(self.controller, data, allowed_provider_ids=allowed_ids)
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(saved))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1254,6 +1489,7 @@ class ModelWebAPI:
                 self._authorized()
                 self._search_settings_store().update(data["revision"], data["changes"])
                 status = self._search_status()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(status))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1844,6 +2080,7 @@ class ModelWebAPI:
                 return payload
 
             payload = await self._run_authorized_read(_save)
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1966,7 +2203,7 @@ class ModelWebAPI:
 
     def _voice_projection(self, session, operator):
         status = require(ReplyManagement(session.application, session.profile.target,
-            layer=ConfigLayer.ROLE).status(operator))
+            layer=ConfigLayer.ROLE).status(operator, settings_only=True))
         settings = status["settings"]
         effective_settings = settings
         active_channel = ""
@@ -1976,7 +2213,7 @@ class ModelWebAPI:
             active_channel = scope_kind.value
             try:
                 window_status = require(ReplyManagement(
-                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator))
+                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator, settings_only=True))
                 if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
                     effective_settings = window_status["settings"]
             except Exception:
@@ -2064,6 +2301,7 @@ class ModelWebAPI:
                 session, operator, _manager, _status = self._authorized()
                 saved = require(ReplyManagement(session.application, session.profile.target,
                     layer=ConfigLayer.ROLE).configure(operator, data))
+                invalidate_perception_cache(self.controller, "model")
                 return self._response(Outcome.success({**self._voice_projection(session, operator),
                     "replayed": saved["replayed"]}))
             finally:
@@ -2322,6 +2560,7 @@ class ModelWebAPI:
                 write_image_settings(Path(self.controller.data_root) / IMAGE_SETTINGS, enabled)
                 if registry is not None:
                     registry.set_image_enabled(enabled)
+                invalidate_perception_cache(self.controller, "model")
                 return self._response(Outcome.success(self._image_projection()))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2624,6 +2863,7 @@ class ModelWebAPI:
                     raise TaskError("tts_provider_unsupported", "dynamic provider creation is unavailable")
                 await creator(config)
                 payload = self._tts_provider_payload()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2653,6 +2893,7 @@ class ModelWebAPI:
                         raise TaskError("tts_provider_unsupported", "dynamic provider updates are unavailable")
                     await updater(provider_id, normalized)
                 payload = self._tts_provider_payload()
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2693,6 +2934,7 @@ class ModelWebAPI:
                 await creator(config)
                 payload = {**self._tts_provider_payload(), "created_id": candidate,
                            "provider_id": candidate, "source_provider_id": provider_id, "language": language}
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(payload))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -2983,6 +3225,7 @@ class ModelWebAPI:
                 )
                 data["status"] = status
                 data["message"] = message
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3039,6 +3282,7 @@ class ModelWebAPI:
             if (type(data["revision"]) is not str or len(data["revision"]) != 64
                     or type(data["changes"]) is not dict or not data["changes"]):
                 raise ValueError("invalid image backend changes")
+            should_auto_reconnect = False
             async with self.controller._control_lock:
                 self._authorized()
                 api = self._image_extension_api()
@@ -3047,7 +3291,14 @@ class ModelWebAPI:
                     raise TaskError("model_image_output_unavailable", "update the image extension")
                 try:
                     result = writer(data["revision"], data["changes"])
-                    result["host_registered"] = self._image_host_registered()
+                    host_registered = bool(self._image_host_registered())
+                    result["host_registered"] = host_registered
+                    result["auto_reconnected"] = False
+                    should_auto_reconnect = (
+                        bool(result.get("settings", {}).get("enabled"))
+                        and not host_registered
+                        and callable(getattr(self.controller, "reconnect_native", None))
+                    )
                 except Exception as error:
                     code = getattr(error, "code", "")
                     if code == "comfyui_idle_unload_invalid":
@@ -3070,6 +3321,24 @@ class ModelWebAPI:
                     suffix = "conflict" if code == "configuration_conflict" else (
                         "busy" if code == "configuration_busy" else "invalid" if code == "invalid_configuration" else "failed")
                     raise TaskError("model_image_output_" + suffix, "image backend settings were not saved") from error
+            if should_auto_reconnect:
+                try:
+                    reconnect_outcome = await self.controller.reconnect_native()
+                    reconnected = bool(
+                        reconnect_outcome.is_success
+                        and isinstance(reconnect_outcome.unwrap(), dict)
+                        and reconnect_outcome.unwrap().get("reconnected")
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 保存生图配置后自动重连执行器失败 error_type=%s",
+                        type(exc).__name__,
+                    )
+                    reconnected = False
+                async with self.controller._control_lock:
+                    result["host_registered"] = bool(self._image_host_registered())
+                    result["auto_reconnected"] = reconnected
+            invalidate_perception_cache(self.controller, "model")
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -3101,3 +3370,127 @@ class ModelWebAPI:
             return self._response(Outcome.failed("model_request_invalid", "invalid endpoint test request"))
         except Exception:
             return self._response(Outcome.failed("model_image_output_failed", "the endpoint test did not complete"))
+
+    async def image_local_probe(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"backend"},
+                ("base_url", "api_key", "workflows"),
+                limit=524288,
+            )
+            backend = data.get("backend")
+            if backend not in {"comfyui", "sd_webui"}:
+                raise ValueError("invalid local backend")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            if "workflows" in data:
+                if type(data["workflows"]) is not dict:
+                    raise ValueError("invalid workflows override")
+                overrides["workflows"] = data["workflows"]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                prober = getattr(api, "probe_local_backend", None)
+                if not callable(prober):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await prober(backend, overrides or None)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid local image probe request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_local_probe_failed", "local image probe did not complete"))
+
+    async def image_comfyui_import_workflow(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"workflow"},
+                ("operation", "probe_nodes", "base_url", "api_key"),
+                limit=1048576,
+            )
+            operation = data.get("operation", "generate")
+            if operation not in {"generate", "edit", "mask_edit"}:
+                raise ValueError("invalid operation")
+            probe_nodes = data.get("probe_nodes", False)
+            if type(probe_nodes) is not bool:
+                raise ValueError("invalid probe_nodes flag")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                importer = getattr(api, "import_comfyui_workflow", None)
+                if not callable(importer):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await importer(
+                data["workflow"],
+                operation=operation,
+                probe_nodes=probe_nodes,
+                overrides=overrides or None,
+            )
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid ComfyUI workflow import request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_workflow_import_failed", "ComfyUI workflow import failed"))
+
+    async def image_comfyui_templates(self):
+        try:
+            def load_templates(*_args):
+                api = self._image_extension_api()
+                reader = getattr(api, "local_templates_and_presets", None)
+                if not callable(reader):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+                return reader()
+
+            result = await self._run_authorized_read(load_templates)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except Exception:
+            return self._response(Outcome.failed("model_image_templates_unavailable", "local image templates are unavailable"))
+
+    async def image_local_free_vram(self):
+        try:
+            data = _document_optional(
+                await request.body(),
+                {"backend"},
+                ("base_url", "api_key"),
+                limit=8192,
+            )
+            backend = data.get("backend")
+            if backend not in {"comfyui", "sd_webui"}:
+                raise ValueError("invalid local backend")
+            overrides = {}
+            for key in ("base_url", "api_key"):
+                if key in data:
+                    if type(data[key]) is not str or len(data[key]) > 2048:
+                        raise ValueError("invalid connection override")
+                    overrides[key] = data[key]
+            async with self.controller._control_lock:
+                self._authorized()
+                api = self._image_extension_api()
+                releaser = getattr(api, "free_local_vram", None)
+                if not callable(releaser):
+                    raise TaskError("model_image_output_unavailable", "update the image extension")
+            result = await releaser(backend, overrides or None)
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return self._response(Outcome.failed("model_request_invalid", "invalid VRAM release request"))
+        except Exception:
+            return self._response(Outcome.failed("model_image_free_vram_failed", "VRAM release request failed"))

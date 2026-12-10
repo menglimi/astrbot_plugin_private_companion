@@ -35,6 +35,7 @@ from companion_v2.conversation.foreground import (
 )
 from companion_v2.execution.models import TaskError, encode_prompt
 from companion_v2.model_gateway.models import ModelEnvelope
+from companion_v2.role_work.soul_compiled_card import SoulCompiledCard, coerce_soul_compiled_card
 
 try:
     from companion_v2.model_gateway.image_prompt_profile import KIND as PROMPT_AUTHORING_KIND
@@ -146,324 +147,28 @@ _CHARACTER_HINT_RE = re.compile(
 _MALE_GENDER_RE = re.compile(r"\b(?:1boy|male|man|boy)\b|男性|少年|男生|青年男子|男主", re.IGNORECASE)
 _FEMALE_GENDER_RE = re.compile(r"\b(?:1girl|female|woman|girl)\b|女性|少女|女生|女孩|女主", re.IGNORECASE)
 
-# Deterministic Chinese -> English Danbooru visual lexicons for zero-token fallback.
-_APPEARANCE_LEXICON: tuple[tuple[str, str], ...] = (
-    # Hair length & style (more specific first)
-    ("齐肩", "shoulder-length hair"),
-    ("齐腰", "waist-length hair"),
-    ("及腰", "waist-length hair"),
-    ("超长发", "very long hair"),
-    ("长直发", "long straight hair"),
-    ("长卷发", "long wavy hair"),
-    ("大波浪", "wavy hair"),
-    ("低双马尾", "low twintails"),
-    ("双马尾", "twintails"),
-    ("高马尾", "high ponytail"),
-    ("侧马尾", "side ponytail"),
-    ("马尾", "ponytail"),
-    ("双丸子头", "double bun"),
-    ("丸子头", "hair bun"),
-    ("双麻花辫", "twin braids"),
-    ("麻花辫", "braid"),
-    ("公主切", "hime cut"),
-    ("波波头", "bob cut"),
-    ("狼尾", "wolf cut"),
-    ("短发", "short hair"),
-    ("中长发", "medium hair"),
-    ("长发", "long hair"),
-    ("卷发", "wavy hair"),
-    ("直发", "straight hair"),
-    ("呆毛", "ahoge"),
-    ("齐刘海", "blunt bangs"),
-    ("空气刘海", "wispy bangs"),
-    ("斜刘海", "swept bangs"),
-    ("刘海", "bangs"),
-    # Hair colors
-    ("乌黑", "black hair"),
-    ("黑发", "black hair"),
-    ("黑色头发", "black hair"),
-    ("银白发", "silver hair"),
-    ("银发", "silver hair"),
-    ("白发", "white hair"),
-    ("金发", "blonde hair"),
-    ("浅金发", "light blonde hair"),
-    ("棕发", "brown hair"),
-    ("茶色头发", "light brown hair"),
-    ("栗色头发", "chestnut hair"),
-    ("红发", "red hair"),
-    ("酒红发", "burgundy hair"),
-    ("粉发", "pink hair"),
-    ("蓝发", "blue hair"),
-    ("紫发", "purple hair"),
-    ("绿发", "green hair"),
-    ("灰发", "grey hair"),
-    # Eye colors
-    ("异瞳", "heterochromia"),
-    ("黑瞳", "black eyes"),
-    ("黑眼", "black eyes"),
-    ("棕瞳", "brown eyes"),
-    ("茶瞳", "light brown eyes"),
-    ("琥珀瞳", "amber eyes"),
-    ("琥珀眼", "amber eyes"),
-    ("金瞳", "golden eyes"),
-    ("蓝瞳", "blue eyes"),
-    ("碧眼", "blue eyes"),
-    ("天蓝瞳", "light blue eyes"),
-    ("红瞳", "red eyes"),
-    ("赤瞳", "crimson eyes"),
-    ("绿瞳", "green eyes"),
-    ("翠瞳", "emerald eyes"),
-    ("紫瞳", "purple eyes"),
-    ("粉瞳", "pink eyes"),
-    ("灰瞳", "grey eyes"),
-    ("银瞳", "silver eyes"),
-    # Distinct facial & species traits
-    ("泪痣", "mole under eye"),
-    ("雀斑", "freckles"),
-    ("虎牙", "fang"),
-    ("猫耳", "cat ears"),
-    ("猫尾", "cat tail"),
-    ("狐耳", "fox ears"),
-    ("狐尾", "fox tail"),
-    ("兔耳", "rabbit ears"),
-    ("狼耳", "wolf ears"),
-    ("犬耳", "dog ears"),
-    ("精灵耳", "pointy ears"),
-    ("尖耳", "pointy ears"),
-    ("龙角", "dragon horns"),
-    ("恶魔角", "demon horns"),
-    ("光环", "halo"),
-    ("眼镜", "glasses"),
-    ("圆框眼镜", "round eyewear"),
-    ("金丝眼镜", "thin-rimmed glasses"),
-    ("发卡", "hairclip"),
-    ("发夹", "hairpin"),
-    ("蝴蝶结", "hair ribbon"),
-    ("发带", "hairband"),
-    ("耳环", "earrings"),
-    ("白皙", "fair skin"),
-    ("娇小", "petite"),
-    ("高挑", "tall slender"),
-)
-
-_GARMENT_LEXICON: tuple[tuple[str, str], ...] = (
-    # Colors / tones
-    ("米白", "cream white"),
-    ("奶白", "ivory white"),
-    ("纯白", "white"),
-    ("白色", "white"),
-    ("深蓝", "navy blue"),
-    ("藏青", "navy blue"),
-    ("浅蓝", "light blue"),
-    ("天蓝", "sky blue"),
-    ("蓝色", "blue"),
-    ("浅绿", "pastel green"),
-    ("薄荷绿", "mint green"),
-    ("墨绿", "dark green"),
-    ("橄榄绿", "olive green"),
-    ("浅粉", "pastel pink"),
-    ("樱花粉", "soft pink"),
-    ("粉色", "pink"),
-    ("酒红", "burgundy"),
-    ("砖红", "rust red"),
-    ("红色", "red"),
-    ("浅黄", "pastel yellow"),
-    ("鹅黄", "butter yellow"),
-    ("卡其", "khaki"),
-    ("驼色", "camel beige"),
-    ("燕麦色", "oatmeal beige"),
-    ("米色", "beige"),
-    ("棕色", "brown"),
-    ("焦糖色", "caramel brown"),
-    ("浅灰", "light grey"),
-    ("深灰", "charcoal grey"),
-    ("灰色", "grey"),
-    ("黑色", "black"),
-    ("淡紫", "lavender"),
-    ("紫色", "purple"),
-    # Garments & layers
-    ("针织开衫", "knit cardigan"),
-    ("开衫", "cardigan"),
-    ("针织衫", "knit sweater"),
-    ("高领毛衣", "turtleneck sweater"),
-    ("毛衣", "sweater"),
-    ("风衣", "trench coat"),
-    ("大衣", "long coat"),
-    ("羽绒服", "puffer jacket"),
-    ("棉服", "quilted winter jacket"),
-    ("牛仔外套", "denim jacket"),
-    ("皮夹克", "leather jacket"),
-    ("夹克", "jacket"),
-    ("西装外套", "blazer"),
-    ("小西装", "tailored blazer"),
-    ("外套", "casual jacket"),
-    ("连帽卫衣", "hoodie"),
-    ("卫衣", "sweatshirt"),
-    ("白衬衫", "white collared shirt"),
-    ("衬衫", "collared shirt"),
-    ("衬衣", "blouse"),
-    ("雪纺衫", "chiffon blouse"),
-    ("打底衫", "fitted long-sleeve top"),
-    ("短袖", "short-sleeve top"),
-    ("T恤", "t-shirt"),
-    ("t恤", "t-shirt"),
-    ("吊带裙", "sundress"),
-    ("碎花裙", "floral dress"),
-    ("连衣裙", "dress"),
-    ("百褶裙", "pleated skirt"),
-    ("格纹裙", "plaid skirt"),
-    ("半身长裙", "long skirt"),
-    ("长裙", "long skirt"),
-    ("短裙", "mini skirt"),
-    ("半身裙", "skirt"),
-    ("阔腿裤", "wide-leg pants"),
-    ("牛仔裤", "jeans"),
-    ("休闲裤", "casual pants"),
-    ("西装裤", "tailored trousers"),
-    ("长裤", "long pants"),
-    ("短裤", "shorts"),
-    ("背带裤", "overalls"),
-    ("家居服", "cozy loungewear"),
-    ("睡衣", "pajamas"),
-    ("运动服", "sportswear"),
-    ("制服", "uniform"),
-    ("水手服", "sailor uniform"),
-    ("汉服", "hanfu"),
-    ("旗袍", "cheongsam"),
-    ("和服", "kimono"),
-    ("洛丽塔", "lolita fashion"),
-    # Footwear & accessories
-    ("短靴", "ankle boots"),
-    ("长靴", "knee boots"),
-    ("靴子", "boots"),
-    ("乐福鞋", "loafers"),
-    ("帆布鞋", "canvas sneakers"),
-    ("运动鞋", "sneakers"),
-    ("小皮鞋", "mary janes"),
-    ("单鞋", "flat shoes"),
-    ("凉鞋", "sandals"),
-    ("围巾", "scarf"),
-    ("贝雷帽", "beret"),
-    ("渔夫帽", "bucket hat"),
-    ("鸭舌帽", "baseball cap"),
-    ("帽子", "hat"),
-    ("帆布包", "tote bag"),
-    ("斜挎包", "crossbody bag"),
-    ("单肩包", "shoulder bag"),
-    ("手提包", "handbag"),
-    ("双肩包", "backpack"),
-    ("雨伞", "umbrella"),
-    ("透明伞", "clear umbrella"),
-    ("项链", "delicate necklace"),
-    ("丝袜", "tights"),
-    ("长袜", "knee-high socks"),
-    # Fit / style descriptors
-    ("宽松", "relaxed fit"),
-    ("修身", "fitted silhouette"),
-    ("叠穿", "layered outfit"),
-    ("轻便", "lightweight casual"),
-    ("休闲", "casual outfit"),
-    ("便装", "everyday casual outfit"),
-    ("通勤", "smart casual"),
-    ("学院风", "preppy style"),
-    ("复古", "vintage style"),
-    ("日系", "japanese casual fashion"),
-    ("极简", "minimalist fashion"),
-    ("森系", "mori girl style"),
-    ("温柔", "soft feminine style"),
-)
-
-_SCENE_LEXICON: tuple[tuple[str, str], ...] = (
-    # Time of day & lighting
-    ("清晨", "early morning, soft dawn light"),
-    ("早上", "morning sunlight"),
-    ("早晨", "morning sunlight"),
-    ("上午", "bright morning daylight"),
-    ("中午", "midday natural light"),
-    ("午后", "warm afternoon sunlight"),
-    ("下午", "afternoon natural light"),
-    ("傍晚", "evening, golden hour"),
-    ("黄昏", "sunset, warm golden light"),
-    ("日落", "sunset glow"),
-    ("夜里", "night, warm ambient light"),
-    ("夜晚", "nighttime, cozy ambient light"),
-    ("深夜", "late night, soft warm lamp light"),
-    ("晚上", "evening, warm indoor lighting"),
-    ("路灯", "warm streetlamp light"),
-    ("阳光", "warm sunlight"),
-    ("自然光", "soft natural light"),
-    # Weather / surface cues
-    ("雨停", "after rain, wet stone pavement, reflections"),
-    ("雨后", "after rain, damp street reflections"),
-    ("小雨", "light rain, overcast soft light"),
-    ("下雨", "rainy weather, soft diffused light"),
-    ("大雪", "snowfall, cool winter light"),
-    ("下雪", "snowy scene, soft winter light"),
-    ("起风", "gentle breeze"),
-    ("晴朗", "clear sky, natural daylight"),
-    # Locations & occasions
-    ("展馆", "modern exhibition hall, contemporary architecture"),
-    ("美术馆", "art gallery interior, soft architectural lighting"),
-    ("博物馆", "museum hall, natural skylight"),
-    ("广场", "open city plaza, outdoor walkway"),
-    ("老街", "quiet old town street"),
-    ("街角", "cozy street corner"),
-    ("街道", "city street"),
-    ("河边", "peaceful riverside walkway"),
-    ("江边", "waterfront promenade"),
-    ("海边", "seaside boardwalk"),
-    ("公园", "green park pathway, dappled tree shade"),
-    ("校园", "university campus walkway"),
-    ("图书馆", "quiet sunlit library"),
-    ("书店", "cozy bookstore interior"),
-    ("咖啡厅", "cozy cafe interior, window light"),
-    ("咖啡馆", "cozy cafe interior, window light"),
-    ("咖啡店", "cozy cafe interior, window light"),
-    ("奶茶店", "bright tea shop"),
-    ("餐厅", "warm casual restaurant"),
-    ("花店", "flower shop, fresh blooms"),
-    ("商场", "bright modern shopping gallery"),
-    ("车站", "train station platform"),
-    ("地铁", "modern subway station"),
-    ("办公室", "clean modern studio office"),
-    ("窗边", "by the window, soft window light"),
-    ("阳台", "sunlit balcony"),
-    ("卧室", "cozy bedroom interior"),
-    ("客厅", "warm living room interior"),
-    ("小房间", "cozy small room interior"),
-    ("房间", "cozy room interior"),
-    ("厨房", "warm home kitchen interior"),
-    ("书桌", "wooden desk"),
-    ("木桌", "wooden table"),
-    ("桌上", "on wooden desk"),
-    ("桌子", "wooden desk"),
-    ("画板", "drawing board, sketchbook"),
-    ("画架", "wooden easel"),
-    ("铅笔", "pencils"),
-    ("台灯", "warm desk lamp"),
-    ("暖光", "warm ambient glow"),
-    ("窗外", "night view outside window"),
-    ("窗户", "window"),
-    ("笔记本", "open notebook"),
-    ("书架", "wooden bookshelf"),
-    ("居家", "cozy indoor room"),
-    # Still-life objects & actions
-    ("热茶", "cup of hot tea, gentle steam"),
-    ("热牛奶", "mug of warm milk"),
-    ("咖啡", "cup of coffee"),
-    ("摊开的书", "open book"),
-    ("打开的书", "open book"),
-    ("看书", "reading a book"),
-    ("读书", "reading a book"),
-    ("买花", "holding a small bouquet of fresh flowers"),
-    ("鲜花", "fresh flowers"),
-    ("散步", "casual stroll outdoors"),
-    ("自拍", "candid selfie"),
-    ("插画", "soft illustration style"),
-    ("静物", "still life"),
-    ("风景", "scenery, atmospheric landscape"),
-    ("石板路", "wet stone pavement"),
-)
+# Structured English-only scene/room fallback tags (sourced from schedule
+# room_category / outing_kind enums instead of Chinese translation lexicons).
+_ROOM_CATEGORY_SCENE_TAGS: dict[str, str] = {
+    "bedroom": "cozy bedroom interior",
+    "study": "quiet study room, wooden desk",
+    "living": "warm living room interior",
+    "kitchen": "warm home kitchen interior",
+    "balcony": "sunlit balcony, soft window light",
+    "studio": "creative studio interior",
+    "music": "music room, piano, warm lighting",
+    "cafe": "cozy cafe interior, window light",
+    "outdoor": "peaceful outdoor walkway, natural daylight",
+    "transit": "commute scene, city transit",
+}
+_OUTING_KIND_SCENE_TAGS: dict[str, str] = {
+    "stay_in": "cozy indoor room",
+    "walk": "casual stroll outdoors, dappled light",
+    "cafe": "cozy cafe interior, cup of coffee",
+    "dining": "warm casual restaurant",
+    "travel": "scenic travel background",
+    "social": "bright city street",
+}
 
 
 @dataclass(frozen=True)
@@ -552,66 +257,70 @@ def _split_tag_candidates(text: str) -> list[str]:
     return [part.strip() for part in parts if part and part.strip()]
 
 
-def _translate_lexicon(text: str, lexicon: tuple[tuple[str, str], ...], *, limit: int = 16) -> list[str]:
-    if not isinstance(text, str) or not text:
-        return []
-    matched: list[str] = []
-    seen_spans: list[tuple[int, int]] = []
-    for needle, replacement in lexicon:
-        start = text.find(needle)
-        if start < 0:
+def _structured_scene_tags_from_agenda(agenda: list | tuple) -> list[str]:
+    tags: list[str] = []
+    for item in agenda[:6]:
+        if not isinstance(item, Mapping):
             continue
-        end = start + len(needle)
-        # Prefer longer specific Chinese compounds (e.g. "齐肩黑发" -> "shoulder-length hair" + "black hair",
-        # while avoiding matching "短裙" inside a longer already-consumed compound when exact overlap occurs).
-        if any(s <= start and end <= e for s, e in seen_spans):
-            continue
-        seen_spans.append((start, end))
-        for tag in replacement.split(","):
-            cleaned = tag.strip()
-            if cleaned:
-                matched.append(cleaned)
-        if len(matched) >= limit:
-            break
-    return _dedupe_tags(matched)
+        room = str(item.get("room_category") or "").strip().lower()
+        outing = str(item.get("outing_kind") or "").strip().lower()
+        if room in _ROOM_CATEGORY_SCENE_TAGS:
+            tags.extend(part.strip() for part in _ROOM_CATEGORY_SCENE_TAGS[room].split(",") if part.strip())
+        if outing in _OUTING_KIND_SCENE_TAGS:
+            tags.extend(part.strip() for part in _OUTING_KIND_SCENE_TAGS[outing].split(",") if part.strip())
+    return _dedupe_tags(tags)
 
 
 def extract_appearance_tags(
     persona: str = "",
     role_profile: Mapping[str, Any] | None = None,
     *,
+    soul_card: SoulCompiledCard | Mapping[str, Any] | None = None,
     max_tags: int = 24,
 ) -> list[str]:
-    """Extract clean English Danbooru appearance tags from persona and role profile.
+    """Extract clean English Danbooru appearance tags from ``SoulCompiledCard``, persona, and profile.
 
-    Safely parses ``<Appearance>`` / ``[appearance]`` blocks, labeled visual lines,
-    explicit English Danbooru tag lines, and structured ``role.profile`` fields
-    without ever emitting raw JSON, URLs, secrets, or Chinese sentences.
+    Prefers pre-compiled ``SoulCompiledCard.appearance_tags_en`` (SHA-256 cached)
+    and explicit English tag blocks (``<Appearance>``, ``[appearance]``, labeled
+    English tag lines, ``role_profile.appearance_tags_en``) without running large
+    Chinese translation dictionaries.
     """
     extracted: list[str] = []
     bounded_persona = _clean_text(persona, max_chars=4000)
 
-    def _consume_visual_text(raw: str, *, allow_cjk_lexicon: bool = True) -> None:
-        if not raw:
+    def _consume_english_tags(raw: Any) -> None:
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if isinstance(item, str):
+                    normalized = item.replace("_", " ").strip()
+                    if _is_valid_english_tag(normalized):
+                        extracted.append(normalized)
+            return
+        if not isinstance(raw, str) or not raw:
             return
         for part in _split_tag_candidates(raw):
             normalized = part.replace("_", " ").strip()
             if _is_valid_english_tag(normalized):
                 extracted.append(normalized)
-            elif allow_cjk_lexicon and _has_cjk(part):
-                extracted.extend(_translate_lexicon(part, _APPEARANCE_LEXICON, limit=12))
+
+    # 0. Pre-compiled SoulCompiledCard English appearance tags (authoritative, 0ms cached).
+    card = coerce_soul_compiled_card(soul_card) if soul_card is not None else None
+    if card is None and isinstance(role_profile, Mapping) and role_profile.get("soul_compiled_card") is not None:
+        card = coerce_soul_compiled_card(role_profile.get("soul_compiled_card"))
+    if card is not None and card.appearance_tags_en:
+        _consume_english_tags(card.appearance_tags_en)
 
     # 1. Explicit XML-like visual blocks: <Appearance>...</Appearance>, <Visual>...</Visual>, etc.
     for match in _APPEARANCE_XML_RE.finditer(bounded_persona):
-        _consume_visual_text(match.group(2), allow_cjk_lexicon=True)
+        _consume_english_tags(match.group(2))
 
     # 2. Explicit bracket sections: [appearance] ... / [外貌标签] ...
     for match in _APPEARANCE_BRACKET_RE.finditer(bounded_persona):
-        _consume_visual_text(match.group(1), allow_cjk_lexicon=True)
+        _consume_english_tags(match.group(1))
 
     # 3. Labeled single lines: Appearance: ... / 外貌标签：... / 发型：... / 瞳色：...
     for match in _APPEARANCE_LINE_RE.finditer(bounded_persona):
-        _consume_visual_text(match.group(1), allow_cjk_lexicon=True)
+        _consume_english_tags(match.group(1))
 
     # 4. Standalone pure-English Danbooru tag lines already present in persona
     for line in bounded_persona.splitlines()[:120]:
@@ -628,14 +337,12 @@ def extract_appearance_tags(
 
     # 5. Structured role.profile visual fields
     if isinstance(role_profile, Mapping):
+        if role_profile.get("appearance_tags_en"):
+            _consume_english_tags(role_profile.get("appearance_tags_en"))
         for field_name in ("appearance_points", "hair", "eyes", "appearance", "species"):
             raw_val = role_profile.get(field_name)
             if isinstance(raw_val, str) and raw_val.strip():
-                _consume_visual_text(raw_val[:600], allow_cjk_lexicon=True)
-
-    # 6. If nothing was found from explicit sections/fields, scan short visual cues in persona text
-    if not extracted and bounded_persona:
-        extracted.extend(_translate_lexicon(bounded_persona[:2000], _APPEARANCE_LEXICON, limit=12))
+                _consume_english_tags(raw_val[:600])
 
     return _dedupe_tags(extracted)[:max_tags]
 
@@ -1212,22 +919,28 @@ def build_deterministic_daily_outfit_tags(
     garment_text = " , ".join(garment_sources)
 
     garment_tags: list[str] = []
+    # Consume structured English garment tags emitted by daily wardrobe JSON first.
+    for raw_tag_list in (
+        wardrobe.get("garment_tags_en"),
+        suggested.get("garment_tags_en") if isinstance(suggested, Mapping) else None,
+        material.get("garment_tags_en"),
+    ):
+        if isinstance(raw_tag_list, (list, tuple)):
+            for item in raw_tag_list:
+                if isinstance(item, str):
+                    normalized = item.replace("_", " ").strip()
+                    if _is_valid_english_tag(normalized):
+                        garment_tags.append(normalized)
     for part in _split_tag_candidates(garment_text):
         normalized = part.replace("_", " ").strip()
         if _is_valid_english_tag(normalized):
             garment_tags.append(normalized)
-    garment_tags.extend(_translate_lexicon(garment_text, _GARMENT_LEXICON, limit=14))
     garment_tags = _dedupe_tags(garment_tags)
     if not garment_tags:
         garment_tags = _temperature_outfit_fallback(weather)
 
-    # Extract scene / occasion tags from agenda
-    agenda_text = " ".join(
-        f"{item.get('activity', '')} {item.get('detail', '')}"
-        for item in agenda[:6]
-        if isinstance(item, Mapping)
-    )
-    scene_tags = _translate_lexicon(agenda_text, _SCENE_LEXICON, limit=6)
+    # Extract scene / occasion tags from structured agenda enums (room_category / outing_kind).
+    scene_tags = _structured_scene_tags_from_agenda(agenda)
     weather_tags = _weather_tags(weather)
 
     tags: list[str] = [subject, "solo", "full body", "standing", "looking at viewer"]
@@ -1248,6 +961,7 @@ def build_deterministic_scene_tags(
     persona: str = "",
     role_profile: Mapping[str, Any] | None = None,
     max_chars: int = MAX_FALLBACK_TAG_PROMPT_CHARS,
+    allow_generic_fallback: bool = True,
 ) -> str:
     """Zero-token deterministic Danbooru tag fallback for scene/life/proactive images."""
     cleaned = _clean_text(scene_prompt, max_chars=1500)
@@ -1263,14 +977,18 @@ def build_deterministic_scene_tags(
                     return _join_tags_bounded([*extra[:8], *_split_tag_candidates(existing)], max_chars=max_chars)
         return existing
 
-    # Extract any valid English fragments + translate Chinese visual/scene/garment/appearance cues.
+    # Extract any valid English fragments (semantic scene/garment tags come from
+    # SoulCompiledCard, structured schedule enums, or LLM prompt authoring).
     english_parts = [
         part.replace("_", " ").strip()
         for part in _split_tag_candidates(cleaned)
         if _is_valid_english_tag(part.replace("_", " "))
     ]
-    scene_tags = _translate_lexicon(cleaned, _SCENE_LEXICON, limit=14)
-    garment_tags = _translate_lexicon(cleaned, _GARMENT_LEXICON, limit=8) if include_character else []
+    scene_tags: list[str] = []
+    garment_tags: list[str] = []
+
+    if not allow_generic_fallback and not english_parts and not scene_tags:
+        return ""
 
     tags: list[str] = []
     if include_character:
@@ -1281,7 +999,7 @@ def build_deterministic_scene_tags(
         tags.extend(appearance_tags[:12])
         tags.extend(garment_tags[:6])
     else:
-        still_life_hint = any(k in cleaned for k in ("静物", "木桌", "书桌", "热茶", "热牛奶", "咖啡", "打开的书", "摊开的书"))
+        still_life_hint = any(k in cleaned.casefold() for k in ("still life", "静物"))
         tags.append("no humans")
         tags.append("still life" if still_life_hint else "scenery")
 
@@ -1649,6 +1367,49 @@ async def author_daily_outfit_prompt(
     )
 
 
+def _is_explicit_empty_prompt_response(raw_output: str | None) -> bool:
+    """Return True when an authoring LLM explicitly signals no visual subject (``""`` or ``{"prompt": ""}``)."""
+    if raw_output is None:
+        return False
+    text = str(raw_output).strip()
+    if not text:
+        return True
+    fence = _CODE_FENCE_RE.match(text)
+    if fence is not None:
+        text = fence.group(1).strip()
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(parsed, dict):
+            for key in ("prompt", "positive", "description", "tags"):
+                if key in parsed:
+                    val = parsed[key]
+                    if val is None:
+                        return True
+                    if isinstance(val, str) and not val.strip():
+                        return True
+                    if isinstance(val, list) and not any(isinstance(item, str) and item.strip() for item in val):
+                        return True
+                    return False
+    return False
+
+
+_SCENE_NATURAL_SYSTEM_PROMPT = (
+    "You are an expert visual prompt author for natural-language image generation models.\n"
+    "Translate and distill the provided scene description into one concise, vivid English visual prompt "
+    "(1 to 3 sentences, under 120 words).\n"
+    "Strict rules:\n"
+    "1. Return ONLY a JSON object with a single key: {\"prompt\": \"...\"}.\n"
+    "2. Write clean natural English visual details (subject, setting, lighting, composition) with NO Chinese/CJK characters, "
+    "NO chat framing, NO dates/timestamps, and NO on-image text.\n"
+    "3. When include_character is false, depict pure scenery or still life with no humans.\n"
+    "4. When include_character is true, naturally incorporate extracted_appearance_tags if provided.\n"
+    "5. If the input lacks any concrete visual subject or scene (pure abstract chatter), return {\"prompt\": \"\"}."
+)
+
+
 async def author_scene_image_prompt(
     *,
     app: Any,
@@ -1662,32 +1423,69 @@ async def author_scene_image_prompt(
     at: datetime | None = None,
     source: str = "background_scene",
     author_llm: Any = None,
+    allow_generic_fallback: bool = True,
 ) -> AuthoredPrompt:
     """Author a backend-appropriate prompt for sibling background scene generators.
 
     Covers ``qzone.life_image`` and proactive generated images. On natural-language
-    backends, clean scene prompts pass through untouched; on tag-based backends
-    (NAI / SD WebUI / ComfyUI), Chinese prose or JSON is converted into pure
-    comma-separated English Danbooru tags via ``image.prompt_authoring`` with a
-    zero-token deterministic fallback.
+    backends, clean English prompts pass through while Chinese prose is translated
+    into concise English visual descriptions; on tag-based backends (NAI / SD WebUI /
+    ComfyUI), Chinese prose or JSON is converted into pure comma-separated English
+    Danbooru tags via ``image.prompt_authoring``. When ``allow_generic_fallback`` is
+    False, vague/non-visual inputs return an empty prompt so the caller can skip
+    rather than emitting unrelated generic scenery.
     """
     cleaned = " ".join(str(scene_prompt or "").split())[:1500]
     observed_at = at if isinstance(at, datetime) else datetime.now(timezone.utc)
     operation = "edit" if identity else "generate"
     backend_profile = detect_image_prompt_mode(app=app, port=port, context=context, operation=operation)
+    effective_include_char = (
+        include_character if type(include_character) is bool
+        else infer_scene_includes_character(cleaned)
+    )
 
     if not backend_profile.is_tag_based:
+        if _has_cjk(cleaned) or _looks_like_raw_json_blob(cleaned):
+            appearance_tags = extract_appearance_tags(persona, role_profile) if effective_include_char else []
+            llm_payload = {
+                "source": source,
+                "include_character": effective_include_char,
+                "has_identity_reference": bool(identity),
+                "scene_description": cleaned[:800],
+                "extracted_appearance_tags": appearance_tags,
+            }
+            raw_nat = await _invoke_prompt_authoring_llm(
+                app=app,
+                port=port,
+                context=context,
+                at=observed_at,
+                system_prompt=_SCENE_NATURAL_SYSTEM_PROMPT,
+                user_payload=llm_payload,
+                max_output_tokens=DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+                author_llm=author_llm,
+            )
+            if raw_nat is not None:
+                if _is_explicit_empty_prompt_response(raw_nat) and not allow_generic_fallback:
+                    return AuthoredPrompt(
+                        prompt="",
+                        mode="natural",
+                        backend=backend_profile.backend,
+                        strategy="skipped_no_visual_subject",
+                    )
+                validated_nat = normalize_and_validate_natural_prompt(raw_nat)
+                if validated_nat:
+                    return AuthoredPrompt(
+                        prompt=validated_nat,
+                        mode="natural",
+                        backend=backend_profile.backend,
+                        strategy="llm_natural",
+                    )
         return AuthoredPrompt(
             prompt=cleaned,
             mode="natural",
             backend=backend_profile.backend,
             strategy="passthrough_natural",
         )
-
-    effective_include_char = (
-        include_character if type(include_character) is bool
-        else infer_scene_includes_character(cleaned)
-    )
 
     # If the prompt is already pure English Danbooru tags and does not need character injection, reuse directly.
     if not _has_cjk(cleaned) and not _looks_like_raw_json_blob(cleaned):
@@ -1734,6 +1532,13 @@ async def author_scene_image_prompt(
         author_llm=author_llm,
     )
     if raw:
+        if _is_explicit_empty_prompt_response(raw) and not allow_generic_fallback:
+            return AuthoredPrompt(
+                prompt="",
+                mode="tag",
+                backend=backend_profile.backend,
+                strategy="skipped_no_visual_subject",
+            )
         validated = normalize_and_validate_tag_prompt(raw)
         if validated is not None:
             if (
@@ -1762,7 +1567,15 @@ async def author_scene_image_prompt(
         persona=persona,
         role_profile=role_profile,
         max_chars=MAX_FALLBACK_TAG_PROMPT_CHARS,
+        allow_generic_fallback=allow_generic_fallback,
     )
+    if not fallback:
+        return AuthoredPrompt(
+            prompt="",
+            mode="tag",
+            backend=backend_profile.backend,
+            strategy="skipped_no_visual_subject",
+        )
     return AuthoredPrompt(
         prompt=fallback,
         mode="tag",
@@ -1833,8 +1646,6 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
     # Rescue visual tags from both raw text (e.g. <Appearance> blocks inside truncated JSON)
     # and JSON-stripped text, while never leaking raw JSON keys or boilerplate prose.
     extracted = extract_appearance_tags(stripped, max_tags=16)
-    garment_tags = _translate_lexicon(stripped, _GARMENT_LEXICON, limit=10)
-    scene_tags = _translate_lexicon(stripped, _SCENE_LEXICON, limit=8)
 
     # Strip embedded or truncated JSON objects before scanning loose English tag parts.
     if first_brace >= 0 and last_brace > first_brace and has_json_blob:
@@ -1853,12 +1664,10 @@ def sanitize_polluted_nai_prompt(prompt: str) -> tuple[str, str]:
     ]
 
     tags: list[str] = []
-    if extracted or garment_tags:
+    if extracted:
         tags.extend(("1girl", "solo"))
     tags.extend(extracted[:14])
-    tags.extend(garment_tags[:10])
     tags.extend(english_parts[:14])
-    tags.extend(scene_tags[:8])
     tags = _dedupe_tags(tags)
     if len(tags) < 3:
         tags = ["1girl", "solo", "upper body", "casual outfit", "natural lighting", "clean composition", "no text"]

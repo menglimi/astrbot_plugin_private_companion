@@ -1,9 +1,11 @@
 """Passive, asynchronous measurements of AstrBot's own reply runner."""
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import wraps
+import hashlib
 from math import isfinite
 import copy
 import asyncio
@@ -14,8 +16,9 @@ import threading
 import time
 
 from companion_v2.execution.models import TaskContext, digest, stamp
-from companion_v2.model_gateway.cache_diagnostics import signature_for_payload
+from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens, signature_for_payload
 from companion_v2.model_gateway.core_observations import record_observation
+from companion_v2.model_gateway.models import CacheSignature
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 
 
@@ -120,7 +123,290 @@ def _tools(toolset):
         for tool in (_value(toolset, "tools", []) or []) if _value(tool, "active", True)]
 
 
-def _signature(model, messages, toolset):
+_INCREMENTAL_HISTORY_THRESHOLD = 32
+_INCREMENTAL_CACHE_MAX_SESSIONS = 128
+_MULTISETS_MOD = (1 << 128) - 1
+_EMPTY_AVAILABILITY_HASH = digest({"deferred": [], "unavailable": []})
+
+
+@dataclass(frozen=True)
+class _MessageMetric:
+    msg_digest: str
+    chars: int
+    byte_count: int
+    est_tokens: int
+    image_count: int
+    audio_count: int
+    video_count: int
+
+
+@dataclass
+class _RollingHistoryEntry:
+    length: int
+    rolling_seq_hash: str
+    multiset_acc: int
+    chars: int
+    byte_count: int
+    est_tokens: int
+    image_count: int
+    audio_count: int
+    video_count: int
+    anchors: tuple[tuple[int, str], ...]
+    last_obj_id: int
+
+
+_ROLLING_PREFIX_CACHE: OrderedDict[str, _RollingHistoryEntry] = OrderedDict()
+_ROLLING_CACHE_LOCK = threading.Lock()
+
+
+def _raw_message_text_and_media(message) -> tuple[str, int, int, int]:
+    content = _value(message, "content")
+    image_count = audio_count = video_count = 0
+    if type(content) is str:
+        text = content
+    elif isinstance(content, (list, tuple)):
+        parts = []
+        for part in content:
+            part_type = _value(part, "type", "")
+            if part_type == "text":
+                t = _value(part, "text", "")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+            elif part_type == "think":
+                t = _value(part, "think", "")
+                if isinstance(t, str) and t:
+                    parts.append(t)
+            elif part_type in ("image", "image_url", "input_image"):
+                image_count += 1
+            elif part_type in ("audio", "input_audio", "input_audio_buffer"):
+                audio_count += 1
+            elif part_type in ("video", "video_data", "input_video"):
+                video_count += 1
+        text = "".join(parts)
+    else:
+        text = ""
+    tool_calls = _value(message, "tool_calls")
+    if tool_calls:
+        try:
+            text += json.dumps(tool_calls, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            pass
+    return text, image_count, audio_count, video_count
+
+
+def _measure_single_message(message) -> _MessageMetric:
+    role = str(_value(message, "role", "") or "")
+    text, imgs, auds, vids = _raw_message_text_and_media(message)
+    tool_call_id = str(_value(message, "tool_call_id", "") or "")
+    hasher = hashlib.sha256()
+    hasher.update(role.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(tool_call_id.encode("utf-8"))
+    hasher.update(b"\x00")
+    raw_bytes = text.encode("utf-8", errors="replace")
+    hasher.update(raw_bytes)
+    if imgs or auds or vids:
+        hasher.update(f"\x00{imgs}:{auds}:{vids}".encode("ascii"))
+    msg_digest = hasher.hexdigest()
+    chars = len(text)
+    byte_count = len(raw_bytes)
+    est_tokens = estimated_text_tokens(text) if text else 0
+    return _MessageMetric(
+        msg_digest=msg_digest,
+        chars=chars,
+        byte_count=byte_count,
+        est_tokens=est_tokens,
+        image_count=imgs,
+        audio_count=auds,
+        video_count=vids,
+    )
+
+
+def _advance_rolling(seq_hash: str, multiset_acc: int, metric: _MessageMetric) -> tuple[str, int]:
+    next_seq = hashlib.sha256(f"{seq_hash}|{metric.msg_digest}".encode("ascii")).hexdigest()
+    next_multi = (multiset_acc + int(metric.msg_digest[:32], 16)) & _MULTISETS_MOD
+    return next_seq, next_multi
+
+
+def _anchor_indices(length: int) -> tuple[int, ...]:
+    if length <= 0:
+        return ()
+    if length == 1:
+        return (0,)
+    if length == 2:
+        return (0, 1)
+    return (0, length // 2, length - 1)
+
+
+def _history_prefix_metrics_incremental(history: list, *, cache_key: str) -> _RollingHistoryEntry:
+    """Compute rolling prefix hash & token metrics in O(1) steady-state when history grows by append."""
+    total = len(history)
+    if total == 0:
+        return _RollingHistoryEntry(
+            length=0, rolling_seq_hash=digest([]), multiset_acc=0,
+            chars=0, byte_count=0, est_tokens=0, image_count=0, audio_count=0, video_count=0,
+            anchors=(), last_obj_id=0,
+        )
+
+    cached: _RollingHistoryEntry | None = None
+    with _ROLLING_CACHE_LOCK:
+        candidate = _ROLLING_PREFIX_CACHE.get(cache_key)
+        if candidate is not None:
+            _ROLLING_PREFIX_CACHE.move_to_end(cache_key)
+            cached = candidate
+
+    start_index = 0
+    seq_hash = "rolling-v1"
+    multiset_acc = 0
+    chars = byte_count = est_tokens = imgs = auds = vids = 0
+
+    if cached is not None and total >= cached.length and cached.length > 0:
+        # O(1) prefix verification: fast object identity + 3-point anchor digest check.
+        tail_idx = cached.length - 1
+        fast_tail_ok = id(history[tail_idx]) == cached.last_obj_id
+        anchors_ok = True
+        if fast_tail_ok and cached.length > 1:
+            # Verify first anchor too in case head was truncated/replaced.
+            first_idx, first_digest = cached.anchors[0]
+            anchors_ok = _measure_single_message(history[first_idx]).msg_digest == first_digest
+        else:
+            for idx, expected_digest in cached.anchors:
+                if _measure_single_message(history[idx]).msg_digest != expected_digest:
+                    anchors_ok = False
+                    break
+        if anchors_ok:
+            start_index = cached.length
+            seq_hash = cached.rolling_seq_hash
+            multiset_acc = cached.multiset_acc
+            chars = cached.chars
+            byte_count = cached.byte_count
+            est_tokens = cached.est_tokens
+            imgs = cached.image_count
+            auds = cached.audio_count
+            vids = cached.video_count
+
+    if start_index < total:
+        for idx in range(start_index, total):
+            metric = _measure_single_message(history[idx])
+            seq_hash, multiset_acc = _advance_rolling(seq_hash, multiset_acc, metric)
+            chars += metric.chars
+            byte_count += metric.byte_count
+            est_tokens += metric.est_tokens
+            imgs += metric.image_count
+            auds += metric.audio_count
+            vids += metric.video_count
+
+    anchors = tuple((idx, _measure_single_message(history[idx]).msg_digest) for idx in _anchor_indices(total))
+    entry = _RollingHistoryEntry(
+        length=total,
+        rolling_seq_hash=seq_hash,
+        multiset_acc=multiset_acc,
+        chars=chars,
+        byte_count=byte_count,
+        est_tokens=est_tokens,
+        image_count=imgs,
+        audio_count=auds,
+        video_count=vids,
+        anchors=anchors,
+        last_obj_id=id(history[-1]),
+    )
+    with _ROLLING_CACHE_LOCK:
+        _ROLLING_PREFIX_CACHE[cache_key] = entry
+        _ROLLING_PREFIX_CACHE.move_to_end(cache_key)
+        while len(_ROLLING_PREFIX_CACHE) > _INCREMENTAL_CACHE_MAX_SESSIONS:
+            _ROLLING_PREFIX_CACHE.popitem(last=False)
+    return entry
+
+
+def incremental_history_signature(model, system_texts: list[str], history: list, current_user_msg, toolset, *, cache_key: str) -> dict:
+    """Build a full CacheSignature record using O(1) incremental rolling hashing on *history*."""
+    tools = _tools(toolset)
+    systems = [digest(text) for text in system_texts]
+    system_chars = sum(len(text) for text in system_texts)
+    system_bytes = sum(len(text.encode("utf-8", errors="replace")) for text in system_texts)
+    system_est_tokens = sum(estimated_text_tokens(text) for text in system_texts)
+
+    tool_parts = [digest(tool) for tool in tools]
+    tool_json = json.dumps(tools, ensure_ascii=False) if tools else ""
+    tool_bytes = len(tool_json.encode("utf-8", errors="replace")) if tools else 0
+    tool_est_tokens = estimated_text_tokens(tool_json) if tools else 0
+
+    prefix = _history_prefix_metrics_incremental(history, cache_key=cache_key)
+    cur_metric = _measure_single_message(current_user_msg) if current_user_msg is not None else _MessageMetric("", 0, 0, 0, 0, 0, 0)
+
+    context_seq_hash = prefix.rolling_seq_hash
+    context_multi_hash = hashlib.sha256(f"{prefix.length}:{prefix.multiset_acc:032x}".encode("ascii")).hexdigest()
+    total_message_chars = prefix.chars + cur_metric.chars
+    total_message_bytes = prefix.byte_count + cur_metric.byte_count
+    cur_est_tokens = cur_metric.est_tokens
+    request_est_tokens = system_est_tokens + cur_est_tokens + prefix.est_tokens + tool_est_tokens
+    total_messages = len(system_texts) + prefix.length + (1 if current_user_msg is not None else 0)
+
+    sig = CacheSignature(
+        model_hash=digest(model if type(model) is str else ""),
+        system_hash=digest(systems), system_parts=tuple(systems[:32]),
+        tools_hash=digest(tool_parts), tool_parts=tuple(tool_parts[:64]),
+        context_sequence_hash=context_seq_hash,
+        context_multiset_hash=context_multi_hash,
+        context_hashes=(),
+        context_material_count=prefix.length,
+        context_chars=prefix.chars,
+        context_bytes=prefix.byte_count,
+        context_observed=True,
+        estimates_observed=True,
+        context_est_tokens=prefix.est_tokens,
+        system_est_tokens=system_est_tokens,
+        tool_est_tokens=tool_est_tokens,
+        message_estimates_observed=True,
+        message_est_tokens=cur_est_tokens,
+        message_chars=total_message_chars,
+        message_bytes=total_message_bytes,
+        request_estimate_observed=True,
+        request_est_tokens=request_est_tokens,
+        context_availability_observed=False,
+        context_availability_hash=_EMPTY_AVAILABILITY_HASH,
+        deferred_material_count=0,
+        unavailable_material_count=0,
+        request_stats_observed=True,
+        message_count=total_messages,
+        system_message_count=len(system_texts),
+        system_chars=system_chars,
+        system_bytes=system_bytes,
+        tool_count=len(tools),
+        tool_bytes=tool_bytes,
+        image_count=prefix.image_count + cur_metric.image_count,
+        audio_count=prefix.audio_count + cur_metric.audio_count,
+        video_count=prefix.video_count + cur_metric.video_count,
+    )
+    return sig.to_record()
+
+
+def _signature(model, messages, toolset, *, cache_key: str = ""):
+    if cache_key and isinstance(messages, (list, tuple)) and len(messages) > _INCREMENTAL_HISTORY_THRESHOLD:
+        system_texts = []
+        ordinary = []
+        for msg in messages:
+            role = _value(msg, "role")
+            if role == "system":
+                content = _value(msg, "content", "")
+                if isinstance(content, str):
+                    system_texts.append(content)
+                else:
+                    text, _, _, _ = _raw_message_text_and_media(msg)
+                    system_texts.append(text)
+            else:
+                ordinary.append(msg)
+        current_user_idx = next((idx for idx in range(len(ordinary) - 1, -1, -1) if _value(ordinary[idx], "role") == "user"), None)
+        if current_user_idx is not None:
+            history = ordinary[:current_user_idx] + ordinary[current_user_idx + 1:]
+            current_user_msg = ordinary[current_user_idx]
+        else:
+            history = ordinary
+            current_user_msg = None
+        return incremental_history_signature(
+            model, system_texts, history, current_user_msg, toolset, cache_key=cache_key,
+        )
+
     signature = signature_for_payload(model, messages, _tools(toolset))
     if not signature.context_observed:
         ordinary = [message for message in messages if isinstance(message, Mapping) and message.get("role") != "system"]
@@ -150,32 +436,66 @@ def _signature(model, messages, toolset):
     return signature.to_record()
 
 
+def _request_cache_key(req) -> str:
+    conv = _value(req, "conversation")
+    cid = _value(conv, "cid", "") if conv is not None else ""
+    sid = _value(req, "session_id", "")
+    if cid or sid:
+        return f"req:{cid or sid}"
+    return f"req-id:{id(_value(req, 'contexts', req))}"
+
+
 def _request_signature(req):
-    messages = list(_value(req, "contexts", []) or [])
+    raw_contexts = _value(req, "contexts", []) or []
     system = _value(req, "system_prompt", "")
-    if system:
-        messages.insert(0, {"role": "system", "content": system})
     content = [{"type": "text", "text": _value(req, "prompt", "") or ""}]
     content += [{"type": "image_url"} for _ in (_value(req, "image_urls", []) or [])]
     content += [{"type": "input_audio"} for _ in (_value(req, "audio_urls", []) or [])]
     for part in (_value(req, "extra_user_content_parts", []) or []):
         part_type = _value(part, "type", "")
         content.append({"type": part_type, "text": _value(part, "text", "")} if part_type == "text" else {"type": part_type})
-    messages.append({"role": "user", "content": content})
+    current_user_msg = {"role": "user", "content": content}
+    if isinstance(raw_contexts, list) and len(raw_contexts) > _INCREMENTAL_HISTORY_THRESHOLD:
+        system_texts = [system] if system else []
+        history = [msg for msg in raw_contexts if _value(msg, "role") != "system"]
+        for msg in raw_contexts:
+            if _value(msg, "role") == "system":
+                text, _, _, _ = _raw_message_text_and_media(msg)
+                system_texts.append(text)
+        return incremental_history_signature(
+            _value(req, "model"),
+            system_texts,
+            history,
+            current_user_msg,
+            _value(req, "func_tool"),
+            cache_key=_request_cache_key(req),
+        )
+    messages = list(raw_contexts)
+    if system:
+        messages.insert(0, {"role": "system", "content": system})
+    messages.append(current_user_msg)
     return _signature(_value(req, "model"), messages, _value(req, "func_tool"))
 
 
 def _runner_signature(runner, include_model):
-    # Read the post-compaction runner messages. No second sanitization call and
-    # no mutation of the request, provider, toolset or response occurs here.
-    messages = []
-    for message in runner.run_context.messages:
-        dump = getattr(message, "model_dump", None)
-        messages.append(dump() if callable(dump) else message)
+    # Read the post-compaction runner messages without full-history model_dump()
+    # on long conversations; steady-state prefix hashing is O(1).
+    raw_messages = runner.run_context.messages
     model = _value(runner.req, "model") if include_model else None
     if not model:
         getter = getattr(runner.provider, "get_model", None)
         model = getter() if callable(getter) else None
+    if isinstance(raw_messages, (list, tuple)) and len(raw_messages) > _INCREMENTAL_HISTORY_THRESHOLD:
+        return _signature(
+            model,
+            raw_messages,
+            _value(runner.req, "func_tool"),
+            cache_key="runner:" + _request_cache_key(runner.req),
+        )
+    messages = []
+    for message in raw_messages:
+        dump = getattr(message, "model_dump", None)
+        messages.append(dump() if callable(dump) else message)
     return _signature(model, messages, _value(runner.req, "func_tool"))
 
 

@@ -231,6 +231,7 @@ class BundleCompositionAndPurityTests(unittest.TestCase):
                 "schema": "turn_intent_bundle.v1",
                 "source": "laya_bundle",
                 "memory_recall_need": "deep",
+                "temporal_recall_scope": "none",
                 "turn_tone": "warm",
                 "turn_posture": "playful",
             },
@@ -591,7 +592,7 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
         bundle_urgent = _bundle(wake_urgency="urgent")
 
         # Anti-false-positive: "今天急着买奶茶" & "轻轻摔了一下没事" do NOT wake sleeping bot!
-        self.assertEqual(rest_gate.boundary_score("今天急着买奶茶")[0], 100)  # offline regex baseline
+        self.assertEqual(rest_gate.boundary_score("今天急着买奶茶"), (0, "normal"))  # Fail-Open without zombie regex
         self.assertEqual(rest_gate.boundary_score("今天急着买奶茶", turn_intent_bundle=bundle_normal), (0, "laya_normal"))
         decision_tea = rest_gate.judgement(
             rest_settings, now=NOW, sleep=sleeping, text="今天急着买奶茶", turn_intent_bundle=bundle_normal,
@@ -599,7 +600,7 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision_tea["action"], "hold")
 
         # Anti-false-positive: "我妈叫我别说话" does NOT score -100 quiet_respect!
-        self.assertEqual(rest_gate.boundary_score("我妈叫我别说话")[0], -100)
+        self.assertEqual(rest_gate.boundary_score("我妈叫我别说话"), (0, "normal"))
         self.assertEqual(rest_gate.boundary_score("我妈叫我别说话", turn_intent_bundle=bundle_normal), (0, "laya_normal"))
 
         # Genuine quiet_respect holds even when probability=100
@@ -704,12 +705,33 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_play["suppress_reply"])
         self.assertEqual(res_play["reason"], "laya_bundle_playful_goodnight")
 
-        # Offline fallback (bundle=None) still suppresses pure "晚安"
+        # Offline without bundle or prototype router Fails Open (no zombie Chinese regexes)
         res_offline = private_closing.closing_decision(
             settings, dialogue, current_text="晚安", at=NOW,
         )
-        self.assertTrue(res_offline["suppress_reply"])
-        self.assertEqual(res_offline["reason"], "role_already_closed")
+        self.assertFalse(res_offline["suppress_reply"])
+        self.assertEqual(res_offline["reason"], "not_a_closing")
+
+        # Offline with zero-LLM SemanticPrototypeRouter + <pc_closing/> suppresses cleanly
+        from companion_v2.decision.prototype_router import (
+            OFFLINE_PRIVATE_CLOSING_ROUTES,
+            SemanticPrototypeRouter,
+        )
+        proto_router = SemanticPrototypeRouter(
+            routes=OFFLINE_PRIVATE_CLOSING_ROUTES,
+            centroids={"closing": [1.0, 0.0, 0.0], "playful_goodnight": [0.0, 1.0, 0.0], "continue": [0.0, 0.0, 1.0]},
+            threshold=0.62,
+        )
+        tagged_dialogue = [
+            dialogue[0],
+            {**dialogue[1], "closing_tag": True},
+        ]
+        res_proto = private_closing.closing_decision(
+            settings, tagged_dialogue, current_text="晚安", at=NOW,
+            prototype_router=proto_router, query_vector=[0.99, 0.0, 0.0],
+        )
+        self.assertTrue(res_proto["suppress_reply"])
+        self.assertEqual(res_proto["reason"], "role_already_closed")
 
     async def test_relay_permission_and_recall_query_consume_host_tool_hint(self):
         # "可以啊但不要转告他" -> bundle host_tool_hint="relay_reject" -> (False, True), NEVER both!
@@ -728,6 +750,9 @@ class AntiFalsePositiveConsumerTests(unittest.IsolatedAsyncioTestCase):
             resolve_relay_permission_intent("可以啊但不要转告他"),
             (False, True),
         )
+        self.assertEqual(resolve_relay_permission_intent("可以！"), (True, False))
+        self.assertEqual(resolve_relay_permission_intent("你是想转告给谁？"), (False, False))
+        self.assertEqual(resolve_relay_permission_intent("刚才他说「可以」"), (False, False))
 
         # End-to-end process_private_receipts honors bundle attached on event
         with TemporaryDirectory(prefix="pc-pr57-relay-") as directory:

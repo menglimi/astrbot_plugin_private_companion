@@ -144,6 +144,10 @@ class PageWebAPI:
                  "Read which plugin currently provides model-facing memory"),
                 (PREFIX + "/page/memory-companion", self.memory_companion, ["GET"],
                  "Read whether the recommended MemoryCompanion plugin is installed and active"),
+                (PREFIX + "/page/extension-cards", self.extension_cards, ["GET"],
+                 "Read registered optional UI extension cards"),
+                (PREFIX + "/page/world-globe", self.world_globe, ["GET"],
+                 "Read sanitized read-only telemetry for the Cottage 3D world globe"),
                 (PREFIX + "/page/display-preferences", self.display_preferences, ["GET"],
                  "Read this Dashboard account's Companion display preferences"),
                 (PREFIX + "/page/display-preferences", self.save_display_preferences, ["POST"],
@@ -162,6 +166,114 @@ class PageWebAPI:
                   "Save this Dashboard user's room layout"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
+
+    async def extension_cards(self):
+        """Return read-only registered UI extension cards (empty list when none registered)."""
+        from .extension_bus import extension_bus_for
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            if request.query:
+                raise TaskError("page_request_invalid", "extension cards endpoint does not accept query overrides")
+            if getattr(self.controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            bus = (
+                extension_bus_for(getattr(self.controller, "context", None))
+                or extension_bus_for(self.controller)
+            )
+            cards = bus.list_ui_extension_cards() if bus is not None else []
+            if cards:
+                from urllib.parse import quote
+                from .integration_registry import IntegrationRegistry
+
+                ctx = getattr(self.controller, "context", None)
+                stars = ()
+                try:
+                    stars = ctx.get_all_stars() if ctx is not None else ()
+                except Exception:
+                    stars = ()
+                by_id = {}
+                for star in stars:
+                    ident = getattr(star, "root_dir_name", None) or getattr(star, "name", None)
+                    if ident:
+                        by_id.setdefault(ident, star)
+                for card in cards:
+                    if not card.get("route"):
+                        pid = str(card.get("plugin_id") or card.get("id") or "").strip()
+                        star = by_id.get(pid)
+                        pages = IntegrationRegistry._discover_star_pages(star, pid) if pid else []
+                        if pages:
+                            card["route"] = f"/#/plugin-view/{quote(pid, safe='')}/{quote(pages[0], safe='')}"
+            return outcome_response(Outcome.success({"cards": cards}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
+    async def world_globe(self):
+        """Return sanitized read-only globe telemetry (O(1) offline response when none registered)."""
+        from urllib.parse import quote
+        from .extension_bus import WORLD_GLOBE_TELEMETRY_SCHEMA, extension_bus_for
+        from .integration_registry import IntegrationRegistry
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            query = dict(request.query or {})
+            unknown = set(query) - {"role_id", "scope"}
+            if unknown:
+                raise TaskError("page_request_invalid", "world globe endpoint received unsupported query parameters")
+            raw_role = str(query.get("role_id") or "").strip()
+            if len(raw_role) > 160 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_role):
+                raise TaskError("page_request_invalid", "invalid role_id parameter")
+            raw_scope = str(query.get("scope") or "private").strip().lower()
+            if raw_scope not in ("private", "group"):
+                raise TaskError("page_request_invalid", "scope must be 'private' or 'group'")
+            if getattr(self.controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            bus = (
+                extension_bus_for(getattr(self.controller, "context", None))
+                or extension_bus_for(self.controller)
+            )
+            if bus is None:
+                return outcome_response(Outcome.success({
+                    "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                    "connected": False,
+                    "provider": None,
+                    "telemetry": None,
+                }))
+            payload = await bus.collect_world_globe(scope=raw_scope, role_id=raw_role)
+            provider = payload.get("provider")
+            if isinstance(provider, dict) and not provider.get("route"):
+                pid = str(provider.get("plugin_id") or provider.get("id") or "").strip()
+                ctx = getattr(self.controller, "context", None)
+                matched_star = None
+                try:
+                    for star in (ctx.get_all_stars() if ctx is not None else ()):
+                        ident = getattr(star, "root_dir_name", None) or getattr(star, "name", None)
+                        if ident and ident == pid:
+                            matched_star = star
+                            break
+                except Exception:
+                    matched_star = None
+                pages = IntegrationRegistry._discover_star_pages(matched_star, pid) if pid else []
+                if pages:
+                    provider["route"] = f"/#/plugin-view/{quote(pid, safe='')}/{quote(pages[0], safe='')}"
+                    provider["pages"] = pages
+            return outcome_response(Outcome.success(payload))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
 
     async def search_catalog(self):
         """Return non-secret searchable metadata for global search and all-features overview."""
@@ -736,6 +848,8 @@ class PageWebAPI:
                     action="memory.manage", observed_at=recheck_at))
 
             await asyncio.to_thread(recheck_access)
+            from .native_perception_api import NativePerceptionWebAPI
+            NativePerceptionWebAPI.schedule_prewarm(controller, username=username, delay_seconds=0.0)
             return outcome_response(Outcome.success({"installation_id": runtime.installation_id,
                 # Backups cover the whole installation, not one relationship, so the
                 # endpoint sits beside the target list rather than inside a role.

@@ -35,6 +35,7 @@ class ApplicabilityTests(unittest.TestCase):
                 self.assertEqual(checked["relationship_stages"], ["any"])
 
     def test_intent_normalization_handles_null_lists_synonyms_and_safe_fallback(self):
+        # Strict 13-item canonical English enum matching + safe "any" fallback for unrecognized labels.
         cases = (
             (None, "any"),
             ("", "any"),
@@ -45,31 +46,26 @@ class ApplicabilityTests(unittest.TestCase):
             (["Play"], "play"),
             (["any", "casual"], "any"),
             (["casual", "any"], "any"),
-            (["banter", "question"], "tease"),
+            (["tease", "question"], "tease"),
             (["unrecognized_label", "comfort"], "comfort"),
             (["unrecognized_a", "unrecognized_b"], "any"),
             ("Casual", "casual"),
-            ("banter", "tease"),
-            ("small talk", "casual"),
-            ("reassurance", "comfort"),
-            ("ack", "acknowledgement"),
-            ("refusal", "boundary"),
-            ("venting", "emotion"),
-            ("follow-up", "proactive"),
-            ("general", "any"),
-            ("吐槽", "tease"),
-            ("闲聊", "casual"),
-            ("安慰", "comfort"),
-            ("撒娇", "intimacy"),
-            ("回应", "acknowledgement"),
-            ("提问", "question"),
-            ("拒绝", "boundary"),
-            ("表达情绪", "emotion"),
-            ("主动联系", "proactive"),
-            ("不限", "any"),
+            ("acknowledgement", "acknowledgement"),
+            ("question", "question"),
+            ("request", "request"),
+            ("help", "help"),
+            ("comfort", "comfort"),
+            ("play", "play"),
+            ("tease", "tease"),
+            ("intimacy", "intimacy"),
+            ("boundary", "boundary"),
+            ("emotion", "emotion"),
+            ("proactive", "proactive"),
+            ("any", "any"),
             ("casual, tease", "casual"),
             ("play/any", "any"),
             ("celebration", "any"),
+            ("吐槽", "any"),
         )
         for raw_intent, expected in cases:
             with self.subTest(raw_intent=raw_intent):
@@ -87,7 +83,7 @@ class ApplicabilityTests(unittest.TestCase):
     def test_null_keywords_and_extra_applicability_or_signal_keys_are_safely_stripped(self):
         checked = normalize_applicability({
             "channels": ["private"],
-            "intent": ["banter"],
+            "intent": ["tease"],
             "keywords": None,
             "extra_note": "harmless",
         })
@@ -108,7 +104,7 @@ class ApplicabilityTests(unittest.TestCase):
                     "channels": ["group"],
                     "relationship_stages": ["any"],
                     "emotion_gates": ["any"],
-                    "intent": ["吐槽"],
+                    "intent": ["tease"],
                     "keywords": ["吐槽"],
                     "priority": 1,
                 },

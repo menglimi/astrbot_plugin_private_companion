@@ -129,7 +129,7 @@ window.CompanionWorkbench = (() => {
     configuration_window_selection_required: "此设置包含按窗口或用户关系生效的内容。请先在上方选择窗口，再查看和保存。",
     configuration_window_selection_mismatch: "此设置对应的私聊与所选窗口不同。请在上方选择需要配置的私聊窗口后编辑。",
     configuration_revision_conflict: "配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_payload_too_large: "提交内容过大（角色头像上限 24 KB）。草稿已保留，请压缩图片或精简内容后再重试。",
+    configuration_payload_too_large: "提交内容过大（角色档案上限 96 KB、头像上限 24 KB，其他分区上限 32 KB）。草稿已保留，请精简内容或重新选择头像后再重试。",
     configuration_request_invalid: "配置请求未通过校验，已有草稿会保留。请重新读取后重试。",
     configuration_target_unavailable: "所选会话当前不可用，请在账号与会话中重新选择。",
     configuration_target_inactive: "所选私聊与当前配置上下文不一致，请重新选择账号与会话。",
@@ -319,7 +319,9 @@ window.CompanionWorkbench = (() => {
     code, confirmed, reason: typeof reason === "string" ? reason : "",
   });
   const REQUEST_INVALID_REASONS = {
-    "configuration request is too large": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简长文本（角色头像上限 24 KB）后再重试。",
+    "configuration request is too large": "单次提交的配置内容超出上限（角色档案 96 KB，其他分区 32 KB）。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 96 KB limit": "角色档案单次提交超过 96 KB 上限。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 32 KB limit": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简内容后再重试。",
     "unexpected configuration query": "配置查询参数格式有误，请刷新页面后重试。",
     "unknown configuration section": "当前接口不支持该配置分组，请刷新页面后重试。",
     "setup uses the confirmed administrator window": "引导向导固定编辑已确认的核心管理员窗口，请刷新向导后重试。",
@@ -386,16 +388,56 @@ window.CompanionWorkbench = (() => {
      the background refresh still reconciles the edit token. */
   const READ_CACHE = new Map();
   const READ_CACHE_MS = 15000;
+  const IN_FLIGHT_GETS = new Map();
+  let getCacheEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const clonePayload = payload => {
+    if (payload == null || typeof payload !== "object") return payload;
+    try { return JSON.parse(JSON.stringify(payload)); } catch (_) { return payload; }
+  };
   const readCache = key => {
     const item = READ_CACHE.get(key);
     if (!item || Date.now() - item.at > READ_CACHE_MS) { READ_CACHE.delete(key); return null; }
-    return JSON.parse(JSON.stringify(item.payload));
+    return clonePayload(item.payload);
   };
   const writeCache = (key, payload) => {
     if (READ_CACHE.size > 256) READ_CACHE.clear();
-    try { READ_CACHE.set(key, {at: Date.now(), payload: JSON.parse(JSON.stringify(payload))}); } catch {}
+    try { READ_CACHE.set(key, {at: Date.now(), payload: clonePayload(payload)}); } catch {}
   };
-  const clearReadCache = () => READ_CACHE.clear();
+  const clearReadCache = () => {
+    getCacheEpoch += 1;
+    READ_CACHE.clear();
+    IN_FLIGHT_GETS.clear();
+  };
+  const localDedupGet = (cacheKey, fetcher, {bypassCache = false, dedupOnly = false} = {}) => {
+    if (bypassCache) {
+      try { return Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    }
+    if (!dedupOnly) {
+      const cached = readCache(cacheKey);
+      if (cached) return Promise.resolve(cached);
+    }
+    if (IN_FLIGHT_GETS.has(cacheKey)) return IN_FLIGHT_GETS.get(cacheKey).then(clonePayload);
+    const epochAtStart = getCacheEpoch;
+    let raw;
+    try { raw = Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    const shared = raw.then(value => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      if (epochAtStart === getCacheEpoch) writeCache(cacheKey, value);
+      return value;
+    }, err => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      throw err;
+    });
+    IN_FLIGHT_GETS.set(cacheKey, shared);
+    return shared.then(clonePayload);
+  };
 
   /* === 字段契约：把后端 FieldDefinition 收敛成渲染所需的最小形状 === */
   function contract(name, definition, choices = null) {
@@ -1363,7 +1405,7 @@ window.CompanionWorkbench = (() => {
         : "");
   }
 
-  function fieldMarkup(state, container, name, spanClass = "") {
+  function fieldMarkup(state, container, name, spanClass = "", tierBadge = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
@@ -1405,7 +1447,7 @@ window.CompanionWorkbench = (() => {
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + fieldNoteMarkup(item, value, state)
@@ -1413,7 +1455,7 @@ window.CompanionWorkbench = (() => {
     }
     return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + fieldNoteMarkup(item, value, state)
@@ -1425,14 +1467,43 @@ window.CompanionWorkbench = (() => {
     const s = state;
     /* 分区可以把自己的字段分成若干逻辑段落（如「分段」「拟人」「语音」）。
        分组只是阅读顺序，不改变作用范围：整张卡仍然共用一个编辑令牌与一次保存。 */
-    const groups = state.visibleGroupIds
+    const rawGroups = state.visibleGroupIds
       ? container.groups.filter(group => state.visibleGroupIds.has(group.id))
       : container.groups;
-    const grouped = groups.length > 1;
     const journal = container.presentation === "journal";
     const policy = container.presentation === "policy";
+    const tiersApi = !journal ? window.CompanionConfigTiers : null;
+    const activeTier = tiersApi?.getTier?.() || "expert";
+    const tierFiltering = Boolean(tiersApi && activeTier !== "expert" && s.status);
+    const groupExpanded = tierFiltering && Boolean(tiersApi.isGroupExpanded?.(container.group));
+    const dirtyFieldSet = tierFiltering
+      ? new Set(Object.keys(container.fields).filter(name =>
+          (s.base && s.draft?.[name] !== s.base[name])
+          || Object.hasOwn(s.conflicts || {}, name)
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name))))
+      : null;
+    const groupTierResults = new Map();
+    let hiddenByTierTotal = 0;
+    const groups = tierFiltering
+      ? rawGroups.filter(group => {
+          const existing = group.fields.filter(name => container.fields[name]);
+          const filtered = tiersApi.filterFields({
+            tier: activeTier,
+            group: container.group,
+            section: group.id || "",
+            fields: existing,
+            dirtySet: dirtyFieldSet,
+            expandedGroup: groupExpanded,
+          });
+          groupTierResults.set(group, filtered);
+          hiddenByTierTotal += filtered.hiddenCount;
+          return filtered.visibleFields.length > 0;
+        })
+      : rawGroups;
+    const grouped = groups.length > 1;
     const groupMarkup = (group, index) => {
-      const names = group.fields.filter(name => container.fields[name]);
+      const tierResult = groupTierResults.get(group) || null;
+      const names = tierResult ? tierResult.visibleFields : group.fields.filter(name => container.fields[name]);
       if (!names.length) return "";
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
@@ -1442,7 +1513,17 @@ window.CompanionWorkbench = (() => {
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
         : {spans: new Map(), gridMode: ""};
-      let rows = names.map(name => fieldMarkup(s, container, name, spans.get(name) || "")).join("");
+      let rows = names.map(name => {
+        const detail = tierResult?.details?.get?.(name);
+        const badge = detail && (detail.pinnedByDirty || detail.penetratedBySearch)
+          ? tiersApi.renderTierBadge(detail.fieldTier, {
+              dirtyPinned: detail.pinnedByDirty,
+              penetrated: detail.penetratedBySearch,
+              compact: true,
+            })
+          : "";
+        return fieldMarkup(s, container, name, spans.get(name) || "", badge);
+      }).join("");
       if (journal && container.group === "role_profile" && group.id === "identity") {
         /* 原来这里左侧还有一块 3:4 的虚线「像位」，只画姓名首字：
            它不读头像、不可点击、对屏幕阅读器隐藏，纯粹占掉 96px 宽。
@@ -1559,6 +1640,16 @@ window.CompanionWorkbench = (() => {
     const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
     const reviewHint = reviewCollapsed
       ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    const tierFoldBar = tierFiltering && (hiddenByTierTotal > 0 || groupExpanded)
+      ? `<div class="wb-tier-fold-bar" data-wb-tier-fold="${e(container.group)}" role="status">`
+        + `<span>${hiddenByTierTotal > 0
+          ? `当前为「${e(tiersApi.tierMeta(activeTier).label)}」视图，已收起 ${hiddenByTierTotal} 项高阶设置（有未保存改动时自动保留显示）。`
+          : `已临时展开本区全部高阶设置。`}</span>`
+        + `<div class="wb-tier-fold-actions">`
+        + `<button type="button" class="button small" data-cfg-expand-group="${e(container.group)}">${groupExpanded ? "恢复按层级收起" : "展开本区全部"}</button>`
+        + (hiddenByTierTotal > 0 ? `<button type="button" class="button small" data-cfg-tier="expert">切到专家实验室</button>` : "")
+        + `</div></div>`
+      : "";
     return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
@@ -1568,7 +1659,7 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + layerBannerMarkup(s, container)
-      + legend + body + reviewHint
+      + legend + body + reviewHint + tierFoldBar
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -1601,7 +1692,7 @@ window.CompanionWorkbench = (() => {
       + (extraAction?.label
         ? `<button type="button" class="button small" data-wb-action="restriction-secondary">${e(extraAction.label)}</button>` : "")
       + (state.stale ? `<button type="button" class="button small" data-wb-action="reconcile"${state.busy || state.loading || state.pending ? " disabled" : ""}>核对最新配置</button>` : "")
-      + (!state.status && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
+      + ((!state.status || state.bad) && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
       + `</div>`;
   }
 
@@ -1834,56 +1925,86 @@ window.CompanionWorkbench = (() => {
       paint();
     }
 
-    async function api(method, path, body, query) {
-      let timer;
-      try {
-        /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
-           写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
-           用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
-           undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
-           「去等」根本没发生。 */
-        const product = window.CompanionProduct;
-        const bridge = product?.bridgeNow?.() || (product?.bridgeFor
-          ? await product.bridgeFor() : window.AstrBotPluginPage);
-        if (!bridge?.apiGet) throw error("bridge_unavailable");
-        const route = relative(path);
-        /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
-           目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
-           `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
-           「未找到该路由」+「Plugin bridge endpoint is invalid.」。
-           同一约定见 product-page.js 的 relative() 注释。 */
-        const response = await Promise.race([
-          method === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
-          new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
-        ]);
-        const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") {
-          throw error(codeOf(wrapped) || "invalid_response", true, typeof wrapped.reason === "string" ? wrapped.reason : "");
-        }
-        let value = wrapped ? wrapped.data : response;
-        /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
-        if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
-            && !hasOwn(response, "status") && hasOwn(response, "data")
-            && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
-          value = response.data;
-        }
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
-        if (method !== "GET") clearReadCache();
-        return value;
-      } catch (problem) {
-        /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
-           常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
-           别把宿主原文同时摊到四张卡上。 */
-        if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
-          throw error("plugin_route_missing");
-        }
-        /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
-           code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
-           confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
-        const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
-        throw problem;
-      } finally { clearTimeout(timer); }
+    function api(method, path, body, query, options = {}) {
+      const verb = String(method || "GET").toUpperCase();
+      const execute = async () => {
+        let timer;
+        try {
+          /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
+             写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
+             用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
+             undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
+             「去等」根本没发生。 */
+          const product = window.CompanionProduct;
+          const bridge = product?.bridgeNow?.() || (product?.bridgeFor
+            ? await product.bridgeFor() : window.AstrBotPluginPage);
+          if (!bridge?.apiGet) throw error("bridge_unavailable");
+          const route = relative(path);
+          /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
+             目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
+             `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
+             「未找到该路由」+「Plugin bridge endpoint is invalid.」。
+             同一约定见 product-page.js 的 relative() 注释。 */
+          const response = await Promise.race([
+            verb === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
+            new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
+          ]);
+          const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
+          if (wrapped?.status === "error") {
+            throw error(codeOf(wrapped) || "invalid_response", true, typeof wrapped.reason === "string" ? wrapped.reason : "");
+          }
+          let value = wrapped ? wrapped.data : response;
+          /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
+          if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
+              && !hasOwn(response, "status") && hasOwn(response, "data")
+              && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
+            value = response.data;
+          }
+          if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
+          if (verb !== "GET") {
+            clearReadCache();
+            product?.invalidateGetCache?.();
+          }
+          return value;
+        } catch (problem) {
+          /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
+             常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
+             别把宿主原文同时摊到四张卡上。 */
+          if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
+            throw error("plugin_route_missing");
+          }
+          /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
+             code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
+             confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
+          const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+          const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+          const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
+          if (routed && !isUncertainCode(routed)) throw error(routed, true);
+          if (isClient4xx && !isUncertainCode(problem?.code || routed)) {
+            throw error(
+              problem?.code || (httpStatus === 413 ? "configuration_payload_too_large" : "configuration_request_invalid"),
+              true,
+              typeof problem?.reason === "string" ? problem.reason : "",
+            );
+          }
+          throw problem;
+        } finally { clearTimeout(timer); }
+      };
+      if (verb !== "GET") {
+        clearReadCache();
+        window.CompanionProduct?.invalidateGetCache?.();
+        return execute();
+      }
+      const product = window.CompanionProduct;
+      const scopePart = scopeKeyOverride || product?.scopeKey?.() || "";
+      const route = relative(path);
+      const dedupKey = `wb|${scopePart}|GET|${route}|${stableQueryKey(query || body)}`;
+      const bypassCache = options?.bypassCache === true;
+      const dedupOnly = options?.dedupOnly === true;
+      if (typeof product?.dedupGet === "function") {
+        return product.dedupGet(dedupKey, execute, {ttlMs: READ_CACHE_MS, bypassCache, dedupOnly});
+      }
+      return localDedupGet(dedupKey, execute, {bypassCache, dedupOnly});
     }
 
     /* 说明与错误接到控件上。屏幕阅读器停在某个输入框时，
@@ -3094,8 +3215,11 @@ window.CompanionWorkbench = (() => {
               ? (window.CompanionProduct?.selection?.() || {}) : {};
             const targetQuery = selection.target_id
               ? {target_id: selection.target_id, ...(selection.role_id ? {role_id: selection.role_id} : {})} : null;
+            const bypassGetCache = Boolean(options?.force || options?.discardDraft || state.stale || options?.allowCache === false);
+            const dedupOnlyGet = !options?.allowCache || keepDraft || Boolean(state.pending);
             payload = await api("GET", endpoint, null,
-              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined));
+              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined),
+              {bypassCache: bypassGetCache, dedupOnly: dedupOnlyGet});
             writeCache(cacheKey, payload);
             break;
           } catch (problem) {
@@ -3375,7 +3499,9 @@ window.CompanionWorkbench = (() => {
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
-        const refused = problem.confirmed || conflict
+        const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+        const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+        const refused = problem.confirmed || conflict || isClient4xx
           || (!!problemCode && !isUncertainCode(problemCode));
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();

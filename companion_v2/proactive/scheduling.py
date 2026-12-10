@@ -156,10 +156,62 @@ class ContactSchedule:
         self.relationship_events = RelationshipContactEvents(contacts, messages)
         self._diagnostics_cleaned_at = None
         self._connection_available = None
+        self._extension_proactive_poller = None
+        self._extension_proactive_has_providers = None
+        self._extension_proactive_signals = []
 
     def bind_connection_gate(self, available):
         """Pause outbound planning for unavailable accounts without retiring a window."""
         self._connection_available = available
+
+    def bind_extension_proactive_poller(self, poller, *, has_providers=None):
+        """Attach an optional zero-overhead proactive signal poller for external extensions."""
+        self._extension_proactive_poller = poller if callable(poller) else None
+        self._extension_proactive_has_providers = has_providers if callable(has_providers) else None
+
+    def _has_extension_proactive_providers(self):
+        if self._closed or not callable(getattr(self, "_extension_proactive_poller", None)):
+            return False
+        check = getattr(self, "_extension_proactive_has_providers", None)
+        if callable(check):
+            try:
+                return bool(check())
+            except Exception:
+                return False
+        return True
+
+    async def poll_extension_proactive(self, *, context=None, scope="private", now=None):
+        """Poll optional extension proactive signals respecting sleep & foreground gates."""
+        if not self._has_extension_proactive_providers():
+            return []
+        at = now if now is not None else self.tasks.now()
+        sleep = from_health_source(self.health_source, at)
+        if sleep is not None and sleep.quiet_until > at:
+            return []
+        if context is not None:
+            from companion_v2.conversation.native_turns import foreground_busy
+            if await asyncio.to_thread(foreground_busy, self.runtime, context, at=at):
+                return []
+        role_id = str(
+            getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or ""
+        ).strip()
+        req_ctx = {
+            "context": context,
+            "scope": scope,
+            "scope_kind": scope,
+            "role_id": role_id,
+            "at": at.isoformat() if hasattr(at, "isoformat") else "",
+        }
+        try:
+            polled = self._extension_proactive_poller(req_ctx, scope=scope)
+            if asyncio.iscoroutine(polled) or hasattr(polled, "__await__"):
+                polled = await polled
+        except Exception:
+            return []
+        if isinstance(polled, list) and polled:
+            self._extension_proactive_signals = polled[:16]
+            return list(self._extension_proactive_signals)
+        return []
 
     def mark_urgent_reminder(self):
         """Wake the existing contact schedule pass without adding another loop."""
@@ -697,6 +749,8 @@ class ContactSchedule:
         result = self._planning_preferences(context, at, preference_cache)
         if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            return None
         instruction, _ = self.bound_role(context, at)
         preferences = require(result)
         if preferences.kill_switch_reason():
@@ -770,6 +824,9 @@ class ContactSchedule:
         if foreground_busy(self.runtime, context, at=at):
             self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
             return None
+        if self.contacts.has_inflight_contact(context, at) is not None:
+            self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
+            return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
         if first is None or at < first:
@@ -788,7 +845,22 @@ class ContactSchedule:
         burst = self.rhythm.burst_slot(context, preferences, at, interaction=interaction,
                                        last_contact=last_contact)
         base_interval = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
-        interval = timedelta(seconds=self.rhythm.interval_seconds(preferences, unanswered=unanswered))
+        interval_sec = self.rhythm.interval_seconds(preferences, unanswered=unanswered)
+        if unanswered > 0 and callable(getattr(self.contacts, "soul_profile_for", None)):
+            from zoneinfo import ZoneInfo
+
+            soul_profile = self.contacts.soul_profile_for(context, batch["role_instruction"])
+            tz_name = preferences.values.get("quiet_timezone", "UTC")
+            try:
+                local_hour = at.astimezone(ZoneInfo(tz_name)).hour
+            except Exception:
+                local_hour = at.hour
+            cadence_mult = (
+                soul_profile.unanswered_cadence_multiplier()
+                * soul_profile.night_cadence_multiplier(local_hour)
+            )
+            interval_sec = max(60, round(interval_sec * cadence_mult))
+        interval = timedelta(seconds=interval_sec)
         opened = first + ((at - first) // interval) * interval
         # All discretionary openings share the stable conversation slot. News
         # polling can mint a fresh opportunity on every tick; using that timestamp
@@ -830,9 +902,24 @@ class ContactSchedule:
             self._note_window(context, row, at, "rhythm", "skipped", "closing_silence", next_at=closing_hold)
             return None
         soft_event_blocked = self._recent_attempt_blocking(context, at, min(base_interval, SOFT_EVENT_MIN_GAP))
-        if soft_event_blocked and burst is None:
-            self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
-            return None
+        if soft_event_blocked:
+            if self.wake_events is not None:
+                nudge_cooldown = min(
+                    base_interval,
+                    timedelta(minutes=max(1, preferences.values["morning_nudge_delay_minutes"])),
+                )
+                if not self._recent_attempt_blocking(context, at, nudge_cooldown):
+                    candidate = self.wake_events.select(context, preferences, at, source=event.source,
+                                                         interaction=interaction)
+                    if candidate is not None and candidate[2].get("action") == "wake_nudge":
+                        opportunity, intents, marker = candidate
+                        intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                            context.scope, at, (event.source,)))) for intent in intents)
+                        return context, opportunity, intents, batch["role_instruction"], {
+                            **origin, "morning_event": marker}
+            if burst is None:
+                self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
+                return None
         if not soft_event_blocked:
             if self.wake_events is not None:
                 candidate = self.wake_events.select(context, preferences, at, source=event.source,
@@ -1401,7 +1488,7 @@ class ContactSchedule:
                 or digest(batch["role_instruction"]) != receipt["role_hash"]):
             raise TaskError("contact_conversation_changed", "diagnostic contact lost its original conversation or persona")
 
-    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction=""):
+    def _followup_candidate(self, context, event, interaction, preferences, at, *, role_instruction="", soul_card=None):
         if (context.scope.kind.value != "private" or preferences.reason("followup")
                 or interaction is None or self.contacts.history is None):
             return None
@@ -1410,7 +1497,13 @@ class ContactSchedule:
         # / reserved personas stay quietly restrained instead of chasing.
         if interaction.get("contacts_since_last_input", 0) > 1:
             return None
-        profile = analyze_persona_proactive_profile(role_instruction)
+        if soul_card is None and role_instruction:
+            from companion_v2.role_work.soul_compiled_card import SoulCardCache, persona_fingerprint
+            soul_card = SoulCardCache(self.runtime).get(
+                persona_fingerprint(role_instruction),
+                owner_key=context.role_binding.role.subject_id,
+            )
+        profile = analyze_persona_proactive_profile(role_instruction, soul_card=soul_card)
         if not profile.allows_unanswered_afterglow:
             return None
         row = self.runtime.read_one("""SELECT d.*, c.contact_id, c.record_json
@@ -1613,7 +1706,7 @@ class ContactSchedule:
         preferences.require_contact("followup")
 
     def _recent_attempt_blocking(self, context, at, cooldown, *, include_skips=False):
-        """True if a recent contact task ran inside the cooldown window.
+        """True if a recent contact task or confirmed delivery ran inside ``cooldown``.
 
         When ``include_skips`` is False, a model ``skip`` retires only its own
         opportunity ID. Ordinary slots check all attempts at the base interval,
@@ -1621,6 +1714,10 @@ class ContactSchedule:
         This avoids both immediate fallback after a skip and treating silence
         from an unsent draft as another unanswered contact.
         """
+        contacts = getattr(self, "contacts", None)
+        delegate = getattr(contacts, "recent_contact_cooldown_blocking", None)
+        if callable(delegate):
+            return delegate(context, at, cooldown, include_skips=include_skips)
         cutoff = stamp(at - cooldown)
         if include_skips:
             latest = cached_read(
@@ -1978,6 +2075,30 @@ class ContactSchedule:
                     continue
                 to_spawn.append((context, task_id))
                 continue
+            if row["judge_state"] in ("admitted", "running", "cancelling"):
+                # Concurrency guard: a judge task already claimed/running in the current live
+                # generation (e.g. spawned concurrently with the tick snapshot) must NOT be
+                # withheld as judge_unknown; only expire it if past deadline or from an old generation.
+                row_keys = row.keys() if hasattr(row, "keys") else ()
+                live_gen = getattr(self.tasks, "generation", None)
+                row_gen = row["judge_generation"] if "judge_generation" in row_keys else None
+                row_deadline = row["judge_deadline_at"] if "judge_deadline_at" in row_keys else None
+                if row_deadline is None and row["judge_record"]:
+                    try:
+                        row_deadline = json.loads(row["judge_record"]).get("spec", {}).get("deadline_at")
+                    except (TypeError, ValueError):
+                        row_deadline = None
+                expired = False
+                if isinstance(row_deadline, str) and row_deadline:
+                    try:
+                        expired = datetime.fromisoformat(row_deadline) <= at
+                    except ValueError:
+                        expired = False
+                if expired:
+                    self._withhold(row, "judge_expired", "主动人格判定已过期，未判定的草稿不发送")
+                    continue
+                if live_gen is None or row_gen is None or row_gen == live_gen:
+                    continue
             self._withhold(row, "judge_unknown", "主动人格判定没有可用结果，未判定的草稿不发送")
         return tuple(to_spawn)
 
@@ -2470,6 +2591,18 @@ class ContactSchedule:
                     self._cursor = 0
                 if native_count < 16:
                     self._native_cursor = 0
+            if self._has_extension_proactive_providers() and available > 0 and rows:
+                first_ctx = None
+                for row in rows:
+                    try:
+                        cand = self._row_context(row)
+                        if getattr(getattr(cand, "scope", None), "kind", None) is ScopeKind.PRIVATE:
+                            first_ctx = cand
+                            break
+                    except Exception:
+                        continue
+                if first_ctx is not None:
+                    await self.poll_extension_proactive(context=first_ctx, scope="private", now=now)
             if not self._closed:
                 await asyncio.to_thread(
                     self._note_coordinator, self.tasks.now(), "running", "contact_schedule_running",

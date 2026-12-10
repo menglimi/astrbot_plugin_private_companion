@@ -471,13 +471,22 @@ class CoreReplyFollowUpGuardTests(unittest.IsolatedAsyncioTestCase):
         t_a = asyncio.create_task(run_a())
         await ready.wait()
 
-        out_b = await asyncio.wait_for(guard.enter(ev_b_same_group, event_ref="eb", channel="group"), timeout=0.5)
+        # Different groups never block each other.
         out_other = await asyncio.wait_for(guard.enter(ev_a_other_group, event_ref="eo", channel="group"), timeout=0.5)
-        self.assertFalse(out_b["waited"])
         self.assertFalse(out_other["waited"])
+
+        # Same-group cross-speaker media must wait until user-A's active turn finishes
+        # so it cannot penetrate into user-A's host turn (G1 isolation).
+        t_b = asyncio.create_task(guard.enter(ev_b_same_group, event_ref="eb", channel="group"))
+        await asyncio.sleep(0.02)
+        self.assertFalse(t_b.done())
 
         release.set()
         await t_a
+        out_b = await asyncio.wait_for(t_b, timeout=0.5)
+        self.assertTrue(out_b["waited"])
+        self.assertEqual(out_b["reason"], "prior_turn_finished")
+        self.assertEqual(out_b["multitarget_slots"], ())
         guard.finish_turn(ev_b_same_group)
         guard.finish_turn(ev_a_other_group)
         self.assertEqual(guard._keys, {})

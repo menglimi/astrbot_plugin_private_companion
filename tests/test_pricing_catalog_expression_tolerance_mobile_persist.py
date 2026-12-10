@@ -396,10 +396,16 @@ class ExpressionLearningToleranceAndDiagnosticsTests(unittest.TestCase):
 
         over_limit = {"summary": "超限", "signals": [self._signal(), self._signal(), self._signal()]}
         with self.assertRaises(TaskError) as limit_err:
-            style_service.parse_output(over_limit, allowed_evidence={"sample:a"}, limit=2)
+            style_service.parse_output(over_limit, allowed_evidence={"sample:a"}, limit=2,
+                                       tolerate_invalid_signals=False)
         self.assertEqual(limit_err.exception.code, "expression_output_invalid")
         self.assertEqual(limit_err.exception.details["parse_error"], "invalid_shape")
         self.assertEqual(limit_err.exception.details["field_path"], "signals")
+
+        with self.assertLogs("companion_v2.expression.learning", level="WARNING"):
+            kept = style_service.parse_output(over_limit, allowed_evidence={"sample:a"}, limit=2)
+        self.assertEqual(len(kept.signals), 2)
+        self.assertEqual(kept.truncated_signals, 1)
 
     def test_note_refusal_logs_parse_diagnostic_instead_of_ceiling_mismatch(self):
         svc = style_service.ExpressionStyleService.__new__(style_service.ExpressionStyleService)

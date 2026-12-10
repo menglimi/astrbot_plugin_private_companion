@@ -19,6 +19,8 @@ from astrbot.core.config import DEFAULT_CONFIG
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from companion_v2.conversation.reset import ConversationWindow, reset_window
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard
+from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain
@@ -178,6 +180,10 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.configure_participation(context, enable_group_interjection=True, group_interject_max_daily=0,
                                      group_interject_min_interval_minutes=33)
         event = self.event("core-effective-hints", "这也太离谱了")
+        event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
         prepared = await self.core_turn(event)
         self.assertIn("group_participation", prepared["context_sections"])
         payload, facts = self._participation_facts(event)
@@ -247,6 +253,10 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.configure_participation(context, enable_group_interjection=True, group_interject_max_daily=2,
                                      group_interject_min_interval_minutes=33)
         event = self.event("core-autonomous-1", "这也太离谱了")
+        event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
         prepared = await self.core_turn(event)
         await self.choose(event, "reply", reason="这个梗自然能接上")
         await self.core_send(event, "哈哈真的离谱")
@@ -318,7 +328,14 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         owner.write(target, fields, changes={CONFIG_GROUP + ".enable_group_interjection": True}, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
         self.assertFalse((await self.candidate(self.event("no-opening", "晚饭吃面")))["admitted"])
-        self.assertEqual((await self.candidate(self.event("opening", "这也太离谱了")))["reason"], "interjection")
+        # Without a Laya bundle, slang text alone no longer fires a hardcoded Chinese regex.
+        self.assertFalse((await self.candidate(self.event("no-bundle-opening", "这也太离谱了")))["admitted"])
+        opening_event = self.event("opening", "这也太离谱了")
+        opening_event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
+        self.assertEqual((await self.candidate(opening_event))["reason"], "interjection")
         for index in range(3):
             self.clock.advance(timedelta(seconds=1))
             self.assertFalse((await self.candidate(self.event("silent-repeat-" + str(index), "好", sender=str(210 + index))))["admitted"])

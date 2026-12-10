@@ -198,6 +198,10 @@ def _validate_cooldown_days(value):
     return value
 
 
+THERMAL_TIERS = frozenset({"", "freezing", "cold", "cool", "mild", "warm", "hot"})
+BOTTOM_KINDS = frozenset({"", "pants", "skirt", "dress", "shorts", "none"})
+
+
 @dataclass(frozen=True)
 class WardrobeItem:
     """An entry in the role's wardrobe; the picture, if any, is a reference asset."""
@@ -217,6 +221,11 @@ class WardrobeItem:
     season_tags: tuple[str, ...] = ()
     last_worn_at: str | None = None
     rotation_cooldown_days: int = 0
+    garment_tags_en: tuple[str, ...] = ()
+    thermal_tier: str = ""
+    rain_friendly: bool = False
+    bottom_kind: str = ""
+    cozy: bool = False
 
     def __post_init__(self):
         _opaque(self.item_id, field="item_id", maximum=128)
@@ -242,6 +251,19 @@ class WardrobeItem:
         _validate_tag_tuple(self.season_tags, field="season_tags")
         _validate_last_worn_at(self.last_worn_at)
         _validate_cooldown_days(self.rotation_cooldown_days)
+        _validate_tag_tuple(self.garment_tags_en, field="garment_tags_en")
+        tier = str(self.thermal_tier or "").strip().lower()
+        if tier not in THERMAL_TIERS:
+            raise ReferenceValidationError("thermal_tier must be a declared thermal enum")
+        object.__setattr__(self, "thermal_tier", tier)
+        if type(self.rain_friendly) is not bool:
+            raise ReferenceValidationError("rain_friendly must be boolean")
+        bkind = str(self.bottom_kind or "").strip().lower()
+        if bkind not in BOTTOM_KINDS:
+            raise ReferenceValidationError("bottom_kind must be a declared bottom kind enum")
+        object.__setattr__(self, "bottom_kind", bkind)
+        if type(self.cozy) is not bool:
+            raise ReferenceValidationError("cozy must be boolean")
 
     @property
     def is_intimate(self) -> bool:

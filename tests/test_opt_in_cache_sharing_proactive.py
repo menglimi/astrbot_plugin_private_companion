@@ -115,7 +115,7 @@ class SanitizationAndHistoryUnitTests(unittest.TestCase):
     def test_default_configuration_is_safe_off(self):
         fields = {field.field_id: field for field in configuration_fields()}
         self.assertIn(GROUP + ".cache_sharing_proactive", fields)
-        self.assertIs(fields[GROUP + ".cache_sharing_proactive"].default, False)
+        self.assertIs(fields[GROUP + ".cache_sharing_proactive"].default, True)
         turns_field = fields[GROUP + ".cache_sharing_history_turns"]
         self.assertEqual(turns_field.default, 8)
         self.assertEqual(turns_field.minimum, 0)
@@ -308,6 +308,7 @@ class CacheSharingIntegrationTests(ContactScheduleFixture, unittest.IsolatedAsyn
         app = await self.enabled()
         ctx = self.contact_context()
         persona = "你是安静的讲述者。"
+        self.settings(app, {"cache_sharing_proactive": False}).unwrap()
         await app.proactive.record_foreground_prefix(ctx, role_instruction=persona)
         self.assertIsNone(app.foreground_prefix_cache.get_cached(ctx, role_instruction=persona))
 
@@ -337,9 +338,10 @@ class CacheSharingIntegrationTests(ContactScheduleFixture, unittest.IsolatedAsyn
         )
         app.foreground_prefix_cache.record(ctx, dirty_fg, role_instruction=persona_text, at=now)
 
-        # 1. Default config has cache_sharing_proactive == False -> standard path!
+        # 1. Default config has cache_sharing_proactive == True; explicit opt-out uses standard path!
         prefs_default = self.preferences(app, ctx, now)
-        self.assertFalse(prefs_default.values["cache_sharing_proactive"])
+        self.assertTrue(prefs_default.values["cache_sharing_proactive"])
+        self.settings(app, {"cache_sharing_proactive": False}).unwrap()
         opp_off = self.opportunity("opp-default-off")
         res_off = await app.proactive.contact(
             ctx, opp_off, (self.intent(opp_off, purpose="chat", summary="随便聊聊"),),

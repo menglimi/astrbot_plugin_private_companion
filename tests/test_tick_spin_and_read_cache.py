@@ -409,7 +409,7 @@ class RevisionReadCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         rhythm = ContactRhythm(runtime)
         prefs = app.proactive.preferences.read(context, observed_at=NOW).unwrap()
 
-        def run_one_tick_reads():
+        def run_one_tick_reads(at=NOW):
             personas.route(context.scope)
             personas.resolve(context.scope, observed_at=NOW)
             identity.resolve_role(context.scope, observed_at=NOW)
@@ -420,7 +420,7 @@ class RevisionReadCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase):
             body_clock.episodes(context)
             foreground_busy(runtime, context)
             rhythm.first_opening(context, prefs, NOW, input_at=NOW - timedelta(hours=2))
-            app.contact_schedule._recent_attempt_blocking(context, NOW, timedelta(minutes=30))
+            app.contact_schedule._recent_attempt_blocking(context, at, timedelta(minutes=30))
 
         # Measure 5 uncached passes (simulating pre-fix cold reads every tick).
         with QueryCounter(runtime, config_store) as uncached:
@@ -432,8 +432,8 @@ class RevisionReadCacheTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         runtime.invalidate_read_cache()
         run_one_tick_reads()
         with QueryCounter(runtime, config_store) as cached:
-            for _ in range(5):
-                run_one_tick_reads()
+            for second in range(1, 6):
+                run_one_tick_reads(NOW + timedelta(seconds=second))
 
         self.assertGreater(uncached.total, 40)
         self.assertEqual(cached.total, 0)

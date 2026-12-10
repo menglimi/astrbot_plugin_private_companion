@@ -84,16 +84,20 @@ def sleep_due_window_expired(now: datetime, next_sleep: datetime, *, window_minu
 def project_sleep_occurrence(body_clock, context, owner, settings: dict, now: datetime) -> tuple[date, datetime]:
     """Project the active or next night sleep occurrence, shared by runtime and status reads.
 
-    Restart recovery is bounded to the configured ``sleep_window_minutes`` (strictly
-    shorter than ``sleep_due_grace_minutes``), while night-sleep coverage recognizes
-    catch-up manual night sleeps across the full grace horizon.
+    Restart and timezone-switch recovery scans back across ``sleep_due_grace_minutes``
+    (matching the grace horizon used by ``sleep_due_window_expired`` and
+    ``night_sleep_covered``) so a brief outage or timezone switch past
+    ``sleep_window_minutes`` catches up tonight's sleep instead of skipping 39+ hours.
     """
     timezone_id = settings["sleep_timezone"]
     bedtime = time.fromisoformat(settings["sleep_time"])
     variation = settings["sleep_variation_minutes"]
     window_minutes = settings["sleep_window_minutes"]
     sleep_minutes = settings["sleep_minutes"]
-    window = timedelta(minutes=window_minutes)
+    grace_minutes = sleep_due_grace_minutes(
+        window_minutes=window_minutes, sleep_minutes=sleep_minutes
+    )
+    window = timedelta(minutes=grace_minutes)
     schedule_day, due = next_bedtime_occurrence(now - window, owner, timezone_id, bedtime, variation)
     request_id = "daily-sleep-" + schedule_day.isoformat()
     covered = body_clock.night_sleep_covered(

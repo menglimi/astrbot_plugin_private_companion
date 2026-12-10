@@ -106,9 +106,23 @@ window.CompanionHomeSidebar = (() => {
     window.addEventListener("resize", () => syncScrollFade());
   }
   function zoneOf({state, life}) {
-    const zone = state?.settings?.planning_timezone || life?.config?.timezone || "Asia/Shanghai";
-    try { new Intl.DateTimeFormat("zh-CN", {timeZone:zone}); return zone; }
-    catch { return "Asia/Shanghai"; }
+    const valid = value => {
+      if (typeof value !== "string" || !value.trim()) return "";
+      const cleaned = value.trim();
+      try { new Intl.DateTimeFormat("zh-CN", {timeZone:cleaned}); return cleaned; }
+      catch { return ""; }
+    };
+    const policy = state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule || null;
+    const mode = String(policy?.timezone_mode || life?.config?.timezone_mode || "").trim().toLowerCase();
+    if (mode === "follow_user") {
+      let localZone = "";
+      try { localZone = valid(Intl.DateTimeFormat().resolvedOptions().timeZone); } catch {}
+      return valid(policy?.effective_role_timezone) || valid(policy?.user_timezone) || localZone || "Asia/Shanghai";
+    }
+    return valid(policy?.effective_role_timezone)
+      || valid(state?.settings?.planning_timezone)
+      || valid(life?.config?.timezone)
+      || "Asia/Shanghai";
   }
   function format(value, zone, options) {
     if (value == null) return "";
@@ -551,6 +565,20 @@ window.CompanionHomeSidebar = (() => {
     }
     return items.sort((a,b)=>(a.start ?? Infinity)-(b.start ?? Infinity) || a.order-b.order || a.key.localeCompare(b.key));
   }
+  function selectCurrentItem(items) {
+    const candidates = (Array.isArray(items) ? items : []).filter(item => item && (item.order === 0 || item.tone === "current"));
+    if (!candidates.length) return null;
+    const durationOf = item => (item.start != null && item.end != null && item.end >= item.start)
+      ? (item.end - item.start) : Infinity;
+    candidates.sort((a, b) =>
+      (a.order === 0 ? 0 : 1) - (b.order === 0 ? 0 : 1)
+      || (b.start ?? -Infinity) - (a.start ?? -Infinity)
+      || durationOf(a) - durationOf(b)
+      || (b.temporary === true ? 1 : 0) - (a.temporary === true ? 1 : 0)
+      || String(b.key || "").localeCompare(String(a.key || ""))
+    );
+    return candidates[0];
+  }
   function renderSchedule(input) {
     const {state, life, loading=false, unavailable=()=>"尚未读取"} = input;
     const now = input.now ?? Date.now(), zone = zoneOf(input), items = agenda(input), messages = [];
@@ -611,7 +639,7 @@ window.CompanionHomeSidebar = (() => {
       }
     }
     const complete = calendarRead && lifeRead;
-    const currentItem = items.find(item => item.order === 0 || item.tone === "current");
+    const currentItem = selectCurrentItem(items);
     const endedCount = items.filter(item => item.end != null && item.end <= now).length;
     const upcomingItems = items.filter(item => item.start != null && item.start > now)
       .sort((a,b) => a.start - b.start || a.order - b.order);
@@ -632,7 +660,7 @@ window.CompanionHomeSidebar = (() => {
                 : {tone:"gap",kicker:"",title:"当前空闲"};
     const nowMinute = minuteOfDay(now, zone) ?? 0;
     const nowPercent = Math.max(0, Math.min(100, nowMinute / dayMinutes * 100));
-    const toneOf = item => item.order === 0 || item.tone === "current" ? "current"
+    const toneOf = item => item === currentItem ? "current"
       : item.tone === "elapsed" || item.tone === "completed" ? "done"
         : item.tone === "proposed" ? "proposed" : "planned";
     const progressNodeCount = items.filter(item => item.start != null).length;
@@ -693,7 +721,7 @@ window.CompanionHomeSidebar = (() => {
       ${list}
       ${messages.length ? `<p class="home-side-warning" role="status">${e(messages.join("；"))}</p>` : ""}
       ${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}
-      <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}时间按 ${e(zone)} 显示</p>`;
+      <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}${((state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule)?.timezone_mode || life?.config?.timezone_mode) === "follow_user" ? `同频陪伴（${e(zone)}）` : `时间按 ${e(zone)} 显示`}</p>`;
   }
-  return {renderState, renderSchedule, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow};
+  return {renderState, renderSchedule, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow};
 })();

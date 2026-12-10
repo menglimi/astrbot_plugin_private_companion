@@ -9,6 +9,7 @@ import inspect
 import logging
 import re
 import textwrap
+from typing import Any
 import weakref
 
 from astrbot.core.message.components import Node, Plain, Record
@@ -21,7 +22,12 @@ from companion_v2.conversation.segment_control import (
     controlled_parts,
 )
 from companion_v2.conversation.stream_segments import TextSegmentStream
-from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
+from companion_v2.conversation.text_processing import (
+    InternalExpressionProtocolFilter,
+    REPLY_TARGET_TAG_NAME,
+    parse_reply_target_attrs,
+    split_reply_target_blocks,
+)
 from companion_v2.conversation.voice_markup import (
     BREEZE_BODY_CUES,
     VOICE_PROTOCOL_GT,
@@ -289,6 +295,27 @@ def prepare_core_result_decoration(event, *, astrbot_config=None):
     if not chain:
         return
 
+    from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+    bundle = event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    has_multitarget = bool(
+        (isinstance(bundle, Mapping) and bundle.get("slots"))
+        or any(isinstance(part, Plain) and _STREAM_REPLY_TARGET_TAG_RE.search(part.text or "") for part in chain)
+    )
+    if has_multitarget:
+        from .core_reply_t2i import capture_deferred_core_t2i
+        capture_deferred_core_t2i(event, result, astrbot_config=astrbot_config)
+        if getattr(result, "use_t2i_", None) is not False:
+            result.use_t2i_ = False
+        core["_prepared_decoration"] = {
+            "result": result,
+            "plain_texts": tuple(part.text for part in chain if isinstance(part, Plain)),
+            "owns_delivery": True,
+            "source_has_node": any(isinstance(part, Node) for part in chain),
+            "runs": (),
+            "unwrapped": False,
+        }
+        return
+
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
     seg_policy = seg_state.get("policy") if isinstance(seg_state, dict) else None
 
@@ -456,10 +483,22 @@ def prepare_core_reply_segmentation(event):
             init_core_voice_segment_prefetch,
         )
         message = capture_core_voice_message(event, message)
-        from .core_reply_idempotency import mark_native_tool_checked, should_drop_native_tool_response
+        from .core_reply_idempotency import (
+            evaluate_completed_turn_suppression,
+            mark_native_tool_checked,
+            should_drop_native_tool_response,
+        )
         already_native_parts = _already_native_parts(event, message)
-        if not already_native_parts and should_drop_native_tool_response(event, message):
-            return None
+        if not already_native_parts:
+            suppress_turn, reaction_only, _reason = evaluate_completed_turn_suppression(event, message)
+            if suppress_turn:
+                if reaction_only:
+                    deliver_reaction = core.get("_deliver_deferred_reaction")
+                    if callable(deliver_reaction):
+                        await deliver_reaction(*args, **kwargs)
+                return None
+            if should_drop_native_tool_response(event, message):
+                return None
         if (prepared.get("channel") == "private" and is_core_reply_stream(event)
                 and not core.get("_buffered_stream_delivering")):
             try:
@@ -509,6 +548,89 @@ def prepare_core_reply_segmentation(event):
                 core.pop("outbound_first_text_segment", None)
         result = None
         presentation = core_reply_presentation(event)
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        from .core_reply_outbound import resolve_multitarget_route
+        bundle = event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+        raw_plain = sent_core_text(message)
+        has_multitarget = bool(
+            (isinstance(bundle, Mapping) and bundle.get("slots"))
+            or (raw_plain and "reply" in raw_plain.casefold() and _STREAM_REPLY_TARGET_TAG_RE.search(raw_plain))
+        )
+        if has_multitarget and raw_plain:
+            routed_blocks = split_reply_target_blocks(raw_plain)
+            non_plain = [
+                part for part in (getattr(message, "chain", ()) or ())
+                if not isinstance(part, Plain)
+            ]
+            slot_first_sent: set[str] = set()
+            planned_items: list[tuple[dict | None, Any]] = []
+            recalled_any_block = False
+            for block in routed_blocks:
+                route = resolve_multitarget_route(bundle, block.get("attrs"))
+                if isinstance(route, Mapping) and route.get("recalled"):
+                    recalled_any_block = True
+                    continue
+                block_msg = MessageChain(chain=[Plain(block.get("text") or "")])
+                block_parts = split_message(
+                    block_msg, policy, presentation,
+                    scope_kind=prepared.get("channel", "private"),
+                    tool_names=core.get("_native_tool_names", ()),
+                )
+                for bpart in block_parts:
+                    planned_items.append((route, bpart))
+            if non_plain:
+                if planned_items:
+                    first_route, first_part = planned_items[0]
+                    derive = getattr(first_part, "derive", None)
+                    combined_chain = [*non_plain, *getattr(first_part, "chain", ())]
+                    updated_first = derive(combined_chain) if callable(derive) else MessageChain(chain=combined_chain)
+                    setattr(updated_first, MARKED, True)
+                    if presentation is not None:
+                        mark_presented(updated_first, presentation)
+                    planned_items[0] = (first_route, updated_first)
+                elif not recalled_any_block:
+                    fallback_chain = MessageChain(chain=non_plain)
+                    setattr(fallback_chain, MARKED, True)
+                    planned_items.append((resolve_multitarget_route(bundle, None), fallback_chain))
+            if not planned_items:
+                if presentation is not None and not recalled_any_block:
+                    note_removed_text(event)
+                return None
+            total_planned = len(planned_items)
+            init_core_voice_segment_prefetch(
+                core, prepared, tuple(item[1] for item in planned_items), event=event,
+            )
+            try:
+                for index, (route, part) in enumerate(planned_items):
+                    if state["stopped"] or core.get("silent_suppressed"):
+                        state["stopped"] = True
+                        break
+                    core["voice_segment_index"], core["voice_segment_count"] = index, total_planned
+                    core["outbound_first_text_segment"] = 0
+                    if isinstance(route, Mapping):
+                        slot_id = str(route.get("slot") or "")
+                        is_first_for_slot = bool(route.get("valid") and slot_id and slot_id not in slot_first_sent)
+                        core["_multitarget_active_route"] = {**route, "first_for_slot": is_first_for_slot}
+                    else:
+                        core.pop("_multitarget_active_route", None)
+                    sent_before = state["sent"]
+                    try:
+                        result = await _send_part(event, state, mark_native_tool_checked(part), args, kwargs)
+                    finally:
+                        core.pop("voice_segment_index", None)
+                        core.pop("voice_segment_count", None)
+                        core.pop("outbound_first_text_segment", None)
+                        core.pop("_multitarget_active_route", None)
+                    if state["sent"] > sent_before and isinstance(route, Mapping) and route.get("valid") and route.get("slot"):
+                        slot_first_sent.add(str(route["slot"]))
+                    if state["stopped"] or core.get("silent_suppressed"):
+                        state["stopped"] = True
+                        break
+            finally:
+                await cancel_core_voice_segment_prefetch(core)
+                from .core_reply_reaction_delivery import cancel_core_reaction_prefetch
+                cancel_core_reaction_prefetch(core)
+            return result
         dec = core.get("_prepared_decoration")
         pre_split = dec.get("runs") if isinstance(dec, dict) else None
         parts = split_message(message, policy, presentation,
@@ -529,11 +651,14 @@ def prepare_core_reply_segmentation(event):
         first_text_segment = next((index for index, part in enumerate(parts)
                                    if sent_core_text(part).strip()), 0)
         init_core_voice_segment_prefetch(core, prepared, parts, event=event)
+        group_channel = prepared.get("channel") == "group"
         try:
             for index, part in enumerate(parts):
                 if state["stopped"] or core.get("silent_suppressed"):
                     state["stopped"] = True
                     break
+                if group_channel and should_drop_native_tool_response(event, part):
+                    continue
                 core["voice_segment_index"], core["voice_segment_count"] = index, len(parts)
                 core["outbound_first_text_segment"] = first_text_segment
                 try:
@@ -962,8 +1087,12 @@ async def _send_part(event, state, part, args=(), kwargs=None):
             return None
         attempts = core["send_attempts"]
         sent_before = state["sent"]
-        with managed_core_delivery(event):
-            result = await state["send"](part, *args, **(kwargs or {}))
+        core["_memory_segment_handled_by_seg"] = True
+        try:
+            with managed_core_delivery(event):
+                result = await state["send"](part, *args, **(kwargs or {}))
+        finally:
+            core.pop("_memory_segment_handled_by_seg", None)
     except BaseException:
         # RespondStage catches send failures per component. A later component
         # must not continue after authorization denial or an unknown send.
@@ -974,13 +1103,42 @@ async def _send_part(event, state, part, args=(), kwargs=None):
     if core.get("silent_suppressed") or core.get("reply_interrupted"):
         state["stopped"] = True
         return None
+    delivered = False
     if core["send_attempts"] > attempts:
         state["sent"] += 1
+        delivered = True
     elif state["sent"] == sent_before:
         # Group streaming can send through the frozen transport without the
         # outer tracking wrapper, so send_attempts may not move.  A confirmed
         # return still advances the part counter and preserves the gap.
         state["sent"] += 1
+        delivered = True
+    if delivered:
+        sent_text = sent_core_text(part).strip()
+        if sent_text:
+            from .core_reply_followup_guard import _event_display_name, event_sender_id
+            from .core_reply_outbound import record_memory_outgoing_segment
+            active_route = core.get("_multitarget_active_route")
+            if isinstance(active_route, Mapping):
+                target_sender = str(active_route.get("sender_id") or "") if active_route.get("valid") else ""
+                target_name = str(active_route.get("display_name") or "") if active_route.get("valid") else ""
+                quote_mid = str(active_route.get("quote_msg_id") or "") if active_route.get("valid") else ""
+            else:
+                prepared_ctx = core.get("prepared") if isinstance(core.get("prepared"), Mapping) else {}
+                captured = prepared_ctx.get("native_input")
+                target_sender = (
+                    str(getattr(getattr(captured, "principal", None), "native_account_id", "") or "")
+                    or event_sender_id(event)
+                )
+                target_name = _event_display_name(event, "")
+                quote_mid = str(prepared_ctx.get("event_id") or "")
+            record_memory_outgoing_segment(
+                event,
+                target_sender_id=target_sender,
+                target_sender_name=target_name,
+                quote_msg_id=quote_mid,
+                text=sent_text,
+            )
     return result
 
 
@@ -1024,6 +1182,10 @@ def uses_managed_core_stream(event):
     prepared = core.get("prepared")
     if not isinstance(prepared, Mapping):
         return False
+    from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+    bundle = event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(event, "get_extra", None)) else None
+    if isinstance(bundle, Mapping) and bundle.get("slots"):
+        return True
     seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
     policy = seg_state.get("policy") if isinstance(seg_state, Mapping) else None
     seg_enabled = bool(getattr(policy, "enabled", False))
@@ -1092,6 +1254,17 @@ _STREAM_VOICE_TAG_RE = re.compile(
     rf"{VOICE_PROTOCOL_LT}\s*(?P<close>/?)\s*(?P<name>{VOICE_TAG_NAME_PATTERN})"
     rf"(?P<attrs>(?:\s+[^<>＜＞]*?)?)\s*(?P<self>/?)\s*{VOICE_PROTOCOL_GT}",
     re.I,
+)
+_STREAM_REPLY_TARGET_TAG_RE = re.compile(
+    rf"(?<!<){VOICE_PROTOCOL_LT}\s*(?P<close>/)?\s*(?P<name>{REPLY_TARGET_TAG_NAME})"
+    rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>＜＞]*?)(?P<self>/)?\s*{VOICE_PROTOCOL_GT}",
+    re.I | re.S,
+)
+_STREAM_VOICE_OR_REPLY_TAG_RE = re.compile(
+    rf"(?<!<){VOICE_PROTOCOL_LT}\s*(?P<close>/)?\s*"
+    rf"(?:(?P<voice_name>{VOICE_TAG_NAME_PATTERN})|(?P<reply_name>{REPLY_TARGET_TAG_NAME}))"
+    rf"(?=$|[^A-Za-z0-9_-])(?P<attrs>[^<>＜＞]*?)(?P<self>/)?\s*{VOICE_PROTOCOL_GT}",
+    re.I | re.S,
 )
 _STREAM_STYLE_SING_RE = re.compile(r"""(?:^|\s)style\s*=\s*(?:"sing"|'sing'|sing\b)""", re.I)
 _STREAM_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -1246,6 +1419,7 @@ class _StreamingVoiceProtocolFilter:
         self._inner = InternalExpressionProtocolFilter(
             on_block=on_block,
             preserve_voice_tags=bool(voice_policy.uses_model_tags),
+            preserve_reply_target_tags=True,
         )
         self._body_stripper = _StreamingCueStripper(self._body_cleaner)
         self._visible_chunks: list[str] = []
@@ -1257,6 +1431,8 @@ class _StreamingVoiceProtocolFilter:
         self._code_fence: tuple[str, int] | None = None
         self._at_line_start = True
         self._fence_line_buf = ""
+        self._reply_target_open: dict | None = None
+        self._active_events: list[tuple[str, Any]] | None = None
 
     @property
     def _in_code_fence(self) -> bool:
@@ -1287,6 +1463,8 @@ class _StreamingVoiceProtocolFilter:
         if not text:
             return
         out.append(text)
+        if self._active_events is not None:
+            self._active_events.append(("text", text))
         self._visible_chunks.append(text)
         self._visible_len += len(text)
 
@@ -1502,7 +1680,7 @@ class _StreamingVoiceProtocolFilter:
         if not chunk:
             return
         pos = 0
-        for match in _STREAM_VOICE_TAG_RE.finditer(chunk):
+        for match in _STREAM_VOICE_OR_REPLY_TAG_RE.finditer(chunk):
             before = chunk[pos:match.start()]
             if before:
                 self._consume_text_segment(before, out)
@@ -1515,6 +1693,21 @@ class _StreamingVoiceProtocolFilter:
             is_close = bool(match.group("close"))
             is_self = bool(match.group("self"))
             attrs = match.group("attrs") or ""
+            if match.group("reply_name"):
+                self._close_active_voice(out)
+                self._resolve_pending_fallback(out, force=True)
+                self._flush_body(out)
+                if is_close:
+                    self._reply_target_open = None
+                    if self._active_events is not None:
+                        self._active_events.append(("target_close", None))
+                elif not is_self:
+                    parsed_attrs = parse_reply_target_attrs(attrs)
+                    self._reply_target_open = parsed_attrs
+                    if self._active_events is not None:
+                        self._active_events.append(("target_open", parsed_attrs))
+                pos = match.end()
+                continue
             if is_close:
                 self._close_active_voice(out)
             elif not is_self:
@@ -1562,6 +1755,21 @@ class _StreamingVoiceProtocolFilter:
         self._consume_inner_output(inner_out, out)
         return "".join(out)
 
+    def feed_routed(self, text: str) -> list[tuple[str, Any]]:
+        if type(text) is not str or not text:
+            return []
+        inner_out = self._inner.feed(text)
+        if not inner_out:
+            return []
+        events: list[tuple[str, Any]] = []
+        out: list[str] = []
+        self._active_events = events
+        try:
+            self._consume_inner_output(inner_out, out)
+        finally:
+            self._active_events = None
+        return events
+
     def flush_segment(self) -> str:
         """Flush pending plain text before an inline non-Plain component without ending the stream."""
         out: list[str] = []
@@ -1579,6 +1787,15 @@ class _StreamingVoiceProtocolFilter:
         self._flush_body_stripper(out)
         return "".join(out)
 
+    def flush_segment_routed(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        self._active_events = events
+        try:
+            self.flush_segment()
+        finally:
+            self._active_events = None
+        return events
+
     def finish(self) -> str:
         out: list[str] = []
         inner_tail = self._inner.finish()
@@ -1588,6 +1805,18 @@ class _StreamingVoiceProtocolFilter:
         self._resolve_pending_fallback(out, force=True)
         self._flush_body(out)
         return "".join(out)
+
+    def finish_routed(self) -> list[tuple[str, Any]]:
+        events: list[tuple[str, Any]] = []
+        self._active_events = events
+        try:
+            self.finish()
+            if self._reply_target_open is not None:
+                self._reply_target_open = None
+                events.append(("target_close", None))
+        finally:
+            self._active_events = None
+        return events
 
 
 def _strip_stray_voice_markup_chain(message):
@@ -1652,7 +1881,18 @@ async def send_managed_core_stream(event, generator):
             if callable(squash):
                 squash()
             capture_core_reaction_intent(event, buffered)
-            buffered = strip_internal_expression_message(buffered)
+            from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            buffered_bundle = (
+                event.get_extra(GROUP_MULTITARGET_EXTRA)
+                if callable(getattr(event, "get_extra", None))
+                else None
+            )
+            buffered = strip_internal_expression_message(
+                buffered,
+                preserve_reply_target=bool(
+                    state is not None and isinstance(buffered_bundle, Mapping) and buffered_bundle.get("slots")
+                ),
+            )
             if buffered is None:
                 return None
             buffered = capture_core_voice_message(event, buffered)
@@ -1684,6 +1924,20 @@ async def send_managed_core_stream(event, generator):
         text_stream = TextSegmentStream(policy)
         text_sequence = 0
         sent_any_text = False
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        from .core_reply_outbound import resolve_multitarget_route
+        multitarget_bundle = (
+            event.get_extra(GROUP_MULTITARGET_EXTRA)
+            if callable(getattr(event, "get_extra", None))
+            else None
+        )
+        active_route = resolve_multitarget_route(multitarget_bundle, None)
+        slot_first_sent: set[str] = set()
+        slot_deliveries: dict[str, dict[str, Any]] = {}
+        slot_delivery_order: list[str] = []
+        slot_visible_ranges: list[tuple[str, int, int]] = []
+        tracked_visible_cursor = 0
+        recalled_any_slot = False
 
         def _on_control_block(canonical, _attrs, _body, raw):
             if canonical == "pc_reaction_expression":
@@ -1733,6 +1987,9 @@ async def send_managed_core_stream(event, generator):
             nonlocal text_sequence, sent_any_text
             if not parts:
                 return
+            from .core_reply_idempotency import evaluate_completed_turn_suppression
+            if isinstance(active_route, Mapping) and active_route.get("recalled"):
+                return
             _sync_incremental_voice()
             total_parts = len(parts)
             with managed_core_delivery(event):
@@ -1741,11 +1998,30 @@ async def send_managed_core_stream(event, generator):
                         state["stopped"] = True
                         break
                     chain = MessageChain(chain=[Plain(body)])
+                    suppress_turn, reaction_only, _reason = evaluate_completed_turn_suppression(event, chain)
+                    if suppress_turn:
+                        if reaction_only:
+                            deliver_reaction = core.get("_deliver_deferred_reaction")
+                            if callable(deliver_reaction):
+                                await deliver_reaction()
+                        state["stopped"] = True
+                        break
                     setattr(chain, MARKED, True)
                     is_last_bubble = final and idx == total_parts - 1
                     core["voice_segment_index"] = text_sequence
                     core["voice_segment_count"] = (text_sequence + 1) if is_last_bubble else (text_sequence + 2)
                     core["outbound_first_text_segment"] = 0
+                    if isinstance(active_route, Mapping):
+                        slot_id = str(active_route.get("slot") or "")
+                        is_first_for_slot = bool(
+                            active_route.get("valid") and slot_id and slot_id not in slot_first_sent
+                        )
+                        core["_multitarget_active_route"] = {
+                            **active_route,
+                            "first_for_slot": is_first_for_slot,
+                        }
+                    else:
+                        core.pop("_multitarget_active_route", None)
                     sent_before = state["sent"]
                     try:
                         await _send_part(event, state, chain)
@@ -1753,9 +2029,55 @@ async def send_managed_core_stream(event, generator):
                         core.pop("voice_segment_index", None)
                         core.pop("voice_segment_count", None)
                         core.pop("outbound_first_text_segment", None)
+                        core.pop("_multitarget_active_route", None)
                     if state["sent"] > sent_before:
                         text_sequence += 1
                         sent_any_text = True
+                        if isinstance(active_route, Mapping) and active_route.get("valid") and active_route.get("slot"):
+                            sid = str(active_route["slot"])
+                            slot_first_sent.add(sid)
+                            entry = slot_deliveries.get(sid)
+                            if entry is None:
+                                entry = {
+                                    "slot": sid,
+                                    "sender_id": str(active_route.get("sender_id") or ""),
+                                    "quote_msg_id": str(active_route.get("quote_msg_id") or ""),
+                                    "chunks": [],
+                                }
+                                slot_deliveries[sid] = entry
+                                slot_delivery_order.append(sid)
+                            if body.strip():
+                                entry["chunks"].append(body.strip())
+
+        async def consume_routed(routed_events):
+            nonlocal text_stream, active_route, tracked_visible_cursor, recalled_any_slot
+            for ev_kind, payload in routed_events:
+                if state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core):
+                    state["stopped"] = True
+                    break
+                if ev_kind == "target_open":
+                    flushed = text_stream.finish()
+                    if flushed:
+                        await publish(flushed, final=False)
+                    text_stream = TextSegmentStream(policy)
+                    active_route = resolve_multitarget_route(multitarget_bundle, payload)
+                    if isinstance(active_route, Mapping) and active_route.get("recalled"):
+                        recalled_any_slot = True
+                elif ev_kind == "target_close":
+                    flushed = text_stream.finish()
+                    if flushed:
+                        await publish(flushed, final=False)
+                    text_stream = TextSegmentStream(policy)
+                    active_route = resolve_multitarget_route(multitarget_bundle, None)
+                elif ev_kind == "text" and payload:
+                    start_off = tracked_visible_cursor
+                    tracked_visible_cursor += len(payload)
+                    if isinstance(active_route, Mapping) and active_route.get("recalled"):
+                        recalled_any_slot = True
+                        continue
+                    if isinstance(active_route, Mapping) and active_route.get("valid") and active_route.get("slot"):
+                        slot_visible_ranges.append((str(active_route["slot"]), start_off, tracked_visible_cursor))
+                    await publish(text_stream.feed(payload), final=False)
 
         try:
             async for chunk in generator:
@@ -1767,21 +2089,21 @@ async def send_managed_core_stream(event, generator):
                 components = [Plain(chunk)] if isinstance(chunk, str) else getattr(chunk, "chain", ())
                 for component in components:
                     if isinstance(component, Plain):
-                        visible = protocol.feed(component.text)
-                        if visible:
-                            await publish(text_stream.feed(visible), final=False)
+                        routed = protocol.feed_routed(component.text)
+                        if routed:
+                            await consume_routed(routed)
                     else:
-                        trailing = protocol.flush_segment()
-                        if trailing:
-                            await publish(text_stream.feed(trailing), final=False)
+                        routed_tail = protocol.flush_segment_routed()
+                        if routed_tail:
+                            await consume_routed(routed_tail)
                         await publish(text_stream.finish(), final=False)
                         text_stream = TextSegmentStream(policy)
                         with managed_core_delivery(event):
                             await _send_part(event, state, MessageChain(chain=[component]))
             if not (state["stopped"] or core.get("silent_suppressed") or private_reply_interrupted(core)):
-                trailing = protocol.finish()
-                if trailing:
-                    await publish(text_stream.feed(trailing), final=False)
+                routed_tail = protocol.finish_routed()
+                if routed_tail:
+                    await consume_routed(routed_tail)
                 final_parts = text_stream.finish()
                 if final_parts:
                     await publish(final_parts, final=True)
@@ -1792,17 +2114,63 @@ async def send_managed_core_stream(event, generator):
                     renderer = runtime.get("renderer") if isinstance(runtime, dict) else None
                     delivery = runtime.get("delivery") if isinstance(runtime, dict) else None
                     if callable(renderer):
+                        raw_spans = protocol.voice_spans()
                         spans = tuple(
                             (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
-                            for offset, spoken, lang, _singing in protocol.voice_spans()
+                            for offset, spoken, lang, _singing in raw_spans
                         )
-                        voice_spec = {
-                            "visible_text": protocol.visible_text,
-                            "spans": spans,
-                            "singing": bool(singsing and protocol.voice_singing),
-                            "renderer": renderer,
-                            "delivery": delivery,
-                        }
+                        slot_specs = ()
+                        built_specs = []
+                        if len(slot_delivery_order) >= 2 or (recalled_any_slot and len(slot_delivery_order) == 1):
+                            for sid in slot_delivery_order:
+                                info = slot_deliveries[sid]
+                                slot_ranges = [
+                                    (s_off, e_off)
+                                    for r_sid, s_off, e_off in slot_visible_ranges
+                                    if r_sid == sid
+                                ]
+                                slot_spans = tuple(
+                                    (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                                    for offset, spoken, lang, _singing in raw_spans
+                                    if any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
+                                )
+                                slot_singing = bool(singsing and any(
+                                    sp_sing for offset, _spoken, _lang, sp_sing in raw_spans
+                                    if any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
+                                ))
+                                slot_vis = "\n".join(info["chunks"]).strip()
+                                if slot_vis or slot_spans:
+                                    built_specs.append({
+                                        "slot": sid,
+                                        "sender_id": info["sender_id"],
+                                        "quote_msg_id": info["quote_msg_id"],
+                                        "visible_text": slot_vis,
+                                        "spans": slot_spans,
+                                        "singing": slot_singing,
+                                    })
+                        if recalled_any_slot and not built_specs:
+                            voice_spec = None
+                        elif recalled_any_slot and len(built_specs) == 1:
+                            only_spec = built_specs[0]
+                            voice_spec = {
+                                "visible_text": only_spec["visible_text"],
+                                "spans": only_spec["spans"],
+                                "singing": only_spec["singing"],
+                                "quote_msg_id": only_spec["quote_msg_id"],
+                                "renderer": renderer,
+                                "delivery": delivery,
+                                "slot_specs": (),
+                            }
+                        else:
+                            slot_specs = tuple(built_specs) if len(built_specs) >= 2 else ()
+                            voice_spec = {
+                                "visible_text": protocol.visible_text,
+                                "spans": spans,
+                                "singing": bool(singsing and protocol.voice_singing),
+                                "renderer": renderer,
+                                "delivery": delivery,
+                                "slot_specs": slot_specs,
+                            }
 
                 deliver_reaction = False
                 if sent_any_text:

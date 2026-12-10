@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, stamp
+from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
 
 from .configuration import local_time
 from .contact_models import ContactIntent
@@ -56,10 +57,15 @@ class MealContactEvents:
         index = int(digest(["meal-angle-v2", context.key, day.isoformat(), name])[:8], 16)
         return MEAL_ANGLES[index % len(MEAL_ANGLES)]
 
+    def _zone_policy(self, context, preferences):
+        return resolve_role_timezone_policy(
+            self.runtime, context, user_timezone=preferences.values["quiet_timezone"])
+
     def _slots(self, context, preferences, at):
         if not preferences.values["meal_checkin_enabled"] or preferences.reason("meal"):
             return ()
-        zone = ZoneInfo(preferences.values["quiet_timezone"])
+        policy = self._zone_policy(context, preferences)
+        zone = ZoneInfo(policy.effective_role_timezone)
         day = at.astimezone(zone).date()
         window = self._window(preferences)
         allowed = self._daily_plan(context, day)
@@ -90,8 +96,11 @@ class MealContactEvents:
                     "SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,)):
                 continue
             angle = self._angle(context, day, name)
+            policy = self._zone_policy(context, preferences)
+            tz_prefix = (f"按角色当前所在时区（{policy.effective_role_timezone}）"
+                         if policy.is_cross_timezone else "按当前免打扰时区")
             thought = Thought("meal-checkin-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-                f"按当前免打扰时区，现在接近角色自己的{label}时间，但这不是对对方的三餐打卡。{angle}"
+                f"{tz_prefix}，现在接近角色自己的{label}时间，但这不是对对方的三餐打卡。{angle}"
                 "不要默认询问对方吃没吃、不要提醒按时吃饭，也不要把饭点说成对方已经用餐的事实。"
                 "只把饭点当作角色自己的生活背景，没有自然话头就跳过。",
                 EvidenceSnapshot(context.scope, at), 1.0)

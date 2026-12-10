@@ -17,6 +17,7 @@ from datetime import datetime
 import json
 import re
 
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.foundation.refs import ScopeKind, normalize_utc
 
 
@@ -36,55 +37,9 @@ STRONG_OBJECTION_DELTA = 35.0
 MILD_OBJECTION_DELTA = 25.0
 PLAYFUL_EASE_DELTA = -8.0
 
-# Explicit negations of anger/offense are masked before objection matching so
-# phrases like "我没生气了" or "我不是真的生气了" ease instead of spiking.
-_NEGATED_OBJECTION_RE = re.compile(
-    r"(?:并没有|并没|没有|没|不是|并非|不算|一点也没|一点也不|不)(?:真的|真|太|很)?"
-    r"(?:生气了?|恼火了?|过分了?|不好笑)"
-)
-
-_STRONG_OBJECTION_PATTERNS = (
-    r"别再?拿我开玩笑",
-    r"不要再?拿我开玩笑",
-    r"不要开我玩笑",
-    r"别开我玩笑",
-    r"别开这种玩笑",
-    r"我真的生气了?",
-    r"真的生气了?",
-    r"玩笑适可而止",
-    r"一点都不好笑",
-    r"别再这样了",
-    r"别老拿我打趣",
-    r"我是认真的",
-)
-_MILD_OBJECTION_PATTERNS = (
-    r"不好笑",
-    r"过分了",
-    r"别闹了",
-    r"这不是玩笑",
-    r"我不是在开玩笑",
-    r"生气了",
-    r"别调侃我",
-    r"别逗我了",
-    r"我不喜欢这样",
-)
-_PLAYFUL_EASE_PATTERNS = (
-    r"没事啦",
-    r"没生气",
-    r"没有(?:真的|真)?生气",
-    r"不是(?:真的|真)?生气",
-    r"不生气",
-    r"开个玩笑",
-    r"开玩笑的",
-    r"别当真",
-    r"逗你的",
-    r"哈哈哈+",
-    r"笑死",
-)
-
-_STRONG_RE = re.compile("|".join(_STRONG_OBJECTION_PATTERNS))
-_MILD_RE = re.compile("|".join(_MILD_OBJECTION_PATTERNS))
-_EASE_RE = re.compile("|".join(_PLAYFUL_EASE_PATTERNS))
+# Minimal offline-only explicit boundary fallback when Laya TurnIntentBundle is absent.
+_NEGATED_BOUNDARY_RE = re.compile(r"(?:没|没有|不是|并非)(?:真的|真)?生气")
+_EXPLICIT_BOUNDARY_RE = re.compile(r"(?:别|不要)再?拿我开玩笑|别开这种玩笑")
 
 
 def joke_boundary_owner_key(context) -> str:
@@ -97,29 +52,44 @@ def joke_boundary_owner_key(context) -> str:
     return owner_key(context)
 
 
-def classify_joke_signal(text: str) -> tuple[str, float]:
+def classify_joke_signal(
+    text: str,
+    *,
+    turn_intent_bundle=None,
+) -> tuple[str, float]:
     """Classify one group utterance into a teasing-sensitivity signal and delta.
 
-    Priority order:
-    1. Mask explicit negations ("我没生气了", "我不是真的生气了") before testing
-       objections so reconciliation phrases are never misclassified as anger.
-    2. Evaluate serious / genuine anger objections before playful laugh markers
-       so mixed statements such as "笑死我真的生气了" or "哈哈哈别拿我开玩笑了"
-       are never downgraded to a pure joke.
-    3. Fall back to mild objections, then playful ease markers, else neutral.
+    Consumes existing Laya ``TurnIntentBundle`` heads (``group_mood``,
+    ``turn_posture``, ``turn_tone``) authoritatively so ironic banter such as
+    ``"笑死我真的生气了"`` (``group_mood="playful_tease"``) aligns with Laya and
+    never triggers a false objection lock.
     """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and (
+        bundle.has_head("group_mood")
+        or bundle.has_head("turn_posture")
+        or bundle.has_head("turn_tone")
+    ):
+        mood = bundle.group_mood if bundle.has_head("group_mood") else None
+        posture = bundle.turn_posture if bundle.has_head("turn_posture") else None
+        tone = bundle.turn_tone if bundle.has_head("turn_tone") else None
+        if posture == "hostile" or (mood == "heated" and posture == "distressed"):
+            return "strong_objection", STRONG_OBJECTION_DELTA
+        if mood == "heated" or (posture == "serious" and tone == "upset"):
+            return "mild_objection", MILD_OBJECTION_DELTA
+        if mood == "playful_tease" or posture == "playful" or tone == "playful":
+            return "playful_ease", PLAYFUL_EASE_DELTA
+        return "neutral", 0.0
+
     if type(text) is not str:
         return "neutral", 0.0
     compact = " ".join(text.split()).strip()
     if not compact:
         return "neutral", 0.0
-    unmasked_for_objection = _NEGATED_OBJECTION_RE.sub(" ", compact)
-    if _STRONG_RE.search(unmasked_for_objection):
-        return "strong_objection", STRONG_OBJECTION_DELTA
-    if _MILD_RE.search(unmasked_for_objection):
-        return "mild_objection", MILD_OBJECTION_DELTA
-    if _EASE_RE.search(compact):
+    if _NEGATED_BOUNDARY_RE.search(compact):
         return "playful_ease", PLAYFUL_EASE_DELTA
+    if _EXPLICIT_BOUNDARY_RE.search(compact):
+        return "strong_objection", STRONG_OBJECTION_DELTA
     return "neutral", 0.0
 
 
@@ -318,12 +288,13 @@ class GroupJokeBoundaryStore:
         text: str,
         *,
         at: datetime,
+        turn_intent_bundle=None,
     ) -> MemberJokeBoundary:
         observed = normalize_utc(at, field="observe observed_at")
         mid = str(member_id or "").strip()[:MAX_MEMBER_ID_CHARS]
         if not mid:
             raise ValueError("member_id must be non-empty")
-        signal, delta = classify_joke_signal(text)
+        signal, delta = classify_joke_signal(text, turn_intent_bundle=turn_intent_bundle)
         is_objection = signal in ("strong_objection", "mild_objection")
 
         def _apply(connection) -> MemberJokeBoundary:

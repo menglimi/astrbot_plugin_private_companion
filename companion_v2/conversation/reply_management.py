@@ -56,10 +56,12 @@ class ReplyManagement:
                                                    observed_at=self.app.now()))
 
     @outcome
-    def status(self, operator):
+    def status(self, operator, *, settings_only=False):
         with self.app.runtime.read_snapshot():
             snapshot = self._snapshot(operator)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
+            if settings_only:
+                return {"settings": settings, "edit_token": snapshot.edit_token}
             recent_limit = settings.get("reply_diagnostic_limit", DIAGNOSTIC_DEFAULTS["reply_diagnostic_limit"])
             participation = {}
             if self.scope.kind is ScopeKind.GROUP:

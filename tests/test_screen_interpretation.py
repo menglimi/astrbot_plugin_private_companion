@@ -333,6 +333,13 @@ class ScreenInterpretationTests(ScreenChainFixture, unittest.IsolatedAsyncioTest
 
 
 class ScreenPeekDecisionTests(ScreenChainFixture, unittest.IsolatedAsyncioTestCase):
+    def test_legacy_goodnight_text_is_bounded_and_questions_do_not_match(self):
+        from companion_v2.proactive.screen_events import ScreenContactEvents
+
+        self.assertTrue(ScreenContactEvents._is_goodnight_delivery({"text": "晚安，做个好梦。"}))
+        self.assertFalse(ScreenContactEvents._is_goodnight_delivery({"text": "晚安？"}))
+        self.assertFalse(ScreenContactEvents._is_goodnight_delivery({"text": "晚安，明天的会几点开始？"}))
+
     async def test_goodnight_peek_waits_and_cancels_when_the_user_returns(self):
         self.make_core()
         host = await self.start()

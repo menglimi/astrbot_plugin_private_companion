@@ -154,6 +154,9 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_reports_missing_image_send(self):
         await self.exercise_native_image_delivery("not_sent")
 
+    async def test_real_sdk_loop_auto_fallbacks_pending_image_when_model_forgets_send(self):
+        await self.exercise_native_image_delivery("fallback")
+
     async def test_real_sdk_loop_reports_unknown_image_send_without_replay(self):
         await self.exercise_native_image_delivery("unknown")
 
@@ -174,10 +177,12 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         from tests.astrbot_test_compat import HostFollowUpTestAdapter, import_function_tool_executor
         from tests.test_core_reply_pipeline import PipelineEvent
 
-        editing = outcome == "not_sent"
+        editing = outcome in {"not_sent", "fallback"}
         if outcome != "auto_send":
-            self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(),
-                                  {OUTPUT_GROUP + ".image_delivery_mode": "model_review"})
+            changes = {OUTPUT_GROUP + ".image_delivery_mode": "model_review"}
+            if outcome == "not_sent":
+                changes[OUTPUT_GROUP + ".pending_image_auto_fallback"] = False
+            self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(), changes)
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
         images = (image_bytes("red"),) if editing else ()
@@ -209,7 +214,7 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
                 cached.append(Path(path))
                 self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else "red"))
-                if outcome == "not_sent":
+                if outcome in {"not_sent", "fallback"}:
                     return LLMResponse(role="assistant", completion_text="给你看看。")
                 return LLMResponse(role="assistant", completion_text="", tools_call_ids=["selfie-send"],
                     tools_call_name=["send_message_to_user"], tools_call_args=[{"messages": [
@@ -250,6 +255,15 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             memory.push.assert_not_awaited()
             self.assertEqual(final_text, "给你看看。\n\n图片已生成，但这轮没有发送。")
             self.assert_no_reply_work(event)
+            return
+        if outcome == "fallback":
+            self.assertEqual([[type(part) for part in chain] for chain in event.sent], [[Image]])
+            platform.send_by_session.assert_not_awaited()
+            memory.push.assert_awaited_once()
+            record, = memory.push.call_args.args
+            self.assertEqual(record.visibility, "private_pair")
+            self.assertTrue(dict(record.metadata)["artifact_id"])
+            self.assertEqual(final_text, "给你看看。")
             return
         platform.send_by_session.assert_awaited_once()
         if outcome == "returned":

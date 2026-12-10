@@ -54,10 +54,9 @@ test("每套主题都有标签、说明与明暗归类", () => {
   }
 });
 
-test("每套主题都声明完整的非配色皮肤", () => {
+test("每套主题都声明完整的非配色皮肤且不再篡改圆角", () => {
   const expected = new Set([
     "--skin-heading-font", "--skin-canvas-pattern", "--skin-canvas-size",
-    "--skin-r-2xs", "--skin-r-xs", "--skin-r-sm", "--skin-r-md", "--skin-r-lg", "--skin-r-xl",
   ]);
   const blocks = [...TOKENS.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
   for (const item of loadRegistry().THEMES) {

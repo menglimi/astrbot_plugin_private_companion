@@ -151,7 +151,19 @@ class CatalogSearch:
             for idx, item in enumerate(validated_page):
                 document = item["payload"]["text"]
                 lexical = len(query_terms.intersection(terms(document))) / max(1, len(query_terms))
-                clusters = tuple(shared_clusters(text, document)) if shared_clusters else ()
+                clusters = ()
+                if shared_clusters:
+                    raw_doc_vec = page_vectors.get(item["id"]) if model else None
+                    doc_vec = decode_vector_f32(raw_doc_vec) if isinstance(raw_doc_vec, (bytes, bytearray, memoryview)) else raw_doc_vec
+                    try:
+                        clusters = tuple(shared_clusters(
+                            text,
+                            document,
+                            query_vector=query_vector,
+                            document_vector=doc_vec,
+                        ))
+                    except TypeError:
+                        clusters = tuple(shared_clusters(text, document))
                 cosine = cosines.get(idx)
                 if lexical or clusters or (cosine is not None and cosine >= admission_similarity):
                     scored.append({"item": item, "lexical": lexical, "cosine": cosine, "clusters": clusters})

@@ -31,9 +31,10 @@ test("index.html 全部 12 位哈希资源串与 page-build.json 同步，人物
     assert.equal(tag, manifest.files[rel].slice(0, 12), `index.html 中 ${rel}?v=${tag} 未同步最新内容哈希`);
   }
   const personaSourceCss = fs.readFileSync(path.join(ROOT, "pages", "人物设定工坊", "style.css"), "utf8");
-  const personaProjectedCss = readPage(path.join("workspaces", "persona", "style.css"));
+  const personaBundle = readPage(path.join("workspace-bundles", "persona.js"));
   assert.match(personaSourceCss, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/);
-  assert.match(personaProjectedCss, /\.foot-actions\s+\.button\s*\{[^}]*min-height:\s*44px/);
+  assert.ok(!fs.existsSync(path.join(PAGE, "workspaces", "persona", "style.css")));
+  assert.ok(personaBundle.includes(JSON.stringify(personaSourceCss.trim().slice(0, 120)).slice(1, -1)));
 });
 
 test("产出页提示词分组：开关通栏横条 + 文本框两列对称，不挤压标签与 (i) 图标", () => {

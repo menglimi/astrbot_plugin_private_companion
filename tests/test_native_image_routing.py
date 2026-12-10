@@ -242,7 +242,8 @@ class NativeImageRoutingTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "native_workflow_mapping_invalid")
         self.assertIn("height 指向不存在或不影响输出的输入", failure.exception.diagnostics[0]["detail"])
         self.assertFalse(failure.exception.unconfirmed)
-        http.assert_awaited_once_with("GET", "/object_info")
+        requested_paths = sorted(call.args[1] for call in http.await_args_list)
+        self.assertEqual(requested_paths, ["/object_info/Prompt", "/object_info/RandomNoise", "/object_info/Save"])
         dispatch.assert_not_awaited()
 
     def test_comfyui_fills_mapped_seeds_and_honors_fixed_values(self):

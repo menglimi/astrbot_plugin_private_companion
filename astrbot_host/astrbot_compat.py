@@ -328,6 +328,34 @@ def active_host_runners(context: Any = None) -> Mapping[str, Any] | None:
     return _RuntimeActiveRunnersView(tuple(runtimes))
 
 
+def active_host_turns(context: Any = None) -> dict[str, Any]:
+    """Return ``{umo: active_turn}`` directly from AstrBot 4.30+ runtimes without unwrapping."""
+    turns: dict[str, Any] = {}
+    seen_runtimes: set[int] = set()
+    for runtime in (*_runtimes_from_context(context), *_runtimes_from_star_registry()):
+        marker = id(runtime)
+        if marker in seen_runtimes:
+            continue
+        seen_runtimes.add(marker)
+        active_turn_fn = getattr(runtime, "active_turn", None)
+        active_main = getattr(runtime, "_active_main", None)
+        if isinstance(active_main, Mapping):
+            for umo in tuple(active_main.keys()):
+                if not isinstance(umo, str) or not umo or umo in turns:
+                    continue
+                turn = None
+                if callable(active_turn_fn):
+                    try:
+                        turn = active_turn_fn(umo)
+                    except Exception:
+                        turn = None
+                if turn is None:
+                    turn = active_main.get(umo)
+                if turn is not None:
+                    turns[umo] = turn
+    return turns
+
+
 async def is_session_tts_enabled(context: Any, umo: str) -> bool:
     """Return whether TTS is enabled for ``umo`` across AstrBot <=4.29 and 4.30+."""
     if not umo:

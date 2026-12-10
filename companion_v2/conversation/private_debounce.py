@@ -20,6 +20,8 @@ import unicodedata
 
 SEMANTIC_MODES = frozenset({"off", "onnx", "laya"})
 PRESET_MODES = frozenset({"fast", "balanced", "patient", "custom"})
+IMAGE_MODES = frozenset({"timed", "infinite"})
+DEFAULT_IMAGE_WAIT_MS = 1800
 
 PRESET_CONFIGS: dict[str, dict[str, object]] = {
     "fast": {
@@ -44,18 +46,23 @@ PRESET_CONFIGS: dict[str, dict[str, object]] = {
 
 DEFAULTS = {
     "private_debounce_enabled": True,
+    "private_debounce_text_enabled": True,
     "private_debounce_preset": "balanced",
     "private_debounce_semantic_enabled": False,
     "private_debounce_semantic_mode": "off",
     "private_debounce_min_ms": 1200,
     "private_debounce_max_ms": 3000,
     "private_debounce_total_ms": 10000,
+    "private_debounce_image_enabled": True,
+    "private_debounce_image_mode": "timed",
+    "private_debounce_image_wait_ms": DEFAULT_IMAGE_WAIT_MS,
 }
 # Defaults stay adaptive; the wider range also preserves fixed legacy windows.
 LIMITS = {
     "private_debounce_min_ms": (10, 120000),
     "private_debounce_max_ms": (10, 120000),
     "private_debounce_total_ms": (10, 120000),
+    "private_debounce_image_wait_ms": (10, 120000),
 }
 MAX_MERGED_CHARS = 8000
 
@@ -117,12 +124,28 @@ class Policy:
     semantic_enabled: bool = _UNSET  # type: ignore[assignment]
     semantic_mode: str = _UNSET  # type: ignore[assignment]
     preset: str = "balanced"
+    text_enabled: bool = True
+    image_enabled: bool = True
+    image_mode: str = "timed"
+    image_wait_seconds: float | None = None
 
     def __post_init__(self):
-        if type(self.enabled) is not bool:
+        if (
+            type(self.enabled) is not bool
+            or type(self.text_enabled) is not bool
+            or type(self.image_enabled) is not bool
+        ):
             raise ValueError("private debounce switch must be boolean")
         if type(self.preset) is not str or self.preset not in PRESET_MODES:
             raise ValueError("private debounce preset is invalid")
+        if type(self.image_mode) is not str or self.image_mode not in IMAGE_MODES:
+            raise ValueError("private debounce image mode is invalid")
+        if self.image_wait_seconds is not None:
+            if (
+                type(self.image_wait_seconds) not in (int, float)
+                or not 0.01 <= self.image_wait_seconds <= 120
+            ):
+                raise ValueError("private debounce image timing is out of range")
         if self.semantic_mode is _UNSET:
             if self.semantic_enabled is _UNSET:
                 resolved_mode = "off"
@@ -146,6 +169,29 @@ class Policy:
         if self.total_seconds < self.max_seconds:
             raise ValueError("private debounce total is shorter than one window")
 
+    @property
+    def text_active(self) -> bool:
+        return bool(self.enabled and self.text_enabled)
+
+    @property
+    def image_active(self) -> bool:
+        return bool(self.enabled and self.image_enabled)
+
+    @property
+    def image_infinite(self) -> bool:
+        return bool(self.enabled and self.image_enabled and self.image_mode == "infinite")
+
+    @property
+    def any_active(self) -> bool:
+        return bool(self.enabled and (self.text_enabled or self.image_enabled))
+
+    @property
+    def effective_image_wait_seconds(self) -> float:
+        if self.image_wait_seconds is not None:
+            return float(self.image_wait_seconds)
+        span = max(0.0, self.max_seconds - self.min_seconds)
+        return min(self.max_seconds, max(self.min_seconds, self.min_seconds + span * 0.30))
+
     @classmethod
     def from_milliseconds(
         cls,
@@ -157,6 +203,10 @@ class Policy:
         semantic_enabled=_UNSET,
         semantic_mode=None,
         preset=None,
+        text_enabled=True,
+        image_enabled=True,
+        image_mode="timed",
+        image_wait_ms=None,
     ):
         mode = resolve_semantic_mode(
             semantic_mode=semantic_mode, semantic_enabled=semantic_enabled
@@ -175,6 +225,10 @@ class Policy:
             semantic_enabled=mode != "off",
             semantic_mode=mode,
             preset=resolved_preset,
+            text_enabled=text_enabled,
+            image_enabled=image_enabled,
+            image_mode=image_mode,
+            image_wait_seconds=None if image_wait_ms is None else image_wait_ms / 1000,
         )
 
 
@@ -281,12 +335,14 @@ def quiet_seconds(
     has_attachment: bool = False,
     deferral_satisfied: bool = False,
     settle_override_seconds: float | None = None,
+    image_only_burst: bool | None = None,
 ):
     """Return the signal-tiered adaptive quiet window for the latest message in the burst.
 
     Ordinary utterances stay within ``policy.min_seconds..policy.max_seconds``;
     explicit deferral/media-coming cues expand up to ``6.0..8.0s`` (bounded by
     ``policy.total_seconds``) and auto-release rapidly once the attachment arrives.
+    Pure image bursts use the independent image debounce wait when enabled.
     """
     if not policy.enabled:
         return 0.0
@@ -297,6 +353,21 @@ def quiet_seconds(
         has_attachment=has_attachment,
         deferral_satisfied=deferral_satisfied,
     )
+    if signal == "attachment_only":
+        pure_image = (input_count <= 1) if image_only_burst is None else bool(image_only_burst)
+        if pure_image:
+            if not policy.image_enabled:
+                return 0.0
+            image_wait = policy.effective_image_wait_seconds
+            if settle_override_seconds is not None:
+                ceiling = max(policy.total_seconds, image_wait)
+                return min(ceiling, max(0.01, float(settle_override_seconds)))
+            return image_wait
+        if not policy.text_enabled:
+            return 0.0
+    elif not policy.text_enabled:
+        return 0.0
+
     if signal == "deferral_cue":
         if policy.total_seconds >= 6.0:
             cue_wait = min(policy.total_seconds, max(policy.max_seconds, min(7.0, policy.total_seconds * 0.75)))

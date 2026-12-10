@@ -501,7 +501,13 @@ class ComfyUIIdleUnloaderBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 for idx in range(3):
                     req = ImageInvocation("scope", f"op-{idx}", f"op-{idx}", "origin", "generate", "sunny park")
                     dispatched = await backend.execute(req, (), AsyncMock())
-                    await backend.recover(dispatched.locator, AsyncMock())
+                    if idx == 1:
+                        with self.assertRaises(NativeImageError) as exc_ctx:
+                            await backend.recover(dispatched.locator, AsyncMock())
+                        self.assertEqual(exc_ctx.exception.code, "comfyui_oom")
+                        self.assertFalse(exc_ctx.exception.unconfirmed)
+                    else:
+                        await backend.recover(dispatched.locator, AsyncMock())
                     await asyncio.sleep(0)
 
             # Even across success + failure + success, only 1 active debounced timer survives.

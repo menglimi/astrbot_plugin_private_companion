@@ -314,7 +314,7 @@ class ImageEditFallbackAndCoreErrorsTests(NativeImageFixture, HostFixture, unitt
 
         session = NS(application=self.app, context=self.context,
                      prepared={"context": self.context, "native_input": NS(text="改这张，把表情换成不高兴", at=NOW)},
-                     state={}, image_locators=(NS(images=()),))
+                     state={}, image_locators=(NS(images=(object(),)),))
         offered = tuple(NS(spec=NS(action=a)) for a in ("image.generate", "image.edit"))
         provider_req = ProviderRequest(prompt="改这张，把表情换成不高兴", system_prompt="人格")
         inject_core_image_prompt(session, provider_req, offered, DEFAULTS)
@@ -426,7 +426,8 @@ class ComfyUIEditWorkflowAndErrorCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edit_fields["negative_prompt"]["mode"], "append")
 
         base = "http://comfy.local.test:8188"
-        self.http.reply(base + "/object_info", json.dumps(_comfy_object_info()).encode())
+        for cls_name, schema in _comfy_object_info().items():
+            self.http.reply(base + "/object_info/" + cls_name, json.dumps({cls_name: schema}).encode())
         self.http.reply(base + "/upload/image", json.dumps({"name": "ref_001.png", "subfolder": ""}).encode())
         self.http.reply(base + "/prompt", json.dumps({"prompt_id": "comfy-job-1"}).encode())
 
@@ -438,7 +439,10 @@ class ComfyUIEditWorkflowAndErrorCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation["state"], "pending")
         self.assertEqual(operation["locator"]["task_id"], "comfy-job-1")
         urls = [call["url"] for call in self.http.calls]
-        self.assertEqual(urls, [base + "/object_info", base + "/upload/image", base + "/prompt"])
+        self.assertNotIn(base + "/object_info", urls)
+        self.assertEqual(sorted(u for u in urls if "/object_info/" in u),
+                         sorted(base + "/object_info/" + c for c in _comfy_object_info()))
+        self.assertEqual(urls[-2:], [base + "/upload/image", base + "/prompt"])
         prompt_payload = self.http.calls[-1]["json"]["prompt"]
         self.assertEqual(prompt_payload["1"]["inputs"]["image"], "ref_001.png")
         self.assertIn("masterpiece", prompt_payload["2"]["inputs"]["text"])
@@ -492,9 +496,13 @@ class ComfyUIEditWorkflowAndErrorCodeTests(unittest.IsolatedAsyncioTestCase):
         base = "http://comfy.local.test:8188"
         ref = self._ref("edit_source")
 
-        # 1. Missing node in /object_info -> failed + workflow_nodes_missing
+        # 1. Missing node in /object_info/{cls} -> failed + workflow_nodes_missing
         self.http.calls.clear()
-        self.http.reply(base + "/object_info", json.dumps(_comfy_object_info(omit=("KSampler",))).encode())
+        self.http.replies.clear()
+        info_missing = _comfy_object_info(omit=("KSampler",))
+        for cls_name, schema in info_missing.items():
+            self.http.reply(base + "/object_info/" + cls_name, json.dumps({cls_name: schema}).encode())
+        self.http.reply(base + "/object_info/KSampler", b"{}")
         backend = output_routing.OutputRoutingBackend(self._comfy_settings(), self.root / "routing-nodes")
         owner = NativeImageOwner(self.root / "owner-nodes", backend)
         op_nodes = await owner.execute(self._edit_invocation(ref), references=(ref,), before_dispatch=lambda: None)
@@ -503,7 +511,9 @@ class ComfyUIEditWorkflowAndErrorCodeTests(unittest.IsolatedAsyncioTestCase):
 
         # 2. HTTP 400 on /upload/image -> failed + comfyui_rejected (must NOT be unknown!)
         self.http.calls.clear()
-        self.http.reply(base + "/object_info", json.dumps(_comfy_object_info()).encode())
+        self.http.replies.clear()
+        for cls_name, schema in _comfy_object_info().items():
+            self.http.reply(base + "/object_info/" + cls_name, json.dumps({cls_name: schema}).encode())
         self.http.reply(base + "/upload/image", b'{"error":"bad upload"}', status=400)
         backend2 = output_routing.OutputRoutingBackend(self._comfy_settings(), self.root / "routing-upload")
         owner2 = NativeImageOwner(self.root / "owner-upload", backend2)
@@ -511,11 +521,13 @@ class ComfyUIEditWorkflowAndErrorCodeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(op_upload["state"], "failed")
         self.assertEqual(op_upload["error"], "comfyui_rejected")
 
-        # 3. Invalid mapping against /object_info (SaveImage not output_node) -> failed + native_workflow_mapping_invalid
+        # 3. Invalid mapping against /object_info/{cls} (SaveImage not output_node) -> failed + native_workflow_mapping_invalid
         self.http.calls.clear()
+        self.http.replies.clear()
         bad_info = _comfy_object_info()
         bad_info["SaveImage"]["output_node"] = False
-        self.http.reply(base + "/object_info", json.dumps(bad_info).encode())
+        for cls_name, schema in bad_info.items():
+            self.http.reply(base + "/object_info/" + cls_name, json.dumps({cls_name: schema}).encode())
         backend3 = output_routing.OutputRoutingBackend(self._comfy_settings(), self.root / "routing-map")
         owner3 = NativeImageOwner(self.root / "owner-map", backend3)
         op_map = await owner3.execute(self._edit_invocation(ref), references=(ref,), before_dispatch=lambda: None)

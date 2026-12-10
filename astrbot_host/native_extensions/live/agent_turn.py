@@ -37,12 +37,36 @@ def prepare_bili_live_agent_event(event: Any) -> None:
     event.message_obj.message = [Plain(recall_query)]
 
 
+def _load_agent_turn_api():
+    """Defensively import AstrBot v4.30+ programmatic agent turn helpers."""
+    try:
+        from astrbot.api.agents import PlainInput, TurnStatus, chain_from_content
+    except (ImportError, ModuleNotFoundError):
+        return None
+    return PlainInput, TurnStatus, chain_from_content
+
+
+def has_agent_turn_service(context: Any) -> bool:
+    """Return True only when AstrBot exposes both ``astrbot.api.agents`` and ``context.agent.run_turn``."""
+    if context is None:
+        return False
+    agent = getattr(context, "agent", None)
+    if agent is None or not callable(getattr(agent, "run_turn", None)):
+        return False
+    return _load_agent_turn_api() is not None
+
+
 async def run_bili_live_agent_turn(
     context: Any, *, umo: str, conversation_id: str, prompt: str,
     recall_query: str, events: list[Any], source_event: Any,
 ) -> list[tuple[str, str, Any]] | None:
     """Return only framework-prepared outputs; the caller owns platform delivery."""
-    from astrbot.api.agents import PlainInput, TurnStatus, chain_from_content
+    if not has_agent_turn_service(context):
+        return None
+    api = _load_agent_turn_api()
+    if api is None:
+        return None
+    PlainInput, TurnStatus, chain_from_content = api
 
     metadata = {"companion": {
         "kind": LIVE_TURN_KIND,

@@ -468,7 +468,9 @@ class NativeProbeService:
                            primary_id=settings.provider_id, additional=settings.additional_providers,
                            defaults=TextProviderSettings(settings.provider_id, settings.tariff,
                                settings.max_output_tokens, settings.maximum_input_estimate,
-                               settings.output_parameter, settings.streaming))
+                               settings.output_parameter, settings.streaming,
+                               conversation_temperature=settings.conversation_temperature,
+                               background_temperature_locked=settings.background_temperature_locked))
 
         installation_id = settings.installation_id
         scope = ScopeRef(
@@ -503,6 +505,8 @@ class NativeProbeService:
             maximum_input_estimate=settings.maximum_input_estimate,
             output_parameter=settings.output_parameter,
             streaming=settings.streaming,
+            conversation_temperature=settings.conversation_temperature,
+            background_temperature_locked=settings.background_temperature_locked,
             segmentation=settings.segmentation,
             forward_intake=settings.forward_intake,
             policy=settings.policy,

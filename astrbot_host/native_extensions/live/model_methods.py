@@ -696,6 +696,11 @@ class LiveModelMethods:
                  self._build_bili_live_continuity_context(events),
                  self._build_live_stream_memory_context(events),
                  self._build_native_live_relationship_context(events)]
+        if self.config.get('bilibili_ai_memory_integration_enabled', False):
+            try:
+                parts.append(await asyncio.wait_for(self._build_bilibili_ai_memory_context(events), timeout=2.0))
+            except asyncio.TimeoutError:
+                logger.debug('[B站直播] BiliBot 记忆读取超时')
         return '\n\n'.join((part for part in parts if part))
 
     def _build_live_reply_experience_guard(self, events: list[LiveDanmakuEvent]) -> str:

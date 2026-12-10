@@ -840,6 +840,15 @@ const probes = [
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
   { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
   { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
+  /* Mobile Gateway V2 QR pairing & paired devices */
+  { q: "二维码", expectField: "mobile_qr_pairing" },
+  { q: "扫码", expectField: "mobile_qr_pairing" },
+  { q: "扫码配对", expectField: "mobile_qr_pairing" },
+  { q: "二维码配对", expectField: "mobile_qr_pairing" },
+  { q: "已配对设备", expectField: "mobile_paired_devices" },
+  { q: "图片防抖", expectAnyField: ["private_debounce_image_enabled", "private_debounce_image_mode", "private_debounce_image_wait_ms"] },
+  { q: "无限图片防抖", expectField: "private_debounce_image_mode" },
+  { q: "文本消息防抖", expectField: "private_debounce_text_enabled" },
 ];
 for (const probe of probes) {
   const hits = rankedSearchResults(probe.q);

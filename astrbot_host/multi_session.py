@@ -543,6 +543,7 @@ class MultiHostSession:
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
                  search_port_factory=None, connection_manager=None, config_reader=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
+        self.native_context = native_context
         self.native_tool_port = native_tool_port
         self.search_port_factory = search_port_factory
         self.huawei_health = get_huawei_health_service_for_root(runtime.data_root, logger=logger)
@@ -739,6 +740,38 @@ class MultiHostSession:
             self.application, self._linked_private_context, available=self._linked_private_available)
         if hasattr(self.application, "contact_schedule"):
             self.application.contact_schedule.bind_health_source(self.huawei_health)
+            def _has_extension_proactive_providers():
+                from .extension_bus import extension_bus_for
+                bus = extension_bus_for(native_context)
+                return bool(bus is not None and bus.context_providers.has_providers())
+
+            async def _poll_extension_proactive(req_ctx, *, scope="private"):
+                from .extension_bus import extension_bus_for
+                bus = extension_bus_for(native_context)
+                if bus is None or not bus.context_providers.has_providers():
+                    return []
+                return await bus.context_providers.poll_proactive(req_ctx, scope=scope)
+
+            self.application.contact_schedule.bind_extension_proactive_poller(
+                _poll_extension_proactive,
+                has_providers=_has_extension_proactive_providers,
+            )
+
+        def _has_extension_subscribers(topic):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            return bool(bus is not None and bus.events.has_subscribers(topic))
+
+        def _emit_extension_event(topic, payload=None):
+            from .extension_bus import extension_bus_for
+            bus = extension_bus_for(native_context)
+            if bus is not None and bus.events.has_subscribers(topic):
+                bus.emit_event_nowait(topic, payload)
+
+        self.application.has_extension_subscribers = _has_extension_subscribers
+        self.runtime.has_extension_subscribers = _has_extension_subscribers
+        self.application.emit_extension_event = _emit_extension_event
+        self.runtime.emit_extension_event = _emit_extension_event
         self.application.image_fallback.attach_port(ReviewFallbackRoutes(self))
         # 私聊权限的**默认值**要在签发那一刻就读到：新用户一开始有没有对话/主动权限，
         # 由 `private_access` 那一组决定（见 companion_v2/relationships/private_access.py）。
@@ -1247,7 +1280,15 @@ class MultiHostSession:
             raise TaskError("core_reply_context_changed", "identity or character changed while creating the native conversation")
         return current
 
-    def _observe_group_joke_boundary(self, context, speaker_id: str, text: str, observed_at):
+    def _observe_group_joke_boundary(
+        self,
+        context,
+        speaker_id: str,
+        text: str,
+        observed_at,
+        *,
+        turn_intent_bundle=None,
+    ):
         """Record per-member group teasing sensitivity under each speaker's own identity."""
         try:
             from companion_v2.conversation.group_joke_boundary import (
@@ -1259,7 +1300,13 @@ class MultiHostSession:
             if not group_owner:
                 return
             if speaker_id and isinstance(text, str) and text.strip():
-                GroupJokeBoundaryStore(self.runtime).observe_message(group_owner, speaker_id, text, at=observed_at)
+                GroupJokeBoundaryStore(self.runtime).observe_message(
+                    group_owner,
+                    speaker_id,
+                    text,
+                    at=observed_at,
+                    turn_intent_bundle=turn_intent_bundle,
+                )
         except (NameError, UnboundLocalError):
             raise
         except Exception as error:
@@ -1329,6 +1376,9 @@ class MultiHostSession:
                                     captured,
                                     text=combine_text_and_forward_summary(captured.text, parsed_forwards),
                                 )
+                from .turn_intent_router import get_event_turn_intent_bundle
+
+                existing_event_bundle = get_event_turn_intent_bundle(event)
                 # V1 records the bounded group observation before its reply
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
@@ -1340,7 +1390,8 @@ class MultiHostSession:
                     observe_early(context, text=(latest_native_text if isinstance(latest_native_text, str)
                                                 else captured.text),
                                   speaker_id=captured.principal.native_account_id,
-                                  received_at=captured.at, event_id=captured.event_id)
+                                  received_at=captured.at, event_id=captured.event_id,
+                                  turn_intent_bundle=existing_event_bundle)
                 speaker_text = latest_native_text if isinstance(latest_native_text, str) else captured.text
                 def record_group_observation():
                     self._record_platform_names(event, context)
@@ -1350,15 +1401,14 @@ class MultiHostSession:
                         captured.principal.native_account_id,
                         speaker_text,
                         captured.at,
+                        turn_intent_bundle=existing_event_bundle,
                     )
 
                 await asyncio.to_thread(record_group_observation)
                 if reply_candidate:
                     from companion_v2.role_work.life.rest_gate import group_sleep_mute_decision
-                    from .turn_intent_router import get_event_turn_intent_bundle
                     values = await asyncio.to_thread(group_participation_settings, self.runtime, context)
                     facts = group_trigger_facts(event, context.scope.account_id)
-                    existing_event_bundle = get_event_turn_intent_bundle(event)
                     sleep_mute = await asyncio.to_thread(
                         group_sleep_mute_decision,
                         self.runtime,
@@ -1393,9 +1443,16 @@ class MultiHostSession:
                     settings = {key.removeprefix(GROUP + "."): value for key, value in reply_snapshot.values.items()}
                     projection = next((persona for persona in self.bridge.groups.personas.values()
                                        if persona.bot_id == context.scope.bot_id and persona.role == captured.role), None)
+                    from .core_reply_decision import group_admission_pre_gate_active
+                    laya_active = bool(
+                        (existing_event_bundle is not None and existing_event_bundle.is_laya_bundle)
+                        or group_admission_pre_gate_active(self.application, context)
+                    )
+                    conservative_no_laya = not laya_active
                     try:
                         continuation = participation.admission.continuation_status(context, captured.instruction,
-                            captured.at, settings=settings, event_id=captured.event_id)
+                            captured.at, settings=settings, event_id=captured.event_id,
+                            conservative_without_laya=conservative_no_laya)
                     except Exception as error:
                         raise TaskError("group_continuation_unavailable",
                                         "automatic group follow-up policy could not be verified") from error
@@ -1407,6 +1464,7 @@ class MultiHostSession:
                         instruction=captured.instruction, at=captured.at, settings=settings, participation=values,
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
                         continuation=continuation, merged_event_ids=merged_event_ids,
+                        conservative_without_laya=conservative_no_laya,
                         **group_bundle_kw, **facts)
                     from companion_v2.conversation import group_high_intensity
                     from companion_v2.conversation.reply_settings import group_wakeup_settings
@@ -1578,7 +1636,12 @@ class MultiHostSession:
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
-            if context.scope.kind is ScopeKind.PRIVATE and debounce is not None and debounce.semantic_mode == "laya":
+            if (
+                context.scope.kind is ScopeKind.PRIVATE
+                and debounce is not None
+                and debounce.text_active
+                and debounce.semantic_mode == "laya"
+            ):
                 try:
                     from .private_debounce_prewarm import read_recent_private_dialogue
                     recent_dialogue = await asyncio.to_thread(
@@ -2101,7 +2164,11 @@ class MultiHostSession:
                         primary_mention = self._core_user_mention_matches(
                             event, context, candidate, captured.text, captured.at)
                         voice_explicit_request = is_explicit_voice_request(
-                            captured.text, policy=candidate, primary_mention=primary_mention)
+                            captured.text,
+                            policy=candidate,
+                            primary_mention=primary_mention,
+                            **bundle_kw,
+                        )
                         voice_random_flip = (
                             candidate.chance(channel) < 1.0 and not voice_explicit_request
                         )
@@ -2406,14 +2473,37 @@ class MultiHostSession:
             raise TaskError("private_access_dialogue_denied", "this private user has no dialogue permission")
         return captured, context
 
+    async def _emit_schedule_state_changed(self, context, *, action, extra=None):
+        emitter = getattr(self.application, "emit_extension_event", None)
+        if not callable(emitter):
+            return
+        has_subs = getattr(self.application, "has_extension_subscribers", None)
+        if callable(has_subs) and not has_subs("role.state_changed"):
+            return
+        from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+        payload = await asyncio.to_thread(
+            build_schedule_changed_payload,
+            self.application,
+            self.runtime,
+            context,
+            now=self.now(),
+            action=action,
+            source="multi_session",
+            extra=extra,
+        )
+        emitter("role.state_changed", payload)
+
     async def plan_calendar(self, event, target, *, mode, refresh=False):
         async with self._intake[target.target_id]:
             captured, context = await self._calendar_context(event, target)
             binding = self.application.state_maintenance.bindings.get(context.key)
             if binding is None:
                 raise TaskError("planning_role_changed", "original role binding is unavailable")
-            return await self.application.calendar_planning.run(context, binding[1], mode=mode,
+            result = await self.application.calendar_planning.run(context, binding[1], mode=mode,
                 slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            await self._emit_schedule_state_changed(context, action="calendar.plan")
+            return result
 
     async def accept_calendar_commitment(self, event, target, *, identifier, expected_revision):
         async with self._intake[target.target_id]:
@@ -2421,6 +2511,11 @@ class MultiHostSession:
             result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, context,
                 identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
             self.application.notify()
+            await self._emit_schedule_state_changed(
+                context,
+                action="calendar.commit",
+                extra={"commitment_id": str(identifier or "")},
+            )
             return result
 
     def _record_platform_names(self, event, context):

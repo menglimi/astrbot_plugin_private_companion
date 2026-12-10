@@ -151,7 +151,8 @@ class GroupReplyAdmission:
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
                   mentions_all=False, quoted_bot=False, has_image=False, persona_name="", event_id=None,
-                  continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None):
+                  continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None,
+                  conservative_without_laya=False):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
         if mentioned:
@@ -173,7 +174,8 @@ class GroupReplyAdmission:
         if matches_direct and not mentions_others:
             return "direct_word"
         continuation = continuation if continuation is not None else self.continuation_status(
-            context, instruction, at, settings=settings, event_id=event_id)
+            context, instruction, at, settings=settings, event_id=event_id,
+            conservative_without_laya=conservative_without_laya)
         if continuation["limit_reached"]:
             return ""
         if mentions_others:
@@ -208,6 +210,17 @@ class GroupReplyAdmission:
                 return "repeat"
         if self._behavior_candidate(context, compact, wakeup, participation):
             return "behavior"
+        # Without Laya pre-gate, unsolicited weak wakes share a cooldown so group
+        # chatter cannot trigger back-to-back bot chime-ins every few seconds.
+        weak_wake_cooldown = (
+            conservative_without_laya
+            and self._within_group_cooldown(
+                context,
+                instruction,
+                at,
+                cooldown_seconds=max(wakeup["group_wakeup_cooldown_seconds"], 120),
+            )
+        )
         # A repeated question or interest keyword is still a literal repeat.
         # Other candidates remain references for the ordinary role reply.
         question = (self.question_reference(context, text=compact, instruction=instruction, at=at,
@@ -216,21 +229,24 @@ class GroupReplyAdmission:
                                             turn_intent_bundle=turn_intent_bundle,
                                             group_mood=group_mood)
                     if wakeup["group_wakeup_question_enabled"] else {"score": 0})
-        if (wakeup["group_wakeup_question_enabled"] and question["score"] > 0
+        if (not weak_wake_cooldown and wakeup["group_wakeup_question_enabled"] and question["score"] > 0
                 and question["score"] >= wakeup["group_wakeup_question_threshold"]):
             return "question"
-        if any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_context_words"]):
+        if not weak_wake_cooldown and any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_context_words"]):
             return "context_word"
-        if (any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_interest_keywords"])
+        if (not weak_wake_cooldown
+                and any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_interest_keywords"])
                 and self._sample(context, "interest", wakeup["group_wakeup_interest_probability"],
                                  event_id, at, compact)):
             return "interest"
         if participation["enable_group_interjection"]:
             from .group_interjection import openings
-            signals = openings(compact)
+            signals = openings(compact, turn_intent_bundle=turn_intent_bundle)
             # Broad open_question cues cannot reopen disabled/below-threshold
             # public questions through the independent interjection switch.
             if "refusal" not in signals and "joke_reaction" in signals:
+                if weak_wake_cooldown:
+                    return ""
                 return "interjection"
         if wakeup["group_wakeup_cold_group_enabled"]:
             previous = [parse_moment(item["received_at"]) for item in items if item != current]
@@ -442,7 +458,28 @@ class GroupReplyAdmission:
             return True
         return False
 
-    def _core_continuation(self, context, turn, at, *, event_id=None, seconds=FOLLOW_UP_SECONDS):
+    def _within_group_cooldown(self, context, instruction, at, *, cooldown_seconds):
+        if cooldown_seconds <= 0:
+            return False
+        for turn in reversed(self._current_core_turns(context, instruction, at)):
+            if turn.get("send_state") != "returned" or turn.get("send_returns", 0) <= 0:
+                continue
+            when = parse_moment(turn.get("returned_at") or turn.get("admitted_at"))
+            if when is not None and 0 <= (at - when).total_seconds() < cooldown_seconds:
+                return True
+            break
+        return False
+
+    def _core_continuation(
+        self,
+        context,
+        turn,
+        at,
+        *,
+        event_id=None,
+        seconds=FOLLOW_UP_SECONDS,
+        same_speaker_only=False,
+    ):
         returned = turn.get("state") == "completed" and turn.get("send_state") == "returned"
         if (turn.get("scope_key") != context.scope.key
                 or (not returned and turn.get("context_key") != context.key)
@@ -469,6 +506,11 @@ class GroupReplyAdmission:
         if (turn.get("state") != "completed" or turn.get("send_state") != "returned"
                 or when is None or not 0 <= (at - when).total_seconds() <= seconds):
             return ""
+        # When Laya is disabled/unavailable, restrict automatic follow-ups strictly
+        # to the member who initiated the previous bot turn so bystander chatter
+        # cannot hijack the follow-up window.
+        if same_speaker_only and turn.get("speaker_id") != context.actor.principal.native_account_id:
+            return ""
         # The first reply after a bot send can come from any group member.
         # Keep that member's short burst together, but stop when another
         # member speaks before the current event.
@@ -488,7 +530,24 @@ class GroupReplyAdmission:
             return False
         return not (choice.get("source") == "laya" and choice.get("decision_action") == "wait")
 
-    def continuation_status(self, context, instruction, at, *, settings, event_id=None):
+    _EXPLICIT_WAKE_REASONS = frozenset({
+        "mention",
+        "quoted_reply",
+        "native_quote",
+        "direct_word",
+        "wake_word_with_other_mention",
+    })
+
+    def continuation_status(
+        self,
+        context,
+        instruction,
+        at,
+        *,
+        settings,
+        event_id=None,
+        conservative_without_laya=False,
+    ):
         policy = group_continuation_settings(settings)
         seconds = policy["group_conversation_followup_seconds"]
         maximum = policy["group_conversation_followup_max_turns"]
@@ -496,14 +555,42 @@ class GroupReplyAdmission:
         turns = self._current_core_turns(context, instruction, at)
         legacy = self._legacy_followup_turns(context, instruction, at)
         turns = [turn for turn in (*legacy, *turns) if turn.get("event_id") != event_id]
+        # When Laya is disabled/unavailable, keep explicit-wake follow-up behavior
+        # intact (@mention / quote / direct word) while containing follow-ups that
+        # originated from unsolicited weak wakes (interjection / interest / question)
+        # so bystanders cannot snowball them into runaway group chatter.
+        weak_anchor = False
+        if conservative_without_laya and turns:
+            for turn in reversed(turns):
+                if turn.get("state") == "completed" and turn.get("send_state") == "returned":
+                    turn_reason = str(turn.get("reason") or "")
+                    if turn_reason and turn_reason not in FOLLOW_UP_REASONS:
+                        weak_anchor = turn_reason not in self._EXPLICIT_WAKE_REASONS
+                        break
+        if weak_anchor:
+            seconds = min(seconds, max(20, seconds // 2))
+            maximum = min(maximum, 1)
         current = followup_progress(turns, at=at, seconds=seconds)
         limited = enabled and current["used_turns"] + current["pending_turns"] >= maximum
-        reason = self._continuation(context, instruction, at, event_id=event_id, seconds=seconds) if enabled else ""
+        reason = (
+            self._continuation(
+                context,
+                instruction,
+                at,
+                event_id=event_id,
+                seconds=seconds,
+                same_speaker_only=weak_anchor,
+            )
+            if enabled
+            else ""
+        )
         if (reason and current["anchor_at"] is not None and not current["active"]
                 and turns and turns[-1].get("reason") in FOLLOW_UP_REASONS):
             reason = ""
         return {**current, "enabled": enabled, "seconds": seconds, "max_turns": maximum,
-                "limit_reached": limited, "candidate_reason": "" if limited else reason}
+                "limit_reached": limited, "candidate_reason": "" if limited else reason,
+                "conservative_without_laya": bool(conservative_without_laya),
+                "weak_anchor_contained": bool(weak_anchor)}
 
     def _legacy_followup_turns(self, context, instruction, at):
         rows = self.runtime.read_all("""SELECT b.batch_id, b.created_at, a.value AS admission,
@@ -539,7 +626,16 @@ class GroupReplyAdmission:
                           "reason": reason})
         return turns
 
-    def _continuation(self, context, instruction, at, *, event_id=None, seconds=FOLLOW_UP_SECONDS):
+    def _continuation(
+        self,
+        context,
+        instruction,
+        at,
+        *,
+        event_id=None,
+        seconds=FOLLOW_UP_SECONDS,
+        same_speaker_only=False,
+    ):
         core = self._current_core_turns(context, instruction, at)
         row = self.runtime.read_one("""SELECT b.*, f.state AS flow_state, f.deadline_at
             FROM conversation_flows f JOIN conversation_batches b ON b.batch_id = f.batch_id
@@ -551,7 +647,14 @@ class GroupReplyAdmission:
                     break
                 if turn.get("event_id") == event_id:
                     continue
-                result = self._core_continuation(context, turn, at, event_id=event_id, seconds=seconds)
+                result = self._core_continuation(
+                    context,
+                    turn,
+                    at,
+                    event_id=event_id,
+                    seconds=seconds,
+                    same_speaker_only=same_speaker_only,
+                )
                 if result:
                     return result
                 if not self._is_silent_skip_turn(turn, speaker):

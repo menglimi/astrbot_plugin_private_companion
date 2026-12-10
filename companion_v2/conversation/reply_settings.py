@@ -28,6 +28,7 @@ from .private_closing import DEFAULTS as PRIVATE_CLOSING_DEFAULTS
 from .private_closing import LIMITS as PRIVATE_CLOSING_LIMITS
 from .private_closing import Settings as PrivateClosingSettings
 from .private_debounce import DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS
+from .private_debounce import IMAGE_MODES as PRIVATE_DEBOUNCE_IMAGE_MODES
 from .private_debounce import LIMITS as PRIVATE_DEBOUNCE_LIMITS
 from .private_debounce import PRESET_CONFIGS as PRIVATE_DEBOUNCE_PRESET_CONFIGS
 from .private_debounce import PRESET_MODES as PRIVATE_DEBOUNCE_PRESET_MODES
@@ -317,7 +318,11 @@ def group_debounce_settings(values, *, fallback=None):
 
 def private_debounce_settings(values):
     settings = {key: values.get(key, default) for key, default in PRIVATE_DEBOUNCE_DEFAULTS.items()}
-    if type(settings["private_debounce_enabled"]) is not bool:
+    if (
+        type(settings["private_debounce_enabled"]) is not bool
+        or type(settings["private_debounce_text_enabled"]) is not bool
+        or type(settings["private_debounce_image_enabled"]) is not bool
+    ):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce enabled must be boolean")
     if type(settings["private_debounce_semantic_enabled"]) is not bool:
@@ -335,17 +340,30 @@ def private_debounce_settings(values):
     if has_preset and (type(preset) is not str or preset not in PRIVATE_DEBOUNCE_PRESET_MODES):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce preset is invalid")
+    image_mode = settings["private_debounce_image_mode"]
+    if type(image_mode) is not str or image_mode not in PRIVATE_DEBOUNCE_IMAGE_MODES:
+        raise ConfigurationError("reply_configuration_invalid",
+                                 "private debounce image mode is invalid")
     for key, (minimum, maximum) in PRIVATE_DEBOUNCE_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid",
                                      "private debounce timing is out of range")
+    image_wait_ms = (
+        settings["private_debounce_image_wait_ms"]
+        if "private_debounce_image_wait_ms" in values
+        else None
+    )
     try:
         return PrivateDebounceSettings.from_milliseconds(
             settings["private_debounce_enabled"], settings["private_debounce_min_ms"],
             settings["private_debounce_max_ms"], settings["private_debounce_total_ms"],
             semantic_enabled=semantic_enabled,
             semantic_mode=semantic_mode,
-            preset=preset)
+            preset=preset,
+            text_enabled=settings["private_debounce_text_enabled"],
+            image_enabled=settings["private_debounce_image_enabled"],
+            image_mode=image_mode,
+            image_wait_ms=image_wait_ms)
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce timing is invalid") from error
@@ -436,9 +454,13 @@ def validate(values):
     private_debounce = set(PRIVATE_DEBOUNCE_DEFAULTS)
     private_reply_decision = set(PRIVATE_REPLY_DECISION_DEFAULTS)
     private_debounce_timing = private_debounce - {
+        "private_debounce_text_enabled",
         "private_debounce_preset",
         "private_debounce_semantic_enabled",
         "private_debounce_semantic_mode",
+        "private_debounce_image_enabled",
+        "private_debounce_image_mode",
+        "private_debounce_image_wait_ms",
     }
     wakeup = set(GROUP_WAKEUP_DEFAULTS)
     safety = set(GROUP_SAFETY_DEFAULTS)

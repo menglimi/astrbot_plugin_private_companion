@@ -29,7 +29,10 @@ from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal.models import JournalKind, JournalState
 from companion_v2.role_work.journal.triggers import JournalTriggerReceipt
 
-from .body_clock import classify_calendar_alarm as _classify_calendar_alarm
+from .body_clock import (
+    TZ_RECONCILED_CHECKPOINT_PREFIX,
+    classify_calendar_alarm as _classify_calendar_alarm,
+)
 from .calendar_work import require_window, reserve_routine_slot, routine_for
 from .configuration import GROUP, target_for, values
 from .dream_fragments import (
@@ -46,6 +49,7 @@ from .scheduling import (
     project_sleep_occurrence,
     sleep_due_window_expired,
 )
+from .timezone_policy import effective_sleep_settings, is_night_sleep_consistent_with_schedule
 
 
 _WAKE_RETRY_BACKOFF_SECONDS = (15, 60, 300)
@@ -61,6 +65,7 @@ class RoleLifeRuntime:
         self.context, self.instruction, self.guard = context, None, None
         self.settings = None
         self._revision = None
+        self._effective_tz_key = None
         self._workers, self.results = {}, {}
         self._wake_retry_attempts: dict[str, int] = {}
         self._wake_retry_after: dict[str, datetime] = {}
@@ -294,6 +299,35 @@ class RoleLifeRuntime:
         _, due = self._projected_sleep_occurrence(settings, now)
         return due
 
+    def _reconcile_mismatched_active_sleep(self, settings, now):
+        """Cancel stale automatic night sleep receipts scheduled under a previous timezone."""
+        clock = self.app.role_state.body_clock
+        for activity in clock.pending_sleep(self.context):
+            request_id = str(activity.work.request_id if activity.work else "")
+            sleep_kind = activity.sleep.kind if activity.sleep else "night"
+            if sleep_kind != "night" or not request_id.startswith("daily-sleep-"):
+                continue
+            if is_night_sleep_consistent_with_schedule(
+                activity.started_at,
+                sleep_timezone=settings["sleep_timezone"],
+                sleep_time=settings["sleep_time"],
+                sleep_variation_minutes=settings["sleep_variation_minutes"],
+                sleep_window_minutes=settings["sleep_window_minutes"],
+                owner=self.owner,
+            ):
+                continue
+            clock.finish(
+                self.context,
+                activity,
+                operation_id="sleep-tz-reconcile-" + digest([
+                    activity.activity_id, activity.revision,
+                    settings["sleep_timezone"], settings["sleep_time"],
+                ]),
+                observed_at=now,
+                checkpoint=TZ_RECONCILED_CHECKPOINT_PREFIX + "变更，已取消原时区自动睡眠并按当前时区重算",
+                state=State.CANCELLED,
+            )
+
     def sleep_projection(self, *, now=None):
         """Read sleep eligibility and next bedtime without writes or state mutation."""
         if self.instruction is None or self._closed or self._retired:
@@ -301,11 +335,14 @@ class RoleLifeRuntime:
         now = now or self.app.now()
         snapshot = require(self.app.configuration.read(self.context.actor, target=target_for(self.context),
             group_id=GROUP, observed_at=now))
-        settings = values(snapshot)
+        settings, policy = effective_sleep_settings(
+            self.runtime, self.context, values(snapshot), life_snapshot=snapshot)
+        tz_key = (policy.effective_mode, policy.effective_role_timezone)
         if not settings["enabled"] or not settings["sleep_enabled"]:
             return None
         self.authorize()
-        if snapshot.resolution_token == self._revision and self._next_sleep is not None:
+        if (snapshot.resolution_token == self._revision and tz_key == self._effective_tz_key
+                and self._next_sleep is not None):
             due = self._next_sleep
             schedule_day = self._next_sleep_day
             if schedule_day is None:
@@ -338,11 +375,14 @@ class RoleLifeRuntime:
     def refresh(self):
         if self.instruction is None or self._closed or self._retired:
             return
+        now = self.app.now()
         snapshot = require(self.app.configuration.read(self.context.actor, target=target_for(self.context),
-            group_id=GROUP, observed_at=self.app.now()))
-        if snapshot.resolution_token == self._revision:
+            group_id=GROUP, observed_at=now))
+        settings, policy = effective_sleep_settings(
+            self.runtime, self.context, values(snapshot), life_snapshot=snapshot)
+        tz_key = (policy.effective_mode, policy.effective_role_timezone)
+        if snapshot.resolution_token == self._revision and tz_key == self._effective_tz_key:
             return
-        settings = values(snapshot)
         generation = self.app.life_runtime.consumer_generation()
         if self.schedule_id in self.app.journal_schedule._schedules:
             self.app.journal_schedule.remove(self.schedule_id)
@@ -358,11 +398,49 @@ class RoleLifeRuntime:
                 require(self.app.journal_schedule.register_daily(self.schedule_id, self.context, event,
                     role_instruction=self.instruction, timezone=settings["timezone"], local_time=settings["diary_time"]))
             if settings["sleep_enabled"]:
-                self._next_sleep_day, self._next_sleep = self._projected_sleep_occurrence(settings, self.app.now())
+                self._reconcile_mismatched_active_sleep(settings, now)
+                self._next_sleep_day, self._next_sleep = self._projected_sleep_occurrence(settings, now)
                 self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
+        previous_tz_key = self._effective_tz_key
         require(self.app.configuration.report_application(self.context.actor, snapshot=snapshot,
-            generation=generation, succeeded=True, observed_at=self.app.now()))
+            generation=generation, succeeded=True, observed_at=now))
         self._revision = snapshot.resolution_token
+        self._effective_tz_key = tz_key
+        if previous_tz_key is not None and previous_tz_key != tz_key:
+            self._handle_effective_timezone_switch(settings["timezone"], now)
+
+    def _handle_effective_timezone_switch(self, effective_tz: str, now: datetime) -> None:
+        """Cancel in-progress plans from the old timezone and mark role state stale."""
+        if self.context is None or self.app is None:
+            return
+        calendar = getattr(self.app, "calendar", None)
+        if calendar is not None:
+            records = getattr(calendar, "records", None)
+            finder = getattr(records, "in_progress_foreign_timezone_daily_plans", None)
+            if callable(finder):
+                try:
+                    foreign = finder(self.context, at=now, effective_tz=effective_tz)
+                except Exception:
+                    foreign = ()
+                for item in foreign:
+                    try:
+                        calendar.command(
+                            self.context,
+                            identifier=item["id"],
+                            action="cancel",
+                            expected_revision=item["revision"],
+                            operation_key="tz-switch-cancel:" + effective_tz + ":" + item["id"] + ":" + str(item["revision"]),
+                            sources=item.get("sources") or (),
+                        )
+                    except Exception:
+                        continue
+        maintenance = getattr(self.app, "state_maintenance", None)
+        marker = getattr(maintenance, "mark_state_stale", None)
+        if callable(marker):
+            try:
+                marker(self.context, reason="timezone_changed", at=now)
+            except Exception:
+                pass
 
     def _mark_sleep_alarm_capped(self, activity_id: str, *, alarm_at: datetime, natural_due_at: datetime) -> None:
         if self.runtime is None or not activity_id:
@@ -411,7 +489,11 @@ class RoleLifeRuntime:
         weekly = configured_weekly_schedule(settings["planning_weekly_schedule"])
         if weekly is None:
             return
-        zone = ZoneInfo(resolve_planning_timezone(settings))
+        from .timezone_policy import resolve_role_timezone_policy
+        tz_policy = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=resolve_planning_timezone(settings),
+        )
+        zone = ZoneInfo(tz_policy.effective_role_timezone)
         annual_calendars = configured_annual_calendars(settings["planning_annual_calendars"])
         perception = read_perception_values(self.app, context, start, role_only=True)
         day = start.astimezone(zone).date()
@@ -562,6 +644,22 @@ class RoleLifeRuntime:
         if alarm_at is not None and due_at == alarm_at:
             self._mark_sleep_alarm_capped(saved.activity_id, alarm_at=due_at, natural_due_at=natural_due)
         self.app.notify()
+        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+        if callable(emitter):
+            try:
+                emitter("role.state_changed", {
+                    "kind": "sleep",
+                    "asleep": True,
+                    "is_sleeping": True,
+                    "sleep_state": "sleeping",
+                    "sleep_kind": sleep_kind,
+                    "planned_wake_at": work.due_at.isoformat() if work.due_at else "",
+                    "role_id": self.owner.persona_id,
+                    "context_key": self.context.key,
+                    "source": "role_life.sleep_start",
+                })
+            except Exception:
+                pass
         return saved
 
     def _start_due_night_sleep(self, now):
@@ -597,7 +695,15 @@ class RoleLifeRuntime:
             return False
         if now < closes_at and not night_sleep_ready(self.app.role_state.body_clock.profile(self.context, now=now)):
             return False
-        self.start_sleep(request_id, settings["sleep_minutes"], sleep_kind="night")
+        effective_request_id = request_id
+        try:
+            prior = self.activity("sleep-" + digest([self.context.key, request_id]))
+            if (prior.state is State.CANCELLED
+                    and str(prior.checkpoint or "").startswith(TZ_RECONCILED_CHECKPOINT_PREFIX)):
+                effective_request_id = f"{request_id}@{timezone_id}"
+        except TaskError:
+            pass
+        self.start_sleep(effective_request_id, settings["sleep_minutes"], sleep_kind="night")
         self._next_sleep_day, self._next_sleep = next_bedtime_occurrence(
             max(now, due) + timedelta(microseconds=1),
             self.owner, timezone_id, bedtime, variation, after_day=schedule_day,
@@ -619,6 +725,20 @@ class RoleLifeRuntime:
             observed_at=now, checkpoint="已醒来，梦境由独立任务记录")
         self._schedule_wake_state_refresh(self.context, now)
         self.app.notify()
+        emitter = getattr(self.app, "emit_extension_event", None) or getattr(self.runtime, "emit_extension_event", None)
+        if callable(emitter):
+            try:
+                emitter("role.state_changed", {
+                    "kind": "sleep",
+                    "asleep": False,
+                    "is_sleeping": False,
+                    "sleep_state": "awake",
+                    "role_id": self.owner.persona_id,
+                    "context_key": self.context.key,
+                    "source": "role_life.wake",
+                })
+            except Exception:
+                pass
         return saved
 
     def reading_unsettled(self, activity, *, scheduled=False):
@@ -1007,8 +1127,10 @@ class RoleLifeRuntime:
                     observed_at=now, checkpoint=error.code)
             return
         if (self.next_reading_at is None and not page["scan_truncated"] and not page["occurrences_truncated"]):
+            from .timezone_policy import effective_planning_timezone
+            effective_tz = effective_planning_timezone(self.app.runtime, settings["planning_timezone"], context=context)
             self.next_reading_at = reserve_routine_slot(calendar, context, routine="reading",
-                timezone=settings["planning_timezone"], now=now, items=page["items"],
+                timezone=effective_tz, now=now, items=page["items"],
                 sleep_plan=(self._next_sleep, self._next_wake))
 
     async def _wake_shared_due(self):

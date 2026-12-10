@@ -45,7 +45,11 @@ def phone_scene_snapshot(application, context, at):
     if snapshot is None:
         return None
     try:
-        return project_phone_context(snapshot, observed_at=at)
+        return project_phone_context(
+            snapshot,
+            observed_at=at,
+            scope_kind=getattr(getattr(context, "scope", None), "kind", None),
+        )
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机场景降级 error_type=%s", type(error).__name__)
         return None
@@ -92,6 +96,19 @@ def location_scene_snapshot(application, context, at):
     privacy = snapshot.get("privacy") if isinstance(snapshot, Mapping) else None
     allow_coords = precise_location and isinstance(privacy, Mapping) and privacy.get("allow_prompt_coordinates") is True
     try:
+        if isinstance(snapshot, dict) and any(
+            snapshot.get(key) is not None for key in ("travel", "trip_plan", "wifi_anchor")
+        ):
+            from .native_extensions.reality.travel_fusion import fuse_travel_context
+
+            fused_travel = fuse_travel_context(
+                device_travel=snapshot.get("travel") if isinstance(snapshot.get("travel"), dict) else None,
+                trip_plan=snapshot.get("trip_plan") if isinstance(snapshot.get("trip_plan"), dict) else None,
+                wifi_anchor=snapshot.get("wifi_anchor"),
+                now=at,
+            )
+            if fused_travel.get("active") is True:
+                snapshot = {**snapshot, "travel": fused_travel}
         return project_location_context(
             snapshot,
             observed_at=at,

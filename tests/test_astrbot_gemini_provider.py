@@ -250,6 +250,77 @@ def ceiling_provider(text, *, finish="MAX_TOKENS"):
     return provider, native
 
 
+class RecordedGeminiProvider(StubGeminiProvider):
+    """记录真实 payload 的原生 Gemini provider，正文满足对话回复契约。"""
+
+    reply = json.dumps({"text": "在的。", "claims": [{
+        "id": "c1", "kind": "subjective", "statement": "在的。", "evidence": None}]},
+        ensure_ascii=False)
+
+    async def _query(self, payload, tools, *, request_max_retries=None):
+        self.calls.append((dict(payload), tools, request_max_retries))
+        return NS(id="gemini-response-1", completion_text=self.reply, tools_call_name=[],
+                  tools_call_ids=[], tools_call_args=[], usage=NS(input_other=10, input_cached=2, output=5),
+                  raw_completion=NS(candidates=[NS(finish_reason=NS(name="STOP"))]))
+
+
+def recorded_gemini_provider(**adapter_options):
+    native = RecordedGeminiProvider()
+    provider = AstrBotTextProvider(
+        StubContext(native), bridge=_Bridge(),
+        binding=ProviderBinding("model.text", "gemini-native", "4.29.1", "generation-1"),
+        provider_id="gemini-native", version="4.29.1", provider_type=(RecordedGeminiProvider,),
+        function_tool_type=object, tool_set_type=object, tariff=UsageTariff(3, 1, 9),
+        maximum_output_tokens=1024, **adapter_options)
+    return provider, native
+
+
+class GeminiTemperatureTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
+    """原生 Gemini 的温度注入与 OpenAI 分支同源：默认不写，开启后才写。"""
+
+    async def test_a_background_task_writes_no_temperature_by_default(self):
+        provider, native = recorded_gemini_provider()
+        request = replace(self.request(), output_format="memory_reflection")
+        envelope = ModelEnvelope(request, "task prompt", 256, "configuration",
+                                 before_dispatch=lambda: None)
+
+        response = await provider.generate(envelope)
+
+        self.assertEqual(response.status, "generated")
+        self.assertNotIn("temperature", native.calls[-1][0])
+
+    async def test_the_background_lock_writes_zero_on_the_gemini_payload(self):
+        provider, native = recorded_gemini_provider(background_temperature_locked=True)
+        request = replace(self.request(), output_format="memory_reflection")
+        envelope = ModelEnvelope(request, "task prompt", 256, "configuration",
+                                 before_dispatch=lambda: None)
+
+        response = await provider.generate(envelope)
+
+        self.assertEqual(response.status, "generated")
+        self.assertEqual(native.calls[-1][0]["temperature"], 0.0)
+
+    async def test_a_conversation_inherits_the_provider_default_temperature(self):
+        provider, native = recorded_gemini_provider()
+        envelope = ModelEnvelope(self.request(), "task prompt", 256, "configuration",
+                                 before_dispatch=lambda: None)
+
+        response = await provider.generate(envelope)
+
+        self.assertEqual(response.status, "generated")
+        self.assertNotIn("temperature", native.calls[-1][0])
+
+    async def test_a_configured_conversation_temperature_reaches_the_gemini_payload(self):
+        provider, native = recorded_gemini_provider(conversation_temperature=0.85)
+        envelope = ModelEnvelope(self.request(), "task prompt", 256, "configuration",
+                                 before_dispatch=lambda: None)
+
+        response = await provider.generate(envelope)
+
+        self.assertEqual(response.status, "generated")
+        self.assertEqual(native.calls[-1][0]["temperature"], 0.85)
+
+
 class GeminiCeilingTests(ModelFixture, unittest.IsolatedAsyncioTestCase):
     """The normalized Gemini response carries its ceiling; the capture must read it."""
 

@@ -68,7 +68,7 @@
   },
   "qq_pre_reply_reaction": {
     "description": "QQ 回复前表情",
-    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
+    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴气泡表情。支持「处理中指示灯（回复后自动撤回）」与「拟人情感贴表情（贴上即永久保留）」双轨语义。",
     "type": "object",
     "items": {
       "enabled": {
@@ -76,8 +76,20 @@
         "type": "bool",
         "default": false
       },
+      "semantics_mode": {
+        "description": "预回应语义模式",
+        "hint": "auto（默认，平滑兼容）：静态固定表情走处理中指示灯并按开关撤回，Laya 动态情感选表情贴上即永久保留；emotional_keep（拟人情感保留）：贴上情感表情后永久保留、绝不在回复后自动撤回；processing_ack（处理中指示灯）：仅使用中性固定小表情（如 212 托腮 / 128064 👀 / 9203 ⏳），回复发出后自动撤回。",
+        "type": "string",
+        "options": [
+          "auto",
+          "emotional_keep",
+          "processing_ack"
+        ],
+        "default": "auto"
+      },
       "emoji_id": {
         "description": "QQ 表情编号",
+        "hint": "固定/兜底表情编号（<1000 走 QQ 系统表情，如 212 托腮、124 OK、76 赞、21 可爱；>=1000 自动走标准 Unicode 表情码点，如 128064 👀、9203 ⏳）。",
         "type": "int",
         "default": 212
       },
@@ -90,20 +102,37 @@
         ],
         "default": "all"
       },
+      "channel_scope": {
+        "description": "适用会话渠道",
+        "hint": "group_only（默认）：仅在群聊贴气泡表情，私聊优雅跳过（避免 NapCat/QQNT 私聊不支持 set_msg_emoji_like 触发 ActionFailed 报错，私聊已有原生输入状态）；all：所有渠道均尝试贴表情。",
+        "type": "string",
+        "options": [
+          "group_only",
+          "all"
+        ],
+        "default": "group_only"
+      },
       "clear_after_reply": {
-        "description": "回复后撤销表情",
+        "description": "回复后撤销处理中表情",
+        "hint": "仅作用于处理中指示灯（processing_ack）轨道；拟人情感贴表情（emotional_keep）贴上即永久保留，不会因回复发出而自动撤回。",
         "type": "bool",
         "default": true
       },
       "picker_mode": {
         "description": "回复前表情挑选模式",
-        "hint": "auto_jev：Laya 启用且可用时按入站消息语气动态挑选表情（严肃或悲伤语境可自动跳过），不可用时无缝回落固定表情编号；static：始终使用固定配置的 QQ 表情编号。",
+        "hint": "auto_jev：优先 0ms 复用本轮 Laya 意图包（或可选回退单次 Laya 分类）按入站消息语气从安全表情池动态挑选，严肃/难过/明确点名贴表情语境自动跳过；static：始终使用固定配置的 QQ 表情编号。",
         "type": "string",
         "options": [
           "auto_jev",
           "static"
         ],
         "default": "auto_jev"
+      },
+      "turn_note_enabled": {
+        "description": "向主模型告知已保留的情感表情",
+        "hint": "仅在本轮确实贴上并保留情感预回应表情时，向本轮非缓存用户尾注附一行极短状态提示（不改系统提示词，0 KV-Cache 破坏），避免被问起贴表情时不知情。",
+        "type": "bool",
+        "default": true
       }
     }
   },
@@ -451,6 +480,18 @@
       "streaming": {
         "description": "对话模型使用流式请求",
         "hint": "开启后日常聊天会边生成边逐条发气泡（无需另改宿主设置）；开启整段语音或表情包时文字照常先发，语音/表情包在文字发完后异步补发，不再整轮干等。中断时停止剩余内容，已确认发出的段落不重发；后台书写保持完整响应协议。",
+        "type": "bool",
+        "default": false
+      },
+      "conversation_temperature": {
+        "description": "对话温度",
+        "hint": "0–2；留空或 -1 表示不写这个字段、沿用 Provider 默认。只作用于对话回复，后台结构化任务不受影响。可在陪伴小屋「模型」页的「温度」卡片里用滑动条调整。",
+        "type": "float",
+        "default": -1
+      },
+      "background_temperature_locked": {
+        "description": "后台任务温度锁 0",
+        "hint": "默认关闭：非对话请求也不写 temperature，完全听 Provider 默认。开启后，记忆总结、角色状态、日程规划这类请求固定 temperature=0，换取解析稳定性。",
         "type": "bool",
         "default": false
       },

@@ -1206,6 +1206,10 @@ window.CompanionSetup = (() => {
     const mcCard = mcInfo && ["missing", "disabled", "bridge_disabled"].includes(mcInfo.state)
       ? memoryCompanionCardMarkup("setup-ready")
       : "";
+    const profiles = state.profile_summary;
+    const profileNotes = [];
+    if (profiles?.role_profile_saved === false) profileNotes.push("角色档案为空，可在「人物与资料」补充她的基本设定。");
+    if (profiles?.relationship_profile_saved === false) profileNotes.push("关系档案为空，可在「人物与资料」补充她对你的称呼和相处说明。");
     const accepting = Boolean(state?.host?.accepting);
     return `<div class="setup-shell setup-complete-shell setup-guide-shell">
       <header class="setup-header setup-hero-card">
@@ -1236,6 +1240,7 @@ window.CompanionSetup = (() => {
       </header>
       ${upgradeCard()}
       ${mcCard}
+      ${profileNotes.length ? `<ul class="setup-profile-notes" aria-label="档案提醒">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
       ${healthChecklistMarkup()}
       ${noticeMarkup()}
       <ol class="setup-guide-list" aria-label="配置引导">${items}</ol>

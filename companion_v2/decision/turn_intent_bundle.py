@@ -18,12 +18,18 @@ from typing import Any
 from .contract import REPLY_INTENTS, REPLY_STYLES
 from .prompt import DECISION_QUESTIONS
 from .schemas import (
+    ACTIVE_EXTENSION_CONTROL_CHOICES,
+    ACTIVE_EXTENSION_DSH_CHOICES,
+    ACTIVE_EXTENSION_GAME_CHOICES,
+    AFFECT_INTERACTION_CUE_CHOICES,
     GROUP_MOOD_CHOICES,
     HOST_TOOL_HINT_CHOICES,
     MEDIA_REQUEST_CHOICES,
+    MEMORY_QUERY_FOCUS_CHOICES,
     MEMORY_RECALL_NEED_CHOICES,
     PRIVATE_CLOSING_INTENT_CHOICES,
     STICKER_PREF_SIGNAL_CHOICES,
+    TEMPORAL_RECALL_SCOPE_CHOICES,
     TURN_POSTURE_CHOICES,
     TURN_TONE_CHOICES,
     VOICE_LANG_CHOICES,
@@ -41,11 +47,15 @@ CONDITIONAL_HEADS = (
     "private_closing_intent",
     "group_mood",
     "host_tool_hint",
+    "memory_query_focus",
+    "affect_interaction_cue",
+    "active_extension_control",
     "reply_intent",
     "reply_style",
+    "temporal_recall_scope",
 )
 ALL_BUNDLE_HEADS = CORE_HEADS + CONDITIONAL_HEADS
-BUNDLE_SOURCES = frozenset({"laya_bundle", "fallback"})
+BUNDLE_SOURCES = frozenset({"laya_bundle", "prototype_router", "fallback"})
 
 HEAD_CHOICES: dict[str, frozenset[str]] = {
     "turn_posture": frozenset(TURN_POSTURE_CHOICES),
@@ -58,8 +68,12 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "private_closing_intent": frozenset(PRIVATE_CLOSING_INTENT_CHOICES),
     "group_mood": frozenset(GROUP_MOOD_CHOICES),
     "host_tool_hint": frozenset(HOST_TOOL_HINT_CHOICES),
+    "memory_query_focus": frozenset(MEMORY_QUERY_FOCUS_CHOICES),
+    "affect_interaction_cue": frozenset(AFFECT_INTERACTION_CUE_CHOICES),
+    "active_extension_control": frozenset(ACTIVE_EXTENSION_CONTROL_CHOICES),
     "reply_intent": REPLY_INTENTS,
     "reply_style": REPLY_STYLES,
+    "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
 }
 
 # Hard safety crisis override: strictly scoped to acute self-harm / suicide /
@@ -215,7 +229,7 @@ _HOST_TOOL_HINT_CRITERIA: dict[str, str] = {
     "recall_query": "明确询问当前聊天窗口刚才谁撤回了什么消息内容。",
     "camera_peek": "明确要求拍照、看一眼现实画面或调用现实相机查看。",
     "alarm_control": "明确要求设闹钟、取消、推迟、贪睡或关闭叫醒闹钟。",
-    "relay_confirm": "针对待确认的递话/转告请求，用户整体明确同意转告给发起人。",
+    "relay_confirm": "针对待确认的递话/转告请求，用户整体明确同意把所问的那条回复转告给发起人。讨论措辞、引用别人或询问转告对象都不构成同意。",
     "relay_reject": "针对待确认的递话/转告请求，用户拒绝、取消或转折否定转告（如“可以啊但不要转告他”）。",
     "map_look": "明确要求查看角色位置、房间状态或地图所在地点。",
 }
@@ -224,6 +238,80 @@ _HOST_TOOL_HINT_INSTRUCTIONS = (
     "仅在用户本轮明确触发下列已启用/待确认的宿主意图时选择对应项，否则选 none。"
     "注意转折与否定：如“可以啊但不要转告他”整体拒绝转告，应选 relay_reject；"
     "如“刚才谁把代码撤回了”谈论代码回滚而非聊天撤回记录，应选 none。"
+)
+
+_TEMPORAL_RECALL_SCOPE_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断用户本轮追问或提及的回忆时间范围；未指向特定时间段或仅讨论当下/未来选 none。"
+    ),
+    "criteria": {
+        "none": "未指定历史时间窗，或仅谈此刻/未来安排。",
+        "recent_moments": "刚才、刚刚、前几分钟或刚发生的片刻。",
+        "today_morning": "今天早上、今早、清晨或上午。",
+        "today_noon": "今天中午、午饭或午休时段。",
+        "today_afternoon": "今天下午或傍晚前。",
+        "today_evening": "今天晚上、今晚或傍晚后。",
+        "today_all": "泛指今天一整天，未限定具体时段。",
+        "yesterday": "昨天、昨晚或前一天。",
+        "recent_days": "这几天、前两天、最近一周或近期。",
+        "specific_past": "更早的某天、上周/上月/去年或明确历史事件。",
+    },
+}
+
+_MEMORY_QUERY_FOCUS_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断本轮记忆检索焦点；普通聊天选 none，仅当明确追问画像、角色近况、未完待办、往事由来或纠错时选择对应项。"
+    ),
+    "criteria": {
+        "none": "普通聊天，按默认混合语义检索。",
+        "self_profile": "明确询问自己的姓名、喜好、画像或长期习惯。",
+        "bot_current_state": "询问角色当下状态、今日穿搭、刚吃了什么或在做什么。",
+        "open_loop_followup": "追问未完待办或上次那件事的后续进展。",
+        "past_episode_why": "追问某段往事细节、原因或称呼由来。",
+        "memory_correction": "明确纠正或否认机器人记错的内容。",
+    },
+}
+
+_AFFECT_INTERACTION_CUE_QUESTION: dict[str, Any] = {
+    "type": "choice",
+    "instructions": (
+        "判断用户指向机器人的真实互动情感信号。严格排除礼貌客套(“不好意思问下这题”→neutral)、"
+        "否定评价(“一点都不好吃”→neutral)、随意选择(“随便吧”→neutral)、吐槽他人或自嘲。"
+    ),
+    "criteria": {
+        "neutral": "日常问答、礼貌客套、否定评价、吐槽他人或无指向情感。",
+        "warm_affection": "向机器人表达亲近、感谢、喜欢、想念或温暖肯定。",
+        "playful_banter": "轻松打趣、玩梗、互怼撒娇或带笑意的玩笑。",
+        "apology": "真心向机器人道歉认错（不含礼貌问句“不好意思问下”）。",
+        "comfort": "温柔安抚、抱抱、摸头或哄机器人别难过。",
+        "avoidant_cool": "明确对机器人冷淡敷衍、拒绝交流或要求分开静静。",
+        "hurt_directed": "明确指向机器人的严厉斥责、敌意或伤人话语。",
+    },
+}
+
+_ACTIVE_EXTENSION_GAME_CRITERIA: dict[str, str] = {
+    "none": "普通聊天或否定操作（如“我不想投降”选 none）。",
+    "switch_game": "明确要求换另一个游戏玩。",
+    "rematch": "明确要求再来一局或重新开局。",
+    "undo_move": "明确要求悔棋或撤回刚才那一步。",
+    "give_up": "非否定地明确认输、投降或放弃本局。",
+    "hint": "明确请求给一条提示或线索。",
+    "guess_answer": "明确提交猜词、猜汤底或猜画答案。",
+}
+
+_ACTIVE_EXTENSION_DSH_CRITERIA: dict[str, str] = {
+    "none": "普通聊天，不控制当前挂起任务。",
+    "continue": "明确要求继续执行挂起任务或看下一步。",
+    "stop": "明确要求停止、取消或终止挂起任务。",
+    "detail_more": "明确要求展开更多细节或完整输出。",
+    "detail_less": "明确要求精简总结、说重点。",
+}
+
+_ACTIVE_EXTENSION_INSTRUCTIONS = (
+    "当前窗口有活跃扩展会话，仅当用户明确且非否定地发出下列控制意图时选对应项，否则选 none。"
+    "注意否定表达：如“我不想投降”必须选 none。"
 )
 
 _CAPABILITY_ALIASES: dict[str, str] = {
@@ -311,12 +399,17 @@ class TurnIntentBundle:
     private_closing_intent: str | None = None
     group_mood: str | None = None
     host_tool_hint: str | None = None
+    memory_query_focus: str | None = None
+    affect_interaction_cue: str | None = None
+    active_extension_control: str | None = None
     reply_intent: str | None = None
     reply_style: str | None = None
+    temporal_recall_scope: str | None = None
     source: str = "fallback"
     scope_kind: str = "private"
     evaluated_heads: tuple[str, ...] = ()
     host_tool_options: tuple[str, ...] = ()
+    extension_control_options: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.source not in BUNDLE_SOURCES:
@@ -335,14 +428,24 @@ class TurnIntentBundle:
             raise ValueError("evaluated_heads contains unknown head name")
         if any(opt not in HEAD_CHOICES["host_tool_hint"] for opt in self.host_tool_options):
             raise ValueError("host_tool_options contains unknown host tool option")
+        if any(opt not in HEAD_CHOICES["active_extension_control"] for opt in self.extension_control_options):
+            raise ValueError("extension_control_options contains unknown extension control option")
 
     @property
     def is_laya_bundle(self) -> bool:
         return self.source == "laya_bundle"
 
+    @property
+    def is_prototype_bundle(self) -> bool:
+        return self.source == "prototype_router"
+
+    @property
+    def is_authoritative(self) -> bool:
+        return self.source in {"laya_bundle", "prototype_router"}
+
     def has_head(self, head: str) -> bool:
-        """True only when this bundle came from Laya AND explicitly evaluated ``head``."""
-        return self.source == "laya_bundle" and head in self.evaluated_heads
+        """True when this bundle came from Laya or PrototypeRouter AND evaluated ``head``."""
+        return self.source in {"laya_bundle", "prototype_router"} and head in self.evaluated_heads
 
     def evaluated_host_tool(self, option: str) -> bool:
         """True only when Laya evaluated ``host_tool_hint`` with ``option`` offered."""
@@ -352,15 +455,29 @@ class TurnIntentBundle:
             return option in self.host_tool_options
         return True
 
+    def evaluated_extension_control(self, option: str) -> bool:
+        """True only when ``active_extension_control`` was evaluated with ``option`` offered."""
+        if not self.has_head("active_extension_control"):
+            return False
+        if self.extension_control_options:
+            return option in self.extension_control_options
+        return True
+
     def memory_bridge_payload(self) -> dict[str, str]:
         """Compact, bridge-safe payload shared with external memory providers."""
-        return {
+        payload = {
             "schema": BUNDLE_SCHEMA_VERSION,
             "source": self.source,
             "memory_recall_need": self.memory_recall_need,
+            "temporal_recall_scope": self.temporal_recall_scope or "none",
             "turn_tone": self.turn_tone,
             "turn_posture": self.turn_posture,
         }
+        if self.memory_query_focus is not None:
+            payload["memory_query_focus"] = self.memory_query_focus
+        if self.affect_interaction_cue is not None:
+            payload["affect_interaction_cue"] = self.affect_interaction_cue
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {
@@ -379,6 +496,8 @@ class TurnIntentBundle:
                 doc[head] = value
         if self.host_tool_options:
             doc["host_tool_options"] = list(self.host_tool_options)
+        if self.extension_control_options:
+            doc["extension_control_options"] = list(self.extension_control_options)
         return doc
 
     @classmethod
@@ -395,11 +514,16 @@ def compose_turn_intent_questions(
     has_recent_sticker: bool = False,
     narrow_style_rules_present: bool = False,
     pending_host_signals: Collection[str] | Mapping[str, bool] = (),
+    include_temporal_recall_scope: bool = False,
+    memory_provider_active: bool = False,
+    affect_tracking_active: bool = False,
+    active_extension_mode: str = "",
 ) -> dict[str, dict[str, Any]]:
     """Compose one single-pass question dict with zero wasted conditional heads."""
     scope = _normalize_scope_kind(scope_kind)
     caps = _normalize_capabilities(active_capabilities)
     host_signals = _normalize_host_signals(pending_host_signals)
+    ext_mode = str(active_extension_mode or "").strip().lower()
 
     questions: dict[str, dict[str, Any]] = {
         name: deepcopy(spec) for name, spec in _CORE_QUESTIONS.items()
@@ -436,9 +560,31 @@ def compose_turn_intent_questions(
             "criteria": criteria,
         }
 
+    if memory_provider_active:
+        questions["memory_query_focus"] = deepcopy(_MEMORY_QUERY_FOCUS_QUESTION)
+
+    if affect_tracking_active:
+        questions["affect_interaction_cue"] = deepcopy(_AFFECT_INTERACTION_CUE_QUESTION)
+
+    if ext_mode == "game":
+        questions["active_extension_control"] = {
+            "type": "choice",
+            "instructions": _ACTIVE_EXTENSION_INSTRUCTIONS,
+            "criteria": dict(_ACTIVE_EXTENSION_GAME_CRITERIA),
+        }
+    elif ext_mode == "dsh":
+        questions["active_extension_control"] = {
+            "type": "choice",
+            "instructions": _ACTIVE_EXTENSION_INSTRUCTIONS,
+            "criteria": dict(_ACTIVE_EXTENSION_DSH_CRITERIA),
+        }
+
     if narrow_style_rules_present:
         questions["reply_intent"] = deepcopy(DECISION_QUESTIONS["reply_intent"])
         questions["reply_style"] = deepcopy(DECISION_QUESTIONS["reply_style"])
+
+    if include_temporal_recall_scope:
+        questions["temporal_recall_scope"] = deepcopy(_TEMPORAL_RECALL_SCOPE_QUESTION)
 
     return questions
 
@@ -636,6 +782,15 @@ def parse_turn_intent_bundle(
                 if str(opt) in HEAD_CHOICES["host_tool_hint"]
             )
 
+    extension_control_options: tuple[str, ...] = ()
+    if "active_extension_control" in evaluated and asked_questions is not None:
+        criteria = (asked_questions.get("active_extension_control") or {}).get("criteria")
+        if isinstance(criteria, Mapping):
+            extension_control_options = tuple(
+                str(opt) for opt in criteria.keys()
+                if str(opt) in HEAD_CHOICES["active_extension_control"]
+            )
+
     return TurnIntentBundle(
         turn_posture=parsed.get("turn_posture", "casual"),
         media_request=parsed.get("media_request", "none"),
@@ -647,12 +802,17 @@ def parse_turn_intent_bundle(
         private_closing_intent=parsed.get("private_closing_intent"),
         group_mood=parsed.get("group_mood"),
         host_tool_hint=parsed.get("host_tool_hint"),
+        memory_query_focus=parsed.get("memory_query_focus"),
+        affect_interaction_cue=parsed.get("affect_interaction_cue"),
+        active_extension_control=parsed.get("active_extension_control"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
+        temporal_recall_scope=parsed.get("temporal_recall_scope"),
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
         host_tool_options=host_tool_options,
+        extension_control_options=extension_control_options,
     )
 
 
@@ -690,6 +850,12 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         if isinstance(raw_host_opts, (list, tuple, set, frozenset))
         else ()
     )
+    raw_ext_opts = value.get("extension_control_options")
+    extension_control_options = (
+        tuple(str(opt) for opt in raw_ext_opts if str(opt) in HEAD_CHOICES["active_extension_control"])
+        if isinstance(raw_ext_opts, (list, tuple, set, frozenset))
+        else ()
+    )
     return TurnIntentBundle(
         turn_posture=parsed.get("turn_posture", "casual"),
         media_request=parsed.get("media_request", "none"),
@@ -701,16 +867,25 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         private_closing_intent=parsed.get("private_closing_intent"),
         group_mood=parsed.get("group_mood"),
         host_tool_hint=parsed.get("host_tool_hint"),
+        memory_query_focus=parsed.get("memory_query_focus"),
+        affect_interaction_cue=parsed.get("affect_interaction_cue"),
+        active_extension_control=parsed.get("active_extension_control"),
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
-        source="laya_bundle",
+        temporal_recall_scope=parsed.get("temporal_recall_scope"),
+        source=source,
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
         host_tool_options=host_tool_options,
+        extension_control_options=extension_control_options,
     )
 
 
 __all__ = [
+    "ACTIVE_EXTENSION_CONTROL_CHOICES",
+    "ACTIVE_EXTENSION_DSH_CHOICES",
+    "ACTIVE_EXTENSION_GAME_CHOICES",
+    "AFFECT_INTERACTION_CUE_CHOICES",
     "ALL_BUNDLE_HEADS",
     "BUNDLE_SCHEMA_VERSION",
     "BUNDLE_SOURCES",
@@ -720,9 +895,11 @@ __all__ = [
     "HEAD_CHOICES",
     "HOST_TOOL_HINT_CHOICES",
     "MEDIA_REQUEST_CHOICES",
+    "MEMORY_QUERY_FOCUS_CHOICES",
     "MEMORY_RECALL_NEED_CHOICES",
     "PRIVATE_CLOSING_INTENT_CHOICES",
     "STICKER_PREF_SIGNAL_CHOICES",
+    "TEMPORAL_RECALL_SCOPE_CHOICES",
     "TURN_POSTURE_CHOICES",
     "TURN_TONE_CHOICES",
     "TurnIntentBundle",

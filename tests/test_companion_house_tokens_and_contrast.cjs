@@ -195,9 +195,11 @@ test("三大嵌入式工作区（persona / designer / relationships）补齐六�
 
   for (const [name, canonicalPath] of workspaces) {
     const css = fs.readFileSync(canonicalPath, "utf8");
-    const projected = fs.readFileSync(path.join(PAGE, "workspaces", name, "style.css"), "utf8");
-    assert.equal(projected.replace(/\r\n/g, "\n").trim(), css.replace(/\r\n/g, "\n").trim(),
-      `workspaces/${name}/style.css 与源码页不同步`);
+    const mirror = path.join(PAGE, "workspaces", name, "style.css");
+    const bundle = fs.readFileSync(path.join(PAGE, "workspace-bundles", `${name}.js`), "utf8");
+    assert.ok(!fs.existsSync(mirror), `workspaces/${name}/style.css duplicate should be removed`);
+    const marker = JSON.stringify(css.replace(/\r\n/g, "\n").trim().slice(0, 120)).slice(1, -1);
+    assert.ok(bundle.includes(marker), `workspace-bundles/${name}.js should include canonical CSS`);
 
     const themes = extractThemeMaps(css);
     for (const id of ["dawn", "courtyard", "dusk", "night", "walnut", "contrast"]) {

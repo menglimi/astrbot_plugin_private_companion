@@ -1,7 +1,7 @@
 """Original-role planning on the shared background supervisor and calendar owner."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -56,6 +56,7 @@ from .planning_output import (
     WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
     mode_instruction,
+    normalize_activity_kind,
     parse_output,
     planning_schema_hint,
 )
@@ -77,6 +78,12 @@ _SATED_REFINE_SUPPRESS_WINDOW = timedelta(minutes=90)
 
 
 def _is_meal_block(item, series) -> bool:
+    for entry in (item, series):
+        planning = entry.get("planning")
+        if isinstance(planning, dict):
+            kind = normalize_activity_kind(planning.get("activity_kind"))
+            if kind:
+                return kind == "meal"
     presence = str(item.get("presence") or series.get("presence") or "").strip()
     if presence == "用餐中":
         return True
@@ -468,6 +475,16 @@ class CalendarPlanning:
         if job["refresh_plans"]:
             prompt_instruction += ("\n这份新计划将接替尚未开始的旧自动当天规划。只安排本地当天余下的时段，"
                                    "保留已开始的安排，并避开日历里已有的事项。")
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        effective_tz = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=resolve_planning_timezone(job["settings"]),
+        ).effective_role_timezone
+        if job.get("occupied_intervals") or (job.get("free_from") and job["free_from"] > job["at"]):
+            free_from_local = job["free_from"].astimezone(ZoneInfo(effective_tz)).isoformat()
+            prompt_instruction += (
+                f"\n单一时间轴铁律：所有新安排彼此之间及与 today_already_scheduled 严禁时间重叠；"
+                f"当前空闲起点为 {free_from_local}，请从该时刻之后接续安排，绝不重复已结束或进行中的晨间/既有活动。"
+            )
         materials = [PromptMaterial(OWNER, "planning_material", encode_prompt(job["material"]))]
         if job.get("intervention"):
             materials.append(PromptMaterial("conversation.native", "intervention_dialogue", encode_prompt({
@@ -530,6 +547,7 @@ class CalendarPlanning:
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0
+            cancelled_foreign_tz = False
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
@@ -537,7 +555,7 @@ class CalendarPlanning:
                     from companion_v2.proactive.exploration import store_planned_queries
                     store_planned_queries(connection, context, planned_queries, at=job["at"])
                 if outfit:
-                    day = job["at"].astimezone(ZoneInfo(resolve_planning_timezone(job["settings"]))).date().isoformat()
+                    day = job["at"].astimezone(ZoneInfo(effective_tz)).date().isoformat()
                     connection.execute(
                         "INSERT INTO runtime_metadata(key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value "
@@ -553,8 +571,9 @@ class CalendarPlanning:
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
                             planning_meta = {"mode": "intervention", "slot": job["slot"]}
-                            if change.get("interruptibility"):
-                                planning_meta["interruptibility"] = change["interruptibility"]
+                            for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
+                                if field in change:
+                                    planning_meta[field] = change[field]
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
                                 data=change["data"], sources=job["sources"],
@@ -571,30 +590,117 @@ class CalendarPlanning:
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
                         data={"sequence": selected["sequence"], "detail": items}, sources=job["sources"]))
                 else:
+                    cutover = self.tasks.now()
+                    cutover_utc = cutover.astimezone(timezone.utc)
                     if job["refresh_plans"]:
-                        cutover = self.tasks.now()
                         items = [(event, basis) for event, basis in items
                                  if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
-                    if job["refresh_plans"] and items:
+                    cancelled_ids = set()
+                    if job["refresh_plans"]:
                         for selected in job["refresh_plans"]:
-                            if datetime.fromisoformat(selected["start"]) < cutover:
+                            is_foreign = bool(selected.get("foreign_timezone"))
+                            if not is_foreign and (not items or datetime.fromisoformat(selected["start"]) < cutover):
                                 continue
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
                                 sources=job["sources"]))
+                            cancelled_ids.add(selected["id"])
+                            if is_foreign:
+                                cancelled_foreign_tz = True
                             replaced += 1
-                    for index, (event, basis) in enumerate(items):
-                        identifier = "planned-" + digest([run.task.task_id, index])
-                        receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
-                            expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
-                            data=event, sources=job["sources"], planning=basis))
+                    saved_items = []
+                    commit_rejected = list(rejected)
+                    if items:
+                        cand_windows = [
+                            (
+                                datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc),
+                                datetime.fromisoformat(event["schedule"]["anchor"]).astimezone(timezone.utc)
+                                + timedelta(minutes=event["duration_minutes"]),
+                            )
+                            for event, _ in items
+                        ]
+                        span_start = min(s for s, _ in cand_windows)
+                        span_end = min(max(e for _, e in cand_windows), span_start + timedelta(days=31))
+                        live_occurrences = []
+                        if span_start < span_end:
+                            live_page = self.app.calendar.occurrences(
+                                context, start=span_start, end=span_end, kinds=("role_plan",),
+                            )
+                            for occ in live_page.get("items", ()):
+                                if occ.get("kind") != "role_plan" or occ.get("state") != "accepted":
+                                    continue
+                                if occ.get("id") in cancelled_ids:
+                                    continue
+                                live_occurrences.append((
+                                    occ,
+                                    datetime.fromisoformat(occ["start"]).astimezone(timezone.utc),
+                                    datetime.fromisoformat(occ["end"]).astimezone(timezone.utc),
+                                ))
+                        committed_spans = []
+                        for index, ((event, basis), (cand_start, cand_end)) in enumerate(zip(items, cand_windows)):
+                            if any(cand_start < cs_e and cs_s < cand_end for cs_s, cs_e in committed_spans):
+                                commit_rejected.append({"index": index, "code": "overlapping_plan"})
+                                continue
+                            overlapping = [
+                                (occ, occ_s, occ_e)
+                                for occ, occ_s, occ_e in live_occurrences
+                                if occ["id"] not in cancelled_ids and cand_start < occ_e and occ_s < cand_end
+                            ]
+                            stale_to_cancel = []
+                            blocked_by_immutable = False
+                            for occ, occ_s, _occ_e in overlapping:
+                                record = self.app.calendar.records.get(context, occ["id"])
+                                replaceable = (
+                                    record is not None
+                                    and occ_s >= cutover_utc
+                                    and record.get("state") == "accepted"
+                                    and (record.get("planning") or {}).get("mode") == "daily"
+                                    and (record.get("schedule") or {}).get("frequency") == "once"
+                                    and not record.get("exceptions")
+                                    and not record.get("reminder_id")
+                                    and (record.get("changed_by") or {}).get("kind") != "human"
+                                )
+                                if replaceable:
+                                    stale_to_cancel.append(record)
+                                else:
+                                    blocked_by_immutable = True
+                                    break
+                            if blocked_by_immutable:
+                                commit_rejected.append({"index": index, "code": "overlapping_plan"})
+                                continue
+                            for stale_rec in stale_to_cancel:
+                                if stale_rec["id"] in cancelled_ids:
+                                    continue
+                                receipts.append(self.app.calendar.command(
+                                    context, identifier=stale_rec["id"], action="cancel",
+                                    expected_revision=stale_rec["revision"],
+                                    operation_key=run.task.task_id + ":overlap:" + stale_rec["id"],
+                                    sources=job["sources"],
+                                ))
+                                cancelled_ids.add(stale_rec["id"])
+                                replaced += 1
+                            identifier = "planned-" + digest([run.task.task_id, index])
+                            receipts.append(self.app.calendar.command(context, identifier=identifier, action="create",
+                                expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
+                                data=event, sources=job["sources"], planning=basis))
+                            committed_spans.append((cand_start, cand_end))
+                            saved_items.append((event, basis))
+                    items = saved_items
+                    rejected = tuple(commit_rejected)
                 require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
                     next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
                 self.committed.add(run.task.task_id)
                 run.record_operation(run.task.task_id)
             self._set_result(context, {"state": "succeeded", "mode": job["mode"], "task_id": run.task.task_id,
                                        "saved": len(items), "replaced": replaced, "rejected": list(rejected)})
+            if cancelled_foreign_tz:
+                mark_stale = getattr(getattr(self.app, "state_maintenance", None), "mark_state_stale", None)
+                if callable(mark_stale):
+                    try:
+                        mark_stale(context, reason="timezone_changed", at=self.tasks.now())
+                    except Exception:
+                        pass
             if job["mode"] in ("refine", "intervention") or (job["mode"] == "daily" and items):
                 mark_cal = getattr(getattr(self.app, "state_maintenance", None), "mark_calendar_changed", None)
                 if callable(mark_cal):
@@ -602,6 +708,35 @@ class CalendarPlanning:
                         mark_cal(context, at=self.tasks.now())
                     except Exception:
                         pass
+            emitter = (
+                getattr(self.app, "emit_extension_event", None)
+                or getattr(self.runtime, "emit_extension_event", None)
+            )
+            has_subs = (
+                getattr(self.app, "has_extension_subscribers", None)
+                or getattr(self.runtime, "has_extension_subscribers", None)
+            )
+            if callable(emitter) and (not callable(has_subs) or has_subs("role.state_changed")):
+                try:
+                    from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                    payload = await asyncio.to_thread(
+                        build_schedule_changed_payload,
+                        self.app,
+                        self.runtime,
+                        context,
+                        now=self.tasks.now(),
+                        action=f"calendar.plan.{job['mode']}",
+                        source="calendar_planning",
+                        extra={
+                            "mode": job["mode"],
+                            "saved": len(items),
+                            "replaced": replaced,
+                        },
+                    )
+                    emitter("role.state_changed", payload)
+                except Exception:
+                    pass
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run.task.task_id,
                               operation_id=run.task.task_id, receipt_ref=run.task.task_id)
@@ -710,7 +845,10 @@ class CalendarPlanning:
     def opportunity(self, context, settings, at):
         if settings.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED) != SCHEDULE_MODE_ORCHESTRATED:
             return None
-        effective_tz = resolve_planning_timezone(settings)
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(
+            self.runtime, resolve_planning_timezone(settings), context=context,
+        )
         local = at.astimezone(ZoneInfo(effective_tz))
         settings_token = self.app.role_state.planning_settings_token(context)
         for mode, period in (("daily", local.date().isoformat()),
@@ -820,7 +958,11 @@ class CalendarPlanning:
         values, _ = self.app.role_state.settings(context)
         if not values["planning_outfit_prompt_enabled"]:
             return None
-        day = at.astimezone(ZoneInfo(resolve_planning_timezone(values))).date().isoformat()
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(
+            self.runtime, resolve_planning_timezone(values), context=context,
+        )
+        day = at.astimezone(ZoneInfo(effective_tz)).date().isoformat()
         keys = (self._outfit_key(context), self._outfit_key(context, role_global=True))
         rows = self.runtime.read_all(
             """SELECT json_extract(value, '$.prompt') AS prompt FROM runtime_metadata
@@ -837,7 +979,10 @@ class CalendarPlanning:
         settings = self.app.role_state.settings(context)[0]
         role_key = self.app.calendar.records.role_key(context)
         next_check = self.next_checks.get(role_key, self.next_checks.get(context.key))
-        effective_tz = resolve_planning_timezone(settings)
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(
+            self.runtime, resolve_planning_timezone(settings), context=context,
+        )
         local = self.tasks.now().astimezone(ZoneInfo(effective_tz))
         slot = "daily:" + effective_tz + ":" + local.date().isoformat() + ":settings:" + self.app.role_state.planning_settings_token(context)
         daily_result, _, next_review = planning_observation.daily_observation(self, context, slot, local)

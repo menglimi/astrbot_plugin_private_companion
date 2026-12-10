@@ -14,6 +14,14 @@ from companion_v2.storage.read_cache import cached_read
 
 from .physiology import (actual_sleep_seconds, oversleep_extension, sleep_profile,
                          sleep_quality_range)
+from .timezone_policy import sleep_receipt_plausible_for_wake
+
+TZ_RECONCILED_CHECKPOINT_PREFIX = "时区或作息策略"
+
+
+def _is_tz_reconciled(activity):
+    return (activity.state is State.CANCELLED
+            and str(activity.checkpoint or "").startswith(TZ_RECONCILED_CHECKPOINT_PREFIX))
 
 
 _ROLE_ACTIVITY_TABLES = frozenset({"role_activities"})
@@ -93,7 +101,10 @@ class RoleBodyClock:
         return tuple(reversed(self._records(context, kind="sleep")))
 
     def scheduled_sleep(self, context, request_id):
-        return next(iter(self._records(context, kind="sleep", request_id=request_id, limit=1)), None)
+        for item in self._records(context, kind="sleep", request_id=request_id, limit=8):
+            if not _is_tz_reconciled(item):
+                return item
+        return None
 
     def night_sleep_covered(self, context, request_id, *, due_at, window_minutes, sleep_minutes=None):
         """Return True when tonight's scheduled sleep has already been fulfilled.
@@ -178,19 +189,84 @@ class RoleBodyClock:
               AND json_extract(b.context_json, '$.role_binding.role.subject_id') = ?""",
             (cutoff, now_stamp, scope.installation_id, scope.bot_id, role_subject_id))
         inbound_count = int(row["n"] if row else 0)
-        try:
-            native_row = self.runtime.read_one("""SELECT COUNT(*) AS n FROM conversation_native_observations
-                WHERE kind = 'input' AND delivery_state = 'input_observed'
-                  AND scope_kind = 'private' AND role_binding_key <> ''
-                  AND json_extract(role_binding_key, '$.role.subject_id') = ?
-                  AND json_extract(role_binding_key, '$.scope.bot_id') = ?
-                  AND json_extract(role_binding_key, '$.scope.installation_id') = ?
-                  AND observed_at >= ? AND observed_at <= ?""",
-                (role_subject_id, scope.bot_id, scope.installation_id, cutoff, now_stamp))
-            inbound_count += int(native_row["n"] if native_row else 0)
-        except Exception:
-            pass
+        inbound_count += self._native_private_inbound_count(context, cutoff=cutoff, until=stamp(now))
         return max(0, min(100, round(inbound_count * 1.0 + reading_minutes * 0.25)))
+
+    def _native_private_inbound_count(self, context, *, cutoff, until):
+        """Count 24h private native inputs via covering context_hash and time-range indexes."""
+        from companion_v2.storage.native_dedup import has_unhashed_context_rows, matching_context_hashes
+        from companion_v2.storage.runtime import table_exists
+
+        if not table_exists(self.runtime, "conversation_native_observations"):
+            return 0
+        scope = context.scope
+        role_subject_id = context.role_binding.role.subject_id
+        total = 0
+        try:
+            hashes = matching_context_hashes(
+                self.runtime,
+                """json_extract(context_json, '$.role_binding.role.subject_id') = ?
+                   AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                   AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                   AND scope_kind = 'private'""",
+                (role_subject_id, scope.bot_id, scope.installation_id),
+            )
+            if hashes:
+                for start in range(0, len(hashes), 400):
+                    chunk = hashes[start : start + 400]
+                    marks = ",".join("?" for _ in chunk)
+                    hashed_row = self.runtime.read_one(
+                        f"""SELECT COUNT(*) AS n FROM conversation_native_observations
+                            WHERE kind = 'input'
+                              AND context_hash IN ({marks})
+                              AND observed_at >= ? AND observed_at <= ?
+                              AND delivery_state = 'input_observed'""",
+                        (*chunk, cutoff, until),
+                    )
+                    total += int(hashed_row["n"] if hashed_row else 0)
+            if has_unhashed_context_rows(self.runtime, "conversation_native_observations", kind="input"):
+                legacy_filters = """
+                             AND (scope_kind = 'private'
+                                  OR (scope_kind = '' AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'))
+                             AND json_extract(
+                                 CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                      ELSE json_extract(context_json, '$.role_binding') END,
+                                 '$.scope.installation_id') = ?
+                             AND json_extract(
+                                 CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                      ELSE json_extract(context_json, '$.role_binding') END,
+                                 '$.scope.bot_id') = ?
+                             AND json_extract(
+                                 CASE WHEN role_binding_key <> '' THEN role_binding_key
+                                      ELSE json_extract(context_json, '$.role_binding') END,
+                                 '$.role.subject_id') = ?"""
+                legacy_params = (cutoff, until, scope.installation_id, scope.bot_id, role_subject_id)
+                try:
+                    for hash_predicate in ("context_hash = ''", "context_hash IS NULL"):
+                        legacy_row = self.runtime.read_one(
+                            f"""SELECT COUNT(*) AS n FROM conversation_native_observations
+                               WHERE kind = 'input' AND {hash_predicate}
+                                 AND observed_at >= ? AND observed_at <= ?
+                                 AND delivery_state = 'input_observed'"""
+                            + legacy_filters,
+                            legacy_params,
+                        )
+                        total += int(legacy_row["n"] if legacy_row else 0)
+                except Exception:
+                    legacy_row = self.runtime.read_one(
+                        """SELECT COUNT(*) AS n FROM conversation_native_observations
+                           WHERE kind = 'input' AND delivery_state = 'input_observed'
+                             AND observed_at >= ? AND observed_at <= ?
+                             AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'
+                             AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+                             AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+                             AND json_extract(context_json, '$.role_binding.role.subject_id') = ?""",
+                        legacy_params,
+                    )
+                    total += int(legacy_row["n"] if legacy_row else 0)
+        except Exception:
+            return total
+        return total
 
     def sleep_settings(self, context):
         """Best-effort read of the role's sleep schedule configuration."""
@@ -215,7 +291,8 @@ class RoleBodyClock:
                              now=now, sleep_enabled=enabled)
 
     def latest(self, context):
-        records = self._records(context, kind="sleep")
+        records = tuple(item for item in self._records(context, kind="sleep")
+                        if not _is_tz_reconciled(item))
         if not records:
             return None
         active = next((item for item in records if item.state is State.ACTIVE), None)
@@ -269,6 +346,7 @@ class RoleBodyClock:
             "awake" if activity.state is State.COMPLETED else "interrupted",
             "kind": receipt.kind if receipt else "night",
             "timezone": sleep_tz,
+            "request_id": activity.work.request_id if activity.work else "",
             "started_at": stamp(activity.started_at),
             "planned_wake_at": stamp(activity.work.due_at),
             "ended_at": stamp(activity.updated_at) if activity.state in (State.COMPLETED, State.CANCELLED) else None,
@@ -366,6 +444,16 @@ class RoleBodyClock:
             for activity in self.active(context, "sleep"):
                 if activity.work.due_at > at:
                     continue
+                if not sleep_receipt_plausible_for_wake(self.runtime, context, activity):
+                    self.finish(
+                        context,
+                        activity,
+                        operation_id="sleep-tz-reconcile-" + digest([activity.activity_id, activity.revision]),
+                        observed_at=at,
+                        checkpoint=TZ_RECONCILED_CHECKPOINT_PREFIX + "已变更，原时区自动睡眠已取消",
+                        state=State.CANCELLED,
+                    )
+                    continue
                 receipt = activity.sleep or self._legacy_receipt(activity)
                 elapsed = max(0, round((at - activity.updated_at).total_seconds()))
                 total = min(172800, receipt.slept_seconds + elapsed)
@@ -388,4 +476,18 @@ class RoleBodyClock:
                     expected_revision=activity.revision, state=State.COMPLETED,
                     operation_id="body-wake-" + digest([activity.activity_id, activity.revision]),
                     observed_at=at, checkpoint="睡眠结束；记录实际恢复与睡眠质量范围", sleep=completed))
+                emitter = getattr(self.runtime, "emit_extension_event", None)
+                if callable(emitter):
+                    try:
+                        emitter("role.state_changed", {
+                            "kind": "sleep",
+                            "asleep": False,
+                            "is_sleeping": False,
+                            "sleep_state": "awake",
+                            "role_id": role_owner(context).persona_id,
+                            "context_key": getattr(context, "key", ""),
+                            "source": "body_clock.finish_due",
+                        })
+                    except Exception:
+                        pass
         return tuple(finished)

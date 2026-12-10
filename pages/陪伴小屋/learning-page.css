@@ -72,7 +72,7 @@
 .lea-head-main{display:flex;align-items:center;gap:var(--sp-2);min-width:0;flex-wrap:wrap}
 .lea-head h2{margin:0;font-size:var(--fs-title);font-weight:650;color:var(--t-text-strong)}
 .lea-pill{
-  display:inline-block;padding:2px var(--sp-2);border-radius:var(--r-pill);
+  display:inline-block;padding:2px var(--sp-2);border-radius:var(--r-xs);
   font-size:var(--fs-tiny);font-weight:600;
   background:var(--t-surface-soft);color:var(--t-text-soft);
 }
@@ -144,12 +144,12 @@
 /* ===== 筛选 ===== */
 .lea-filters{
   display:flex;align-items:center;gap:var(--sp-1);flex-wrap:wrap;
-  padding:var(--sp-2) var(--sp-2);border-radius:var(--r-sm);background:var(--t-surface-soft);
+  padding:var(--sp-2) var(--sp-2);border-radius:var(--r-lg);background:var(--t-surface-soft);
 }
 .lea-filters-label{font-size:var(--fs-tiny);color:var(--t-text-faint);margin-inline-start:6px}
 .lea-filters-label:first-child{margin-inline-start:0}
 .lea-filters button{
-  padding:3px var(--sp-2);border:1px solid transparent;border-radius:var(--r-pill);
+  padding:3px var(--sp-2);border:1px solid transparent;border-radius:var(--r-sm);
   background:transparent;color:var(--t-text-soft);
   font:inherit;font-size:var(--fs-tiny);cursor:pointer;
   transition:background .14s ease,color .14s ease,border-color .14s ease;

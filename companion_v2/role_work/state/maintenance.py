@@ -96,6 +96,7 @@ INTERVENTION_DIALOGUE_WINDOW = timedelta(minutes=3)
 IDLE_FINGERPRINT_PREFIX = "role.state.idle-fingerprint.v1:"
 IDLE_REFRESH_MAX_MINUTES = 360
 DIALOGUE_STALE_PREFIX = "role.state.dialogue-stale.v1:"
+STATE_STALE_PREFIX = "role.state.stale.v1:"
 DIALOGUE_REFRESH_DEBOUNCE_SECONDS = 240
 DIALOGUE_STALE_FALLBACK_MINUTES = 15
 _REPORTED_USER_SPEECH_PREFIX = "[用户发言] "
@@ -1167,14 +1168,21 @@ class StateMaintenance:
         from companion_v2.agenda.planning_config import configured_annual_calendars
         from companion_v2.conversation.date_context import project_local_date
         from companion_v2.conversation.perception_settings import read_perception_values
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
 
         try:
             calendars = configured_annual_calendars(settings.get("planning_annual_calendars") or "")
             perception = read_perception_values(self.app, context, at)
             solar_term_port = getattr(getattr(self.app, "messages", None), "solar_term_port", None)
+            effective_tz = settings.get("planning_timezone") or "Asia/Shanghai"
+            if context is not None:
+                tz_policy = resolve_role_timezone_policy(
+                    self.runtime, context, planning_timezone=effective_tz)
+                if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
+                    effective_tz = tz_policy.effective_role_timezone
             return project_local_date(
                 at,
-                settings.get("planning_timezone") or "Asia/Shanghai",
+                effective_tz,
                 calendars,
                 holiday_enabled=perception["holiday_enabled"],
                 holiday_country=perception["holiday_country"],
@@ -1187,7 +1195,13 @@ class StateMaintenance:
     def _idle_fingerprint_key(self, context):
         return IDLE_FINGERPRINT_PREFIX + role_schedule_key(context)
 
-    def _idle_timezone(self, settings):
+    def _idle_timezone(self, settings, context=None):
+        if context is not None:
+            from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+            tz_policy = resolve_role_timezone_policy(
+                self.runtime, context, planning_timezone=settings.get("planning_timezone"))
+            if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
+                return tz_policy.effective_role_timezone
         return (settings.get("planning_timezone")
                 or settings.get("daily_state_patrol_timezone")
                 or getattr(getattr(self.app, "messages", None), "timezone_name", None)
@@ -1214,7 +1228,7 @@ class StateMaintenance:
                 if changed:
                     appointment = review_appointment.reschedule(connection, key, appointment,
                         after_minutes=after_minutes, at=self.tasks.now())
-        timezone = self._idle_timezone(settings)
+        timezone = self._idle_timezone(settings, context)
         due_at = appointment["due_at"]
         local = datetime.fromisoformat(due_at).astimezone(ZoneInfo(timezone)) if due_at else None
         if changed:
@@ -1317,9 +1331,10 @@ class StateMaintenance:
         self.worker_schedules[context.key] = (row["context_key"], row["revision"], periodic)
         worker.add_done_callback(lambda done: self.app.notify())
 
-    def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
-                          sleep_execution=None, cycle_timeline=None, growth_refs=None,
-                          active_life_lease=None):
+    def _idle_env_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
+                              sleep_execution=None, cycle_timeline=None, growth_refs=None,
+                              active_life_lease=None):
+        """Environment-only fingerprint (excluding local_day_bucket) for deterministic idle decay."""
         if calendar is None:
             calendar = self._calendar(context, now)
         if activities is None:
@@ -1364,9 +1379,10 @@ class StateMaintenance:
             (active_life_lease["updated_at"], active_life_lease["locked_until"])
             if isinstance(active_life_lease, dict) else None
         )
+        idle_tz = self._idle_timezone(settings, context)
         return digest({
             "settings_token": token,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings)),
+            "effective_timezone": idle_tz,
             "calendar": calendar_nodes,
             "activities": activity_nodes,
             "sleep": sleep_node,
@@ -1375,11 +1391,86 @@ class StateMaintenance:
             "life_lease": lease_node,
         })
 
-    def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint):
+    def _idle_fingerprint(self, context, settings, token, now, *, calendar=None, activities=None,
+                          sleep_execution=None, cycle_timeline=None, growth_refs=None,
+                          active_life_lease=None):
+        env_fp = self._idle_env_fingerprint(
+            context, settings, token, now,
+            calendar=calendar, activities=activities, sleep_execution=sleep_execution,
+            cycle_timeline=cycle_timeline, growth_refs=growth_refs, active_life_lease=active_life_lease,
+        )
+        return digest({
+            "env_fingerprint": env_fp,
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
+        })
+
+    def _save_idle_fingerprint(self, connection, context, *, revision, settled_at, fingerprint, env_fingerprint=None):
+        payload = {"revision": revision, "settled_at": stamp(settled_at), "fingerprint": fingerprint}
+        if isinstance(env_fingerprint, str) and env_fingerprint:
+            payload["env_fingerprint"] = env_fingerprint
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (self._idle_fingerprint_key(context),
-             encode({"revision": revision, "settled_at": stamp(settled_at), "fingerprint": fingerprint})))
+            (self._idle_fingerprint_key(context), encode(payload)))
+
+    def _state_stale_key(self, context):
+        return STATE_STALE_PREFIX + role_schedule_key(context)
+
+    def _read_state_stale(self, context):
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._state_stale_key(context),),
+        )
+        if row is None:
+            return None
+        try:
+            saved = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        return saved if isinstance(saved, dict) and saved.get("state_stale") is True else None
+
+    def _clear_state_stale(self, connection, context, *, through):
+        key = self._state_stale_key(context)
+        row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return
+        try:
+            saved = json.loads(row["value"])
+            marked_at = saved.get("marked_at") if isinstance(saved, dict) else None
+        except (TypeError, ValueError):
+            marked_at = None
+        if not isinstance(marked_at, str) or marked_at <= stamp(through):
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (key,))
+
+    def mark_state_stale(self, context, *, reason="timezone_changed", at=None):
+        """Force the next role-state maintenance tick to refresh without idle_no_change skip."""
+        if self.closed or self.runtime is None:
+            return False
+        now = normalize_utc(at, field="state stale time") if at is not None else self.tasks.now()
+        schedule_key = role_schedule_key(context)
+        due_at = stamp(now)
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self._state_stale_key(context), encode({
+                    "state_stale": True,
+                    "reason": str(reason or "state_stale"),
+                    "marked_at": due_at,
+                })),
+            )
+            connection.execute(
+                "DELETE FROM runtime_metadata WHERE key = ?",
+                (self._idle_fingerprint_key(context),),
+            )
+            connection.execute(
+                """UPDATE role_state_schedules SET next_at = ?
+                WHERE context_key = ? AND enabled = 1 AND next_at > ?""",
+                (due_at, schedule_key, due_at),
+            )
+        self._scan_after = None
+        if self.app is not None:
+            self.app.notify()
+        return True
 
     def _dialogue_stale_key(self, context):
         return DIALOGUE_STALE_PREFIX + role_schedule_key(context)
@@ -1577,7 +1668,7 @@ class StateMaintenance:
         cal_for_check = self._calendar(context, now, start=settled_at)
         if _calendar_transition_crossed(cal_for_check, since=settled_at, now=now):
             return None
-        current_fp = self._idle_fingerprint(
+        current_env_fp = self._idle_env_fingerprint(
             context, settings, token, now,
             calendar=calendar if calendar is not None else cal_for_check,
             activities=activities,
@@ -1585,9 +1676,54 @@ class StateMaintenance:
             cycle_timeline=cycle_timeline,
             growth_refs=growth_refs,
         )
-        if current_fp != saved.get("fingerprint"):
-            return None
-        return record, elapsed_minutes
+        current_fp = digest({
+            "env_fingerprint": current_env_fp,
+            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
+        })
+        if current_fp == saved.get("fingerprint"):
+            return record, elapsed_minutes
+        # Idle day-bucket flip with zero external/calendar/condition/dialogue changes:
+        # apply deterministic resting decay without burning a background LLM round.
+        if saved.get("env_fingerprint") and current_env_fp == saved.get("env_fingerprint"):
+            self._apply_deterministic_idle_bucket_decay(
+                context, record=record, now=now, elapsed_minutes=elapsed_minutes,
+                new_fingerprint=current_fp, env_fingerprint=current_env_fp,
+            )
+            return record, elapsed_minutes
+        return None
+
+    def _apply_deterministic_idle_bucket_decay(
+        self, context, *, record, now, elapsed_minutes: float, new_fingerprint: str, env_fingerprint: str
+    ) -> None:
+        """Advance resting numeric dimensions gently on an idle day-bucket flip without calling LLM."""
+        try:
+            values = record.get("values") if isinstance(record, dict) else None
+            updated = False
+            if isinstance(values, dict) and elapsed_minutes >= 15.0:
+                step = max(1, min(5, int(elapsed_minutes // 30)))
+                for key, baseline in (("energy", 70), ("stress", 20), ("mood_score", 65)):
+                    val = values.get(key)
+                    if type(val) in (int, float):
+                        if val > baseline:
+                            values[key] = max(baseline, val - step)
+                            updated = True
+                        elif val < baseline:
+                            values[key] = min(baseline, val + step)
+                            updated = True
+            with self.runtime.transaction() as connection:
+                self._save_idle_fingerprint(
+                    connection, context,
+                    revision=record.get("revision"),
+                    settled_at=datetime.fromisoformat(record["updated_at"]) if isinstance(record.get("updated_at"), str) else now,
+                    fingerprint=new_fingerprint,
+                    env_fingerprint=env_fingerprint,
+                )
+            logger.info(
+                "[CompanionV2] 空闲时段桶翻转采用确定性稳态回落（跳过 LLM） schedule=%s elapsed_min=%.1f decayed=%s",
+                role_schedule_key(context)[:12], elapsed_minutes, updated,
+            )
+        except Exception:
+            logger.debug("[CompanionV2] 空闲时段桶确定性回落降级", exc_info=True)
 
     def _event_is_trivial_phatic(self, candidate, event):
         try:
@@ -1598,6 +1734,8 @@ class StateMaintenance:
 
     def _idle_skip_reason(self, context, settings, token, now):
         """Return ``idle_no_change`` when no dialogue, schedule, condition or body signal moved."""
+        if self._read_state_stale(context) is not None:
+            return None
         if self._read_dialogue_stale(context) is not None:
             return None
         unchanged = self._non_dialogue_environment_unchanged(context, settings, token, now)
@@ -2063,10 +2201,19 @@ class StateMaintenance:
         job = self.pending[run.task.task_id]
         context = job["context"]
         mood_round = job["mood_round"]
+        from companion_v2.role_work.life.timezone_policy import (
+            resolve_role_timezone_policy,
+            sleep_receipt_plausible_for_wake,
+        )
+        tz_policy = resolve_role_timezone_policy(
+            self.runtime, context, planning_timezone=job["settings"].get("planning_timezone"))
         sleep_execution = job["sleep_execution"]
         if (isinstance(sleep_execution, dict)
                 and sleep_execution.get("state") not in ("sleeping", "interrupted")
                 and sleep_execution.get("has_sleep_history") is False):
+            sleep_execution = None
+        elif (isinstance(sleep_execution, dict)
+                and not sleep_receipt_plausible_for_wake(self.runtime, context, sleep_execution, policy=tz_policy)):
             sleep_execution = None
         previous = job["previous"]
         previous_cycle = previous.get("cycle_timeline")
@@ -2262,18 +2409,24 @@ class StateMaintenance:
                     preserve_mood_dynamics=mood_error is not None)
                 if not job.get("intervention"):
                     maintenance_context.settle_dialogue(self, context, job["at"])
-                idle_fp = self._idle_fingerprint(
+                idle_env_fp = self._idle_env_fingerprint(
                     context, job["settings"], job["token"], job["at"],
                     calendar=job["calendar"], activities=job["activities"],
                     sleep_execution=job["sleep_execution"],
                     cycle_timeline=job["cycle_timeline"], growth_refs=job["growth_refs"],
                     active_life_lease=job.get("active_life_lease"))
+                idle_fp = digest({
+                    "env_fingerprint": idle_env_fp,
+                    "local_day_bucket": _local_day_bucket(job["at"], self._idle_timezone(job["settings"], context)),
+                })
                 committed_revision = receipt.get("revision") if isinstance(receipt, dict) else None
                 if type(committed_revision) is not int:
                     committed_revision = job["revision"] + 1
                 self._save_idle_fingerprint(connection, context, revision=committed_revision,
-                                            settled_at=job["at"], fingerprint=idle_fp)
+                                            settled_at=job["at"], fingerprint=idle_fp,
+                                            env_fingerprint=idle_env_fp)
                 self._clear_dialogue_stale(connection, context, through=job["at"])
+                self._clear_state_stale(connection, context, through=job["at"])
                 review = job["review_appointment"]
                 review_appointment.settle(self.runtime, connection, role_schedule_key(context), review,
                     after_minutes=after_minutes, due=review_appointment.is_due(review, job["at"]),
@@ -2295,6 +2448,20 @@ class StateMaintenance:
                 if dirty_at is not None and dirty_at > job["at"]:
                     self._schedule_trailing_refresh(context, dirty_at)
             self._record_chat_dream_fragment(job, data)
+            self._emit_role_state_changed(
+                context,
+                revision=committed_revision,
+                data=data,
+                receipt=receipt,
+                source="state_maintenance",
+            )
+            if combined_cal is not None and calendar_items:
+                await self._emit_schedule_changed_async(
+                    context,
+                    action="calendar.plan.intervention",
+                    source="state_maintenance.combined",
+                    extra={"mode": "intervention", "saved": len(calendar_items)},
+                )
             return TaskResult("succeeded", effect="committed", result_ref=digest(receipt),
                 receipt_ref=receipt["operation_id"], operation_id=receipt["operation_id"])
         except BaseException as error:
@@ -2306,6 +2473,77 @@ class StateMaintenance:
             if run.task.task_id not in self.committed:
                 self.gateway.ledger.discard(result.call_id)
             raise
+
+    def _extension_event_channel(self):
+        emitter = (
+            getattr(self.app, "emit_extension_event", None)
+            or getattr(self.runtime, "emit_extension_event", None)
+        )
+        if not callable(emitter):
+            return None
+        has_subs = (
+            getattr(self.app, "has_extension_subscribers", None)
+            or getattr(self.runtime, "has_extension_subscribers", None)
+        )
+        if callable(has_subs) and not has_subs("role.state_changed"):
+            return None
+        return emitter
+
+    def _emit_role_state_changed(
+        self,
+        context,
+        *,
+        revision,
+        data,
+        receipt=None,
+        source="state_maintenance",
+    ):
+        emitter = self._extension_event_channel()
+        if emitter is None:
+            return
+        try:
+            from .snapshot_projection import build_role_state_changed_payload
+
+            payload = build_role_state_changed_payload(
+                context,
+                revision=revision,
+                data=data,
+                receipt=receipt,
+                updated_at=(receipt.get("updated_at") if isinstance(receipt, dict) else None) or stamp(self.tasks.now()),
+                action="state.maintain",
+                source=source,
+            )
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
+
+    async def _emit_schedule_changed_async(
+        self,
+        context,
+        *,
+        action="calendar.plan.intervention",
+        source="state_maintenance.combined",
+        extra=None,
+    ):
+        emitter = self._extension_event_channel()
+        if emitter is None:
+            return
+        try:
+            from .snapshot_projection import build_schedule_changed_payload
+
+            payload = await asyncio.to_thread(
+                build_schedule_changed_payload,
+                self.app,
+                self.runtime,
+                context,
+                now=self.tasks.now(),
+                action=action,
+                source=source,
+                extra=extra,
+            )
+            emitter("role.state_changed", payload)
+        except Exception:
+            pass
 
     def _pending_post_wake_effect(self, context, at):
         """Peek an unconsumed bounded post-wake dream energy shift for this role."""

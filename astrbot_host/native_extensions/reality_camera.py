@@ -6,24 +6,23 @@ import re
 from companion_v2.capabilities.native_reads import check_no_credentials
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.conversation.messages import event_from_document
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
 
 ACTION = "reality.camera.observe"
+# Hardware noun safety floor when Laya host_tool_hint is unavailable (A-class hardware guard).
 _CAMERA_NAMED = re.compile(r"(?:摄像头|相机|camera|webcam)", re.I)
-_OBSERVATION_REQUEST = re.compile(r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?|检查|确认|判断|拍(?:一张|一下)?)", re.I)
-_IMPLICIT_SELF_REQUEST = re.compile(
-    r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?)(?:我|下我|一下我)"
-    r"(?:现在|有没有|是否|在不在|在干|在做|在吃|吃|喝|睡|忙)", re.I)
 
 
-def explicit_camera_request(text):
+def explicit_camera_request(text, *, turn_intent_bundle=None):
+    """Return True when Laya ``host_tool_hint=='camera_peek'`` or hardware camera is explicitly named."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.evaluated_host_tool("camera_peek"):
+        return bundle.host_tool_hint == "camera_peek"
     compact = re.sub(r"\s+", "", str(text or "")).casefold()
-    return bool(compact and (
-        _CAMERA_NAMED.search(compact) and _OBSERVATION_REQUEST.search(compact)
-        or _IMPLICIT_SELF_REQUEST.search(compact)
-    ))
+    return bool(compact and _CAMERA_NAMED.search(compact))
 
 
 class RealityCameraGuard:

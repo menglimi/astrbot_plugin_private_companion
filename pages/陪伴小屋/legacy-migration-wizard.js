@@ -1500,6 +1500,7 @@ window.CompanionLegacyMigration = (() => {
         <p class="setup-kicker">迁移设置 · 旧版资料</p>
         <p class="setup-migration-hero-title">四步完成旧版迁入</p>
         <p class="setup-migration-hero-lead">设置接收角色，只读核对配置与范围，明确确认后再迁移。旧版文件始终只读，写入只发生在当前版本。</p>
+        <p class="setup-migration-hero-lead">迁移前可查阅 <a href="https://vue.syuan.org" target="_blank" rel="noopener noreferrer">插件 Wiki（vue.syuan.org）</a>。</p>
         <ul class="setup-migration-safety" aria-label="迁移边界">
           <li>四步完成</li><li>旧版只读</li><li>确认后才写入</li><li>可随时返回</li>
         </ul>

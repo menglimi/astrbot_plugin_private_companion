@@ -107,6 +107,74 @@ def ancestors(workflow: Mapping[str, Any], roots: list[str]) -> set[str]:
     return found
 
 
+_PROMPT_NODE_CLASSES = frozenset({
+    "Simple String",
+    "CLIPTextEncode",
+    "CLIPTextEncodeSDXL",
+    "CLIPTextEncodeSDXLRefiner",
+    "CLIPTextEncodeFlux",
+    "CLIPTextEncodeSD3",
+    "CLIPTextEncodeQwenImage",
+    "PrimitiveString",
+    "StringConstant",
+    "StringLiteral",
+    "CR Prompt Text",
+    "ShowText|pysssss",
+    "RgthreePowerPrompt",
+    "Power Prompt (rgthree)",
+    "ImpactWildcardEncode",
+    "WildcardEncode",
+    "Text Multiline",
+    "PromptText",
+})
+_PROMPT_INPUT_NAMES: tuple[str, ...] = (
+    "t5xxl",
+    "clip_l",
+    "clip_g",
+    "text",
+    "string",
+    "text_g",
+    "text_l",
+    "prompt",
+    "wildcard_text",
+)
+_IMAGE_NODE_CLASSES = frozenset({"LoadImage", "ETN_LoadImageBase64"})
+_MASK_NODE_CLASSES = frozenset({"ETN_LoadMaskBase64", "LoadImageMask", "LoadImage"})
+_ALLOWED_NUMBER_INPUTS = frozenset({
+    "width", "height", "seed", "noise_seed", "steps", "cfg", "guidance", "denoise", "batch_size",
+})
+_LATENT_SIZE_NODE_CLASSES = frozenset({
+    "ResolutionMaster",
+    "EmptyLatentImage",
+    "EmptySD3LatentImage",
+    "EmptyFlux2LatentImage",
+})
+_SAMPLER_SEED_NODE_CLASSES = frozenset({"KSampler", "KSamplerAdvanced", "RandomNoise"})
+_CONDITIONING_ROUTING_CLASSES = frozenset({
+    "BasicGuider",
+    "CFGGuider",
+    "DualCFGGuider",
+    "FluxGuidance",
+    "ControlNetApply",
+    "ControlNetApplyAdvanced",
+    "InpaintModelConditioning",
+})
+
+
+def _node_uses_output_slot(workflow: Mapping[str, Any], active: set[str], node_id: str, slot_index: int) -> bool:
+    for active_id in active:
+        node = workflow.get(active_id)
+        if not isinstance(node, Mapping):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, Mapping):
+            continue
+        for val in inputs.values():
+            if isinstance(val, list) and len(val) >= 2 and str(val[0]) == node_id and val[1] == slot_index:
+                return True
+    return False
+
+
 def infer_mapping(workflow: Mapping[str, Any]) -> dict[str, Any]:
     outputs = [n for n, v in workflow.items() if v["class_type"] == "SaveImage"]
     if not outputs:
@@ -120,20 +188,26 @@ def infer_mapping(workflow: Mapping[str, Any]) -> dict[str, Any]:
         while name in fields:
             name = f"{base}_{index}"
             index += 1
-        fields[name] = {"node_id": node_id, "input_name": field, "kind": kind,
-                        "mode": "append" if name.startswith("negative_prompt") else "replace", **extra}
+        default_mode = "append" if name.startswith("negative_prompt") else "replace"
+        mode = extra.pop("mode", default_mode)
+        fields[name] = {"node_id": node_id, "input_name": field, "kind": kind, "mode": mode, **extra}
 
     prompt_roles: dict[str, str] = {}
     for node_id in active:
         node = workflow[node_id]
-        if "sampler" in node["class_type"].lower():
-            for role in ("positive", "negative"):
-                link = node["inputs"].get(role)
-                if isinstance(link, list):
-                    for source in ancestors(workflow, [str(link[0])]):
-                        # A shared CLIP loader is not a text entry. Later we only
-                        # select literal STRING inputs from known prompt nodes.
-                        prompt_roles.setdefault(source, f"{role}_prompt")
+        cls = str(node.get("class_type") or "")
+        cls_low = cls.lower()
+        if "sampler" in cls_low or cls in _CONDITIONING_ROUTING_CLASSES:
+            for role, input_keys in (
+                ("positive", ("positive", "conditioning")),
+                ("negative", ("negative",)),
+            ):
+                for input_key in input_keys:
+                    link = node["inputs"].get(input_key)
+                    if isinstance(link, list) and len(link) >= 2:
+                        for source in ancestors(workflow, [str(link[0])]):
+                            prompt_roles.setdefault(source, f"{role}_prompt")
+
     for node_id, node in workflow.items():
         if node_id not in active:
             continue
@@ -143,22 +217,47 @@ def infer_mapping(workflow: Mapping[str, Any]) -> dict[str, Any]:
                                 ("background_prompt", "background_tags"), ("extra_prompt", "extra_prompt")):
                 if field in inputs:
                     add(name, node_id, field, description=name, format="tags")
-        if cls in {"Simple String", "CLIPTextEncode", "CLIPTextEncodeSDXL", "PrimitiveString", "StringConstant"}:
-            for field in ("text", "string", "text_g", "text_l"):
+        if cls in _PROMPT_NODE_CLASSES:
+            is_flux_or_sd3 = cls in {"CLIPTextEncodeFlux", "CLIPTextEncodeSD3", "CLIPTextEncodeQwenImage"}
+            for field in _PROMPT_INPUT_NAMES:
                 if isinstance(inputs.get(field), str):
                     role = prompt_roles.get(node_id, "positive_prompt")
-                    mode = "append" if inputs[field].strip() and cls.startswith("CLIPTextEncode") else "replace"
+                    if is_flux_or_sd3:
+                        mode = "replace"
+                    else:
+                        mode = "append" if inputs[field].strip() and cls.startswith("CLIPTextEncode") else "replace"
+                    fmt = "natural" if is_flux_or_sd3 else "auto"
                     add(role, node_id, field, mode=mode if role != "negative_prompt" else "append",
-                        description=str(node.get("_meta", {}).get("title", role)))
-        if cls in {"LoadImage", "ETN_LoadImageBase64"} and isinstance(inputs.get("image"), str):
-            add(f"reference_image_{1 + sum(v['kind'] == 'image' for v in fields.values())}", node_id, "image", "image", role="generic")
-        if cls == 'ETN_LoadMaskBase64' and isinstance(inputs.get('mask'), str):
-            add('edit_mask', node_id, 'mask', 'mask', role='edit_mask')
-        if cls in {"KSampler", "KSamplerAdvanced", "RandomNoise"}:
+                        description=str(node.get("_meta", {}).get("title", role)), format=fmt)
+        if cls == "CLIPTextEncodeFlux" and isinstance(inputs.get("guidance"), (int, float)) and not isinstance(inputs.get("guidance"), bool):
+            add("guidance", node_id, "guidance", "number", mode="preserve", description="Flux Guidance")
+        if cls == "FluxGuidance" and isinstance(inputs.get("guidance"), (int, float)) and not isinstance(inputs.get("guidance"), bool):
+            add("guidance", node_id, "guidance", "number", mode="preserve", description="Flux Guidance")
+        if cls in _IMAGE_NODE_CLASSES and isinstance(inputs.get("image"), str):
+            uses_image_out = _node_uses_output_slot(workflow, active, node_id, 0)
+            uses_mask_out = cls == "LoadImage" and _node_uses_output_slot(workflow, active, node_id, 1)
+            if uses_image_out or not uses_mask_out:
+                add(f"reference_image_{1 + sum(v['kind'] == 'image' for v in fields.values())}", node_id, "image", "image", role="generic")
+            if uses_mask_out:
+                add("edit_mask", node_id, "image", "mask", role="edit_mask")
+        if cls == "ETN_LoadMaskBase64" and isinstance(inputs.get("mask"), str):
+            add("edit_mask", node_id, "mask", "mask", role="edit_mask")
+        if cls == "LoadImageMask" and isinstance(inputs.get("image"), str):
+            add("edit_mask", node_id, "image", "mask", role="edit_mask")
+        if cls in _SAMPLER_SEED_NODE_CLASSES:
             for field in ("seed", "noise_seed"):
                 if type(inputs.get(field)) is int:
                     add("seed", node_id, field, "number")
-        if cls in {"ResolutionMaster", "EmptyLatentImage", "EmptySD3LatentImage", "EmptyFlux2LatentImage"}:
+            for field, desc in (("steps", "采样步数"), ("cfg", "CFG"), ("denoise", "重绘幅度")):
+                val = inputs.get(field)
+                if not isinstance(val, bool) and isinstance(val, (int, float)):
+                    add(field, node_id, field, "number", mode="preserve", description=desc)
+        if cls == "BasicScheduler":
+            for field, desc in (("steps", "采样步数"), ("denoise", "重绘幅度")):
+                val = inputs.get(field)
+                if not isinstance(val, bool) and isinstance(val, (int, float)):
+                    add(field, node_id, field, "number", mode="preserve", description=desc)
+        if cls in _LATENT_SIZE_NODE_CLASSES:
             if not inputs.get("auto_detect", False):
                 for field in ("width", "height"):
                     if type(inputs.get(field)) is int:
@@ -169,7 +268,11 @@ def infer_mapping(workflow: Mapping[str, Any]) -> dict[str, Any]:
         warnings.append("未确定提示词入口，请使用模型分析或手动映射")
     for name in ("positive_prompt", "width", "height"):
         if f"{name}_2" in fields:
-            warnings.append(f"存在多个 {name} 输入，请检查对应阶段")
+            # Dual-encoder Flux/SDXL slots on the same node are intentional, not ambiguous.
+            first_node = fields.get(name, {}).get("node_id")
+            second_node = fields.get(f"{name}_2", {}).get("node_id")
+            if not (name == "positive_prompt" and first_node and first_node == second_node):
+                warnings.append(f"存在多个 {name} 输入，请检查对应阶段")
     append_items = append_prompt_warnings(workflow, {"fields": fields})
     for item in append_items:
         if not item["is_negative"]:
@@ -191,45 +294,55 @@ def validate_mapping(workflow: Mapping[str, Any], mapping: Mapping[str, Any], de
         raise WorkflowError("请选择有效的最终图片输出节点")
     active = ancestors(workflow, [output])
     result: dict[str, Any] = {}
-    targets: set[tuple[str, str]] = set()
+    targets: set[tuple[str, str, str]] = set()
     for name, raw in fields.items():
         if not isinstance(name, str) or not name.replace("_", "").isalnum() or not isinstance(raw, dict):
             raise WorkflowError("填写规则名称或内容无效")
         node_id, field = str(raw.get("node_id", "")), str(raw.get("input_name", ""))
         if node_id not in active or field not in workflow[node_id]["inputs"]:
             raise WorkflowError(f"{name} 指向不存在或不影响输出的输入")
-        if (node_id, field) in targets:
-            raise WorkflowError(f"同一个输入不能被重复映射：{node_id}.{field}")
-        targets.add((node_id, field))
         kind = raw.get("kind", "prompt")
         mode = raw.get("mode", "replace")
-        if workflow[node_id]['class_type'] == 'ETN_LoadMaskBase64' and kind != 'mask':
-            raise WorkflowError('蒙版入口必须使用 mask 类型')
+        node_cls = workflow[node_id]["class_type"]
+        # A single native LoadImage node may carry both RGB image (slot 0) and
+        # alpha mask (slot 1) on its ``image`` input; every other duplicate is rejected.
+        dedupe_kind = kind if (node_cls == "LoadImage" and field == "image" and kind in {"image", "mask"}) else "*"
+        if (node_id, field, dedupe_kind) in targets or (
+            dedupe_kind == "*" and any(t[0] == node_id and t[1] == field for t in targets)
+        ):
+            raise WorkflowError(f"同一个输入不能被重复映射：{node_id}.{field}")
+        targets.add((node_id, field, dedupe_kind))
+        if node_cls in {"ETN_LoadMaskBase64", "LoadImageMask"} and kind != "mask":
+            raise WorkflowError("蒙版入口必须使用 mask 类型")
         if kind not in {"prompt", "number", "image", "mask"} or mode not in {"replace", "append", "preserve"}:
             raise WorkflowError(f"{name} 的填写类型或方式无效")
         if kind != "prompt" and mode == "append":
             raise WorkflowError("只有文本提示词允许追加")
         value = workflow[node_id]["inputs"][field]
-        definition = (definitions or {}).get(workflow[node_id]["class_type"], {})
+        definition = (definitions or {}).get(node_cls, {})
         schema = {**definition.get("input", {}).get("required", {}), **definition.get("input", {}).get("optional", {})}
         field_type = schema.get(field, [None])[0]
         if kind == "number" and (isinstance(value, bool) or not isinstance(value, (int, float))):
             raise WorkflowError(f"{name} 不是可直接填写的数字输入")
-        if kind == "number" and field not in {"width", "height", "seed", "noise_seed"}:
-            raise WorkflowError("自动填写的数字仅支持尺寸与种子，其他参数保留工作流原值")
+        if kind == "number" and field not in _ALLOWED_NUMBER_INPUTS:
+            raise WorkflowError("自动填写的数字仅支持尺寸、种子、步数、CFG、Guidance、重绘幅度与批量数")
         if kind in {"prompt", "image"} and not isinstance(value, (str, list)):
             raise WorkflowError(f"{name} 不是文本输入")
         if kind == "prompt" and definitions and field_type != "STRING":
             raise WorkflowError(f"{name} 不是节点声明的 STRING 输入")
         if kind == "prompt" and any(part in field.lower() for part in ("filename", "directory", "path", "url", "api_key", "password", "token")):
             raise WorkflowError(f"{name} 指向文件或连接设置，不能作为提示词填写")
-        if kind == "image" and workflow[node_id]["class_type"] not in {"LoadImage", "ETN_LoadImageBase64"}:
+        if kind == "image" and node_cls not in _IMAGE_NODE_CLASSES:
             raise WorkflowError("图片必须映射到 LoadImage 或 ETN_LoadImageBase64 的 image 输入")
         if kind == "image" and (field != "image" or not isinstance(value, str)):
             raise WorkflowError("图片必须映射到实际图片加载入口")
-        if kind == 'mask' and (workflow[node_id]['class_type'] != 'ETN_LoadMaskBase64'
-                               or field != 'mask' or not isinstance(value, str) or mode != 'replace'):
-            raise WorkflowError('蒙版必须映射到 ETN_LoadMaskBase64 的 mask 输入并替换')
+        if kind == "mask":
+            valid_mask_target = (
+                (node_cls == "ETN_LoadMaskBase64" and field == "mask")
+                or (node_cls in {"LoadImageMask", "LoadImage"} and field == "image")
+            )
+            if not valid_mask_target or not isinstance(value, str) or mode != "replace":
+                raise WorkflowError("蒙版必须映射到 ETN_LoadMaskBase64、LoadImageMask 或 LoadImage 并使用替换模式")
         if mode == "append" and not isinstance(value, str):
             raise WorkflowError("连线输入不能直接追加文本，请选择文本源输入或替换方式")
         result[name] = {"node_id": node_id, "input_name": field, "kind": kind, "mode": mode,
@@ -239,6 +352,62 @@ def validate_mapping(workflow: Mapping[str, Any], mapping: Mapping[str, Any], de
     if definitions and not definitions.get(workflow[output]["class_type"], {}).get("output_node"):
         raise WorkflowError("所选节点不是输出节点")
     return {"fields": result, "output_node": output}
+
+
+def normalize_workflow_route(raw_route: Any) -> dict[str, Any]:
+    """Accept either ``{"workflow", "mapping"}`` or a raw ComfyUI API workflow JSON dict.
+
+    When a raw API workflow graph is provided directly, ``infer_mapping`` and
+    ``validate_mapping`` automatically synthesize its mapping so beginners do
+    not need to hand-author outer JSON wrappers.
+    """
+    if isinstance(raw_route, str):
+        try:
+            raw_route = json.loads(raw_route.lstrip("\ufeff"))
+        except ValueError as exc:
+            raise WorkflowError("工作流不是合法的 JSON 格式") from exc
+    if not isinstance(raw_route, Mapping) or not raw_route:
+        raise WorkflowError("工作流配置为空")
+    if set(raw_route) == {"workflow", "mapping"}:
+        workflow = api_workflow(raw_route["workflow"])
+        mapping = raw_route["mapping"]
+        if not isinstance(mapping, Mapping):
+            raise WorkflowError("工作流 mapping 必须是 JSON 对象")
+        return {"workflow": workflow, "mapping": copy.deepcopy(dict(mapping))}
+    workflow = api_workflow(dict(raw_route))
+    inferred = infer_mapping(workflow)
+    validated = validate_mapping(workflow, inferred)
+    return {"workflow": workflow, "mapping": validated}
+
+
+def describe_workflow_nodes(workflow: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Summarize active workflow nodes for visual mapping wizards (no raw secrets/base64)."""
+    nodes: list[dict[str, Any]] = []
+    for node_id, node in workflow.items():
+        if not isinstance(node, Mapping):
+            continue
+        cls = str(node.get("class_type") or "")
+        title = str((node.get("_meta") or {}).get("title") or cls)[:120]
+        inputs = node.get("inputs") if isinstance(node.get("inputs"), Mapping) else {}
+        editable_inputs: list[dict[str, Any]] = []
+        for field_name, val in inputs.items():
+            if isinstance(val, list):
+                continue
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, str):
+                preview = "[base64/long]" if len(val) > 256 else val[:120]
+                editable_inputs.append({"name": str(field_name), "type": "string", "preview": preview})
+            elif isinstance(val, (int, float)):
+                editable_inputs.append({"name": str(field_name), "type": "number", "preview": str(val)})
+        nodes.append({
+            "node_id": str(node_id),
+            "class_type": cls,
+            "title": title,
+            "is_output_candidate": cls in {"SaveImage", "PreviewImage"},
+            "inputs": editable_inputs,
+        })
+    return nodes
 
 
 class WorkflowStore:
@@ -334,9 +503,9 @@ def fill_workflow(workflow: Mapping[str, Any], mapping: Mapping[str, Any], value
         inputs = result[target["node_id"]]["inputs"]
         field = target["input_name"]
         if target["kind"] == "number":
-            if type(value) not in (int, float) or not math.isfinite(value):
+            if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value):
                 raise WorkflowError(f"{name} 必须为有限数字")
-            if type(inputs[field]) is int and type(value) is not int:
+            if field not in {"cfg", "guidance", "denoise"} and type(inputs[field]) is int and type(value) is not int:
                 raise WorkflowError(f"{name} 必须为整数")
         elif not isinstance(value, str) or len(value) > (24 * 1024 * 1024 if target["kind"] in {"image", "mask"} else 16000):
             raise WorkflowError(f"{name} 内容类型错误或过长")

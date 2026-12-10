@@ -1735,6 +1735,8 @@ class AstrBotMultiController:
                 raise TaskError("host_account_changed", "native platform/client changed during startup")
             self._accepting, self.last_failure = True, None
             targets = len(self.settings.all_targets)
+        from .native_perception_api import NativePerceptionWebAPI
+        NativePerceptionWebAPI.schedule_prewarm(self, delay_seconds=0.15)
         return Outcome.success({"state": "running", "targets": targets, "startup": result.unwrap()})
 
     def _startup_generations(self):
@@ -2231,6 +2233,8 @@ class AstrBotMultiController:
     async def stop(self, *, grace_seconds=0.5):
         self._stopped_by_user = True
         self._accepting = False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         async with self._lifecycle_lock:
             self._stopped_by_user = True
             self._accepting = False
@@ -2287,6 +2291,8 @@ class AstrBotMultiController:
 
     async def terminate(self):
         self._terminated, self._accepting = True, False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         if self._termination_task is not None:
             return
         try:

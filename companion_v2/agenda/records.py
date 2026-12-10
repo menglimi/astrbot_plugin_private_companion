@@ -1,6 +1,6 @@
 """Role-owned plans alongside conversation-owned reports and commitments."""
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
@@ -210,6 +210,64 @@ class CalendarRecords(VersionedRecords):
             and not record.get("reminder_id") and (record.get("changed_by") or {}).get("kind") != "human"
             and start <= datetime.fromisoformat(record["schedule"]["anchor"]) < end
         )
+
+    def in_progress_foreign_timezone_daily_plans(self, context, *, at, effective_tz: str):
+        """Return accepted in-progress daily role plans generated under a different timezone."""
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            target_zone = ZoneInfo(effective_tz)
+        except (ZoneInfoNotFoundError, ValueError, TypeError):
+            return ()
+        at_utc = normalize_utc(at, field="timezone switch time")
+        first_day = (at_utc - timedelta(days=1)).date().isoformat()
+        last_day = (at_utc + timedelta(days=1)).date().isoformat()
+        rows = self.runtime.read_all(
+            """SELECT record_json FROM calendar_records WHERE owner_key = ?
+               AND json_extract(record_json, '$.kind') = 'role_plan'
+               AND json_extract(record_json, '$.planning.mode') = 'daily'
+               AND json_extract(record_json, '$.state') = 'accepted'
+               AND substr(json_extract(record_json, '$.schedule.anchor'), 1, 10) BETWEEN ? AND ?""",
+            (self.role_key(context), first_day, last_day),
+        )
+        records = {}
+        for record in (json.loads(row["record_json"]) for row in rows):
+            records[record["id"]] = record
+        for item in self._legacy_role_plans(context):
+            record = item["record"]
+            records.setdefault(record["id"], record)
+        foreign = []
+        for _, record in sorted(records.items()):
+            if (record["state"] != "accepted"
+                    or (record.get("planning") or {}).get("mode") != "daily"
+                    or record["schedule"]["frequency"] != "once"
+                    or record["exceptions"]
+                    or record.get("reminder_id")
+                    or (record.get("changed_by") or {}).get("kind") == "human"):
+                continue
+            try:
+                anchor = datetime.fromisoformat(record["schedule"]["anchor"])
+                duration_minutes = int(record.get("duration_minutes") or 0)
+            except (TypeError, ValueError, KeyError):
+                continue
+            anchor_utc = anchor.astimezone(timezone.utc)
+            end_utc = anchor_utc + timedelta(minutes=max(1, duration_minutes))
+            if not (anchor_utc <= at_utc < end_utc):
+                continue
+            slot = (record.get("planning") or {}).get("slot")
+            plan_tz = record.get("schedule", {}).get("timezone")
+            if not isinstance(plan_tz, str) or not plan_tz.strip():
+                if isinstance(slot, str) and slot.startswith(("daily:", "horizon:")):
+                    parts = slot.split(":")
+                    if len(parts) >= 2 and parts[1].strip():
+                        plan_tz = parts[1].strip()
+            is_foreign = False
+            if isinstance(plan_tz, str) and plan_tz.strip():
+                is_foreign = plan_tz.strip() != effective_tz
+            elif anchor.tzinfo is not None:
+                is_foreign = anchor.utcoffset() != anchor.astimezone(target_zone).utcoffset()
+            if is_foreign:
+                foreign.append(record)
+        return tuple(foreign)
 
     def version(self, context, identifier, revision, *, storage_key=None):
         if storage_key is not None:

@@ -279,7 +279,8 @@ class ProactiveEagerTailAppendAndPostDeliveryPushTests(ContactScheduleFixture, u
         self.assertEqual(len(saved), 2)
         self.assertEqual(saved[0], {"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
         self.assertEqual(saved[1]["role"], "assistant")
-        self.assertIn("【已送达主动消息 · 2026-12-05T11:15:21+00:00】", saved[1]["content"])
+        self.assertNotIn("【已送达主动消息", saved[1]["content"])
+        self.assertNotIn("+00:00", saved[1]["content"])
         self.assertIn("[语音] 外面起风啦", saved[1]["content"])
         self.assertIn("[图片] 傍晚街角微风", saved[1]["content"])
 
@@ -962,13 +963,34 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
         self.assertTrue(borderline["judge"]["allowed"])
 
     async def test_persona_adaptive_unanswered_afterglow_and_dangling_exemption(self):
-        # Expressive vs Reserved persona profiles
-        expressive = afterglow.analyze_persona_proactive_profile("你是一个黏人又有点傲娇、爱撒娇的青梅竹马。")
-        reserved = afterglow.analyze_persona_proactive_profile("你是一个高冷、克制、沉默寡言的学者。")
+        from companion_v2.role_work.soul_compiled_card import SoulCompiledCard
+
+        expressive_card = SoulCompiledCard(
+            proactive_style="expressive",
+            clingy_score=0.85,
+            tsundere_score=0.65,
+            playful_score=0.5,
+            reserved_score=0.0,
+        )
+        reserved_card = SoulCompiledCard(
+            proactive_style="reserved",
+            clingy_score=0.0,
+            tsundere_score=0.0,
+            playful_score=0.0,
+            reserved_score=0.95,
+        )
+        # Expressive vs Reserved compiled SoulCompiledCard profiles (negation-safe!)
+        expressive = afterglow.analyze_persona_proactive_profile(
+            "你是一个黏人又有点傲娇、爱撒娇的青梅竹马。", soul_card=expressive_card,
+        )
+        reserved = afterglow.analyze_persona_proactive_profile(
+            "你是一个性格高冷克制，绝不傲娇，从不撒娇的学者。", soul_card=reserved_card,
+        )
         self.assertTrue(expressive.allows_unanswered_afterglow)
         self.assertTrue(expressive.prefers_pre_poke)
         self.assertFalse(reserved.allows_unanswered_afterglow)
         self.assertFalse(reserved.prefers_pre_poke)
+        self.assertEqual(reserved.afterglow_pre_poke_chance, 0.0)
 
         # Expressive persona gets unanswered_afterglow follow-up; reserved stays silent.
         host, _ = await self.scheduled(automatic=False)
@@ -985,12 +1007,16 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
         prefs = self.preferences(app)
 
         reserved_cand = app.contact_schedule._followup_candidate(
-            context, event, interaction, prefs, at, role_instruction="你是一个高冷、克制、寡言的人。",
+            context, event, interaction, prefs, at,
+            role_instruction="你是一个性格高冷克制，绝不傲娇，从不撒娇的人。",
+            soul_card=reserved_card,
         )
         self.assertIsNone(reserved_cand)
 
         expressive_cand = app.contact_schedule._followup_candidate(
-            context, event, interaction, prefs, at, role_instruction="你是一个黏人又傲娇、爱撒娇的青梅竹马。",
+            context, event, interaction, prefs, at,
+            role_instruction="你是一个黏人又傲娇、爱撒娇的青梅竹马。",
+            soul_card=expressive_card,
         )
         self.assertIsNotNone(expressive_cand)
         _opp, _intents, marker = expressive_cand

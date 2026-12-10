@@ -129,6 +129,54 @@ class StateWebAPI:
 
                 result = await asyncio.to_thread(execute_mutation)
                 self._status_cache = None
+                if getattr(result, "is_success", False) and isinstance(data, dict):
+                    action_name = str(data.get("action") or "")
+                    if action_name in ("state.write", "cycle.align", "maintain") or action_name.startswith("calendar."):
+                        from .extension_bus import extension_bus_for
+                        bus = extension_bus_for(getattr(controller, "context", None)) or extension_bus_for(controller)
+                        if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                            target = getattr(getattr(session, "profile", None), "target", None)
+                            role_id = str(
+                                getattr(getattr(getattr(target, "role_binding", None), "role", None), "subject_id", "") or ""
+                            ).strip()
+                            unwrapped = result.unwrap() if callable(getattr(result, "unwrap", None)) else {}
+                            if action_name.startswith("calendar."):
+                                from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                                schedule_payload = await asyncio.to_thread(
+                                    build_schedule_changed_payload,
+                                    session.application,
+                                    runtime,
+                                    target,
+                                    now=observed_at,
+                                    action=action_name,
+                                    source="state_api",
+                                    extra={"schedule": unwrapped if isinstance(unwrapped, dict) else {}},
+                                )
+                                bus.emit_event_nowait("role.state_changed", schedule_payload)
+                            else:
+                                bus.emit_event_nowait("role.state_changed", {
+                                    "kind": "mood",
+                                    "action": action_name,
+                                    "source": "state_api",
+                                    "mood_changed": True,
+                                    "role_id": role_id,
+                                    "state": unwrapped if isinstance(unwrapped, dict) else {},
+                                })
+                                if action_name == "state.write":
+                                    from companion_v2.role_work.state.snapshot_projection import build_role_state_changed_payload
+
+                                    state_payload = build_role_state_changed_payload(
+                                        target,
+                                        data=data.get("data") if isinstance(data.get("data"), dict) else None,
+                                        receipt=unwrapped if isinstance(unwrapped, dict) else None,
+                                        updated_at=observed_at,
+                                        action=action_name,
+                                        source="state_api",
+                                    )
+                                    bus.emit_event_nowait("role.state_changed", state_payload)
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -152,6 +200,8 @@ class StateWebAPI:
 
     @staticmethod
     def _read_weather_context(session, runtime, username, observed_at):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+
         app, context = session.application, session.profile.target
         operator = dashboard_operator(runtime, username, at=observed_at)
         with app.runtime.read_snapshot():
@@ -161,6 +211,9 @@ class StateWebAPI:
             settings = {name: snapshot.values[GROUP + "." + name] for name in (
                 "planning_weather_enabled", "planning_weather_location", "planning_weather_max_age_minutes",
                 "planning_timezone")}
+            tz_policy = resolve_role_timezone_policy(
+                app.runtime, context, planning_timezone=settings["planning_timezone"])
+            settings["_timezone_policy"] = tz_policy.document()
         return app, context, settings
 
     def _weather_context(self, username=None):
@@ -183,10 +236,17 @@ class StateWebAPI:
             app, context, settings = await asyncio.to_thread(
                 self._read_weather_context, session, runtime, resolved_username, observed_at)
             location = configured_weather_location(settings["planning_weather_location"])
-            timezone = settings["planning_timezone"]
+            tz_doc = settings.get("_timezone_policy") or {}
+            effective_timezone = tz_doc.get("effective_role_timezone") or settings["planning_timezone"]
+            tz_payload = {
+                "timezone": effective_timezone,
+                "timezone_mode": tz_doc.get("timezone_mode"),
+                "user_timezone": tz_doc.get("user_timezone"),
+                "configured_role_timezone": tz_doc.get("configured_role_timezone") or settings["planning_timezone"],
+            }
             if settings["planning_weather_enabled"] is not True:
                 return outcome_response(Outcome.success({"state":"disabled", "location":location.name if location else None,
-                    "timezone":timezone, "server_time":app.now().isoformat()}))
+                    **tz_payload, "server_time":app.now().isoformat()}))
             if location is None:
                 raise TaskError("planning_weather_location_required", "set the role location before reading current weather")
             async with controller._control_lock:
@@ -212,8 +272,12 @@ class StateWebAPI:
                     or configured_weather_max_age(current_settings) != configured_weather_max_age(settings)
                     or app.calendar_planning.weather_port is not port):
                 raise TaskError("weather_settings_changed", "weather settings changed during the read")
+            current_tz_doc = current_settings.get("_timezone_policy") or {}
             return outcome_response(Outcome.success({**result, "alerts": alerts,
-                "timezone": current_settings["planning_timezone"],
+                "timezone": current_tz_doc.get("effective_role_timezone") or current_settings["planning_timezone"],
+                "timezone_mode": current_tz_doc.get("timezone_mode"),
+                "user_timezone": current_tz_doc.get("user_timezone"),
+                "configured_role_timezone": current_tz_doc.get("configured_role_timezone") or current_settings["planning_timezone"],
                 "server_time": app.now().isoformat()}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

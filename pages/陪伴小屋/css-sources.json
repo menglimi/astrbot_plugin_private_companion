@@ -58,5 +58,7 @@
   "brand-icon.css",
   "delivery-audit-panel.css",
   "soul-sandbox-panel.css",
-  "context-editor-panel.css"
+  "soul-panel.css",
+  "context-editor-panel.css",
+  "config-tiers-preset-diff.css"
 ]

@@ -107,6 +107,7 @@ class HuaweiHealthService:
         except (FileNotFoundError, OSError, ValueError, TypeError):
             self._latest = None
         self._refresh_task: asyncio.Task | None = None
+        self._harden_task: asyncio.Task | None = None
         self._initialized = False
         self._closed = False
 
@@ -125,9 +126,19 @@ class HuaweiHealthService:
         if self._initialized:
             return
         self._initialized = True
+        async def _harden_bg() -> None:
+            try:
+                await asyncio.to_thread(harden_dir_permissions, self.data_dir)
+            except Exception:
+                pass
+
         try:
-            await asyncio.to_thread(harden_dir_permissions, self.data_dir)
-        except Exception:
+            task = asyncio.create_task(_harden_bg(), name="companion-v2:huawei-health-harden")
+            self._harden_task = task
+            task.add_done_callback(
+                lambda t: setattr(self, "_harden_task", None) if self._harden_task is t else None
+            )
+        except RuntimeError:
             pass
         raw = str(self.config.get("cookie_json") or "").strip()
         fields = {name: self.config.get("cookie_" + name, "")
@@ -786,13 +797,15 @@ class HuaweiHealthService:
                     pass
 
     async def aclose(self) -> None:
-        """Cancel background refresh/cache tasks and shut down any login browser."""
+        """Cancel background refresh/cache/harden tasks and shut down any login browser."""
         self._closed = True
         refresh_task = self._refresh_task
         self._refresh_task = None
+        harden_task = self._harden_task
+        self._harden_task = None
         inflight = list(self._cache_inflight.values())
         self._cache_inflight.clear()
-        tasks = [task for task in (refresh_task, *inflight) if task is not None and not task.done()]
+        tasks = [task for task in (refresh_task, harden_task, *inflight) if task is not None and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:

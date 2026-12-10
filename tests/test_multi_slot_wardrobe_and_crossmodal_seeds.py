@@ -530,7 +530,8 @@ class LiveChatImagePromptWiringTests(unittest.TestCase):
             "name": "奶黄碎花连衣裙",
             "slot": "whole",
             "description": "轻盈收腰小碎花连衣裙",
-            "tags": ("连衣裙",),
+            "tags": ("dress",),
+            "bottom_kind": "dress",
             "asset_id": outfit_ref,
         }
         material = {
@@ -615,13 +616,13 @@ class LiveChatImagePromptWiringTests(unittest.TestCase):
 
         # 3. append_image_scene_context strips contradictory garment nouns when daily outfit is active
         args_outfit = {
-            "prompt": "穿着奶黄碎花连衣裙，浅蓝牛仔裤，在咖啡馆里微笑",
+            "prompt": "floral sundress, blue jeans, smiling in a cozy cafe",
             "reference_ids": [base_id, outfit_ref],
             "subject_mode": "character",
         }
         image_prompt.append_image_scene_context(sess_mirror, "image.edit", args_outfit)
-        self.assertIn("奶黄碎花连衣裙", args_outfit["prompt"])
-        self.assertNotIn("牛仔裤", args_outfit["prompt"])
+        self.assertIn("floral sundress", args_outfit["prompt"])
+        self.assertNotIn("jeans", args_outfit["prompt"])
         self.assertIn("mirror selfie", args_outfit["prompt"])
 
         # 4. Explicit non-daily-outfit user request is NOT stripped

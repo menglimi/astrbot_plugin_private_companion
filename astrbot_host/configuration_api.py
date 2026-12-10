@@ -152,6 +152,8 @@ class ConfigurationWebAPI:
         if "system.prompts" in self.sections and self.setup_context is None:
             routes.append((PREFIX + "/live-injection", self.live_injection, ["GET"],
                            "Read recent in-memory live prompt injection snapshots for the selected window"))
+            routes.append((PREFIX + "/live-injection/assembly-inspect", self.assembly_inspect, ["GET"],
+                           "Dry-run read-only end-to-end prompt assembly breakdown across 5 scenarios"))
         if "group_participation" in self.sections:
             routes.extend([(PREFIX + "/behavior", self.behavior_status, ["GET"], "Read role-owned group habits"),
                            (PREFIX + "/behavior/command", self.behavior_command, ["POST"], "Review one learned group habit")])
@@ -387,6 +389,64 @@ class ConfigurationWebAPI:
             return outcome_response(Outcome.failed(
                 "configuration_request_invalid", "invalid live-injection request"))
 
+    async def assembly_inspect(self):
+        """Dry-run read-only end-to-end request assembly inspector across 5 scenarios (PC #730)."""
+        from companion_v2.conversation.request_assembly_inspector import (
+            SCENARIOS,
+            inspect_request_assembly,
+        )
+        from .web_api import outcome_response
+        try:
+            username = current_request_username(request)
+            if (type(username) is not str or not username.strip()
+                    or username != username.strip() or len(username) > 128
+                    or username.startswith("api_key:")):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            query = request.query
+            if (set(query.keys()) - {"target_id", "role_id", "scenario"}
+                    or any(len(query.getlist(key)) != 1 for key in query.keys())):
+                raise TaskError("configuration_request_invalid", "unexpected assembly-inspect query")
+            scenario = (query.get("scenario") or "private").strip().lower()
+            if scenario not in SCENARIOS:
+                raise TaskError("configuration_request_invalid", "unsupported assembly-inspect scenario")
+            controller = self.controller
+            if getattr(controller, "target_id", None):
+                controller = controller.controller
+            if controller._terminated:
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            runtime = controller.runtime
+            if runtime is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            observed_at = controller.now()
+            operator = await asyncio.to_thread(
+                dashboard_operator, runtime, username, at=observed_at, allow_binding=False,
+            )
+            session = controller.session or controller.last_session
+            if session is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+            application = session.application
+            context = await self._management_context(
+                controller, session, query.get("target_id", ""), query.get("role_id", ""),
+                exact_window=True,
+            )
+
+            def run_dry_inspect():
+                SystemPromptManagement(application, context)._authorize(operator, "configuration.read")
+                return inspect_request_assembly(
+                    application, context, scenario=scenario, now=observed_at,
+                )
+
+            payload = await asyncio.to_thread(run_dry_inspect)
+            return outcome_response(Outcome.success(payload))
+        except (TaskError, ConfigurationError) as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except StorageOpenError:
+            return outcome_response(Outcome.failed(
+                "configuration_storage_unavailable", "the configuration store is not available"))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return outcome_response(Outcome.failed(
+                "configuration_request_invalid", "invalid assembly-inspect request"))
+
     async def _management_context(self, controller, session, target_id, role_id, *, exact_window=False):
         """Resolve the page's selected target instead of always the private profile."""
         # TargetControllerView already resolves and validates the role route.
@@ -463,11 +523,17 @@ class ConfigurationWebAPI:
             data = None
             if action == "configure":
                 raw = await request.body()
-                if len(raw) > 32768:
+                # role_profile carries an optional 24 KiB JPEG avatar data URL
+                # (~32.8 KB base64) alongside persona fields; allow up to 96 KB
+                # for role_profile while keeping the 32 KB ceiling elsewhere.
+                if len(raw) > 98304:
                     raise TaskError("configuration_payload_too_large",
-                                    "configuration request exceeds 32 KB limit")
+                                    "configuration request exceeds 96 KB limit")
                 data = _document(raw, expected={"section", "operation_key", "edit_token", "changes"},
                                  optional=("reset", "target_id", "role_id"))
+                if data["section"] != "role_profile" and len(raw) > 32768:
+                    raise TaskError("configuration_payload_too_large",
+                                    "configuration request exceeds 32 KB limit")
                 if data["section"] not in self.sections:
                     raise TaskError("configuration_request_invalid", "unknown configuration section")
                 reset = data.get("reset", [])
@@ -775,10 +841,14 @@ class ConfigurationWebAPI:
         return await self._run("status")
 
     async def configure(self):
+        from .perception_summary_cache import invalidate_perception_cache
         if self.setup_context is not None:
             async with self.controller._lifecycle_lock:
-                return await self._run("configure")
-        return await self._run("configure")
+                result = await self._run("configure")
+        else:
+            result = await self._run("configure")
+        invalidate_perception_cache(self.controller)
+        return result
 
     async def reset_window(self):
         from .web_api import outcome_response
@@ -831,6 +901,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(do_reset)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -988,6 +1060,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(run)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -1024,6 +1098,8 @@ class ConfigurationWebAPI:
 
             result = await asyncio.to_thread(run)
             self._invalidate_section_cache()
+            from .perception_summary_cache import invalidate_perception_cache
+            invalidate_perception_cache(self.controller)
             return outcome_response(result)
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

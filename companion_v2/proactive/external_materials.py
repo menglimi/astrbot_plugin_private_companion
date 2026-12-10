@@ -10,6 +10,8 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import Mapping
 
+from companion_v2.foundation.weather_codes import wmo_adverse_level
+
 
 @dataclass(frozen=True)
 class ParseIssue:
@@ -44,6 +46,10 @@ class WeatherSnapshot:
     wind_kph: float | None
     alerts: tuple[WeatherAlert, ...]
     weather_code: int | None = None
+
+    @property
+    def adverse_level(self) -> int | None:
+        return wmo_adverse_level(self.weather_code)
 
 
 @dataclass(frozen=True)

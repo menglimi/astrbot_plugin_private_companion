@@ -32,7 +32,7 @@ class ContactManagement:
         # it grants no target permission and never substitutes the operator.
         self.app.tasks._context(context, now)
 
-    def _status(self, operator):
+    def _status(self, operator, *, include_health=True):
         self._authorize(operator)
         now = self.app.now()
         snapshot = require(self.app.configuration.read(operator, target=target_for(self.context),
@@ -53,18 +53,20 @@ class ContactManagement:
         allowed = any(item["allowed"] for item in purposes.values())
         reason = None if allowed else authority_reason or next(iter(purposes.values()))["reason"]
         automatic_reason = reason or access.unwrap().automatic_reason()
-        return {"settings": settings, "edit_token": snapshot.edit_token,
+        status = {"settings": settings, "edit_token": snapshot.edit_token,
             "effective": {"allowed": allowed, "reason": reason,
                 "automatic_allowed": automatic_reason is None, "automatic_reason": automatic_reason,
                 "model_registered": registered, "readonly_fields": []},
-            "purposes": purposes, "host_state": self.app.state,
-            "driver_health": self.app.driver_health(now=now),
-            "watchdog_stats": combined_health_stats(self.app, self.context, now=now)}
+            "purposes": purposes, "host_state": self.app.state}
+        if include_health:
+            status["driver_health"] = self.app.driver_health(now=now)
+            status["watchdog_stats"] = combined_health_stats(self.app, self.context, now=now)
+        return status
 
     @outcome
-    def status(self, operator):
+    def status(self, operator, *, include_health=True):
         with self.runtime.read_snapshot():
-            return self._status(operator)
+            return self._status(operator, include_health=include_health)
 
     def _grants(self, enabled, operation_id):
         identity, context = self.app.tasks.identity, self.context

@@ -158,7 +158,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
   };
   function createController(container, options = {}) {
     const STATIONS = structuredClone(BASE_STATIONS), CATALOG = { ...BASE_CATALOG }, OBJECT_MODELS = structuredClone(BASE_OBJECT_MODELS);
-    const registeredFurniture = new Map(), dormantLayout = {}, shelvedFurniture = new Set(), storedFurniture = new Set();
+    const registeredFurniture = new Map(), globeSpinners = new Map(), globeTelemetryCache = new Map(), dormantLayout = {}, shelvedFurniture = new Set(), storedFurniture = new Set();
+    let globeClockElapsed = 0, globeDayNightTick = 0;
     let pendingCatalog = null;
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(38, 1, .1, 110);
@@ -942,6 +943,79 @@ window.PrivateCompanionHomeRoom3D = (() => {
         plinth(.8); block(g, 0, .99, 0, .52, .34, .44, C.teal);
         block(g, 0, 1.18, 0, .58, .045, .5, C.paper); cube(g, 0, 1.28, 0, .16, C.brass);
       }
+      else if (model === "globe") {
+        // Warm wooden side-table pedestal with lower map shelf, parchment roll, and brass compass.
+        block(g, 0, .78, 0, .86, .08, .86, C.oak);
+        block(g, 0, .72, 0, .76, .05, .76, C.wood);
+        block(g, 0, .23, 0, .66, .055, .66, C.wood);
+        for (const x of [-.3, .3]) for (const z of [-.3, .3]) block(g, x, .38, z, .09, .76, .09, C.edge);
+        // Rolled parchment map and miniature brass compass on the lower shelf (restyled with room finish).
+        block(g, -.09, .29, .08, .36, .065, .075, C.paper);
+        block(g, -.09, .295, .08, .045, .072, .082, C.brass);
+        block(g, .17, .28, -.08, .13, .045, .13, C.brass);
+        block(g, .17, .305, -.08, .08, .016, .08, C.tealDark);
+        // Turned stand base, equatorial collar, and brass meridian C-arc cradling the 23.5° axial tilt.
+        block(g, 0, .85, 0, .44, .06, .44, C.edge);
+        block(g, 0, .905, 0, .3, .05, .3, C.wood);
+        block(g, 0, .97, 0, .1, .09, .1, C.brass);
+        const tilt = group(id, 0, 1.42, 0, 0, g);
+        tilt.rotation.z = THREE.MathUtils.degToRad(-23.5);
+        for (let stepIdx = -7; stepIdx <= 7; stepIdx++) {
+          const theta = (stepIdx / 7) * (Math.PI * .52);
+          cube(tilt, Math.cos(theta) * .44, Math.sin(theta) * .44, 0, .055, C.brass);
+        }
+        block(tilt, 0, .41, 0, .05, .12, .05, C.brass);
+        block(tilt, 0, -.41, 0, .05, .12, .05, C.brass);
+        cube(tilt, 0, .48, 0, .078, C.brass);
+        cube(tilt, 0, -.475, 0, .066, C.brass);
+        // Spinning voxel Earth sphere (single InstancedMesh; variant="globe" keeps ocean/land crisp across styles).
+        const spinner = group(id, 0, 0, 0, 0, tilt);
+        spinner.userData.variant = "globe";
+        const step = .078;
+        const isContinent = (lat, lon) => (
+          (lat > .14 && lat < .78 && lon > .2 && lon < 2.25) ||          // Eurasia
+          (lat > -.48 && lat < .24 && lon > -.22 && lon < .75) ||        // Africa
+          (lat > .18 && lat < .76 && lon > -2.35 && lon < -1.05) ||      // North America
+          (lat > -.58 && lat < .14 && lon > -1.38 && lon < -.58) ||      // South America
+          (lat > -.52 && lat < -.18 && lon > 1.85 && lon < 2.65)         // Oceania
+        );
+        const cityClusters = [
+          [.55, 2.08], [.69, 2.03], [.39, 1.99], [.84, .28], [.89, .01],
+          [.71, -.06], [.71, -1.29], [.60, -2.06], [.34, 1.27], [-.41, -.81],
+          [-.59, 2.64], [.52, .54],
+        ];
+        const voxelMeta = [];
+        for (let ix = -4; ix <= 4; ix++) for (let iy = -4; iy <= 4; iy++) for (let iz = -4; iz <= 4; iz++) {
+          const r2 = ix * ix + iy * iy + iz * iz;
+          if (r2 > 18.2 || r2 < 10.2) continue;
+          const dist = Math.sqrt(r2) || 1;
+          const nx = ix / dist, ny = iy / dist, nz = iz / dist;
+          const lat = Math.asin(ny), lon = Math.atan2(nz, nx);
+          let dayTint, nightTint, isCity = false;
+          if (Math.abs(iy) >= 4 || (Math.abs(iy) === 3 && ((ix + iz) & 1) === 0)) {
+            dayTint = "#edf4f6"; nightTint = "#6a8198";
+          } else if (isContinent(lat, lon)) {
+            const desert = ((ix + iy + iz) & 3) === 0;
+            dayTint = desert ? "#cfa96c" : ((ix ^ iz) & 1) ? "#6aa063" : "#87b575";
+            nightTint = desert ? "#49493f" : "#274142";
+            isCity = cityClusters.some(([clat, clon]) => Math.abs(lat - clat) < .19 && Math.abs(lon - clon) < .24);
+          } else {
+            dayTint = ((ix + iy + iz) & 1) ? "#3b7ea4" : "#2f6a8d";
+            nightTint = ((ix + iy + iz) & 1) ? "#193550" : "#142a40";
+          }
+          cube(spinner, ix * step, iy * step, iz * step, step * 1.03, dayTint);
+          voxelMeta.push({ nx, ny, nz, dayTint, nightTint, isCity });
+        }
+        flushBatches();
+        const earthMesh = spinner.children.find(child => child.isInstancedMesh) || null;
+        const overlay = new THREE.Group();
+        overlay.userData.station = id;
+        spinner.add(overlay);
+        globeSpinners.set(id, { spinner, earthMesh, voxelMeta, overlay, overlayDisposables: [], beacons: [], traveler: null, arcCurve: null, spinSpeed: .38, hoverLift: 0 });
+        updateGlobeDayNight(id);
+        rebuildGlobeOverlay(id, globeTelemetryCache.get(id) || null);
+        return;
+      }
       flushBatches();
     }
     for (const [id, x, z] of [["game", .6, 3.5], ["image", 2.9, 4.65], ["together", -2.2, 4.5]]) {
@@ -1006,6 +1080,37 @@ window.PrivateCompanionHomeRoom3D = (() => {
     const hoverTitle = document.createElement("div");
     hoverTitle.className = "home-room-hover-title"; hoverTitle.hidden = true;
     hoverTitle.setAttribute("role", "tooltip"); container.appendChild(hoverTitle);
+    let hoverCardPinned = false, hoverCardStation = "", hoverCardSig = "", hoverCardHideTimer = 0;
+    const clearHoverCardTimer = () => { if (hoverCardHideTimer) { clearTimeout(hoverCardHideTimer); hoverCardHideTimer = 0; } };
+    const dismissHoverCard = () => {
+      clearHoverCardTimer();
+      hoverCardPinned = false; hoverCardStation = ""; hoverCardSig = "";
+      hoverTitle.hidden = true; hoverTitle.classList.remove("is-interactive");
+    };
+    const scheduleHoverCardHide = () => {
+      if (hoverCardHideTimer || !hoverCardStation) return;
+      hoverCardHideTimer = setTimeout(() => {
+        hoverCardHideTimer = 0;
+        if (!hoverCardPinned && hovered !== hoverCardStation) dismissHoverCard();
+      }, 180);
+    };
+    const onHoverCardEnter = () => { if (hoverCardStation) { hoverCardPinned = true; clearHoverCardTimer(); } };
+    const onHoverCardMove = () => { if (hoverCardStation && !hoverCardPinned) { hoverCardPinned = true; clearHoverCardTimer(); } };
+    const onHoverCardLeave = () => { hoverCardPinned = false; if (hovered !== hoverCardStation) scheduleHoverCardHide(); };
+    const onHoverCardDown = event => { event.stopPropagation(); };
+    const onHoverCardClick = event => {
+      const btn = event.target?.closest?.("[data-globe-tip-action]");
+      if (!btn || !hoverCardStation) return;
+      event.preventDefault(); event.stopPropagation();
+      const targetId = hoverCardStation;
+      dismissHoverCard();
+      options.onSelect?.(targetId);
+    };
+    hoverTitle.addEventListener("pointerenter", onHoverCardEnter);
+    hoverTitle.addEventListener("pointermove", onHoverCardMove);
+    hoverTitle.addEventListener("pointerleave", onHoverCardLeave);
+    hoverTitle.addEventListener("pointerdown", onHoverCardDown);
+    hoverTitle.addEventListener("click", onHoverCardClick);
     const grid = new THREE.GridHelper(12, 48, "#547d71", "#8ba698");
     grid.position.set(0, .04, .6); grid.scale.z = .85; grid.visible = false;
     grid.material.transparent = true; grid.material.opacity = .3; scene.add(grid);
@@ -1454,8 +1559,146 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (layoutRepairs.length) placementMessage = `已为${layoutRepairs.map(id => CATALOG[id]).join("、")}避让重叠或门窗；保存后记住新位置。`;
       emitEditor(); draw();
     }
+    function disposeGlobeOverlay(record) {
+      if (!record) return;
+      for (const item of record.overlayDisposables || []) {
+        try { item.dispose?.(); } catch (_) {}
+      }
+      record.overlayDisposables = [];
+      record.beacons = [];
+      record.traveler = null;
+      record.arcCurve = null;
+      if (record.overlay) record.overlay.clear();
+    }
+    function latLonToSphere(latDeg, lonDeg, radius = .355) {
+      const lat = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(latDeg) || 0, -90, 90));
+      const lon = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number(lonDeg) || 0, -180, 180));
+      return new THREE.Vector3(
+        radius * Math.cos(lat) * Math.cos(lon),
+        radius * Math.sin(lat),
+        radius * Math.cos(lat) * Math.sin(lon),
+      );
+    }
+    function computeSolarVector() {
+      const now = new Date();
+      const startOfYear = Date.UTC(now.getUTCFullYear(), 0, 0);
+      const doy = Math.floor((now.getTime() - startOfYear) / 86400000);
+      const decl = THREE.MathUtils.degToRad(-23.44 * Math.cos((2 * Math.PI * (doy + 10)) / 365));
+      const utcHours = now.getUTCHours() + now.getUTCMinutes() / 60;
+      const sunLon = THREE.MathUtils.degToRad((12 - utcHours) * 15);
+      return new THREE.Vector3(
+        Math.cos(decl) * Math.cos(sunLon),
+        Math.sin(decl),
+        Math.cos(decl) * Math.sin(sunLon),
+      ).normalize();
+    }
+    function updateGlobeDayNight(id) {
+      const record = globeSpinners.get(id);
+      if (!record?.earthMesh || !record.voxelMeta?.length) return;
+      const sunVec = computeSolarVector();
+      const nightBoost = lightMode === "night" ? 1 : lightMode === "dusk" ? .72 : .42;
+      const tmp = new THREE.Color(), tmpDay = new THREE.Color(), warmTwilight = new THREE.Color("#efb468"), cityGlow = new THREE.Color("#f6d67a");
+      const meta = record.voxelMeta;
+      for (let i = 0; i < meta.length; i++) {
+        const v = meta[i];
+        const dot = v.nx * sunVec.x + v.ny * sunVec.y + v.nz * sunVec.z;
+        if (dot > .14) tmp.set(v.dayTint);
+        else if (dot >= -.14) {
+          const u = (dot + .14) / .28;
+          tmp.set(v.nightTint).lerp(tmpDay.set(v.dayTint), u).lerp(warmTwilight, (1 - Math.abs(u * 2 - 1)) * .34);
+        } else if (v.isCity) tmp.set(v.nightTint).lerp(cityGlow, .55 + nightBoost * .42);
+        else tmp.set(v.nightTint);
+        record.earthMesh.setColorAt(i, tmp);
+      }
+      if (record.earthMesh.instanceColor) record.earthMesh.instanceColor.needsUpdate = true;
+      renderDirty = true;
+    }
+    function rebuildGlobeOverlay(id, telemetry) {
+      const record = globeSpinners.get(id);
+      if (!record?.overlay) return;
+      disposeGlobeOverlay(record);
+      const ov = record.overlay, track = r => { record.overlayDisposables.push(r); return r; };
+      const hasLL = o => o && Number.isFinite(Number(o.lat)) && Number.isFinite(Number(o.lon));
+      const stemGeo = track(new THREE.BoxGeometry(.038, .062, .038));
+      const headGeo = track(new THREE.BoxGeometry(.056, .056, .056));
+      const upVec = new THREE.Vector3(0, 1, 0);
+      const addPin = (lat, lon, stemHex, headHex, radius = .355) => {
+        const dir = latLonToSphere(lat, lon, 1).normalize();
+        const pin = new THREE.Group();
+        pin.userData = { station: id, baseRadius: radius, dir };
+        const stem = new THREE.Mesh(stemGeo, track(new THREE.MeshBasicMaterial({ color: stemHex, toneMapped: false })));
+        stem.position.y = .028; stem.userData.station = id;
+        const head = new THREE.Mesh(headGeo, track(new THREE.MeshBasicMaterial({ color: headHex, toneMapped: false })));
+        head.position.y = .074; head.userData.station = id;
+        pin.add(stem, head);
+        pin.position.copy(dir).multiplyScalar(radius);
+        pin.quaternion.setFromUnitVectors(upVec, dir);
+        ov.add(pin);
+        record.beacons.push(pin);
+        return pin.position.clone();
+      };
+      const primary = telemetry?.primary;
+      if (!hasLL(primary)) {
+        addPin(35, 118, "#d97a58", "#f4ca64", .345);
+        renderDirty = true;
+        return;
+      }
+      const pPos = addPin(Number(primary.lat), Number(primary.lon), "#e06d53", "#f4ca64");
+      const waypoints = Array.isArray(telemetry?.waypoints) ? telemetry.waypoints.slice(0, 6).filter(hasLL) : [];
+      if (waypoints.length) {
+        const wpGeo = track(new THREE.BoxGeometry(.028, .028, .028));
+        const wpMat = track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false }));
+        for (const wp of waypoints) {
+          const m = new THREE.Mesh(wpGeo, wpMat);
+          m.position.copy(latLonToSphere(Number(wp.lat), Number(wp.lon), .362));
+          m.userData.station = id;
+          ov.add(m);
+        }
+      }
+      const peer = telemetry?.companion_peer;
+      if (telemetry?.arc?.same_city || peer?.co_present) {
+        const n = pPos.clone().normalize();
+        const t1 = new THREE.Vector3().crossVectors(n, Math.abs(n.y) < .9 ? upVec : new THREE.Vector3(1, 0, 0)).normalize();
+        const t2 = new THREE.Vector3().crossVectors(n, t1).normalize();
+        const ringPts = Array.from({ length: 25 }, (_, k) => {
+          const a = (k / 24) * Math.PI * 2;
+          return pPos.clone().addScaledVector(n, .042).addScaledVector(t1, Math.cos(a) * .085).addScaledVector(t2, Math.sin(a) * .085);
+        });
+        const ring = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(ringPts)), track(new THREE.LineBasicMaterial({ color: "#f6d67a", transparent: true, opacity: .9, toneMapped: false })));
+        ring.userData.station = id;
+        ov.add(ring);
+      } else if (hasLL(peer)) {
+        const uPos = addPin(Number(peer.lat), Number(peer.lon), "#4f9d95", "#a7e6dc");
+        const chord = pPos.distanceTo(uPos);
+        if (chord > .03) {
+          const mid = pPos.clone().add(uPos).multiplyScalar(.5);
+          if (mid.lengthSq() < .0001) mid.set(0, 1, 0);
+          mid.normalize().multiplyScalar(.355 * (1.34 + Math.min(.32, chord * .35)));
+          const curve = new THREE.QuadraticBezierCurve3(pPos.clone().multiplyScalar(1.06), mid, uPos.clone().multiplyScalar(1.06));
+          const arcLine = new THREE.Line(track(new THREE.BufferGeometry().setFromPoints(curve.getPoints(22))), track(new THREE.LineBasicMaterial({ color: "#f4ca64", transparent: true, opacity: .82, toneMapped: false })));
+          arcLine.userData.station = id;
+          const traveler = new THREE.Mesh(track(new THREE.BoxGeometry(.036, .036, .036)), track(new THREE.MeshBasicMaterial({ color: "#fff6df", toneMapped: false })));
+          traveler.position.copy(curve.getPoint(0));
+          traveler.userData.station = id;
+          ov.add(arcLine, traveler);
+          record.arcCurve = curve;
+          record.traveler = traveler;
+        }
+      }
+      renderDirty = true;
+    }
+    function setGlobeTelemetry(id, telemetry) {
+      if (disposed || !id) return;
+      globeTelemetryCache.set(id, telemetry ? structuredClone(telemetry) : null);
+      if (globeSpinners.has(id)) {
+        rebuildGlobeOverlay(id, telemetry || null);
+        updateGlobeDayNight(id);
+        draw(false);
+      }
+    }
     function removeRegisteredFurniture(id) {
       dormantLayout[id] = getLayout().items[id];
+      disposeGlobeOverlay(globeSpinners.get(id));
       groups[id].traverse(obj => {
         if (!obj.isInstancedMesh) return;
         const index = allMeshes.indexOf(obj); if (index >= 0) allMeshes.splice(index, 1);
@@ -1463,7 +1706,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       });
       groups[id].removeFromParent();
       for (const map of [groups, CATALOG, STATIONS, OBJECT_MODELS, styleGroups, modelGroups, styles, models, surfaces, defaults, localBounds, styleBounds]) delete map[id];
-      registeredFurniture.delete(id); shelvedFurniture.delete(id); storedFurniture.delete(id);
+      registeredFurniture.delete(id); globeSpinners.delete(id); shelvedFurniture.delete(id); storedFurniture.delete(id);
     }
     function setFurnitureCatalog(items) {
       if (disposed || !Array.isArray(items)) return;
@@ -1472,11 +1715,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       const next = new Set(valid.map(item => item.id));
       for (const id of registeredFurniture.keys()) if (!next.has(id)) removeRegisteredFurniture(id);
       for (const source of valid) {
-        const id = source.id, model = ["pedestal", "camera", "telephone", "chess", "gallery", "monitor"].includes(source.model) ? source.model : "pedestal";
+        const id = source.id, model = ["pedestal", "camera", "telephone", "chess", "gallery", "monitor", "globe"].includes(source.model) ? source.model : "pedestal";
         const item = { ...source, model, accent: /^#[0-9a-f]{6}$/i.test(source.accent) ? source.accent : C.teal };
         const previous = registeredFurniture.get(id);
         if (previous && previous.model !== model) removeRegisteredFurniture(id);
-        registeredFurniture.set(id, item); CATALOG[id] = String(item.label || "拓展家具"); STATIONS[id] = { label: CATALOG[id] };
+        registeredFurniture.set(id, item); CATALOG[id] = String(item.label || "拓展家具");
+        STATIONS[id] = { ...(STATIONS[id] || {}), label: CATALOG[id], ...(item.richTooltip ? { richTooltip: item.richTooltip } : {}) };
         if (groups[id]) {
           if (previous.accent !== item.accent) { const finish = styles[id]; styles[id] = ""; applyStyle(id, finish); }
           continue;
@@ -1485,7 +1729,8 @@ window.PrivateCompanionHomeRoom3D = (() => {
         OBJECT_MODELS[id] = { [model]: { label: CATALOG[id], surfaces: allowed } };
         groups[id] = group(id); styleGroups[id] = {}; styleBounds[id] = {};
         models[id] = model; styles[id] = ""; surfaces[id] = allowed[0];
-        defaults[id] = { x: 0, y: model === "gallery" ? 3.4 : 0, z: model === "gallery" ? -4.2 : .5, rotation: 0, style: "oak", model, surface: allowed[0] };
+        const defaultFloor = model === "globe" ? { x: 2.1, z: 1.2 } : { x: 0, z: .5 };
+        defaults[id] = { x: defaultFloor.x, y: model === "gallery" ? 3.4 : 0, z: model === "gallery" ? -4.2 : defaultFloor.z, rotation: 0, style: "oak", model, surface: allowed[0] };
         makeObjectModel(id, model);
         const saved = dormantLayout[id] || defaults[id];
         if (saved.stored === true) {
@@ -1583,7 +1828,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         setConstructionProgress(1); applyHouseStyle(pending.target); pending.onCommitted?.();
       }
       editing = Boolean(value); grid.visible = editing; history = []; future = [];
-      selected = "overview"; hovered = ""; focus("overview"); emitEditor();
+      selected = "overview"; hovered = ""; dismissHoverCard(); focus("overview"); emitEditor();
       if (!editing && pendingCatalog) { const next = pendingCatalog; pendingCatalog = null; setFurnitureCatalog(next); }
       updateAmbient(0); options.onAtmosphereChange?.(); draw();
     }
@@ -1685,10 +1930,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
       draw();
     }
     function stopTour() { tourRunning = false; renderDirty = true; options.onTourChange?.(false); options.onShotChange?.("自由观察"); options.onAtmosphereChange?.(); }
-    function focus(id) {
+    function focus(id, opts = {}) {
       entranceProgress = null;
       stopTour(); hovered = ""; selected = STATIONS[id] ? id : "overview";
-      options.onFocusChange?.(selected); move(focusShot(selected));
+      options.onFocusChange?.(selected);
+      const duration = typeof opts?.duration === "number" && Number.isFinite(opts.duration) && opts.duration >= 0 ? opts.duration : 1.45;
+      move(focusShot(selected), duration);
     }
     function select(id) {
       if (id === "resident" && !editing) { resident.greet(camera.position); options.onResidentSelect?.(); return; }
@@ -1724,13 +1971,75 @@ window.PrivateCompanionHomeRoom3D = (() => {
       tourRunning = true; hovered = ""; selected = "overview"; shotIndex = -1;
       options.onTourChange?.(true); options.onFocusChange?.("overview"); nextShot(); return true;
     }
+    function clampHoverTooltipPosition(x, y, tipW, tipH, stageW, stageH) {
+      const margin = 10;
+      const safeW = Math.max(1, stageW), safeH = Math.max(1, stageH);
+      const w = Math.min(tipW, Math.max(120, safeW - margin * 2));
+      const h = Math.min(tipH, Math.max(28, safeH - margin * 2));
+      let left = x + 14;
+      let top = y - h - 12;
+      if (left + w > safeW - margin || (top < 58 && left + w > safeW - 148)) {
+        left = x - w - 14;
+      }
+      if (top < margin) {
+        top = y + 18;
+      }
+      if (left < 248 && top + h > safeH - 54) {
+        top = Math.min(top, safeH - 54 - h - 6);
+      }
+      return {
+        left: Math.round(THREE.MathUtils.clamp(left, margin, Math.max(margin, safeW - w - margin))),
+        top: Math.round(THREE.MathUtils.clamp(top, margin, Math.max(margin, safeH - h - margin))),
+      };
+    }
     function updateHoverTitle() {
-      const station = hovered === "resident" ? { label: resident.getState().label + " · 查看角色" } : hovered === "entrance" ? { label: entranceOpen ? "关上房门" : "打开房门" } : editing && CATALOG[hovered] ? { label: CATALOG[hovered] } : STATIONS[hovered];
-      hoverTitle.hidden = !station || tourRunning || Boolean(down) || Boolean(tween);
-      if (hoverTitle.hidden) return;
-      hoverTitle.textContent = !editing && hitObject?.title ? hitObject.title : station.label;
-      hoverTitle.style.left = `${Math.max(10, Math.min(width - 138, hoverPosition.x + 14))}px`;
-      hoverTitle.style.top = `${Math.max(10, Math.min(height - 38, hoverPosition.y - 36))}px`;
+      if (tourRunning || Boolean(down) || Boolean(tween)) { dismissHoverCard(); return; }
+      const activeId = hovered || (hoverCardPinned ? hoverCardStation : "");
+      const station = activeId === "resident" ? { label: resident.getState().label + " · 查看角色" } : activeId === "entrance" ? { label: entranceOpen ? "关上房门" : "打开房门" } : editing && CATALOG[activeId] ? { label: CATALOG[activeId] } : STATIONS[activeId];
+      if (!station) {
+        if (hoverCardStation && !editing) { scheduleHoverCardHide(); return; }
+        dismissHoverCard(); return;
+      }
+      clearHoverCardTimer();
+      const rich = !editing && !hitObject?.title && station.richTooltip && typeof station.richTooltip === "object" ? station.richTooltip : null;
+      const hasAction = Boolean(rich && rich.connected && rich.actionLabel);
+      if (hasAction) { hoverCardStation = activeId; hoverTitle.classList.add("is-interactive"); }
+      else { hoverCardStation = ""; hoverCardPinned = false; hoverTitle.classList.remove("is-interactive"); }
+      hoverTitle.hidden = false;
+      hoverTitle.classList.toggle("is-rich-globe", Boolean(rich));
+      const nextSig = rich ? JSON.stringify([activeId, rich.title, rich.line1, rich.line2, rich.weatherText, rich.actionLabel, rich.connected]) : `p:${activeId}:${!editing && hitObject?.title ? hitObject.title : station.label}`;
+      if (nextSig !== hoverCardSig) {
+        hoverCardSig = nextSig;
+        if (rich) {
+          const mk = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt) n.textContent = String(txt); return n; };
+          hoverTitle.replaceChildren();
+          const head = mk("div", "globe-tip-head");
+          if (rich.connected) { const dot = mk("span", "globe-tip-dot"); dot.setAttribute("aria-hidden", "true"); head.appendChild(dot); }
+          head.appendChild(mk("strong", "", rich.title || station.label || ""));
+          hoverTitle.appendChild(head);
+          if (rich.line1) hoverTitle.appendChild(mk("div", "globe-tip-line", rich.line1));
+          if (hasAction) {
+            const foot = mk("div", "globe-tip-foot");
+            if (rich.weatherText) foot.appendChild(mk("span", "globe-tip-weather", rich.weatherText));
+            const btn = mk("button", "globe-tip-action", `${rich.actionLabel} ↗`);
+            btn.type = "button";
+            btn.setAttribute("data-globe-tip-action", "1");
+            foot.appendChild(btn);
+            hoverTitle.appendChild(foot);
+          } else if (rich.line2) {
+            hoverTitle.appendChild(mk("div", "globe-tip-meta", rich.line2));
+          }
+        } else {
+          hoverTitle.textContent = !editing && hitObject?.title ? hitObject.title : station.label;
+        }
+      }
+      if (!hoverCardPinned) {
+        const tipW = hoverTitle.offsetWidth || (rich ? 236 : 138);
+        const tipH = hoverTitle.offsetHeight || (rich ? 74 : 34);
+        const pos = clampHoverTooltipPosition(hoverPosition.x, hoverPosition.y, tipW, tipH, width, height);
+        hoverTitle.style.left = `${pos.left}px`;
+        hoverTitle.style.top = `${pos.top}px`;
+      }
     }
     function draw(force = true) {
       if (disposed) return;
@@ -1780,6 +2089,38 @@ window.PrivateCompanionHomeRoom3D = (() => {
         renderDirty = true;
         if (residentShadowTime >= .16) { renderer.shadowMap.needsUpdate = true; residentShadowTime = 0; }
       }
+      if (!editing && globeSpinners.size) {
+        globeClockElapsed += dt;
+        globeDayNightTick += dt;
+        if (globeDayNightTick >= 60) {
+          globeDayNightTick = 0;
+          for (const gid of globeSpinners.keys()) updateGlobeDayNight(gid);
+        }
+        if (!reducedMotion) {
+          let animated = false;
+          for (const [gid, rec] of globeSpinners) {
+            if (!groups[gid]?.visible || !rec.spinner?.parent?.visible) continue;
+            const isHovered = hovered === gid;
+            rec.spinSpeed = THREE.MathUtils.damp(rec.spinSpeed, isHovered ? .105 : .38, 6, dt);
+            rec.hoverLift = THREE.MathUtils.damp(rec.hoverLift, isHovered ? .028 : 0, 8, dt);
+            rec.spinner.rotation.y = (rec.spinner.rotation.y + dt * rec.spinSpeed) % (Math.PI * 2);
+            rec.spinner.position.y = rec.hoverLift;
+            if (rec.traveler && rec.arcCurve) {
+              const u = (globeClockElapsed * .22) % 1;
+              rec.traveler.position.copy(rec.arcCurve.getPoint(u));
+            }
+            if (rec.beacons.length) {
+              const pulse = Math.sin(globeClockElapsed * 2.6) * .009;
+              for (const b of rec.beacons) {
+                b.position.copy(b.userData.dir).multiplyScalar(b.userData.baseRadius + pulse);
+              }
+            }
+            animated = true;
+          }
+          // Strictly never touch renderer.shadowMap.needsUpdate here (0 shadow redraws during spin!).
+          if (animated) renderDirty = true;
+        }
+      }
       draw(false); frameId = requestAnimationFrame(animate);
     }
     function resize() {
@@ -1797,7 +2138,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       if (disposed || value === active) return;
       active = value;
       if (active) { resize(); lastTime = performance.now(); frameId = requestAnimationFrame(animate); }
-      else { cancelDrag(); cancelAnimationFrame(frameId); frameId = 0; }
+      else { cancelDrag(); dismissHoverCard(); cancelAnimationFrame(frameId); frameId = 0; }
       updateAmbient(0); options.onAtmosphereChange?.();
     }
     // Smooth transition state for lighting
@@ -1860,6 +2201,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       glassMaterial.opacity = houseStyle === "coastal" ? (night ? .08 : .11) : (night ? .09 : .13);
       
       courtyard.setWeather(weatherCondition, lightMode);
+      for (const gid of globeSpinners.keys()) updateGlobeDayNight(gid);
       container.dataset.weather = weatherCondition; container.dataset.light = lightMode;
       renderer.shadowMap.needsUpdate = true; draw();
     }
@@ -1917,7 +2259,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
         }
       }
       down = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false };
-      hovered = ""; renderDirty = true; updateHoverTitle();
+      hovered = ""; dismissHoverCard(); renderDirty = true;
     }
     function pointerMove(event) {
       if (down && Math.hypot(event.clientX - down.x, event.clientY - down.y) > 7) down.moved = true;
@@ -1954,7 +2296,7 @@ window.PrivateCompanionHomeRoom3D = (() => {
       down = null;
     }
     function cancelPointer(event) { if (drag && event.type === "pointerleave") return; cancelDrag(); hovered = ""; renderDirty = true; updateHoverTitle(); }
-    function manualControl() { stopTour(); tween = null; scripted = false; camera.up.set(0, 1, 0); hovered = ""; updateHoverTitle(); }
+    function manualControl() { stopTour(); tween = null; scripted = false; camera.up.set(0, 1, 0); hovered = ""; dismissHoverCard(); }
     function toggleDoor(force, notify = true) {
       const next = typeof force === "boolean" ? force : !entranceOpen;
       if (next === entranceOpen) return entranceOpen;
@@ -1985,11 +2327,18 @@ window.PrivateCompanionHomeRoom3D = (() => {
       },
       focus, resize, setActive, setLight, toggleTour, setEntranceProgress, setConstructionProgress,
       setStationLabels(labels) {
-        for (const [id, label] of Object.entries(labels || {})) {
-          if (CATALOG[id] && typeof label === "string") STATIONS[id] = { ...STATIONS[id], label };
+        for (const [id, value] of Object.entries(labels || {})) {
+          if (!CATALOG[id]) continue;
+          if (typeof value === "string") {
+            STATIONS[id] = { ...STATIONS[id], label: value, richTooltip: null };
+          } else if (value && typeof value === "object") {
+            const label = typeof value.label === "string" && value.label ? value.label : STATIONS[id]?.label || CATALOG[id];
+            STATIONS[id] = { ...STATIONS[id], label, richTooltip: value.richTooltip || null };
+          }
         }
         renderDirty = true; draw();
       },
+      setGlobeTelemetry,
       setReducedMotion(value) { userReducedMotion = Boolean(value); motionChange({ matches: Boolean(media?.matches) }); },
       setAtmosphere, getAmbientState, resetAtmosphere, encounter,
       nextShot() {
@@ -2025,7 +2374,12 @@ window.PrivateCompanionHomeRoom3D = (() => {
         controls.removeEventListener("start", manualControl); controls.dispose();
         canvas.removeEventListener("pointerdown", pointerDown, true); canvas.removeEventListener("pointermove", pointerMove); canvas.removeEventListener("pointerup", pointerUp);
         canvas.removeEventListener("pointercancel", cancelPointer); canvas.removeEventListener("pointerleave", cancelPointer); canvas.removeEventListener("webglcontextlost", contextLost);
+        dismissHoverCard();
+        hoverTitle.removeEventListener("pointerenter", onHoverCardEnter); hoverTitle.removeEventListener("pointermove", onHoverCardMove); hoverTitle.removeEventListener("pointerleave", onHoverCardLeave);
+        hoverTitle.removeEventListener("pointerdown", onHoverCardDown); hoverTitle.removeEventListener("click", onHoverCardClick);
         allMeshes.forEach(mesh => mesh.dispose()); geometry.dispose(); material.dispose();
+        for (const rec of globeSpinners.values()) disposeGlobeOverlay(rec);
+        globeSpinners.clear(); globeTelemetryCache.clear();
         ambientMaterials.forEach(mat => mat.dispose());
         contactGeometry.dispose(); contactMaterial.dispose(); contactTexture.dispose();
         aoGeometry.dispose(); aoMaterialBack.dispose(); aoMaterialSide.dispose(); aoTextureBack.dispose(); aoTextureSide.dispose();

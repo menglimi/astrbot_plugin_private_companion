@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import logging
@@ -33,6 +34,9 @@ from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.conversation.desktop_presence import (
     ALLOWED_APP_CATEGORIES,
     ALLOWED_DISPLAY_POWER,
+    ALLOWED_DISPLAY_TOPOLOGIES,
+    ALLOWED_INPUT_SOURCES,
+    ALLOWED_LID_STATES,
     ALLOWED_MEDIA_STATUSES,
     ALLOWED_STATES,
     DesktopActivityEntry,
@@ -74,6 +78,7 @@ from .screen_source import (
 logger = logging.getLogger(__name__)
 
 PRESENCE_PROTOCOL = "companion.screen-presence.v1"
+PRESENCE_PROTOCOL_V2 = "companion.screen-presence.v2"
 MAX_PRESENCE_RESPONSE = 16384
 PRESENCE_KEYS = frozenset((
     "schema",
@@ -91,6 +96,16 @@ PRESENCE_KEYS = frozenset((
     "power",
     "gaps",
 ))
+PRESENCE_V2_OPTIONAL_KEYS = frozenset((
+    "input_source",
+    "physical_idle_seconds",
+    "display_topology",
+    "lid_state",
+    "mic_active",
+    "gamepad_active",
+))
+PRESENCE_V2_KEYS = PRESENCE_KEYS | PRESENCE_V2_OPTIONAL_KEYS
+_TRANSIENT_REMOTE_ERRORS = (TimeoutError, url_error.URLError, OSError)
 MEDIA_KEYS = frozenset(("status", "title", "artist", "source_app"))
 POWER_KEYS = frozenset(("has_battery", "on_ac", "battery_percent", "charging", "battery_saver"))
 _MIN_POLL_SECONDS, _MAX_POLL_SECONDS = SCREEN_LIMITS["background_poll_interval_seconds"]
@@ -253,10 +268,17 @@ def parse_presence_payload(
     expected_device_id: str | None = None,
     now: datetime | None = None,
 ) -> DesktopPresenceSample:
-    """Strictly validate a 14-key zero-screenshot companion.screen-presence.v1 JSON object."""
-    if type(payload) is not dict or set(payload) != PRESENCE_KEYS:
+    """Strictly validate a v1 (14-key) or v2 (14..20-key) zero-screenshot presence JSON object."""
+    if type(payload) is not dict or "schema" not in payload:
         raise ValueError("screen collector presence payload keys are invalid")
-    if payload["schema"] != PRESENCE_PROTOCOL:
+    schema = payload["schema"]
+    if schema == PRESENCE_PROTOCOL:
+        if set(payload) != PRESENCE_KEYS:
+            raise ValueError("screen collector presence payload keys are invalid")
+    elif schema == PRESENCE_PROTOCOL_V2:
+        if not (PRESENCE_KEYS <= set(payload) <= PRESENCE_V2_KEYS):
+            raise ValueError("screen collector presence payload keys are invalid")
+    else:
         raise ValueError("screen collector presence schema mismatch")
 
     device_id = payload["device_id"]
@@ -310,6 +332,49 @@ def parse_presence_payload(
             or any(type(item) is not str or len(item) > 512 for item in gaps)):
         raise ValueError("screen collector presence gaps are invalid")
 
+    input_source: str | None = None
+    physical_idle_seconds: int | None = None
+    display_topology: str | None = None
+    lid_state: str | None = None
+    mic_active: bool | None = None
+    gamepad_active: bool | None = None
+    if schema == PRESENCE_PROTOCOL_V2:
+        raw_input_source = payload.get("input_source")
+        if raw_input_source is not None:
+            if type(raw_input_source) is not str or raw_input_source not in ALLOWED_INPUT_SOURCES:
+                raise ValueError("screen collector presence input_source is invalid")
+            input_source = raw_input_source
+
+        raw_physical_idle = payload.get("physical_idle_seconds")
+        if raw_physical_idle is not None:
+            if type(raw_physical_idle) is not int or not 0 <= raw_physical_idle <= MAX_IDLE_SECONDS:
+                raise ValueError("screen collector presence physical_idle_seconds is invalid")
+            physical_idle_seconds = raw_physical_idle
+
+        raw_topology = payload.get("display_topology")
+        if raw_topology is not None:
+            if type(raw_topology) is not str or raw_topology not in ALLOWED_DISPLAY_TOPOLOGIES:
+                raise ValueError("screen collector presence display_topology is invalid")
+            display_topology = raw_topology
+
+        raw_lid = payload.get("lid_state")
+        if raw_lid is not None:
+            if type(raw_lid) is not str or raw_lid not in ALLOWED_LID_STATES:
+                raise ValueError("screen collector presence lid_state is invalid")
+            lid_state = raw_lid
+
+        raw_mic = payload.get("mic_active")
+        if raw_mic is not None:
+            if type(raw_mic) is not bool:
+                raise ValueError("screen collector presence mic_active must be boolean")
+            mic_active = raw_mic
+
+        raw_gamepad = payload.get("gamepad_active")
+        if raw_gamepad is not None:
+            if type(raw_gamepad) is not bool:
+                raise ValueError("screen collector presence gamepad_active must be boolean")
+            gamepad_active = raw_gamepad
+
     # Defense-in-depth redaction on host side even if a collector is sloppy.
     if privacy_redacted or app_category == "private":
         app_category = "private"
@@ -339,6 +404,12 @@ def parse_presence_payload(
         media=media,
         power=power,
         gaps=tuple(gaps),
+        input_source=input_source,
+        physical_idle_seconds=physical_idle_seconds,
+        display_topology=display_topology,
+        lid_state=lid_state,
+        mic_active=mic_active,
+        gamepad_active=gamepad_active,
     )
 
 
@@ -354,6 +425,7 @@ def fetch_remote_presence(settings: Mapping[str, object], *, now: datetime | Non
         headers={
             "Authorization": "Bearer " + validated["remote_token"],
             "Accept": "application/json",
+            "X-Companion-Presence-Schema": "2",
         },
     )
     opener = url_request.build_opener(url_request.ProxyHandler({}), _NoRedirect())
@@ -511,6 +583,8 @@ class DesktopScreenObserver:
         self._source_fp: str | None = None
         self._unsupported_remote_urls: set[str] = set()
         self._last_error_key: str | None = None
+        self._remote_transient_failures: int = 0
+        self._remote_outage_warned: bool = False
         self._generation = 0
         self._closed = False
 
@@ -575,6 +649,8 @@ class DesktopScreenObserver:
             self._recent_activity.clear()
             self._last_reply_capture_at.clear()
             self._last_error_key = None
+            self._remote_transient_failures = 0
+            self._remote_outage_warned = False
             if clear_unsupported:
                 self._unsupported_remote_urls.clear()
 
@@ -759,6 +835,8 @@ class DesktopScreenObserver:
                 self._recent_activity.clear()
                 self._last_reply_capture_at.clear()
                 self._last_error_key = None
+                self._remote_transient_failures = 0
+                self._remote_outage_warned = False
                 self._unsupported_remote_urls.clear()
             self._source_fp = fingerprint
         return validated
@@ -771,7 +849,19 @@ class DesktopScreenObserver:
             self._log_error_once("local:missing", "本地桌面在场探测入口不可用（缺少 probe_presence）")
             return None
         device_id = str(settings.get("device_id") or "").strip() or "local-desktop"
-        raw = prober({"device_id": device_id}, now=current)
+        probe_cfg = {"device_id": device_id}
+        accepts_schema = False
+        try:
+            params = inspect.signature(prober).parameters
+            accepts_schema = "schema_version" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_schema = False
+        if accepts_schema:
+            raw = prober(probe_cfg, now=current, schema_version=2)
+        else:
+            raw = prober(probe_cfg, now=current)
         if isinstance(raw, DesktopPresenceSample):
             return raw
         return parse_presence_payload(raw, expected_device_id=None, now=current)
@@ -782,6 +872,68 @@ class DesktopScreenObserver:
                 return
             self._last_error_key = key
         logger.warning("[CompanionV2][screen_observer] %s", message)
+
+    def _record_remote_transient_failure(self, exc: BaseException) -> None:
+        error_type = type(exc).__name__
+        with self._lock:
+            self._remote_transient_failures += 1
+            failures = self._remote_transient_failures
+            should_warn = failures > 3 and not self._remote_outage_warned
+            if should_warn:
+                self._remote_outage_warned = True
+        if failures == 1:
+            logger.info(
+                "[CompanionV2][screen_observer] 远程桌面在场轮询暂不可达，等待休眠唤醒或隧道重连 error_type=%s",
+                error_type,
+            )
+        elif should_warn:
+            logger.warning(
+                "[CompanionV2][screen_observer] 远程桌面在场轮询连续中断（旧状态将按时效自然降级）failures=%d error_type=%s",
+                failures,
+                error_type,
+            )
+
+    async def _poll_remote_once(
+        self,
+        settings: Mapping[str, object],
+        current: datetime,
+    ) -> DesktopPresenceSample | None:
+        target_url = presence_url_for(settings["remote_url"])
+        with self._lock:
+            if target_url in self._unsupported_remote_urls:
+                return None
+        try:
+            return await asyncio.to_thread(self._remote_presence_fetcher, settings, now=current)
+        except PresenceUnsupportedError:
+            with self._lock:
+                first_seen = target_url not in self._unsupported_remote_urls
+                self._unsupported_remote_urls.add(target_url)
+                self._latest_presence = None
+                self._recent_activity.clear()
+                self._remote_transient_failures = 0
+                self._remote_outage_warned = False
+                self._generation += 1
+            if first_seen:
+                logger.info(
+                    "[CompanionV2][screen_observer] 远程采集端不支持 /presence（404），已静默降级停用轮询 url=%s",
+                    target_url,
+                )
+            return None
+        except url_error.HTTPError as exc:
+            self._log_error_once(
+                f"remote:{type(exc).__name__}",
+                f"远程桌面在场轮询失败（旧状态将按时效自然降级）error_type={type(exc).__name__}",
+            )
+            return None
+        except _TRANSIENT_REMOTE_ERRORS as exc:
+            self._record_remote_transient_failure(exc)
+            return None
+        except Exception as exc:
+            self._log_error_once(
+                f"remote:{type(exc).__name__}",
+                f"远程桌面在场轮询失败（旧状态将按时效自然降级）error_type={type(exc).__name__}",
+            )
+            return None
 
     async def poll_once(self) -> DesktopPresenceSample | None:
         """Run one guarded presence poll cycle; returns new sample or None."""
@@ -807,30 +959,8 @@ class DesktopScreenObserver:
             current = self.now()
             sample: DesktopPresenceSample | None = None
             if mode == "remote":
-                target_url = presence_url_for(settings["remote_url"])
-                with self._lock:
-                    if target_url in self._unsupported_remote_urls:
-                        return None
-                try:
-                    sample = await asyncio.to_thread(self._remote_presence_fetcher, settings, now=current)
-                except PresenceUnsupportedError:
-                    with self._lock:
-                        first_seen = target_url not in self._unsupported_remote_urls
-                        self._unsupported_remote_urls.add(target_url)
-                        self._latest_presence = None
-                        self._recent_activity.clear()
-                        self._generation += 1
-                    if first_seen:
-                        logger.info(
-                            "[CompanionV2][screen_observer] 远程采集端不支持 /presence（404），已静默降级停用轮询 url=%s",
-                            target_url,
-                        )
-                    return None
-                except Exception as exc:
-                    self._log_error_once(
-                        f"remote:{type(exc).__name__}",
-                        f"远程桌面在场轮询失败（旧状态将按时效自然降级）error_type={type(exc).__name__}",
-                    )
+                sample = await self._poll_remote_once(settings, current)
+                if sample is None:
                     return None
             elif mode == "local":
                 try:
@@ -851,9 +981,17 @@ class DesktopScreenObserver:
             with self._lock:
                 if self._closed or self._generation != generation:
                     return None
+                recovered_failures = self._remote_transient_failures
                 self._latest_presence = sample
                 self._record_activity_locked(sample, stale_seconds=stale_seconds)
                 self._last_error_key = None
+                self._remote_transient_failures = 0
+                self._remote_outage_warned = False
+            if recovered_failures > 0:
+                logger.info(
+                    "[CompanionV2][screen_observer] 远程桌面在场轮询已恢复（此前连续中断 %d 次）",
+                    recovered_failures,
+                )
             return sample
 
     async def _fresh_presence_for_reply(
@@ -1072,6 +1210,8 @@ __all__ = [
     "POWER_KEYS",
     "PRESENCE_KEYS",
     "PRESENCE_PROTOCOL",
+    "PRESENCE_PROTOCOL_V2",
+    "PRESENCE_V2_KEYS",
     "PresenceUnsupportedError",
     "fetch_remote_presence",
     "parse_presence_payload",

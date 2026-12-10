@@ -290,6 +290,7 @@
     ["日记", "手账", "生活记录", "diary", "journal"],
     ["睡眠", "作息", "入睡", "熬夜", "休息", "sleep", "rest"],
     ["群聊睡眠静默", "睡眠静默群聊", "睡眠一键静默群聊", "睡着屏蔽群聊", "睡眠屏蔽群消息", "睡着不回群", "闭麦静听", "睡眠静默期间允许破冰", "sleep_mute_group_enabled", "sleep_mute_group_allow_wake"],
+    ["时区", "角色时区", "时区策略", "同频陪伴", "异地时区", "timezone", "timezone_mode", "follow_user", "role_city"],
     ["qq空间", "qq 空间", "空间", "说说", "好友动态", "qzone"],
     ["记忆", "事实", "经历", "回忆", "memory"],
     ["复盘", "反思", "自我复盘", "每日复盘", "self_review"],
@@ -307,6 +308,7 @@
     ["迁移", "旧版", "v1", "迁入", "legacy", "migration"],
     ["导入导出", "导出配置", "导入配置", "配置快照", "config port"],
     ["主题", "外观", "深色模式", "暗色", "字号", "圆角", "密度", "动效", "theme", "appearance"],
+    ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "配置层级", "分级配置", "分层配置", "渐进配置", "config_tier"],
     ["游戏", "棋桌", "象棋", "五子棋", "你画我猜", "海龟汤", "21点", "game"],
     ["直播", "live2d", "vts", "vtube", "obs", "弹幕", "live"],
     ["一起房间", "共处电话", "一起看", "一起读", "小说", "together"],
@@ -364,7 +366,9 @@
     ["海外时区", "夏令时", "角色所在地时间", "本地时间策略", "calendar_timezone"],
     ["每日穿搭", "今日穿搭", "衣柜", "多槽位衣柜", "参考图库", "wardrobe"],
     ["前台应用摘要", "屏幕上报", "手机画面上报", "screen_upload_enabled", "activity_enabled"],
-    ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url"],
+    ["局域网直连", "手机访问地址", "手机连不上", "手机端连接", "配对令牌", "public_base_url", "Tailscale", "组网地址"],
+    ["二维码", "扫码", "扫一扫", "扫码配对", "二维码配对", "配对二维码", "手机扫码", "手机配对", "连接手机", "手机二维码", "companion://pair"],
+    ["已配对设备", "已连接设备", "吊销设备", "断开手机", "踢掉设备", "30天刷新令牌", "刷新令牌", "持久会话", "重启掉配对"],
     ["设置层管理", "删除设置层", "配置层级", "空壳层", "幽灵层", "恢复继承", "清除覆盖"],
   ];
 
@@ -1506,8 +1510,8 @@
         sectionTitle: "生图模型",
         field: "image_generation_providers",
         label: "生图模型连接（在线模型 / ComfyUI / SD WebUI）",
-        help: "配置文生图与参考图生图服务、工作流模板、优先级与开关。",
-        aliases: ["生图模型", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型"],
+        help: "配置文生图与参考图生图服务、生图后端总开关、脱敏密钥、工作流模板、优先级与重连执行器。",
+        aliases: ["生图模型", "启用 V2 生图后端", "生图总开关", "重连 V2 执行器", "生图 API Key", "ComfyUI", "SD WebUI", "在线生图", "文生图", "改图", "画图模型", "生图后自动看图复核"],
         location: { next: "manage", tab: "models", modelsTab: "image", root: "#modelWorkspace", selector: "[data-img-route-card], [data-img-config-field], #modelWorkspace" },
       },
       {
@@ -1963,6 +1967,17 @@
         aliases: ["密度", "圆角", "字号", "大字模式", "减少动效", "动效"],
         location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-ap-dim]" },
       },
+      {
+        group: "appearance.page",
+        groupTitle: "外观与设置",
+        section: "config_tier",
+        sectionTitle: "配置视图层级",
+        field: "appearance_config_tier",
+        label: "配置视图（新手核心 6 项 / 常用进阶 / 专家实验室）",
+        help: "在外观与设置切换三层渐进配置视图，控制左侧导航与各配置页的参数展示密度；修改过的项始终自动保留可见。",
+        aliases: ["配置视图", "新手核心", "新手核心 6 项", "核心 6 项", "常用进阶", "专家实验室", "分层配置", "分级配置", "配置层级", "config_tier"],
+        location: { next: "manage", tab: "appearance", root: "#appearanceWorkspace", selector: "[data-cfg-tier-shell]" },
+      },
       /* 4b. storage-page.js & tuning-page.js */
       {
         group: "storage.page",
@@ -2309,6 +2324,29 @@
         aliases: ["情绪回落", "情绪自然回落节奏", "情绪半衰期", "positive_half_life_minutes"],
         location: { next: "manage", tab: "governance", subtab: "relationship", root: "#relationshipProfileConfigWorkspace", fieldAttr: "data-self-affect-field", targetField: "positive_half_life_minutes", selector: '[data-self-affect-field="positive_half_life_minutes"], .self-affect-settings', scopeRequirement: "private", scopeHint: "相处资料为私聊专属设置；请切换到私聊窗口后编辑。" },
       },
+      /* 4l. 手机端连接 · 手机扫码配对与已连接设备（移动网关 V2） */
+      {
+        group: "mobile.connection",
+        groupTitle: "手机端连接",
+        section: "qr_pairing",
+        sectionTitle: "手机扫码配对",
+        field: "mobile_qr_pairing",
+        label: "手机扫码配对与配对二维码",
+        help: "生成 120 秒一次性配对二维码，支持 Tailscale 与局域网直连一键切换及 30 天刷新令牌自动续签。",
+        aliases: ["二维码", "扫码", "扫一扫", "扫码配对", "二维码配对", "配对二维码", "手机配对", "连接手机", "手机扫码", "Tailscale", "局域网直连", "companion://pair"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-qr-section], #mobilePairingTitle" },
+      },
+      {
+        group: "mobile.connection",
+        groupTitle: "手机端连接",
+        section: "paired_devices",
+        sectionTitle: "已连接设备管理",
+        field: "mobile_paired_devices",
+        label: "已配对设备与 30 天刷新令牌管理",
+        help: "查看已配对 Android 手机在线状态、30 天刷新令牌有效期，并支持单设备安全吊销。",
+        aliases: ["已配对设备", "已连接设备", "吊销设备", "断开手机", "踢掉设备", "30天刷新令牌", "刷新令牌", "持久会话", "重启掉配对"],
+        location: { next: "manage", tab: "mobile", root: "#mobileConnectionWorkspace", selector: "[data-mobile-devices-section], #mobileGatewayTitle" },
+      },
     ];
     return entries;
   }
@@ -2431,7 +2469,8 @@
 
     /* 3. Native extension schemas (game / live / reality / together) */
     const NATIVE_EXT_EXTRA_ALIASES = {
-      "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址"],
+      "reality.mobile.public_base_url": ["局域网直连", "手机访问地址", "手机连不上", "手机外部访问地址", "固定外部地址", "Tailscale"],
+      "reality.mobile.pairing_token": ["配对令牌", "手动配对令牌", "轮换配对令牌", "扫码配对", "手机配对"],
       "reality.mobile.host": ["移动端网关监听地址", "手机连不上", "局域网监听"],
       "reality.mobile.screen_upload_enabled": ["手机画面上报", "移动端画面", "屏幕上报"],
       "reality.mobile.activity_enabled": ["前台应用摘要", "手机活动状态"],

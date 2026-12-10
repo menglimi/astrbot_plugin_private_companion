@@ -527,6 +527,9 @@ window.CompanionModelsPage = (() => {
         effective_provider_id: String(raw.effective_provider_id || raw.provider_id || ""),
         effective_fallback_provider_id: fallbackText(raw.effective_fallback_provider_ids
           ?? (raw.effective_fallback_provider_id || raw.fallback_provider_id)),
+        /* null 表示留空：不写 temperature，沿用 Provider 默认。 */
+        conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
+        background_temperature_locked: raw.background_temperature_locked === true,
         editable: raw.editable === true,
       };
     }
@@ -538,6 +541,8 @@ window.CompanionModelsPage = (() => {
       fallback_provider_id: inferredFb,
       effective_provider_id: inferred,
       effective_fallback_provider_id: inferredFb === inferred ? "" : inferredFb,
+      conversation_temperature: null,
+      background_temperature_locked: false,
       editable: false,
     };
   }
@@ -546,10 +551,27 @@ window.CompanionModelsPage = (() => {
     if (!g.editable || !s.globalDraft) return false;
     return s.globalDraft.provider_id !== g.provider_id || s.globalDraft.fallback_provider_id !== g.fallback_provider_id;
   }
+  /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
+     否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
+  const temperatureDraft = value => {
+    const text = String(value ?? "").trim();
+    if (text === "" || text === "-1") return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
+  };
+  /* 温度卡有自己的未保存状态：只改温度时不该让"全局默认"那张卡也亮起来。 */
+  function temperatureDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature
+      || Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked;
+  }
   function syncGlobalDraft(s, force = false) {
     const g = globalDefaultsInfo(s);
-    if (force || !s.globalDraft || !globalDefaultsDirty(s)) {
-      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s))) {
+      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
     }
   }
   function setStatus(s, data) { s.status = validateStatus(normalize(data));
@@ -1246,7 +1268,9 @@ window.CompanionModelsPage = (() => {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
     const providers = (s.status.providers || []).filter(p => (p.capabilities || []).includes("text"));
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
     const chain = supportsFallbackChain(s);
@@ -1303,6 +1327,81 @@ window.CompanionModelsPage = (() => {
       ${hardCollide ? '<div class="model-alert" role="alert">全局备用模型不能与全局主模型相同，请更换备用模型或选择「不使用全局备用模型」。</div>' : ""}
       ${softCollide ? '<div class="model-alert" role="alert">所选全局备用模型与当前生效的主模型相同，建议选择其他模型作为备用。</div>' : ""}
       ${s.globalNotice ? `<div class="model-notice ${s.globalBad ? "error" : ""}" role="status">${esc(s.globalNotice)}</div>` : ""}
+    </section>`;
+  }
+  /* 滑动条与数字框是同一个值的两个入口：拖的时候只改草稿并镜像到另一个，
+     不整页重绘——否则拖动过程中元素被替换，手指会掉出滑块。 */
+  function syncTemperatureInputs(s) {
+    const draft = s?.globalDraft;
+    if (!draft) return;
+    const text = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const numeric = temperatureDraft(text);
+    const range = root?.querySelector?.("[data-temp-range]");
+    const number = root?.querySelector?.('[data-global-default-field="conversation_temperature"]');
+    if (range && numeric !== null && String(range.value) !== String(numeric)) range.value = String(numeric);
+    if (number && number.value !== text) number.value = text;
+  }
+  /* 温度是进阶旋钮：单独一张卡片，开关在左，说明在下。
+     默认全部关闭——不填就等于完全不碰 Provider 的温度。 */
+  function temperatureCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = temperatureDirty(s);
+    const value = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const lockedOn = Boolean(draft.background_temperature_locked);
+    const summary = lockedOn ? "后台任务固定 temperature=0" : "后台任务不写温度，沿用 Provider 默认";
+    const conversation = temperatureDraft(value) === null
+      ? "对话不写温度，沿用 Provider 默认" : `对话按 ${temperatureDraft(value)} 发送`;
+    return `<section class="model-global-card model-temp-card" aria-label="模型温度高级设置">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 温度<span class="st">${dirty
+            ? '<span class="model-tag a">有未保存改动</span>'
+            : '<span class="model-tag g">跟随 Provider 默认</span>'}</span></div>
+          <h3>温度</h3>
+          <p class="model-global-desc">温度决定模型输出的随机程度：越低越稳定、越可复现，越高越发散。
+          这台实例当前：${esc(summary)}，${esc(conversation)}。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-temp-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-temp-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存温度"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-temp-list">
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-global-default-field="background_temperature_locked" aria-label="后台任务温度锁 0"
+          ${lockedOn ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label>
+          <span class="model-cap">后台任务温度锁 0 <em>记忆总结、角色状态、日程规划、JSON 抽取这类结构化请求固定发送 temperature=0，减少格式抖动导致的解析失败。默认关闭。</em></span></div>
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-conversation-temperature-switch aria-label="启用对话温度"
+          ${temperatureDraft(value) === null ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
+          <div class="model-temp-body">
+            <span class="model-cap">对话温度 <em>只作用于对话回复。</em></span>
+            <div class="model-laya-slider-row">
+              <div class="model-laya-range-wrap">
+                <input type="range" class="model-laya-range" min="0" max="2" step="0.05" data-temp-range
+                  aria-label="对话温度滑动条" value="${esc(value === "" ? "0.75" : value)}"
+                  ${locked || temperatureDraft(value) === null ? "disabled" : ""}>
+                <div class="model-laya-range-scale" aria-hidden="true"><span>0 更稳定</span>
+                  <span class="is-rec">0.6–0.9 推荐</span><span>2 更发散</span></div>
+              </div>
+              <span class="model-unit"><input type="number" step="0.05" min="0" max="2"
+                data-global-default-field="conversation_temperature" aria-label="对话温度数值"
+                value="${esc(value)}" placeholder="0.75"
+                ${locked || temperatureDraft(value) === null ? "disabled" : ""}></span>
+            </div>
+          </div></div>
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>后台任务温度锁 0</i>${lockedOn ? "已开启" : "已关闭"}</span>
+        <span class="model-global-ro-item"><i>对话温度</i>${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span>
+      </div>`}
+      <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
+        <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
+        只有确实想调输出风格（更稳定 / 更随机）时才需要打开。Provider 配置里的「自定义请求体参数」优先级更高，会把这里的值覆盖掉。</small></div>
     </section>`;
   }
   function fallbackPills(value, primary, empty, hover) {
@@ -1828,8 +1927,12 @@ window.CompanionModelsPage = (() => {
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
     const g = globalDefaultsInfo(s);
-    if (!g.editable || s.globalBusy || s.loading || s.denied || !globalDefaultsDirty(s)) return;
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    /* 两张卡共用同一个保存接口，所以"有没有改动"要合并判断。 */
+    if (!g.editable || s.globalBusy || s.loading || s.denied) return;
+    if (!globalDefaultsDirty(s) && !temperatureDirty(s)) return;
+    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked };
     if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
       s.globalNotice = "全局备用模型不能与全局主模型相同，请更换备用模型或清空。";
@@ -1844,6 +1947,9 @@ window.CompanionModelsPage = (() => {
         ...(supportsFallbackChain(s)
           ? {fallback_provider_ids: fallbackList(draft.fallback_provider_id)}
           : {fallback_provider_id: draft.fallback_provider_id}),
+        /* 留空/无效一律按"沿用 Provider 默认"清除，避免把 NaN 送进配置。 */
+        conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
+        background_temperature_locked: Boolean(draft.background_temperature_locked),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -2102,12 +2208,33 @@ window.CompanionModelsPage = (() => {
     }
     /* The policy pane owns toggles and selects, so it gets every input event. */
     if (s.sub === "pol") { event.type === "change" ? ruleChange(s, event) : ruleInput(s, event); return; }
+    if (target.matches("[data-temp-range]")) {
+      if (s.globalBusy) return;
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
+      s.globalDraft.conversation_temperature = String(target.value);
+      s.globalNotice = ""; s.globalBad = false;
+      syncTemperatureInputs(s);
+      /* 松手（change）才重绘，拖动过程保持 DOM 不变。 */
+      if (event.type === "change") render();
+      return;
+    }
     if (target.matches("[data-global-default-field]")) {
       if (s.globalBusy) return;
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-      s.globalDraft[target.dataset.globalDefaultField] = target.value;
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id,
+        conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+        background_temperature_locked: g.background_temperature_locked };
+      /* 开关读 checked，其余读 value：两者混用会把 false 写成字符串 "on"。
+         布尔字段按字段名判断，不依赖 DOM 的 type（测试替身与自定义元素都未必给）。 */
+      const field = target.dataset.globalDefaultField;
+      const isSwitch = field === "background_temperature_locked" || target.type === "checkbox";
+      s.globalDraft[field] = isSwitch ? Boolean(target.checked) : target.value;
       s.globalNotice = ""; s.globalBad = false;
+      /* 数字输入逐键重绘会把焦点和光标弄丢：打字时只更新草稿并镜像到滑块，失焦（change）再重绘。 */
+      if (field === "conversation_temperature" && event.type === "input") { syncTemperatureInputs(s); return; }
       render(); return;
     }
     if (target.matches("[data-follow-task]")) {
@@ -2238,6 +2365,27 @@ window.CompanionModelsPage = (() => {
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
     if (event.target.closest("[data-global-default-reset]")) { syncGlobalDraft(s, true); s.globalNotice = ""; s.globalBad = false; render(); return; }
+    /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型。 */
+    if (event.target.closest("[data-temp-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-temp-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      s.globalDraft.conversation_temperature = g.conversation_temperature === null ? "" : String(g.conversation_temperature);
+      s.globalDraft.background_temperature_locked = g.background_temperature_locked;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 对话温度的开关只切换"要不要写这个键"，数值留在输入框里不丢。 */
+    if (event.target.closest("[data-conversation-temperature-switch]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+      if (event.target.checked) {
+        const kept = s.globalDraft.conversation_temperature == null ? "" : String(s.globalDraft.conversation_temperature);
+        s.globalDraft.conversation_temperature = temperatureDraft(kept) === null ? "0.75" : kept;
+      } else {
+        s.globalDraft.conversation_temperature = "";
+      }
+      render(); return;
+    }
     if (event.target.closest("[data-follow-matrix-toggle]")) {
       s.followMatrixOpen = !s.followMatrixOpen;
       s.followMatrixDraft = s.followMatrixOpen ? seedFollowMatrixDraft(s) : {};
@@ -3730,6 +3878,262 @@ window.CompanionModelsPage = (() => {
     }
   }
   const COMFYUI_IDLE_UNLOAD_MIN = 60, COMFYUI_IDLE_UNLOAD_MAX = 3600;
+  const LOCAL_MODEL_FAMILY_CHOICES = [
+    ["auto", "自动识别（推荐）"],
+    ["illustrious", "Illustrious / NoobAI"],
+    ["pony", "Pony Diffusion XL"],
+    ["sdxl", "SDXL 通用"],
+    ["flux", "Flux (Dev / Schnell)"],
+    ["sd3", "SD3 / SD3.5"],
+    ["sd15", "SD 1.5"],
+  ];
+  const SD_WEBUI_PRESETS = [
+    {
+      id: "illustrious", label: "Illustrious / NoobAI",
+      summary: "832×1216 · 28 步 · CFG 5.5 · Euler a",
+      params: {width: 832, height: 1216, steps: 28, cfg_scale: 5.5, sampler_name: "Euler a", scheduler: "Automatic"},
+    },
+    {
+      id: "pony", label: "Pony XL",
+      summary: "832×1216 · 28 步 · CFG 6.5 · Euler a",
+      params: {width: 832, height: 1216, steps: 28, cfg_scale: 6.5, sampler_name: "Euler a", scheduler: "Automatic"},
+    },
+    {
+      id: "sdxl", label: "SDXL 通用",
+      summary: "1024×1024 · 28 步 · CFG 6.5 · DPM++ 2M",
+      params: {width: 1024, height: 1024, steps: 28, cfg_scale: 6.5, sampler_name: "DPM++ 2M", scheduler: "Karras"},
+    },
+    {
+      id: "flux", label: "Flux (Forge)",
+      summary: "1024×1024 · 24 步 · CFG 1.0 · Distilled 3.5",
+      params: {width: 1024, height: 1024, steps: 24, cfg_scale: 1, distilled_cfg_scale: 3.5, sampler_name: "Euler", scheduler: "Simple"},
+    },
+  ];
+  const COMFYUI_TEMPLATE_CATALOG = {
+    generate: [
+      {id: "sdxl_illustrious", label: "SDXL / Illustrious 文生图", badge: "零插件"},
+      {id: "flux_txt2img", label: "Flux 双编码器文生图", badge: "CLIP-L + T5"},
+    ],
+    edit: [
+      {id: "native_img2img", label: "原生图生图改图", badge: "LoadImage"},
+    ],
+    mask_edit: [
+      {id: "native_inpaint", label: "原生局部重绘模板", badge: "LoadImageMask"},
+    ],
+  };
+  const COMFYUI_SLOT_LABELS = {
+    positive_prompt: "正面提示词",
+    positive_prompt_2: "正面提示词（副槽 / CLIP-L）",
+    positive_prompt_3: "正面提示词（三槽）",
+    negative_prompt: "负面提示词",
+    negative_prompt_2: "负面提示词（副槽）",
+    width: "画布宽度",
+    height: "画布高度",
+    seed: "随机种子",
+    steps: "采样步数",
+    cfg: "CFG 引导",
+    guidance: "Flux Guidance",
+    denoise: "重绘幅度",
+    reference_image_1: "参考图 / 底图",
+    reference_image_2: "参考图 2",
+    edit_mask: "局部重绘蒙版",
+  };
+  function comfyuiParseRoute(rawText, fallbackFlow) {
+    let cfg = fallbackFlow;
+    if (typeof rawText === "string") {
+      const trimmed = rawText.trim();
+      if (!trimmed || trimmed === "{}") return null;
+      try { cfg = JSON.parse(trimmed); } catch { return null; }
+    }
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
+    if (!cfg.workflow || typeof cfg.workflow !== "object" || Array.isArray(cfg.workflow) || !Object.keys(cfg.workflow).length) return null;
+    return cfg;
+  }
+  function comfyuiApplyRoute(i, operation, route, {detectedFamily = ""} = {}) {
+    if (!i.configDraft || !route || typeof route !== "object") return;
+    i.configDraft.comfyui ||= {};
+    i.configDraft.comfyui.workflows ||= {};
+    i.configDraft.comfyui.workflows[operation] = JSON.parse(JSON.stringify(route));
+    i.configText ||= {};
+    i.configText[`comfy.${operation}`] = JSON.stringify(route, null, 2);
+    if (detectedFamily && detectedFamily !== "auto" && (!i.configDraft.comfyui.model_family || i.configDraft.comfyui.model_family === "auto")) {
+      i.configDraft.comfyui.model_family = detectedFamily;
+    }
+    i.configBad = false;
+  }
+  function imageLocalDraftWorkflows(i) {
+    const out = {};
+    for (const op of ["generate", "edit", "mask_edit"]) {
+      const parsed = comfyuiParseRoute(i.configText?.[`comfy.${op}`], i.configDraft?.comfyui?.workflows?.[op]);
+      if (parsed) out[op] = parsed;
+    }
+    return out;
+  }
+  async function imageLocalProbe(s, backend) {
+    const i = s.image;
+    if (!["comfyui", "sd_webui"].includes(backend) || i.localProbing?.[backend]) return;
+    const draft = i.configDraft?.[backend] || {};
+    const body = {backend};
+    if (typeof draft.base_url === "string" && draft.base_url.trim()) body.base_url = draft.base_url.trim();
+    if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+    if (backend === "comfyui") {
+      const wf = imageLocalDraftWorkflows(i);
+      if (Object.keys(wf).length) body.workflows = wf;
+    }
+    const ticket = version;
+    i.localProbing = {...(i.localProbing || {}), [backend]: true};
+    render();
+    try {
+      const result = await api("POST", path + "/image/local/probe", body, 20000);
+      if (!current(ticket, s)) return;
+      i.localProbes = {...(i.localProbes || {}), [backend]: result};
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      i.localProbes = {
+        ...(i.localProbes || {}),
+        [backend]: {
+          ok: false, backend,
+          error: fail(err, "本地绘图服务探测未能完成。"),
+          advice: ["请确认 AstrBot 后端运行正常，且本地生图服务已启动。"],
+        },
+      };
+    } finally {
+      i.localProbing = {...(i.localProbing || {}), [backend]: false};
+      if (current(ticket, s)) render();
+    }
+  }
+  async function imageLocalFreeVram(s, backend) {
+    const i = s.image;
+    if (!["comfyui", "sd_webui"].includes(backend) || i.localFreeing?.[backend]) return;
+    const draft = i.configDraft?.[backend] || {};
+    const body = {backend};
+    if (typeof draft.base_url === "string" && draft.base_url.trim()) body.base_url = draft.base_url.trim();
+    if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+    const ticket = version;
+    i.localFreeing = {...(i.localFreeing || {}), [backend]: true};
+    render();
+    try {
+      const result = await api("POST", path + "/image/local/free-vram", body, 15000);
+      if (!current(ticket, s)) return;
+      i.localVramNotice = {...(i.localVramNotice || {}), [backend]: result};
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      i.localVramNotice = {
+        ...(i.localVramNotice || {}),
+        [backend]: {ok: false, message: fail(err, "释放显存请求未完成。")},
+      };
+    } finally {
+      i.localFreeing = {...(i.localFreeing || {}), [backend]: false};
+      if (current(ticket, s)) render();
+    }
+  }
+  async function imageComfyApplyTemplate(s, operation, templateId) {
+    const i = s.image;
+    if (!i.configDraft || i.configSaving || i.comfyTemplateLoading) return;
+    const ticket = version;
+    if (!i.comfyTemplates) {
+      i.comfyTemplateLoading = true;
+      i.configBad = false;
+      i.configNotice = "正在读取内置 ComfyUI 模板…";
+      render();
+      try {
+        const data = await api("GET", path + "/image/comfyui/templates", null, 15000);
+        if (!current(ticket, s)) return;
+        i.comfyTemplates = data;
+      } catch (err) {
+        if (!current(ticket, s)) return;
+        i.configBad = true;
+        i.configNotice = fail(err, "无法读取内置 ComfyUI 模板。");
+        i.comfyTemplateLoading = false;
+        render();
+        return;
+      }
+      i.comfyTemplateLoading = false;
+    }
+    const tpl = (i.comfyTemplates?.templates || []).find(item => item.id === templateId);
+    if (!tpl?.route) {
+      i.configBad = true;
+      i.configNotice = "未找到对应的内置工作流模板。";
+      render();
+      return;
+    }
+    comfyuiApplyRoute(i, operation, tpl.route, {detectedFamily: tpl.model_family || ""});
+    i.comfyImports = {
+      ...(i.comfyImports || {}),
+      [operation]: {
+        ok: true,
+        source: "template",
+        message: `已套用内置「${tpl.name}」（${tpl.node_count || Object.keys(tpl.route.workflow || {}).length} 个节点），保存后生效。`,
+        warnings: [],
+        slot_warnings: [],
+        missing_nodes: [],
+        advice: [],
+      },
+    };
+    i.configNotice = `已套用「${tpl.name}」，请核对底模文件名并点击「保存模型配置」。`;
+    render();
+  }
+  async function imageComfyImportWorkflow(s, operation, rawText) {
+    const i = s.image;
+    if (!i.configDraft || i.configSaving || i.comfyImporting?.[operation]) return;
+    const source = typeof rawText === "string" ? rawText : (i.configText?.[`comfy.${operation}`] || "");
+    if (!source.trim() || source.trim() === "{}") {
+      i.comfyImports = {...(i.comfyImports || {}), [operation]: {ok: false, error: "请先拖入 .json 文件或在下方粘贴 ComfyUI API 格式工作流 JSON。"}};
+      render();
+      return;
+    }
+    const draft = i.configDraft.comfyui || {};
+    const baseUrl = String(draft.base_url || "").trim();
+    const body = {workflow: source, operation, probe_nodes: Boolean(baseUrl)};
+    if (baseUrl) body.base_url = baseUrl;
+    if (typeof draft.api_key === "string" && draft.api_key.trim()) body.api_key = draft.api_key.trim();
+    const ticket = version;
+    i.comfyImporting = {...(i.comfyImporting || {}), [operation]: true};
+    render();
+    try {
+      const result = await api("POST", path + "/image/comfyui/import-workflow", body, 20000);
+      if (!current(ticket, s)) return;
+      if (result?.ok && result.route) {
+        comfyuiApplyRoute(i, operation, result.route, {detectedFamily: result.model_family || ""});
+        i.comfyImports = {
+          ...(i.comfyImports || {}),
+          [operation]: {
+            ...result,
+            message: `已自动识别 ${result.node_count || 0} 个节点与 ${Object.keys(result.route.mapping?.fields || {}).length} 个可编辑槽位${result.model_family && result.model_family !== "auto" ? `（底模识别：${result.model_family}）` : ""}。`,
+          },
+        };
+        i.configNotice = "ComfyUI 工作流节点映射已自动生成，确认无误后点击保存。";
+      } else {
+        i.comfyImports = {...(i.comfyImports || {}), [operation]: result || {ok: false, error: "无法解析该工作流 JSON。"}};
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      i.comfyImports = {...(i.comfyImports || {}), [operation]: {ok: false, error: fail(err, "工作流导入解析未完成。")}};
+    } finally {
+      i.comfyImporting = {...(i.comfyImporting || {}), [operation]: false};
+      if (current(ticket, s)) render();
+    }
+  }
+  function imageSdApplyPreset(s, presetId) {
+    const i = s.image;
+    const preset = SD_WEBUI_PRESETS.find(item => item.id === presetId);
+    if (!preset || !i.configDraft || i.configSaving) return;
+    const op = imageCurrentOperation(i);
+    i.configDraft.sd_webui ||= {};
+    i.configDraft.sd_webui.model_family = preset.id;
+    i.configDraft.sd_webui.parameters ||= {};
+    const existing = i.configDraft.sd_webui.parameters[op] && typeof i.configDraft.sd_webui.parameters[op] === "object"
+      ? {...i.configDraft.sd_webui.parameters[op]}
+      : {};
+    const next = {...existing, ...preset.params};
+    if (preset.id !== "flux") delete next.distilled_cfg_scale;
+    i.configDraft.sd_webui.parameters[op] = next;
+    i.configText ||= {};
+    i.configText[`sd.${op}`] = JSON.stringify(next, null, 2);
+    i.configBad = false;
+    i.configNotice = `已应用「${preset.label}」推荐参数（${preset.summary}），点击保存后生效。`;
+    render();
+  }
   function comfyuiIdleUnloadError(raw) {
     if (raw === undefined || raw === null || raw === "" || raw === 0) return "";
     const n = typeof raw === "number" ? raw : Number(raw);
@@ -3753,7 +4157,7 @@ window.CompanionModelsPage = (() => {
     const fieldValues = fields ? Object.values(fields).filter(v => v && typeof v === "object") : [];
     const hasImageNode = graphNodes.some(n => ["LoadImage", "ETN_LoadImageBase64"].includes(n.class_type))
       || fieldValues.some(f => f.kind === "image");
-    const hasMaskNode = graphNodes.some(n => n.class_type === "ETN_LoadMaskBase64")
+    const hasMaskNode = graphNodes.some(n => ["ETN_LoadMaskBase64", "LoadImageMask"].includes(n.class_type))
       || fieldValues.some(f => f.kind === "mask");
     const out = [];
     if (operation === "generate" && (hasImageNode || hasMaskNode)) {
@@ -3764,11 +4168,11 @@ window.CompanionModelsPage = (() => {
         out.push("普通改图槽位（edit）未检测到图片输入节点（LoadImage / ETN_LoadImageBase64）：纯文生图工作流请切换到「文生图」页签导入 generate 槽位。");
       }
       if (hasMaskNode) {
-        out.push("普通改图槽位（edit）检测到蒙版节点（ETN_LoadMaskBase64）：蒙版局部改图请导入下方的 mask_edit 槽位。");
+        out.push("普通改图槽位（edit）检测到蒙版节点（LoadImageMask / ETN_LoadMaskBase64）：蒙版局部改图请导入下方的 mask_edit 槽位。");
       }
     }
     if (operation === "mask_edit" && (!hasImageNode || !hasMaskNode)) {
-      out.push("蒙版局部改图槽位（mask_edit）需同时包含底图输入（LoadImage / ETN_LoadImageBase64）与蒙版输入（ETN_LoadMaskBase64）。");
+      out.push("蒙版局部改图槽位（mask_edit）需同时包含底图输入（LoadImage / ETN_LoadImageBase64）与蒙版输入（LoadImageMask / LoadImage Alpha / ETN_LoadMaskBase64）。");
     }
     return out;
   }
@@ -3805,6 +4209,13 @@ window.CompanionModelsPage = (() => {
             parsed[name] = edited[name];
           }
         }
+        if (JSON.stringify(edited.override_settings) !== JSON.stringify(baseline.override_settings)) {
+          if (edited.override_settings && Object.keys(edited.override_settings).length) {
+            parsed.override_settings = edited.override_settings;
+          } else {
+            delete parsed.override_settings;
+          }
+        }
         value.sd_webui.parameters ||= {}; value.sd_webui.parameters[operation] = parsed;
       }
     }
@@ -3837,7 +4248,21 @@ window.CompanionModelsPage = (() => {
     try {
       const data = await api("POST", path + "/image/output/save", {revision: i.config.revision, changes}, 45000);
       if (!current(ticket, s)) return;
-      imageConfigSet(s, data); i.configNotice = "生图模型与优先级已保存，后续任务将按各自队列尝试。";
+      imageConfigSet(s, data);
+      i.configNotice = data.auto_reconnected && data.host_registered
+        ? "生图模型与优先级已保存，并已自动接入当前 V2 执行器。"
+        : data.settings?.enabled && data.host_registered === false
+          ? "生图模型配置已保存，但尚未接入当前 V2 执行器；可点击上方「重连 V2 执行器」刷新。"
+          : "生图模型与优先级已保存，后续任务将按各自队列尝试。";
+      if (data.auto_reconnected) {
+        // Refresh native action registration status silently so "可调用" updates immediately after auto-reconnect.
+        void api("GET", path + "/image").then(imgData => {
+          if (!current(ticket, s) || !Array.isArray(imgData?.actions) || !imgData?.enabled) return;
+          if (!imageDirty(i)) i.draft = {...imgData.enabled};
+          i.data = imgData;
+          render();
+        }).catch(() => {});
+      }
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "生图模型配置保存结果未确认，请重新读取核对。"); }
     finally { i.configSaving = false; if (current(ticket, s)) render(); }
   }
@@ -3875,15 +4300,32 @@ window.CompanionModelsPage = (() => {
     const disable = disabled ? " disabled" : "";
     return `<label class="model-img-field"><span>${label}</span><input type="${type}" data-img-config-field="${esc(field)}" value="${esc(value ?? "")}" ${attrs}${disable}>${help ? `<small>${help}</small>` : ""}</label>`;
   }
+  function imageApiKeyStatus(item) {
+    if (item?.clear_api_key) {
+      return '<span class="model-img-key-status is-warn">待清除已保存密钥 · 点击下方「保存模型配置」生效</span>';
+    }
+    if (String(item?.api_key || "").trim()) {
+      return '<span class="model-img-key-status is-pending">待保存新密钥 · 点击下方「保存模型配置」生效</span>';
+    }
+    if (item?.api_key_set) {
+      const masked = item.api_key_hint ? ` · ${esc(item.api_key_hint)}` : "";
+      return `<span class="model-img-key-status is-saved">已保存${masked}</span>`;
+    }
+    return '<span class="model-img-key-status is-empty">未设置密钥</span>';
+  }
+  function imageApiKeyPlaceholder(item, emptyText) {
+    if (!item?.api_key_set) return emptyText;
+    return item.api_key_hint ? `已保存（${item.api_key_hint}）· 留空保留` : "已保存 · 留空保留";
+  }
   function imageEndpointConnectionFields(i, item, base, disabled) {
     const option = value => `<option value="${value}"${item.platform === value ? " selected" : ""}>${IMAGE_PLATFORMS[value]}</option>`;
     const options = `<optgroup label="已接入协议">${["auto", "openai", "openrouter", "xai", "agnes", "sensenova", "minimax", "doubao"].map(option).join("")}</optgroup><optgroup label="待适配 · 可保留原配置">${["bailian", "modelscope", "gemini"].map(option).join("")}</optgroup>`;
     const headerKey = `headers.${item.id}`;
     const headerCount = item.custom_header_names?.length || 0;
     const headerPlaceholder = item.custom_headers_set ? `已保存 ${headerCount} 个请求头 · 留空保留` : "可选：填写服务商要求的自定义请求头";
-    const keyField = `${imageConfigField("API Key", `${base}.api_key`, "", "password",
-      `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "按服务商要求填写"}"`,
-      item.api_key_set ? "输入新密钥会替换当前密钥。" : "不要求鉴权时可留空。", disabled)}${item.api_key_set ?
+    const keyField = `${imageConfigField("API Key", `${base}.api_key`, item.api_key || "", "password",
+      `autocomplete="new-password" placeholder="${esc(imageApiKeyPlaceholder(item, "按服务商要求填写"))}"`,
+      `${imageApiKeyStatus(item)} ${item.api_key_set ? "输入新密钥会替换当前密钥，留空保留原密钥。" : "不要求鉴权时可留空。"}`, disabled)}${item.api_key_set ?
       `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${base}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
     const headersField = `<label class="model-img-field model-img-json"><span>自定义请求头（JSON）</span><textarea rows="3" spellcheck="false" data-img-config-json="${esc(headerKey)}" placeholder="${esc(headerPlaceholder)}"${disabled ? " disabled" : ""}>${esc(i.configText?.[headerKey] || "")}</textarea><small>${item.custom_headers_set ? `已保存：${esc((item.custom_header_names || []).join("、"))}。` : "可留空。"}填写新对象会替换现有自定义请求头。</small></label>${item.custom_headers_set ?
       `<label class="model-img-field model-img-inline"><span>请求头</span><span><input type="checkbox" data-img-config-field="${base}.clear_custom_headers"${item.clear_custom_headers ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存请求头</span></label>` : ""}`;
@@ -3899,6 +4341,151 @@ window.CompanionModelsPage = (() => {
   }
   function imageRouteToggle(ref, expanded, label) {
     return `<summary data-img-route-expand="${esc(ref)}" class="model-img-route-toggle" aria-expanded="${expanded}"><span class="model-img-route-toggle-mark"><i data-lucide="${expanded ? "chevron-up" : "chevron-down"}" aria-hidden="true"></i></span><span class="model-img-route-toggle-copy"><b>${expanded ? "收起配置" : "展开配置"}</b><small>${esc(label)}</small></span><span class="model-img-route-toggle-state">${expanded ? "收起" : "展开"}</span></summary>`;
+  }
+  function imageLocalProbeMarkup(i, ref) {
+    const probing = Boolean(i.localProbing?.[ref]);
+    const freeing = Boolean(i.localFreeing?.[ref]);
+    const probe = i.localProbes?.[ref] || null;
+    const vramNotice = i.localVramNotice?.[ref] || null;
+    const disabled = i.configSaving || i.configLoading || !!i.endpointTesting;
+    const actionBar = `<div class="model-img-local-bar">
+      <button type="button" class="button small primary" data-img-local-probe="${esc(ref)}"${disabled || probing ? " disabled" : ""}>${probing ? "探测中…" : "测试连通并探测能力"}</button>
+      <button type="button" class="button small" data-img-local-free-vram="${esc(ref)}"${disabled || freeing ? " disabled" : ""}>${freeing ? "释放中…" : "释放显存"}</button>
+      ${vramNotice ? `<span class="model-img-vram-note ${vramNotice.ok ? "is-ok" : "is-err"}" role="status">${esc(vramNotice.message || "")}</span>` : ""}
+    </div>`;
+    if (!probe) return actionBar;
+    if (!probe.ok) {
+      const adviceList = Array.isArray(probe.advice) && probe.advice.length
+        ? `<ul class="model-img-probe-advice">${probe.advice.map(tip => `<li>${esc(tip)}</li>`).join("")}</ul>`
+        : "";
+      return `${actionBar}<div class="model-img-probe-card is-err" data-img-local-probe-result="${esc(ref)}" role="status">
+        <div class="model-img-probe-head"><strong>连接失败</strong><span class="model-tag r">${probe.status ? `HTTP ${esc(probe.status)}` : "未连通"}</span>${probe.elapsed_ms ? `<small>${esc(probe.elapsed_ms)} ms</small>` : ""}</div>
+        <p class="model-img-probe-err">${esc(probe.error || "未能连接到本地生图服务")}</p>
+        ${adviceList}
+      </div>`;
+    }
+    const devices = Array.isArray(probe.devices) ? probe.devices : [];
+    const vramHtml = devices.map(dev => {
+      const totalGb = dev.vram_total_mb ? (dev.vram_total_mb / 1024).toFixed(1) : "0.0";
+      const freeGb = dev.vram_free_mb ? (dev.vram_free_mb / 1024).toFixed(1) : "0.0";
+      const pct = Math.max(0, Math.min(100, Number(dev.vram_used_pct) || 0));
+      const tone = pct >= 88 ? "is-high" : pct >= 68 ? "is-mid" : "is-low";
+      return `<div class="model-img-vram-row"><div class="model-img-vram-meta"><span>${esc(dev.name || "GPU")}</span><small>可用 ${freeGb} / ${totalGb} GB（已用 ${pct}%）</small></div><div class="model-img-vram-bar"><i class="model-img-vram-fill ${tone}" style="width:${pct}%"></i></div></div>`;
+    }).join("");
+    const caps = probe.capabilities || {};
+    const badges = [];
+    if (ref === "comfyui") {
+      if (probe.version) badges.push(`<span class="model-tag g">ComfyUI v${esc(probe.version)}</span>`);
+      if (probe.queue) badges.push(`<span class="model-tag n">队列 运行 ${esc(probe.queue.running ?? 0)} / 等待 ${esc(probe.queue.pending ?? 0)}</span>`);
+      if (caps.has_native_mask) badges.push('<span class="model-tag g">原生蒙版 LoadImageMask</span>');
+    } else {
+      badges.push(`<span class="model-tag g">${probe.flavor === "forge" ? "SD WebUI Forge" : "SD WebUI (A1111)"}</span>`);
+      if (caps.has_adetailer) badges.push('<span class="model-tag g">ADetailer</span>');
+      if (caps.has_controlnet) badges.push('<span class="model-tag g">ControlNet / IP-Adapter</span>');
+    }
+    const summary = ref === "comfyui"
+      ? `已探测 ${caps.checkpoints?.length || 0} 个 Checkpoint · ${caps.unets?.length || 0} 个 UNET · ${caps.samplers?.length || 0} 个采样器 · ${caps.schedulers?.length || 0} 个调度器`
+      : `${probe.active_model ? `当前底模：${probe.active_model}${probe.active_model_family && probe.active_model_family !== "auto" ? `（${probe.active_model_family}）` : ""} · ` : ""}已探测 ${caps.models?.length || 0} 个底模 · ${caps.samplers?.length || 0} 个采样器 · ${caps.schedulers?.length || 0} 个调度器 · ${caps.upscalers?.length || 0} 个放大算法`;
+    const missing = Array.isArray(probe.missing_nodes) && probe.missing_nodes.length
+      ? `<div class="model-img-probe-missing"><strong>缺少节点（${probe.missing_nodes.length}）：</strong><span>${esc(probe.missing_nodes.join("、"))}</span></div>`
+      : "";
+    const adviceList = Array.isArray(probe.advice) && probe.advice.length
+      ? `<ul class="model-img-probe-advice">${probe.advice.map(tip => `<li>${esc(tip)}</li>`).join("")}</ul>`
+      : "";
+    return `${actionBar}<div class="model-img-probe-card is-ok" data-img-local-probe-result="${esc(ref)}" role="status">
+      <div class="model-img-probe-head"><strong>已连通</strong>${badges.join("")}${probe.elapsed_ms ? `<small>${esc(probe.elapsed_ms)} ms</small>` : ""}</div>
+      ${vramHtml}
+      <p class="model-img-probe-summary">${esc(summary)}</p>
+      ${missing}${adviceList}
+    </div>`;
+  }
+  function comfyuiVisualMapperMarkup(i, operation, rawText, fallbackFlow, disabled) {
+    const templates = COMFYUI_TEMPLATE_CATALOG[operation] || [];
+    const importing = Boolean(i.comfyImporting?.[operation]);
+    const importInfo = i.comfyImports?.[operation] || null;
+    const tplBar = templates.length ? `<div class="model-img-tpl-bar"><span class="model-img-tpl-label">一键套用内置模板</span><div class="model-img-tpl-list">${templates.map(tpl => `<button type="button" class="button small" data-img-comfy-template="${esc(tpl.id)}" data-img-comfy-op="${esc(operation)}"${disabled || i.comfyTemplateLoading ? " disabled" : ""}>${esc(tpl.label)}<em>${esc(tpl.badge)}</em></button>`).join("")}</div></div>` : "";
+    const dropzone = `<div class="model-img-dropzone" data-img-comfy-dropzone="${esc(operation)}">
+      <div class="model-img-dropzone-copy"><strong>拖放 ComfyUI API 格式 .json 文件到此处</strong><span>支持直接解析原始 API JSON，无需手写 mapping 包装</span></div>
+      <div class="model-img-dropzone-actions">
+        <label class="button small model-img-file-btn${disabled || importing ? " is-disabled" : ""}">选择 JSON 文件<input type="file" accept=".json,application/json" data-img-comfy-file="${esc(operation)}"${disabled || importing ? " disabled" : ""}></label>
+        <button type="button" class="button small" data-img-comfy-import="${esc(operation)}"${disabled || importing ? " disabled" : ""}>${importing ? "解析中…" : "自动解析下方 JSON"}</button>
+      </div>
+    </div>`;
+    let importBanner = "";
+    if (importInfo) {
+      if (!importInfo.ok) {
+        const tips = Array.isArray(importInfo.advice) && importInfo.advice.length
+          ? `<ul>${importInfo.advice.map(t => `<li>${esc(t)}</li>`).join("")}</ul>` : "";
+        importBanner = `<div class="model-img-import-status is-err" data-img-comfy-import-status="${esc(operation)}" role="status"><strong>导入解析失败：</strong><span>${esc(importInfo.error || "")}</span>${tips}</div>`;
+      } else {
+        const missing = Array.isArray(importInfo.missing_nodes) && importInfo.missing_nodes.length
+          ? `<div class="model-img-import-warn">缺失节点：${esc(importInfo.missing_nodes.join("、"))}</div>` : "";
+        const warns = Array.isArray(importInfo.warnings) && importInfo.warnings.length
+          ? `<div class="model-img-import-warn">${importInfo.warnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : "";
+        importBanner = `<div class="model-img-import-status is-ok" data-img-comfy-import-status="${esc(operation)}" role="status"><span>${esc(importInfo.message || "工作流映射已解析。")}</span>${missing}${warns}</div>`;
+      }
+    }
+    const route = comfyuiParseRoute(rawText, fallbackFlow);
+    let mapperTable = "";
+    if (route) {
+      const wf = route.workflow || {};
+      const fields = route.mapping?.fields && typeof route.mapping.fields === "object" ? route.mapping.fields : {};
+      const outputNode = String(route.mapping?.output_node || "");
+      const outputCandidates = Object.entries(wf).map(([nid, node]) => {
+        const cls = node?.class_type || "";
+        const title = node?._meta?.title || cls;
+        return [nid, `#${nid} · ${title} (${cls})`];
+      });
+      const rows = Object.entries(fields).map(([slotName, spec]) => {
+        if (!spec || typeof spec !== "object") return "";
+        const nid = String(spec.node_id || "");
+        const inp = String(spec.input_name || "");
+        const kind = String(spec.kind || "prompt");
+        const mode = String(spec.mode || "replace");
+        const node = wf[nid] || {};
+        const nodeTitle = node?._meta?.title || node?.class_type || "未知节点";
+        const modeChoices = kind === "prompt"
+          ? [["replace", "替换 (replace)"], ["append", "追加 (append)"], ["preserve", "保留原值 (preserve)"]]
+          : kind === "number"
+            ? [["replace", "替换 (replace)"], ["preserve", "保留原值 (preserve)"]]
+            : [["replace", "替换 (replace)"]];
+        const embeddedText = kind === "prompt" && typeof node?.inputs?.[inp] === "string" ? node.inputs[inp].trim() : "";
+        const showClearAppend = kind === "prompt" && mode === "append" && embeddedText && !slotName.startsWith("negative_prompt");
+        return `<div class="model-img-map-row" data-img-comfy-slot="${esc(operation)}:${esc(slotName)}">
+          <div class="model-img-map-slot"><strong>${esc(COMFYUI_SLOT_LABELS[slotName] || spec.description || slotName)}</strong><code>${esc(slotName)}</code></div>
+          <div class="model-img-map-node"><span>#${esc(nid)} · ${esc(nodeTitle)}</span><code>.${esc(inp)}</code>${showClearAppend ? `<button type="button" class="model-img-map-fix" data-img-comfy-clear-append="${esc(operation)}:${esc(slotName)}"${disabled ? " disabled" : ""}>清空内嵌词并切为替换</button>` : ""}</div>
+          <div class="model-img-map-mode"><select data-img-comfy-mode="${esc(operation)}:${esc(slotName)}" aria-label="${esc(slotName)} 写入方式"${disabled || modeChoices.length === 1 ? " disabled" : ""}>${modeChoices.map(([val, lbl]) => `<option value="${val}"${mode === val ? " selected" : ""}>${lbl}</option>`).join("")}</select></div>
+        </div>`;
+      }).join("");
+      mapperTable = `<div class="model-img-map-box" data-img-comfy-mapper="${esc(operation)}">
+        <div class="model-img-map-head">
+          <strong>可视化节点映射（${Object.keys(fields).length} 槽位）</strong>
+          <label class="model-img-map-out"><span>最终输出节点</span><select data-img-comfy-output="${esc(operation)}"${disabled ? " disabled" : ""}><option value="">请选择输出节点</option>${outputCandidates.map(([nid, lbl]) => `<option value="${esc(nid)}"${outputNode === nid ? " selected" : ""}>${esc(lbl)}</option>`).join("")}</select></label>
+        </div>
+        ${rows ? `<div class="model-img-map-list">${rows}</div>` : '<p class="model-note">当前工作流尚未识别到映射槽位，请点击「自动解析下方 JSON」。</p>'}
+      </div>`;
+    }
+    return `${tplBar}${dropzone}${importBanner}${mapperTable}`;
+  }
+  function sdWebuiPresetsAndCheckpointMarkup(i, config, op, disabled) {
+    const activeFamily = config.sd_webui?.model_family || "auto";
+    const presetButtons = SD_WEBUI_PRESETS.map(p => `<button type="button" class="model-img-preset-card${activeFamily === p.id ? " is-active" : ""}" data-img-sd-preset="${esc(p.id)}"${disabled ? " disabled" : ""}><strong>${esc(p.label)}</strong><small>${esc(p.summary)}</small></button>`).join("");
+    const probe = i.localProbes?.sd_webui;
+    const models = probe?.ok && Array.isArray(probe.capabilities?.models) ? probe.capabilities.models : [];
+    const curCkpt = config.sd_webui?.parameters?.[op]?.override_settings?.sd_model_checkpoint || "";
+    const ckptOptions = models.length ? [
+      '<option value="">跟随 WebUI 当前加载底模</option>',
+      ...models.map(m => `<option value="${esc(m.title)}"${curCkpt === m.title ? " selected" : ""}>${esc(m.title)}${m.family_hint && m.family_hint !== "auto" ? ` [${esc(m.family_hint)}]` : ""}</option>`),
+      ...(curCkpt && !models.some(m => m.title === curCkpt) ? [`<option value="${esc(curCkpt)}" selected>${esc(curCkpt)}（自定义）</option>`] : []),
+    ].join("") : "";
+    const checkpointPicker = models.length
+      ? `<label class="model-img-field model-img-json"><span>实时探测 · 指定底模（override_settings）</span><select data-img-sd-checkpoint="${esc(op)}"${disabled ? " disabled" : ""}>${ckptOptions}</select><small>选择后会在每次生成时自动切换至该底模；留空则沿用 WebUI 当前加载的模型。</small></label>`
+      : "";
+    return `<div class="model-img-preset-wrap" data-img-sd-presets>
+      <div class="model-img-preset-head"><strong>4 档底模一键预设</strong><span>自动填充推荐尺寸、步数、CFG / Distilled CFG 与采样器</span></div>
+      <div class="model-img-preset-grid">${presetButtons}</div>
+      ${checkpointPicker}
+    </div>`;
   }
   function imageRouteCard(i, ref, index, config) {
     const disabled = i.configSaving || i.configLoading || !!i.endpointTesting;
@@ -3950,27 +4537,34 @@ window.CompanionModelsPage = (() => {
     const comfySlotGuide = ref === "comfyui"
       ? (op === "generate"
         ? `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>文生图槽位（generate）与改图槽位互斥</strong><span>此处仅导入纯文生图 API 格式工作流，不能包含 LoadImage / ETN_LoadImageBase64 等参考图或蒙版输入节点；含参考图的工作流请切到上方「改图」页签导入 edit / mask_edit。若工作流内嵌了静态背景词（如 white background）且为 append 模式，可能会覆盖画面背景，请按需清理或改为 replace。</span></div>`
-        : `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>改图槽位（edit / mask_edit）与文生图槽位互斥</strong><span>普通改图（edit）必须包含参考图输入节点（LoadImage / ETN_LoadImageBase64）且不含蒙版节点；蒙版局部改图（mask_edit）需同时包含 1 个底图节点和 1 个 ETN_LoadMaskBase64 蒙版节点。纯文生图工作流请切到上方「文生图」页签导入 generate。</span></div>`)
+        : `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>改图槽位（edit / mask_edit）与文生图槽位互斥</strong><span>普通改图（edit）必须包含参考图输入节点（LoadImage / ETN_LoadImageBase64）且不含蒙版节点；蒙版局部改图（mask_edit）支持原生 LoadImageMask、LoadImage Alpha 通道或 ETN_LoadMaskBase64。纯文生图工作流请切到上方「文生图」页签导入 generate。</span></div>`)
       : "";
     const flowFields = ref === "comfyui" ? comfySlotGuide + (op === "generate" ? ["generate"] : ["edit", "mask_edit"]).map(operation => {
       const title = operation === "mask_edit" ? "蒙版局部改图工作流" : operation === "edit" ? "普通改图工作流" : "文生图工作流";
       const key = `comfy.${operation}`;
-      const flow = workflows[operation], nodes = flow?.workflow && typeof flow.workflow === "object" ? Object.keys(flow.workflow).length : 0;
+      const flow = workflows[operation], parsedRoute = comfyuiParseRoute(i.configText?.[key], flow);
+      const nodes = parsedRoute?.workflow ? Object.keys(parsedRoute.workflow).length : 0;
       const summary = nodes ? `已绑定 · ${nodes} 个节点` : "未绑定";
       const slotWarnings = comfyuiSlotMismatchWarnings(operation, i.configText?.[key], flow);
-      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
-    }).join("") : `<details class="model-img-field model-img-json model-img-advanced"><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
+      const mapperHtml = comfyuiVisualMapperMarkup(i, operation, i.configText?.[key], flow, disable);
+      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<div class="model-img-workflow-body">${mapperHtml}<label class="model-img-field model-img-json"><span>工作流图与输入映射（原始 JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></div></details>`;
+    }).join("") : `${sdWebuiPresetsAndCheckpointMarkup(i, config, op, disable)}<details class="model-img-field model-img-json model-img-advanced"><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
     const idleUnloadErr = ref === "comfyui" ? comfyuiIdleUnloadError(item.idle_unload_seconds) : "";
     const idleUnloadField = ref === "comfyui"
       ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
       : "";
-    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const modelFamilyField = `<label class="model-img-field"><span>底模生态适配</span><select data-img-config-field="${ref}.model_family"${disabled ? " disabled" : ""}>${LOCAL_MODEL_FAMILY_CHOICES.map(([val, lbl]) => `<option value="${val}"${(item.model_family || "auto") === val ? " selected" : ""}>${lbl}</option>`).join("")}</select><small>自动适配 SDXL / Illustrious / Pony / Flux / SD3 权重语法与双槽编码器。</small></label>`;
+    const extraLocalFlags = ref === "comfyui"
+      ? `<label class="model-img-field model-img-inline"><span>OOM 自动释放显存</span><span><input type="checkbox" data-img-config-field="comfyui.auto_free_on_oom"${item.auto_free_on_oom !== false ? " checked" : ""}${disabled ? " disabled" : ""}>显存不足立即 /free</span></label><label class="model-img-field model-img-inline"><span>WebSocket 实时监听</span><span><input type="checkbox" data-img-config-field="comfyui.use_websocket"${item.use_websocket !== false ? " checked" : ""}${disabled ? " disabled" : ""}>断连自动降级轮询</span></label>`
+      : `<label class="model-img-field model-img-inline"><span>底模质量起手式</span><span><input type="checkbox" data-img-config-field="sd_webui.apply_quality_preset"${item.apply_quality_preset ? " checked" : ""}${disabled ? " disabled" : ""}>按底模自动补齐质量词与负向默认</span></label>`;
+    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", `placeholder="${ref === "comfyui" ? "http://127.0.0.1:8188" : "http://127.0.0.1:7860"}"`, "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${modelFamilyField}${idleUnloadField}${extraLocalFlags}${imageConfigField("API Key", `${ref}.api_key`, item.api_key || "", "password", `autocomplete="new-password" placeholder="${esc(imageApiKeyPlaceholder(item, "可选"))}"`, `${imageApiKeyStatus(item)} ${item.api_key_set ? "输入新密钥会替换当前密钥，留空保留原密钥。" : ""}`, disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const localProbeSection = imageLocalProbeMarkup(i, ref);
     const workflowSection = ref === "comfyui"
       ? `<fieldset class="model-schema-group"><legend>工作流</legend><div class="model-img-route-grid">${flowFields}</div></fieldset>`
       : flowFields;
     const tone = IMAGE_ROUTE_TONES[index % IMAGE_ROUTE_TONES.length];
     const support = imageRouteAvailable(config, ref, op);
-    return `<article class="model-img-route" data-img-route-card="${esc(ref)}" style="--route-tone:${tone}"><header><span class="model-img-priority">${index + 1}</span><div class="model-img-route-title"><strong>${name}</strong><div class="model-img-route-meta"><span class="model-img-route-kind">${ref === "comfyui" ? "ComfyUI" : "SD WebUI"}</span><span class="model-img-route-host" title="${esc(item.base_url || "")}">${esc(imageRouteHost(item.base_url))}</span></div></div><span class="model-img-route-support ${imageRouteSupportTone(support)}">${esc(support)}</span>${controls}</header><details class="model-img-route-details"${expanded ? " open" : ""}>${imageRouteToggle(ref, expanded, "连接与工作流")}<fieldset class="model-schema-group"><legend>连接</legend><div class="model-img-route-grid">${connectionFields}</div></fieldset>${workflowSection}</details></article>`;
+    return `<article class="model-img-route" data-img-route-card="${esc(ref)}" style="--route-tone:${tone}"><header><span class="model-img-priority">${index + 1}</span><div class="model-img-route-title"><strong>${name}</strong><div class="model-img-route-meta"><span class="model-img-route-kind">${ref === "comfyui" ? "ComfyUI" : "SD WebUI"}</span><span class="model-img-route-host" title="${esc(item.base_url || "")}">${esc(imageRouteHost(item.base_url))}</span></div></div><span class="model-img-route-support ${imageRouteSupportTone(support)}">${esc(support)}</span>${controls}</header><details class="model-img-route-details"${expanded ? " open" : ""}>${imageRouteToggle(ref, expanded, "连接与工作流")}${localProbeSection}<fieldset class="model-schema-group"><legend>连接</legend><div class="model-img-route-grid">${connectionFields}</div></fieldset>${workflowSection}</details></article>`;
   }
   function imageConfigEditor(s) {
     const i = s.image, config = i.configDraft;
@@ -4004,7 +4598,7 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
-        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="${esc(config.network?.download_proxy || "")}" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>${String(config.network?.download_proxy || "").trim() ? "待保存新代理 · 点击下方保存生效" : "留空保留已保存代理"}</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -4068,6 +4662,56 @@ window.CompanionModelsPage = (() => {
       i.configBad = false; i.configNotice = "";
       if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) render();
       else imageConfigSaveState(i);
+      return;
+    }
+    if (t.matches("[data-img-sd-checkpoint]") && i.configDraft && !i.configSaving) {
+      const op = t.dataset.imgSdCheckpoint;
+      i.configDraft.sd_webui ||= {};
+      i.configDraft.sd_webui.parameters ||= {};
+      i.configDraft.sd_webui.parameters[op] ||= {};
+      const params = i.configDraft.sd_webui.parameters[op];
+      if (t.value) {
+        params.override_settings = {...(params.override_settings || {}), sd_model_checkpoint: t.value};
+      } else if (params.override_settings) {
+        const rest = {...params.override_settings};
+        delete rest.sd_model_checkpoint;
+        if (Object.keys(rest).length) params.override_settings = rest;
+        else delete params.override_settings;
+      }
+      i.configBad = false; i.configNotice = "";
+      if (event.type === "change") render(); else imageConfigSaveState(i);
+      return;
+    }
+    if (t.matches("[data-img-comfy-mode]") && i.configDraft && !i.configSaving) {
+      const [op, slotName] = String(t.dataset.imgComfyMode || "").split(":");
+      const route = comfyuiParseRoute(i.configText?.[`comfy.${op}`], i.configDraft.comfyui?.workflows?.[op]);
+      if (route?.mapping?.fields?.[slotName]) {
+        route.mapping.fields[slotName].mode = t.value;
+        comfyuiApplyRoute(i, op, route);
+        render();
+      }
+      return;
+    }
+    if (t.matches("[data-img-comfy-output]") && i.configDraft && !i.configSaving) {
+      const op = t.dataset.imgComfyOutput;
+      const route = comfyuiParseRoute(i.configText?.[`comfy.${op}`], i.configDraft.comfyui?.workflows?.[op]);
+      if (route?.mapping) {
+        route.mapping.output_node = t.value;
+        comfyuiApplyRoute(i, op, route);
+        render();
+      }
+      return;
+    }
+    if (t.matches("[data-img-comfy-file]") && i.configDraft && !i.configSaving) {
+      const op = t.dataset.imgComfyFile;
+      const file = t.files?.[0];
+      if (file && typeof file.text === "function") {
+        void file.text().then(text => imageComfyImportWorkflow(s, op, text)).catch(() => {
+          i.comfyImports = {...(i.comfyImports || {}), [op]: {ok: false, error: "读取所选 JSON 文件失败。"}};
+          render();
+        });
+      }
+      return;
     }
   }
   function imageConfigSaveState(i) {
@@ -4104,27 +4748,56 @@ window.CompanionModelsPage = (() => {
     if (!imageSchema?.sd_webui || !config?.sd_webui) return "";
     const active = imageSchemaKinds(i);
     const ordered = active.includes("sd_webui") ? ["sd_webui"] : [];
+    const probe = i.localProbes?.sd_webui;
+    const probedLists = probe?.ok ? {
+      sampler_name: Array.isArray(probe.capabilities?.samplers) ? probe.capabilities.samplers : [],
+      scheduler: Array.isArray(probe.capabilities?.schedulers) ? probe.capabilities.schedulers : [],
+      hr_upscaler: Array.isArray(probe.capabilities?.upscalers) ? probe.capabilities.upscalers : [],
+    } : {};
     const rows = ordered.map(kind => {
       const entry = imageSchema[kind];
       const groups = new Map();
       for (const [name, spec] of Object.entries(entry.fields || {})) {
-        if (spec.storage !== "parameters" || !["integer", "number", "text", "select"].includes(spec.kind)) continue;
+        if (spec.storage !== "parameters" || !["integer", "number", "text", "select", "boolean"].includes(spec.kind)) continue;
         const group = spec.group || "sampling";
         if (!groups.has(group)) groups.set(group, []);
         groups.get(group).push([name, spec]);
       }
-      const groupLabels = {connection: "连接", workflow: "工作流", sampling: "采样参数"};
+      const groupLabels = {
+        connection: "连接", workflow: "工作流", sampling: "采样参数",
+        hires: "Hires.fix 高清修复", inpaint: "局部重绘与蒙版羽化", extensions: "一致性与人脸精修扩展",
+      };
       const operation = imageCurrentOperation(i);
-      const forms = [...groups].map(([group, fields]) => `<fieldset class="model-schema-group"><legend>${groupLabels[group] || esc(group)}</legend>
-        <div class="model-img-route-grid">${fields.map(([name, spec]) => {
-          const path = `sd_webui.parameters.${operation}.${name}`;
-          const current = config.sd_webui.parameters?.[operation]?.[name]
-            ?? config.sd_webui.parameters?.[name] ?? spec.default ?? "";
-          const attrs = `${spec.min !== undefined ? ` min="${spec.min}"` : ""}${spec.max !== undefined ? ` max="${spec.max}"` : ""}${spec.step !== undefined ? ` step="${spec.step}"` : spec.kind === "integer" ? ' step="1"' : ""}`;
-          if (spec.kind === "select") return `<label class="model-img-field"><span>${esc(spec.label || name)}</span><select data-img-config-field="${esc(path)}">${(spec.choices || []).map(choice => `<option value="${esc(choice)}"${current === choice ? " selected" : ""}>${esc(choice)}</option>`).join("")}</select><code>${esc(name)}</code></label>`;
-          const type = spec.kind === "integer" || spec.kind === "number" ? "number" : "text";
-          return imageConfigField(spec.label || name, path, current, type, attrs, `<code>${esc(name)}</code>`);
-        }).join("")}</div></fieldset>`).join("");
+      const renderField = ([name, spec]) => {
+        const fieldPath = `sd_webui.parameters.${operation}.${name}`;
+        const current = config.sd_webui.parameters?.[operation]?.[name]
+          ?? config.sd_webui.parameters?.[name] ?? spec.default ?? "";
+        const attrs = `${spec.min !== undefined ? ` min="${spec.min}"` : ""}${spec.max !== undefined ? ` max="${spec.max}"` : ""}${spec.step !== undefined ? ` step="${spec.step}"` : spec.kind === "integer" ? ' step="1"' : ""}`;
+        if (spec.kind === "boolean") {
+          return `<label class="model-img-field model-img-inline"><span>${esc(spec.label || name)}</span><span><input type="checkbox" data-img-config-field="${esc(fieldPath)}"${current ? " checked" : ""}><code>${esc(name)}</code></span></label>`;
+        }
+        const liveChoices = probedLists[name];
+        if (Array.isArray(liveChoices) && liveChoices.length) {
+          const curStr = String(current ?? "");
+          const hasCur = curStr && liveChoices.includes(curStr);
+          const opts = [
+            '<option value="">按服务端默认</option>',
+            ...liveChoices.map(choice => `<option value="${esc(choice)}"${curStr === choice ? " selected" : ""}>${esc(choice)}</option>`),
+            ...(curStr && !hasCur ? [`<option value="${esc(curStr)}" selected>${esc(curStr)}（已填）</option>`] : []),
+          ].join("");
+          return `<label class="model-img-field"><span>${esc(spec.label || name)} <em class="model-img-probed-pill">实时探测</em></span><select data-img-config-field="${esc(fieldPath)}">${opts}</select><small><code>${esc(name)}</code></small></label>`;
+        }
+        if (spec.kind === "select") return `<label class="model-img-field"><span>${esc(spec.label || name)}</span><select data-img-config-field="${esc(fieldPath)}">${(spec.choices || []).map(choice => `<option value="${esc(choice)}"${current === choice ? " selected" : ""}>${esc(choice)}</option>`).join("")}</select><code>${esc(name)}</code></label>`;
+        const type = spec.kind === "integer" || spec.kind === "number" ? "number" : "text";
+        return imageConfigField(spec.label || name, fieldPath, current, type, attrs, `<code>${esc(name)}</code>`);
+      };
+      const forms = [...groups].map(([group, fields]) => {
+        const content = `<div class="model-img-route-grid">${fields.map(renderField).join("")}</div>`;
+        if (["hires", "inpaint", "extensions"].includes(group)) {
+          return `<details class="model-img-subpanel"><summary>${groupLabels[group] || esc(group)}</summary>${content}</details>`;
+        }
+        return `<fieldset class="model-schema-group"><legend>${groupLabels[group] || esc(group)}</legend>${content}</fieldset>`;
+      }).join("");
       return forms ? `<section class="model-schema-provider"><h4>${esc(entry.label || kind)}</h4>${forms}</section>` : "";
     }).join("");
     return rows ? `<section class="model-schema" aria-label="生图参数">${rows}</section>` : "";
@@ -4153,6 +4826,30 @@ window.CompanionModelsPage = (() => {
     if (t.closest("[data-img-config-save]")) { void imageConfigSave(s); return; }
     const endpointTest = t.closest("[data-img-endpoint-test]");
     if (endpointTest) { void imageEndpointTest(s, endpointTest.dataset.imgEndpointTest); return; }
+    const localProbe = t.closest("[data-img-local-probe]");
+    if (localProbe) { void imageLocalProbe(s, localProbe.dataset.imgLocalProbe); return; }
+    const localFree = t.closest("[data-img-local-free-vram]");
+    if (localFree) { void imageLocalFreeVram(s, localFree.dataset.imgLocalFreeVram); return; }
+    const comfyTpl = t.closest("[data-img-comfy-template]");
+    if (comfyTpl) { void imageComfyApplyTemplate(s, comfyTpl.dataset.imgComfyOp || imageCurrentOperation(i), comfyTpl.dataset.imgComfyTemplate); return; }
+    const comfyImp = t.closest("[data-img-comfy-import]");
+    if (comfyImp) { void imageComfyImportWorkflow(s, comfyImp.dataset.imgComfyImport); return; }
+    const comfyClearAppend = t.closest("[data-img-comfy-clear-append]");
+    if (comfyClearAppend && i.configDraft && !i.configSaving) {
+      const [op, slotName] = String(comfyClearAppend.dataset.imgComfyClearAppend || "").split(":");
+      const route = comfyuiParseRoute(i.configText?.[`comfy.${op}`], i.configDraft.comfyui?.workflows?.[op]);
+      const spec = route?.mapping?.fields?.[slotName];
+      if (spec && route.workflow?.[spec.node_id]?.inputs) {
+        route.workflow[spec.node_id].inputs[spec.input_name] = "";
+        spec.mode = "replace";
+        comfyuiApplyRoute(i, op, route);
+        i.configNotice = `已清空节点 #${spec.node_id} 内嵌提示词并切换为替换模式。`;
+        render();
+      }
+      return;
+    }
+    const sdPreset = t.closest("[data-img-sd-preset]");
+    if (sdPreset) { imageSdApplyPreset(s, sdPreset.dataset.imgSdPreset); return; }
     const move = t.closest("[data-img-route-move]");
     if (move && i.configDraft && !i.configSaving) {
       const queue = i.configDraft.operation_routes[imageCurrentOperation(i)], index = Number(move.dataset.imgRouteIndex), next = index + (move.dataset.imgRouteMove === "up" ? -1 : 1);
@@ -4174,7 +4871,7 @@ window.CompanionModelsPage = (() => {
       const choice = root?.querySelector("[data-img-route-choice]")?.value, queue = i.configDraft.operation_routes[imageCurrentOperation(i)];
       if (choice && !queue.includes(choice)) {
         queue.push(choice);
-        if (choice === "nai") i.configDraft.enabled = true;
+        i.configDraft.enabled = true;
       }
       render(); return;
     }
@@ -4190,9 +4887,12 @@ window.CompanionModelsPage = (() => {
       const max = i.config.limits?.max_endpoints || 24;
       if (i.configDraft.endpoints.length >= max) return;
       const id = `image-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
-      i.configDraft.endpoints.push({id, name: "", enabled: false,
-        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false,
+      i.configDraft.endpoints.push({id, name: "", enabled: true,
+        platform: "openai", model: "", width: 1024, height: 1024, base_url: "", api_key_set: false, api_key_hint: "",
         timeout_seconds: 180, quality: "", response_format: ""});
+      i.configDraft.enabled = true;
+      i.configBad = false;
+      i.configNotice = "已新增在线生图模型并开启生图后端总开关；填写 API 地址、模型 ID 与密钥后点击「保存模型配置」即可生效。";
       i.expandedImageRoutes ||= {};
       i.expandedImageRoutes["online:" + id] = true;
       i.configDraft.operation_routes[imageCurrentOperation(i)].push(`online:${id}`); render(); return;
@@ -4924,7 +5624,7 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
@@ -5589,6 +6289,7 @@ window.CompanionModelsPage = (() => {
     }
     window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
     const s = state; if (!s || !root?.isConnected) return;
     if (s.tab === "quota") {
       if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) event.preventDefault?.();
@@ -5823,6 +6524,33 @@ window.CompanionModelsPage = (() => {
     root.querySelectorAll("[data-provider-pill]").forEach(item =>
       item.classList.toggle("is-hovered", !!s.hoverProvider && item.dataset.providerPill === s.hoverProvider));
   }
+  function imageDragDrop(event) {
+    const s = state;
+    if (!s || s.tab !== "image" || !root?.isConnected) return;
+    const zone = event.target?.closest?.("[data-img-comfy-dropzone]");
+    if (!zone) return;
+    if (event.type === "dragover") {
+      event.preventDefault?.();
+      zone.classList?.add?.("is-dragover");
+      return;
+    }
+    if (event.type === "dragleave") {
+      zone.classList?.remove?.("is-dragover");
+      return;
+    }
+    if (event.type === "drop") {
+      event.preventDefault?.();
+      zone.classList?.remove?.("is-dragover");
+      const op = zone.dataset?.imgComfyDropzone;
+      const file = event.dataTransfer?.files?.[0];
+      if (op && file && typeof file.text === "function") {
+        void file.text().then(text => imageComfyImportWorkflow(s, op, text)).catch(() => {
+          s.image.comfyImports = {...(s.image.comfyImports || {}), [op]: {ok: false, error: "读取拖入的 JSON 文件失败。"}};
+          render();
+        });
+      }
+    }
+  }
   /* ---------- lifecycle ---------- */
   function unmount() { version++;
     if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
@@ -5835,7 +6563,7 @@ window.CompanionModelsPage = (() => {
     if (wsDock) wsDock.removeEventListener("transitionend", handleDockTransitionEnd);
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
     deferChangeRender = false; deferredRenderPending = false;
-    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
+    if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("dragover", imageDragDrop); root.removeEventListener("dragleave", imageDragDrop); root.removeEventListener("drop", imageDragDrop); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); }
     if (state) { quotaWorkbench()?.unmount?.(state.quota); state.loading = false; state.busy = false; state.globalBusy = false; }
@@ -5877,6 +6605,8 @@ window.CompanionModelsPage = (() => {
       image: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: null, endpointTesting: null, endpointTests: {}, endpointTestKeys: {}, bad: false, notice: "",
         view: "generate", config: null, configBase: null, configDraft: null, configText: null, configTextBase: null,
         configLoading: false, configSaving: false, configBad: false, configNotice: "",
+        localProbes: {}, localProbing: {}, localFreeing: {}, localVramNotice: {},
+        comfyTemplates: null, comfyTemplateLoading: false, comfyImporting: {}, comfyImports: {},
       },
       laya: { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null },
       search: { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" },
@@ -5889,7 +6619,7 @@ window.CompanionModelsPage = (() => {
     state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
-    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.image.localProbes ||= {}; state.image.localProbing ||= {}; state.image.localFreeing ||= {}; state.image.localVramNotice ||= {}; state.image.comfyImporting ||= {}; state.image.comfyImports ||= {}; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
     state.peak.workdaysOnly ??= true;
     state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
@@ -5908,7 +6638,7 @@ window.CompanionModelsPage = (() => {
     }
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
-    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
+    root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("dragover", imageDragDrop); root.addEventListener("dragleave", imageDragDrop); root.addEventListener("drop", imageDragDrop); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("click", handleDocumentClick); }
     if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); }
     render();
@@ -5918,7 +6648,10 @@ window.CompanionModelsPage = (() => {
   function imageChangedFields(i) {
     const changed = [], same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const labels = {enabled:'启用开关', backend:'后端模式', base_url:'API 地址', model:'模型 ID', name:'自定义名称',
-      platform:'协议', timeout_seconds:'超时秒数', idle_unload_seconds:'空闲自动释放显存等待秒数', api_key:'API Key', clear_api_key:'清除已保存密钥',
+      platform:'协议', timeout_seconds:'超时秒数', idle_unload_seconds:'空闲自动释放显存等待秒数',
+      model_family:'底模生态适配', auto_free_on_oom:'OOM 自动释放显存', use_websocket:'WebSocket 实时监听',
+      apply_quality_preset:'底模质量起手式', override_settings:'模型覆盖设置',
+      api_key:'API Key', clear_api_key:'清除已保存密钥',
       custom_headers:'自定义请求头', clear_custom_headers:'清除已保存请求头', quality:'图片质量',
       response_format:'返回格式',
       size_label:'尺寸标签', width:'宽度', height:'高度', max_reference_images:'最多参考图',
@@ -5928,7 +6661,7 @@ window.CompanionModelsPage = (() => {
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
       for (const name of new Set([...Object.keys(base || {}), ...Object.keys(draft || {})])) {
-        if (same(base?.[name], draft?.[name])) continue;
+        if (name === 'api_key_hint' || same(base?.[name], draft?.[name])) continue;
         const label = `${prefix} · ${labels[name] || imageSchema?.sd_webui?.fields?.[name]?.label || name}`;
         if (['network','comfyui','sd_webui','parameters','operation_routes','generate','edit'].includes(name)
             && !Array.isArray(base?.[name]) && !Array.isArray(draft?.[name])) compare(base?.[name], draft?.[name], label);
@@ -5963,6 +6696,16 @@ window.CompanionModelsPage = (() => {
       const g = globalDefaultsInfo(s);
       if (s.globalDraft.provider_id !== g.provider_id) changed.push('陪伴通用模型 · 全局主模型提供方');
       if (s.globalDraft.fallback_provider_id !== g.fallback_provider_id) changed.push('陪伴通用模型 · 全局备用模型提供方');
+    }
+    /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
+    if (temperatureDirty(s)) {
+      const g = globalDefaultsInfo(s);
+      if (temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature) {
+        changed.push('陪伴通用模型 · 对话温度');
+      }
+      if (Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked) {
+        changed.push('陪伴通用模型 · 后台任务温度锁 0');
+      }
     }
     for (const task of snapshot(s)) {
       const draft = s.drafts.get(task.kind);

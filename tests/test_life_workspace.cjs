@@ -119,3 +119,96 @@ test("life workspace mobile compact spacing overrides roomy density in cascade o
     "mobile <=640px must re-assert compact card padding after density rules",
   );
 });
+
+test("life workspace displays effective legacy role_city mode and omits unchanged timezone_mode on unrelated save", async () => {
+  const sourcePath = path.join(__dirname, "..", "pages", "日记与生活", "app.js");
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const ids = new Set([...source.matchAll(/\$\("([^"]+)"\)/g)].map((match) => match[1]));
+  const configFieldIds = [
+    "enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "derive_enabled",
+    "timezone_mode", "timezone", "diary_time", "sleep_time", "sleep_timezone",
+    "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+  ];
+  for (const id of configFieldIds) ids.add(id);
+  const elements = new Map([...ids].map((id) => [id, new Element()]));
+  const document = {
+    hidden: false,
+    getElementById: (id) => elements.get(id) || new Element(),
+    createElement: () => new Element(),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const requests = [];
+  const status = {
+    role_id: "role-legacy-tz",
+    host_state: "running",
+    config: {
+      enabled: true, diary_enabled: true, sleep_enabled: true, reading_enabled: false,
+      derive_enabled: false, timezone_mode: "follow_user", timezone: "Asia/Shanghai",
+      diary_time: "22:00", sleep_time: "23:30", sleep_timezone: "Europe/Berlin",
+      sleep_variation_minutes: 0, sleep_window_minutes: 60, sleep_minutes: 480,
+    },
+    journals: [], activities: [], receipts: [], running: [],
+    next_diary_at: null, next_sleep_at: null, next_date: null, next_activity: null,
+    view_token: "view-legacy", edit_token: "edit-legacy",
+    sleep_schedule: {
+      timezone_mode: "role_city",
+      effective_role_timezone: "Europe/Berlin",
+      user_timezone: "Asia/Shanghai",
+      is_cross_timezone: true,
+      next_sleep_at: null,
+    },
+  };
+  const bridge = {
+    ready: async () => bridge,
+    getContext: () => ({display: {role_name: "测试角色"}}),
+    apiGet: async () => status,
+    apiPost: async (endpoint, body) => {
+      requests.push({endpoint, body});
+      return {status: "ok", data: {state: "completed"}};
+    },
+  };
+  const webCrypto = {
+    getRandomValues(bytes) {
+      bytes.fill(7);
+      return bytes;
+    },
+  };
+  const sandbox = {
+    window: {crypto: webCrypto, AstrBotPluginPage: bridge},
+    document,
+    Option: class extends Element {
+      constructor(label, value) { super(); this.textContent = label; this.value = value; }
+    },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(source, sandbox, {filename: sourcePath});
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+
+  // 1. Legacy cross-timezone users must see their active effective mode ("role_city"), not default "follow_user".
+  assert.equal(elements.get("timezone_mode").value, "role_city");
+
+  // 2. Saving an unrelated setting must NOT emit timezone_mode in changes.
+  elements.get("diary_time").value = "23:15";
+  elements.get("config-form").submit();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].endpoint, "life/command");
+  assert.equal(requests[0].body.action, "configure");
+  assert.equal(requests[0].body.changes.diary_time, "23:15");
+  assert.equal("timezone_mode" in requests[0].body.changes, false,
+    "unchanged timezone_mode must be omitted so legacy auto-inferred role_city is not overwritten");
+
+  // 3. Explicitly changing timezone_mode MUST persist the new selection.
+  elements.get("timezone_mode").value = "follow_user";
+  elements.get("config-form").submit();
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.changes.timezone_mode, "follow_user");
+});

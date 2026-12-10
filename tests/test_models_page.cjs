@@ -3382,7 +3382,8 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     node.click('[data-global-default-save]');
     const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
     assert.ok(post, 'should POST to model/defaults');
-    assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary'});
+    assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary',
+      conversation_temperature: '', background_temperature_locked: false});
     assert.equal(h.page.isBusy(), true);
     post.resolve({
       saved: true,
@@ -3417,6 +3418,126 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     assert.match(node.innerHTML, /重启插件后新全局默认将完全生效/);
     const reflectRow = node.innerHTML.split('data-task-row="memory.reflect"')[1].split('</li>')[0];
     assert.match(reflectRow, /secondary/, 'inherited task row should immediately show updated global fallback');
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('the temperature card is its own panel, defaults off, and only saves what the user turned on', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary',
+    fallback_provider_id: '',
+    effective_provider_id: 'primary',
+    effective_fallback_provider_id: '',
+    conversation_temperature: null,
+    background_temperature_locked: false,
+    editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    // 独立成框：温度卡片有自己的标题、自己的保存按钮，并带"不知道就别动"的声明。
+    assert.match(node.innerHTML, /model-temp-card/);
+    assert.match(node.innerHTML, /<h3>温度<\/h3>/);
+    assert.match(node.innerHTML, /data-temp-save/);
+    assert.match(node.innerHTML, /不确定这是什么，就保持现在的默认，不要动/);
+    // 默认关：两个开关都不打勾，保存按钮不可点。
+    assert.doesNotMatch(node.innerHTML, /data-global-default-field="background_temperature_locked"[^>]*checked/);
+    assert.match(node.innerHTML, /data-temp-save[^>]*disabled/);
+    assert.equal(h.page.isDirty(), false);
+    // 打开后台锁 0 才算改动，且不会把"全局默认"那张卡也点亮。
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_temperature_locked', checked: true});
+    assert.equal(h.page.isDirty(), true);
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 后台任务温度锁 0']);
+    node.click('[data-temp-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.ok(post, '温度卡自己的保存按钮应 POST 到 model/defaults');
+    assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: '',
+      conversation_temperature: '', background_temperature_locked: true});
+    post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_temperature_locked: true}});
+    await flush();
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(status());
+    await flush();
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('the conversation temperature switch keeps the typed value and clears it when switched off', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary', fallback_provider_id: '', effective_provider_id: 'primary',
+    effective_fallback_provider_id: '', conversation_temperature: null,
+    background_temperature_locked: false, editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    // 打开开关先落一个可编辑的默认值，输入框才是可用的。
+    assert.match(node.innerHTML, /data-global-default-field="conversation_temperature"[^>]*disabled/);
+    node.click('[data-conversation-temperature-switch]', {checked: true});
+    assert.doesNotMatch(node.innerHTML, /data-global-default-field="conversation_temperature"[^>]*disabled/);
+    assert.match(node.innerHTML, /value="0\.75"/);
+    node.change('[data-global-default-field]', {globalDefaultField: 'conversation_temperature', value: '0.9'});
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 对话温度']);
+    node.click('[data-temp-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.equal(post.values.conversation_temperature, 0.9);
+    post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, conversation_temperature: 0.9}});
+    await flush();
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(status());
+    await flush();
+    // 再关掉开关：这是一次"要清掉已保存的值"的改动，必须仍然算未保存。
+    node.click('[data-conversation-temperature-switch]', {checked: false});
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 对话温度']);
+    assert.equal(h.page.isDirty(), true);
+    node.click('[data-temp-save]');
+    const cleared = h.requests.filter(r => r.method === 'POST' && r.route === 'model/defaults').at(-1);
+    assert.equal(cleared.values.conversation_temperature, '', '关掉开关后要发空值，表示沿用 Provider 默认');
+    cleared.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, conversation_temperature: null}});
+    await flush();
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(status());
+    await flush();
+    assert.equal(h.page.isDirty(), false);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('the conversation temperature slider writes the same value as the number box', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary', fallback_provider_id: '', effective_provider_id: 'primary',
+    effective_fallback_provider_id: '', conversation_temperature: 0.7,
+    background_temperature_locked: false, editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    // 滑动条与数字框并存，且都反映已保存的值。
+    assert.match(node.innerHTML, /data-temp-range/);
+    assert.match(node.innerHTML, /class="model-laya-range-wrap"/);
+    assert.match(node.innerHTML, /data-global-default-field="conversation_temperature"[^>]*value="0\.7"/);
+    assert.match(node.innerHTML, /0\.6–0\.9 推荐/);
+    // 拖滑动条只改草稿（不整页重绘），保存时用滑块的值。
+    node.input('[data-temp-range]', {value: '1.2'});
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 对话温度']);
+    node.click('[data-temp-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.equal(post.values.conversation_temperature, 1.2);
+    post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, conversation_temperature: 1.2}});
+    await flush();
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(status());
+    await flush();
+    assert.equal(h.page.isDirty(), false);
   } finally {
     h.page.unmount();
   }

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-import re
 
+from companion_v2.role_work.soul_compiled_card import SoulCompiledCard, coerce_soul_compiled_card
 from .rhythm import sample
 
 
@@ -28,22 +28,7 @@ UNANSWERED_AFTERGLOW_INSTRUCTION = (
     "不要指责、不要盘问、不要连续追问。"
 )
 
-_CLINGY_RE = re.compile(
-    r"黏人|粘人|撒娇|爱粘|爱黏|黏着|粘着|依赖|想你|患得患失|容易委屈|离不开|求抱抱|贴贴|腻歪",
-    re.IGNORECASE,
-)
-_TSUNDERE_RE = re.compile(
-    r"傲娇|口是心非|别扭|娇嗔|吃醋|小脾气|嘴硬心软|哼|才不是",
-    re.IGNORECASE,
-)
-_PLAYFUL_RE = re.compile(
-    r"调皮|活泼|爱闹|顽皮|元气|古灵精怪|爱开玩笑|俏皮|话痨|戏精|逗趣",
-    re.IGNORECASE,
-)
-_RESERVED_RE = re.compile(
-    r"高冷|冷淡|寡言|克制|内敛|沉稳|冷静|不多话|疏离|清冷|沉默寡言|少言|理性冷静|淡漠",
-    re.IGNORECASE,
-)
+_TRAIT_ACTIVE_THRESHOLD = 0.55
 
 
 @dataclass(frozen=True)
@@ -60,15 +45,33 @@ class PersonaProactiveProfile:
     afterglow_pre_poke_chance: float = 0.0
 
 
-def analyze_persona_proactive_profile(role_instruction: str | None) -> PersonaProactiveProfile:
-    """Derive a lightweight persona profile from static role text (zero runtime LLM cost)."""
-    text = str(role_instruction or "")
-    clingy = bool(_CLINGY_RE.search(text))
-    tsundere = bool(_TSUNDERE_RE.search(text))
-    playful = bool(_PLAYFUL_RE.search(text))
-    reserved = bool(_RESERVED_RE.search(text))
-    expressive = clingy or tsundere or playful
-    if reserved and not expressive:
+def analyze_persona_proactive_profile(
+    role_instruction: str | None = None,
+    *,
+    soul_card: SoulCompiledCard | Mapping | None = None,
+) -> PersonaProactiveProfile:
+    """Derive a persona cadence profile from a compiled ``SoulCompiledCard``.
+
+    Eliminates naive regex matching against raw persona text (which misclassified
+    negated personas like "绝不傲娇，从不撒娇" as 72% clingy expressive). When no
+    compiled card is provided, returns a safe neutral ``warm`` profile.
+    """
+    _ = role_instruction  # Kept for signature compatibility; compilation owns persona analysis.
+    card = coerce_soul_compiled_card(soul_card) if soul_card is not None else None
+    if card is None:
+        return PersonaProactiveProfile(
+            style="warm",
+            allows_unanswered_afterglow=True,
+            prefers_pre_poke=False,
+            afterglow_pre_poke_chance=0.0,
+        )
+    clingy = card.clingy_score >= _TRAIT_ACTIVE_THRESHOLD
+    tsundere = card.tsundere_score >= _TRAIT_ACTIVE_THRESHOLD
+    playful = card.playful_score >= _TRAIT_ACTIVE_THRESHOLD
+    reserved = card.proactive_style == "reserved" or (
+        card.reserved_score >= _TRAIT_ACTIVE_THRESHOLD and not (clingy or tsundere or playful)
+    )
+    if card.proactive_style == "reserved" or (reserved and not (clingy or tsundere or playful)):
         return PersonaProactiveProfile(
             style="reserved",
             reserved=True,
@@ -76,6 +79,7 @@ def analyze_persona_proactive_profile(role_instruction: str | None) -> PersonaPr
             prefers_pre_poke=False,
             afterglow_pre_poke_chance=0.0,
         )
+    expressive = card.proactive_style == "expressive" or clingy or tsundere or playful
     if expressive:
         chance = 0.45 + (0.15 if clingy else 0.0) + (0.10 if playful or tsundere else 0.0)
         return PersonaProactiveProfile(

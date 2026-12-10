@@ -8,15 +8,21 @@ not a plugin discovery or compatibility bridge.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 
 
 SCHEMA = "companion.live-state.v1"
+DEFAULT_SAVE_DEBOUNCE_SECONDS = 5.0
+DEFAULT_VIEWER_TTL_DAYS = 30
+_VIEWER_PRUNE_INTERVAL_SECONDS = 3600.0
 
 
 def _empty_state() -> dict[str, Any]:
@@ -52,6 +58,12 @@ class LiveStateStore:
         self.data = self._load()
         self._profile_refresh_at = 0.0
         self._profile_route = None
+        self._save_lock = threading.Lock()
+        self._last_saved_monotonic = 0.0
+        self._last_viewer_prune_monotonic = 0.0
+        self._dirty = False
+        self._debounce_task: asyncio.Task | None = None
+        self._debounce_seconds = DEFAULT_SAVE_DEBOUNCE_SECONDS
         # Existing activity code uses the owner object as a narrow data service.
         # Keeping this facade local makes it impossible to accidentally discover
         # another AstrBot plugin at runtime.
@@ -89,13 +101,107 @@ class LiveStateStore:
         state["schema"] = SCHEMA
         return state
 
-    def save(self) -> None:
+    def prune_stale_viewers(self, *, ttl_days: int = DEFAULT_VIEWER_TTL_DAYS, now_ts: float | None = None) -> int:
+        """Evict viewer observation/activity records inactive for more than *ttl_days*."""
+        cutoff = (float(now_ts) if now_ts is not None else time.time()) - (max(1, int(ttl_days)) * 86400.0)
+        nested = self.data.get("live_stream_companion")
+        if not isinstance(nested, dict):
+            return 0
+        removed = 0
+        for bucket_name in ("viewer_observations", "viewer_activity"):
+            bucket = nested.get(bucket_name)
+            if not isinstance(bucket, dict) or not bucket:
+                continue
+            stale_keys = []
+            for key, entry in bucket.items():
+                if not isinstance(entry, dict):
+                    continue
+                ts = None
+                for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
+                    raw = entry.get(field)
+                    if type(raw) in (int, float) and raw > 0:
+                        ts = float(raw)
+                        break
+                if ts is not None and ts < cutoff:
+                    stale_keys.append(key)
+            for key in stale_keys:
+                bucket.pop(key, None)
+                removed += 1
+        return removed
+
+    def _serialize_compact(self) -> str:
         self.data["worldbook_member_profiles"] = self.data.get("profiles", {})
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8", newline="\n")
-        os.replace(temporary, self.path)
+        return json.dumps(self.data, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    def _write_serialized(self, payload: str) -> None:
+        with self._save_lock:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(payload, encoding="utf-8", newline="\n")
+            os.replace(temporary, self.path)
+            self._last_saved_monotonic = time.monotonic()
+            self._dirty = False
+
+    def save(self, *, force: bool = False) -> None:
+        """Persist compact JSON atomically; coalesces rapid bursts via async debounce when a loop runs."""
+        now_mono = time.monotonic()
+        if now_mono - self._last_viewer_prune_monotonic >= _VIEWER_PRUNE_INTERVAL_SECONDS:
+            self.prune_stale_viewers()
+            self._last_viewer_prune_monotonic = now_mono
+        self._dirty = True
+        if not force and self._last_saved_monotonic > 0.0 and (now_mono - self._last_saved_monotonic) < self._debounce_seconds:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and not loop.is_closed():
+                self.schedule_async_save()
+                return
+        self._write_serialized(self._serialize_compact())
+
+    def schedule_async_save(self, *, delay_seconds: float | None = None) -> asyncio.Task | None:
+        """Schedule a coalesced off-loop write (default >= 5s debounce)."""
+        self._dirty = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if loop.is_closed():
+            return None
+        if self._debounce_task is not None and not self._debounce_task.done():
+            return self._debounce_task
+        wait_s = max(0.05, float(self._debounce_seconds if delay_seconds is None else delay_seconds))
+
+        async def _debounced() -> None:
+            try:
+                await asyncio.sleep(wait_s)
+                if self._dirty:
+                    await self.flush_async()
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._debounce_task is asyncio.current_task():
+                    self._debounce_task = None
+
+        self._debounce_task = loop.create_task(_debounced(), name="companion:live-state-debounced-save")
+        return self._debounce_task
+
+    async def flush_async(self) -> None:
+        """Immediately flush any dirty live state off the event loop via ``asyncio.to_thread``."""
+        task = self._debounce_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._debounce_task = None
+        if not self._dirty and self.path.exists():
+            return
+        self.prune_stale_viewers()
+        self._last_viewer_prune_monotonic = time.monotonic()
+        payload = self._serialize_compact()
+        await asyncio.to_thread(self._write_serialized, payload)
 
     def _default_nickname(self) -> str:
         settings = getattr(self.controller, "settings", None)

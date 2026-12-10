@@ -277,23 +277,15 @@ def core_image_tools(session, offered):
             offered = tuple(session.catalog())
             present = [item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS]
     if not present:
-        filtered = []
-        diagnostics = getattr(getattr(session.application, "tools", None), "catalog_for_with_diagnostics", None)
-        if callable(diagnostics):
-            try:
-                _available, filtered = diagnostics(session.context)
-                filtered = [item for item in filtered if item.get("action") in IMAGE_ACTIONS]
-            except Exception:
-                filtered = []
         denial = None
         try:
             values = effective_settings(session.application.runtime, session.context)
             denial = image_request_denial(session.application.runtime, session.context, values)
         except Exception:
             denial = None
-        logger.info("[CompanionV2][image] stage=catalog offered=%s image_actions=0 filtered=%s denial=%s scope=%s",
-                    len(offered), filtered[:4], denial[0] if denial else "",
-                    getattr(getattr(session.context, "scope", None), "kind", None))
+        logger.debug("[CompanionV2][image] stage=catalog offered=%s image_actions=0 denial=%s scope=%s",
+                     len(offered), denial[0] if denial else "",
+                     getattr(getattr(session.context, "scope", None), "kind", None))
         return offered, None
     try:
         values = effective_settings(session.application.runtime, session.context)
@@ -532,6 +524,13 @@ async def prepare_image_scene_context(session):
         except Exception:
             pass
     try:
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+        timezone_name = effective_conversation_timezone(
+            getattr(app, "runtime", None), timezone_name, context=session.context)
+    except Exception:
+        pass
+    try:
         local = at.astimezone(ZoneInfo(timezone_name))
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         timezone_name = "Asia/Shanghai"
@@ -568,9 +567,43 @@ async def prepare_image_scene_context(session):
         except Exception as error:
             logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
     guidance = " ".join(parts)
+    visual_hint = scene_visual_hint(clock, valid_weather)
+    from companion_v2.foundation.refs import ScopeKind
+    from .extension_bus import extension_bus_for
+    ext_bus = (
+        extension_bus_for(state.get("astrbot_context"))
+        or extension_bus_for(getattr(session, "native_context", None))
+        or extension_bus_for(app)
+    )
+    if ext_bus is not None and ext_bus.context_providers.has_providers():
+        try:
+            ctx = getattr(session, "context", None)
+            scope_kind = getattr(getattr(ctx, "scope", None), "kind", None)
+            ext_scope = "group" if scope_kind is ScopeKind.GROUP else "private"
+            ext_role_id = str(
+                getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", "") or ""
+            ).strip()
+            ext_brief = await ext_bus.context_providers.collect_visual_brief(
+                {
+                    "context": ctx,
+                    "scope": ext_scope,
+                    "scope_kind": ext_scope,
+                    "role_id": ext_role_id,
+                },
+                scope=ext_scope,
+                max_chars=160,
+            )
+            if ext_brief:
+                state["_image_scene_extension_visual_brief"] = ext_brief
+                guidance = f"{guidance} 当前场景氛围参考：{ext_brief}".strip()
+                visual_hint = f"{visual_hint}, {ext_brief}" if visual_hint else ext_brief
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2][image] extension visual brief skipped error_type=%s", type(error).__name__)
     state["_image_scene_clock"] = clock
     state["_image_scene_context"] = guidance
-    state["_image_scene_visual_hint"] = scene_visual_hint(clock, valid_weather)
+    state["_image_scene_visual_hint"] = visual_hint
     state["_image_scene_turn_note_delivered"] = False
     return guidance
 
@@ -637,6 +670,9 @@ def append_image_scene_context(session, action, arguments):
         )
         if scene_cue:
             cues.append(scene_cue)
+    ext_brief = state.get("_image_scene_extension_visual_brief")
+    if isinstance(ext_brief, str) and ext_brief.strip():
+        cues.append(ext_brief.strip()[:160])
     hint = ", ".join(cues)
     if not hint:
         return
@@ -818,7 +854,14 @@ def _attachment_guidance(session):
     """Name this turn's direct attachments so the model cannot silently drop them."""
     from companion_v2.adapters.astrbot.native import NativeImageLocator
     locators = getattr(session, "image_locators", ()) or ()
-    count = sum(1 for item in locators if isinstance(item, NativeImageLocator) or hasattr(item, "images"))
+    count = 0
+    for item in locators:
+        if isinstance(item, NativeImageLocator):
+            count += 1
+        elif hasattr(item, "images"):
+            quoted_images = getattr(item, "images", ()) or ()
+            if quoted_images:
+                count += len(quoted_images)
     if count == 0:
         return ""
     indices = "0" if count == 1 else f"0 到 {count - 1}"
@@ -883,7 +926,43 @@ def face_mismatch_turn_hint(user_text: str, *, has_identity_ref: bool = True) ->
     return signal["hint"]
 
 
-def inject_core_image_prompt(session, request, offered, values):
+_IMAGE_REFERENCE_UNSET = object()
+
+
+def prefetch_core_image_reference_material(session, offered, values):
+    """Load prompt reference/wardrobe material off the event loop for inject_core_image_prompt."""
+    actions = tuple(item.spec.action for item in offered if item.spec.action in IMAGE_ACTIONS)
+    if not actions or values is None:
+        return None
+    has_edit = "image.edit" in actions
+    has_generate = "image.generate" in actions
+    if not (has_edit or has_generate):
+        return None
+    owner = getattr(session.application.messages, "reference_materials", None)
+    if owner is None:
+        return None
+    try:
+        material = owner.prompt_material(session.context, local_date=_reference_date(session))
+        if has_edit:
+            if isinstance(material, dict) and (
+                material.get("references") or material.get("wardrobe") or material.get("daily_outfit")
+            ):
+                return material
+            return None
+        return text_wardrobe_material(material)
+    except Exception as error:
+        code = getattr(error, "code", "unknown")
+        if isinstance(error, TaskError) and code in _EXPECTED_REFERENCE_DISABLED_CODES:
+            logger.debug("[CompanionV2] 核心生图参考资料按配置关闭 error_type=%s code=%s",
+                         type(error).__name__, code)
+        else:
+            logger.warning("[CompanionV2] 核心生图参考资料暂不可用 error_type=%s code=%s",
+                           type(error).__name__, code)
+        return None
+
+
+def inject_core_image_prompt(session, request, offered, values, *,
+                             precomputed_reference_material=_IMAGE_REFERENCE_UNSET):
     """Keep configuration in system and per-turn hints in the turn suffix."""
     session.state.pop("_image_reference_material", None)
     session.state.pop("_image_face_mismatch", None)
@@ -994,25 +1073,11 @@ def inject_core_image_prompt(session, request, offered, values):
             + TEXT_WARDROBE_INSTRUCTION
         )
     if has_edit or has_generate:
-        owner = getattr(session.application.messages, "reference_materials", None)
-        if owner is not None:
-            try:
-                material = owner.prompt_material(session.context, local_date=_reference_date(session))
-                if has_edit:
-                    if isinstance(material, dict) and (
-                        material.get("references") or material.get("wardrobe") or material.get("daily_outfit")
-                    ):
-                        session.state["_image_reference_material"] = material
-                else:
-                    text_only = text_wardrobe_material(material)
-                    if text_only is not None:
-                        session.state["_image_reference_material"] = text_only
-            except Exception as error:
-                code = getattr(error, "code", "unknown")
-                if isinstance(error, TaskError) and code in _EXPECTED_REFERENCE_DISABLED_CODES:
-                    logger.debug("[CompanionV2] 核心生图参考资料按配置关闭 error_type=%s code=%s",
-                                 type(error).__name__, code)
-                else:
-                    logger.warning("[CompanionV2] 核心生图参考资料暂不可用 error_type=%s code=%s",
-                                   type(error).__name__, code)
+        if precomputed_reference_material is not _IMAGE_REFERENCE_UNSET:
+            if precomputed_reference_material is not None:
+                session.state["_image_reference_material"] = precomputed_reference_material
+        else:
+            material = prefetch_core_image_reference_material(session, offered, values)
+            if material is not None:
+                session.state["_image_reference_material"] = material
     set_system_instruction(request, "image_output", instruction)

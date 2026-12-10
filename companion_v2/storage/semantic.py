@@ -272,6 +272,7 @@ class SemanticStore:
                 for column, kind in (("received_at", "REAL"), ("signal", "TEXT")):
                     if column not in columns:
                         db.execute(f"ALTER TABLE reaction_inputs ADD COLUMN {column} {kind}")
+            db.execute("CREATE INDEX IF NOT EXISTS items_owner_kind_enabled_idx ON items(owner,kind,enabled,id,revision)")
             db.execute("CREATE INDEX IF NOT EXISTS reaction_inputs_feedback ON reaction_inputs(owner,actor,received_at)")
             db.execute("""CREATE TABLE IF NOT EXISTS reaction_turns (
                 batch TEXT PRIMARY KEY, owner TEXT NOT NULL, actor TEXT NOT NULL,

@@ -1,9 +1,12 @@
 """Delegate native media sends through a context local to one admitted event."""
 
+from collections.abc import Mapping
 from copy import copy, deepcopy
+import json
+import threading
 
 from astrbot.core.agent.tool import ToolSet
-from astrbot.core.message.components import Image
+from astrbot.core.message.components import At, AtAll, Image, Plain
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_session import MessageSession
 try:
@@ -25,9 +28,12 @@ from .core_reply_media_delivery import native_reply_messages, native_wire_messag
 
 
 class _CurrentReplyContext:
-    def __init__(self, original, tool, arguments):
+    def __init__(self, original, tool, arguments, *, finish_turn=None):
         self._original, self._tool, self._arguments = original, tool, arguments
+        self._explicit_finish_turn = finish_turn if isinstance(finish_turn, bool) else None
+        self.delivered_plain = False
         self.error = None
+        self.delivery_summary = None
 
     def __getattr__(self, name):
         return getattr(self._original, name)
@@ -48,11 +54,19 @@ class _CurrentReplyContext:
             raise TaskError("core_reply_tool_target_changed", "native reply tools can send only to their admitted session")
         chain = getattr(message_chain, "chain", ())
         image_parts = [part for part in chain if isinstance(part, Image)]
-        image_only = bool(image_parts)
-        if image_only:
+        mention_parts = [part for part in chain if isinstance(part, (At, AtAll))]
+        has_plain_input = any(isinstance(part, Plain) and (part.text or "").strip() for part in chain)
+        has_voice_policy = bool((state.get("prepared") or {}).get("voice_reply_policy"))
+        # Only defer caption text to the final reply when voice_reply_policy needs the
+        # final reply to carry TTS + caption AND no @ mention would be dropped.
+        # Mixed [image, plain] without voice deferral or with @ mentions keeps all parts.
+        image_deferred_text = bool(image_parts) and has_voice_policy and not mention_parts and has_plain_input
+        image_only = bool(image_parts) and (image_deferred_text or (not has_plain_input and not mention_parts))
+        raw_deferred_text = message_chain.get_plain_text().strip() if image_deferred_text else ""
+        if image_deferred_text:
             derive = getattr(message_chain, "derive", None)
             message_chain = derive(image_parts) if callable(derive) else MessageChain(chain=image_parts)
-        else:
+        elif not image_only:
             from .core_reply_reaction_delivery import capture_core_reaction_intent
             capture_core_reaction_intent(tool._event, message_chain)
             from .core_reply_voice_authoring import author_core_voice_message
@@ -157,9 +171,62 @@ class _CurrentReplyContext:
             except Exception:
                 pass
         attempts[key] = "returned"
+        self.delivered_plain = bool(returned and not image_only and message_chain.get_plain_text().strip())
+        if self._explicit_finish_turn is not None:
+            state["_last_native_send_finish_turn"] = self._explicit_finish_turn
         # AstrBot also registers the raw tool text after this call. Keep the
         # presented body so a matching final result remains deduplicated.
-        _remember_sent_text(tool._event, message_chain)
+        if returned > 0:
+            _remember_sent_text(tool._event, message_chain)
+            final_chain = getattr(message_chain, "chain", ()) or ()
+            delivered_text = message_chain.get_plain_text().strip()
+            mention_targets = tuple(
+                str(getattr(p, "qq", "") or getattr(p, "account", "") or "").strip()
+                for p in final_chain
+                if isinstance(p, At) and str(getattr(p, "qq", "") or getattr(p, "account", "") or "").strip()
+            )
+            has_mention = bool(mention_targets) or any(isinstance(p, AtAll) for p in final_chain)
+            has_media = any(
+                getattr(getattr(p, "type", None), "name", None) in {"Image", "Record", "Video", "File"}
+                for p in final_chain
+            )
+            has_text = bool(delivered_text)
+            channel = str((state.get("prepared") or {}).get("channel") or "")
+            if self._explicit_finish_turn is not None:
+                effective_finish_turn = self._explicit_finish_turn
+            elif not has_text and not has_mention:
+                effective_finish_turn = False
+            elif has_mention or channel == "group":
+                effective_finish_turn = True
+            else:
+                effective_finish_turn = False
+            modality = "media_only" if (has_media and not has_text and not has_mention) else "message"
+            from .core_reply_idempotency import record_turn_delivery
+            record_turn_delivery(
+                tool._event,
+                tool=tool.name,
+                target_session=str(session),
+                current_session=tool._origin,
+                modality=modality,
+                has_text=has_text,
+                has_mention=has_mention,
+                mention_targets=mention_targets,
+                has_media=has_media,
+                text=delivered_text,
+                finish_turn=effective_finish_turn,
+                confirmed=True,
+            )
+            self.delivery_summary = {
+                "returned": returned,
+                "has_text": has_text,
+                "has_mention": has_mention,
+                "mention_targets": mention_targets,
+                "has_media": has_media,
+                "text": delivered_text,
+                "image_deferred_text": image_deferred_text,
+                "raw_deferred_text": raw_deferred_text,
+                "effective_finish_turn": effective_finish_turn,
+            }
         try:
             from .core_reply_reactions import observe_core_media_send_returned
             observe_core_media_send_returned(tool._event, message_chain, submit=tool._submit)
@@ -191,17 +258,41 @@ class CurrentReplySendTool(SendMessageToUserTool):
     """Preserve AstrBot component building, media resolution and deduplication."""
 
     def __init__(self, original, event, state, submit):
+        params = deepcopy(original.parameters)
+        props = params.get("properties") if isinstance(params, dict) else None
+        host_supports_end_turn = isinstance(props, dict) and "end_turn" in props
         description = original.description
         if state["prepared"].get("channel") == "group":
             description += ("\n日常聊天与纯文字解释直接写在最终回复。"
-                            "需要投递媒体或单独发送进度时，可使用此工具。")
+                            "需要投递媒体、真实 @ 艾特某位成员或单独发送进度时，可使用此工具。")
         description += ("\n最终回复不要复述已送达的正文或语音，只补充对方还没收到的新内容。"
                         "已经答完整时可以直接结束，避免换几个字再说一遍。")
+        if host_supports_end_turn:
+            description += ("若向当前会话发送后本轮已答完整，可传入 end_turn=true 直接结束"
+                            "（或仅输出 <pc_turn_done/> 静默结束）；"
+                            "若还需在最终回复补充独立新内容请传 end_turn=false。")
+        else:
+            description += ("无须补充新内容时仅输出 <pc_turn_done/> 静默结束；"
+                            "若还需在最终回复补充独立新内容，请显式传入 finish_turn=false。")
+            if isinstance(params, dict):
+                props = params.setdefault("properties", {})
+                if isinstance(props, dict) and "finish_turn" not in props:
+                    props["finish_turn"] = {
+                        "type": "boolean",
+                        "description": (
+                            "Optional. When sending text or mention_user to the current session, "
+                            "defaults to true (this turn is complete; emit <pc_turn_done/> afterwards). "
+                            "Set to false only when sending pure media or an interim notice and you still need "
+                            "to send distinct follow-up information in the final reply."
+                        ),
+                    }
         super().__init__(name=original.name, description=description,
-                         parameters=deepcopy(original.parameters), active=original.active,
+                         parameters=params, active=original.active,
                          handler_module_path=original.handler_module_path)
         self._original, self._event, self._state = original, event, state
         self._prepared, self._origin, self._submit = state["prepared"], event.unified_msg_origin, submit
+        self._host_supports_end_turn = host_supports_end_turn
+        self._turn_control_param = "end_turn" if host_supports_end_turn else "finish_turn"
 
     def assert_current(self):
         if (self._event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self._state
@@ -209,6 +300,45 @@ class CurrentReplySendTool(SendMessageToUserTool):
                 or self._event.unified_msg_origin != self._origin):
             raise TaskError("core_reply_tool_event_changed", "the admitted native reply event changed")
         assert_core_reply_connection(self._event)
+
+    @classmethod
+    def bind_cached(cls, original, event, state, submit) -> "CurrentReplySendTool":
+        """Clone a cached Pydantic-validated send tool prototype and bind only per-event state."""
+        channel = str(state["prepared"].get("channel") or "")
+        try:
+            params_key = json.dumps(original.parameters, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            params_key = id(original.parameters)
+        cache_key = (
+            cls,
+            original.name,
+            original.description,
+            params_key,
+            bool(original.active),
+            original.handler_module_path,
+            channel,
+        )
+        with _SEND_TOOL_PROTOTYPE_LOCK:
+            prototype = _SEND_TOOL_PROTOTYPES.get(cache_key)
+        if prototype is None:
+            # Construct via cls.__init__ once per signature so any subclass or upstream
+            # description/schema enrichments are captured into the cached prototype.
+            constructed = cls(original, event, state, submit)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = _clone_json_value(constructed.parameters)
+            cached_proto._original = cached_proto._event = cached_proto._state = None
+            cached_proto._prepared = cached_proto._origin = cached_proto._submit = None
+            with _SEND_TOOL_PROTOTYPE_LOCK:
+                if len(_SEND_TOOL_PROTOTYPES) >= _SEND_TOOL_PROTOTYPES_MAX:
+                    oldest = next(iter(_SEND_TOOL_PROTOTYPES))
+                    _SEND_TOOL_PROTOTYPES.pop(oldest, None)
+                _SEND_TOOL_PROTOTYPES[cache_key] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = _clone_json_value(prototype.parameters)
+        bound._original, bound._event, bound._state = original, event, state
+        bound._prepared, bound._origin, bound._submit = state["prepared"], event.unified_msg_origin, submit
+        return bound
 
     def observe(self, stage, result=None):
         self._state["_notify_delivery"](stage)
@@ -231,18 +361,108 @@ class CurrentReplySendTool(SendMessageToUserTool):
                 raise TaskError("core_reply_tool_target_changed", "native reply tools require the current session") from None
             if str(target) != self._origin:
                 raise TaskError("core_reply_tool_target_changed", "native reply tools require the current session")
+        raw_finish_turn = kwargs.pop("finish_turn", None)
+        raw_end_turn = kwargs.get("end_turn", None)
+        finish_turn = raw_finish_turn if isinstance(raw_finish_turn, bool) else None
+        end_turn = raw_end_turn if isinstance(raw_end_turn, bool) else None
+        effective_finish_turn = end_turn if end_turn is not None else finish_turn
+        if self._host_supports_end_turn:
+            if end_turn is None and finish_turn is not None:
+                kwargs["end_turn"] = finish_turn
+            elif "end_turn" in kwargs and end_turn is None:
+                kwargs.pop("end_turn", None)
+        else:
+            kwargs.pop("end_turn", None)
         # Copy only the two per-call context objects. Shared Context and tool
         # instances remain untouched, including during concurrent tool calls.
         local = copy(context)
         local.context = copy(context.context)
-        sender = _CurrentReplyContext(context.context.context, self, deepcopy(kwargs.get("messages")))
+        sender = _CurrentReplyContext(
+            context.context.context,
+            self,
+            deepcopy(kwargs.get("messages")),
+            finish_turn=effective_finish_turn,
+        )
         local.context.context = sender
         result = await self._original.call(local, **kwargs)
         # Newer SDK tools turn send exceptions into strings. Keep the original
         # authority/unknown-outcome error authoritative across SDK versions.
         if sender.error is not None:
             raise sender.error
+        summary = sender.delivery_summary
+        if isinstance(summary, dict) and isinstance(result, str) and not result.lower().startswith("error:"):
+            if summary.get("image_deferred_text"):
+                deferred = summary.get("raw_deferred_text") or ""
+                if deferred:
+                    key = "_send_message_to_user_current_session_plain_texts"
+                    texts = self._event.get_extra(key, [])
+                    if isinstance(texts, list) and deferred in texts:
+                        self._event.set_extra(key, [item for item in texts if item != deferred])
+                return (
+                    f"{result}\n[已送达当前会话 · 仅图片] 图片已发送，文案留待最终回复统一输出；"
+                    "请直接用自然语言输出配文，勿重复调用 send_message_to_user。"
+                )
+            if summary.get("effective_finish_turn"):
+                parts = []
+                if summary.get("mention_targets"):
+                    parts.append("@" + "/".join(summary["mention_targets"]))
+                elif summary.get("has_mention"):
+                    parts.append("@全体")
+                if summary.get("text"):
+                    preview = summary["text"][:40] + ("…" if len(summary["text"]) > 40 else "")
+                    parts.append(f"正文「{preview}」")
+                if summary.get("has_media"):
+                    parts.append("含媒体")
+                detail = "，".join(parts) or "正文"
+                return (
+                    f"{result}\n[已送达当前会话] 本轮消息已直接送达（{detail}），"
+                    "请勿再复述、改写或重复提醒；如无全新信息，请仅输出 <pc_turn_done/> 静默结束本轮。"
+                )
+            if summary.get("has_media") and not summary.get("has_text") and not summary.get("has_mention"):
+                return (
+                    f"{result}\n[已送达当前会话 · 仅媒体] 媒体已发送，可直接用自然语言配文回复，"
+                    "请勿重复调用 send_message_to_user。"
+                )
+            return (
+                f"{result}\n[已送达当前会话] 正文已送达；若本轮已答完整请仅输出 <pc_turn_done/> 静默结束，"
+                "切勿复述已发送的正文。"
+            )
         return result
+
+
+_SEND_TOOL_PROTOTYPE_LOCK = threading.Lock()
+_SEND_TOOL_PROTOTYPES: dict[tuple, CurrentReplySendTool] = {}
+_SEND_TOOL_PROTOTYPES_MAX = 64
+
+
+def clear_core_reply_send_tool_cache() -> None:
+    """Clear cached CurrentReplySendTool prototypes (primarily for test isolation)."""
+    with _SEND_TOOL_PROTOTYPE_LOCK:
+        _SEND_TOOL_PROTOTYPES.clear()
+
+
+def _clone_json_value(value):
+    """Fast deep copy for JSON-like tool schemas so callers cannot mutate cached prototypes."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    if value_type is list:
+        return [_clone_json_value(item) for item in value]
+    if value_type is tuple:
+        return tuple(_clone_json_value(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _clone_json_value(v) for k, v in value.items()}
+    return value
+
+
+def _build_fast_toolset(tools) -> ToolSet:
+    from astrbot.core.agent.tool import FunctionTool
+    items = list(tools)
+    if all(isinstance(tool, FunctionTool) for tool in items):
+        toolset = object.__new__(ToolSet)
+        object.__setattr__(toolset, "tools", items)
+        return toolset
+    return ToolSet(tools=items)
 
 
 def inject_core_reply_send_tool(event, req, *, submit=None):
@@ -253,9 +473,9 @@ def inject_core_reply_send_tool(event, req, *, submit=None):
     replacements = []
     for tool in tools:
         original = tool._original if isinstance(tool, CurrentReplySendTool) else tool
-        replacements.append(CurrentReplySendTool(original, event, state, submit)
+        replacements.append(CurrentReplySendTool.bind_cached(original, event, state, submit)
                             if isinstance(original, SendMessageToUserTool) and original.handler is None else tool)
     if any(new is not old for new, old in zip(replacements, tools)):
-        req.func_tool = ToolSet(tools=replacements)
+        req.func_tool = _build_fast_toolset(replacements)
         return True
     return False

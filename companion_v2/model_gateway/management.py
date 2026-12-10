@@ -719,6 +719,71 @@ class ModelManagement:
                 "proactive": {"calls": proactive["calls"] if proactive else 0,
                               "latest_at": proactive["latest_at"] if proactive else None}}
 
+    def _project_route_overview(self, operator, profile, layer=ConfigLayer.ROLE):
+        now = self.app.now()
+        current = require(self.app.configuration.read(
+            operator, target=_target(self.context, layer),
+            group_id=profile.group, observed_at=now,
+        ))
+        try:
+            provider_default = self.app.router.provider_default(self.context, profile, current)
+            current = self.app.router.apply_provider_default(profile, current, provider_default)
+        except TaskError:
+            provider_default = None
+        route_fields = {}
+        for name in ("provider", "fallback"):
+            eff = current.fields[profile.group + "." + name]
+            source = eff.source.layer.value if eff.source is not None else "default"
+            if not (name == "fallback" and profile.default_fallback):
+                if provider_default is not None and eff.value and source == "default":
+                    source = "host_conversation"
+            route_fields[name] = {"value": eff.value, "source": source}
+        return {
+            "kind": profile.kind,
+            "configuration_layer": layer.value,
+            "fields": route_fields,
+        }
+
+    @outcome
+    def overview_status(self, operator, *, layer="role", task_kinds=None):
+        """Fast overview projection returning only route fields without prompt sections."""
+        if layer not in (ConfigLayer.ROLE.value, ConfigLayer.WINDOW.value):
+            raise TaskError("model_configuration_invalid", "select role defaults or this conversation window")
+        selected_layer = ConfigLayer(layer)
+        allowed_kinds = set(task_kinds) if task_kinds is not None else None
+        config_store = getattr(self.app.configuration, "store", None)
+        use_store_snap = (
+            config_store is not None
+            and config_store is not self.app.runtime
+            and callable(getattr(config_store, "read_snapshot", None))
+        )
+        with self.app.runtime.read_snapshot():
+            if use_store_snap:
+                with config_store.read_snapshot():
+                    self._authorize(operator)
+                    profiles = [
+                        profile for profile in self.app.router.profiles.values()
+                        if allowed_kinds is None or profile.kind in allowed_kinds
+                    ]
+                    tasks = [self._project_route_overview(operator, profile, selected_layer) for profile in profiles]
+            else:
+                self._authorize(operator)
+                profiles = [
+                    profile for profile in self.app.router.profiles.values()
+                    if allowed_kinds is None or profile.kind in allowed_kinds
+                ]
+                tasks = [self._project_route_overview(operator, profile, selected_layer) for profile in profiles]
+            return {
+                "configuration_layer": selected_layer.value,
+                "tasks": tasks,
+                "providers": [
+                    {"id": provider.binding.provider, "capabilities": list(provider.capabilities),
+                     "model": provider.model}
+                    for provider in self.app.router.providers.values()
+                ],
+                "host_state": self.app.state,
+            }
+
     @outcome
     def status(self, operator, *, layer="role"):
         if layer not in (ConfigLayer.ROLE.value, ConfigLayer.WINDOW.value):

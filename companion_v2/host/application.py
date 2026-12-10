@@ -21,6 +21,7 @@ from companion_v2.agenda.background import AgendaBackground, AgendaDispatchPolic
 from companion_v2.agenda.service import AgendaService
 from companion_v2.agenda.calendar import CalendarService
 from companion_v2.agenda.planning import CalendarPlanning
+from companion_v2.role_work.soul_profile import PersonaSoulProfileStore
 from companion_v2.role_work.state.configuration import (
     StateConfigurationOwner, configuration_fields as state_configuration_fields, migrate_presence_to_role,
 )
@@ -393,6 +394,8 @@ class CompanionApplication:
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
         self.foreground_prefix_cache = ForegroundPrefixCache(runtime)
         self.proactive.foreground_prefix_cache = self.foreground_prefix_cache
+        self.soul_profiles = PersonaSoulProfileStore(runtime)
+        self.proactive.soul_profiles = self.soul_profiles
         self.memory_push = memory_push
         self.role_life = PersistentRoleLifeLedger(runtime, now=self.now)
         self.role_growth = PersistentRoleGrowthLedger(runtime, now=self.now)
@@ -1310,6 +1313,10 @@ class CompanionApplication:
             PERIODIC_HIGH_WATER_RATIO,
             PERIODIC_LOW_WATER_RATIO,
         )
+        from companion_v2.storage.history_archive import (
+            DEFAULT_HISTORY_ARCHIVE_DAYS,
+            archive_cold_history,
+        )
         from companion_v2.storage.telemetry_archive import (
             DEFAULT_TELEMETRY_TTL_DAYS,
             archive_cold_telemetry,
@@ -1321,6 +1328,11 @@ class CompanionApplication:
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
         task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
+        history_archive_stats = archive_cold_history(
+            self.runtime,
+            ttl_days=max(DEFAULT_HISTORY_ARCHIVE_DAYS, int(ttl_days)),
+            now=now_at,
+        )
         metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
         task_prune = self.tasks.prune_terminal_tasks(
             retention_days=task_retention_days,
@@ -1333,6 +1345,7 @@ class CompanionApplication:
             archive_stats.get("core_rows_archived", 0) > 0
             or archive_stats.get("live_core_rows_slimmed", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
+            or history_archive_stats.get("total_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
             or task_prune.tasks_deleted > 0
         )

@@ -5,6 +5,7 @@ source publication of its own. Every stored name stays a display reference;
 platform or administrator origin never upgrades into proven identity.
 """
 
+from companion_v2.foundation.display_names import sanitize_display_name
 from companion_v2.foundation.refs import ScopeKind
 
 
@@ -16,12 +17,8 @@ MAX_GROUP_CARDS = 32
 
 
 def clean_name(value):
-    """Bound a platform-provided display name to printable reference text."""
-    if not isinstance(value, str):
-        return None
-    cleaned = " ".join(value.split())
-    if len(cleaned) > MAX_NAME:
-        cleaned = cleaned[:MAX_NAME].strip()
+    """Bound a platform-provided display name to printable, grapheme-safe text."""
+    cleaned = sanitize_display_name(value, max_graphemes=MAX_NAME)
     return cleaned or None
 
 

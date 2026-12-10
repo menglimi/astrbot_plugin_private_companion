@@ -17,6 +17,7 @@ from companion_v2.conversation.text_processing import (
     InternalExpressionProtocolFilter,
     ReplyTextPolicy,
     has_tool_call_protocol,
+    has_turn_done_sentinel,
     strip_internal_expression_protocol,
 )
 from companion_v2.sources.privacy import redact_text
@@ -169,10 +170,10 @@ def has_reply_body(chain):
                else not isinstance(component, (At, AtAll, Reply)) for component in chain)
 
 
-def strip_internal_expression_message(message):
+def strip_internal_expression_message(message, *, preserve_reply_target=False):
     """Remove private reaction metadata even when normal presentation is skipped."""
     if isinstance(message, str):
-        cleaned = strip_internal_expression_protocol(message)
+        cleaned = strip_internal_expression_protocol(message, preserve_reply_target=preserve_reply_target)
         if cleaned == message:
             return message
         return cleaned if cleaned.strip() else None
@@ -191,7 +192,7 @@ def strip_internal_expression_message(message):
             text.append(chain[index].text)
             index += 1
         source = "".join(text)
-        cleaned = strip_internal_expression_protocol(source)
+        cleaned = strip_internal_expression_protocol(source, preserve_reply_target=preserve_reply_target)
         changed = changed or cleaned != source
         if cleaned.strip():
             if cleaned == source:
@@ -229,6 +230,14 @@ def present_core_reply_message(event, message, *, from_stream=False):
     raw_text = _plain_text(message)
     message = strip_internal_expression_message(message)
     if message is None:
+        # An explicit <pc_turn_done/> sentinel is a valid intentional silence
+        # after a current-session direct send (avoiding provider empty-output retries).
+        if has_turn_done_sentinel(raw_text):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict):
+                core["_turn_done_sentinel"] = True
+                core["silent_suppressed"] = True
+            return None
         # A reply that carried only protocol is an intentional silence, not a
         # failed delivery: record the removal and tell the operator why.
         if has_tool_call_protocol(raw_text):

@@ -1,5 +1,7 @@
 """Authenticated private-window review of retained proactive screen originals."""
 
+import asyncio
+
 from astrbot.api.web import request
 
 from companion_v2.execution.models import TaskError
@@ -35,13 +37,18 @@ class ScreenObservationWebAPI:
                 if controller._terminated:
                     raise TaskError("staging_host_terminated", "the V2 host has stopped")
                 session = controller.session or controller.last_session
-                if session is None or controller.runtime is None:
+                runtime = controller.runtime
+                if session is None or runtime is None:
                     raise TaskError("staging_not_initialized", "load the configured V2 profile")
                 at = controller.now()
-                operator = dashboard_operator(controller.runtime, username, at=at)
+
+            def _read_observation():
+                operator = dashboard_operator(runtime, username, at=at)
                 service = ScreenObservationReview(session.application, session.profile.target)
-                result = service.original(operator, at, capture_id) if original else service.latest(operator, at)
-                return outcome_response(Outcome.success(result))
+                return service.original(operator, at, capture_id) if original else service.latest(operator, at)
+
+            result = await asyncio.to_thread(_read_observation)
+            return outcome_response(Outcome.success(result))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, OSError):

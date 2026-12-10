@@ -2,7 +2,7 @@
  *
  * 覆盖：
  *   1. 日记书桌 / 睡眠与梦境（pages/日记与生活/）紧凑顶栏、4 列 KPI 状态条、info 提示条、
- *      分层睡眠生理指标与作息排程卡片，以及与 workspaces/life & workspace-bundles/life.js 同步；
+ *      分层睡眠生理指标与作息排程卡片，以及 workspace-bundles/life.js 同步；
  *   2. 六套主题（courtyard / dawn / dusk / night / walnut / contrast）完整声明且核心前背景
  *      全部达到 WCAG AA+ (>= 4.5:1) 对比度；
  *   3. 嵌入态焦点区分（日记书桌默认折叠睡眠概览呈现摘要胶囊，睡眠与梦境/独立页默认展开）、
@@ -293,12 +293,13 @@ test("日记与生活工作区：嵌入态紧凑 ~44px 顶栏、4 列 KPI、info
   const css = read("pages", "日记与生活", "style.css");
   const js = read("pages", "日记与生活", "app.js");
 
-  assert.equal(html.replace('<script src="/api/plugin/page/bridge-sdk.js" defer></script>', '<script src="../../embedded-bridge.js" defer></script>'),
-    read("pages", "陪伴小屋", "workspaces", "life", "index.html"), "workspaces/life/index.html 应与源码同步");
-  assert.equal(css, read("pages", "陪伴小屋", "workspaces", "life", "style.css"), "workspaces/life/style.css 应与源码同步");
-  assert.equal(js, read("pages", "陪伴小屋", "workspaces", "life", "app.js"), "workspaces/life/app.js 应与源码同步");
-
+  const mirror = path.join(ROOT, "pages", "陪伴小屋", "workspaces", "life");
+  assert.ok(!fs.existsSync(mirror), "life workspace mirrors should be removed");
   const bundle = read("pages", "陪伴小屋", "workspace-bundles", "life.js");
+  for (const source of [html, css, js]) {
+    assert.ok(bundle.includes(JSON.stringify(source.trim().slice(0, 120)).slice(1, -1)),
+      "life bundle should include its canonical workspace sources");
+  }
   assert.match(bundle, /life-toolbar/);
   assert.match(bundle, /sleep-overview/);
   assert.match(bundle, /scope-banner/);

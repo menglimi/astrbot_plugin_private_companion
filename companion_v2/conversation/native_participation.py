@@ -89,8 +89,11 @@ def compact_speaker_history(items):
     return entries
 
 
-def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None):
+def native_participation_turn(participation, context, native_input, settings, *, group_trigger=None,
+                              turn_intent_bundle=None):
     """Read effective references; the model remains responsible for participation."""
+    if turn_intent_bundle is None:
+        turn_intent_bundle = getattr(native_input, "turn_intent_bundle", None)
     values = group_participation_settings(participation.runtime, context)
     at = native_input.at
     visible, turns = participation.admission.native_participation_history(
@@ -116,7 +119,8 @@ def native_participation_turn(participation, context, native_input, settings, *,
                   "不代表多次叫你。先按完整意思判断要不要接话；接话时抓重点一次回应，"
                   "不要按换行逐条追答。")
     observation = observe(participation.records, owner=owner_key(context), settings=values,
-        items=(*recent_visible, current), at=at, current_speaker=context.actor.principal.native_account_id)
+        items=(*recent_visible, current), at=at, current_speaker=context.actor.principal.native_account_id,
+        turn_intent_bundle=turn_intent_bundle)
     hints += observation_instruction(values, observation["facts"], group_safety_settings(settings))
     policy = participation._interjection_policy(values, settings)
     record = _speech_record(turns, visible, at=at, policy=policy, timezone_name=participation.messages.timezone_name)
@@ -126,7 +130,7 @@ def native_participation_turn(participation, context, native_input, settings, *,
                     if group_trigger is not None else native_input.text)
     facts = interjection_state(policy, record, at=at,
         initiative=bool(native_input.text) and not (mentioned or addresses_role(address_text, policy.address_words)),
-        reasons=openings(native_input.text, mood_top=mood),
+        reasons=openings(native_input.text, mood_top=mood, turn_intent_bundle=turn_intent_bundle),
         interest_probability=group_wakeup_settings(settings)["group_wakeup_interest_probability"])
     hints += interjection_instruction(facts).replace("已确认", "宿主发送调用已返回的")
     if values["enable_group_repeat_follow"]:

@@ -8,8 +8,11 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply_closing import record_assistant_closing
 from astrbot_host.private_reply_decision import HEAD, PrivateReplyDecision
+from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
 from companion_v2.conversation.reply_settings import ReplyConfigurationOwner, configuration_fields, target_for
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from companion_v2.model_gateway.core_observations import observations_for_role
 from tests.multi_host_support import MultiFixture
 from tests.test_main_no_reply import ENTRY
@@ -26,16 +29,34 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         while self.observer._pending:
             await asyncio.gather(*tuple(self.observer._pending), return_exceptions=False)
 
-    async def role_replies(self, text, *, user_text="我先睡了", identifier="closing-first"):
+    async def role_replies(self, text, *, user_text="我先睡了", identifier="closing-first", closing_tag=False):
         event = self.event(identifier=identifier, text=user_text)
         prepared = (await self.controller.prepare_core_reply(event)).unwrap()
         await self.flush()
         await self.observer.output(prepared, text, state="send_returned")
         await self.flush()
+        if closing_tag:
+            record_assistant_closing(
+                self.app.runtime,
+                prepared["context"],
+                reply_text=text,
+                at=self.clock.now(),
+                explicit_closing=True,
+            )
         return prepared
 
-    async def intake(self, text, *, identifier="closing-current"):
+    async def intake(self, text, *, identifier="closing-current", closing_intent=None):
         event = self.event(identifier=identifier, text=text)
+        if closing_intent is not None:
+            event.set_extra(
+                TURN_INTENT_BUNDLE_EXTRA,
+                TurnIntentBundle(
+                    source="laya_bundle",
+                    scope_kind="private",
+                    evaluated_heads=("private_closing_intent",),
+                    private_closing_intent=closing_intent,
+                ),
+            )
         await self.plugin.receive_companion_message(event)
         await self.flush()
         return event
@@ -102,7 +123,7 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         request = await self.intake("明天几点出门？", identifier="explicit-request")
         self.assertTrue(request.is_at_or_wake_command)
         self.assertEqual(classify.await_count, 3)
-        report = self.event(identifier="ask-about-error", text="帮我看看这个报错")
+        report = self.event(identifier="ask-about-error", text="帮我看看这个报错？")
         plan = SimpleNamespace(context=prior["context"])
         assessment = await PrivateReplyDecision().assess(report, plan, self.app, event_ref="question")
         self.assertEqual((assessment.action, assessment.reason), ("reply", "explicit_or_non_text"))
@@ -135,10 +156,10 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         classify.assert_awaited_once()
 
     async def test_existing_closing_guard_runs_before_the_new_decision(self):
-        prior = await self.role_replies("晚安，睡个好觉呀")
+        prior = await self.role_replies("晚安，睡个好觉呀", closing_tag=True)
         self.configure_reply_decision(prior["context"], closing_enabled=True)
         classify = self.laya_reply_decision("silent")
-        event = await self.intake("嗯", identifier="closing-precedence")
+        event = await self.intake("嗯", identifier="closing-precedence", closing_intent="closing")
         self.assertFalse(getattr(event, "is_at_or_wake_command", False))
         self.assertTrue(self.prepared(event)["private_closing"]["suppress_reply"])
         classify.assert_not_called()
@@ -217,58 +238,57 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         classify.assert_awaited_once()
 
     async def test_second_goodnight_is_suppressed_before_the_model(self):
-        await self.role_replies("晚安，睡个好觉呀")
-        event = await self.intake("晚安")
+        await self.role_replies("晚安，睡个好觉呀", closing_tag=True)
+        event = await self.intake("晚安", closing_intent="closing")
         self.assertTrue(getattr(event, "call_llm", False))
         self.assertFalse(getattr(event, "is_at_or_wake_command", False))
         self.assertEqual(event.sent, [])
         self.assertEqual(self.native.provider.client.state.calls, [])
         prepared = self.prepared(event)
         self.assertTrue(prepared["private_closing"]["suppress_reply"])
-        self.assertEqual(prepared["private_closing"]["reason"], "role_already_closed")
+        self.assertEqual(prepared["private_closing"]["reason"], "laya_bundle_role_already_closed")
         self.assertEqual(prepared["private_closing"]["action"], "silent")
-        self.assert_ledger("private_closing_role_already_closed")
+        self.assert_ledger("private_closing_laya_bundle_role_already_closed")
         record = observations_for_role(self.app.runtime, prepared["context"])[0]
         self.assertEqual(record["generation_state"], "suppressed")
         self.assertEqual(record["requests"], [])
         self.assertEqual(record["delivery"]["attempts"], 0)
 
     async def test_new_content_after_role_closing_still_gets_the_model(self):
-        await self.role_replies("晚安，睡个好觉呀")
-        event = await self.intake("晚安，明天七点叫我")
+        await self.role_replies("晚安，睡个好觉呀", closing_tag=True)
+        event = await self.intake("晚安，明天七点叫我", closing_intent="continue")
         self.assertFalse(getattr(event, "call_llm", False))
         self.assertTrue(event.is_at_or_wake_command)
         prepared = self.prepared(event)
         self.assertFalse(prepared["private_closing"]["suppress_reply"])
-        self.assertEqual(prepared["private_closing"]["reason"], "not_a_closing")
+        self.assertEqual(prepared["private_closing"]["reason"], "laya_bundle_continue")
         self.assertIn("【对话收尾】", prepared["prompt_instruction"])
         self.assertEqual(event.sent, [])
 
     async def test_repeated_user_closing_is_silent_even_when_the_role_did_not_close(self):
         await self.role_replies("这么早？", user_text="晚安")
-        event = await self.intake("晚安")
-        self.assertTrue(getattr(event, "call_llm", False))
-        self.assertFalse(getattr(event, "is_at_or_wake_command", False))
-        prepared = self.prepared(event)
-        self.assertEqual(prepared["private_closing"]["reason"], "repeated_user_closing")
-        self.assert_ledger("private_closing_repeated_user_closing")
+        event = await self.intake("晚安", closing_intent="closing")
+        # Role asked a question ("这么早？") and did not close -> Fail-Open reply unless role closed!
+        self.assertFalse(getattr(event, "call_llm", False))
+        self.assertTrue(event.is_at_or_wake_command)
+        self.assertEqual(self.prepared(event)["private_closing"]["reason"], "role_did_not_close")
 
     async def test_first_goodnight_without_history_keeps_the_ordinary_reply(self):
-        event = await self.intake("晚安")
+        event = await self.intake("晚安", closing_intent="closing")
         self.assertFalse(getattr(event, "call_llm", False))
         self.assertTrue(event.is_at_or_wake_command)
         self.assertEqual(self.prepared(event)["private_closing"]["reason"], "no_role_reply")
 
     async def test_outside_the_window_the_ordinary_reply_resumes(self):
-        await self.role_replies("晚安，睡个好觉呀")
+        await self.role_replies("晚安，睡个好觉呀", closing_tag=True)
         self.clock.advance(timedelta(seconds=3601))
-        event = await self.intake("晚安")
+        event = await self.intake("晚安", closing_intent="closing")
         self.assertFalse(getattr(event, "call_llm", False))
         self.assertTrue(event.is_at_or_wake_command)
         self.assertEqual(self.prepared(event)["private_closing"]["reason"], "outside_window")
 
     async def test_disabled_guard_keeps_the_ordinary_reply(self):
-        prepared = await self.role_replies("晚安，睡个好觉呀")
+        prepared = await self.role_replies("晚安，睡个好觉呀", closing_tag=True)
         common = self.controller.settings.common
         fields = configuration_fields(common.segmentation, common.streaming, common.policy.part_gap_seconds)
         owner, target = ReplyConfigurationOwner(self.app.runtime), target_for(prepared["context"])
@@ -276,7 +296,7 @@ class PrivateClosingHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
                     changes={"conversation.presentation.private_closing_guard_enabled": False},
                     reset=(), expected_revision=owner.read(target, fields).revision,
                     observed_at=self.clock.now())
-        event = await self.intake("晚安")
+        event = await self.intake("晚安", closing_intent="closing")
         self.assertFalse(getattr(event, "call_llm", False))
         self.assertTrue(event.is_at_or_wake_command)
         self.assertEqual(self.prepared(event)["private_closing"]["reason"], "disabled")

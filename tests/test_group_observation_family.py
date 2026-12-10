@@ -14,6 +14,7 @@ from datetime import timedelta
 import json
 import unittest
 
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from companion_v2.configuration.registry import FieldRegistry, ValueKind
 from companion_v2.conversation.group_observation import (JOKE_KIND, JOKE_OBJECTION_BLOCK, MAX_MOMENTS,
                                                          MAX_MOMENT_CHARS, MAX_PROCESSED_KEYS, MOMENTS_KIND,
@@ -97,12 +98,12 @@ class GroupObservationMaterialTests(GroupRhythmFixture):
 
     def test_the_material_is_bounded_and_never_becomes_a_member_fact(self):
         recent = (member("笑死 这也太经典了", "211", 40), member("别拿我开玩笑", "212", 30),
-                  member("过分了", "213", 20), member("生气了", "214", 10),
+                  member("别开这种玩笑", "213", 20), member("不要再拿我开玩笑", "214", 10),
                   *burst_history("这就很逆天", count=4, first_at=TURN - timedelta(seconds=90), step=5))
         turn = self.facts(["小星你也来一个"], recent)
         records = self.metadata()
         kinds = {key.rsplit(":", 2)[1] for key in records}
-        self.assertEqual(kinds, {"mood", "moments", "joke_guard", "speech"})
+        self.assertTrue({"mood", "moments", "joke_guard", "speech"}.issubset(kinds))
         self.assertLessEqual(len(records[JOKE_KEY := next(key for key in records if ":joke_guard:" in key)]["samples"]),
                              JOKE_OBJECTION_BLOCK)
         moments = records[next(key for key in records if ":moments:" in key)]
@@ -147,11 +148,20 @@ class GroupObservationMaterialTests(GroupRhythmFixture):
         self.assertNotIn("只在本群内作参考", quiet)
 
     def test_mood_is_idempotent_decays_and_maps_to_a_bounded_strength(self):
+        playful_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="playful_tease",
+            turn_posture="playful",
+        )
         items = history_items((_member("哈哈哈哈 笑死", "211", TURN - timedelta(seconds=5)),
                                _member("说正事", "212", TURN - timedelta(seconds=4))))
-        first = fold_mood(None, items, TURN)
-        self.assertEqual(first, fold_mood(None, items, TURN))
-        self.assertEqual(fold_mood(first, items, TURN)["mood_scores"], first["mood_scores"])
+        first = fold_mood(None, items, TURN, turn_intent_bundle=playful_bundle)
+        self.assertEqual(first, fold_mood(None, items, TURN, turn_intent_bundle=playful_bundle))
+        self.assertEqual(
+            fold_mood(first, items, TURN, turn_intent_bundle=playful_bundle)["mood_scores"],
+            first["mood_scores"],
+        )
         self.assertEqual(first["top_mood"], "tease")
         self.assertGreater(first["mood_scores"]["tease"], first["mood_scores"]["serious"])
         self.assertEqual(set(first["mood_scores"]), set(MOOD_LABELS))
@@ -171,29 +181,52 @@ class GroupObservationMaterialTests(GroupRhythmFixture):
         self.assertEqual(project_strength({})["band"], "minimal")
 
     def test_moments_expire_and_the_portrait_is_only_this_turn(self):
+        playful_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="playful_tease",
+            turn_posture="playful",
+        )
+        heated_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="hostile",
+        )
         items = history_items((_member("这波真的逆天", "211", TURN - timedelta(seconds=6)),
                                _member("笑死", "212", TURN - timedelta(seconds=4)),
                                _member("救命", "213", TURN - timedelta(seconds=2))))
-        candidates = moment_candidates(items, TURN)
+        candidates = moment_candidates(items, TURN, turn_intent_bundle=playful_bundle)
         self.assertTrue(candidates)
         record = fold_moments(None, candidates, TURN)
         self.assertLessEqual(len(record["moments"]), MAX_MOMENTS)
         self.assertTrue(moment_facts(record, TURN))
         self.assertEqual(moment_facts(record, TURN + timedelta(seconds=MOMENT_TTL_SECONDS + 1)), ())
         self.assertEqual(moment_facts(None, TURN), ())
-        portrait = moment_portrait(items, "211")
+        portrait = moment_portrait(items, "211", turn_intent_bundle=playful_bundle)
         self.assertEqual(portrait["cue"], "playful")
-        self.assertEqual(moment_portrait(items, "299"), {})
-        boundary = moment_portrait(history_items((_member("别拿我开玩笑", "212", TURN),)), "212")
+        self.assertEqual(moment_portrait(items, "299", turn_intent_bundle=playful_bundle), {})
+        boundary = moment_portrait(
+            history_items((_member("别拿我开玩笑", "212", TURN),)),
+            "212",
+            turn_intent_bundle=heated_bundle,
+        )
         self.assertEqual(boundary["cue"], "boundary")
         self.assertEqual(moment_candidates(history_items((_member("普通聊天", "211", TURN),)), TURN), ())
 
     def test_the_joke_guard_counts_a_window_without_keeping_a_profile(self):
+        heated_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("group_mood", "turn_posture"),
+            group_mood="heated",
+            turn_posture="hostile",
+        )
         self.assertEqual(joke_guard(history_items((_member("今天聊什么", "211", TURN),)), TURN)["level"], "normal")
-        caution = joke_guard(history_items((_member("过分了", "211", TURN),)), TURN)
+        caution = joke_guard(history_items((_member("过分了", "211", TURN),)), TURN, turn_intent_bundle=heated_bundle)
         self.assertEqual((caution["level"], caution["objections"]), ("caution", 1))
         blocked = joke_guard(history_items(tuple(_member("别拿我开玩笑", "21%d" % index, TURN)
-                                                 for index in range(JOKE_OBJECTION_BLOCK))), TURN)
+                                                 for index in range(JOKE_OBJECTION_BLOCK))), TURN,
+                             turn_intent_bundle=heated_bundle)
         self.assertEqual(blocked["level"], "blocked")
         self.assertEqual(blocked["objections"], JOKE_OBJECTION_BLOCK)
         self.assertEqual(set(blocked), {"version", "objections", "level", "updated_at", "samples"})

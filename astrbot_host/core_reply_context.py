@@ -123,6 +123,8 @@ GROUP_INSTRUCTION = (
 CURRENT_TIME_MEANING = (
     "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
     "历史消息与摘要保留各自日期，不能充当当前时间。"
+    "当 local_calendar_context 或 current_local_time 标注 timezone_mode=\"follow_user\"（同频陪伴）时，"
+    "角色的实际生活时钟与昼夜节律已与该时区同步，严格以该时间与时段为准，绝不要自行换算回境外城市的现实 UTC 时差。"
 )
 SENT_CONTINUATION_INSTRUCTION = (
     SENT_MESSAGE_INSTRUCTION +
@@ -139,6 +141,7 @@ SENT_CONTINUATION_INSTRUCTION = (
     "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
     "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
     "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
+    "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】、【已发送回复 · …】或带时间戳的方括号信封前缀。"
 )
 LEGACY_MEMORY_INSTRUCTION = (
     "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
@@ -662,6 +665,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                             official_knowledge_hits=None, include_official_knowledge=None,
                             laya_decision=None, prewarm=None):
     """Build optional background independently; no failed section blocks reply."""
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
     section_snapshots = []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
@@ -696,6 +700,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             captured = application.perception_settings.capture(context, at)["settings"]
             perception_snapshot["settings"] = {**PERCEPTION_DEFAULTS, **captured}
         return perception_snapshot["settings"]
+
+    def conversation_timezone():
+        if "timezone" not in perception_snapshot:
+            from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+            configured = perception_settings()["calendar_timezone"]
+            perception_snapshot["timezone"] = effective_conversation_timezone(
+                runtime, configured, context=context, return_policy=True)
+        return perception_snapshot["timezone"]
 
     def optional(name, load, *, include_in_background=True, stable=False):
         began = time.monotonic()
@@ -758,7 +771,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
             return ""
-        is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
         if is_group_scope:
             sanitized = []
             for item in materials:
@@ -834,10 +846,100 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     optional("task_prompt", task_prompt, stable=True)
 
+    pin_cache = _ensure_daily_pin_cache(application) if context.scope.kind is ScopeKind.PRIVATE else None
+    pin_scope = context.scope.kind.value
+    pin_context_key = str(getattr(context, "key", "") or "")
+    pin_day = ""
+    if pin_cache is not None:
+        try:
+            tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
+            pin_day = at.astimezone(tz).date().isoformat()
+        except Exception:
+            pin_day = at.date().isoformat()
+
+    def _pin_static_section(
+        section_name,
+        live_render_fn,
+        *,
+        delta_section_name=None,
+        has_owner=True,
+        emit_live_delta_when_changed=False,
+    ):
+        """Pin a Layer-2 section per (context.key, scope, local_day) with empty-sentinel lock.
+
+        - When initially empty on the first turn of the day, pins an empty sentinel so a
+          later mid-day write does NOT shift ``system_prompt``; instead, the newly arrived
+          content is routed to Zone C (``delta_section_name``) with zero information loss.
+        - When previously non-empty pinned and now empty/revoked, immediately evicts the
+          stale Layer-2 entry so deleted/revoked data is never leaked.
+        - When ``emit_live_delta_when_changed`` is True and mid-day content updates while
+          Layer-2 stays pinned, routes the updated text to Zone C without busting KV-Cache.
+        """
+        deferred_delta: list[Any] = []
+
+        def _load_stable():
+            try:
+                live = live_render_fn()
+            except TaskError:
+                if pin_cache is not None and pin_context_key:
+                    invalidate_daily_pin_cache(
+                        application, context_key=pin_context_key, section=section_name,
+                    )
+                raise
+            live_text = live.render() if isinstance(live, _MaterialSection) else str(live or "")
+            if not live_text:
+                if pin_cache is not None and pin_context_key:
+                    if pin_cache.has_non_empty_pin(
+                        role_key=pin_context_key,
+                        scope_kind=pin_scope,
+                        local_day=pin_day,
+                        section=section_name,
+                    ):
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    elif has_owner:
+                        pin_cache.pin_empty_sentinel(
+                            role_key=pin_context_key,
+                            scope_kind=pin_scope,
+                            local_day=pin_day,
+                            section=section_name,
+                        )
+                return ""
+            if pin_cache is None or not pin_context_key:
+                return live
+            if pin_cache.is_empty_pinned(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+            ):
+                if delta_section_name:
+                    deferred_delta.append(live)
+                return ""
+            pinned = pin_cache.get_or_pin(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+                loader=lambda: live_text,
+            )
+            if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
+                deferred_delta.append(live)
+            return pinned
+
+        optional(section_name, _load_stable, stable=pin_cache is not None)
+        if delta_section_name and deferred_delta:
+            optional(delta_section_name, lambda: deferred_delta[0], stable=False)
+
     if context.scope.kind is ScopeKind.GROUP:
         optional("person_card", lambda: _group_material_section(
             "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
     else:
+        from .core_reply_extra_slimmer import (
+            VOLATILE_PINNED_CONTEXT_KEYS,
+            split_person_card_static_and_dynamic,
+        )
         private_card = None
         card_error = None
         try:
@@ -845,23 +947,46 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         except Exception as error:
             card_error = error
         if card_error is not None:
+            if pin_cache is not None and pin_context_key:
+                invalidate_daily_pin_cache(
+                    application, context_key=pin_context_key, section="person_card_static",
+                )
             def _raise_person_card(err=card_error):
                 raise err
             optional("person_card", _raise_person_card)
         elif private_card is None:
+            _pin_static_section(
+                "person_card_static",
+                lambda: "",
+                delta_section_name="person_card_static_delta",
+                has_owner=getattr(messages, "acquaintance", None) is not None,
+            )
             optional("person_card", lambda: "")
         else:
-            from .core_reply_extra_slimmer import split_person_card_static_and_dynamic
             static_card, dynamic_card = split_person_card_static_and_dynamic(private_card)
             if dynamic_card is None and static_card is not None:
-                optional("person_card", lambda card=static_card: _material_section(
-                    "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                    stable=True)
+                _pin_static_section(
+                    "person_card",
+                    lambda card=static_card: _material_section(
+                        "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    ),
+                    delta_section_name="person_card_static_delta",
+                    has_owner=True,
+                    emit_live_delta_when_changed=True,
+                )
             else:
                 if static_card is not None:
-                    optional("person_card_static", lambda card=static_card: _material_section(
-                        "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                        stable=True)
+                    _pin_static_section(
+                        "person_card_static",
+                        lambda card=static_card: _material_section(
+                            "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                            extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                        ),
+                        delta_section_name="person_card_static_delta",
+                        has_owner=True,
+                        emit_live_delta_when_changed=True,
+                    )
                 if dynamic_card is not None:
                     optional("person_card", lambda card=dynamic_card: _material_section(
                         "当前相识资料", "", (card,)),
@@ -903,6 +1028,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
         settings = perception_settings()
+        effective_tz, tz_policy = conversation_timezone()
+        follow_user_active = (
+            tz_policy is not None
+            and tz_policy.effective_mode == "follow_user"
+            and effective_tz == tz_policy.effective_role_timezone
+        )
         perception_data, instructions = {}, []
         if settings["calendar_enabled"]:
             annual_calendars = None
@@ -917,12 +1048,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             # local_calendar_context already carries timezone, local_date,
             # weekday, local_time and period, eliminating the duplicate
             # current_local_time projection and disabled stub noise.
-            payload = project_local_date(at, settings["calendar_timezone"], annual_calendars,
+            payload = project_local_date(at, effective_tz, annual_calendars,
                 holiday_enabled=settings["holiday_enabled"], holiday_country=settings["holiday_country"],
                 lunar_enabled=settings["lunar_enabled"], almanac_enabled=settings["almanac_enabled"],
                 automatic_solar_terms_enabled=settings["automatic_solar_terms_enabled"],
                 solar_term_port=getattr(messages, "solar_term_port", None))
-            perception_data["local_calendar_context"] = _compact_calendar_payload(payload)
+            compact_calendar = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_calendar, dict):
+                compact_calendar["timezone_mode"] = "follow_user"
+            perception_data["local_calendar_context"] = compact_calendar
             if settings["current_time_enabled"]:
                 time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
                 instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
@@ -930,10 +1064,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if settings["almanac_enabled"]:
                 instructions.append(ALMANAC_INSTRUCTION)
         elif settings["current_time_enabled"]:
-            payload = project_local_date(at, settings["calendar_timezone"],
+            payload = project_local_date(at, effective_tz,
                 holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
                 almanac_enabled=False)
-            perception_data["current_local_time"] = _compact_calendar_payload(payload)
+            compact_time = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_time, dict):
+                compact_time["timezone_mode"] = "follow_user"
+            perception_data["current_local_time"] = compact_time
             time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
             instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         # Health material is private by construction: mobile telemetry is keyed
@@ -1008,14 +1145,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 except Exception as error:
                     logger.warning("[CompanionV2] 私聊生日日期参考降级 error_type=%s", type(error).__name__)
         personal_dates = project_personal_dates(
-            at, settings["calendar_timezone"], role_birthday=role_birthday,
+            at, effective_tz, role_birthday=role_birthday,
             user_birthday=user_birthday)
         if context.scope.kind is ScopeKind.PRIVATE and runtime is not None:
             try:
                 from companion_v2.relationships import anniversaries
                 personal_dates["auto_anniversaries"] = list(anniversaries.upcoming(
                     runtime, context, at,
-                    timezone_name=settings["calendar_timezone"], lookahead_days=3))
+                    timezone_name=effective_tz, lookahead_days=3))
             except Exception as error:
                 logger.warning("[CompanionV2] 互动纪念日日期参考降级 error_type=%s", type(error).__name__)
         if personal_dates["entries"] or personal_dates.get("auto_anniversaries"):
@@ -1103,8 +1240,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         optional("proactive_inspirations", inspirations)
         # Private relationship_profile is explicitly human-configured and stable
-        # across turns, so hoist it into the cached Layer 2 system prefix.
-        profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
+        # across turns; pin it in DailyPinnedHoistCache so mid-day updates route
+        # through Zone C delta without busting the cached Layer-2 system prefix.
+        rel_profile_owner = getattr(messages, "relationship_profile_context", None)
+        if rel_profile_owner is not None:
+            _pin_static_section(
+                "relationship_profile",
+                lambda owner=rel_profile_owner: owner.instruction(owner.capture(context, at), context),
+                delta_section_name="relationship_profile_delta",
+                has_owner=True,
+                emit_live_delta_when_changed=True,
+            )
+        else:
+            profile("relationship_profile", None, stable=True)
         mem_ctx = getattr(messages, "memory_context", None)
         mem_delegated = False
         if mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
@@ -1114,7 +1262,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 mem_delegated = bool(mem_ctx.delegated())
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
             _memory_materials(mem_ctx, context, native_input, at,
-                              perception_settings()["calendar_timezone"])))
+                              conversation_timezone()[0])))
         # Avoid double memory injection when the external memory plugin already
         # owns foreground LLM hook injection (e.g. memory_companion / LivingMemory).
         if external_memory is not None and not (
@@ -1125,7 +1273,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("legacy_memory", lambda: _material_section("迁入的历史资料",
             LEGACY_MEMORY_INSTRUCTION,
             _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     perception_settings()["calendar_timezone"])))
+                                     conversation_timezone()[0])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
@@ -1162,59 +1310,26 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     budget -= size
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
-        pin_cache = _ensure_daily_pin_cache(application)
-        pin_scope = context.scope.kind.value
-        pin_day = ""
-        if pin_cache is not None:
-            try:
-                tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
-                pin_day = at.astimezone(tz).date().isoformat()
-            except Exception:
-                pin_day = at.date().isoformat()
-
         def _pinned_or_live(section_name, title, instruction, owner, options_fn):
-            def _load_section():
-                from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
-                pin_context_key = str(getattr(context, "key", "") or "")
-                try:
-                    material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
-                except TaskError:
-                    if pin_cache is not None and pin_context_key:
-                        invalidate_daily_pin_cache(
-                            application, context_key=pin_context_key, section=section_name,
-                        )
-                    raise
+            from .core_reply_extra_slimmer import VOLATILE_PINNED_CONTEXT_KEYS
+
+            def _render_live():
+                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
                 ready_material = _ready(material)
                 if not ready_material:
-                    if pin_cache is not None and pin_context_key:
-                        invalidate_daily_pin_cache(
-                            application, context_key=pin_context_key, section=section_name,
-                        )
                     return ""
-                if pin_cache is None:
-                    return _material_section(
-                        title, instruction, ready_material,
-                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
-                    )
-                # Pin strictly by (context.key, pin_scope, pin_day, section_name) and
-                # strip volatile microsecond `context_at`/`captured_at` envelopes so
-                # Layer-2 system_prompt stays byte-identical across turns all day.
-                # Permission changes and manual adoptions explicitly invalidate the entry.
-                def render():
-                    section = _material_section(
-                        title, instruction, ready_material,
-                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
-                    )
-                    return section.render() if isinstance(section, _MaterialSection) else section
-                return pin_cache.get_or_pin(
-                    role_key=pin_context_key,
-                    scope_kind=pin_scope,
-                    local_day=pin_day,
-                    section=section_name,
-                    loader=render,
+                return _material_section(
+                    title, instruction, ready_material,
+                    extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                 )
 
-            optional(section_name, _load_section, stable=pin_cache is not None)
+            _pin_static_section(
+                section_name,
+                _render_live,
+                delta_section_name=f"{section_name}_midday_delta",
+                has_owner=owner is not None,
+                emit_live_delta_when_changed=False,
+            )
 
         optional("life", private_life)
         optional("public_reading", private_public_reading)

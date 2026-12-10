@@ -2895,8 +2895,10 @@ class StorageRuntime:
                 connection.execute(statement)
                 existing.add(name)
                 changed = True
-        from .hot_indexes import ensure_hot_table_indexes
+        from .hot_indexes import ensure_archive_and_native_indexes, ensure_hot_table_indexes
         if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
+            changed = True
+        if ensure_archive_and_native_indexes(connection, tables=tables, existing_indexes=existing):
             changed = True
         if "wardrobe_items" in tables:
             from .reference_asset_schema import WARDROBE_EXTENSION_TABLES, ensure_wardrobe_extension_tables

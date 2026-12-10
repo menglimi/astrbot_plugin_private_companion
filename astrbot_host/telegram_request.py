@@ -74,6 +74,24 @@ def _cleaner(token):
     return clean
 
 
+def _contains_token(value, token) -> bool:
+    """Fast non-mutating check so clean histories avoid copying or rebasing."""
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return token in value
+    if isinstance(value, (list, tuple)):
+        return any(_contains_token(item, token) for item in value)
+    if isinstance(value, dict):
+        return any(_contains_token(k, token) or _contains_token(v, token) for k, v in value.items())
+    if isinstance(value, BaseModel):
+        try:
+            return token in value.model_dump_json()
+        except Exception:
+            return True
+    return False
+
+
 def protect_telegram_request(event, request):
     """Last guard after every request hook, including history and other plugins' additions."""
     token = private_token(event)
@@ -83,7 +101,7 @@ def protect_telegram_request(event, request):
 
     for name in ("prompt", "system_prompt", "contexts", "extra_user_content_parts"):
         value = getattr(request, name, None)
-        if value:
+        if value and _contains_token(value, token):
             setattr(request, name, clean(value))
     dropped = False
     for name in ("image_urls", "audio_urls"):
@@ -91,7 +109,8 @@ def protect_telegram_request(event, request):
         if urls:
             kept = [url for url in urls if not isinstance(url, str) or token not in url]
             dropped |= len(kept) != len(urls)
-            setattr(request, name, kept)
+            if len(kept) != len(urls):
+                setattr(request, name, kept)
     if dropped:
         parts = list(request.extra_user_content_parts or ())
         if not any(isinstance(part, TextPart) and part.text == UNAVAILABLE for part in parts):
@@ -107,5 +126,5 @@ def protect_telegram_messages(event, run_context):
     """
     token = private_token(event)
     messages = getattr(run_context, "messages", None)
-    if token is not None and messages:
+    if token is not None and messages and _contains_token(messages, token):
         run_context.messages = _cleaner(token)(messages)

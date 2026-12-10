@@ -129,13 +129,14 @@
 }
 
 .shell-nav-link {
+  position: relative;
   display: flex;
   align-items: center;
   gap:var(--sp-2);
   width: 100%;
   padding:var(--sp-2) var(--sp-2);
   border: 0;
-  border-radius: var(--r-sm, var(--r-xs));
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--t-text-soft);
   font: inherit;
@@ -154,12 +155,26 @@
   color: var(--t-accent-ink);
   font-weight: 600;
 }
-/* 閫変腑椤瑰啀鍔犱竴閬?3px 绔栨爣锛屾壂瑙嗘椂涓嶅繀璇绘枃瀛椾篃鑳藉畾浣嶃€?*/
-.shell-nav-link[aria-current="page"] {
-  box-shadow: inset 3px 0 0 var(--t-accent);
+/* 选中项改用内嵌悬浮胶囊竖条，彻底杜绝圆角弧线弯月切边。 */
+.shell-nav-link[aria-current="page"]::before,
+.shell-nav-link[aria-pressed="true"]::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--r-pill);
+  background: var(--t-accent);
+  pointer-events: none;
 }
 @media (max-width: 760px) {
-  .shell-nav-link[aria-current="page"] { box-shadow: inset 0 -3px 0 var(--t-accent); }
+  .shell-nav-link[aria-current="page"]::before,
+  .shell-nav-link[aria-pressed="true"]::before {
+    inset: auto 10px 3px 10px;
+    width: auto;
+    height: 3px;
+  }
 }
 .shell-nav-link i { flex: none; width: 15px; height: 15px; opacity: .85; }
 
@@ -481,7 +496,7 @@
   right: var(--sp-2);
   bottom: var(--sp-2);
   padding: 2px var(--sp-2);
-  border-radius: var(--r-pill);
+  border-radius: var(--r-xs);
   background: color-mix(in srgb, var(--t-surface) 88%, transparent);
   color: var(--t-text-soft);
   font-size: var(--fs-micro);
@@ -519,7 +534,7 @@
      姣斾緥鐩稿簲鏀惧锛?026-09-29 璁捐绋匡級銆?*/
   height: clamp(400px, 60vh, 680px);
   max-height: none;
-  border-radius: var(--r-lg, var(--r-md));
+  border-radius: var(--r-xl);
   border: 1px solid var(--t-line);
   overflow: hidden;
   background: var(--t-surface-soft);
@@ -535,8 +550,8 @@
 /* 闀滃ご澶嶄綅涓庡竷缃細甯搁┗鍦烘櫙鍙充笂瑙掞紙2026-09-29 璁捐绋匡級銆?   瀹冧滑鍙綔鐢ㄤ簬灏忓眿鏈韩锛屾敹杩涘鍣ㄥ悗涓嶅啀鍗犵敤鍦烘櫙澶栫殑宸ュ叿鏍忋€?*/
 .stage-overlay {
   position: absolute;
-  top: 10px;
-  right: 10px;
+  top: var(--sp-3);
+  right: var(--sp-3);
   display: flex;
   gap:var(--sp-1);
   z-index: 2;
@@ -547,7 +562,7 @@
   gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   background: color-mix(in srgb, var(--t-surface) 88%, transparent);
   backdrop-filter: blur(4px);
@@ -560,17 +575,17 @@
 .stage-overlay-button:hover { border-color: var(--t-accent); color: var(--t-accent-ink); }
 .stage-overlay-button i { width: 12px; height: 12px; }
 
-/* 瑙掕壊鏍囬涓庡垏鎹㈠櫒鍥哄畾鍦ㄥ満鏅唴閮紝閬垮厤鍦ㄥ皬灞嬩笂鏂瑰彟鍗犱竴琛屻€?*/
+/* 角色标题与切换器固定在场景内部（20px 舞台内缩 12px，同心圆角 20 - 12 = 8px）。 */
 .stage-role {
   position: absolute;
   z-index: 3;
-  top: 12px;
-  left: 12px;
+  top: var(--sp-3);
+  left: var(--sp-3);
   box-sizing: border-box;
   max-width: calc(100% - 136px);
-  padding: calc(var(--sp-1) * 1.5) calc(var(--sp-3) * .75);
+  padding: calc(var(--sp-1) * 1.5) var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-sm, var(--r-xs));
+  border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--t-surface) 90%, transparent);
   backdrop-filter: blur(4px);
 }
@@ -638,7 +653,7 @@
   grid-area: panel;
   min-width: 0;
   border: 1px solid var(--t-line);
-  border-radius: var(--r-lg, var(--r-md));
+  border-radius: var(--r-lg);
   background: var(--t-surface);
   overflow: clip;
 }
@@ -821,7 +836,7 @@
   gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line);
-  border-radius:var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text-soft);
   font: inherit;
@@ -1052,7 +1067,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-heading {
   justify-content: space-between;
   position: absolute;
   z-index: 4;
-  inset: calc(var(--sp-1) * 1.5) calc(var(--sp-1) * 1.5) auto;
+  inset: var(--sp-1) var(--sp-1) auto;
   gap: var(--sp-1);
   pointer-events: none;
 }
@@ -1203,7 +1218,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   height: 44px;
   padding: var(--sp-1) var(--sp-3) var(--sp-1) var(--sp-1);
   border: 1px solid color-mix(in srgb, var(--t-accent) 28%, var(--t-line-firm));
-  border-radius: var(--r-pill);
+  border-radius: var(--r-md);
   background: color-mix(in srgb, var(--t-surface-raised) 94%, transparent);
   backdrop-filter: blur(10px);
   box-shadow: var(--t-shadow-lift);
@@ -1225,7 +1240,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   width: 32px;
   height: 32px;
   flex: none;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-sm);
 }
 .stage-role-card-pill-media {
   position: relative;
@@ -1234,7 +1249,7 @@ body:not(.room-editing) #homeShell[data-away="true"] .stage-role-card-pill:not([
   width: 100%;
   height: 100%;
   overflow: hidden;
-  border-radius: var(--r-pill);
+  border-radius: var(--r-sm);
   border: 1px solid color-mix(in srgb, var(--t-accent) 28%, var(--t-line));
   background: var(--t-accent-quiet);
   color: var(--t-accent-ink);

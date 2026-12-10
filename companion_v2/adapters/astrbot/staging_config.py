@@ -139,6 +139,8 @@ class StagingConfiguration:
     policy: ConversationPolicy = ConversationPolicy()
     limits: SupervisorLimits = SupervisorLimits()
     streaming: bool = False
+    conversation_temperature: float | None = None
+    background_temperature_locked: bool = False
     segmentation: SegmentationPolicy = SegmentationPolicy()
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
     # A storage artefact rather than a contract value, so it stays out of equality:
@@ -289,7 +291,11 @@ class StagingConfiguration:
             "model": {"provider_id": self.provider_id, "provider_fingerprint": self.provider_fingerprint,
                 "tariff": self.tariff.document(), "task_prompt": self.task_prompt, "max_output_tokens": self.max_output_tokens,
                 "maximum_input_estimate": self.maximum_input_estimate, "output_parameter": self.output_parameter,
-                **({"streaming": True} if self.streaming else {})},
+                **({"streaming": True} if self.streaming else {}),
+                **({"conversation_temperature": self.conversation_temperature}
+                   if self.conversation_temperature is not None else {}),
+                **({"background_temperature_locked": True}
+                   if self.background_temperature_locked is True else {})},
             "budget": self.budget.document(),
             "budget_soft": {"enabled": self.budget_soft.enabled, "tokens": self.budget_soft.tokens,
                             "kinds": list(self.budget_soft.kinds)},
@@ -405,6 +411,11 @@ class StagingConfiguration:
             if not isinstance(access["capabilities"], list):
                 raise StagingConfigurationError("access.capabilities must be an array")
             streaming = data["model"].pop("streaming", False) if isinstance(data["model"], dict) else False
+            # 温度两个键是后加的：旧 profile 的文档里没有它们，默认即"沿用 provider 默认 + 后台不锁 0"。
+            conversation_temperature = data["model"].pop("conversation_temperature", None) \
+                if isinstance(data["model"], dict) else None
+            background_temperature_locked = data["model"].pop("background_temperature_locked", False) \
+                if isinstance(data["model"], dict) else False
             model = _fields(data["model"],
                 "provider_id provider_fingerprint tariff task_prompt max_output_tokens maximum_input_estimate output_parameter", "model")
             tariff = UsageTariff(**_fields(model["tariff"], "input cached_input output", "model.tariff",
@@ -435,7 +446,10 @@ class StagingConfiguration:
                 expires_at=datetime.fromisoformat(access["expires_at"]) if access["expires_at"] is not None else None,
                 capabilities=tuple(access["capabilities"]), tariff=tariff, budget=BudgetPolicy(**amounts, enabled=budget_enabled),
                 budget_soft=BudgetSoftPolicy(enabled=soft["enabled"], tokens=soft["tokens"], kinds=tuple(soft["kinds"])),
-                streaming=streaming, segmentation=SegmentationPolicy(**segmentation),
+                streaming=streaming,
+                conversation_temperature=conversation_temperature,
+                background_temperature_locked=background_temperature_locked,
+                segmentation=SegmentationPolicy(**segmentation),
                 forward_intake=ForwardIntakePolicy(**forward_intake),
                 policy=ConversationPolicy(**policy),
                 limits=SupervisorLimits(**_fields(data["limits"],

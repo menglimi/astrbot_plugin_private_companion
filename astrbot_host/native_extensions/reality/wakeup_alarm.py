@@ -1393,50 +1393,71 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
             current["next_attempt_at"] = _now_ts() + interval
             self._schedule_data_save(delay=0.2)
 
-    async def _classify_wakeup_feedback(self, text: str, default_snooze: int, *, user_id: str) -> tuple[str, int]:
+    async def _classify_wakeup_feedback(
+        self,
+        text: str,
+        default_snooze: int,
+        *,
+        user_id: str,
+        turn_intent_bundle: Any = None,
+    ) -> tuple[str, int]:
+        from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
         compact = re.sub(r"[\s，,。.!！?？~～]+", "", str(text or "")).lower()
         if not compact:
             return "other", 0
-        duration = re.search(r"(\d{1,3})\s*(小时|分钟|分)(?:钟)?后", str(text or ""))
-        if duration and any(marker in compact for marker in ("叫", "提醒", "喊", "再睡", "晚点")):
-            value = int(duration.group(1)) * (60 if duration.group(2) == "小时" else 1)
-            return "snooze", max(1, min(120, value))
-        if any(marker in compact for marker in ("稍后叫", "等会叫", "过会叫", "晚点叫", "再睡会", "还没醒", "没醒呢")):
-            return "snooze", default_snooze
-        if any(marker in compact for marker in ("今天不用叫", "今天别叫", "停止这次", "这次取消", "不用再叫")):
-            return "stop", 0
-        explicit_awake = re.fullmatch(
-            r"(?:好|好啦|嗯|恩)?(?:我)?(?:已经)?(?:醒了|醒啦|起了|起来了|起床了)(?:呀|啊|哦|呢|哈|谢谢)?",
-            compact,
+
+        # When Laya TurnIntentBundle evaluated alarm_control and ruled it out,
+        # skip extra LLM calls and heuristic matching completely.
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if (
+            bundle is not None
+            and bundle.is_laya_bundle
+            and bundle.evaluated_host_tool("alarm_control")
+            and bundle.host_tool_hint != "alarm_control"
+        ):
+            return "other", 0
+
+        # Pure numeric duration extraction (A-class arithmetic), only applied when
+        # semantic classification confirms snooze.
+        duration_match = re.search(r"(\d{1,3})\s*(小时|分钟|分)(?:钟)?后", str(text or ""))
+        parsed_minutes = (
+            max(1, min(120, int(duration_match.group(1)) * (60 if duration_match.group(2) == "小时" else 1)))
+            if duration_match
+            else default_snooze
         )
-        if explicit_awake or compact in {
-            "早", "早安", "早上好", "早啊", "早呀",
-            "不用叫了", "别叫了我醒了", "不用提醒了我醒了",
-        }:
-            return "awake", 0
 
         llm_call = getattr(self, "_llm_call", None)
-        if not callable(llm_call) or len(compact) > 120:
-            return "other", 0
-        prompt = (
-            "根据语义判断这条消息是否回应刚才的起床提醒，只输出 awake、snooze、stop、other 之一。"
-            "awake 表示明确说已醒或已起床；snooze 表示明确想稍后再提醒；stop 表示只取消今天这轮；"
-            "普通聊天或意图不清楚时选 other，不把寒暄当成控制请求。\n"
-            f"用户消息：{_single_line(text, 240)}"
-        )
-        try:
-            result = _single_line(
-                await llm_call(prompt, max_tokens=12, task="wakeup_feedback_intent", user_id=user_id),
-                24,
-            ).lower()
-        except Exception:
-            return "other", 0
-        if result.startswith("awake"):
+        if callable(llm_call) and len(compact) <= 120:
+            prompt = (
+                "根据语义判断这条消息是否回应刚才的起床提醒，只输出 awake、snooze、stop、other 之一。"
+                "注意否定与转折：例如“不想再睡会了，已经起了”是 awake 而非 snooze。"
+                "awake 表示明确说已醒或已起床；snooze 表示明确想稍后再提醒；stop 表示只取消今天这轮；"
+                "普通聊天或意图不清楚时选 other，不把寒暄当成控制请求。\n"
+                f"用户消息：{_single_line(text, 240)}"
+            )
+            try:
+                result = _single_line(
+                    await llm_call(prompt, max_tokens=12, task="wakeup_feedback_intent", user_id=user_id),
+                    24,
+                ).lower()
+            except Exception:
+                result = ""
+            if result.startswith("awake"):
+                return "awake", 0
+            if result.startswith("snooze"):
+                return "snooze", parsed_minutes
+            if result.startswith("stop"):
+                return "stop", 0
+            if result.startswith("other"):
+                return "other", 0
+
+        # Offline fallback (no LLM available): check negated-safe awake confirmation
+        # BEFORE any snooze phrase so "不想再睡会了，已经起了" never triggers snooze.
+        if re.search(r"(?:^|[^没未不])(?:已经)?(?:醒了|醒啦|起来了|起床了|起了)(?:$|[^没未不])", compact):
             return "awake", 0
-        if result.startswith("snooze"):
-            return "snooze", default_snooze
-        if result.startswith("stop"):
-            return "stop", 0
+        if duration_match and not re.search(r"(?:不想|不要|不用|别)(?:再睡|叫)", compact):
+            return "snooze", parsed_minutes
         return "other", 0
 
     async def _maybe_handle_wakeup_feedback(
@@ -1445,6 +1466,8 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
         user_id: str,
         user: dict[str, Any],
         text: str,
+        *,
+        turn_intent_bundle: Any = None,
     ) -> bool:
         alarm = user.get("wakeup_alarm") if isinstance(user.get("wakeup_alarm"), dict) else {}
         session = self._wakeup_contact_session(alarm)
@@ -1455,7 +1478,12 @@ class WakeupAlarmMixin(RealityTouchCameraMixin, RealityTouchAudioMixin):
         await contexts.verified_persona(original, str(user_id), umo=str(event.unified_msg_origin))
         session_id = session.get("id")
         snooze_default = _safe_int(alarm.get("snooze_minutes"), 10, 1, 120)
-        intent, snooze_minutes = await self._classify_wakeup_feedback(text, snooze_default, user_id=str(user_id))
+        intent, snooze_minutes = await self._classify_wakeup_feedback(
+            text,
+            snooze_default,
+            user_id=str(user_id),
+            turn_intent_bundle=turn_intent_bundle,
+        )
         if intent == "other":
             return False
         await contexts.verified_persona(original, str(user_id), umo=str(event.unified_msg_origin))

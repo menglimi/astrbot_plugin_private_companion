@@ -49,6 +49,18 @@ MEDIA_REQUEST_CHOICES = (
 )
 TURN_TONE_CHOICES = ("warm", "neutral", "playful", "stressed", "upset", "distant")
 MEMORY_RECALL_NEED_CHOICES = ("none", "light", "deep")
+TEMPORAL_RECALL_SCOPE_CHOICES = (
+    "none",
+    "recent_moments",
+    "today_morning",
+    "today_noon",
+    "today_afternoon",
+    "today_evening",
+    "today_all",
+    "yesterday",
+    "recent_days",
+    "specific_past",
+)
 STICKER_PREF_SIGNAL_CHOICES = ("none", "opt_out", "opt_in", "explicit_request")
 VOICE_LANG_CHOICES = ("auto", "zh", "ja", "en")
 WAKE_URGENCY_CHOICES = ("normal", "urgent", "quiet_respect")
@@ -62,6 +74,54 @@ HOST_TOOL_HINT_CHOICES = (
     "relay_confirm",
     "relay_reject",
     "map_look",
+)
+# Conditional semantic heads (each option strictly <= 48 tokens;
+# strictly non-overlapping with `temporal_recall_scope`).
+MEMORY_QUERY_FOCUS_CHOICES = (
+    "none",
+    "self_profile",
+    "bot_current_state",
+    "open_loop_followup",
+    "past_episode_why",
+    "memory_correction",
+)
+AFFECT_INTERACTION_CUE_CHOICES = (
+    "neutral",
+    "warm_affection",
+    "playful_banter",
+    "apology",
+    "comfort",
+    "avoidant_cool",
+    "hurt_directed",
+)
+ACTIVE_EXTENSION_GAME_CHOICES = (
+    "none",
+    "switch_game",
+    "rematch",
+    "undo_move",
+    "give_up",
+    "hint",
+    "guess_answer",
+)
+ACTIVE_EXTENSION_DSH_CHOICES = (
+    "none",
+    "continue",
+    "stop",
+    "detail_more",
+    "detail_less",
+)
+ACTIVE_EXTENSION_CONTROL_CHOICES = (
+    "none",
+    "switch_game",
+    "rematch",
+    "undo_move",
+    "give_up",
+    "hint",
+    "guess_answer",
+    "continue",
+    "stop",
+    "detail_more",
+    "detail_less",
 )
 
 # ---- Standalone single-head decision vocabularies --------------------------
@@ -110,6 +170,12 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     "media_request": HeadSpec("media_request", MEDIA_REQUEST_CHOICES, "none", "Explicit media modality intent"),
     "turn_tone": HeadSpec("turn_tone", TURN_TONE_CHOICES, "neutral", "Speaker emotional tone"),
     "memory_recall_need": HeadSpec("memory_recall_need", MEMORY_RECALL_NEED_CHOICES, "light", "Memory recall depth"),
+    "temporal_recall_scope": HeadSpec(
+        "temporal_recall_scope",
+        TEMPORAL_RECALL_SCOPE_CHOICES,
+        "none",
+        "Temporal recall window scope",
+    ),
     "sticker_pref_signal": HeadSpec("sticker_pref_signal", STICKER_PREF_SIGNAL_CHOICES, "none", "Sticker preference signal"),
     "voice_lang": HeadSpec("voice_lang", VOICE_LANG_CHOICES, "auto", "Voice reply language hint"),
     "wake_urgency": HeadSpec("wake_urgency", WAKE_URGENCY_CHOICES, "normal", "Rest/sleep wake urgency"),
@@ -124,6 +190,24 @@ HEAD_SPECS: dict[str, HeadSpec] = {
     ),
     "group_mood": HeadSpec("group_mood", GROUP_MOOD_CHOICES, "calm", "Current group atmosphere"),
     "host_tool_hint": HeadSpec("host_tool_hint", HOST_TOOL_HINT_CHOICES, "none", "Host tool pre-hint"),
+    "memory_query_focus": HeadSpec(
+        "memory_query_focus",
+        MEMORY_QUERY_FOCUS_CHOICES,
+        "none",
+        "Memory retrieval focus intent",
+    ),
+    "affect_interaction_cue": HeadSpec(
+        "affect_interaction_cue",
+        AFFECT_INTERACTION_CUE_CHOICES,
+        "neutral",
+        "Companion-directed interaction affect cue",
+    ),
+    "active_extension_control": HeadSpec(
+        "active_extension_control",
+        ACTIVE_EXTENSION_CONTROL_CHOICES,
+        "none",
+        "Active game/DSH extension control intent",
+    ),
     "reply_intent": HeadSpec("reply_intent", tuple(sorted(REPLY_INTENTS)), "chat", "Reply intent"),
     "reply_style": HeadSpec("reply_style", tuple(sorted(REPLY_STYLES)), "normal", "Reply style"),
     "intervention_need": HeadSpec("intervention_need", ("none", "state", "calendar", "both"), "none", "Background review trigger"),
@@ -256,6 +340,10 @@ def validate_probability_distribution(
 
 
 __all__ = [
+    "ACTIVE_EXTENSION_CONTROL_CHOICES",
+    "ACTIVE_EXTENSION_DSH_CHOICES",
+    "ACTIVE_EXTENSION_GAME_CHOICES",
+    "AFFECT_INTERACTION_CUE_CHOICES",
     "FOLLOWUP_RELATION_CHOICES",
     "GROUP_MOOD_CHOICES",
     "GROUP_REPEAT_WORTHY_CHOICES",
@@ -266,6 +354,7 @@ __all__ = [
     "IMAGE_REVIEW_RUBRIC_CHOICES",
     "INTERVENTION_CHOICES",
     "MEDIA_REQUEST_CHOICES",
+    "MEMORY_QUERY_FOCUS_CHOICES",
     "MEMORY_RECALL_NEED_CHOICES",
     "MULTIMODAL_GATE_CHOICES",
     "PASSIVE_POSTURE_CHOICES",

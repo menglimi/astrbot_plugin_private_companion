@@ -135,17 +135,14 @@ test("全站样式表：零未定义变量，且小屋样式引用的 --t-* 与 
   }
 });
 
-test("工作区样式投影与源码保持一致（identity / host）", () => {
-  assert.equal(
-    read("pages/关系与权限/style.css"),
-    read("pages/陪伴小屋/workspaces/identity/style.css"),
-    "关系与权限样式应与 workspaces/identity/style.css 同步一致"
-  );
-  assert.equal(
-    read("pages/宿主管理/style.css"),
-    read("pages/陪伴小屋/workspaces/host/style.css"),
-    "宿主管理样式应与 workspaces/host/style.css 同步一致"
-  );
+test("工作区样式由规范源码打包，workspaces/ 不保留重复 CSS", () => {
+  for (const [name, source] of [["identity", "pages/关系与权限/style.css"], ["host", "pages/宿主管理/style.css"]]) {
+    const mirror = path.join(ROOT, "pages/陪伴小屋/workspaces", name, "style.css");
+    const bundle = read(`pages/陪伴小屋/workspace-bundles/${name}.js`);
+    assert.ok(!fs.existsSync(mirror), `${name} CSS mirror should be removed`);
+    const marker = JSON.stringify(read(source).trim().slice(0, 120)).slice(1, -1);
+    assert.ok(bundle.includes(marker), `${name} bundle should include canonical CSS`);
+  }
 });
 
 test("perception-subpages.css：5 槽导航、消除 (2,2) 网格碰撞、健康卡片通栏与容器折行", () => {
