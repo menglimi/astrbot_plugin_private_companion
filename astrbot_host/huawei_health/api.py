@@ -108,6 +108,65 @@ class HuaweiHealthWebAPI:
             "huawei_health_request_invalid", str(error) or "Huawei Health request failed")
         return outcome_response(Outcome.failed(normalized.code, str(normalized)))
 
+    @staticmethod
+    def _read_mobile_snapshots_summary(controller) -> dict:
+        import sqlite3
+        from pathlib import Path
+        empty = {
+            "available": False,
+            "sources": [],
+            "total_days": 0,
+            "latest_date": "",
+            "latest_source": "",
+            "latest_captured_at": 0,
+        }
+        runtime = getattr(controller, "runtime", None)
+        root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
+        if root is None:
+            return empty
+        db_path = Path(root) / "unified_health.db"
+        if not db_path.is_file():
+            return empty
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT source, COUNT(*) AS day_count, MAX(date) AS max_date, MAX(captured_at) AS max_cap
+                    FROM health_daily
+                    GROUP BY source
+                    ORDER BY max_cap DESC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+        except Exception:
+            return empty
+        if not rows:
+            return empty
+        sources = [
+            {
+                "source": str(row["source"] or ""),
+                "days": int(row["day_count"] or 0),
+                "latest_date": str(row["max_date"] or ""),
+                "captured_at": float(row["max_cap"] or 0),
+            }
+            for row in rows
+            if str(row["source"] or "").strip()
+        ]
+        if not sources:
+            return empty
+        top = sources[0]
+        return {
+            "available": True,
+            "sources": sources,
+            "total_days": sum(item["days"] for item in sources),
+            "latest_date": top["latest_date"],
+            "latest_source": top["source"],
+            "latest_captured_at": top["captured_at"],
+        }
+
     @classmethod
     async def read_cached_status(cls, controller, *, bypass_cache: bool = False):
         import asyncio
@@ -131,12 +190,14 @@ class HuaweiHealthWebAPI:
                     "browser": {"path": "", "found": False},
                     "latest": None,
                     "data_dir": str(data_dir),
+                    "mobile_snapshots": cls._read_mobile_snapshots_summary(controller),
                 }
                 cache_set(controller, "huawei_health", "status", unconfigured)
                 return unconfigured
         service = await asyncio.to_thread(get_huawei_health_service, controller, logger=logger)
         await service.initialize()
-        data = await service.status()
+        data = dict(await service.status())
+        data["mobile_snapshots"] = cls._read_mobile_snapshots_summary(controller)
         cache_set(controller, "huawei_health", "status", data)
         return data
 
@@ -147,7 +208,8 @@ class HuaweiHealthWebAPI:
             hit, cached = cache_get(self.controller, "huawei_health", "status")
             if hit:
                 return outcome_response(self._ok(cached))
-            data = await service.status()
+            data = dict(await service.status())
+            data["mobile_snapshots"] = self._read_mobile_snapshots_summary(self.controller)
             cache_set(self.controller, "huawei_health", "status", data)
             return outcome_response(self._ok(data))
         except (TaskError, ValueError, RuntimeError) as error:

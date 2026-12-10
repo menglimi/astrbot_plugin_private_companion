@@ -169,19 +169,53 @@ window.CompanionHuaweiHealthPage = (() => {
       <button class="button small primary" type="button" data-hw-action="refresh" ${busy || !status?.bound ? "disabled" : ""}>拉取最新健康数据</button>
     </div>`;
   }
+  const sourceLabels = {
+    healthkit: "Apple 健康（iOS）",
+    health_connect: "Android Health Connect",
+    mi_fitness: "小米运动健康",
+    huawei_health: "华为健康（手机端）",
+    samsung_health: "Samsung Health",
+    garmin: "Garmin",
+    custom: "自定义手机端",
+  };
+  function mobileSnapshotsMarkup() {
+    const snap = status?.mobile_snapshots || {};
+    const sources = Array.isArray(snap.sources) ? snap.sources : [];
+    const hasData = snap.available === true && sources.length > 0;
+    const sourceText = hasData
+      ? sources.map(item => `${sourceLabels[item.source] || item.source}（${Number(item.days) || 0} 天）`).join("、")
+      : "尚未收到手机端快照";
+    const latestTime = snap.latest_captured_at ? new Date(Number(snap.latest_captured_at) * 1000).toLocaleString("zh-CN", {hour12: false}) : "—";
+    return `<section class="hw-health-switches">
+      <div><h5>通道一 · 手机端跨平台同步（iOS / Android / 小米等）</h5>
+      <p>手机 App 配对并开启「健康数据投递」后，通过 <code>POST /health/snapshot</code> 自动按天同步 Apple 健康、Android Health Connect、小米运动健康等数据；<strong>无需绑定下方华为账号</strong>。</p></div>
+      <div class="hw-health-status">
+        <div><span>同步状态</span><strong class="${hasData ? "is-ok" : "is-warn"}">${hasData ? "已接收手机端快照" : "等待手机端上报"}</strong></div>
+        <div><span>已接入数据源</span><strong>${esc(sourceText)}</strong></div>
+        <div><span>最近日期</span><strong>${esc(snap.latest_date || "—")}</strong></div>
+        <div><span>最近上报</span><strong>${esc(latestTime)}</strong></div>
+      </div>
+    </section>`;
+  }
   function render() {
     if (!root) return;
     if (!status) {
-      root.innerHTML = `<p class="memory-notice" role="status">正在读取运动健康绑定…</p>`;
+      root.innerHTML = `<p class="memory-notice" role="status">正在读取运动健康状态…</p>`;
       return;
     }
+    const mobileReady = status?.mobile_snapshots?.available === true;
+    const huaweiReady = Boolean(status.token?.cached);
+    const badgeOk = mobileReady || huaweiReady;
+    const badgeText = mobileReady && huaweiReady ? "手机端 + 华为已连接" : mobileReady ? "手机端已同步" : huaweiReady ? "华为云端已连接" : status.bound ? "华为待验证" : "未接入";
     root.innerHTML = `<section class="hw-health-card">
-      <header><div><span class="perception-section-index">HEALTH</span><h4>运动健康</h4><p>当前数据源：华为运动健康。绑定属于当前 AstrBot 安装；健康摘要只在开启「健康感知」的私聊中使用，不进入群聊，也不会修改运动健康账号。</p></div><span class="hw-health-badge ${status.token?.cached ? "is-ok" : "is-warn"}">${status.token?.cached ? "已连接" : status.bound ? "待验证" : "未绑定"}</span></header>
+      <header><div><span class="perception-section-index">HEALTH</span><h4>运动健康（跨平台）</h4><p>支持两条独立通道：① <strong>手机端跨平台同步</strong>（Apple 健康 / Android Health Connect / 小米运动健康，配对手机端后自动上报，无需华为账号）；② <strong>华为运动健康云端直连</strong>（可脱离手机端独立使用）。健康摘要只在开启「健康感知」的私聊中使用，永不进入群聊。</p></div><span class="hw-health-badge ${badgeOk ? "is-ok" : "is-warn"}">${esc(badgeText)}</span></header>
       ${perceptionMarkup()}
+      ${mobileSnapshotsMarkup()}
+      <section class="hw-health-switches"><div><h5>通道二 · 华为运动健康云端直连（可脱离手机端使用）</h5><p>仅当你使用华为运动健康且希望不依赖手机 App 自动拉取时，才需要配置下方绑定；iOS / 小米 / Android Health Connect 用户可跳过此区。</p></div></section>
       ${bindingMarkup()}
       ${notice ? `<p class="hw-health-note" role="status">${esc(notice)}</p>` : ""}
       <div class="hw-health-grid">
-        <section><h5>方式一 · 账号密码登录</h5>
+        <section><h5>华为直连 · 方式一 · 账号密码登录</h5>
           <p>凭据保存在本机 DPAPI 加密文件中；页面不会回填密码。保存后可无头登录，遇到验证码在这里提交。</p>
           <div class="hw-health-fields"><label>运动健康账号<input data-hw-account autocomplete="username"></label><label>密码<input data-hw-password type="password" autocomplete="new-password"></label></div>
           <div class="hw-health-actions"><button class="button small primary" type="button" data-hw-action="credential-save" ${busy ? "disabled" : ""}>保存账号密码</button><button class="button small" type="button" data-hw-action="credential-clear" ${busy ? "disabled" : ""}>清除凭据</button></div>
