@@ -806,6 +806,11 @@ def abort_active_core_reply(
                 aborted += evicted
         except Exception:
             pass
+        try:
+            from .qq_emoji_react import recent_group_message_registry
+            recent_group_message_registry().evict_message(normalized_mid)
+        except Exception:
+            pass
         aborted += _revoke_host_pending_steer(
             scope_or_key,
             normalized_mid,

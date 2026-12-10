@@ -654,37 +654,46 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
             [("set_msg_emoji_like", {"message_id": -2066291913, "emoji_id": 76, "set": True, "emoji_type": "1"})],
         )
 
-        # Per-turn safety: 2nd reaction on the same target message is blocked.
+        # Multi-emoji support: a 2nd DISTINCT emoji on the same message succeeds,
+        # while repeating the exact same (message_id, emoji_id, emoji_type) is
+        # idempotent without sending a duplicate platform call.
         second = json.loads(await tool.call(ctx, emoji="爱心"))
-        self.assertFalse(second["ok"])
-        self.assertEqual(second["code"], "already_reacted")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["emoji_id"], 66)
+        self.assertEqual(len(bot.calls), 2)
+
+        repeat_same = json.loads(await tool.call(ctx, emoji="点赞"))
+        self.assertTrue(repeat_same["ok"], repeat_same)
+        self.assertEqual(repeat_same["status"], "already_applied")
+        self.assertEqual(repeat_same["code"], "already_reacted")
+        self.assertIn("不要重复调用", repeat_same["status_summary"])
+        self.assertEqual(len(bot.calls), 2)
 
         # Explicit message_id="0" is rejected.
         zero_res = json.loads(await tool.call(ctx, emoji="212", message_id="0"))
         self.assertFalse(zero_res["ok"])
         self.assertEqual(zero_res["code"], "invalid_message_id")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertEqual(len(bot.calls), 2)
 
         outside = json.loads(await tool.call(ctx, emoji="212", message_id="-42"))
         self.assertEqual(outside["code"], "message_out_of_scope")
-        self.assertEqual(len(bot.calls), 1)
+        self.assertEqual(len(bot.calls), 2)
 
         # A validated quote can be targeted by its signed message ID.
         other_res = json.loads(await tool.call(ctx, emoji="212", message_id="-100020003"))
         self.assertTrue(other_res["ok"], other_res)
         self.assertEqual(other_res["message_id"], -100020003)
         self.assertEqual(other_res["emoji_id"], 212)
-        self.assertEqual(len(bot.calls), 2)
+        self.assertEqual(len(bot.calls), 3)
 
-        # Removing reaction (set=False) succeeds and clears per-turn lock for that message.
+        # Removing reaction (set=False) succeeds and clears per-turn lock for that emoji.
         remove_res = json.loads(await tool.call(ctx, emoji="点赞", set=False))
         self.assertTrue(remove_res["ok"], remove_res)
         self.assertEqual(bot.calls[-1][1]["set"], False)
         event.stop_event()
         stopped = json.loads(await tool.call(ctx, emoji="点赞"))
         self.assertEqual(stopped["code"], "reaction_unavailable")
-        self.assertEqual(len(bot.calls), 3)
+        self.assertEqual(len(bot.calls), 4)
 
     async def test_qq_emoji_reaction_rechecks_authorization_before_dispatch(self):
         event = _FakeEvent()
