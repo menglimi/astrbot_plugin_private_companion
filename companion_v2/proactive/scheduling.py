@@ -33,6 +33,7 @@ from .sleep_context import from_health_source
 from .growth_events import GrowthContactEvents
 from .journal_events import JournalContactEvents
 from .meal_events import MealContactEvents
+from .bili_events import BiliContactEvents
 from .reminiscence_events import ReminiscenceContactEvents
 from .rhythm import SLOT_WINDOW, ContactRhythm
 from .weather_events import WeatherContactEvents
@@ -143,6 +144,7 @@ class ContactSchedule:
         self.health_source = health_source
         self.health_events = HealthContactEvents(contacts, health_source, health_settings)
         self.meal_events = MealContactEvents(contacts)
+        self.bili_events = BiliContactEvents(contacts)
         self.weather_events = WeatherContactEvents(contacts, role_state, weather_port) if role_state is not None else None
         self.weather_change_events = WeatherChangeContactEvents(
             contacts, role_state, weather_port) if role_state is not None else None
@@ -938,6 +940,13 @@ class ContactSchedule:
                 intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
                     context.scope, at, (event.source,)))) for intent in intents)
                 return context, opportunity, intents, batch["role_instruction"], {**origin, "meal_event": marker}
+            candidate = self.bili_events.select(context, preferences, at) if hour_allowed else None
+            candidate = self._share_candidate(context, preferences, candidate)
+            if candidate is not None:
+                opportunity, intents, marker = candidate
+                intents = tuple(replace(intent, thought=replace(intent.thought, evidence=EvidenceSnapshot(
+                    context.scope, at, (event.source,)))) for intent in intents)
+                return context, opportunity, intents, batch["role_instruction"], {**origin, "bili_event": marker}
             candidate = self.balance_events.select(context, preferences, at) if hour_allowed else None
             if candidate is not None:
                 opportunity, marker = candidate

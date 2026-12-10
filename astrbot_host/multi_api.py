@@ -34,6 +34,7 @@ from .account_session_api import AccountSessionWebAPI
 from .perception_api import PerceptionWebAPI
 from .native_extension_api import NativeExtensionWebAPI
 from .native_perception_api import NativePerceptionWebAPI, PREFIX as NATIVE_PERCEPTION_PREFIX
+from .native_extensions.bili.web_api import BiliPageWebAPI
 from .persona_workshop_api import PersonaWorkshopWebAPI, PREFIX as PERSONA_PREFIX
 from .legacy_api import LegacyMigrationWebAPI, PREFIX as LEGACY_PREFIX
 from .legacy_group_data_api import LegacyGroupDataWebAPI
@@ -355,6 +356,8 @@ class MultiHostWebAPI:
         routes += AccountSessionWebAPI(self.controller).routes()
         routes += PerceptionWebAPI(self.controller).routes()
         routes += NativeExtensionWebAPI(self.controller).routes()
+        # B站 拓展页记录读口。记录里有评论原文与私信对象，逐请求鉴权。
+        routes += BiliPageWebAPI(self.controller).routes()
         routes += HuaweiHealthWebAPI(self.controller).routes()
         # 备份是安装级的：它不需要目标，快照覆盖当前运行档的那棵 V2 数据根
         # （多目标下是 installations/<installation_key>/runtime）。所以这里挂一次，

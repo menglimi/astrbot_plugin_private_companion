@@ -57,8 +57,12 @@ class NativeExtensionAPITests(unittest.IsolatedAsyncioTestCase):
         reality._reality_touch_query_audio_devices = lambda: self.fail('status must not scan devices')
         result = await self.call()
         self.assertEqual(result["status"], "ok", result)
-        self.assertEqual(set(result["data"]["extensions"]), {"reality", "together", "game", "live"})
+        # bili 是随包的第八项能力，状态里当然有它；这里钉的是「离线也能读出这几项」。
+        self.assertEqual(set(result["data"]["extensions"]),
+                         {"reality", "together", "game", "live", "bili"})
         self.assertIn("management", result["data"]["extensions"]["reality"])
+        # B 站也要有管理块（扫码登录那儿），否则面板会显示「管理状态尚未读取」
+        self.assertIn("logged_in", result["data"]["extensions"]["bili"]["management"])
         live = result["data"]["extensions"]["live"]
         self.assertFalse(live["management"]["connected"])
         for username in (None, "", "api_key:synthetic"):

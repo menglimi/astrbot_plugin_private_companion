@@ -12,6 +12,7 @@ window.CompanionNativeExtensionManagement = (() => {
     cloudflared_install:"下载 cloudflared", cloudflared_check:"检测 cloudflared",
     tunnel_start:"启动临时公网", tunnel_stop:"停止临时公网"};
   actionNames.test_camera = "测试摄像头调用";
+  actionNames.bili_login_start = "扫码登录"; actionNames.bili_login_poll = "检查登录";
   const errors = {
     native_extension_inactive:"模块已暂停，请先启用模块再操作。",
     native_management_unavailable:"管理操作尚未就绪，请重新读取状态。",
@@ -58,6 +59,7 @@ window.CompanionNativeExtensionManagement = (() => {
       this.mihomeOpen = new Set();
       this.mihomeProfiles = {};
       this.mihomeStatus = {};
+      this.biliQr = ""; this.biliUrl = ""; this.biliReads = 0; this.biliPolling = false;
       this.click = event => this.onClick(event);
       this.change = event => this.onChange(event);
       root.addEventListener("click", this.click); root.addEventListener("change", this.change);
@@ -80,11 +82,11 @@ window.CompanionNativeExtensionManagement = (() => {
       if (node) { node.textContent = message; node.classList.toggle("is-error", failed); }
     }
     render() {
-      if (!["reality", "live", "game"].includes(this.name)) { this.root.innerHTML = ""; return; }
+      if (!["reality", "live", "game", "bili"].includes(this.name)) { this.root.innerHTML = ""; return; }
       if (!this.record.management) {
         const heading = this.name === "game" ? "游戏引擎与公网访问管理" : "连接与设备管理";
         this.root.innerHTML = `<section class="native-management"><h4>${heading}</h4><p>管理状态尚未读取。</p><button class="button small" type="button" data-native-management-refresh>重新读取管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></section>`;
-      } else this.root.innerHTML = this.name === "reality" ? this.reality() : this.name === "game" ? this.game() : this.live();
+      } else this.root.innerHTML = this.name === "reality" ? this.reality() : this.name === "game" ? this.game() : this.name === "bili" ? this.bili() : this.live();
       const icons = this.root.querySelectorAll?.("[data-lucide]");
       if (icons?.length && window.lucide?.createIcons) {
         window.lucide.createIcons({ nodes: [...icons], attrs: { "aria-hidden": "true" } });
@@ -96,6 +98,22 @@ window.CompanionNativeExtensionManagement = (() => {
       }
       this.updateButtons(); this.notice(this.message || "", this.failed);
       this.scheduleRead();
+    }
+    bili() {
+      const data = this.record.management || {};
+      const logged = data.logged_in === true;
+      const state = logged ? "已登录" : data.pending ? "等待扫码确认" : "尚未登录";
+      const qr = qrSource(this.biliQr);
+      if (logged || !data.pending) this.biliUrl = "";
+      const qrMarkup = !logged && qr
+        ? `<div class="native-management-qr"><img src="${escape(qr)}" alt="B 站登录二维码" width="180" height="180"><p>用手机 B 站扫码，扫完这里会自动确认。</p></div>`
+        : !logged && this.biliUrl
+          ? `<p class="native-management-login-detail">二维码没能显示，可以直接打开这个链接登录：${escape(this.biliUrl)}</p>` : "";
+      const detail = logged
+        ? (data.can_refresh ? "凭据快过期时会自动续期。" : "缺续期凭据，过期后要重新扫码。")
+        : "登录后她才能看需要登录的内容、回评论与私信。";
+      const mid = data.self_mid ? `<small class="native-management-muted">已绑定 UID ${escape(String(data.self_mid))}</small>` : "";
+      return `<div class="native-management"><details open><summary>B 站账号 <span>${escape(state)}</span></summary><div class="native-management-body"><div class="native-management-actions">${this.button("bili_login_start", logged ? "重新扫码" : "扫码登录")}${this.button("bili_login_poll", "检查登录")}</div>${qrMarkup}<p class="native-management-muted">${escape(detail)}</p>${mid}</div></details><div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div></div>`;
     }
     reality() {
       const data = this.record.management, mi = data.mihome || {}, auth = mi.auth || {}, login = mi.login || {};
@@ -550,6 +568,32 @@ window.CompanionNativeExtensionManagement = (() => {
       if (this.name !== "reality" || !login?.running || this.timer || this.reads >= 75) return;
       this.timer = setTimeout(async () => { this.timer = null; this.reads++; if (this.current()) await this.read(); }, 2000);
     }
+    async pollBili() {
+      if (!this.current() || this.biliPolling || this.blocked) return;
+      this.biliPolling = true;
+      try {
+        const record = await window.CompanionProduct.request("POST", "extensions/action",
+          {extension_id:"bili", action:"bili_login_poll", payload:{}}, {timeoutMs:30000});
+        if (!this.current()) return;
+        if (!record?.management) throw {code:"invalid_response"};
+        this.record = record;
+        const status = record.result?.status;
+        if (status === 0) { this.biliQr = ""; this.biliReads = 0; this.notice("登录成功。"); }
+        else if (status === 86038) { this.biliQr = ""; this.biliReads = 0; this.notice(record.result?.message || "二维码已过期，请重新生成。", true); }
+        else this.notice(record.result?.message || "等待扫码…");
+        this.render();
+      } catch (error) {
+        if (this.current()) { this.biliQr = ""; this.notice(errors[error?.code] || "登录状态暂不可确认，请重新生成二维码。", true); this.render(); }
+      } finally {
+        this.biliPolling = false;
+        this.scheduleBiliPoll();
+      }
+    }
+    scheduleBiliPoll() {
+      const pending = this.record.management?.pending === true;
+      if (this.name !== "bili" || !pending || !this.biliQr || this.timer || this.biliReads >= 75) return;
+      this.timer = setTimeout(() => { this.timer = null; this.biliReads++; if (this.current()) this.pollBili(); }, 2000);
+    }
     async run(action, payload) {
       if (this.busy || this.blocked || !this.current()) return;
       this.operation = (this.operation || 0) + 1;
@@ -613,9 +657,16 @@ window.CompanionNativeExtensionManagement = (() => {
           this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:!confirmed,
             message:`${payload?.action || "设置"}：${confirmed ? "已确认执行。" : "已发出，但设备未确认；请刷新状态核对。"}`};
         }
+        if (action === "bili_login_start") {
+          this.biliQr = String(record.result?.qr || "");
+          this.biliUrl = this.biliQr ? "" : String(record.result?.url || "");
+          this.biliReads = 0;
+        }
         this.render();
         if (record.result?.confirmation_required) this.notice(record.result.prompt || "请由本人在私聊中完成音频授权确认。");
         else if (action === "request_auth" && record.management.authenticated !== true) this.notice("授权还未完成。请到 VTube Studio 弹窗中点“允许”，再重新连接核对。", true);
+        else if (action === "bili_login_start") { this.notice("用手机 B 站扫码；扫完这里会自动确认。"); this.scheduleBiliPoll(); }
+        else if (action === "bili_login_poll") { const status = record.result?.status; this.notice(record.result?.message || "已检查登录状态。", status !== 0 && status !== 86090); }
         else if (action === "mihome_start_login") { this.reads = 0; this.notice("登录已发起，正在生成二维码；显示后用米家 App 扫描并确认。"); this.scheduleRead(); }
         else if (action === "mihome_sync_devices") this.notice("设备已同步；原本没有别名的设备已按米家名称自动填好，确认后点「允许全部设备」即可。");
         else if (action === "test_camera") this.notice(this.cameraTestResult.message, this.cameraTestResult.status === "error");

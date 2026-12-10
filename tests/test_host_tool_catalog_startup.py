@@ -21,7 +21,7 @@ class HostToolCatalogStartupTests(MultiFixture, unittest.IsolatedAsyncioTestCase
             native_actions = {item.descriptor.tool.action for item in self.controller.native_extensions.declarations()}
             qzone_actions = {item.tool.action for item in tool_descriptors()}
             expected_actions = native_actions | qzone_actions
-            self.assertEqual(len(self.controller.native_extensions._bundled_extensions), 7)
+            self.assertEqual(len(self.controller.native_extensions._bundled_extensions), 8)
             self.assertGreater(len(expected_actions), MAX_TOOL_CATALOG)
             self.assertEqual(set(self.controller.session.application.external.providers), expected_actions)
             await self.controller.terminate()

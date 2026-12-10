@@ -357,7 +357,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
     async def configure_service(self, extension_id, updates, revision):
         async with self._services_lock:
             lease = self._lease(extension_id)
-            if self._closed or lease is None or extension_id not in ("reality", "together", "game", "live"):
+            if self._closed or lease is None or extension_id not in ("reality", "together", "game", "live", "bili"):
                 raise TaskError("native_settings_unavailable", "this extension has its own settings page")
             settings = lease.instance.config
             if revision != settings.revision():

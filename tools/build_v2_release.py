@@ -67,6 +67,17 @@ NATIVE_EXTENSION_FILES = {
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/index.mjs",
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/chunk-WF7NFOHV.mjs",
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/LICENSE"),
+    # The B站 module keeps its mirrored upstream sources under ``source/``. Listing
+    # the package entry points here is enough: the collector walks
+    # ``astrbot_host`` recursively, so the whole mirror is packaged, and a missing
+    # entry point would fail the inventory check below.
+    "bili": ("companion_v2/bili/provider.py",
+             "astrbot_host/native_extensions/bili/runtime.py",
+             "astrbot_host/native_extensions/bili/host.py",
+             "astrbot_host/native_extensions/bili/settings-schema.json",
+             "astrbot_host/native_extensions/bili/settings-defaults.json",
+             "astrbot_host/native_extensions/bili/source/__init__.py",
+             "astrbot_host/native_extensions/bili/source/core/__init__.py"),
 }
 NATIVE_ASSEMBLY_FILES = ("astrbot_host/native_extensions/__init__.py",
                          "astrbot_host/native_extensions/builtins.py",
@@ -108,6 +119,8 @@ EXCLUDED_DIRS = {
     "page-designs", "design-preview", "design-previews", "design-exports", "expression-redesign-20261007",
 }
 EXCLUDED_FILES = {
+    # 同步基线是开发元数据（记源 commit 与逐文件 SHA），不是运行时资源。
+    "astrbot_host/native_extensions/bili/SYNC_BASELINE.json",
     # 生成物与开发快照：不是运行时资源。pages/ 下的这些文件此前有 14.06 MB
     # （压缩后 10.19 MB，占整包四分之一）被原样打进 ZIP——单个 theme-preview.html
     # 就占 25.2%。它们由 tools/build_*.py 按需生成，落点在 build/。

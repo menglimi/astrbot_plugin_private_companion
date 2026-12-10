@@ -69,14 +69,14 @@ class NativeServiceLifecycleTests(unittest.IsolatedAsyncioTestCase):
             "SELECT * FROM capability_authorizations", ())))
         self.assertEqual(reloaded.issues, ())
 
-    async def test_seven_modules_need_no_companion_stars_and_close_idempotently(self):
-        self.assertEqual(len(self.registry._bundled_extensions), 7)
+    async def test_bundled_modules_need_no_companion_stars_and_close_idempotently(self):
+        self.assertEqual(len(self.registry._bundled_extensions), 8)
         for lease in self.registry._bundled_extensions:
             self.acquire(lease.manifest.package.extension_id)
         await self.registry.start()
         await asyncio.gather(*(lease.start() for lease in self.registry._bundled_extensions))
         self.assertTrue(all(lease.state == "running" for lease in self.registry._bundled_extensions))
-        self.assertEqual(len(self.registry.declarations()), 63)
+        self.assertEqual(len(self.registry.declarations()), 92)
         await self.registry.aclose()
         await self.registry.aclose()
         self.assertTrue(all(not lease.current(self.context) for lease in self.registry._bundled_extensions))

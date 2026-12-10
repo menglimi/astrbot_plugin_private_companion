@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
 import base64
 import inspect
 import time
@@ -334,6 +336,114 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
     if getter("provider_request") is not None:
         return True
     return _has_populated_event_result(event)
+
+
+# B 站视频链接：BV 号或 av 号，允许省略协议与 www/m 前缀。
+_BILI_VIDEO_LINK = re.compile(
+    r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/(BV[0-9A-Za-z]{10}|av\d+)",
+    re.IGNORECASE)
+# 短链：b23.tv / bili2233.cn 后面只跟一串码，从链接本身看不出是哪个视频。
+_BILI_SHORT_LINK = re.compile(
+    r"(?:https?://)?(?:b23\.tv|bili2233\.cn)/[0-9A-Za-z]+",
+    re.IGNORECASE)
+
+_LOCAL_VIDEO_INFLIGHT_MAX = 4
+"""同时在途的视频文件上限。每个都要下载再抽帧，没有上限时一串文件能把磁盘写满。"""
+
+_LOCAL_VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv", ".flv", ".webm", ".avi", ".m4v", ".wmv")
+"""能当成视频看的后缀。认不出的不做猜测——按文件扩展名判断比按内容猜安全。"""
+
+_SHARED_INFLIGHT_MAX = 8
+"""同时在途的分享链接上限。短链要先联网展开，没有这个上限，一串链接就能把
+一次旁听放大成一串外发请求。"""
+
+
+def _active_bili_service(plugin):
+    """从 running application 里找 bili 原生服务；拿不到就 None。
+
+    找法收在 ``companion_v2/host/native_lookup.py``——可选 tool port 会包一层
+    ``CompositeAstrBotToolPort``，真正的 registry 藏在 ``ports`` 链里，tick 那边
+    要用同一套，不然两边会漂移。
+    """
+    from companion_v2.host.native_lookup import active_native_service
+
+    try:
+        session = plugin.staging.session
+        application = getattr(session, "application", None)
+    except Exception:
+        return None
+    if application is None or getattr(application, "state", None) != "running":
+        return None
+    return active_native_service(application, "bili")
+
+
+async def _watch_shared_bili(service, *, bvid: str = "", share_url: str = "",
+                             from_group: bool = False):
+    """看一眼这条链接：短链先展开，再问额度，最后才真的去看。
+
+    展开放在这里而不是旁听回调里，是因为它要联网：回调本身必须在事件循环里
+    立刻返回，否则一条私聊会卡住回复。
+    """
+    try:
+        if not bvid:
+            from .companion_v2.bili.shortlink import expand_short_link
+
+            bvid = await expand_short_link(share_url)
+            if not bvid:
+                return
+        if not service.shared_link_allowed(bvid, from_group=from_group):
+            return
+        await service.watch_shared_link(bvid, from_group=from_group)
+    except Exception as error:  # noqa: BLE001 - 后台任务失败只记日志
+        logger.warning("[CompanionV2] 看分享链接失败 error_type=%s", type(error).__name__)
+
+
+def _local_video_component(event):
+    """从这条消息里找出一个视频文件组件；没有就返回 None。
+
+    ``Video`` 是平台原生视频，``File`` 是当文件发的（很多人直接拖文件进来）。
+    两者都认，但只看后缀——认不出的不当视频。
+    """
+    try:
+        components = event.get_messages()
+    except Exception:  # noqa: BLE001 - 取不到组件就是没有
+        return None
+    for component in components or ():
+        name = type(component).__name__
+        if name == "Video":
+            return component
+        if name == "File":
+            raw = str(getattr(component, "name", "") or getattr(component, "file_", "") or "")
+            if raw.lower().endswith(_LOCAL_VIDEO_SUFFIXES):
+                return component
+    return None
+
+
+async def _watch_local_bili_video(service, component, *, from_group: bool = False):
+    """把一个视频文件交给她看：先落到本地路径，再走分析链路。
+
+    下载与落盘都在这里（后台任务），旁听回调本身不碰 I/O。任何失败只记日志——
+    她看不到这个文件不是用户能处理的事故。
+    """
+    try:
+        component_type = type(component).__name__
+        if component_type == "Video":
+            # Video 自己会处理 URL / base64 / 本地路径三种来源，还给本地路径
+            path = await component.convert_to_file_path()
+        else:
+            # File 只返回平台已经落好的路径；是 URL 的话说明没下载，当没看见
+            path = component.get_file(False)
+            if str(path or "").startswith(("http://", "https://", "base64://", "data:")):
+                return
+            if path and not os.path.exists(str(path)):
+                return
+        if not path:
+            return
+        title = str(getattr(component, "name", "") or getattr(component, "file_", "")
+                    or "").strip()
+        await service.analyze_local_video(str(path), title=title, from_group=from_group)
+    except Exception as error:  # noqa: BLE001 - 后台任务失败只记日志
+        logger.warning("[CompanionV2] 看本地视频失败 error_type=%s", type(error).__name__)
 
 
 @register(
@@ -1818,6 +1928,92 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def receive_companion_dsh_command(self, event: AstrMessageEvent):
         from .astrbot_host.dsh.commands import handle_command
         await handle_command(self, event)
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
+        priority=-100000)
+    async def observe_shared_bili_link(self, event: AstrMessageEvent):
+        """旁听私聊与群聊里的 B 站链接，让她看一眼。
+
+        **不 stop_event、不改回复**——这条只写她自己的时间线，正常对话照旧。
+        开关关着、额度用完、或这条刚看过，就什么都不做。
+
+        群聊里只认主人发的：群里什么人都有，跟陌生人丢的链接既会刷爆额度，
+        也不安全。群聊还有一道独立的开关与额度，默认都是关的。
+        """
+        from_group = not event.is_private_chat()
+        if from_group and not event.is_admin():
+            return
+        text = getattr(event, "message_str", "") or ""
+        match = _BILI_VIDEO_LINK.search(text)
+        if match is not None:
+            bvid, share_url = match.group(1), ""
+            key = bvid
+        else:
+            short = _BILI_SHORT_LINK.search(text)
+            if short is None:
+                return
+            bvid = ""
+            share_url = short.group(0)
+            if not share_url.lower().startswith("http"):
+                share_url = "https://" + share_url
+            key = share_url.lower()
+        service = _active_bili_service(self)
+        if service is None:
+            return
+        # 同一条链接连着发两次时，「展开 → 查额度 → 开始看」之间隔着两次 await，
+        # 两次旁听会都通过检查、各跑一遍模型。用一个进程内的在途集合补上这个窗口
+        # ——它是同步的，在同一个事件循环调度里不会被插队。
+        # 短链在展开前还不知道 BV 号，所以去重键用原始链接文本。
+        inflight = getattr(self, "_shared_inflight", None)
+        if inflight is None:
+            inflight = self._shared_inflight = set()
+        if key in inflight or len(inflight) >= _SHARED_INFLIGHT_MAX:
+            return
+        inflight.add(key)
+        task = asyncio.create_task(
+            _watch_shared_bili(service, bvid=bvid, share_url=share_url,
+                               from_group=from_group))
+        task.add_done_callback(lambda _t, k=key: inflight.discard(k))
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
+        priority=-100001)
+    async def observe_local_bili_video(self, event: AstrMessageEvent):
+        """旁听私聊与群聊里的视频文件，让她看一眼。
+
+        **不 stop_event、不改回复**——正常对话照旧，只在开关开着时起一个后台任务。
+        视频文件要下载/落到本地，所以只在这里认组件、取路径的事交给后台。
+
+        群聊里只认主人发的，且走独立的开关与额度——理由同 B 站链接那条。
+        """
+        from_group = not event.is_private_chat()
+        if from_group and not event.is_admin():
+            return
+        service = _active_bili_service(self)
+        if service is None:
+            return
+        try:
+            if not service.local_file_allowed(from_group=from_group):
+                return
+        except Exception:  # noqa: BLE001 - 旁听不许出错，出错就当没看见
+            return
+        component = _local_video_component(event)
+        if component is None:
+            return
+        key = str(getattr(component, "file", "") or getattr(component, "url", "")
+                  or getattr(component, "path", "") or "")
+        if not key:
+            return
+        inflight = getattr(self, "_local_video_inflight", None)
+        if inflight is None:
+            inflight = self._local_video_inflight = set()
+        if key in inflight or len(inflight) >= _LOCAL_VIDEO_INFLIGHT_MAX:
+            return
+        inflight.add(key)
+        task = asyncio.create_task(
+            _watch_local_bili_video(service, component, from_group=from_group))
+        task.add_done_callback(lambda _t, k=key: inflight.discard(k))
 
     def _core_reply_owner_token(self):
         # The token captures the running shared host session as well as this

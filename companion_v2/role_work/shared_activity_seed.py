@@ -202,7 +202,7 @@ def build_together_diary_seed(
         activity_kind = "together_watch"
         verb = "一起看了"
         mood = "warm"
-    clean_title = _clean(title, limit=100) or ("共读时光" if activity_kind == "together_read" else "一起看片")
+    clean_title = _clean(title, limit=100) or ("共读时光" if activity_kind == "together_read" else "一起看视频")
     progress = _clean(chapter_or_progress, limit=80)
     clean_summary = _clean(summary, limit=420)
     if not clean_summary:

@@ -24,7 +24,7 @@ from .settings import ExtensionSettings
 IMAGE_EXTENSION_ID = "image"
 SCREEN_EXTENSION_ID = "companion.screen.native"
 LEGACY_SCREEN_EXTENSION_ID = "companion.screen"
-MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "game", "live",
+MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "game", "live", "bili",
     IMAGE_EXTENSION_ID, SCREEN_EXTENSION_ID, LEGACY_SCREEN_EXTENSION_ID})
 
 
@@ -165,6 +165,21 @@ def _bundled_module_hash(name: str) -> str:
     if name == "live":
         from companion_v2.live import provider as live_provider
         return hashlib.sha256(Path(live_provider.__file__).read_bytes()).hexdigest()
+    if name == "bili":
+        # 行为由两处决定：companion_v2 的契约/存储层，和 native 侧的宿主适配。
+        # `source/` 是外部数据（89 个文件），逐字节计入太贵；但**基线文件必须算**——
+        # 同步脚本改了镜像内容却不动产物哈希的话，装载层会认为「版本没变」而不重载，
+        # 于是行为变了、进程里跑的还是旧的。
+        from companion_v2.bili import provider as bili_provider
+        from astrbot_host.native_extensions import bili as bili_extension
+        extension_dir = Path(bili_extension.__file__).parent
+        files = sorted(Path(bili_provider.__file__).parent.glob("*.py"))
+        files += sorted(extension_dir.glob("*.py"))
+        baseline = extension_dir / "SYNC_BASELINE.json"
+        if baseline.is_file():
+            files.append(baseline)
+        return hashlib.sha256(b"".join(path.read_bytes() for path in files
+                                       if path.is_file())).hexdigest()
     if name == "game":
         from companion_v2.games.native import provider as game_provider
         source = Path(game_provider.__file__)
@@ -218,7 +233,8 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
         return BundledNativeLease(SCREEN_PACKAGE_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, SCREEN_EXTENSION_ID, "屏幕台", name))
     from importlib import import_module
-    labels = {"reality": "现实设备台", "together": "共处电话", "game": "游戏棋桌", "live": "直播与表演"}
+    labels = {"reality": "现实设备台", "together": "共处电话", "game": "游戏棋桌",
+              "live": "直播与表演", "bili": "B站"}
     config = ExtensionSettings(root, name)
     module = import_module("." + name + ".runtime", __package__)
     runtime = getattr(module, name.title() + "Runtime")(context, config, config.root, controller)
@@ -233,7 +249,7 @@ def create_bundled_extensions(data_root: Path, *, now=None, context=None, contro
     leases, issues = [], []
     names = ["content", "image", "screen"]
     if context is not None and controller is not None:
-        names.extend(("reality", "together", "game", "live"))
+        names.extend(("reality", "together", "game", "live", "bili"))
     for name in names:
         try:
             leases.append(create_bundled_extension(root, name, now=now, context=context, controller=controller))

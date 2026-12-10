@@ -40,6 +40,7 @@ from .reality_access_api import RealityAccessWebAPI
 from .screen_access_api import ScreenAccessWebAPI
 from .game_access_api import GameAccessWebAPI
 from .native_extension_api import NativeExtensionWebAPI
+from .native_extensions.bili.web_api import BiliPageWebAPI
 from .account_session_api import AccountSessionWebAPI
 from .image_material_api import ImageMaterialsWebAPI
 from .qzone_api import QzoneWebAPI
@@ -182,6 +183,8 @@ class StagingWebAPI:
             all_routes += PerceptionWebAPI(self.controller).routes()
             all_routes += NativeExtensionWebAPI(self.controller).routes()
             all_routes += NativePerceptionWebAPI(self.controller).routes()
+            # B站 拓展页的记录读口。记录里有评论原文与私信对象，逐请求鉴权。
+            all_routes += BiliPageWebAPI(self.controller).routes()
             all_routes += HuaweiHealthWebAPI(self.controller).routes()
             all_routes += ConfigurationWebAPI(self.controller).routes()
             if self.setup is None:

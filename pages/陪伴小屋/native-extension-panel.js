@@ -1,12 +1,13 @@
 /* Settings and lifecycle for capability services owned by the V2 plugin. */
 "use strict";
 window.CompanionNativeExtensionPanel = (() => {
-  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演"};
+  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演", bili:"B站"};
   const descriptions = {
     reality:"连接手机、摄像头和家居设备；在当前会话中按授权使用。",
     together:"配置实时房间、语音、一起看和一起阅读。",
     game:"管理聊天内游戏、网页房间与棋类引擎。",
     live:"连接 VTube Studio、直播间、OBS 和字幕，调整角色的表演。",
+    bili:"搜索、看视频、评价与写操作开关；凭据、画面分析与日程刷视频。",
   };
   /* mobile config groups */
   const MOBILE_SETTING_GROUPS = [
@@ -259,7 +260,7 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<header class="native-extension-head"><div><span class="native-extension-kicker">V2 内置能力</span><h3>${escape(names[this.name])}</h3><p>${escape(descriptions[this.name])}</p></div><div data-native-runtime></div></header><div class="native-extension-lifecycle" data-native-lifecycle></div>`;
       const mobileLink = this.name === "reality" && !mobileOnly && this.record.schema.mobile
         ? '<button class="button small native-extension-device-link" type="button" data-go="manage" data-manage="mobile"><i data-lucide="link-2" aria-hidden="true"></i>手机端连接</button>' : "";
-      const management = !mobileOnly && ["reality", "live", "game"].includes(this.name)
+      const management = !mobileOnly && ["reality", "live", "game", "bili"].includes(this.name)
         ? '<div data-native-management></div>' : "";
       const searchLabel = mobileOnly ? "查找手机端连接设置项" : `查找${names[this.name]}设置项`;
       const search = mobileOnly

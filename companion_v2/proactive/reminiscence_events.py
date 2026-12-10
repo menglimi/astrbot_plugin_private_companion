@@ -155,7 +155,7 @@ class ReminiscenceContactEvents:
             "outcome": seed.outcome,
             "hook": seed.reminiscence_hook,
             "observed_at": seed.created_at,
-            "meaning": ("这是角色与当前用户此前一起看片、共读或下棋留下的真实共同经历记录；"
+            "meaning": ("这是角色与当前用户此前一起看视频、共读或下棋留下的真实共同经历记录；"
                         "可作为此刻自然回想起来的共同话题由头，带着轻松熟稔的余温顺口提起，"
                         "不生硬复述记录原文，也不夸大或编造未发生的细节。"),
         }

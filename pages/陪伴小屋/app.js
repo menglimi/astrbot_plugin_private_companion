@@ -33,7 +33,7 @@ const initial = {
   role:'chengxi', view:'scene', scene:'day', sceneMode:'auto', weather:'clear', labels:true, largeText:false, reduceMotion:false,
   roomLayouts:{}, roomHouseStyle:'classic',
   configSnapshotVersion:configSnapshot.version,
-  modules:{content:'unknown',image:'unknown',together:'unknown',game:'unknown',screen:'unknown',reality:'unknown',live:'unknown',...configuredModules},
+  modules:{content:'unknown',image:'unknown',together:'unknown',game:'unknown',screen:'unknown',reality:'unknown',live:'unknown',bili:'unknown',...configuredModules},
   notes:'下次去书店，想找一本有关植物的随笔。',
   diary:'下午的阳光落在书页上，刚好照亮了那句读了两遍的话。\n\n我把杯子挪到窗边，继续读了几页。没有急着读完，喜欢的句子就留在便签里。\n\n晚一些想出去走走。也许会路过那家还没进去过的小书店。',
   activityPaused:false,
@@ -1139,7 +1139,7 @@ function renderFurniturePanel(id){
   const actions=[];
   if(entry.tab)actions.push(`<button type="button" data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
   else if(entry.detail)actions.push(`<button type="button" class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
-  if(entry.cap&&['screen','reality','image','together','game','live','content'].includes(entry.cap)){
+  if(entry.cap&&['screen','reality','image','together','game','live','content','bili'].includes(entry.cap)){
     const section=({content:'output',image:'output',screen:'perception',reality:'perception'})[entry.cap]||'action';
     const targetAttr=entry.cap==='content'?' data-output-target="creation"':'';
     actions.push(`<button type="button" data-go="manage" data-manage="${section}"${targetAttr}>相关配置 ${I('arrow-up-right')}</button>`);
@@ -6733,7 +6733,7 @@ function contentAssembleButton(){
 }
 function capabilitySurface(key){
   if(['content','image','screen'].includes(key))return bundledCapabilitySurface(key);
-  if(['reality','together','game','live'].includes(key))return `${key==='game'?'<div data-game-access-host></div>':''}<div data-native-extension-host="${key}">${consoleLoading('正在读取内置能力设置…')}</div>`;
+  if(['reality','together','game','live','bili'].includes(key))return `${key==='game'?'<div data-game-access-host></div>':''}<div data-native-extension-host="${key}">${consoleLoading('正在读取内置能力设置…')}</div>`;
   return '';
 }
 function definitions(rows){return `<dl class="definition-list">${rows.map(([label,value])=>`<div class="definition-row"><dt>${label}</dt><dd>${value}</dd></div>`).join('')}</dl>`;}
@@ -6777,8 +6777,8 @@ function showDetail(id){
      一张只有「Content 授权：未装配」的静态卡片上，再也找不到装配按钮。 */
   if(id==='books'){openDetailDialog('创作书架',contentWorkspaceSurface());return;}
   const cap=id==='books'?'content':id==='album'?'image':id==='discoveries'?'news':id.startsWith('cap-')?id.slice(4):null;
-  if(['reality','together','game','live'].includes(cap)){
-    const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',game:'游戏棋桌',live:'直播与表演'})[cap];
+  if(['reality','together','game','live','bili'].includes(cap)){
+    const label=product.capability(cap)?.label||({reality:'现实触及',together:'一起房间',game:'游戏棋桌',live:'直播与表演',bili:'B站'})[cap];
     openDetailDialog(label,capabilitySurface(cap));return;
   }
   if(cap&&![].includes(cap)){

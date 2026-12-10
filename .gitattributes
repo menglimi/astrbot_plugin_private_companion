@@ -20,6 +20,14 @@ docs/V1_CONFIG_BY_SEGMENT_20260925.csv binary
 pages/陪伴小屋/assets/voxel-room.js -whitespace
 *.py whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
 
+# 镜像源码由 tools/sync_bili_source.py 逐字节复制，SYNC_BASELINE.json 按字节算
+# SHA-256。任何换行符转换都会让别人的 --check 报「全部文件被修改」，所以这一棵
+# 子树保持原样存储，不参与 text=auto。
+#
+# -whitespace 同样必要：上游用的是 CRLF，而 CI 的 `git show --check` 会把每行
+# 结尾的 \r 报成 trailing whitespace（实测 extension_api_v1.json 整份命中）。
+/astrbot_host/native_extensions/bili/source/** -text -whitespace
+
 # Keep these development files out of the source ZIP used by AstrBot Market.
 /docs/design-previews export-ignore
 /tests export-ignore
