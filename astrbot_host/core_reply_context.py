@@ -41,7 +41,7 @@ from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCT
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
-from companion_v2.execution.models import TaskError, digest, encode, require
+from companion_v2.execution.models import TaskError, digest, encode, encode_prompt, require
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION as SENT_MESSAGE_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.agenda.planning_config import (
@@ -69,6 +69,27 @@ from .core_reply_mobile import (
 
 logger = logging.getLogger(__name__)
 _DAILY_PIN_CACHE_LOCK = threading.Lock()
+_BIOMIMETIC_RECALL_LOCK = threading.Lock()
+
+
+def _ensure_biomimetic_recall_memory(application):
+    """Lazily initialize a bounded per-application BiomimeticRecallMemory tracker."""
+    if application is None:
+        return None
+    existing = getattr(application, "_biomimetic_recall_memory", None)
+    if existing is not None:
+        return existing
+    with _BIOMIMETIC_RECALL_LOCK:
+        existing = getattr(application, "_biomimetic_recall_memory", None)
+        if existing is not None:
+            return existing
+        from .core_reply_biomimetic_recall import BiomimeticRecallMemory
+        tracker = BiomimeticRecallMemory()
+        try:
+            setattr(application, "_biomimetic_recall_memory", tracker)
+        except (AttributeError, TypeError):
+            return None
+        return tracker
 
 
 def _ensure_daily_pin_cache(application):
@@ -176,6 +197,7 @@ class CoreReplyPrompt:
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
     section_snapshots: tuple[dict, ...] = ()
+    outfit_revision: str = ""
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -338,9 +360,16 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["desktop_presence"] = desktop_presence_window_capable(application, context, at)
         features["desktop_live_capture"] = desktop_live_capture_window_capable(application, context, at)
 
+        mem_ctx_owner = getattr(messages, "memory_context", None)
+        mem_delegated_feature = False
+        if mem_ctx_owner is not None and callable(getattr(mem_ctx_owner, "delegated", None)):
+            try:
+                mem_delegated_feature = bool(mem_ctx_owner.delegated(context))
+            except TypeError:
+                mem_delegated_feature = bool(mem_ctx_owner.delegated())
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
-        if legacy_owner is None:
+        if legacy_owner is None or mem_delegated_feature:
             features["legacy_memory"] = False
         else:
             try:
@@ -652,8 +681,10 @@ def _memory_materials(owner, context, native_input, at, timezone_name):
     return owner.contributions(snapshot, context)
 
 
-def _legacy_memory_materials(memory, context, native_input, at, timezone_name):
-    """Recall mapped historical material even when an external plugin owns live memory."""
+def _legacy_memory_materials(memory, context, native_input, at, timezone_name, *, delegated=False):
+    """Recall mapped historical material when V2 owns foreground recall (skipped when delegated)."""
+    if delegated:
+        return ()
     from companion_v2.memory.time_intent import absolute_day_window
     legacy = getattr(getattr(memory, "query", None), "legacy", None)
     if legacy is None:
@@ -802,7 +833,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
-        from .core_reply_extra_slimmer import window_role_state_schedule
+        from .core_reply_extra_slimmer import slim_role_state_payload
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -835,7 +866,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
             materials,
-            transform=lambda p: window_role_state_schedule(p, now=at),
+            transform=lambda p: slim_role_state_payload(p, now=at),
         )
 
     def expression_preferences():
@@ -900,20 +931,25 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         live_render_fn,
         *,
         delta_section_name=None,
+        empty_pin_delta_section_name=None,
         has_owner=True,
         emit_live_delta_when_changed=False,
+        revision=None,
+        pin_empty=True,
     ):
-        """Pin a Layer-2 section per (context.key, scope, local_day) with empty-sentinel lock.
+        """Pin a Layer-2 section per (context.key, scope, local_day[, revision]) with optional empty-sentinel lock.
 
-        - When initially empty on the first turn of the day, pins an empty sentinel so a
-          later mid-day write does NOT shift ``system_prompt``; instead, the newly arrived
-          content is routed to Zone C (``delta_section_name``) with zero information loss.
+        - When initially empty on the first turn of the day (and ``pin_empty`` is True),
+          pins an empty sentinel so a later mid-day write does NOT shift ``system_prompt``;
+          instead, the newly arrived content is routed to Zone C with zero information loss.
         - When previously non-empty pinned and now empty/revoked, immediately evicts the
           stale Layer-2 entry so deleted/revoked data is never leaked.
         - When ``emit_live_delta_when_changed`` is True and mid-day content updates while
           Layer-2 stays pinned, routes the updated text to Zone C without busting KV-Cache.
+        - When ``revision`` is supplied (e.g. ``outfit_revision``), bumping it immediately
+          refreshes the Layer-2 pinned block while remaining cache-stable for identical revisions.
         """
-        deferred_delta: list[Any] = []
+        deferred_delta: list[tuple[str, Any]] = []
 
         def _load_stable():
             try:
@@ -932,28 +968,32 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                         scope_kind=pin_scope,
                         local_day=pin_day,
                         section=section_name,
+                        revision=revision,
                     ):
                         invalidate_daily_pin_cache(
                             application, context_key=pin_context_key, section=section_name,
                         )
-                    elif has_owner:
+                    elif has_owner and pin_empty:
                         pin_cache.pin_empty_sentinel(
                             role_key=pin_context_key,
                             scope_kind=pin_scope,
                             local_day=pin_day,
                             section=section_name,
+                            revision=revision,
                         )
                 return ""
             if pin_cache is None or not pin_context_key:
                 return live
-            if pin_cache.is_empty_pinned(
+            if pin_empty and pin_cache.is_empty_pinned(
                 role_key=pin_context_key,
                 scope_kind=pin_scope,
                 local_day=pin_day,
                 section=section_name,
+                revision=revision,
             ):
-                if delta_section_name:
-                    deferred_delta.append(live)
+                target_name = empty_pin_delta_section_name or delta_section_name
+                if target_name:
+                    deferred_delta.append((target_name, live))
                 return ""
             pinned = pin_cache.get_or_pin(
                 role_key=pin_context_key,
@@ -961,14 +1001,16 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 local_day=pin_day,
                 section=section_name,
                 loader=lambda: live_text,
+                revision=revision,
             )
             if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
-                deferred_delta.append(live)
+                deferred_delta.append((delta_section_name, live))
             return pinned
 
         optional(section_name, _load_stable, stable=pin_cache is not None)
-        if delta_section_name and deferred_delta:
-            optional(delta_section_name, lambda: deferred_delta[0], stable=False)
+        if deferred_delta:
+            target_name, delta_block = deferred_delta[0]
+            optional(target_name, lambda: delta_block, stable=False)
 
     if context.scope.kind is ScopeKind.GROUP:
         optional("person_card", lambda: _group_material_section(
@@ -1038,7 +1080,17 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         return linked_context(application, context, at=at,
                               before=_input_received_at(native_input, at))
 
-    optional("account_links", account_link_context)
+    if context.scope.kind is ScopeKind.PRIVATE and pin_cache is not None and pin_context_key:
+        _pin_static_section(
+            "account_links",
+            account_link_context,
+            delta_section_name="account_links_delta",
+            empty_pin_delta_section_name="account_links",
+            has_owner=True,
+            emit_live_delta_when_changed=True,
+        )
+    else:
+        optional("account_links", account_link_context)
     def cross_window_context_section():
         try:
             settings = perception_settings() if context.scope.kind is ScopeKind.PRIVATE else PERCEPTION_DEFAULTS
@@ -1196,12 +1248,51 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         if personal_dates["entries"] or personal_dates.get("auto_anniversaries"):
             perception_data["personal_date_context"] = personal_dates
             instructions.append(PERSONAL_DATE_INSTRUCTION)
-        return {"context": encode(perception_data), "instructions": tuple(instructions),
-                "guidance": settings["guidance"].strip(),
-                "options": tuple(settings[name] for name in (
-                    "platform_enabled", "model_route_enabled", "configured_modalities_enabled"))}
+        daily_calendar_static = None
+        daily_outfit_static = None
+        outfit_revision = ""
+        if context.scope.kind is ScopeKind.PRIVATE and pin_cache is not None and pin_context_key:
+            from .core_reply_extra_slimmer import split_daily_static_perception
+            perception_data, daily_calendar_static, daily_outfit_static, outfit_revision = (
+                split_daily_static_perception(perception_data)
+            )
+        return {
+            "context": encode(perception_data),
+            "instructions": tuple(instructions),
+            "guidance": settings["guidance"].strip(),
+            "options": tuple(settings[name] for name in (
+                "platform_enabled", "model_route_enabled", "configured_modalities_enabled")),
+            "daily_calendar_static": daily_calendar_static,
+            "daily_outfit_static": daily_outfit_static,
+            "outfit_revision": outfit_revision,
+        }
 
     perception = optional("perception", conversation_perception, include_in_background=False)
+    resolved_outfit_revision = ""
+    if context.scope.kind is ScopeKind.PRIVATE and isinstance(perception, dict) and pin_cache is not None and pin_context_key:
+        daily_calendar_static = perception.get("daily_calendar_static")
+        _pin_static_section(
+            "daily_calendar_pinned",
+            lambda data=daily_calendar_static: (
+                "\n\n【当日日历与纪念日】\n" + encode_prompt(data)
+                if isinstance(data, Mapping) and data
+                else ""
+            ),
+            delta_section_name="daily_calendar_delta",
+            has_owner=True,
+            emit_live_delta_when_changed=True,
+        )
+        daily_outfit_static = perception.get("daily_outfit_static")
+        resolved_outfit_revision = str(perception.get("outfit_revision") or "")
+        if isinstance(daily_outfit_static, Mapping) and daily_outfit_static:
+            _pin_static_section(
+                "daily_outfit_pinned",
+                lambda data=daily_outfit_static: "\n\n【当日穿搭计划】\n" + encode_prompt(data),
+                has_owner=True,
+                emit_live_delta_when_changed=False,
+                revision=resolved_outfit_revision,
+                pin_empty=False,
+            )
 
     if context.scope.kind is ScopeKind.PRIVATE:
 
@@ -1308,10 +1399,11 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
-        optional("legacy_memory", lambda: _material_section("迁入的历史资料",
-            LEGACY_MEMORY_INSTRUCTION,
-            _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     conversation_timezone()[0])))
+        if not mem_delegated:
+            optional("legacy_memory", lambda: _material_section("迁入的历史资料",
+                LEGACY_MEMORY_INSTRUCTION,
+                _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
+                                         conversation_timezone()[0], delegated=mem_delegated)))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
@@ -1320,10 +1412,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         def private_life():
             nonlocal life_materials
+            from .core_reply_biomimetic_recall import apply_biomimetic_life_recall
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
-            return _material_section("角色生活", life_reference_instruction(prompt_overrides), life_materials)
+            recall_memory = _ensure_biomimetic_recall_memory(application)
+            recalled = apply_biomimetic_life_recall(
+                life_materials,
+                query_text=str(getattr(native_input, "text", "") or ""),
+                now=at,
+                scope_key=pin_context_key,
+                recall_memory=recall_memory,
+            )
+            return _material_section("角色生活", life_reference_instruction(prompt_overrides), recalled)
 
         def private_public_reading():
             settings = perception_settings()
@@ -1556,6 +1657,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
         section_snapshots=tuple(section_snapshots),
+        outfit_revision=resolved_outfit_revision,
     )
 
 

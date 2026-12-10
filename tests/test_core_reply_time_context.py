@@ -139,7 +139,10 @@ class CoreReplyTimeContextTests(unittest.IsolatedAsyncioTestCase):
                 application, context, NS(text="今天是什么日子", event_id="anniversary-question"),
                 at=datetime(2026, 10, 23, 8, 0, tzinfo=timezone.utc))
         perception = json.loads(prompt.perception_context)
-        self.assertEqual(perception["personal_date_context"]["auto_anniversaries"], [anniversary])
+        self.assertNotIn("personal_date_context", perception)
+        self.assertIn("【当日日历与纪念日】", prompt.stable_instruction)
+        self.assertIn("第一次认真说出喜欢", prompt.stable_instruction)
+        self.assertIn("auto_anniversaries", prompt.stable_instruction)
         self.assertTrue(any("auto_anniversaries" in item for item in prompt.perception_instructions))
 
     def test_stable_role_guidance_is_separate_from_turn_background(self):
@@ -220,12 +223,10 @@ class CoreReplyTimeContextTests(unittest.IsolatedAsyncioTestCase):
 
         prompt = build_core_reply_prompt(application, context, native_input, at=at)
         perception = json.loads(prompt.perception_context)
-        self.assertEqual(perception["personal_date_context"]["entries"], [
-            {"subject": "role", "label": "角色生日", "date": "2026-10-24",
-             "days_until": 1, "calendar": "gregorian"},
-            {"subject": "user", "label": "对方生日", "date": "2026-10-24",
-             "days_until": 1, "calendar": "gregorian"},
-        ])
+        self.assertNotIn("personal_date_context", perception)
+        self.assertIn("【当日日历与纪念日】", prompt.stable_instruction)
+        self.assertIn("角色生日", prompt.stable_instruction)
+        self.assertIn("对方生日", prompt.stable_instruction)
         self.assertTrue(any("先自然说明与当前日期相符的个人日期" in item
                             for item in prompt.perception_instructions))
 

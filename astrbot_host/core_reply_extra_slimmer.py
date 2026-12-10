@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
+import hashlib
 import json
 import threading
 from typing import Any
@@ -44,6 +45,50 @@ _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days",
 _SCHEDULE_LIST_KEYS = ("schedule", "schedule_items", "items", "today_schedule")
 _MAX_INSPIRATIONS_IN_CHAT = 1
 _MAX_INSPIRATION_CHARS = 240
+
+_COMPLETED_ACTIVITY_STATES = frozenset({"completed", "done", "cancelled", "ended"})
+_STRIPPED_ACTIVITY_INTERNAL_KEYS = frozenset({
+    "id",
+    "activity_id",
+    "revision",
+    "sources",
+    "request_id",
+    "operation_id",
+    "owner_key",
+    "context_key",
+})
+_ACTIVE_SLEEP_STATES = frozenset({"sleeping", "interrupted"})
+_ACTIVE_SLEEP_VISIBLE_KEYS = (
+    "state",
+    "kind",
+    "started_at",
+    "planned_wake_at",
+    "slept_minutes",
+    "minutes_until_wake",
+    "wake_until",
+    "sleep_progress_note",
+    "pre_bedtime_state_stale",
+)
+_AWAKE_SLEEP_VISIBLE_KEYS = ("state", "ended_at", "slept_minutes")
+_CYCLE_TIMELINE_VISIBLE_KEYS = (
+    "phase",
+    "cycle_day",
+    "phase_day",
+    "phase_expression",
+    "expression_prompt",
+    "discomfort_guidance",
+)
+_DYNAMIC_CALENDAR_KEYS = frozenset({"timezone", "local_date", "local_time", "period", "timezone_mode"})
+_STATIC_DAILY_CALENDAR_KEYS = (
+    "weekday",
+    "fixed_gregorian_holiday",
+    "holiday",
+    "lunar_date",
+    "lunar_status",
+    "configured_annual_calendar",
+    "automatic_solar_terms",
+    "almanac",
+)
 
 
 def strip_metadata_shells(
@@ -248,6 +293,196 @@ def window_role_state_schedule(
     return out
 
 
+def _slim_sleep_execution(sleep_exec: Any) -> dict[str, Any] | None:
+    if not isinstance(sleep_exec, Mapping):
+        return None
+    raw_state = str(sleep_exec.get("state") or "").strip().casefold()
+    allowed = _ACTIVE_SLEEP_VISIBLE_KEYS if raw_state in _ACTIVE_SLEEP_STATES else _AWAKE_SLEEP_VISIBLE_KEYS
+    slimmed: dict[str, Any] = {}
+    for key in allowed:
+        val = sleep_exec.get(key)
+        if val is not None and val != "":
+            slimmed[key] = val
+    return slimmed or None
+
+
+def _slim_cycle_timeline(timeline: Any) -> dict[str, Any] | None:
+    if not isinstance(timeline, Mapping):
+        return None
+    applicability = timeline.get("applicability")
+    if isinstance(applicability, str) and applicability and applicability != "applicable":
+        return None
+    slimmed: dict[str, Any] = {}
+    for key in _CYCLE_TIMELINE_VISIBLE_KEYS:
+        val = timeline.get(key)
+        if val is not None and val != "":
+            slimmed[key] = val
+    return slimmed or None
+
+
+def _slim_simulation_block(simulation: Mapping[str, Any]) -> dict[str, Any]:
+    out = {
+        k: v for k, v in simulation.items()
+        if k not in ("basis", "revision", "sources")
+    }
+    if "sleep_execution" in out:
+        slim_sleep = _slim_sleep_execution(out["sleep_execution"])
+        if slim_sleep is not None:
+            out["sleep_execution"] = slim_sleep
+        else:
+            out.pop("sleep_execution", None)
+    if "cycle_timeline" in out:
+        slim_cycle = _slim_cycle_timeline(out["cycle_timeline"])
+        if slim_cycle is not None:
+            out["cycle_timeline"] = slim_cycle
+        else:
+            out.pop("cycle_timeline", None)
+    if "life_lease" in out and "active_episode" in out and out["life_lease"] == out["active_episode"]:
+        out.pop("life_lease", None)
+    return out
+
+
+def _slim_activities_block(activities: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw_items = activities.get("items")
+    if not isinstance(raw_items, list):
+        return dict(activities) if activities else None
+    kept: list[Any] = []
+    omitted_completed = 0
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            kept.append(item)
+            continue
+        state = str(item.get("state") or item.get("status") or "").strip().casefold()
+        if state in _COMPLETED_ACTIVITY_STATES:
+            omitted_completed += 1
+            continue
+        cleaned_item = {
+            k: v for k, v in item.items()
+            if k not in _STRIPPED_ACTIVITY_INTERNAL_KEYS and v is not None
+        }
+        if cleaned_item:
+            kept.append(cleaned_item)
+    if not kept:
+        if activities.get("state") == "unavailable":
+            return {"state": "unavailable"}
+        return None
+    result: dict[str, Any] = {"items": kept}
+    if omitted_completed > 0:
+        result["completed_omitted"] = omitted_completed
+    if activities.get("partial"):
+        result["partial"] = True
+    return result
+
+
+def slim_role_state_payload(
+    payload: Any,
+    *,
+    now: datetime | None = None,
+    prev_count: int = 1,
+    next_count: int = 2,
+) -> Any:
+    """Slim ``role_state`` payloads by removing completed historical activities, bulky IDs, and solver internals."""
+    if not isinstance(payload, Mapping):
+        return payload
+    out = strip_metadata_shells(dict(payload))
+    if not isinstance(out, dict):
+        return out
+
+    simulation = out.get("simulation")
+    if isinstance(simulation, Mapping):
+        out["simulation"] = _slim_simulation_block(simulation)
+    else:
+        if "sleep_execution" in out:
+            slim_sleep = _slim_sleep_execution(out["sleep_execution"])
+            if slim_sleep is not None:
+                out["sleep_execution"] = slim_sleep
+            else:
+                out.pop("sleep_execution", None)
+        if "cycle_timeline" in out:
+            slim_cycle = _slim_cycle_timeline(out["cycle_timeline"])
+            if slim_cycle is not None:
+                out["cycle_timeline"] = slim_cycle
+            else:
+                out.pop("cycle_timeline", None)
+
+    activities = out.get("activities")
+    if isinstance(activities, Mapping):
+        slim_activities = _slim_activities_block(activities)
+        if slim_activities is not None:
+            out["activities"] = slim_activities
+        else:
+            out.pop("activities", None)
+
+    return window_role_state_schedule(out, now=now, prev_count=prev_count, next_count=next_count)
+
+
+def compute_outfit_revision(outfit: Any) -> str:
+    """Return a deterministic cache-key revision token for today's outfit."""
+    if not isinstance(outfit, Mapping) or not outfit:
+        return ""
+    explicit = ""
+    for key in ("outfit_revision", "revision", "version", "planned_at", "updated_at"):
+        val = outfit.get(key)
+        if val is not None and str(val).strip():
+            explicit = str(val).strip()
+            break
+    prompt_text = str(outfit.get("prompt") or outfit.get("description") or "").strip()
+    local_date = str(outfit.get("local_date") or "").strip()
+    if not explicit and not prompt_text:
+        return ""
+    digest_hex = hashlib.sha256(f"{local_date}|{prompt_text}".encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{explicit}:{digest_hex}" if explicit else digest_hex
+
+
+def split_daily_static_perception(
+    perception_data: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None, str]:
+    """Split all-day static calendar/festival/anniversary and outfit blocks from per-turn perception.
+
+    Keeps volatile per-turn time fields (``timezone``, ``local_date``, ``local_time``,
+    ``period``, ``timezone_mode``) and live device/health/location telemetry in Zone C,
+    while moving static daily calendar/festival/solar-term/almanac, ``personal_date_context``,
+    and ``today_outfit`` out for ``DailyPinnedHoistCache`` hoisting into Layer-2.
+    """
+    dynamic = dict(perception_data)
+    daily_calendar: dict[str, Any] = {}
+    daily_outfit: dict[str, Any] | None = None
+    outfit_revision = ""
+
+    cal = dynamic.get("local_calendar_context")
+    if isinstance(cal, Mapping):
+        static_cal: dict[str, Any] = {}
+        dynamic_cal: dict[str, Any] = {}
+        for key, val in cal.items():
+            if key in _DYNAMIC_CALENDAR_KEYS:
+                dynamic_cal[key] = val
+            elif key in _STATIC_DAILY_CALENDAR_KEYS:
+                if val is not None:
+                    static_cal[key] = val
+            elif key != "basis":
+                dynamic_cal[key] = val
+        if static_cal:
+            if cal.get("local_date"):
+                static_cal["local_date"] = cal["local_date"]
+            if cal.get("timezone"):
+                static_cal["timezone"] = cal["timezone"]
+            daily_calendar["local_calendar_static"] = static_cal
+            dynamic["local_calendar_context"] = dynamic_cal
+
+    personal_dates = dynamic.pop("personal_date_context", None)
+    if isinstance(personal_dates, Mapping) and (
+        personal_dates.get("entries") or personal_dates.get("auto_anniversaries")
+    ):
+        daily_calendar["personal_date_context"] = dict(personal_dates)
+
+    outfit = dynamic.pop("today_outfit", None)
+    if isinstance(outfit, Mapping) and outfit:
+        daily_outfit = dict(outfit)
+        outfit_revision = compute_outfit_revision(daily_outfit)
+
+    return dynamic, daily_calendar, daily_outfit, outfit_revision
+
+
 def split_person_card_static_and_dynamic(
     material: ContextContribution | None,
 ) -> tuple[ContextContribution | None, ContextContribution | None]:
@@ -380,20 +615,40 @@ def slim_proactive_inspirations_material(
 
 
 class DailyPinnedHoistCache:
-    """Pin slow-changing blocks (growth/self_review/person_card_static/relationship_profile) per (role, scope_kind, local_day).
+    """Pin slow-changing blocks (growth/self_review/person_card_static/relationship_profile/account_links/daily_calendar/daily_outfit) per (role, scope_kind, local_day[, revision]).
 
     Once pinned for a local day, mid-day background updates are NOT injected into
-    Layer-2 ``system_prompt`` until the next local day (or explicit invalidation),
-    preventing mid-day history KV-cache invalidations.  Optional empty-sentinel
-    pinning also locks an initially empty Layer-2 slot so a first mid-day write
-    routes cleanly to Zone C dynamic context instead of shifting the prefix.
+    Layer-2 ``system_prompt`` until the next local day (or explicit invalidation /
+    revision bump such as ``outfit_revision``), preventing mid-day history KV-cache
+    invalidations. Optional empty-sentinel pinning also locks an initially empty
+    Layer-2 slot so a first mid-day write routes cleanly to Zone C dynamic context
+    instead of shifting the prefix.
     """
 
     def __init__(self, *, max_entries: int = 128) -> None:
         self._lock = threading.Lock()
-        self._entries: dict[tuple[str, str, str, str], str] = {}
-        self._empty_pins: dict[tuple[str, str, str, str], None] = {}
+        self._entries: dict[tuple[str, str, str, str, str], str] = {}
+        self._empty_pins: dict[tuple[str, str, str, str, str], None] = {}
         self._max_entries = max(16, int(max_entries))
+
+    @staticmethod
+    def _normalize_revision(revision: str | int | None) -> str:
+        if revision is None:
+            return ""
+        text = str(revision).strip()
+        return text
+
+    @classmethod
+    def _make_key(
+        cls,
+        *,
+        role_key: str,
+        scope_kind: str,
+        local_day: str,
+        section: str,
+        revision: str | int | None = None,
+    ) -> tuple[str, str, str, str, str]:
+        return (role_key, scope_kind, local_day, section, cls._normalize_revision(revision))
 
     def has_non_empty_pin(
         self,
@@ -402,8 +657,11 @@ class DailyPinnedHoistCache:
         scope_kind: str,
         local_day: str,
         section: str,
+        revision: str | int | None = None,
     ) -> bool:
-        cache_key = (role_key, scope_kind, local_day, section)
+        cache_key = self._make_key(
+            role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section, revision=revision,
+        )
         with self._lock:
             return cache_key in self._entries
 
@@ -414,8 +672,11 @@ class DailyPinnedHoistCache:
         scope_kind: str,
         local_day: str,
         section: str,
+        revision: str | int | None = None,
     ) -> bool:
-        cache_key = (role_key, scope_kind, local_day, section)
+        cache_key = self._make_key(
+            role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section, revision=revision,
+        )
         with self._lock:
             return cache_key in self._empty_pins and cache_key not in self._entries
 
@@ -426,8 +687,11 @@ class DailyPinnedHoistCache:
         scope_kind: str,
         local_day: str,
         section: str,
+        revision: str | int | None = None,
     ) -> None:
-        cache_key = (role_key, scope_kind, local_day, section)
+        cache_key = self._make_key(
+            role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section, revision=revision,
+        )
         with self._lock:
             if cache_key in self._entries:
                 return
@@ -445,8 +709,11 @@ class DailyPinnedHoistCache:
         section: str,
         loader,
         pin_empty: bool = False,
+        revision: str | int | None = None,
     ) -> str:
-        cache_key = (role_key, scope_kind, local_day, section)
+        cache_key = self._make_key(
+            role_key=role_key, scope_kind=scope_kind, local_day=local_day, section=section, revision=revision,
+        )
         with self._lock:
             cached = self._entries.get(cache_key)
             if cached is None and pin_empty and cache_key in self._empty_pins:
@@ -461,10 +728,19 @@ class DailyPinnedHoistCache:
                     scope_kind=scope_kind,
                     local_day=local_day,
                     section=section,
+                    revision=revision,
                 )
             return ""
         with self._lock:
             self._empty_pins.pop(cache_key, None)
+            if cache_key[4]:
+                # Evict stale revisions of the same (role, scope, day, section).
+                stale = [
+                    key for key in self._entries
+                    if key[:4] == cache_key[:4] and key[4] != cache_key[4]
+                ]
+                for key in stale:
+                    self._entries.pop(key, None)
             if cache_key not in self._entries:
                 if len(self._entries) >= self._max_entries:
                     oldest = next(iter(self._entries))
@@ -668,10 +944,13 @@ __all__ = [
     "DailyPinnedHoistCache",
     "STRIPPED_METADATA_SHELL_KEYS",
     "VOLATILE_PINNED_CONTEXT_KEYS",
+    "compute_outfit_revision",
     "render_daily_pinned_micro_card",
     "slim_group_participation_payload",
     "slim_proactive_inspirations_material",
+    "slim_role_state_payload",
     "slim_sent_messages_after_last_user",
+    "split_daily_static_perception",
     "split_person_card_static_and_dynamic",
     "strip_metadata_shells",
     "window_role_state_schedule",

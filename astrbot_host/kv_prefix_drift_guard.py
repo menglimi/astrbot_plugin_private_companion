@@ -65,6 +65,9 @@ _SAFE_SECTION_TITLES = frozenset({
     "当前未完成事项",
     "当前私聊记忆",
     "迁入的历史资料",
+    "已关联私聊账号的新对话",
+    "当日日历与纪念日",
+    "当日穿搭计划",
     "角色知识资料",
     "本窗口成员资料",
     "本窗口主动灵感清单",
@@ -445,6 +448,7 @@ _STATIC_REVISION_KEYS = (
     "perception_options",
     "perception_style",
     "perception_policy",
+    "outfit_revision",
 )
 _STABLE_PRESENTATION_KEYS = (
     "style_prompt",

@@ -2111,6 +2111,7 @@ class MultiHostSession:
                 perception_style = None
                 perception_policy = None
                 static_contract_features = None
+                outfit_revision = ""
                 native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 presealed_laya_decision = None
@@ -2289,6 +2290,7 @@ class MultiHostSession:
                         perception_style = getattr(prompt, "perception_style", None)
                         perception_policy = getattr(prompt, "perception_policy", None)
                         static_contract_features = getattr(prompt, "static_contract_features", None)
+                        outfit_revision = str(getattr(prompt, "outfit_revision", "") or "")
                         native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
@@ -2458,6 +2460,7 @@ class MultiHostSession:
                     "perception_style": perception_style,
                     "perception_policy": perception_policy,
                     "static_contract_features": static_contract_features,
+                    **({"outfit_revision": outfit_revision} if outfit_revision else {}),
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
