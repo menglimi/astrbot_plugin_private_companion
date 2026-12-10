@@ -18,6 +18,7 @@ Security & resilience guarantees:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from datetime import datetime, timezone
 import json
 import logging
@@ -1333,6 +1334,7 @@ class PricingCatalogService:
         supplier_label: str = "",
         cluster_id: str = "",
         enable: bool = True,
+        live_provider_ids: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Probe ``<root>/api/pricing`` + ``/api/status`` (+ optional ``/v1/models`` group hint)."""
         target_url = newapi_pricing_url(api_base)
@@ -1552,8 +1554,16 @@ class PricingCatalogService:
                 else {}
             )
 
+            existing_pid = str(existing_cfg.get("provider_id") or "").strip() if deduplicated else ""
+            existing_pid_stale = (
+                bool(existing_pid)
+                and live_provider_ids is not None
+                and existing_pid not in live_provider_ids
+            )
             effective_provider_id = (
-                str(existing_cfg.get("provider_id") or provider_id) if deduplicated else provider_id
+                provider_id
+                if (not deduplicated or not existing_pid or existing_pid_stale)
+                else existing_pid
             )
             effective_cluster_id = (
                 str(existing_cfg.get("cluster_id") or eff_cluster_id) if deduplicated else eff_cluster_id

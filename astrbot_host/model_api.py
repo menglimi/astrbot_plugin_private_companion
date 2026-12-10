@@ -549,6 +549,72 @@ def _validate_global_text_provider(base, provider_id, allowed_provider_ids=None)
         raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
 
 
+def _invalidate_stale_caches(controller, *, session=None):
+    """Invalidate model/semantic/extensions/native_perception caches and sync live router providers."""
+    base = getattr(controller, "controller", controller)
+    domains = ("model", "semantic", "extensions", "native_perception")
+    for mod_name in (
+        "astrbot_host.perception_summary_cache",
+        "astrbot_host.perception_cache",
+        "astrbot_host.perception_bff_cache",
+    ):
+        try:
+            mod = __import__(
+                mod_name,
+                fromlist=(
+                    "invalidate_perception_cache",
+                    "invalidate_perception_summary_cache",
+                    "clear_perception_cache",
+                ),
+            )
+        except ImportError:
+            continue
+        except Exception:
+            continue
+        invalidator = (
+            getattr(mod, "invalidate_perception_cache", None)
+            or getattr(mod, "invalidate_perception_summary_cache", None)
+            or getattr(mod, "clear_perception_cache", None)
+        )
+        if not callable(invalidator):
+            continue
+        called = False
+        try:
+            invalidator(controller, *domains)
+            called = True
+        except TypeError:
+            for domain in domains:
+                try:
+                    invalidator(controller, domain)
+                    called = True
+                except TypeError:
+                    try:
+                        invalidator(controller)
+                        called = True
+                    except Exception:
+                        pass
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if called:
+            break
+    try:
+        from companion_v2.decision.store import clear_laya_settings_cache
+
+        clear_laya_settings_cache()
+    except Exception:
+        pass
+    active_session = session or getattr(base, "session", None) or getattr(base, "last_session", None)
+    router = getattr(getattr(active_session, "application", None), "router", None)
+    if router is not None and callable(getattr(router, "sync_live_providers", None)):
+        try:
+            router.sync_live_providers(register_missing=True)
+        except Exception:
+            pass
+
+
 async def save_global_model_defaults(controller, data, *, allowed_provider_ids=None):
     """Persist plugin-wide default primary and fallback providers shared with account/setup settings."""
     from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
@@ -610,9 +676,33 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
             if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
         ]
     save(candidate)
+    active_session = getattr(base, "session", None) or getattr(base, "last_session", None)
+    will_rebind_here = (
+        active_session is not None
+        and callable(getattr(active_session, "rebind_global_model_defaults", None))
+    )
     refresh = getattr(base, "refresh_settings", None)
     if callable(refresh):
-        refresh()
+        if will_rebind_here:
+            try:
+                refresh(rebind_models=False)
+            except TypeError:
+                refresh()
+        else:
+            refresh()
+    runtime_rebound = False
+    active_session = getattr(base, "session", None) or getattr(base, "last_session", None)
+    if active_session is not None and callable(getattr(active_session, "rebind_global_model_defaults", None)):
+        try:
+            rebind_res = active_session.rebind_global_model_defaults(
+                getattr(base, "settings", None),
+                primary_id=provider_id or None,
+                fallback_provider_id=selected,
+                native_extensions=getattr(base, "native_extensions", None),
+            )
+            runtime_rebound = bool(isinstance(rebind_res, dict) and rebind_res.get("rebound"))
+        except Exception:
+            logger.debug("[CompanionV2] 保存全局默认模型后热重绑运行期会话跳过", exc_info=True)
     restart_required = False
     if getattr(base, "settings_error", None) is None:
         initializer = getattr(base, "initialize_profile", None)
@@ -626,10 +716,12 @@ async def save_global_model_defaults(controller, data, *, allowed_provider_ids=N
                 restart_required = getattr(base, "session", None) is not None
         else:
             restart_required = getattr(base, "session", None) is not None
+    _invalidate_stale_caches(base, session=getattr(base, "session", None) or active_session)
     return {
         "saved": True,
         "global_defaults": read_global_model_defaults(base),
         "restart_required": restart_required,
+        "runtime_rebound": runtime_rebound,
         "fallback_cleared_duplicate": selected != backups,
     }
 
@@ -1081,8 +1173,24 @@ class ModelWebAPI:
                 _session, operator, manager, _status = await asyncio.to_thread(
                     self._authorized, layer=layer, authorize=False, session=session, runtime=runtime)
                 result = await asyncio.to_thread(manager.configure, operator, {**data, "layer": layer})
-            if action == "configure" and result.is_success:
-                invalidate_perception_cache(self.controller, "model")
+            if action in {"status", "configure"} and result.is_success:
+                if action == "status":
+                    payload = dict(result.unwrap())
+                    payload["host_route"] = self._host_route(_session)
+                    payload["global_defaults"] = read_global_model_defaults(self.controller)
+                    payload["tab_badges"] = await asyncio.to_thread(self._tab_badges, _session, operator)
+                    try:
+                        payload["stale_report"] = await asyncio.to_thread(
+                            scan_stale_providers,
+                            self.controller,
+                            runtime,
+                            session=_session,
+                        )
+                    except Exception:
+                        logger.debug("[CompanionV2] 状态接口内嵌失效模型巡检跳过", exc_info=True)
+                    result = Outcome.success(payload)
+                elif action == "configure":
+                    invalidate_perception_cache(self.controller, "model")
                 result = Outcome.success(project_core_reply_configuration(result.unwrap()))
             if action == "maintenance" and result.is_success:
                 payload = dict(result.unwrap())
@@ -1318,7 +1426,7 @@ class ModelWebAPI:
                     session=session,
                     now=observed_at,
                 )
-            invalidate_perception_cache(self.controller, "model")
+                _invalidate_stale_caches(self.controller, session=session)
             return self._response(Outcome.success(result))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
@@ -1838,6 +1946,7 @@ class ModelWebAPI:
                 supplier_label=conn.get("supplier_name") or prov_info.get("supplier_name") or pid,
                 cluster_id=conn.get("cluster_id") or prov_info.get("cluster_id") or pid,
                 enable=enable,
+                live_provider_ids=frozenset(connections),
             )
             session, operator, manager, _status = await self._authorize_pricing()
             runtime = getattr(getattr(session, "application", None), "runtime", None) or self.controller.runtime
