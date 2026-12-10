@@ -106,7 +106,8 @@ window.CompanionAppearancePage = (() => {
   function blank() {
     return { ready: false, theme: "courtyard", density: "standard", radius: "standard",
              typeScale: "m", motion: "full", followLight: false, largeText: false,
-             liteRoom3D: false, simplePrivate: false, systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
+             liteRoom3D: false, simplePrivate: false, railHidden: [], railOrder: {},
+             systemReduced: false, memoryCompanionHintDismissed: false, notice: "" };
   }
 
   /* 读当前外观。product 还没就绪时（宿主注入比页面脚本晚）用默认值，
@@ -128,6 +129,14 @@ window.CompanionAppearancePage = (() => {
         : (typeof document !== "undefined" && document.documentElement?.dataset?.performanceMode === "lite")
     );
     next.systemReduced = !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    /* 左栏布局由外壳持有（CompanionDisplayPreferences.railLayout）。旧版外壳没有
+       这个 API 时留空数组/空对象，下方区块按「全部显示、内建顺序」渲染。 */
+    const layout = typeof window.CompanionDisplayPreferences?.railLayout === "function"
+      ? window.CompanionDisplayPreferences.railLayout() : null;
+    if (layout && typeof layout === "object") {
+      next.railHidden = Array.isArray(layout.hidden) ? layout.hidden.filter(id => typeof id === "string") : [];
+      next.railOrder = layout.order && typeof layout.order === "object" ? { ...layout.order } : {};
+    }
     const hintState = window.CompanionMemoryCompanionHint?.current?.();
     if (hintState && typeof hintState.hint_dismissed === "boolean") {
       next.memoryCompanionHintDismissed = hintState.hint_dismissed;
@@ -436,6 +445,87 @@ window.CompanionAppearancePage = (() => {
     </div>`;
   }
 
+  /* 左栏导航的自定义：逐项显示/隐藏 + 组内上下移。
+     顺序与隐藏都只存「偏离」——用户没动过的项按内建顺序排在后面、默认可见，
+     所以以后再新增一个导航项，不会被旧配置吞掉。
+     面板列出全部项（含已隐藏的），否则用户就没有地方把它们改回来。 */
+  function railSection() {
+    const shell = window.CompanionShell;
+    const catalog = typeof shell?.railCatalog === "function"
+      ? shell.railCatalog({ order: state.railOrder }) : [];
+    const anchors = new Set(shell?.RAIL_ANCHORS || []);
+    const hidden = new Set(state.railHidden);
+    const groups = catalog.map(group => {
+      const shown = group.items.filter(item => !hidden.has(item.id)).length;
+      const rows = group.items.map((item, index) => {
+        const isHidden = hidden.has(item.id);
+        const locked = anchors.has(item.id);
+        /* 锚点项不渲染开关：禁用态的开关会显示成「关」，看起来像已被隐藏。 */
+        const control = locked
+          ? `<span class="ap-rail-locked" title="这一项不能隐藏">固定</span>`
+          : `<button type="button" class="ap-switch${isHidden ? "" : " on"}" role="switch"
+              aria-checked="${String(!isHidden)}" data-ap-rail-toggle="${esc(item.id)}"
+              aria-label="${isHidden ? "显示" : "隐藏"}${esc(item.label)}"></button>`;
+        return `<div class="ap-rail-row${isHidden ? " is-hidden" : ""}" data-ap-rail-row="${esc(item.id)}">
+          <span class="ap-rail-label">${esc(item.label)}</span>
+          <span class="ap-rail-move">
+            <button type="button" class="ap-rail-step" data-ap-rail-move="up" data-ap-rail-item="${esc(item.id)}"
+              aria-label="上移${esc(item.label)}"${index === 0 ? " disabled" : ""}>↑</button>
+            <button type="button" class="ap-rail-step" data-ap-rail-move="down" data-ap-rail-item="${esc(item.id)}"
+              aria-label="下移${esc(item.label)}"${index === group.items.length - 1 ? " disabled" : ""}>↓</button>
+          </span>
+          ${control}
+        </div>`;
+      }).join("");
+      return `<div class="ap-rail-group" data-ap-rail-group="${esc(group.id)}">
+        <div class="ap-rail-head"><b>${esc(group.label)}</b>
+          <span class="ap-rail-count">${shown} / ${group.items.length}</span></div>
+        ${rows}
+      </div>`;
+    }).join("");
+    return `<section class="ap-surface ap-rail-panel" aria-label="左栏导航">
+      <header class="ap-panel-head"><div class="ap-panel-title"><h2>左栏导航</h2>
+        <p>只改左栏的显示与顺序；被隐藏的页面仍可从搜索或「全部功能」打开。</p></div>
+        <button type="button" class="button small" data-ap-rail-reset>恢复默认</button></header>
+      <div class="ap-rail-groups">${groups || `<p class="ap-rail-empty" role="status">导航目录还没读取到，稍后重试。</p>`}</div>
+    </section>`;
+  }
+
+  /* 布局写回外壳：外壳持有真源、负责落盘，并在变化时重绘左栏。 */
+  function applyRailLayout(hidden, order) {
+    const preferences = window.CompanionDisplayPreferences;
+    const applied = typeof preferences?.setRailLayout === "function"
+      ? preferences.setRailLayout({ hidden, order })
+      : { hidden, order };
+    state.railHidden = Array.isArray(applied?.hidden) ? applied.hidden.slice() : hidden.slice();
+    state.railOrder = applied?.order && typeof applied.order === "object" ? { ...applied.order } : { ...order };
+    render();
+  }
+
+  function applyRailHidden(id, hide) {
+    if (!id) return;
+    const hidden = state.railHidden.filter(item => item !== id);
+    if (hide) hidden.push(id);
+    applyRailLayout(hidden, state.railOrder);
+  }
+
+  /* 上下移：先把当前顺序整组落成显式顺序，再交换相邻两项——
+     这样第一次点「上移」也能落到确定位置，而不是只存一条相对偏离。 */
+  function applyRailMove(id, direction) {
+    if (!id || (direction !== "up" && direction !== "down")) return;
+    const shell = window.CompanionShell;
+    const catalog = typeof shell?.railCatalog === "function"
+      ? shell.railCatalog({ order: state.railOrder }) : [];
+    const group = catalog.find(entry => entry.items.some(item => item.id === id));
+    if (!group) return;
+    const ids = group.items.map(item => item.id);
+    const index = ids.indexOf(id);
+    const target = direction === "up" ? index - 1 : index + 1;
+    if (index < 0 || target < 0 || target >= ids.length) return;
+    [ids[index], ids[target]] = [ids[target], ids[index]];
+    applyRailLayout(state.railHidden, { ...state.railOrder, [group.id]: ids });
+  }
+
   function render() {
     if (!root) return;
     const ticket = version;
@@ -475,6 +565,15 @@ window.CompanionAppearancePage = (() => {
           <span class="ap-section-badge">按账号保存</span>
         </header>
         ${hintsSection()}
+      </section>
+      <section class="ap-section" aria-labelledby="ap-section-rail-title">
+        <header class="ap-section-head">
+          <span class="ap-section-number amber">04</span>
+          <span class="ap-section-copy"><h2 id="ap-section-rail-title">左栏导航</h2>
+            <small>隐藏不常用的入口、调整它们的先后；被隐藏的项仍可从搜索进入。</small></span>
+          <span class="ap-section-badge amber">按账号保存</span>
+        </header>
+        ${railSection()}
       </section>
       <p class="ap-footer-note">主题、密度、圆角、字号、动效与辅助文字保存在当前 AstrBot 账号下；使用同一 Dashboard 账号登录其他设备时会同步。</p>
     </div>${state.notice ? `<div class="ap-notice" role="status">${esc(state.notice)}</div>` : ""}`;
@@ -614,6 +713,21 @@ window.CompanionAppearancePage = (() => {
         }
       }
       setSwitch(lite3dSwitch, state.liteRoom3D);
+      return;
+    }
+    const railToggle = target.closest("[data-ap-rail-toggle]");
+    if (railToggle) {
+      const railId = railToggle.dataset.apRailToggle;
+      applyRailHidden(railId, !state.railHidden.includes(railId));
+      return;
+    }
+    const railMove = target.closest("[data-ap-rail-move]");
+    if (railMove) {
+      applyRailMove(railMove.dataset.apRailItem, railMove.dataset.apRailMove);
+      return;
+    }
+    if (target.closest("[data-ap-rail-reset]")) {
+      applyRailLayout([], {});
       return;
     }
     if (target.closest("[data-ap-start-tour]")) {

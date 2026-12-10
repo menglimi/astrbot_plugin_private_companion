@@ -39,7 +39,15 @@ from .settings import HostControlError
 PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
-OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
+OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(
+    ("liteRoom3D", "simplePrivate", "railHidden", "railOrder"))
+# 可选键里布尔与布局两类，校验方式不同：布尔必须严格为 bool，布局是结构化的。
+BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
+# 左栏导航的分组 id 与项 id 白名单。项 id 与前端 shell.js 的 RAIL_GROUPS 一致；
+# 这里只校验形状不校验具体取值，新增导航项时不必同步改后端。
+RAIL_GROUP_IDS = frozenset(("topic", "capability", "settings"))
+RAIL_ITEM_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MAX_RAIL_ITEMS = 64
 HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion",))
 DISPLAY_APPEARANCE_VALUES = {
     "theme": frozenset(("courtyard", "dawn", "dusk", "night", "walnut", "contrast")),
@@ -79,6 +87,23 @@ def _valid_room_layout(layout):
     return True
 
 
+def _valid_rail_ids(values):
+    """一组导航项 id：去重、有为负数、长度受控。未知 id 放行——
+    前端读取时会按内建清单过滤，后端卡具体取值只会让「加一项导航要改两处」。"""
+    if type(values) is not list or len(values) > MAX_RAIL_ITEMS:
+        return False
+    if len(set(values)) != len(values):
+        return False
+    return all(type(item) is str and RAIL_ITEM_ID.fullmatch(item) for item in values)
+
+
+def _valid_rail_order(value):
+    """组内顺序覆盖：{组 id: [项 id, ...]}，未出现的组走内建顺序。"""
+    if type(value) is not dict or set(value) - RAIL_GROUP_IDS:
+        return False
+    return all(_valid_rail_ids(items) for items in value.values())
+
+
 def _valid_display_preferences(value):
     if (type(value) is not dict
             or not DISPLAY_PREFERENCES_KEYS.issubset(value)
@@ -90,7 +115,11 @@ def _valid_display_preferences(value):
     for name, options in DISPLAY_APPEARANCE_VALUES.items():
         if type(appearance[name]) is not str or appearance[name] not in options:
             return False
-    if any(type(value[key]) is not bool for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS if key in value):
+    if any(type(value[key]) is not bool for key in BOOLEAN_DISPLAY_PREFERENCES_KEYS if key in value):
+        return False
+    if "railHidden" in value and not _valid_rail_ids(value["railHidden"]):
+        return False
+    if "railOrder" in value and not _valid_rail_order(value["railOrder"]):
         return False
     return type(value["followLight"]) is bool and type(value["largeText"]) is bool
 

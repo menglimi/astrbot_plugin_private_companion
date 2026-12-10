@@ -112,8 +112,10 @@ window.CompanionShell = (() => {
      标题一半没有，看起来像漏渲染。
      「状态与日程」「日记与生活」不再单列成组：它们本来就能从首页右栏和家具
      进入，单开一组把左栏撑到要滚动。 */
+  /* 每个分组带一个稳定 id（topic / capability / settings）。它只作偏好键用，
+     跟组标题文案解耦——标题改名不该让用户存过的顺序失效。 */
   const RAIL_GROUPS = [
-    ["专题配置", [
+    ["topic", "专题配置", [
       ["identity", "network", "关系网"],
       ["contact", "heart-handshake", "主动与联系"],
       ["memory", "orbit", "事实与经历"],
@@ -123,7 +125,7 @@ window.CompanionShell = (() => {
       ["phone", "smartphone", "手机使用"],
       ["mobile", "link-2", "手机端连接"],
     ]],
-    ["能力配置", [
+    ["capability", "能力配置", [
       ["perception", "scan-eye", "感知"],
       ["understanding", "brain-circuit", "理解"],
       ["decision", "brain", "决策"],
@@ -132,7 +134,7 @@ window.CompanionShell = (() => {
       ["expression", "message-square-more", "表达"],
       ["governance", "user-round", "自我"],
     ]],
-    ["设置", [
+    ["settings", "设置", [
       ["setup", "rocket", "开始使用"],
       ["appearance", "palette", "外观与设置"],
       ["host", "power", "账号与会话"],
@@ -140,18 +142,55 @@ window.CompanionShell = (() => {
     ]],
   ];
 
+  /* 不可隐藏的锚点。全部藏干净就再也点不回「外观与设置」自己了，
+     所以留一个入口（Notion「不能删最后一个 tab」是同一个考虑）。 */
+  const RAIL_ANCHORS = Object.freeze(["appearance"]);
+
   const SIMPLE_PRIVATE_HIDDEN_SECTIONS = Object.freeze([
     "learning", "phone", "mobile", "perception", "understanding", "decision", "action", "output", "identity-groups",
   ]);
 
-  /* 导航的唯一一份分组数据。左栏和「全部功能」浮层都读它，
-     免得两处各维护一套名字（曾经浮层里叫「学习与成长」「资料与备份」，
-     左栏叫「学习与反思」「资料与维护」，同一个页面两个名字）。 */
-  function railGroups({simplePrivate = false} = {}) {
-    return RAIL_GROUPS.map(([group, items]) => [group, items
+  /* 组内顺序：用户排过的 id 排前面（只认现在还在的 id），没排过的按内建顺序接在后面。
+     于是「新增一个导航项」永远落在它的内建位置、且默认可见——
+     不会像全量快照那样把新功能吞掉。 */
+  function orderedItems(items, preference) {
+    const builtin = items.map(([id]) => id);
+    const picked = (Array.isArray(preference) ? preference : [])
+      .filter((id, index, list) => typeof id === "string"
+        && builtin.includes(id) && list.indexOf(id) === index);
+    return picked.concat(builtin.filter((id) => !picked.includes(id)))
+      .map((id) => items.find((item) => item[0] === id))
+      .filter(Boolean);
+  }
+
+  /* 锚点项不参与隐藏：否则用户藏光了就回不到「外观与设置」自己。 */
+  function visibleRailGroups({simplePrivate = false, order = {}, hidden = []} = {}) {
+    const skip = new Set((Array.isArray(hidden) ? hidden : [])
+      .filter((id) => !RAIL_ANCHORS.includes(id)));
+    const orderMap = order && typeof order === "object" ? order : {};
+    return RAIL_GROUPS.map(([key, group, items]) => [group, orderedItems(items, orderMap[key])
+      .filter(([id]) => !skip.has(id))
       .filter(([id]) => !simplePrivate || !SIMPLE_PRIVATE_HIDDEN_SECTIONS.includes(id))
       .map(([id, icon, label, kind]) => ({id, icon, label, view: kind === "view"}))])
       .filter(([, items]) => items.length);
+  }
+
+  /* 导航的唯一一份分组数据。左栏和「全部功能」浮层都读它，
+     免得两处各维护一套名字（曾经浮层里叫「学习与成长」「资料与备份」，
+     左栏叫「学习与反思」「资料与维护」，同一个页面两个名字）。 */
+  function railGroups(options) {
+    return visibleRailGroups(options);
+  }
+
+  /* 导航管理面板要列出全部项（含已隐藏的），所以另给一份不过滤的目录。
+     顺序按用户偏好排好，界面与左栏看到的是同一个顺序。 */
+  function railCatalog({order = {}} = {}) {
+    const orderMap = order && typeof order === "object" ? order : {};
+    return RAIL_GROUPS.map(([key, group, items]) => ({
+      id: key,
+      label: group,
+      items: orderedItems(items, orderMap[key]).map(([id, icon, label]) => ({id, icon, label})),
+    }));
   }
 
   function railHTML(options) {
@@ -172,8 +211,8 @@ window.CompanionShell = (() => {
 
   return {
     $, $$, I,
-    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS,
-    onChange, emit, paint, railHTML, railGroups,
+    STAGE_STATIONS, VIEWS, SIMPLE_PRIVATE_HIDDEN_SECTIONS, RAIL_ANCHORS,
+    onChange, emit, paint, railHTML, railGroups, railCatalog,
     selectFurniture, selectSection, selectView, snapshot,
     get furniture() { return state.furniture; },
     get section() { return state.section; },

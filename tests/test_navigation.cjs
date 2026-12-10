@@ -822,3 +822,48 @@ test("life/state never falls back to broken archive subtab and in-place decision
   assert.equal(confirmCalls.length, 2);
   assert.equal(activeDecisionView, "tempo");
 });
+
+test("rail groups drop hidden entries but keep the anchor reachable", () => {
+  const h = harness();
+  const plain = h.run("JSON.stringify(window.CompanionShell.railGroups()"
+    + ".map(([title, items]) => [title, items.map(item => item.id)]))");
+  assert.equal(plain, JSON.stringify([
+    ["专题配置", ["identity", "contact", "memory", "learning", "models", "maintenance", "phone", "mobile"]],
+    ["能力配置", ["perception", "understanding", "decision", "action", "output", "expression", "governance"]],
+    ["设置", ["setup", "appearance", "host", "data"]],
+  ]));
+
+  const hidden = JSON.parse(h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({hidden: ['phone', 'appearance']})"
+    + ".flatMap(([, items]) => items.map(item => item.id)))"));
+  assert.ok(!hidden.includes("phone"));
+  // 锚点项不可隐藏：藏光了就再也点不回「外观与设置」自己。
+  assert.ok(hidden.includes("appearance"));
+});
+
+test("rail order keeps stale ids harmless and new entries in place", () => {
+  const h = harness();
+  const ordered = h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({order: {topic: ['mobile']}})[0][1].map(item => item.id))");
+  assert.equal(ordered, JSON.stringify(
+    ["mobile", "identity", "contact", "memory", "learning", "models", "maintenance", "phone"]));
+
+  // 只存偏离：未知 id 既不能让整份配置失效，也不能改动其它项的位置。
+  const stale = h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({order: {topic: ['removed-entry']}, hidden: ['gone']})"
+    + ".map(([, items]) => items.map(item => item.id)))");
+  const base = h.run("JSON.stringify(window.CompanionShell.railGroups()"
+    + ".map(([, items]) => items.map(item => item.id)))");
+  assert.equal(stale, base);
+});
+
+test("rail catalog lists every entry including hidden ones, in rail order", () => {
+  const h = harness();
+  assert.equal(h.run("window.CompanionShell.railCatalog()"
+    + ".reduce((sum, group) => sum + group.items.length, 0)"), 19);
+  assert.equal(h.run("JSON.stringify(window.CompanionShell.railCatalog().map(group => group.id))"),
+    JSON.stringify(["topic", "capability", "settings"]));
+  const reordered = h.run("JSON.stringify(window.CompanionShell"
+    + ".railCatalog({order: {settings: ['data']}})[2].items.map(item => item.id))");
+  assert.equal(reordered, JSON.stringify(["data", "setup", "appearance", "host"]));
+});
