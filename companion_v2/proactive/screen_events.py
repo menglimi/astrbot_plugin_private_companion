@@ -6,7 +6,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.capabilities.privacy import is_core
-from companion_v2.conversation.private_closing import role_closed
+from companion_v2.conversation.private_closing import normalize, question_or_request, role_closed
 from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
@@ -31,6 +31,13 @@ PAGE_SIZE = 32
 GOODNIGHT_MAX_AGE = timedelta(hours=6)
 GOODNIGHT_PREFIX = "screen-peek-goodnight:"
 FOLLOWUP_PREFIX = "screen-peek-followup:"
+# Older delivered messages have neither Laya intent metadata nor a retained
+# <pc_closing/> marker. Permit only short, unambiguous closing-only text for the
+# delayed Screen peek. Questions and new material remain outside this fallback.
+PLAIN_GOODNIGHT_CLOSINGS = frozenset({
+    "晚安", "晚安好梦", "晚安做个好梦", "晚安明天见", "好梦", "早点睡", "睡吧", "休息吧", "明天见",
+    "goodnight", "sweetdreams",
+})
 
 
 class ScreenContactEvents:
@@ -172,7 +179,9 @@ class ScreenContactEvents:
             except (KeyError, IndexError, TypeError):
                 raw_text = ""
         text = str(raw_text or "")
-        return bool(text and role_closed(text))
+        if not text or question_or_request(text):
+            return False
+        return role_closed(text) or normalize(text) in PLAIN_GOODNIGHT_CLOSINGS
 
     def _goodnight_peek(self, context, preferences, at, *, turn_intent_bundle=None):
         if not preferences.values["screen_glance_goodnight_enabled"]:
