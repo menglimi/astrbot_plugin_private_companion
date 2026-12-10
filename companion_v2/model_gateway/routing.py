@@ -138,6 +138,130 @@ class ModelRouter:
         """Return the live, synchronized provider mapping (evicts zombies & loads new providers)."""
         return self.sync_live_providers(register_missing=True)
 
+    def rebind_profile_defaults(
+        self,
+        primary_id: str,
+        fallback_provider_id: str | tuple[str, ...] | None = "",
+        *,
+        providers: tuple[LocalProvider, ...] | None = None,
+        preferred_target_id: str = "",
+        replace_from_id: str = "",
+    ) -> int:
+        """Hot-rebind in-memory task profile & registry defaults without restarting the host."""
+        target_primary = str(primary_id or "").strip()
+        preferred_target = str(preferred_target_id or "").strip()
+        replace_from = str(replace_from_id or "").strip()
+        raw_fallbacks: tuple[str, ...] | None = None
+        if fallback_provider_id is not None:
+            raw_fallbacks = fallback_ids(fallback_provider_id)
+        with self._provider_lock:
+            if providers:
+                merged = dict(self.providers)
+                for item in providers:
+                    if isinstance(item, LocalProvider):
+                        merged[item.binding.provider] = item
+                self.providers = MappingProxyType(merged)
+            self.sync_live_providers(register_missing=True)
+            for probe_id in (target_primary, preferred_target):
+                if probe_id:
+                    try:
+                        self.provider_for(probe_id)
+                    except TaskError:
+                        pass
+            if raw_fallbacks:
+                for fb_id in raw_fallbacks:
+                    try:
+                        self.provider_for(fb_id)
+                    except TaskError:
+                        pass
+
+            def _live_adapter(pid: str) -> LocalProvider | None:
+                if not pid:
+                    return None
+                try:
+                    return self.provider_for(pid)
+                except TaskError:
+                    return None
+
+            primary_adapter = _live_adapter(target_primary) if target_primary else None
+            preferred_adapter = _live_adapter(preferred_target) if preferred_target else None
+            live_pool = tuple(self.providers.values())
+            rebuilt_profiles: list[ModelTaskProfile] = []
+            registry_updates: dict[str, str] = {}
+            changed_profiles = 0
+            for profile in self.profiles.values():
+                new_primary = profile.default_provider
+                is_targeted_profile = bool(replace_from and profile.default_provider == replace_from)
+                if is_targeted_profile and preferred_target:
+                    # Respect explicit user replacement target when it satisfies this
+                    # profile's capabilities; never silently substitute an unrelated
+                    # provider if the chosen target lacks required vision/video caps.
+                    if preferred_adapter is not None and self._serves(profile, preferred_adapter):
+                        new_primary = preferred_target
+                elif primary_adapter is not None and self._serves(profile, primary_adapter):
+                    new_primary = target_primary
+                elif _live_adapter(profile.default_provider) is None:
+                    if preferred_adapter is not None and self._serves(profile, preferred_adapter):
+                        new_primary = preferred_target
+                    elif not preferred_target:
+                        replacement = next(
+                            (cand.binding.provider for cand in live_pool if self._serves(profile, cand)),
+                            None,
+                        )
+                        if replacement:
+                            new_primary = replacement
+
+                if raw_fallbacks is not None:
+                    compatible_fb: list[str] = []
+                    for fb_id in raw_fallbacks:
+                        if fb_id == new_primary or fb_id in compatible_fb:
+                            continue
+                        fb_adapter = _live_adapter(fb_id)
+                        if fb_adapter is not None and self._serves(profile, fb_adapter):
+                            compatible_fb.append(fb_id)
+                    new_fallback = "\n".join(compatible_fb)
+                else:
+                    existing_fb: list[str] = []
+                    for fb_id in fallback_ids(profile.default_fallback):
+                        candidate_fb = fb_id
+                        if replace_from and fb_id == replace_from:
+                            if (
+                                preferred_target
+                                and preferred_adapter is not None
+                                and self._serves(profile, preferred_adapter)
+                            ):
+                                candidate_fb = preferred_target
+                            else:
+                                continue
+                        if (
+                            candidate_fb != new_primary
+                            and candidate_fb not in existing_fb
+                            and _live_adapter(candidate_fb) is not None
+                        ):
+                            existing_fb.append(candidate_fb)
+                    new_fallback = "\n".join(existing_fb)
+
+                if new_primary != profile.default_provider or new_fallback != profile.default_fallback:
+                    profile = replace(
+                        profile,
+                        default_provider=new_primary,
+                        default_fallback=new_fallback,
+                    )
+                    changed_profiles += 1
+                rebuilt_profiles.append(profile)
+                registry_updates[profile.group + ".provider"] = profile.default_provider
+                registry_updates[profile.group + ".fallback"] = (
+                    profile.default_fallback or profile.default_provider
+                )
+
+            new_registry = self.configuration.registry.with_defaults(registry_updates)
+            if changed_profiles or new_registry is not self.configuration.registry:
+                # Publish registry BEFORE profiles so concurrent readers never observe
+                # new profile defaults paired with old registry field defaults (torn-read).
+                self.configuration.registry = new_registry
+                self.profiles = MappingProxyType({p.kind: p for p in rebuilt_profiles})
+            return changed_profiles
+
     def is_provider_live(self, provider_id: str) -> bool:
         if type(provider_id) is not str or not provider_id:
             return False

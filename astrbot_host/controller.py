@@ -141,12 +141,20 @@ class AstrBotStagingController:
         assert self.settings is not None
         return self.settings
 
-    def refresh_settings(self) -> None:
+    def refresh_settings(self, *, rebind_models: bool = True) -> None:
         """Apply the in-memory AstrBot config after an administrator saves it."""
         try:
             self.settings = HostSettings.parse(self.config)
             self.poke_policy = PokePolicy.parse(self.config.get("poke"))
             self.settings_error = None
+            if rebind_models and self.session is not None and callable(getattr(self.session, "rebind_global_model_defaults", None)):
+                try:
+                    self.session.rebind_global_model_defaults(
+                        self.settings,
+                        native_extensions=self.native_extensions,
+                    )
+                except Exception:
+                    logger.debug("[CompanionV2] 单目标刷新 settings 时热重绑模型默认跳过", exc_info=True)
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
@@ -508,7 +516,8 @@ class AstrBotStagingController:
                                      native_tool_port=self.native_extensions,
                                      default_provider_resolver=conversation_provider_resolver(
                                          self.context, global_auto_provider=auto_provider),
-                                     default_fallback_resolver=host_fallback_provider_resolver(self.context),
+                                     default_fallback_resolver=host_fallback_provider_resolver(
+                                         self.context, config_reader=lambda: self.config),
                                      reasoning_policy_resolver=background_reasoning_policy_resolver(
                                          lambda: self.config),
                                      weather_port=weather_port,
@@ -584,10 +593,12 @@ class AstrBotStagingController:
             logger.warning("[CompanionV2] 启动知识导入失败 error_type=%s", type(error).__name__)
         self.session.bridge.forward_intake = self.settings.forward_intake
         from .semantic_models import NativeSemanticModels, configured_slang_search_port
-        self.session.application.attach_semantics(NativeSemanticModels(self.context, self.settings.provider_id,
-                                                                     configured_slang_search_port(self.context,
-                                                                         deepseek_provider_resolver=search_provider_resolver)),
-                                                  reaction_role_count=1)
+        self.session.application.attach_semantics(NativeSemanticModels(
+            self.context,
+            lambda: getattr(getattr(self, "settings", None), "provider_id", ""),
+            configured_slang_search_port(self.context,
+                deepseek_provider_resolver=search_provider_resolver)),
+            reaction_role_count=1)
         from companion_v2.decision import (
             LAYA_DECISION_PORT_ATTR,
             LayaDecisionPort,

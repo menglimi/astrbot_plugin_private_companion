@@ -1292,8 +1292,10 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                 self.assertEqual(rules_val[0]["provider_id"], "live-a")
 
                 # Verify global defaults + extensions + live rooms (RoomSession.native_v2) updated
+                # Primary/fallback collision dedup strips "live-a" from fallback_provider_ids and syncs legacy fallback_provider_id
                 self.assertEqual(controller.config["model"]["provider_id"], "live-a")
-                self.assertEqual(controller.config["model"]["fallback_provider_ids"], ["live-a", "live-b"])
+                self.assertEqual(controller.config["model"]["fallback_provider_ids"], ["live-b"])
+                self.assertEqual(controller.config["model"]["fallback_provider_id"], "live-b")
                 self.assertEqual(services["together"].chat_provider_id, "live-a")
                 self.assertEqual(services["together"].rooms["r-1"].native_v2.model_provider_id, "live-a")
                 self.assertEqual(services["together"].detached_rooms["tok-2"].native_v2.model_provider_id, "live-a")

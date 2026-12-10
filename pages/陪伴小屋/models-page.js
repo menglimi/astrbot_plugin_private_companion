@@ -557,6 +557,7 @@ window.CompanionModelsPage = (() => {
       if (!draft) { s.drafts.set(task.kind, newDraft(task)); continue; }
       s.drafts.set(task.kind, reconcileDraft(task, draft)); }
     syncGlobalDraft(s);
+    if (data?.stale_report && typeof data.stale_report === "object") s.staleReport = data.stale_report;
     const kinds = new Set(data.tasks.map(task => task.kind)); s.selection = s.selection.filter(kind => kinds.has(kind));
     if (s.expanded && !kinds.has(s.expanded)) s.expanded = null; }
   const projected = (task, patch, name) => Object.hasOwn(patch.changes, name) ? patch.changes[name]
@@ -618,13 +619,118 @@ window.CompanionModelsPage = (() => {
       <span class="model-grow"></span>
       <span class="model-layer-pill is-${esc(s.layer)}" data-model-active-layer="${esc(s.layer)}" title="由页面顶部「配置范围」栏统一驱动；全局默认 → 角色通用默认 → 具体会话专属覆盖">${esc(layerTrail)}</span>${modelScopeHint(s)}
       <button type="button" class="button small" data-stale-scan ${s.loading || s.busy || s.staleBusy ? "disabled" : ""} title="全站扫描已删除或未加载的模型引用">${s.staleBusy ? "体检中…" : "全站模型体检"}</button>
-      <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy ? "disabled" : ""}>刷新配置</button></div>`; }
+      <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy || s.staleBusy ? "disabled" : ""}>刷新配置</button></div>`; }
 
-  /* ---------- stale model detection & 1-click replace (A -> B) ---------- */
+  /* ---------- stale model detection & 1-click replace (A -> B, SSOT) ---------- */
   const loadedProviderIds = s => new Set((s.status?.providers || []).map(p => p.id));
   const staleApiBase = () => path || "model";
+  const STALE_BANNER_PREF_KEY = "companion-model-stale-banner.v1";
   const isRouteMissingErr = err => err?.code === "not_found" || err?.code === "route_not_found" || err?.code === "plugin_route_missing"
     || err?.status === 404 || /404|not found|未找到该路由/i.test(String(err?.message || ""));
+  const STALE_ACTION_LABELS = {
+    replaced: "已替换",
+    deleted_to_inherit: "已恢复跟随上级",
+    disabled_rule: "已停用规则",
+    runtime_rebound: "已立即生效",
+    removed_duplicate: "已去重清理",
+  };
+  const STALE_DOMAIN_LABELS = {
+    tts: "语音合成 TTS",
+    stt: "语音识别 STT",
+    embedding: "向量模型",
+    rerank: "重排模型",
+    decision: "Laya 决策",
+  };
+  function readStaleBannerPref() {
+    try {
+      if (typeof localStorage === "undefined") return null;
+      const raw = localStorage.getItem(STALE_BANNER_PREF_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || (parsed.mode !== "collapsed" && parsed.mode !== "expanded")) return null;
+      return {
+        mode: parsed.mode,
+        seenWritableSig: typeof parsed.seenWritableSig === "string" ? parsed.seenWritableSig : "",
+      };
+    } catch {
+      return null;
+    }
+  }
+  function writeStaleBannerPref(pref) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(STALE_BANNER_PREF_KEY, JSON.stringify(pref));
+    } catch { }
+  }
+  function staleWritableSig(entries) {
+    return [...new Set((entries || []).map(e => String(e?.provider_id || "").trim()).filter(Boolean))].sort().join("|");
+  }
+  function isStaleBannerExpanded(s, entries, hasReadOnlyAlerts) {
+    const pref = s.staleBannerPref !== undefined ? s.staleBannerPref : (s.staleBannerPref = readStaleBannerPref());
+    if (entries.length > 0) {
+      const seen = new Set(String(pref?.seenWritableSig || "").split("|").filter(Boolean));
+      if (entries.some(e => !seen.has(String(e?.provider_id || "").trim()))) return true;
+      return pref?.mode !== "collapsed";
+    }
+    if (s.staleBannerManual) return pref?.mode === "expanded";
+    if (s.staleReceipt || s.staleBad) return true;
+    if (pref?.mode === "expanded") return true;
+    if (pref?.mode === "collapsed") return false;
+    // Healthy text models with only read-only alerts (or clean scan notice): collapse into a sleek single-row bar by default.
+    return false;
+  }
+  function toggleStaleBanner(s) {
+    if (!s) return;
+    const report = activeStaleReport(s);
+    const entries = collectStaleModelEntries(s);
+    const nonTextItems = Array.isArray(report?.non_text_items) ? report.non_text_items : [];
+    const metaAdvisories = Array.isArray(report?.metadata_advisories) ? report.metadata_advisories : [];
+    const advisories = Array.isArray(report?.astrbot_advisories) ? report.astrbot_advisories : [];
+    const hasReadOnlyAlerts = nonTextItems.length > 0 || metaAdvisories.length > 0 || advisories.length > 0;
+    const currentlyOpen = isStaleBannerExpanded(s, entries, hasReadOnlyAlerts);
+    const nextPref = {
+      mode: currentlyOpen ? "collapsed" : "expanded",
+      seenWritableSig: staleWritableSig(entries),
+    };
+    s.staleBannerPref = nextPref;
+    s.staleBannerManual = true;
+    writeStaleBannerPref(nextPref);
+    render();
+  }
+  function staleNonTextJumpHtml(item) {
+    const scope = String(item?.scope || "");
+    const descId = String(item?.descriptor_id || "");
+    const domain = String(item?.domain || "");
+    const nav = String(item?.nav_target || "");
+    if (scope === "together_speech" || descId.startsWith("ext.together.") || nav.startsWith("ext:together:")) {
+      const field = nav.startsWith("ext:together:")
+        ? nav.slice("ext:together:".length)
+        : (String(item?.field_id || "").replace(/^together\./, "") || (domain === "stt" ? "speech.stt_provider_id" : "speech.tts_provider_id"));
+      return `<button type="button" class="model-stale-locate" data-detail="cap-together" data-stale-ext-focus="together" data-stale-ext-field="${esc(field)}">去「一起房间」调整 ↗</button>`;
+    }
+    if (scope === "voice_tts" || domain === "tts" || nav === "model_tab:voice") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="voice">去「语音模型」调整 ↗</button>`;
+    }
+    if (scope === "semantic_non_text" || domain === "embedding" || domain === "rerank" || nav === "manage:learning:semantic") {
+      return `<button type="button" class="model-stale-locate" data-go="manage" data-manage="learning" data-manage-subtab="semantic">去「语义目录」调整 ↗</button>`;
+    }
+    if (scope === "decision" || domain === "decision" || nav === "model_tab:laya") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="laya">去「Laya 决策」调整 ↗</button>`;
+    }
+    return "";
+  }
+  function staleMetaJumpHtml(adv) {
+    if (!adv || typeof adv !== "object") return "";
+    const scope = String(adv.scope || "");
+    const nav = String(adv.nav_target || "");
+    if (scope === "pricing" || nav === "model_tab:pricing") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="pricing">去「计价与汇率」查看 ↗</button>`;
+    }
+    if (scope === "quota" || scope === "service_balance" || nav === "model_tab:quota") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="quota">去「额度与余额」查看 ↗</button>`;
+    }
+    return "";
+  }
   async function requestStaleApi(method, suffix, body) {
     const base = staleApiBase();
     try {
@@ -639,117 +745,117 @@ window.CompanionModelsPage = (() => {
   function formatStaleLocation(loc) {
     if (!loc) return "";
     if (typeof loc === "string") return loc;
-    const primary = loc.location || loc.scope_label || loc.scope || loc.layer || "";
+    if (typeof loc.display_label === "string" && loc.display_label.trim()) return loc.display_label.trim();
+    const primary = loc.location || loc.scope_label || loc.scope || loc.layer_label || loc.layer || "";
     const detail = loc.task_label || loc.task_kind || loc.field_id || loc.field || "";
     if (primary && detail && !String(primary).includes(String(detail))) return `${primary} · ${detail}`;
     return String(primary || detail || "");
   }
+  function activeStaleReport(s) {
+    if (s?.staleReport && typeof s.staleReport === "object") return s.staleReport;
+    if (s?.status?.stale_report && typeof s.status.stale_report === "object") return s.status.stale_report;
+    return null;
+  }
   function collectStaleModelEntries(s) {
-    const loaded = loadedProviderIds(s);
     const byId = new Map();
     const ensure = id => {
-      if (!byId.has(id)) byId.set(id, { provider_id: id, count: 0, locations: [], fromBackend: false });
+      if (!byId.has(id)) {
+        byId.set(id, { provider_id: id, count: 0, locations: [], refs: [], fromBackend: false, hasVisionOrVideo: false });
+      }
       return byId.get(id);
     };
-    const ingestItem = (pid, item) => {
+    const recordRef = (pid, item, { fromBackend }) => {
       if (!pid) return;
       const entry = ensure(pid);
-      entry.fromBackend = true;
+      if (fromBackend) entry.fromBackend = true;
+      const label = formatStaleLocation(item);
+      const reqCaps = Array.isArray(item?.required_capabilities) ? item.required_capabilities : [];
+      if (reqCaps.includes("image") || reqCaps.includes("video")) entry.hasVisionOrVideo = true;
       entry.count += 1;
-      const text = formatStaleLocation(item);
-      if (text && !entry.locations.includes(text)) entry.locations.push(text);
+      entry.refs.push({
+        label,
+        layer_label: item?.layer_label || "",
+        task_kind: item?.task_kind || "",
+        scope: item?.scope || "",
+        storage_kind: item?.storage_kind || "",
+      });
+      if (label && !entry.locations.includes(label)) entry.locations.push(label);
     };
-    const report = s.staleReport || s.status?.stale_report || null;
-    if (report && typeof report === "object") {
-      if (report.by_provider && typeof report.by_provider === "object" && !Array.isArray(report.by_provider)) {
+    const report = activeStaleReport(s);
+    if (report) {
+      // Backend SSOT report is authoritative: never synthesize phantom entries from in-memory task projections.
+      if (Array.isArray(report.items)) {
+        for (const item of report.items) {
+          if (item?.provider_id && item.writable !== false) recordRef(item.provider_id, item, { fromBackend: true });
+        }
+      } else if (report.by_provider && typeof report.by_provider === "object" && !Array.isArray(report.by_provider)) {
         for (const [pid, list] of Object.entries(report.by_provider)) {
           if (!pid || !Array.isArray(list)) continue;
-          const entry = ensure(pid);
-          entry.fromBackend = true;
-          entry.count = Math.max(entry.count, list.length || 1);
-          for (const loc of list) {
-            const text = formatStaleLocation(loc);
-            if (text && !entry.locations.includes(text)) entry.locations.push(text);
-          }
+          for (const loc of list) recordRef(pid, loc, { fromBackend: true });
         }
-      } else if (Array.isArray(report.items) && report.items.length) {
-        for (const item of report.items) {
-          if (item?.provider_id) ingestItem(item.provider_id, item);
-        }
-      } else if (Array.isArray(report.remaining_stale) && report.remaining_stale.length) {
+      } else if (Array.isArray(report.remaining_stale)) {
         for (const item of report.remaining_stale) {
           if (!item?.provider_id) continue;
           if (Array.isArray(item.locations) || typeof item.count === "number") {
             const entry = ensure(item.provider_id);
             entry.fromBackend = true;
-            entry.count = Math.max(entry.count, Number(item.count) || (item.locations || []).length || 1);
-            for (const loc of item.locations || []) {
+            const locs = Array.isArray(item.locations) ? item.locations : [];
+            const n = Math.max(Number(item.count) || 0, locs.length || 1);
+            entry.count += n;
+            for (const loc of locs) {
               const text = formatStaleLocation(loc);
               if (text && !entry.locations.includes(text)) entry.locations.push(text);
             }
           } else {
-            ingestItem(item.provider_id, item);
+            recordRef(item.provider_id, item, { fromBackend: true });
           }
         }
-      } else if (Array.isArray(report.stale_providers) && report.stale_providers.length) {
+      } else if (Array.isArray(report.stale_providers)) {
         for (const item of report.stale_providers) {
           if (!item?.provider_id) continue;
           if (Array.isArray(item.locations) || typeof item.count === "number") {
             const entry = ensure(item.provider_id);
             entry.fromBackend = true;
-            entry.count = Math.max(entry.count, Number(item.count) || (item.locations || []).length || 1);
-            for (const loc of item.locations || []) {
+            const locs = Array.isArray(item.locations) ? item.locations : [];
+            const n = Math.max(Number(item.count) || 0, locs.length || 1);
+            entry.count += n;
+            for (const loc of locs) {
               const text = formatStaleLocation(loc);
               if (text && !entry.locations.includes(text)) entry.locations.push(text);
             }
           } else {
-            ingestItem(item.provider_id, item);
+            recordRef(item.provider_id, item, { fromBackend: true });
           }
         }
       }
+      return [...byId.values()];
     }
-    if (s.status) {
+    // Legacy compatibility fallback only when backend has not returned a stale_report yet:
+    // inspect persisted explicit overrides (never read unsaved drafts or default-inherited rows).
+    if (s?.status) {
+      const loaded = loadedProviderIds(s);
+      const seenKey = new Set();
+      const addLegacy = (pid, key, label, taskKind = "") => {
+        if (!pid || loaded.has(pid) || seenKey.has(`${pid}|${key}`)) return;
+        seenKey.add(`${pid}|${key}`);
+        recordRef(pid, { display_label: label, task_kind: taskKind }, { fromBackend: false });
+      };
       const g = globalDefaultsInfo(s);
-      if (g.provider_id && !loaded.has(g.provider_id)) {
-        const entry = ensure(g.provider_id);
-        const label = "全局默认 · 主模型";
-        if (!entry.locations.includes(label)) {
-          entry.locations.push(label);
-          if (!entry.fromBackend) entry.count++;
-        }
-      }
+      if (g.provider_id) addLegacy(g.provider_id, "global:provider", "插件全局默认 · 主模型");
       for (const fb of fallbackList(g.fallback_provider_id)) {
-        if (!loaded.has(fb)) {
-          const entry = ensure(fb);
-          const label = "全局默认 · 备用模型";
-          if (!entry.locations.includes(label)) {
-            entry.locations.push(label);
-            if (!entry.fromBackend) entry.count++;
-          }
-        }
+        addLegacy(fb, `global:fallback:${fb}`, "插件全局默认 · 备用模型");
       }
       for (const task of snapshot(s)) {
         if (coreReply(task)) continue;
-        const draft = s.drafts.get(task.kind);
         const label = taskName(task.kind).label;
-        const primary = draft ? providerFor(task, draft) : task.fields.provider?.value;
-        const fallback = draft ? rowFallback(task, draft) : task.fields.fallback?.value;
-        if (primary && !loaded.has(primary)) {
-          const entry = ensure(primary);
-          const loc = `${label} · 主模型`;
-          if (!entry.locations.includes(loc)) {
-            entry.locations.push(loc);
-            if (!entry.fromBackend) entry.count++;
-          }
+        const pField = task.fields?.provider;
+        if (pField?.value && (pField.explicit || (pField.source && pField.source !== "default" && pField.source !== "host_conversation"))) {
+          addLegacy(pField.value, `task:${task.kind}:provider`, `${label} · 主模型`, task.kind);
         }
-        for (const fb of fallbackList(fallback)) {
-          if (!loaded.has(fb)) {
-            const entry = ensure(fb);
-            const loc = `${label} · 备用模型`;
-            if (!entry.locations.includes(loc)) {
-              entry.locations.push(loc);
-              if (!entry.fromBackend) entry.count++;
-            }
+        const fField = task.fields?.fallback;
+        if (fField?.value && (fField.explicit || (fField.source && fField.source !== "default" && fField.source !== "host_conversation"))) {
+          for (const fb of fallbackList(fField.value)) {
+            addLegacy(fb, `task:${task.kind}:fallback:${fb}`, `${label} · 备用模型`, task.kind);
           }
         }
       }
@@ -766,15 +872,20 @@ window.CompanionModelsPage = (() => {
     try {
       const data = await requestStaleApi("GET", "/stale-report", undefined);
       if (!current(ticket, s)) return;
-      s.staleReport = data || { items: [], by_provider: {}, stale_provider_ids: [], stale_count: 0, astrbot_advisories: [] };
+      s.staleReport = data || { items: [], by_provider: {}, stale_provider_ids: [], stale_count: 0, non_text_items: [], metadata_advisories: [], astrbot_advisories: [] };
       s.staleScanned = true;
       const entries = collectStaleModelEntries(s);
-      if (!entries.length && !(s.staleReport.astrbot_advisories || []).length) {
-        s.staleNotice = "全站体检完成：未发现指向已失效或未加载模型的引用。";
+      const nonTextCount = (s.staleReport.non_text_items || []).length;
+      const metaCount = (s.staleReport.metadata_advisories || []).length;
+      const advCount = (s.staleReport.astrbot_advisories || []).length;
+      const readOnlyTotal = nonTextCount + metaCount + advCount;
+      if (!entries.length && !readOnlyTotal) {
+        s.staleNotice = "扫描完成：未发现已失效或未加载的模型引用。";
       } else if (entries.length) {
-        s.staleNotice = `全站体检完成：发现 ${entries.length} 个已失效模型标识，可在下方一键替换清理。`;
+        const total = entries.reduce((sum, e) => sum + (e.count || 0), 0);
+        s.staleNotice = `扫描完成：发现 ${total} 处已失效模型引用（涉及 ${entries.length} 个模型）。`;
       } else {
-        s.staleNotice = "全站体检完成：插件内部无失效引用，请留意下方 AstrBot 宿主主配置提醒。";
+        s.staleNotice = `扫描完成：文本模型全部正常，另有 ${readOnlyTotal} 条只读提示。`;
       }
     } catch (err) {
       if (!current(ticket, s)) return;
@@ -786,6 +897,7 @@ window.CompanionModelsPage = (() => {
           : "当前作用域未发现未加载模型引用。";
       } else {
         s.staleBad = true;
+        s.staleBannerManual = false;
         s.staleNotice = fail(err, "全站模型体检暂不可用，请稍后重试。");
       }
     } finally {
@@ -796,12 +908,13 @@ window.CompanionModelsPage = (() => {
   async function replaceStaleModel(s) {
     if (!s || s.staleBusy || s.busy || s.loading) return;
     const entries = collectStaleModelEntries(s);
-    const fromId = s.staleFrom || entries[0]?.provider_id || "";
+    const fromId = (entries.some(e => e.provider_id === s.staleFrom) ? s.staleFrom : entries[0]?.provider_id) || "";
     const toId = s.staleTo || "";
     if (!fromId) return;
     if (!toId) {
       s.staleBad = true;
-      s.staleNotice = "请先选择要替换成的目标模型提供方，或选择「清空 / 恢复继承」。";
+      s.staleBannerManual = false;
+      s.staleNotice = "请先选择要替换成的目标模型提供方，或选择「清空失效项 / 恢复跟随上级」。";
       render();
       return;
     }
@@ -809,7 +922,9 @@ window.CompanionModelsPage = (() => {
     const ticket = version;
     s.staleBusy = true;
     s.staleBad = false;
-    s.staleNotice = `正在将「${fromId}」替换为「${targetProvider || "清空 / 恢复继承"}」…`;
+    s.staleBannerManual = false;
+    s.staleReceipt = null;
+    s.staleNotice = `正在替换「${fromId}」→「${targetProvider || "清空 / 恢复跟随上级"}」并复检…`;
     render();
     try {
       const result = await requestStaleApi("POST", "/replace-stale", {
@@ -817,22 +932,59 @@ window.CompanionModelsPage = (() => {
         to_provider_id: targetProvider,
       });
       if (!current(ticket, s)) return;
-      const count = Number(result?.replaced_count) || 0;
+      const count = Number(result?.updated_count ?? result?.replaced_count) || 0;
+      const details = Array.isArray(result?.updated_details)
+        ? result.updated_details
+        : (Array.isArray(result?.details) ? result.details : []);
+      const skipped = Array.isArray(result?.skipped_details)
+        ? result.skipped_details
+        : (Array.isArray(result?.skipped) ? result.skipped : []);
       const remaining = Array.isArray(result?.remaining_stale) ? result.remaining_stale : [];
-      s.staleReport = {
-        items: remaining,
-        remaining_stale: remaining,
-        stale_provider_ids: Array.isArray(result?.remaining_stale_provider_ids) ? result.remaining_stale_provider_ids : [],
-        astrbot_advisories: Array.isArray(result?.astrbot_advisories) ? result.astrbot_advisories : (s.staleReport?.astrbot_advisories || []),
+      const nextReport = result?.stale_report && typeof result.stale_report === "object"
+        ? result.stale_report
+        : {
+            items: remaining,
+            remaining_stale: remaining,
+            stale_provider_ids: Array.isArray(result?.remaining_stale_provider_ids) ? result.remaining_stale_provider_ids : [],
+            non_text_items: Array.isArray(result?.non_text_items) ? result.non_text_items : (activeStaleReport(s)?.non_text_items || []),
+            metadata_advisories: Array.isArray(result?.metadata_advisories) ? result.metadata_advisories : (activeStaleReport(s)?.metadata_advisories || []),
+            astrbot_advisories: Array.isArray(result?.astrbot_advisories) ? result.astrbot_advisories : (activeStaleReport(s)?.astrbot_advisories || []),
+          };
+      s.staleReport = nextReport;
+      s.staleScanned = true;
+      s.staleReceipt = {
+        from_provider_id: fromId,
+        to_provider_id: targetProvider,
+        updated_count: count,
+        updated_details: details,
+        skipped_details: skipped,
+        runtime_rebound_count: Number(result?.runtime_rebound_count) || 0,
+        diagnostic_code: String(result?.diagnostic_code || ""),
+        diagnostic_message: String(result?.diagnostic_message || ""),
       };
-      s.staleFrom = "";
-      s.staleBad = false;
-      s.staleNotice = `已完成全站替换：共更新 ${count} 处引用。`;
-      s.staleBusy = false;
-      await refresh();
-      return;
+      s.staleReceiptOpen = details.length > 0 || skipped.length > 0;
+      if (count > 0) {
+        s.staleFrom = "";
+        s.staleBad = false;
+        s.staleNotice = skipped.length
+          ? `已完成全站替换：共更新 ${count} 处引用，另有 ${skipped.length} 处因能力或只读约束跳过。`
+          : `已完成全站替换：共更新 ${count} 处引用。`;
+      } else {
+        // Never pretend success when 0 references were updated.
+        s.staleBad = true;
+        s.staleNotice = String(result?.diagnostic_message || "").trim()
+          || (skipped.length
+            ? `未写入任何变更（更新 0 处）：共 ${skipped.length} 处因目标模型能力不符或只读限制跳过。`
+            : `未写入任何变更（更新 0 处）：当前插件配置中未匹配到「${fromId}」，请点击「重新扫描」核对最新状态。`);
+      }
+      await refresh({ allowStaleBusy: true });
     } catch (err) {
       if (!current(ticket, s)) return;
+      if (!isRouteMissingErr(err)) {
+        s.staleBad = true;
+        s.staleNotice = fail(err, "替换未完成：已保留原配置，请检查目标模型状态后重试。");
+        return;
+      }
       // Graceful fallback when older backend does not expose /replace-stale:
       // apply replacement cleanly to current scope drafts without auto-saving.
       let touched = 0;
@@ -871,7 +1023,6 @@ window.CompanionModelsPage = (() => {
         }
         if (changed) { draft.touched = true; fitLimit(s, task, draft); touched++; }
       }
-      s.staleBusy = false;
       if (touched > 0) {
         s.staleBad = false;
         s.staleNotice = `已在当前作用域草稿中替换 ${touched} 项任务${skipped.length ? `（跳过 ${skipped.length} 项：${skipped.join("、")}）` : ""}，请点击「全部保存」使改动生效。`;
@@ -879,45 +1030,189 @@ window.CompanionModelsPage = (() => {
         s.staleBad = true;
         s.staleNotice = fail(err, skipped.length ? `替换受阻：${skipped.join("、")}。` : "一键替换接口暂不可用，请手动修改后保存。");
       }
-      render();
+    } finally {
+      s.staleBusy = false;
+      if (current(ticket, s)) render();
     }
   }
+  function staleReceiptMarkup(s) {
+    const rec = s.staleReceipt;
+    if (!rec) return "";
+    const updated = Array.isArray(rec.updated_details) ? rec.updated_details : [];
+    const skipped = Array.isArray(rec.skipped_details) ? rec.skipped_details : [];
+    const isZero = rec.updated_count === 0;
+    const toneClass = isZero ? " is-diag" : (skipped.length ? " is-warn" : " is-ok");
+    const targetText = rec.to_provider_id || "清空 / 恢复跟随上级";
+    const summaryTitle = isZero
+      ? "未写入任何变更（更新 0 处）"
+      : (skipped.length
+        ? `替换完成：已更新 ${rec.updated_count} 处，跳过 ${skipped.length} 处`
+        : `替换完成：已更新 ${rec.updated_count} 处${rec.runtime_rebound_count ? `（立即生效 ${rec.runtime_rebound_count} 处）` : ""}`);
+    const hasList = updated.length > 0 || skipped.length > 0;
+    const expanded = s.staleReceiptOpen !== false;
+    return `<div class="model-stale-receipt${toneClass}" data-stale-receipt role="status" aria-live="polite">
+      <div class="model-stale-receipt-head">
+        <strong>${esc(summaryTitle)}</strong>
+        <div class="model-stale-receipt-actions">
+          ${rec.diagnostic_code && isZero ? `<span class="model-stale-badge is-warn">${esc(rec.diagnostic_code)}</span>` : ""}
+          ${hasList ? `<button type="button" class="model-stale-locate" data-stale-receipt-toggle aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起明细" : `展开明细（${updated.length + skipped.length}）`}</button>` : ""}
+          ${isZero ? `<button type="button" class="model-stale-locate" data-stale-scan ${s.staleBusy ? "disabled" : ""}>重新扫描</button>` : ""}
+        </div>
+      </div>
+      ${isZero && rec.diagnostic_message ? `<p class="model-stale-diag-copy">${esc(rec.diagnostic_message)}</p>` : ""}
+      ${hasList && expanded ? `<div class="model-stale-receipt-body">
+        ${updated.length ? `<ul class="model-stale-detail-list">${updated.map(item => {
+          const act = STALE_ACTION_LABELS[item.action] || "已更新";
+          const label = formatStaleLocation(item);
+          const locate = item.task_kind && taskOf(s, item.task_kind)
+            ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(item.task_kind)}">定位 ↗</button>` : "";
+          return `<li class="model-stale-detail-item">
+            <span class="model-stale-badge is-ok">${esc(act)}</span>
+            ${item.layer_label ? `<span class="model-stale-badge">${esc(item.layer_label)}</span>` : ""}
+            <span class="model-stale-detail-label">${esc(label)}</span>
+            <span class="model-stale-detail-diff">${esc(item.from_provider_id || rec.from_provider_id)} → ${esc(item.to_provider_id || targetText)}</span>
+            ${locate}
+          </li>`;
+        }).join("")}</ul>` : ""}
+        ${skipped.length ? `<div class="model-stale-skipped-block">
+          <span class="model-stale-subhead">已跳过项（保护配置不被破坏）：</span>
+          <ul class="model-stale-detail-list">${skipped.map(item => {
+            const label = formatStaleLocation(item);
+            const locate = item.task_kind && taskOf(s, item.task_kind)
+              ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(item.task_kind)}">定位调整 ↗</button>` : "";
+            return `<li class="model-stale-detail-item is-skip">
+              <span class="model-stale-badge is-warn">已跳过</span>
+              <span class="model-stale-detail-label">${esc(label)}</span>
+              <span class="model-stale-detail-reason">${esc(item.reason_label || item.reason || "受能力或只读约束跳过")}</span>
+              ${locate}
+            </li>`;
+          }).join("")}</ul>
+        </div>` : ""}
+      </div>` : ""}
+    </div>`;
+  }
   function staleHealthBanner(s) {
+    const report = activeStaleReport(s);
     const entries = collectStaleModelEntries(s);
-    const advisories = Array.isArray(s.staleReport?.astrbot_advisories) ? s.staleReport.astrbot_advisories : [];
-    if (!entries.length && !advisories.length && !s.staleNotice) return "";
-    const loadedProviders = s.status?.providers || [];
+    const nonTextItems = Array.isArray(report?.non_text_items) ? report.non_text_items : [];
+    const metaAdvisories = Array.isArray(report?.metadata_advisories) ? report.metadata_advisories : [];
+    const advisories = Array.isArray(report?.astrbot_advisories) ? report.astrbot_advisories : [];
+    if (!entries.length && !nonTextItems.length && !metaAdvisories.length && !advisories.length && !s.staleNotice && !s.staleReceipt) return "";
+    const loadedProviders = (s.status?.providers || []).filter(p => !Array.isArray(p.capabilities) || !p.capabilities.length || p.capabilities.includes("text"));
     const selectedFrom = entries.some(e => e.provider_id === s.staleFrom) ? s.staleFrom : (entries[0]?.provider_id || "");
+    const selectedEntry = entries.find(e => e.provider_id === selectedFrom) || null;
     const selectedTo = s.staleTo || "";
     const disabled = s.busy || s.loading || s.staleBusy;
     const totalRefs = entries.reduce((sum, e) => sum + (e.count || 1), 0);
-    return `<section class="model-stale-banner${entries.length ? " is-warn" : " is-ok"}" data-model-stale-banner role="region" aria-label="失效模型健康巡检">
+    const readOnlyCount = nonTextItems.length + metaAdvisories.length + advisories.length;
+    const hasReadOnlyAlerts = readOnlyCount > 0;
+    const hasDetails = entries.length > 0 || hasReadOnlyAlerts || Boolean(s.staleReceipt) || s.staleBad;
+    const expanded = hasDetails && isStaleBannerExpanded(s, entries, hasReadOnlyAlerts);
+    const bannerClass = (entries.length ? " is-warn" : (s.staleBad ? " is-diag" : " is-ok")) + (expanded ? "" : " is-collapsed");
+    const headline = entries.length
+      ? `发现 ${totalRefs} 处已失效模型引用`
+      : (hasReadOnlyAlerts ? `文本模型配置正常（含 ${readOnlyCount} 条只读提示）` : "全部模型配置正常");
+    const previewHint = selectedEntry && selectedTo
+      ? (selectedTo === "__clear__"
+        ? `将清理 ${selectedEntry.count} 处失效设置（单独改过的任务会自动恢复为跟随上级默认）。`
+        : `将统一替换为新模型共 ${selectedEntry.count} 处并立即生效${selectedEntry.hasVisionOrVideo ? "（涉及识图或视频的任务会自动核对能力支持）" : ""}。`)
+      : "";
+    const scanButton = `<button type="button" class="button small" data-stale-scan ${disabled ? "disabled" : ""}>${s.staleBusy ? `<span class="model-stale-spin" aria-hidden="true"></span>扫描中…` : "重新扫描"}</button>`;
+
+    if (!expanded) {
+      const compactSummary = entries.length
+        ? `发现 ${totalRefs} 处已失效模型引用`
+        : (hasReadOnlyAlerts ? "文本模型全部正常" : (s.staleNotice || "文本模型全部正常"));
+      const toggleLabel = entries.length ? "展开修复" : "展开详情";
+      return `<section class="model-stale-banner${bannerClass}" data-model-stale-banner data-stale-collapsed="true" role="region" aria-label="模型健康巡检">
+        <div class="model-stale-bar">
+          <div class="model-stale-bar-main">
+            <span class="model-stale-bar-label">模型健康巡检</span>
+            <span class="model-stale-bar-sep" aria-hidden="true">·</span>
+            <span class="model-stale-bar-summary">${esc(compactSummary)}</span>
+            ${hasReadOnlyAlerts ? `<span class="model-stale-bar-sep" aria-hidden="true">·</span><span class="model-stale-bar-count">含 ${readOnlyCount} 条只读提示</span>` : ""}
+            ${hasReadOnlyAlerts && s.staleScanned && !s.staleBad ? `<span class="model-stale-badge is-ok">刚刚复检</span>` : ""}
+          </div>
+          <div class="model-stale-head-actions">
+            ${hasDetails ? `<button type="button" class="button small model-stale-toggle" data-stale-banner-toggle aria-expanded="false">${esc(toggleLabel)} <span class="model-stale-chev" aria-hidden="true">▾</span></button>` : ""}
+            ${scanButton}
+          </div>
+        </div>
+      </section>`;
+    }
+
+    return `<section class="model-stale-banner${bannerClass}" data-model-stale-banner data-stale-collapsed="false" role="region" aria-label="模型健康巡检">
       <div class="model-stale-head">
         <div class="model-grow">
           <span class="model-eb">模型健康巡检</span>
-          <h4>${entries.length ? `发现 ${totalRefs} 处指向已失效 / 未加载模型的引用` : "模型引用健康"}</h4>
+          <h4>${esc(headline)}</h4>
         </div>
-        <button type="button" class="button small" data-stale-scan ${disabled ? "disabled" : ""}>${s.staleBusy ? "扫描中…" : "重新扫描"}</button>
+        <div class="model-stale-head-actions">
+          ${hasDetails ? `<button type="button" class="button small model-stale-toggle" data-stale-banner-toggle aria-expanded="true">收起 <span class="model-stale-chev is-open" aria-hidden="true">▴</span></button>` : ""}
+          ${scanButton}
+        </div>
       </div>
-      ${entries.length ? `<ul class="model-stale-list">${entries.map(item => `<li class="model-stale-row">
-          <span class="model-tag r">${esc(item.provider_id)}</span>
-          <span class="model-stale-locs">${esc(item.locations.slice(0, 4).join("、"))}${item.locations.length > 4 ? ` 等 ${item.locations.length} 处` : ""}</span>
-          <em>${item.count} 处</em>
-        </li>`).join("")}</ul>
-        <div class="model-stale-replace-bar">
-          <label class="model-stale-field"><span>失效模型 A</span><select data-stale-from aria-label="选择要替换的失效模型" ${disabled ? "disabled" : ""}>${entries.map(item =>
-            `<option value="${esc(item.provider_id)}" ${item.provider_id === selectedFrom ? "selected" : ""}>${esc(item.provider_id)}（${item.count} 处）</option>`).join("")}</select></label>
-          <span class="model-rrow-arrow" aria-hidden="true">→</span>
-          <label class="model-stale-field"><span>替换为可用模型 B</span><select data-stale-to aria-label="选择目标可用模型提供方" ${disabled ? "disabled" : ""}>
-            <option value="" ${!selectedTo ? "selected" : ""}>请选择替换目标…</option>
-            <option value="__clear__" ${selectedTo === "__clear__" ? "selected" : ""}>清空失效备用 / 恢复跟随上级</option>
-            ${loadedProviders.map(p => `<option value="${esc(p.id)}" ${p.id === selectedTo ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
-          </select></label>
-          <button type="button" class="button small primary" data-stale-replace ${disabled || !selectedFrom || !selectedTo ? "disabled" : ""}>${s.staleBusy ? "替换中…" : "一键全部替换并清理"}</button>
+      <div class="model-stale-body" data-stale-body>
+        ${entries.length ? `<div class="model-stale-section" data-stale-writable-section>
+          <div class="model-stale-section-title">
+            <strong>可一键替换的模型设置</strong>
+            <span class="model-stale-badge is-warn">共 ${totalRefs} 处</span>
+          </div>
+          <ul class="model-stale-list">${entries.map(item => {
+            const firstTask = (item.refs || []).find(r => r.task_kind && taskOf(s, r.task_kind))?.task_kind || "";
+            return `<li class="model-stale-row">
+              <span class="model-tag r">${esc(item.provider_id)}</span>
+              <span class="model-stale-locs">${esc(item.locations.slice(0, 4).join("、"))}${item.locations.length > 4 ? ` 等 ${item.locations.length} 处` : ""}</span>
+              ${firstTask ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(firstTask)}" title="定位到受影响任务">定位 ↗</button>` : ""}
+              <em>${item.count} 处</em>
+            </li>`;
+          }).join("")}</ul>
+          <div class="model-stale-replace-bar">
+            <label class="model-stale-field"><span>失效模型 A</span><select data-stale-from aria-label="选择要替换的失效模型" ${disabled ? "disabled" : ""}>${entries.map(item =>
+              `<option value="${esc(item.provider_id)}" ${item.provider_id === selectedFrom ? "selected" : ""}>${esc(item.provider_id)}（${item.count} 处）</option>`).join("")}</select></label>
+            <span class="model-rrow-arrow" aria-hidden="true">→</span>
+            <label class="model-stale-field"><span>替换为可用模型 B</span><select data-stale-to aria-label="选择目标可用模型提供方" ${disabled ? "disabled" : ""}>
+              <option value="" ${!selectedTo ? "selected" : ""}>请选择替换目标…</option>
+              <option value="__clear__" ${selectedTo === "__clear__" ? "selected" : ""}>清空失效项 / 恢复跟随上级</option>
+              ${loadedProviders.map(p => `<option value="${esc(p.id)}" ${p.id === selectedTo ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
+            </select></label>
+            <button type="button" class="button small primary" data-stale-replace ${disabled || !selectedFrom || !selectedTo ? "disabled" : ""}>${s.staleBusy ? `<span class="model-stale-spin" aria-hidden="true"></span>正在替换并复检…` : "一键全部替换并清理"}</button>
+          </div>
+          ${previewHint ? `<p class="model-stale-preview">${esc(previewHint)}</p>` : ""}
         </div>` : ""}
-      ${advisories.length ? `<div class="model-stale-advisories"><strong>AstrBot 宿主侧提醒（只读建议，需在 AstrBot 设置中手动修改）：</strong><ul>${advisories.map(adv =>
-        `<li>${esc(typeof adv === "string" ? adv : adv.message || adv.detail || JSON.stringify(adv))}</li>`).join("")}</ul></div>` : ""}
-      ${s.staleNotice ? `<div class="model-notice${s.staleBad ? " error" : ""}" role="status">${esc(s.staleNotice)}</div>` : ""}
+        ${staleReceiptMarkup(s)}
+        ${s.staleNotice ? `<div class="model-notice${s.staleBad ? " error" : ""}" role="status">${esc(s.staleNotice)}</div>` : ""}
+        ${nonTextItems.length ? `<div class="model-stale-subblock is-domain" data-stale-non-text-section>
+          <strong>语音 / 检索 / 决策专用模型提醒（不参与上方文本模型一键替换，请按项前往调整）：</strong>
+          <ul class="model-stale-alert-list">${nonTextItems.map(item => `<li class="model-stale-alert-row">
+            <div class="model-stale-alert-main">
+              <span class="model-stale-badge">${esc(STALE_DOMAIN_LABELS[item.domain] || item.domain_label || item.domain || "专用模型")}</span>
+              <span class="model-tag r">${esc(item.provider_id)}</span>
+              <span class="model-stale-alert-loc">${esc(formatStaleLocation(item))}</span>
+              ${item.detail ? `<span class="model-stale-alert-detail">${esc(item.detail)}</span>` : ""}
+            </div>
+            ${staleNonTextJumpHtml(item)}
+          </li>`).join("")}</ul>
+        </div>` : ""}
+        ${metaAdvisories.length ? `<div class="model-stale-subblock is-meta" data-stale-metadata-section>
+          <strong>计价与额度绑定提醒（涉及站点计费归属，请前往对应页核对）：</strong>
+          <ul class="model-stale-alert-list">${metaAdvisories.map(adv => `<li class="model-stale-alert-row">
+            <div class="model-stale-alert-main">${esc(typeof adv === "string" ? adv : adv.message || `${adv.display_label || adv.location}：${adv.provider_id}`)}</div>
+            ${staleMetaJumpHtml(adv)}
+          </li>`).join("")}</ul>
+        </div>` : ""}
+        ${advisories.length ? `<div class="model-stale-advisories" data-stale-host-advisories>
+          <strong>AstrBot 主程序设置提醒（需在左侧「配置文件」手动修改，插件不代改主配置）：</strong>
+          <ul class="model-stale-alert-list">${advisories.map(adv => {
+            const text = typeof adv === "string" ? adv : adv.message || adv.detail || JSON.stringify(adv);
+            const guide = adv && typeof adv === "object" && adv.guide ? String(adv.guide) : "";
+            return `<li class="model-stale-alert-row">
+              <div class="model-stale-alert-main">${esc(text)}</div>
+              ${guide ? `<span class="model-stale-guide-pill">${esc(guide)}</span>` : ""}
+            </li>`;
+          }).join("")}</ul>
+        </div>` : ""}
+      </div>
     </section>`;
   }
   function notice(s) { const text = s.notice || (s.loading ? "正在读取任务配置…" : "点击任意任务行即可在右侧抽屉精调；改动保存后在下一次任务生效。");
@@ -1714,7 +2009,7 @@ window.CompanionModelsPage = (() => {
     const save = [...root.querySelectorAll('[data-model-action="save-one"]')].find(button => button.dataset.modelKind === kind);
     if (save && task && draft) { save.disabled = !draft.pending && (draft.stale || !dirty(task, draft)); save.textContent = draft.pending ? "核对保存" : "保存"; } }
   /* ---------- functional actions ---------- */
-  async function refresh() { const s = state, ticket = version; if (!s || s.loading || s.busy) return; s.loading = true; s.notice = "正在读取任务配置…"; render();
+  async function refresh(options = {}) { const s = state, ticket = version; if (!s || s.loading || s.busy || (s.staleBusy && !options?.allowStaleBusy)) return; s.loading = true; s.notice = "正在读取任务配置…"; render();
     try { const data = await api("GET", taskPath, {layer: s.layer || "role"}, TASK_CONFIG_TIMEOUT_MS); if (!current(ticket, s)) return; setStatus(s, data); s.bad = false; s.denied = false; s.notice = "已读取当前任务配置。"; }
     catch (err) { if (!current(ticket, s)) return;
       /* 失败后的页面只能显示错误与重试入口，不能把上一次的任务路由、Provider
@@ -2223,6 +2518,7 @@ window.CompanionModelsPage = (() => {
     if (sub) { s.sub = sub.dataset.modelSub === "map" ? "cfg" : sub.dataset.modelSub; s.expanded = null; render(); return; }
     const layer = event.target.closest("[data-model-layer]");
     if (layer) {
+      if (s.staleBusy) return;
       const selectedLayer = layer.dataset.modelLayer;
       if (selectedLayer === s.layer || selectedLayer === "window" && !windowAvailable) return;
       const pending = [...s.drafts.entries()].some(([kind, draft]) => draft.pending || taskOf(s, kind) && dirty(taskOf(s, kind), draft));
@@ -2233,6 +2529,19 @@ window.CompanionModelsPage = (() => {
     if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
     if (event.target.closest("[data-stale-scan]")) { void scanStaleModels(s); return; }
     if (event.target.closest("[data-stale-replace]")) { void replaceStaleModel(s); return; }
+    if (event.target.closest("[data-stale-banner-toggle]")) { toggleStaleBanner(s); return; }
+    if (event.target.closest("[data-stale-receipt-toggle]")) { s.staleReceiptOpen = !(s.staleReceiptOpen !== false); render(); return; }
+    const staleLocate = event.target.closest("[data-stale-locate]");
+    if (staleLocate) { focusTask(staleLocate.dataset.staleLocate, { openInspector: true }); return; }
+    const staleExtFocus = event.target.closest("[data-stale-ext-focus]");
+    if (staleExtFocus) {
+      window.CompanionNativeExtensionPanel?.focusField?.(
+        staleExtFocus.dataset.staleExtFocus,
+        staleExtFocus.dataset.staleExtField || "",
+        { onlyGroup: "" },
+      );
+      return;
+    }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
     if (topAction === "refresh") { refresh(); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
@@ -5869,7 +6178,7 @@ window.CompanionModelsPage = (() => {
     key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable, derivedLayer]);
     state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: derivedLayer, view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
       globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {}, fbPop: null,
-      staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, clearStaleFallback: true,
+      staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, staleReceipt: null, staleReceiptOpen: true, staleBannerPref: undefined, staleBannerManual: false, clearStaleFallback: true,
       drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
@@ -5884,7 +6193,7 @@ window.CompanionModelsPage = (() => {
       quota: quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null },
       loading: false, busy: false, bad: false, denied: false, notice: "" };
     state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
-    state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.clearStaleFallback ??= true;
+    state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.staleReceipt ??= null; state.staleReceiptOpen = state.staleReceiptOpen !== false; if (state.staleBannerPref === undefined) state.staleBannerPref = readStaleBannerPref(); state.staleBannerManual = Boolean(state.staleBannerManual); state.clearStaleFallback ??= true;
     state.quickOpen = Boolean(state.quickOpen); state.legendOpen = Boolean(state.legendOpen); state.groupCollapsed ||= {}; state.advOpen ||= {};
     state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，

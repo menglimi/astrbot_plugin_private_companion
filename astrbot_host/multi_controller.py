@@ -123,13 +123,21 @@ class AstrBotMultiController:
         self.refresh_settings()
         return repaired
 
-    def refresh_settings(self):
+    def refresh_settings(self, *, rebind_models: bool = True):
         try:
             self.settings, self._storage_profile_root, self._adopting_legacy_profile = self._resolve_settings(self.config)
             self.poke_policy = PokePolicy.parse(self.config.get("poke"))
             self.settings_error = None
             if self.authority is not None:
                 self.authority.settings = self.settings
+            if rebind_models and self.session is not None and callable(getattr(self.session, "rebind_global_model_defaults", None)):
+                try:
+                    self.session.rebind_global_model_defaults(
+                        self.settings,
+                        native_extensions=self.native_extensions,
+                    )
+                except Exception:
+                    logger.debug("[CompanionV2] 刷新 settings 时热重绑运行期模型默认跳过", exc_info=True)
         except (HostControlError, ValueError) as error:
             self.settings = None
             self._storage_profile_root = None

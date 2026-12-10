@@ -543,6 +543,8 @@ class MultiHostSession:
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
                  search_port_factory=None, connection_manager=None, config_reader=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
+        self._provider_fingerprint = provider_fingerprint
+        self._config_reader = config_reader
         self.native_tool_port = native_tool_port
         self.search_port_factory = search_port_factory
         self.huawei_health = get_huawei_health_service_for_root(runtime.data_root, logger=logger)
@@ -680,7 +682,8 @@ class MultiHostSession:
             budget_soft=common.budget_soft,
             default_provider_resolver=conversation_provider_resolver(
                 native_context, global_auto_provider=auto_provider),
-            default_fallback_resolver=host_fallback_provider_resolver(native_context),
+            default_fallback_resolver=host_fallback_provider_resolver(
+                native_context, config_reader=config_reader),
             reasoning_policy_resolver=(
                 background_reasoning_policy_resolver(config_reader)
                 if config_reader is not None
@@ -770,6 +773,148 @@ class MultiHostSession:
             additional=self.settings.common.additional_providers, defaults=self._model_defaults,
             only_ids=(provider_id,), tariff_resolver=self._tariff_resolver)
         return models[0].local_provider() if models else None
+
+    def rebind_global_model_defaults(
+        self,
+        new_settings=None,
+        *,
+        primary_id: str | None = None,
+        fallback_provider_id: str | tuple[str, ...] | None = None,
+        native_extensions=None,
+        preferred_target_id: str = "",
+        replace_from_id: str = "",
+    ) -> dict[str, object]:
+        """Atomically rebind in-memory model defaults, router profiles, registry, and together binding."""
+        if new_settings is not None:
+            self.sync_settings(new_settings)
+        common = getattr(self.settings, "common", None)
+        resolved_primary = (
+            str(primary_id).strip()
+            if primary_id is not None
+            else str(getattr(common, "provider_id", "") or "").strip()
+        )
+        if not resolved_primary:
+            try:
+                from .bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+
+                selection = resolve_bootstrap_provider(
+                    self.bridge.context, text_provider_predicate(self.types), ""
+                )
+                if selection.provider_id:
+                    resolved_primary = selection.provider_id
+            except Exception:
+                pass
+        if fallback_provider_id is not None:
+            from companion_v2.model_gateway.fallbacks import fallback_ids
+
+            resolved_fallback = "\n".join(
+                pid for pid in fallback_ids(fallback_provider_id) if pid != resolved_primary
+            )
+        else:
+            resolved_fallback = str(getattr(common, "fallback_provider_id", "") or "").strip()
+
+        if common is not None and (
+            (resolved_primary and resolved_primary != getattr(common, "provider_id", ""))
+            or (fallback_provider_id is not None and resolved_fallback != getattr(common, "fallback_provider_id", ""))
+        ):
+            try:
+                updated_common = replace(
+                    common,
+                    provider_id=resolved_primary or common.provider_id,
+                    fallback_provider_id=resolved_fallback,
+                )
+                self.sync_settings(replace(self.settings, common=updated_common))
+                common = updated_common
+            except Exception:
+                logger.debug("[CompanionV2] 同步 session.settings.common 跳过", exc_info=True)
+
+        rebuilt_local_providers = None
+        if resolved_primary and common is not None:
+            try:
+                self._model_defaults = TextProviderSettings(
+                    resolved_primary,
+                    common.tariff,
+                    max(common.max_output_tokens, PROVIDER_OUTPUT_FLOOR),
+                    common.maximum_input_estimate,
+                    common.output_parameter,
+                    common.streaming,
+                )
+                live_primary = get_live_provider(self.bridge.context, resolved_primary, kind="text")
+                if live_primary is not None:
+                    fp = getattr(self, "_provider_fingerprint", "") or ""
+                    try:
+                        from companion_v2.adapters.astrbot.provider import provider_fingerprint as _pfp
+                        fp = _pfp(live_primary) or fp
+                    except Exception:
+                        pass
+                    rebuilt_model = AstrBotTextProvider(
+                        self.bridge.context,
+                        bridge=self.bridge,
+                        binding=ProviderBinding("model.text", resolved_primary, self.types.version, fp),
+                        provider_id=resolved_primary,
+                        version=self.types.version,
+                        provider_type=self.types.provider_types,
+                        function_tool_type=self.types.function_tool,
+                        tool_set_type=self.types.tool_set,
+                        tariff=common.tariff,
+                        maximum_output_tokens=max(common.max_output_tokens, PROVIDER_OUTPUT_FLOOR),
+                        maximum_input_estimate=common.maximum_input_estimate,
+                        output_parameter=common.output_parameter,
+                        streaming=common.streaming,
+                        tariff_resolver=self._tariff_resolver,
+                    )
+                    rebuilt_model._current()
+                    rebuilt_model = attach_native_video(
+                        self.bridge.context,
+                        bridge=self.bridge,
+                        native_types=self.types,
+                        text=rebuilt_model,
+                        settings=self._model_defaults,
+                    )
+                    assembled = assemble_providers(
+                        self.bridge.context,
+                        bridge=self.bridge,
+                        native_types=self.types,
+                        primary_id=resolved_primary,
+                        additional=common.additional_providers,
+                        defaults=self._model_defaults,
+                        tariff_resolver=self._tariff_resolver,
+                    )
+                    self.model = rebuilt_model
+                    self.models = (self.model,) + assembled
+                    rebuilt_local_providers = tuple(model.local_provider() for model in self.models)
+            except Exception:
+                logger.debug("[CompanionV2] 热重绑 session.model 适配器降级为路由刷新", exc_info=True)
+
+        profiles_updated = 0
+        router = getattr(getattr(self, "application", None), "router", None)
+        if router is not None and callable(getattr(router, "rebind_profile_defaults", None)):
+            profiles_updated = int(
+                router.rebind_profile_defaults(
+                    resolved_primary,
+                    resolved_fallback,
+                    providers=rebuilt_local_providers,
+                    preferred_target_id=preferred_target_id,
+                    replace_from_id=replace_from_id,
+                )
+                or 0
+            )
+
+        together_updated = False
+        for ext_holder in (native_extensions, getattr(self, "native_tool_port", None)):
+            binding = getattr(ext_holder, "together_execution", None)
+            if isinstance(binding, dict) and resolved_primary:
+                if binding.get("model_provider_id") != resolved_primary:
+                    binding["model_provider_id"] = resolved_primary
+                    together_updated = True
+
+        return {
+            "rebound": True,
+            "primary_id": resolved_primary,
+            "fallback_provider_id": resolved_fallback,
+            "profiles_updated": profiles_updated,
+            "together_updated": together_updated,
+        }
 
     def scope(self, target, conversation_id):
         return ScopeRef(self.runtime.installation_id, target.platform_id, ScopeKind.PRIVATE, target.participant_id,
