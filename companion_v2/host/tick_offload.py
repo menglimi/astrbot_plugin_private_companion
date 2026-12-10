@@ -830,7 +830,7 @@ def _scan_life_routine_sync(
                     ):
                         routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
                         return "ok", to_launch, handled_dreams, False
-        if not busy:
+        if not busy and not routine.in_bedtime_quiet_window(now):
             _scan_calendar_work(routine, None, now, writing_active, to_launch)
         return "ok", to_launch, handled_dreams, False
     except (TaskError, ValueError, KeyError) as error:
@@ -922,6 +922,8 @@ async def _advance_life_routine_batch_async(
 
 
 def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: bool, to_launch: list) -> None:
+    if routine.in_bedtime_quiet_window(now):
+        return
     if routine._next_calendar_work is not None and now < routine._next_calendar_work:
         return
     routine._next_calendar_work = now + timedelta(seconds=20)

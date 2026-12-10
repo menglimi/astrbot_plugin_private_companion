@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 from zoneinfo import ZoneInfo
 
@@ -22,8 +22,14 @@ from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
 from companion_v2.foundation.worker_reaping import reap_done_workers
 from companion_v2.sources.models import SourceRecord
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State
-from companion_v2.role_work.life.physiology import (in_nap_window, nap_ready, night_sleep_ready,
-    recommended_sleep_minutes, sleep_receipt)
+from companion_v2.role_work.life.physiology import (
+    LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES,
+    in_nap_window,
+    nap_ready,
+    night_sleep_ready,
+    recommended_sleep_minutes,
+    sleep_receipt,
+)
 from companion_v2.role_work.reader import READ_KIND
 from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal.models import JournalKind, JournalState
@@ -44,6 +50,7 @@ from .dream_fragments import (
     sanitize_fragment_text,
 )
 from .scheduling import (
+    bedtime_at,
     next_bedtime,
     next_bedtime_occurrence,
     project_sleep_occurrence,
@@ -57,6 +64,8 @@ _DREAM_RECENT_WINDOW = timedelta(hours=24)
 _SLEEP_ALARM_META_PREFIX = "role.life.sleep-alarm.v1:"
 _FIXED_ALARM_BUFFER = timedelta(minutes=45)
 _OVERSLEEP_ALARM_HORIZON = timedelta(minutes=45)
+_BEDTIME_QUIET_LEAD = timedelta(minutes=15)
+_RESUME_EXTENDED_OVERSLEEP_CUTOFF = timedelta(minutes=15)
 
 
 class RoleLifeRuntime:
@@ -580,9 +589,57 @@ class RoleLifeRuntime:
                 changed = True
         return changed
 
+    def _nominal_bedtime_for_activity(self, activity) -> datetime | None:
+        settings = self.settings
+        if not settings or not settings.get("sleep_enabled"):
+            return None
+        timezone_id = settings["sleep_timezone"]
+        bedtime = time.fromisoformat(settings["sleep_time"])
+        variation = settings["sleep_variation_minutes"]
+        request_id = getattr(getattr(activity, "work", None), "request_id", "") or ""
+        if request_id.startswith("daily-sleep-"):
+            raw_day = request_id[len("daily-sleep-"):]
+            try:
+                schedule_day = date.fromisoformat(raw_day)
+            except ValueError:
+                schedule_day = None
+            if schedule_day is not None:
+                return bedtime_at(self.owner, schedule_day, timezone_id, bedtime, variation)
+        local_day = activity.started_at.astimezone(ZoneInfo(timezone_id)).date()
+        candidates = [
+            bedtime_at(self.owner, local_day + timedelta(days=offset), timezone_id, bedtime, variation)
+            for offset in (-1, 0, 1)
+        ]
+        return min(candidates, key=lambda item: abs((activity.started_at - item).total_seconds()))
+
+    def in_bedtime_quiet_window(self, now: datetime) -> bool:
+        """True from ``due - 15m`` through the active observation/grace window."""
+        settings = self.settings
+        if not settings or not settings.get("sleep_enabled"):
+            return False
+        due = self._next_sleep
+        if due is None or now < due - _BEDTIME_QUIET_LEAD:
+            return False
+        return not sleep_due_window_expired(
+            now,
+            due,
+            window_minutes=settings["sleep_window_minutes"],
+            sleep_minutes=settings["sleep_minutes"],
+        )
+
     def should_allow_oversleep(self, context, activity, now: datetime | None = None) -> bool:
         if self.is_sleep_alarm_capped(activity):
             return False
+        receipt = getattr(activity, "sleep", None)
+        if receipt is not None and receipt.kind == "night":
+            nominal_due = self._nominal_bedtime_for_activity(activity)
+            if (nominal_due is not None
+                    and (activity.started_at - nominal_due)
+                    > timedelta(minutes=LATE_SLEEP_OVERSLEEP_SUPPRESS_MINUTES)):
+                return False
+            planned_end = activity.started_at + timedelta(minutes=receipt.target_minutes)
+            if activity.work.due_at > planned_end + _RESUME_EXTENDED_OVERSLEEP_CUTOFF:
+                return False
         horizon = activity.work.due_at + _OVERSLEEP_ALARM_HORIZON + timedelta(seconds=1)
         return self.calendar_wake_alarm(context, activity.started_at, horizon) is None
 
@@ -693,7 +750,12 @@ class RoleLifeRuntime:
             )
             self._next_wake = self._next_sleep + timedelta(minutes=settings["sleep_minutes"])
             return False
-        if now < closes_at and not night_sleep_ready(self.app.role_state.body_clock.profile(self.context, now=now)):
+        delta_after_due = max(0.0, (now - due).total_seconds() / 60.0)
+        if now < closes_at and not night_sleep_ready(
+            self.app.role_state.body_clock.profile(self.context, now=now),
+            base_need_minutes=settings["sleep_minutes"],
+            delta_after_due_minutes=delta_after_due,
+        ):
             return False
         effective_request_id = request_id
         try:
@@ -1025,13 +1087,15 @@ class RoleLifeRuntime:
                                 for item in self.app.role_state.body_clock.episodes(self.context)):
                             self.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
                             return
-            if not busy:
+            if not busy and not self.in_bedtime_quiet_window(now):
                 self.advance_calendar_work(None, now)
         except (TaskError, ValueError, KeyError) as error:
             self.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
             self.cancel_running()
 
     def advance_calendar_work(self, records, now):
+        if self.in_bedtime_quiet_window(now):
+            return
         if self._next_calendar_work is not None and now < self._next_calendar_work:
             return
         self._next_calendar_work = now + timedelta(seconds=20)

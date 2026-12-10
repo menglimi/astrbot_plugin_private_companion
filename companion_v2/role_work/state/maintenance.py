@@ -137,6 +137,17 @@ def _local_day_bucket(at, timezone_name):
     return local.date().isoformat(), period
 
 
+_IDLE_ENERGY_TARGETS = {
+    "morning": 70,
+    "noon": 70,
+    "afternoon": 66,
+    "evening": 55,
+    "night": 45,
+    "late_night": 35,
+}
+_IDLE_NO_UPWARD_ENERGY_PERIODS = frozenset({"evening", "night", "late_night"})
+
+
 def _calendar_transition_crossed(calendar, *, since, now):
     """True when any calendar occurrence started or ended between ``since`` and ``now``."""
     if not isinstance(calendar, dict):
@@ -1411,7 +1422,6 @@ class StateMaintenance:
         connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (self._idle_fingerprint_key(context), encode(payload)))
-
     def _state_stale_key(self, context):
         return STATE_STALE_PREFIX + role_schedule_key(context)
 
@@ -1676,32 +1686,73 @@ class StateMaintenance:
             cycle_timeline=cycle_timeline,
             growth_refs=growth_refs,
         )
+        day_bucket = _local_day_bucket(now, self._idle_timezone(settings, context))
         current_fp = digest({
             "env_fingerprint": current_env_fp,
-            "local_day_bucket": _local_day_bucket(now, self._idle_timezone(settings, context)),
+            "local_day_bucket": day_bucket,
         })
         if current_fp == saved.get("fingerprint"):
             return record, elapsed_minutes
         # Idle day-bucket flip with zero external/calendar/condition/dialogue changes:
-        # apply deterministic resting decay without burning a background LLM round.
+        # apply circadian-aware deterministic resting decay and persist without calling LLM.
         if saved.get("env_fingerprint") and current_env_fp == saved.get("env_fingerprint"):
             self._apply_deterministic_idle_bucket_decay(
                 context, record=record, now=now, elapsed_minutes=elapsed_minutes,
                 new_fingerprint=current_fp, env_fingerprint=current_env_fp,
+                local_period=day_bucket[1],
             )
             return record, elapsed_minutes
         return None
 
+    def _persist_idle_decay_record(self, connection, context, record) -> bool:
+        """Persist updated resting values back into role_state_records with optimistic revision guard."""
+        revision = record.get("revision") if isinstance(record, dict) else None
+        if type(revision) is not int or revision < 1:
+            return False
+        payload = encode(record)
+        if len(payload.encode("utf-8")) > 131072:
+            return False
+        owner_keys = [digest(["role-body.v1", role_owner(context)])]
+        actor = getattr(context, "actor", None)
+        subject = getattr(actor, "subject", None) if actor is not None else None
+        if subject is not None:
+            owner_keys.append(digest([context.scope, context.role_binding.role, subject]))
+        for key in owner_keys:
+            cursor = connection.execute(
+                """UPDATE role_state_records SET record_json = ?
+                WHERE owner_key = ? AND record_id = 'current' AND revision = ?""",
+                (payload, key, revision),
+            )
+            if cursor.rowcount:
+                return True
+        return False
+
     def _apply_deterministic_idle_bucket_decay(
-        self, context, *, record, now, elapsed_minutes: float, new_fingerprint: str, env_fingerprint: str
+        self, context, *, record, now, elapsed_minutes: float, new_fingerprint: str, env_fingerprint: str,
+        local_period: str | None = None,
     ) -> None:
         """Advance resting numeric dimensions gently on an idle day-bucket flip without calling LLM."""
         try:
+            period = (
+                local_period
+                if local_period in _IDLE_ENERGY_TARGETS
+                else _local_day_bucket(now, "UTC")[1]
+            )
+            energy_target = _IDLE_ENERGY_TARGETS.get(period, 70)
+            allow_energy_upward = period not in _IDLE_NO_UPWARD_ENERGY_PERIODS
             values = record.get("values") if isinstance(record, dict) else None
             updated = False
             if isinstance(values, dict) and elapsed_minutes >= 15.0:
                 step = max(1, min(5, int(elapsed_minutes // 30)))
-                for key, baseline in (("energy", 70), ("stress", 20), ("mood_score", 65)):
+                energy_val = values.get("energy")
+                if type(energy_val) in (int, float):
+                    if energy_val > energy_target:
+                        values["energy"] = max(energy_target, energy_val - step)
+                        updated = True
+                    elif energy_val < energy_target and allow_energy_upward:
+                        values["energy"] = min(energy_target, energy_val + step)
+                        updated = True
+                for key, baseline in (("stress", 20), ("mood_score", 65)):
                     val = values.get(key)
                     if type(val) in (int, float):
                         if val > baseline:
@@ -1710,7 +1761,10 @@ class StateMaintenance:
                         elif val < baseline:
                             values[key] = min(baseline, val + step)
                             updated = True
+            persisted = False
             with self.runtime.transaction() as connection:
+                if updated:
+                    persisted = self._persist_idle_decay_record(connection, context, record)
                 self._save_idle_fingerprint(
                     connection, context,
                     revision=record.get("revision"),
@@ -1719,8 +1773,8 @@ class StateMaintenance:
                     env_fingerprint=env_fingerprint,
                 )
             logger.info(
-                "[CompanionV2] 空闲时段桶翻转采用确定性稳态回落（跳过 LLM） schedule=%s elapsed_min=%.1f decayed=%s",
-                role_schedule_key(context)[:12], elapsed_minutes, updated,
+                "[CompanionV2] 空闲时段桶翻转采用确定性稳态回落（跳过 LLM） schedule=%s period=%s elapsed_min=%.1f decayed=%s persisted=%s",
+                role_schedule_key(context)[:12], period, elapsed_minutes, updated, persisted,
             )
         except Exception:
             logger.debug("[CompanionV2] 空闲时段桶确定性回落降级", exc_info=True)
