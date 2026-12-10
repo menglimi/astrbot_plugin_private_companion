@@ -2885,24 +2885,30 @@ window.CompanionPricingWorkbench = (() => {
 
   function handleInput(ctx, event) {
     const {p, render, root} = ctx;
+    const renderOnChange = typeof ctx.renderAfterChange === "function" ? ctx.renderAfterChange : render;
     const t = event.target;
     if (!t || !p.data || !p.draft || p.loading || isBusy(p)) return;
     const isChange = event.type === "change";
 
     if (t.matches("[data-pricing-search]")) {
-      p.search = t.value || "";
+      const nextVal = t.value || "";
+      if (isChange && nextVal === (p.search || "")) return;
+      const selStart = typeof t.selectionStart === "number" ? t.selectionStart : nextVal.length;
+      const selEnd = typeof t.selectionEnd === "number" ? t.selectionEnd : selStart;
+      p.search = nextVal;
       render();
       try {
         const next = root()?.querySelector?.("[data-pricing-search]");
         if (next && typeof next.focus === "function") {
           next.focus();
-          next.setSelectionRange?.(next.value.length, next.value.length);
+          next.setSelectionRange?.(selStart, selEnd);
         }
       } catch {}
       return;
     }
 
     if (t.matches("[data-pricing-builtin-presets]")) {
+      if (!isChange) return;
       p.draft.use_builtin_presets = Boolean(t.checked);
       p.bad = false; p.notice = "";
       render();
@@ -2910,6 +2916,7 @@ window.CompanionPricingWorkbench = (() => {
     }
 
     if (t.matches("[data-pricing-auto-daily]")) {
+      if (!isChange) return;
       p.draft.price_sync.auto_daily = Boolean(t.checked);
       p.bad = false; p.notice = "";
       render();
@@ -2919,19 +2926,20 @@ window.CompanionPricingWorkbench = (() => {
     if (t.matches("[data-pricing-manual-rate]")) {
       p.draft.exchange_rate.manual_usd_cny = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
     const multInputCid = t.dataset?.pricingClusterMultInput;
     if (multInputCid) {
       p.clusterMultDraft[multInputCid] = t.value;
-      if (isChange) render();
+      if (isChange) renderOnChange();
       return;
     }
 
     const groupSelectCid = t.dataset?.pricingGroupSelect;
     if (groupSelectCid) {
+      if (!isChange) return;
       if (t.value !== "") {
         p.clusterMultDraft[groupSelectCid] = t.value;
         p.bad = false;
@@ -2943,6 +2951,7 @@ window.CompanionPricingWorkbench = (() => {
 
     const srcCurId = t.dataset?.pricingSourceCurrency;
     if (srcCurId) {
+      if (!isChange) return;
       if (p.sourceRateDraft) delete p.sourceRateDraft[srcCurId];
       void updateSourceCurrency(ctx, srcCurId, t.value, {fiatPerBaseUnit: null});
       return;
@@ -2958,6 +2967,7 @@ window.CompanionPricingWorkbench = (() => {
     // Rule currency select (enabled for all 5 modes including tiered_expr)
     const curPid = t.dataset?.pricingRuleCurrency;
     if (curPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, curPid);
       if (!item) return;
       const {key, rule} = ensureDraftRule(p, item, activeModelFor(p, item));
@@ -2971,6 +2981,7 @@ window.CompanionPricingWorkbench = (() => {
     // Rule free toggle
     const freePid = t.dataset?.pricingRuleFree;
     if (freePid) {
+      if (!isChange) return;
       const item = findProvider(p.data, freePid);
       if (!item) return;
       const model = activeModelFor(p, item);
@@ -3003,7 +3014,7 @@ window.CompanionPricingWorkbench = (() => {
       const {rule} = ensureDraftRule(p, item, activeModelFor(p, item));
       rule[rateField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3016,7 +3027,7 @@ window.CompanionPricingWorkbench = (() => {
       rule.base ||= {input: "", input_cached: "", cache_creation: "", output: ""};
       rule.base[tierBaseField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3029,7 +3040,7 @@ window.CompanionPricingWorkbench = (() => {
       const idx = Number(t.dataset.idx);
       if (rule.context_tiers?.[idx]) rule.context_tiers[idx][ctxField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3042,7 +3053,7 @@ window.CompanionPricingWorkbench = (() => {
       const idx = Number(t.dataset.idx);
       if (rule.service_tiers?.[idx]) rule.service_tiers[idx][svcField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3055,7 +3066,7 @@ window.CompanionPricingWorkbench = (() => {
       rule[exprField] = t.value;
       delete p.exprResults[key];
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3069,7 +3080,7 @@ window.CompanionPricingWorkbench = (() => {
       if (rule.tiers?.[idx]) rule.tiers[idx][exprTierField] = t.value;
       delete p.exprResults[key];
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3081,13 +3092,14 @@ window.CompanionPricingWorkbench = (() => {
       const {rule} = ensureDraftRule(p, item, activeModelFor(p, item));
       rule.price = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
     // Schedule enabled toggle
     const schedEnabledPid = t.dataset?.pricingSchedEnabled;
     if (schedEnabledPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, schedEnabledPid);
       if (!item) return;
       const model = activeModelFor(p, item);
@@ -3109,6 +3121,7 @@ window.CompanionPricingWorkbench = (() => {
     // Schedule timezone select/custom
     const tzSelectPid = t.dataset?.pricingSchedTzSelect;
     if (tzSelectPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, tzSelectPid);
       if (!item) return;
       const {schedule} = ensureDraftSchedule(p, item, activeModelFor(p, item));
@@ -3122,7 +3135,7 @@ window.CompanionPricingWorkbench = (() => {
       if (!item) return;
       const {schedule} = ensureDraftSchedule(p, item, activeModelFor(p, item));
       schedule.timezone = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3138,10 +3151,11 @@ window.CompanionPricingWorkbench = (() => {
 
     if (t.matches("[data-pricing-sched-name]")) {
       period.name = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-allday]")) {
+      if (!isChange) return;
       period.all_day = Boolean(t.checked);
       if (period.all_day) { period.start = "00:00"; period.end = "24:00"; }
       else if (period.end === "24:00") { period.start = "23:00"; period.end = "07:00"; }
@@ -3150,20 +3164,21 @@ window.CompanionPricingWorkbench = (() => {
     }
     if (t.matches("[data-pricing-sched-start]")) {
       period.start = t.value || "00:00";
-      render();
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-end]")) {
       period.end = t.value || "24:00";
-      render();
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-mult]")) {
       period.multiplier = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-mode]")) {
+      if (!isChange) return;
       const nextMode = t.value;
       const prevCur = period.override?.currency === "CNY" ? "CNY" : "USD";
       period.override = cloneRuleForDraft(
@@ -3176,6 +3191,7 @@ window.CompanionPricingWorkbench = (() => {
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-currency]")) {
+      if (!isChange) return;
       period.override ||= cloneRuleForDraft({mode: "per_token", currency: "USD"});
       period.override.currency = t.value === "CNY" ? "CNY" : "USD";
       render();
@@ -3184,26 +3200,26 @@ window.CompanionPricingWorkbench = (() => {
     if (t.dataset?.pricingSchedOvrField) {
       period.override ||= cloneRuleForDraft({mode: "per_token", currency: "USD"});
       period.override[t.dataset.pricingSchedOvrField] = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.dataset?.pricingSchedOvrBase) {
       period.override ||= cloneRuleForDraft({mode: "per_tier", currency: "USD", base: {}});
       period.override.base ||= {};
       period.override.base[t.dataset.pricingSchedOvrBase] = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-expr]")) {
       period.override ||= cloneRuleForDraft({mode: "tiered_expr", currency: "USD", expr: ""});
       period.override.expr = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-price]")) {
       period.override ||= cloneRuleForDraft({mode: "per_turn", currency: "USD", price: ""});
       period.override.price = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
     }
   }
 

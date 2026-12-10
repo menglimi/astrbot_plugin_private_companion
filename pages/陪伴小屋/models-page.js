@@ -114,12 +114,53 @@ window.CompanionModelsPage = (() => {
       localStorage.setItem(expandStorageKey(scopeKey), JSON.stringify(state.expOpen || {})); } catch { }
   }
   let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, onTabChange = null;
-  let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null;
+  let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null, pointerGuardTimer = null, renderSeq = 0;
+  const POINTER_GUARD_MS = 1200;
+  const handledInsideClicks = new WeakSet();
+  let fbPortal = null, fbPopComposing = false, fbPointerDownInside = false, fbPosRaf = 0, fbDragIndex = -1, fbViewportListening = false;
   let wsShell = null, wsMain = null, wsDock = null, wsMask = null, wsDrawer = null, wsQuotaModalHost = null;
   let overlayCloseTimer = null, overlayWasOpen = false;
   let dockCloseTimer = null, dockWasOpen = false, dockHadReport = false, reportCloseTimer = null;
   let quickCloseTimer = null, advAnimTimer = null;
   const current = (ticket, s) => ticket === version && state === s && root?.isConnected;
+  function clearPointerTimers() {
+    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    if (pointerGuardTimer) { clearTimeout(pointerGuardTimer); pointerGuardTimer = null; }
+  }
+  function resetPointerTransientState({ flushDeferred = true } = {}) {
+    clearPointerTimers();
+    deferChangeRender = false;
+    fbPointerDownInside = false;
+    if (flushDeferred && deferredRenderPending) {
+      deferredRenderPending = false;
+      if (root?.isConnected && state) render();
+    } else if (!flushDeferred) {
+      deferredRenderPending = false;
+    }
+  }
+  function armPointerGuard() {
+    if (pointerGuardTimer) { clearTimeout(pointerGuardTimer); pointerGuardTimer = null; }
+    if (typeof setTimeout === "function") {
+      pointerGuardTimer = setTimeout(() => {
+        pointerGuardTimer = null;
+        resetPointerTransientState({ flushDeferred: true });
+      }, POINTER_GUARD_MS);
+      if (typeof pointerGuardTimer?.unref === "function") pointerGuardTimer.unref();
+    }
+  }
+  function isPrimaryPointerEvent(event) {
+    if (!event) return true;
+    if (event.button !== undefined && event.button !== 0) return false;
+    if (event.isPrimary === false) return false;
+    return true;
+  }
+  function renderAfterChange() {
+    if (deferChangeRender) {
+      deferredRenderPending = true;
+      return;
+    }
+    render();
+  }
   const taskOf = (s, kind) => s.status?.tasks.find(task => task.kind === kind) || null;
   const configSource = source => ({ default: "插件默认", host_conversation: "AstrBot 会话", installation: "全局默认", role: "角色默认", window: "会话设置" }[source] || "上级配置");
   const windowLabel = () => "仅此会话";
@@ -518,6 +559,7 @@ window.CompanionModelsPage = (() => {
   function validateStatus(data) { if (!Array.isArray(data.tasks) || !Array.isArray(data.providers) || data.tasks.some(task =>
     typeof task.kind !== "string" || typeof task.edit_token !== "string" || task.edit_token.length !== 64
     || !task.fields || routing.some(name => !task.fields[name]) || routing.some(name => !Object.hasOwn(task.fields[name], "value")))) throw failure("invalid_response"); return data; }
+  const globalTextProviders = s => (s?.status?.providers || []).filter(p => (p.capabilities || []).includes("text"));
   function globalDefaultsInfo(s) {
     const raw = s.status?.global_defaults;
     if (raw && typeof raw === "object") {
@@ -967,23 +1009,25 @@ window.CompanionModelsPage = (() => {
     }
     return false;
   }
+  const cssEscape = value => globalThis.CSS?.escape?.(value) || String(value).replace(/["\\]/g, "\\$&");
   function fbPopoverContext(s, scope) {
-    if (!s || !s.status) return null;
+    if (!s || !s.status || !scope) return null;
     if (scope === "global") {
       const g = globalDefaultsInfo(s);
-      const providers = s.status.providers || [];
+      const providers = globalTextProviders(s);
       const primary = s.globalDraft?.provider_id ?? g.provider_id;
       const value = s.globalDraft?.fallback_provider_id ?? g.fallback_provider_id;
       const disabled = s.busy || s.loading || s.denied || s.globalBusy || !g.editable;
-      return { providers, primary, current: routeBackups(value, primary), disabled };
+      return { scope, inline: false, kind: "", providers, primary, current: routeBackups(value, primary), disabled };
     }
-    const kind = scope.slice(scope.indexOf(":") + 1);
-    const task = taskOf(s, kind), draft = task && s.drafts.get(kind);
+    const colon = scope.indexOf(":");
+    const kind = colon >= 0 ? scope.slice(colon + 1) : "";
+    const task = kind ? taskOf(s, kind) : null, draft = task && s.drafts.get(kind);
     if (!task || !draft) return null;
     const primary = providerFor(task, draft);
     const value = effective(task, draft, "fallback");
     const disabled = s.busy || s.loading || s.denied || !!draft.pending;
-    return { providers: available(s, task), primary, current: routeBackups(value, primary), disabled };
+    return { scope, inline: true, kind, task, draft, providers: available(s, task), primary, current: routeBackups(value, primary), disabled };
   }
   function fbPopoverSelectable(providers, primary, current, disabled, sourceFilter, query) {
     const sources = Array.from(new Set(providers.map(providerSourceOf))).sort((a, b) => a.localeCompare(b));
@@ -1009,11 +1053,10 @@ window.CompanionModelsPage = (() => {
     }
     return { sources, activeSource, filtered, grouped, selectableIds };
   }
-  function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
-    const s = state;
-    const current = routeBackups(value, primary);
-    const isOpen = Boolean(s?.fbPop && s.fbPop.key === scope && !disabled);
-    const inline = scope !== "global";
+  function fbOpButton(action, index, label, shown, disabled = false, blocked = false, extraClass = "") {
+    return `<button type="button" class="model-fb-op${extraClass ? " " + extraClass : ""}" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+  }
+  function fbSummaryMeta(scope, current, providers) {
     const first = current[0] || "";
     const firstProvider = first ? providers.find(item => item.id === first) : null;
     const emptyLabel = scope === "global" ? "不使用全局备用模型" : "未设置备用模型";
@@ -1023,81 +1066,111 @@ window.CompanionModelsPage = (() => {
         ? `已选 1 个备用 · ${firstProvider ? firstProvider.id : first}`
         : `已选 ${current.length} / ${MAX_FALLBACK_CHAIN} 个备用模型`;
     const dotColor = first ? pillColor(first) : "var(--m-line2)";
-    const opButton = (action, index, label, shown, blocked = false, extraClass = "") =>
-      `<button type="button" class="model-fb-op${extraClass ? " " + extraClass : ""}" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
-    let popoverMarkup = "";
-    if (isOpen) {
-      const { sources, activeSource, filtered, grouped, selectableIds } = fbPopoverSelectable(
-        providers, primary, current, disabled, s.fbPop.source || "", s.fbPop.query || "",
-      );
-      let activeIdx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
-      if (!selectableIds.length) activeIdx = -1;
-      else activeIdx = ((activeIdx % selectableIds.length) + selectableIds.length) % selectableIds.length;
-      s.fbPop.activeIndex = activeIdx;
-      const activeProviderId = activeIdx >= 0 ? selectableIds[activeIdx] : "";
-      const activeDomId = activeIdx >= 0 ? `fb-pop-opt-${activeIdx}` : "";
-      const pinnedRows = current.length
-        ? current.map((pid, idx) => {
-            const provider = providers.find(item => item.id === pid);
-            const name = provider ? providerLabel(provider) : `${pid} · 当前不可用`;
-            return `<li class="model-fb-pop-sel-row${!provider ? " is-warn" : ""}" data-fb-pop-slot="${idx}">
-              <span class="model-fb-rank">#${idx + 1}</span>
-              <i class="model-fb-dot" style="background:${pillColor(pid)}"></i>
-              <span class="model-fb-pop-sel-name" title="${esc(name)}">${esc(name)}</span>
-              <span class="model-fb-ops">
-                ${opButton("up", idx, `提高 ${name} 的优先级`, "↑", idx === 0)}
-                ${opButton("down", idx, `降低 ${name} 的优先级`, "↓", idx === current.length - 1)}
-                ${opButton("remove", idx, `移除 ${name}`, "×", false, "danger")}
-              </span></li>`;
-          }).join("")
-        : '<li class="model-fb-pop-empty-sel">尚未选择备用模型，点击下方目录或按 ↑↓ / Enter 加入</li>';
-      const catalogGroups = grouped.size
-        ? Array.from(grouped.entries()).map(([src, items]) => `<div class="model-fb-pop-group">
-            ${sources.length > 1 || src !== "默认来源" ? `<div class="model-fb-pop-group-head">${esc(src)}</div>` : ""}
-            <div class="model-fb-pop-group-list" role="listbox" aria-label="备选模型目录">${items.map(p => {
-              const rankIdx = current.indexOf(p.id);
-              const isSelected = rankIdx >= 0;
-              const isPrimary = Boolean(primary) && p.id === primary;
-              const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
-              const optDisabled = disabled || isPrimary || atLimit;
-              const navIdx = optDisabled ? -1 : selectableIds.indexOf(p.id);
-              const isActive = !optDisabled && p.id === activeProviderId;
-              const capChips = (p.capabilities || []).filter(cap => cap !== "text").map(cap =>
-                `<span class="model-fb-pop-cap">${esc(CAP_SHORT[cap] || capabilityLabel(cap))}</span>`).join("");
-              const tok = formatCompactTokens(p.max_output_tokens);
-              return `<button type="button"${navIdx >= 0 ? ` id="fb-pop-opt-${navIdx}"` : ""} class="model-fb-pop-opt${isSelected ? " is-selected" : ""}${isPrimary ? " is-primary" : ""}${isActive ? " is-active" : ""}" data-fb-pop-toggle="${esc(p.id)}" aria-pressed="${isSelected ? "true" : "false"}"${isActive ? ' data-fb-pop-active="true"' : ""} ${optDisabled ? "disabled" : ""}>
-                <i class="model-fb-dot" style="background:${pillColor(p.id)}"></i>
-                <span class="model-fb-pop-opt-copy">
-                  <strong>${esc(p.id)}</strong>
-                  <small>${p.model ? `<span class="model-fb-pop-model">${esc(p.model)}</span>` : ""}${capChips}${tok ? `<span class="model-fb-pop-tok">${esc(tok)}</span>` : ""}</small>
-                </span>
-                <span class="model-fb-pop-opt-end">${isPrimary ? '<span class="model-fb-pop-badge">主模型</span>' : isSelected ? `<span class="model-fb-pop-rank">#${rankIdx + 1}</span><span class="model-fb-pop-check" aria-hidden="true">✓</span>` : '<span class="model-fb-pop-plus" aria-hidden="true">+</span>'}</span>
-              </button>`;
-            }).join("")}</div></div>`).join("")
-        : '<div class="model-fb-pop-empty">未找到匹配的模型提供方</div>';
-      popoverMarkup = `<div class="model-fb-popover${inline ? " is-inline" : ""}" role="dialog" aria-label="选择备用模型提供方" data-fb-popover="${esc(scope)}">
-        <div class="model-fb-pop-bar">
-          ${sources.length > 1
-            ? `<select class="model-fb-pop-source" data-fb-pop-source aria-label="按来源筛选"><option value="">全部来源</option>${sources.map(src => `<option value="${esc(src)}" ${activeSource === src ? "selected" : ""}>${esc(src)}</option>`).join("")}</select>`
-            : '<span class="model-fb-pop-source-pill">已加载目录</span>'}
-          <span class="model-fb-pop-search-wrap">
-            <span class="model-fb-pop-search-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
-            <input type="search" class="model-fb-pop-search" data-fb-pop-search role="combobox" aria-autocomplete="list" aria-expanded="true"${activeDomId ? ` aria-activedescendant="${esc(activeDomId)}"` : ""} value="${esc(s.fbPop.query || "")}" placeholder="模糊搜索提供方 ID 或模型名…（↑↓ 选择 / Enter 切换）" aria-label="搜索备用模型提供方">
-          </span>
-        </div>
-        <div class="model-fb-pop-selected-head">
-          <span>已选顺位 <b>${current.length} / ${MAX_FALLBACK_CHAIN}</b></span>
-          ${current.length ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>' : ""}
-        </div>
-        <ol class="model-fb-pop-pinned">${pinnedRows}</ol>
-        <div class="model-fb-pop-catalog">${catalogGroups}</div>
-        <div class="model-fb-pop-foot">
-          <span>共 ${filtered.length} / ${providers.length} 个可用提供方</span>
-          <button type="button" class="button small" data-fb-pop-close>完成</button>
-        </div>
-      </div>`;
+    return { summaryText, dotColor };
+  }
+  function fbPinnedRowsHtml(current, providers, disabled) {
+    if (!current.length) {
+      return '<li class="model-fb-pop-empty-sel">尚未选择备用模型，点击下方目录或按 ↑↓ / Enter 加入</li>';
     }
-    const chipRail = current.length ? `<div class="model-fb-rail${inline ? " is-compact" : ""}">
+    const canDrag = !disabled && current.length > 1;
+    return current.map((pid, idx) => {
+      const provider = providers.find(item => item.id === pid);
+      const name = provider ? providerLabel(provider) : `${pid} · 当前不可用`;
+      return `<li class="model-fb-pop-sel-row${!provider ? " is-warn" : ""}" data-fb-pop-slot="${idx}"${canDrag ? ' draggable="true"' : ""}>
+        ${canDrag ? '<span class="model-fb-drag-handle" aria-hidden="true" title="拖拽调整顺位">⠿</span>' : ""}
+        <span class="model-fb-rank">#${idx + 1}</span>
+        <i class="model-fb-dot" style="background:${pillColor(pid)}"></i>
+        <span class="model-fb-pop-sel-name" title="${esc(name)}">${esc(name)}</span>
+        <span class="model-fb-ops">
+          ${fbOpButton("up", idx, `提高 ${name} 的优先级`, "↑", disabled, idx === 0)}
+          ${fbOpButton("down", idx, `降低 ${name} 的优先级`, "↓", disabled, idx === current.length - 1)}
+          ${fbOpButton("remove", idx, `移除 ${name}`, "×", disabled, false, "danger")}
+        </span></li>`;
+    }).join("");
+  }
+  function fbCatalogGroupsHtml(grouped, sources, current, primary, disabled, selectableIds, activeProviderId, query) {
+    if (!grouped.size) {
+      return `<div class="model-fb-pop-empty"><span>未找到匹配的模型提供方</span>${query ? '<button type="button" class="model-fb-pop-clear" data-fb-pop-search-clear>清空搜索</button>' : ""}</div>`;
+    }
+    return Array.from(grouped.entries()).map(([src, items]) => `<div class="model-fb-pop-group">
+      ${sources.length > 1 || src !== "默认来源" ? `<div class="model-fb-pop-group-head">${esc(src)}</div>` : ""}
+      <div class="model-fb-pop-group-list" role="listbox" aria-label="备选模型目录">${items.map(p => {
+        const rankIdx = current.indexOf(p.id);
+        const isSelected = rankIdx >= 0;
+        const isPrimary = Boolean(primary) && p.id === primary;
+        const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
+        const optDisabled = disabled || isPrimary || atLimit;
+        const navIdx = optDisabled ? -1 : selectableIds.indexOf(p.id);
+        const isActive = !optDisabled && p.id === activeProviderId;
+        const capChips = (p.capabilities || []).filter(cap => cap !== "text").map(cap =>
+          `<span class="model-fb-pop-cap">${esc(CAP_SHORT[cap] || capabilityLabel(cap))}</span>`).join("");
+        const tok = formatCompactTokens(p.max_output_tokens);
+        const optTitle = isPrimary
+          ? "已选作主模型，无需重复添加为备用"
+          : atLimit
+            ? `已达 ${MAX_FALLBACK_CHAIN} 个备用上限，可先取消任一项再换选`
+            : "";
+        return `<button type="button"${navIdx >= 0 ? ` id="fb-pop-opt-${navIdx}"` : ""} class="model-fb-pop-opt${isSelected ? " is-selected" : ""}${isPrimary ? " is-primary" : ""}${isActive ? " is-active" : ""}" data-fb-pop-toggle="${esc(p.id)}" role="option" aria-selected="${isSelected ? "true" : "false"}" aria-pressed="${isSelected ? "true" : "false"}"${isActive ? ' data-fb-pop-active="true"' : ""}${optTitle ? ` title="${esc(optTitle)}"` : ""} ${optDisabled ? "disabled" : ""}>
+          <i class="model-fb-dot" style="background:${pillColor(p.id)}"></i>
+          <span class="model-fb-pop-opt-copy">
+            <strong>${esc(p.id)}</strong>
+            <small>${p.model ? `<span class="model-fb-pop-model">${esc(p.model)}</span>` : ""}${capChips}${tok ? `<span class="model-fb-pop-tok">${esc(tok)}</span>` : ""}</small>
+          </span>
+          <span class="model-fb-pop-opt-end">${isPrimary ? '<span class="model-fb-pop-badge">主模型</span>' : isSelected ? `<span class="model-fb-pop-rank">#${rankIdx + 1}</span><span class="model-fb-pop-check" aria-hidden="true">✓</span>` : '<span class="model-fb-pop-plus" aria-hidden="true">+</span>'}</span>
+        </button>`;
+      }).join("")}</div></div>`).join("");
+  }
+  function fbPopoverStateMeta(s, providers, primary, current, disabled) {
+    const query = s?.fbPop?.query || "";
+    const source = s?.fbPop?.source || "";
+    const info = fbPopoverSelectable(providers, primary, current, disabled, source, query);
+    let activeIdx = Number.isInteger(s?.fbPop?.activeIndex) ? s.fbPop.activeIndex : 0;
+    if (!info.selectableIds.length) activeIdx = -1;
+    else activeIdx = ((activeIdx % info.selectableIds.length) + info.selectableIds.length) % info.selectableIds.length;
+    if (s?.fbPop) s.fbPop.activeIndex = activeIdx;
+    const activeProviderId = activeIdx >= 0 ? info.selectableIds[activeIdx] : "";
+    const activeDomId = activeIdx >= 0 ? `fb-pop-opt-${activeIdx}` : "";
+    return { ...info, query, activeIdx, activeProviderId, activeDomId };
+  }
+  function fbPopoverShellHtml(s, { scope, providers, primary, current, disabled, inline, portal = false }) {
+    const meta = fbPopoverStateMeta(s, providers, primary, current, disabled);
+    const pinnedRows = fbPinnedRowsHtml(current, providers, disabled);
+    const catalogGroups = fbCatalogGroupsHtml(
+      meta.grouped, meta.sources, current, primary, disabled, meta.selectableIds, meta.activeProviderId, meta.query,
+    );
+    const limitReached = current.length >= MAX_FALLBACK_CHAIN;
+    const headAction = current.length
+      ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>'
+      : "";
+    return `<div class="model-fb-popover${portal ? " is-portal" : (inline ? " is-inline" : "")}" role="dialog" aria-label="选择备用模型提供方" data-fb-popover="${esc(scope)}" data-fallback-chain="${esc(scope)}">
+      <div class="model-fb-pop-bar">
+        ${meta.sources.length > 1
+          ? `<select class="model-fb-pop-source" data-fb-pop-source aria-label="按来源筛选"><option value="">全部来源</option>${meta.sources.map(src => `<option value="${esc(src)}" ${meta.activeSource === src ? "selected" : ""}>${esc(src)}</option>`).join("")}</select>`
+          : '<span class="model-fb-pop-source-pill">已加载目录</span>'}
+        <span class="model-fb-pop-search-wrap">
+          <span class="model-fb-pop-search-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+          <input type="search" class="model-fb-pop-search" data-fb-pop-search role="combobox" aria-autocomplete="list" aria-expanded="true"${meta.activeDomId ? ` aria-activedescendant="${esc(meta.activeDomId)}"` : ""} value="${esc(meta.query)}" placeholder="搜索提供方或模型名…" aria-label="搜索备用模型提供方">
+          <button type="button" class="model-fb-pop-search-clear${meta.query ? "" : " is-hidden"}" data-fb-pop-search-clear aria-label="清空搜索" title="清空搜索">×</button>
+        </span>
+      </div>
+      <div class="model-fb-pop-selected-head" data-fb-pop-selected-head>
+        <span>已选顺位 <b>${current.length} / ${MAX_FALLBACK_CHAIN}</b>${limitReached ? '<em class="model-fb-pop-limit-note"> · 已达上限</em>' : ""}</span>
+        ${headAction}
+      </div>
+      <ol class="model-fb-pop-pinned" data-fb-pop-pinned>${pinnedRows}</ol>
+      <div class="model-fb-pop-catalog" data-fb-pop-catalog>${catalogGroups}</div>
+      <div class="model-fb-pop-foot">
+        <span class="model-fb-pop-foot-count" data-fb-pop-foot-count>共 ${meta.filtered.length} / ${providers.length} 个可用提供方</span>
+        <span class="model-fb-pop-foot-end">
+          <span class="model-fb-pop-kbd">Esc 收起 · ↑↓ 切换 · Enter 勾选</span>
+          <button type="button" class="button small" data-fb-pop-close>完成</button>
+        </span>
+      </div>
+    </div>`;
+  }
+  function fbChipRailHtml({ scope, current, providers, disabled, inline }) {
+    if (!current.length) return "";
+    return `<div class="model-fb-rail${inline ? " is-compact" : ""}" data-fb-rail>
       ${!inline ? '<span class="model-fb-rail-label">回退顺位</span>' : ""}
       <ol class="model-fb-chips">${current.map((providerId, index) => {
         const provider = providers.find(item => item.id === providerId);
@@ -1106,24 +1179,793 @@ window.CompanionModelsPage = (() => {
           <i class="model-fb-dot" style="background:${pillColor(providerId)}"></i>
           <span class="model-fb-name" title="${esc(name)}">${esc(name)}</span>
           <span class="model-fb-ops">
-            ${opButton("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
-            ${opButton("down", index, `降低 ${name} 的优先级`, "↓", index === current.length - 1)}
-            ${opButton("remove", index, `移除 ${name}`, "×", false, "danger")}
+            ${fbOpButton("up", index, `提高 ${name} 的优先级`, "↑", disabled, index === 0)}
+            ${fbOpButton("down", index, `降低 ${name} 的优先级`, "↓", disabled, index === current.length - 1)}
+            ${fbOpButton("remove", index, `移除 ${name}`, "×", disabled, false, "danger")}
           </span></li>`;
       }).join("")}</ol>
-      ${!disabled && current.length < MAX_FALLBACK_CHAIN ? `<button type="button" class="model-fb-chip-add" data-fb-pop-open="${esc(scope)}">+ 添加备选</button>` : ""}
-    </div>` : "";
+      ${!disabled && current.length < MAX_FALLBACK_CHAIN ? `<button type="button" class="model-fb-chip-add" data-fb-pop-open="${esc(scope)}" data-fb-pop-mode="ensure">+ 添加备选</button>` : ""}
+    </div>`;
+  }
+  function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
+    const s = state;
+    const current = routeBackups(value, primary);
+    const isOpen = Boolean(s?.fbPop && s.fbPop.key === scope && !disabled);
+    const inline = scope !== "global";
+    const { summaryText, dotColor } = fbSummaryMeta(scope, current, providers);
+    const popoverMarkup = isOpen && !useLiveDom()
+      ? fbPopoverShellHtml(s, { scope, providers, primary, current, disabled, inline, portal: false })
+      : "";
+    const chipRail = fbChipRailHtml({ scope, current, providers, disabled, inline });
     return `<div class="model-fallback-chain model-fb-picker${isOpen ? " is-open" : ""}" data-fallback-chain="${esc(scope)}" data-fb-picker="${esc(scope)}">
-      <button type="button"${id ? ` id="${esc(id)}"` : ""} class="model-fb-trigger${current.length ? " has-items" : ""}" data-fb-pop-open="${esc(scope)}" aria-haspopup="dialog" aria-expanded="${isOpen ? "true" : "false"}" ${disabled ? "disabled" : ""}>
-        <i class="model-fb-dot" style="background:${dotColor}"></i>
-        <span class="model-fb-trigger-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
-        <span class="model-fb-trigger-cta">${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span></span>
-      </button>
-      ${popoverMarkup}
+      <div class="model-fb-anchor">
+        <button type="button"${id ? ` id="${esc(id)}"` : ""} class="model-fb-trigger${current.length ? " has-items" : ""}" data-fb-pop-open="${esc(scope)}" aria-haspopup="dialog" aria-expanded="${isOpen ? "true" : "false"}" ${disabled ? "disabled" : ""}>
+          <i class="model-fb-dot" style="background:${dotColor}"></i>
+          <span class="model-fb-trigger-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
+          <span class="model-fb-trigger-cta">${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span></span>
+        </button>
+        ${popoverMarkup}
+      </div>
       ${chipRail}
     </div>`;
   }
-  function fallbackChainInput(s, target, action, value, explicitScope = "") {
+  function findFbPickerEl(scope) {
+    if (!root || !scope) return null;
+    const sel = `[data-fb-picker="${cssEscape(scope)}"]`;
+    return wsDrawer?.querySelector?.(sel) || wsMain?.querySelector?.(sel) || root.querySelector?.(sel) || null;
+  }
+  function findFbTriggerEl(scope) {
+    const picker = findFbPickerEl(scope);
+    return picker?.querySelector?.(".model-fb-trigger") || null;
+  }
+  function syncFbTriggerOpenState(scope, isOpen) {
+    if (!useLiveDom() || !root) return;
+    const picker = findFbPickerEl(scope);
+    if (!picker) return;
+    picker.classList.toggle("is-open", isOpen);
+    const trigger = picker.querySelector?.(".model-fb-trigger");
+    if (trigger) {
+      trigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      const cta = trigger.querySelector?.(".model-fb-trigger-cta");
+      if (cta) cta.innerHTML = `${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span>`;
+    }
+  }
+  function syncAllFbTriggersClosed(exceptScope = "") {
+    if (!useLiveDom() || !root?.querySelectorAll) return;
+    root.querySelectorAll("[data-fb-picker].is-open").forEach(picker => {
+      const sc = picker.dataset?.fbPicker || "";
+      if (exceptScope && sc === exceptScope) return;
+      picker.classList.remove("is-open");
+      const trigger = picker.querySelector?.(".model-fb-trigger");
+      if (trigger) {
+        trigger.setAttribute("aria-expanded", "false");
+        const cta = trigger.querySelector?.(".model-fb-trigger-cta");
+        if (cta) cta.innerHTML = '点击管理<span class="model-fb-chev" aria-hidden="true">▾</span>';
+      }
+    });
+  }
+  function getFloatingPipRect() {
+    if (typeof document === "undefined") return null;
+    const shell = document.getElementById?.("homeShell");
+    if (shell && shell.dataset?.away !== "true") return null;
+    const stage = document.querySelector?.('#homeShell[data-away="true"] .stage-region');
+    if (!stage) return null;
+    if (stage.dataset?.roleCardDocked === "true") return null;
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(stage) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0)) return null;
+    const rect = stage.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+  }
+  function rectsOverlap(a, b, pad = 0) {
+    if (!a || !b) return false;
+    return a.left < (b.right + pad) && a.right > (b.left - pad)
+      && a.top < (b.bottom + pad) && a.bottom > (b.top - pad);
+  }
+  function measurePopoverChrome(pop) {
+    const bar = pop.querySelector?.(".model-fb-pop-bar");
+    const head = pop.querySelector?.("[data-fb-pop-selected-head]");
+    const foot = pop.querySelector?.(".model-fb-pop-foot");
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(pop) : null;
+    const padTop = cs ? (parseFloat(cs.paddingTop) || 0) : 12;
+    const padBottom = cs ? (parseFloat(cs.paddingBottom) || 0) : 12;
+    const borderTop = cs ? (parseFloat(cs.borderTopWidth) || 0) : 1;
+    const borderBottom = cs ? (parseFloat(cs.borderBottomWidth) || 0) : 1;
+    const rowGap = cs ? (parseFloat(cs.rowGap) || parseFloat(cs.gap) || 0) : 8;
+    const boxFrame = Math.ceil(padTop + padBottom + borderTop + borderBottom + rowGap * 4);
+    const fixedH = Math.ceil((bar?.offsetHeight || 34) + (head?.offsetHeight || 22) + (foot?.offsetHeight || 38) + boxFrame);
+    return { fixedH, boxFrame };
+  }
+  function clampCatalogMaxHeight(pop, maxPopH) {
+    const catalog = pop.querySelector?.("[data-fb-pop-catalog]");
+    if (!catalog) return;
+    const pinned = pop.querySelector?.("[data-fb-pop-pinned]");
+    const { fixedH } = measurePopoverChrome(pop);
+    const availForLists = Math.max(96, Math.floor(maxPopH - fixedH));
+    const minCatTarget = Math.min(116, Math.max(72, Math.floor(availForLists * 0.58)));
+    const pinnedMax = Math.max(44, Math.min(136, Math.floor(availForLists - minCatTarget), Math.floor(availForLists * 0.42)));
+    if (pinned) pinned.style.maxHeight = `${pinnedMax}px`;
+    const pinnedCs = pinned && typeof getComputedStyle === "function" ? getComputedStyle(pinned) : null;
+    const pinnedBorder = pinnedCs ? Math.ceil((parseFloat(pinnedCs.borderTopWidth) || 0) + (parseFloat(pinnedCs.borderBottomWidth) || 0)) : 2;
+    const pinnedH = pinned ? Math.min((pinned.scrollHeight || 0) + pinnedBorder, pinnedMax) : 0;
+    const catMax = Math.max(48, Math.floor(availForLists - pinnedH));
+    catalog.style.maxHeight = `${catMax}px`;
+  }
+  function getFbClipContainers(trigger, scrollTarget = null) {
+    const containers = [];
+    const inspBody = trigger?.closest?.(".model-insp-body");
+    if (inspBody) containers.push(inspBody);
+    if (scrollTarget
+        && scrollTarget !== document
+        && scrollTarget !== document.documentElement
+        && scrollTarget !== document.body
+        && scrollTarget !== inspBody
+        && typeof scrollTarget.getBoundingClientRect === "function"
+        && scrollTarget.contains?.(trigger)) {
+      containers.push(scrollTarget);
+    }
+    return containers;
+  }
+  function isFbTriggerClippedOut(trigger, scrollTarget = null) {
+    if (!trigger || !trigger.isConnected) return true;
+    const tr = trigger.getBoundingClientRect?.();
+    if (!tr || (tr.width <= 0 && tr.height <= 0)) return false;
+    const vw = window.visualViewport?.width || window.innerWidth || 1280;
+    const vh = window.visualViewport?.height || window.innerHeight || 800;
+    const pad = 4;
+    if (tr.bottom < -pad || tr.top > vh + pad || tr.right < -pad || tr.left > vw + pad) {
+      return true;
+    }
+    for (const box of getFbClipContainers(trigger, scrollTarget)) {
+      const cr = box.getBoundingClientRect?.();
+      if (!cr || cr.width <= 0 || cr.height <= 0) continue;
+      if (tr.bottom <= cr.top + pad || tr.top >= cr.bottom - pad
+          || tr.right <= cr.left + pad || tr.left >= cr.right - pad) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function positionFallbackPopover() {
+    if (!fbPortal || !state?.fbPop || !root?.isConnected) return;
+    const pop = fbPortal.querySelector?.("[data-fb-popover]");
+    const trigger = findFbTriggerEl(state.fbPop.key);
+    if (!pop || !trigger || !trigger.isConnected || isFbTriggerClippedOut(trigger)) {
+      closeFallbackPopover(state, { restoreFocus: false, silent: true });
+      return;
+    }
+    const vw = window.visualViewport?.width || window.innerWidth || 1280;
+    const vh = window.visualViewport?.height || window.innerHeight || 800;
+    const layoutVh = window.innerHeight || vh;
+    const margin = 8, gap = 6, pipPad = 8;
+    const rawTr = trigger.getBoundingClientRect();
+    let tr = { left: rawTr.left, top: rawTr.top, right: rawTr.right, bottom: rawTr.bottom };
+    const inspBody = trigger.closest?.(".model-insp-body");
+    if (inspBody && (rawTr.width > 0 || rawTr.height > 0)) {
+      const cr = inspBody.getBoundingClientRect?.();
+      if (cr && cr.width > 0 && cr.height > 0) {
+        const clampedLeft = Math.max(tr.left, cr.left);
+        const clampedTop = Math.max(tr.top, cr.top);
+        const clampedRight = Math.min(tr.right, cr.right);
+        const clampedBottom = Math.min(tr.bottom, cr.bottom);
+        if (clampedRight > clampedLeft && clampedBottom > clampedTop) {
+          tr = { left: clampedLeft, top: clampedTop, right: clampedRight, bottom: clampedBottom };
+        }
+      }
+    }
+    const pip = getFloatingPipRect();
+    const isSheet = vw <= 640;
+    fbPortal.classList.toggle("is-sheet", isSheet);
+    pop.classList.toggle("is-sheet", isSheet);
+    if (isSheet) {
+      pop.classList.remove("is-above");
+      state.fbPop.placedSide = "";
+      const sheetW = Math.max(240, vw - margin * 2);
+      pop.style.width = `${sheetW}px`;
+      pop.style.left = `${margin}px`;
+      pop.style.right = "auto";
+      let maxH = Math.min(Math.max(Math.round(vh * 0.72), Math.min(340, vh - margin * 2)), vh - margin * 2);
+      let topPos = null;
+      let bottomPos = margin;
+      if (pip) {
+        if (pip.top >= vh * 0.45 && (pip.top - pipPad - margin) >= 180) {
+          bottomPos = Math.max(margin, Math.ceil(layoutVh - pip.top + pipPad));
+          maxH = Math.min(maxH, Math.floor(pip.top - pipPad - margin));
+        } else if ((vh - pip.bottom - pipPad - margin) >= 180) {
+          topPos = Math.ceil(pip.bottom + pipPad);
+          bottomPos = null;
+          maxH = Math.min(maxH, Math.floor(vh - topPos - margin));
+        } else {
+          bottomPos = Math.max(margin, Math.ceil(layoutVh - pip.top + pipPad));
+          maxH = Math.max(140, Math.floor(pip.top - pipPad - margin));
+        }
+      }
+      pop.style.maxHeight = `${Math.max(140, maxH)}px`;
+      if (topPos !== null) {
+        pop.style.top = `${topPos}px`;
+        pop.style.bottom = "auto";
+      } else {
+        pop.style.top = "auto";
+        pop.style.bottom = `${bottomPos}px`;
+      }
+      clampCatalogMaxHeight(pop, Math.max(140, maxH));
+      return;
+    }
+    const popW = Math.min(440, Math.max(280, vw - margin * 2));
+    pop.style.width = `${popW}px`;
+    pop.style.right = "auto";
+    pop.style.bottom = "auto";
+    const clampLeft = x => Math.max(margin, Math.min(x, vw - popW - margin));
+    const prefLeft = clampLeft(tr.right >= popW + margin ? tr.right - popW : tr.left);
+    const maxCap = Math.min(480, vh - margin * 2);
+    clampCatalogMaxHeight(pop, maxCap);
+    pop.style.maxHeight = `${maxCap}px`;
+    const { fixedH } = measurePopoverChrome(pop);
+    const pinnedEl = pop.querySelector?.("[data-fb-pop-pinned]");
+    const pinnedBaseH = pinnedEl ? Math.min((pinnedEl.scrollHeight || 40) + 2, 80) : 40;
+    const minUsablePopH = Math.min(maxCap, Math.max(280, fixedH + pinnedBaseH + 116));
+    const naturalH = Math.min(maxCap, Math.max(220, pop.scrollHeight || 360));
+    const evaluatePlacement = (side, leftVal) => {
+      const lx = clampLeft(leftVal);
+      if (side === "below") {
+        let top = Math.max(margin, Math.round(tr.bottom + gap));
+        let avail = Math.floor(vh - margin - top);
+        if (pip && lx < pip.right + pipPad && (lx + popW) > pip.left - pipPad) {
+          if (top < pip.bottom + pipPad && (top + Math.min(naturalH, Math.max(0, avail))) > pip.top - pipPad) {
+            if (pip.top - pipPad > top + 120) avail = Math.min(avail, Math.floor(pip.top - pipPad - top));
+            else avail = 0;
+          }
+        }
+        const h = Math.min(naturalH, Math.max(0, avail));
+        return { side, left: lx, top, anchorBottom: null, maxH: Math.max(0, avail), height: h, fits: avail >= naturalH };
+      }
+      let safeBottom = tr.top - gap;
+      if (pip && lx < pip.right + pipPad && (lx + popW) > pip.left - pipPad) {
+        const estTop = Math.max(margin, Math.round(safeBottom - Math.min(naturalH, Math.max(0, Math.floor(safeBottom - margin)))));
+        if (estTop < pip.bottom + pipPad && safeBottom > pip.top - pipPad) {
+          if (pip.top - pipPad > margin + 120) safeBottom = Math.min(safeBottom, pip.top - pipPad);
+          else safeBottom = margin;
+        }
+      }
+      const avail = Math.max(0, Math.floor(safeBottom - margin));
+      const h = Math.min(naturalH, avail);
+      const top = Math.max(margin, Math.round(safeBottom - h));
+      return { side, left: lx, top, anchorBottom: Math.round(safeBottom), maxH: avail, height: h, fits: avail >= naturalH };
+    };
+    const placedSide = state.fbPop.placedSide;
+    const sideOrder = placedSide === "above" ? ["above", "below"] : ["below", "above"];
+    const candidates = [evaluatePlacement(sideOrder[0], prefLeft), evaluatePlacement(sideOrder[1], prefLeft)];
+    if (pip) {
+      const leftOfPip = pip.left - popW - pipPad;
+      if (leftOfPip >= margin) {
+        candidates.push(evaluatePlacement(sideOrder[0], leftOfPip));
+        candidates.push(evaluatePlacement(sideOrder[1], leftOfPip));
+      }
+      const rightOfPip = pip.right + pipPad;
+      if (rightOfPip + popW <= vw - margin) {
+        candidates.push(evaluatePlacement(sideOrder[0], rightOfPip));
+        candidates.push(evaluatePlacement(sideOrder[1], rightOfPip));
+      }
+    }
+    let chosen = candidates.find(c => c.fits)
+      || (placedSide ? candidates.find(c => c.side === placedSide && c.height >= minUsablePopH) : null)
+      || candidates.reduce((best, cur) => (cur.height > best.height ? cur : best), candidates[0]);
+    if (!chosen || chosen.height < minUsablePopH) {
+      let safeLeft = prefLeft;
+      if (pip && safeLeft < pip.right + pipPad && (safeLeft + popW) > pip.left - pipPad) {
+        if (pip.left - popW - pipPad >= margin) safeLeft = clampLeft(pip.left - popW - pipPad);
+        else if (pip.right + pipPad + popW <= vw - margin) safeLeft = clampLeft(pip.right + pipPad);
+      }
+      const overlapsPipX = Boolean(pip && safeLeft < pip.right + pipPad && (safeLeft + popW) > pip.left - pipPad);
+      let safeMax = maxCap;
+      let floatTop = margin;
+      if (overlapsPipX) {
+        const abovePip = Math.floor(pip.top - pipPad - margin);
+        const belowPip = Math.floor(vh - margin - (pip.bottom + pipPad));
+        if (abovePip >= belowPip) {
+          safeMax = Math.max(140, Math.min(maxCap, abovePip));
+          floatTop = margin;
+        } else {
+          safeMax = Math.max(140, Math.min(maxCap, belowPip));
+          floatTop = Math.ceil(pip.bottom + pipPad);
+        }
+      } else {
+        const estH = Math.min(naturalH, safeMax);
+        const trigMid = (tr.top + tr.bottom) / 2;
+        floatTop = Math.max(margin, Math.min(Math.round(trigMid - estH / 2), Math.round(vh - margin - estH)));
+      }
+      chosen = { side: "float", left: safeLeft, top: floatTop, anchorBottom: null, maxH: Math.min(maxCap, safeMax), height: Math.min(naturalH, safeMax) };
+    }
+    const finalMaxH = Math.max(140, Math.min(maxCap, chosen.maxH));
+    const isAbove = chosen.side === "above";
+    state.fbPop.placedSide = isAbove ? "above" : (chosen.side === "below" ? "below" : "");
+    pop.classList.toggle("is-above", isAbove);
+    let layoutLeft = Math.round(chosen.left);
+    pop.style.left = `${layoutLeft}px`;
+    pop.style.maxHeight = `${finalMaxH}px`;
+    clampCatalogMaxHeight(pop, finalMaxH);
+    if (isAbove) {
+      const anchorBottom = Math.min(vh - margin, Math.max(margin + finalMaxH, Math.round(chosen.anchorBottom ?? (tr.top - gap))));
+      pop.style.top = "auto";
+      pop.style.bottom = `${Math.max(margin, Math.round(layoutVh - anchorBottom))}px`;
+    } else {
+      pop.style.bottom = "auto";
+      const renderedH = Math.min(finalMaxH, Math.ceil(pop.offsetHeight || chosen.height));
+      const finalTop = Math.max(margin, Math.min(Math.round(chosen.top), Math.round(vh - margin - renderedH)));
+      pop.style.top = `${finalTop}px`;
+    }
+    if (pip) {
+      const pr = pop.getBoundingClientRect?.();
+      const resting = pr && pr.width > 0 && pr.height > 0
+        ? { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom }
+        : { left: layoutLeft, top: margin, right: layoutLeft + popW, bottom: margin + finalMaxH };
+      if (rectsOverlap(resting, pip, 2)) {
+        if (pip.left - popW - pipPad >= margin) {
+          layoutLeft = Math.round(pip.left - popW - pipPad);
+          pop.style.left = `${layoutLeft}px`;
+        } else if (pip.right + pipPad + popW <= vw - margin) {
+          layoutLeft = Math.round(pip.right + pipPad);
+          pop.style.left = `${layoutLeft}px`;
+        } else if (pip.top - pipPad - margin >= 140) {
+          const safeH = Math.min(finalMaxH, Math.floor(pip.top - pipPad - margin));
+          pop.style.maxHeight = `${safeH}px`;
+          clampCatalogMaxHeight(pop, safeH);
+          pop.style.top = "auto";
+          pop.style.bottom = `${Math.max(margin, Math.ceil(layoutVh - (pip.top - pipPad)))}px`;
+        } else {
+          const top2 = Math.ceil(pip.bottom + pipPad);
+          const safeH = Math.max(140, Math.floor(vh - margin - top2));
+          pop.style.bottom = "auto";
+          pop.style.top = `${top2}px`;
+          pop.style.maxHeight = `${safeH}px`;
+          clampCatalogMaxHeight(pop, safeH);
+        }
+      }
+    }
+  }
+  function scheduleFbPosition() {
+    if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+    if (typeof requestAnimationFrame === "function") {
+      fbPosRaf = requestAnimationFrame(() => {
+        fbPosRaf = 0;
+        positionFallbackPopover();
+      });
+    } else {
+      positionFallbackPopover();
+    }
+  }
+  function handleFbViewportChange(event) {
+    if (!state?.fbPop || !fbPortal) return;
+    if (event?.type === "scroll" && event.target && fbPortal.contains?.(event.target)) return;
+    if (event?.type === "scroll") {
+      const trigger = findFbTriggerEl(state.fbPop.key);
+      if (trigger && isFbTriggerClippedOut(trigger, event.target)) {
+        closeFallbackPopover(state, { restoreFocus: false });
+        return;
+      }
+    }
+    scheduleFbPosition();
+  }
+  function setFbViewportListeners(active) {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    if (active && !fbViewportListening) {
+      window.addEventListener("resize", handleFbViewportChange, { passive: true });
+      window.addEventListener("scroll", handleFbViewportChange, true);
+      fbViewportListening = true;
+    } else if (!active && fbViewportListening) {
+      window.removeEventListener("resize", handleFbViewportChange);
+      window.removeEventListener("scroll", handleFbViewportChange, true);
+      fbViewportListening = false;
+    }
+  }
+  function clearFbDropClasses() {
+    fbPortal?.querySelectorAll?.(".is-dragging, .is-drop-before, .is-drop-after").forEach(el => {
+      el.classList.remove("is-dragging", "is-drop-before", "is-drop-after");
+    });
+  }
+  function handleFbPortalPointerDown(event) {
+    if (!isPrimaryPointerEvent(event)) return;
+    fbPointerDownInside = true;
+    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    if (event.target?.closest?.(POINTER_DEFER_SELECTOR)) {
+      deferChangeRender = true;
+    }
+    armPointerGuard();
+  }
+  function handleFbPortalClick(event) {
+    handledInsideClicks.add(event);
+    clearPointerTimers();
+    const wasDeferred = deferredRenderPending;
+    const seqBefore = renderSeq;
+    deferChangeRender = false;
+    deferredRenderPending = false;
+    fbPointerDownInside = false;
+    const s = state;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    const t = event.target;
+    if (t.matches?.("[data-fb-backdrop]")) {
+      closeFallbackPopover(s, { restoreFocus: true });
+    } else if (t.closest?.("[data-fb-pop-close]")) {
+      closeFallbackPopover(s, { restoreFocus: true });
+    } else if (t.closest?.("[data-fb-pop-search-clear]")) {
+      s.fbPop.query = "";
+      s.fbPop.activeIndex = 0;
+      const searchEl = fbPortal?.querySelector?.("[data-fb-pop-search]");
+      if (searchEl) searchEl.value = "";
+      patchFbPopoverInPlace(s);
+      searchEl?.focus?.({ preventScroll: true });
+    } else {
+      const popToggle = t.closest?.("[data-fb-pop-toggle]");
+      if (popToggle) {
+        const viaKeyboard = event.detail === 0;
+        const toggleId = popToggle.dataset.fbPopToggle;
+        if (viaKeyboard && toggleId && s.fbPop) {
+          const ctx = fbPopoverContext(s, s.fbPop.key);
+          if (ctx && !ctx.disabled) {
+            const { selectableIds } = fbPopoverSelectable(
+              ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+            );
+            const matchIdx = selectableIds.indexOf(toggleId);
+            if (matchIdx >= 0) s.fbPop.activeIndex = matchIdx;
+          }
+        }
+        fallbackChainInput(s, popToggle, "toggle", toggleId, s.fbPop.key, {
+          fromPopover: true,
+          preserveToggleFocus: viaKeyboard ? toggleId : "",
+        });
+      } else {
+        const backupAction = t.closest?.("[data-fallback-chain-action]");
+        if (backupAction) {
+          fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex, s.fbPop.key, { fromPopover: true });
+        }
+      }
+    }
+    if (wasDeferred && renderSeq === seqBefore && root?.isConnected && state === s) {
+      render();
+    }
+  }
+  function handleFbPortalInput(event) {
+    const s = state;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    const target = event.target;
+    if (target.matches?.("[data-fb-pop-search]")) {
+      if (fbPopComposing) return;
+      if (event.type === "change" && target.value === (s.fbPop.query || "")) return;
+      s.fbPop.query = target.value;
+      s.fbPop.activeIndex = 0;
+      patchFbPopoverInPlace(s);
+      return;
+    }
+    if (target.matches?.("[data-fb-pop-source]")) {
+      if (event.type !== "change") return;
+      s.fbPop.source = target.value;
+      s.fbPop.activeIndex = 0;
+      patchFbPopoverInPlace(s);
+    }
+  }
+  function handleFbPortalCompositionStart(event) {
+    if (event.target?.matches?.("[data-fb-pop-search]")) fbPopComposing = true;
+  }
+  function handleFbPortalCompositionEnd(event) {
+    if (!event.target?.matches?.("[data-fb-pop-search]")) return;
+    fbPopComposing = false;
+    const s = state;
+    if (!s || !s.fbPop) return;
+    s.fbPop.query = event.target.value;
+    s.fbPop.activeIndex = 0;
+    patchFbPopoverInPlace(s);
+  }
+  function handleFbPortalDragStart(event) {
+    const row = event.target?.closest?.(".model-fb-pop-sel-row[draggable='true']");
+    if (!row) return;
+    fbDragIndex = Number(row.dataset.fbPopSlot);
+    if (!Number.isInteger(fbDragIndex) || fbDragIndex < 0) { fbDragIndex = -1; return; }
+    row.classList.add("is-dragging");
+    try {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", String(fbDragIndex));
+    } catch {}
+  }
+  function handleFbPortalDragOver(event) {
+    if (fbDragIndex < 0) return;
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    if (!row) return;
+    event.preventDefault();
+    try { event.dataTransfer.dropEffect = "move"; } catch {}
+    const rect = row.getBoundingClientRect();
+    const after = (event.clientY - rect.top) > rect.height / 2;
+    fbPortal?.querySelectorAll?.(".is-drop-before, .is-drop-after").forEach(el => {
+      if (el !== row) el.classList.remove("is-drop-before", "is-drop-after");
+    });
+    row.classList.toggle("is-drop-before", !after);
+    row.classList.toggle("is-drop-after", after);
+  }
+  function handleFbPortalDragLeave(event) {
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    if (row && !row.contains(event.relatedTarget)) {
+      row.classList.remove("is-drop-before", "is-drop-after");
+    }
+  }
+  function handleFbPortalDrop(event) {
+    if (fbDragIndex < 0) return;
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    const from = fbDragIndex;
+    fbDragIndex = -1;
+    clearFbDropClasses();
+    if (!row || !state?.fbPop) return;
+    event.preventDefault();
+    const rawTarget = Number(row.dataset.fbPopSlot);
+    if (!Number.isInteger(rawTarget) || rawTarget < 0) return;
+    const rect = row.getBoundingClientRect();
+    const after = (event.clientY - rect.top) > rect.height / 2;
+    let to = after ? rawTarget + 1 : rawTarget;
+    if (from < to) to -= 1;
+    if (to !== from) {
+      fallbackChainInput(state, null, "move", { from, to }, state.fbPop.key, { fromPopover: true });
+    }
+  }
+  function handleFbPortalDragEnd() {
+    fbDragIndex = -1;
+    clearFbDropClasses();
+  }
+  function ensureFbPortal() {
+    if (!useLiveDom() || typeof document === "undefined" || !document.body) return null;
+    if (fbPortal && fbPortal.isConnected) return fbPortal;
+    fbPortal = document.createElement("div");
+    fbPortal.className = "model-fb-portal";
+    fbPortal.setAttribute("data-model-fb-portal", "");
+    fbPortal.setAttribute("aria-hidden", "true");
+    fbPortal.addEventListener("pointerdown", handleFbPortalPointerDown);
+    fbPortal.addEventListener("click", handleFbPortalClick);
+    fbPortal.addEventListener("input", handleFbPortalInput);
+    fbPortal.addEventListener("change", handleFbPortalInput);
+    fbPortal.addEventListener("compositionstart", handleFbPortalCompositionStart);
+    fbPortal.addEventListener("compositionend", handleFbPortalCompositionEnd);
+    fbPortal.addEventListener("dragstart", handleFbPortalDragStart);
+    fbPortal.addEventListener("dragover", handleFbPortalDragOver);
+    fbPortal.addEventListener("dragleave", handleFbPortalDragLeave);
+    fbPortal.addEventListener("drop", handleFbPortalDrop);
+    fbPortal.addEventListener("dragend", handleFbPortalDragEnd);
+    document.body.appendChild(fbPortal);
+    return fbPortal;
+  }
+  function destroyFbPortal() {
+    if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+    setFbViewportListeners(false);
+    fbPopComposing = false;
+    fbPointerDownInside = false;
+    fbDragIndex = -1;
+    if (fbPortal) {
+      fbPortal.removeEventListener("pointerdown", handleFbPortalPointerDown);
+      fbPortal.removeEventListener("click", handleFbPortalClick);
+      fbPortal.removeEventListener("input", handleFbPortalInput);
+      fbPortal.removeEventListener("change", handleFbPortalInput);
+      fbPortal.removeEventListener("compositionstart", handleFbPortalCompositionStart);
+      fbPortal.removeEventListener("compositionend", handleFbPortalCompositionEnd);
+      fbPortal.removeEventListener("dragstart", handleFbPortalDragStart);
+      fbPortal.removeEventListener("dragover", handleFbPortalDragOver);
+      fbPortal.removeEventListener("dragleave", handleFbPortalDragLeave);
+      fbPortal.removeEventListener("drop", handleFbPortalDrop);
+      fbPortal.removeEventListener("dragend", handleFbPortalDragEnd);
+      fbPortal.remove?.();
+      fbPortal = null;
+    }
+  }
+  function syncFbActiveOptionInPlace(s, { focusOption = false } = {}) {
+    if (!useLiveDom() || !fbPortal || !s?.fbPop) return false;
+    const pop = fbPortal.querySelector?.("[data-fb-popover]");
+    if (!pop) return false;
+    const prev = pop.querySelector?.('[data-fb-pop-active="true"]');
+    if (prev) {
+      prev.classList.remove("is-active");
+      prev.removeAttribute("data-fb-pop-active");
+    }
+    const idx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : -1;
+    const next = idx >= 0 ? pop.querySelector?.(`#fb-pop-opt-${idx}`) : null;
+    const searchEl = pop.querySelector?.("[data-fb-pop-search]");
+    if (next) {
+      next.classList.add("is-active");
+      next.setAttribute("data-fb-pop-active", "true");
+      if (searchEl) searchEl.setAttribute("aria-activedescendant", next.id);
+      next.scrollIntoView?.({ block: "nearest" });
+      if (focusOption) next.focus?.({ preventScroll: true });
+    } else if (searchEl) {
+      searchEl.removeAttribute("aria-activedescendant");
+    }
+    return true;
+  }
+  function patchFbPopoverInPlace(s) {
+    if (!useLiveDom() || !fbPortal || !s?.fbPop) return false;
+    const pop = fbPortal.querySelector?.(`[data-fb-popover="${cssEscape(s.fbPop.key)}"]`);
+    if (!pop) return false;
+    const ctx = fbPopoverContext(s, s.fbPop.key);
+    if (!ctx || ctx.disabled) {
+      closeFallbackPopover(s, { restoreFocus: false });
+      return true;
+    }
+    const meta = fbPopoverStateMeta(s, ctx.providers, ctx.primary, ctx.current, ctx.disabled);
+    const catalog = pop.querySelector?.("[data-fb-pop-catalog]");
+    const pinned = pop.querySelector?.("[data-fb-pop-pinned]");
+    const prevCatScroll = catalog?.scrollTop || 0;
+    const prevPinScroll = pinned?.scrollTop || 0;
+    const head = pop.querySelector?.("[data-fb-pop-selected-head]");
+    if (head) {
+      const limitReached = ctx.current.length >= MAX_FALLBACK_CHAIN;
+      head.innerHTML = `<span>已选顺位 <b>${ctx.current.length} / ${MAX_FALLBACK_CHAIN}</b>${limitReached ? '<em class="model-fb-pop-limit-note"> · 已达上限</em>' : ""}</span>${ctx.current.length ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>' : ""}`;
+    }
+    if (pinned) {
+      pinned.innerHTML = fbPinnedRowsHtml(ctx.current, ctx.providers, ctx.disabled);
+      pinned.scrollTop = prevPinScroll;
+    }
+    if (catalog) {
+      catalog.innerHTML = fbCatalogGroupsHtml(
+        meta.grouped, meta.sources, ctx.current, ctx.primary, ctx.disabled, meta.selectableIds, meta.activeProviderId, meta.query,
+      );
+      catalog.scrollTop = prevCatScroll;
+    }
+    const footCount = pop.querySelector?.("[data-fb-pop-foot-count]");
+    if (footCount) footCount.textContent = `共 ${meta.filtered.length} / ${ctx.providers.length} 个可用提供方`;
+    const clearBtn = pop.querySelector?.("[data-fb-pop-search-clear]");
+    if (clearBtn) clearBtn.classList.toggle("is-hidden", !meta.query);
+    const searchEl = pop.querySelector?.("[data-fb-pop-search]");
+    if (searchEl) {
+      if (meta.activeDomId) searchEl.setAttribute("aria-activedescendant", meta.activeDomId);
+      else searchEl.removeAttribute("aria-activedescendant");
+    }
+    positionFallbackPopover();
+    if (pinned) pinned.scrollTop = prevPinScroll;
+    if (catalog) catalog.scrollTop = prevCatScroll;
+    return true;
+  }
+  function syncGlobalCardActionsInPlace(s) {
+    if (!root || !s?.status) return;
+    const card = root.querySelector?.(".model-global-card");
+    if (!card) return;
+    const g = globalDefaultsInfo(s);
+    const dirtyGlobal = globalDefaultsDirty(s);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const resetBtn = card.querySelector?.("[data-global-default-reset]");
+    const saveBtn = card.querySelector?.("[data-global-default-save]");
+    if (resetBtn) resetBtn.disabled = locked || !dirtyGlobal;
+    if (saveBtn) saveBtn.disabled = locked || !dirtyGlobal;
+    const badgeHost = card.querySelector?.(".model-eb .st");
+    if (badgeHost) {
+      badgeHost.innerHTML = s.globalRestartRequired
+        ? '<span class="model-tag a">已保存 · 重启插件后完全生效</span>'
+        : dirtyGlobal
+          ? '<span class="model-tag a">有未保存改动</span>'
+          : g.editable
+            ? '<span class="model-tag g">全局同步</span>'
+            : '<span class="model-tag n">只读预览</span>';
+    }
+  }
+  function patchFallbackPickerSummaryInPlace(s, scope) {
+    if (!useLiveDom() || !root) return false;
+    const picker = findFbPickerEl(scope);
+    const ctx = fbPopoverContext(s, scope);
+    if (!picker || !ctx) return false;
+    const { summaryText, dotColor } = fbSummaryMeta(scope, ctx.current, ctx.providers);
+    const trigger = picker.querySelector?.(".model-fb-trigger");
+    if (trigger) {
+      trigger.classList.toggle("has-items", ctx.current.length > 0);
+      const dot = trigger.querySelector?.(".model-fb-dot");
+      if (dot) dot.style.background = dotColor;
+      const text = trigger.querySelector?.(".model-fb-trigger-text");
+      if (text) { text.textContent = summaryText; text.title = summaryText; }
+    }
+    const existingRail = picker.querySelector?.("[data-fb-rail], .model-fb-rail");
+    const nextRailHtml = fbChipRailHtml({ scope, current: ctx.current, providers: ctx.providers, disabled: ctx.disabled, inline: ctx.inline });
+    if (nextRailHtml) {
+      const tpl = document.createElement("div");
+      tpl.innerHTML = nextRailHtml;
+      const nextRail = tpl.firstElementChild;
+      if (existingRail) existingRail.replaceWith(nextRail);
+      else picker.appendChild(nextRail);
+    } else if (existingRail) {
+      existingRail.remove();
+    }
+    if (scope === "global") {
+      syncGlobalCardActionsInPlace(s);
+    } else if (ctx.kind) {
+      syncInput(ctx.kind);
+      syncPolicySaveButton(s, ctx.kind);
+      const preview = wsDrawer?.querySelector?.(".model-insp-route-preview .model-mono");
+      if (preview && s.expanded === ctx.kind) {
+        preview.textContent = [ctx.primary || "未设置", ...ctx.current].join(" → ");
+      }
+      if (scope.startsWith("refusal:")) {
+        const refTag = root.querySelector?.(".model-pol-card .model-st2 .model-tag");
+        if (refTag) {
+          const hasFb = ctx.current.length > 0;
+          refTag.className = `model-tag ${hasFb ? "g" : "a"}`;
+          refTag.textContent = hasFb ? "已启用" : "已开启 · 没有备用链路";
+        }
+      }
+    }
+    return true;
+  }
+  function syncFbPortal(s, { focusSearch = false, forceRebuild = false } = {}) {
+    if (!useLiveDom()) return false;
+    if (!s || !s.fbPop || s.tab !== "fn" || !root?.isConnected) {
+      setFbViewportListeners(false);
+      if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+      if (fbPortal) {
+        fbPortal.innerHTML = "";
+        fbPortal.classList.remove("is-open", "is-sheet");
+        fbPortal.setAttribute("aria-hidden", "true");
+      }
+      syncAllFbTriggersClosed();
+      return true;
+    }
+    const scope = s.fbPop.key;
+    const ctx = fbPopoverContext(s, scope);
+    const trigger = findFbTriggerEl(scope);
+    if (!ctx || ctx.disabled || !trigger) {
+      s.fbPop = null;
+      return syncFbPortal(s);
+    }
+    syncAllFbTriggersClosed(scope);
+    syncFbTriggerOpenState(scope, true);
+    const portal = ensureFbPortal();
+    if (!portal) return false;
+    const existing = portal.querySelector?.(`[data-fb-popover="${cssEscape(scope)}"]`);
+    if (existing && !forceRebuild) {
+      patchFbPopoverInPlace(s);
+      if (focusSearch) portal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+      return true;
+    }
+    portal.innerHTML = `<div class="model-fb-backdrop" data-fb-backdrop aria-hidden="true"></div>${fbPopoverShellHtml(s, { ...ctx, portal: true })}`;
+    portal.classList.add("is-open");
+    portal.setAttribute("aria-hidden", "false");
+    setFbViewportListeners(true);
+    positionFallbackPopover();
+    scheduleFbPosition();
+    if (focusSearch) portal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function openFallbackPopover(s, scope, { mode = "toggle" } = {}) {
+    if (!s || !scope) return;
+    const ctx = fbPopoverContext(s, scope);
+    if (!ctx || ctx.disabled) return;
+    if (s.fbPop?.key === scope) {
+      if (mode === "ensure") {
+        const searchEl = (useLiveDom() ? fbPortal : root)?.querySelector?.("[data-fb-pop-search]");
+        if (searchEl) {
+          searchEl.focus?.({ preventScroll: true });
+          if (!isReducedMotion()) {
+            searchEl.classList.remove("is-focus-pulse");
+            void searchEl.offsetWidth;
+            searchEl.classList.add("is-focus-pulse");
+          }
+        }
+        return;
+      }
+      closeFallbackPopover(s, { restoreFocus: true });
+      return;
+    }
+    s.fbPop = { key: scope, query: "", source: "", activeIndex: 0, placedSide: "" };
+    if (useLiveDom()) {
+      syncFbPortal(s, { focusSearch: true, forceRebuild: true });
+    } else {
+      render();
+      root.querySelector?.("[data-fb-pop-search]")?.focus?.();
+    }
+  }
+  function closeFallbackPopover(s, { restoreFocus = false, silent = false } = {}) {
+    if (!s || !s.fbPop) return;
+    const prevKey = s.fbPop.key || "";
+    s.fbPop = null;
+    fbPopComposing = false;
+    if (useLiveDom()) {
+      syncFbPortal(s);
+    } else if (!silent) {
+      render();
+    }
+    if (restoreFocus && prevKey) {
+      (findFbTriggerEl(prevKey) || root?.querySelector?.(`[data-fb-pop-open="${cssEscape(prevKey)}"]`))?.focus?.({ preventScroll: true });
+    }
+  }
+  function fallbackChainInput(s, target, action, value, explicitScope = "", options = {}) {
     const container = target?.closest?.("[data-fallback-chain]");
     const scope = explicitScope || container?.dataset?.fallbackChain || "";
     if (!scope || s.busy || s.loading || s.denied) return;
@@ -1145,6 +1987,11 @@ window.CompanionModelsPage = (() => {
       current.push(value);
     } else if (action === "clear") {
       current.length = 0;
+    } else if (action === "move" && value && Number.isInteger(value.from) && Number.isInteger(value.to)) {
+      if (value.from < 0 || value.from >= current.length || value.to < 0 || value.to >= current.length || value.from === value.to) return;
+      const [moved] = current.splice(value.from, 1);
+      current.splice(value.to, 0, moved);
+      focusIndex = value.to;
     } else if (focusIndex >= 0 && focusIndex < current.length) {
       if (action === "remove") current.splice(focusIndex, 1);
       else {
@@ -1155,6 +2002,7 @@ window.CompanionModelsPage = (() => {
       }
     } else return;
     const encoded = current.join("\n");
+    let adjusted = null;
     if (global) {
       s.globalDraft.fallback_provider_id = encoded;
       s.globalNotice = ""; s.globalBad = false;
@@ -1163,8 +2011,32 @@ window.CompanionModelsPage = (() => {
       draft.inherited.fallback = false;
       draft.chosen.fallback = true;
       draft.touched = true;
-      const adjusted = fitLimit(s, task, draft);
+      adjusted = fitLimit(s, task, draft);
       if (adjusted) { s.notice = limitNotice(task, draft, adjusted); s.bad = false; }
+    }
+    if (useLiveDom() && !adjusted && patchFallbackPickerSummaryInPlace(s, scope)) {
+      const popOpenSame = s.fbPop?.key === scope;
+      if (popOpenSame) patchFbPopoverInPlace(s);
+      if (options.fromKeyboard) {
+        fbPortal?.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+      } else if (options.preserveToggleFocus && popOpenSame && fbPortal) {
+        const focusedOpt = fbPortal.querySelector?.(`[data-fb-pop-toggle="${cssEscape(options.preserveToggleFocus)}"]:not([disabled])`);
+        (focusedOpt || fbPortal.querySelector?.("[data-fb-pop-search]"))?.focus?.({ preventScroll: true });
+      } else if (options.fromPopover && popOpenSame && fbPortal) {
+        if (action === "up" || action === "down" || action === "remove") {
+          const ordered = fbPortal.querySelector?.(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+          const alt = fbPortal.querySelector?.(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+          (ordered || alt || fbPortal.querySelector?.("[data-fb-pop-search]"))?.focus?.({ preventScroll: true });
+        } else if (action === "clear") {
+          fbPortal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+        }
+      } else if (!options.fromPopover) {
+        const next = findFbPickerEl(scope);
+        const ordered = next?.querySelector?.(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+        const alt = next?.querySelector?.(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+        (ordered || alt || next?.querySelector?.("[data-fb-pop-open], [data-fallback-add]"))?.focus?.({ preventScroll: true });
+      }
+      return;
     }
     render();
     const next = root.querySelector(`[data-fallback-chain="${scope}"]`);
@@ -1245,7 +2117,7 @@ window.CompanionModelsPage = (() => {
   function globalDefaultsCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
-    const providers = (s.status.providers || []).filter(p => (p.capabilities || []).includes("text"));
+    const providers = globalTextProviders(s);
     const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
@@ -1336,8 +2208,23 @@ window.CompanionModelsPage = (() => {
      只写 id 时，同一个 AstrBot 上挂两个同类型 Provider（很常见：一个便宜一个强）
      在下拉里是两行一模一样的字，选错只能靠试。模型名才是区分它们的信息。
      模型名允许为空（本地测试适配器没有这个概念），所以后缀是可选的而不是拼死的。 */
-  const providerLabel = provider => provider && provider.model
-    ? `${provider.id} · ${provider.model}` : provider ? provider.id : "";
+  const providerLabel = provider => {
+    if (!provider) return "";
+    const id = String(provider.id || "");
+    const model = String(provider.model || "").trim();
+    if (!model) return id;
+    const idLow = id.toLowerCase();
+    const modLow = model.toLowerCase();
+    if (
+      idLow === modLow
+      || idLow.endsWith("/" + modLow)
+      || idLow.endsWith(":" + modLow)
+      || idLow.endsWith("_" + modLow)
+    ) {
+      return id;
+    }
+    return `${id} · ${model}`;
+  };
   /* "上级"不是一个抽象层级：一个任务可能继承窗口、角色或安装级配置，也可能
      落到 AstrBot 当前会话模型。标签必须说清是哪一层，否则用户无法判断自己
      到底在跟随谁。失效的旧值会被后端替换成宿主模型，这里无需特判。
@@ -1842,7 +2729,7 @@ window.CompanionModelsPage = (() => {
       const result = await api("POST", taskPath + "/defaults", {
         provider_id: draft.provider_id,
         ...(supportsFallbackChain(s)
-          ? {fallback_provider_ids: fallbackList(draft.fallback_provider_id)}
+          ? {fallback_provider_ids: routeBackups(draft.fallback_provider_id, draft.provider_id)}
           : {fallback_provider_id: draft.fallback_provider_id}),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
@@ -2075,23 +2962,32 @@ window.CompanionModelsPage = (() => {
     const list = visible(s);
     const idx = list.findIndex(item => item.kind === s.expanded);
     const next = list[idx + delta];
-    if (next) { s.expanded = next.kind; render(); }
+    if (next) {
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
+      s.expanded = next.kind;
+      render();
+    }
   }
   /* ---------- functional events ---------- */
   function fnInput(event) { const s = state; if (!s || s.busy || s.loading || s.denied) return; const target = event.target;
     if (target.matches("[data-fb-pop-search]")) {
       if (!s.fbPop) return;
+      if (event.type === "change" && target.value === (s.fbPop.query || "")) return;
       s.fbPop.query = target.value;
       s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
+      const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+      const selEnd = typeof target.selectionEnd === "number" ? target.selectionEnd : selStart;
       render();
       const next = root.querySelector("[data-fb-pop-search]");
-      if (next) { next.focus(); try { next.setSelectionRange(next.value.length, next.value.length); } catch {} }
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} }
       return;
     }
     if (target.matches("[data-fb-pop-source]")) {
-      if (!s.fbPop) return;
+      if (event.type !== "change" || !s.fbPop) return;
       s.fbPop.source = target.value;
       s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
       render();
       root.querySelector("[data-fb-pop-source]")?.focus();
       return;
@@ -2103,11 +2999,20 @@ window.CompanionModelsPage = (() => {
     /* The policy pane owns toggles and selects, so it gets every input event. */
     if (s.sub === "pol") { event.type === "change" ? ruleChange(s, event) : ruleInput(s, event); return; }
     if (target.matches("[data-global-default-field]")) {
-      if (s.globalBusy) return;
+      if (event.type !== "change" || s.globalBusy) return;
       const g = globalDefaultsInfo(s);
       s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-      s.globalDraft[target.dataset.globalDefaultField] = target.value;
+      const field = target.dataset.globalDefaultField;
+      s.globalDraft[field] = target.value;
       s.globalNotice = ""; s.globalBad = false;
+      if (field === "provider_id" && supportsFallbackChain(s) && target.value) {
+        const prevBackups = fallbackList(s.globalDraft.fallback_provider_id);
+        const nextBackups = routeBackups(prevBackups, target.value);
+        if (nextBackups.length !== prevBackups.length) {
+          s.globalDraft.fallback_provider_id = fallbackText(nextBackups);
+          s.globalNotice = "已从全局备用列表移除当前主模型。";
+        }
+      }
       render(); return;
     }
     if (target.matches("[data-follow-task]")) {
@@ -2132,31 +3037,40 @@ window.CompanionModelsPage = (() => {
       }
       render(); return;
     }
-    if (target.matches("[data-model-search]")) { s.query = target.value; render(); const next = root.querySelector("[data-model-search]");
-      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); } return; }
+    if (target.matches("[data-model-search]")) {
+      if (event.type === "change" && target.value === (s.query || "")) return;
+      const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+      const selEnd = typeof target.selectionEnd === "number" ? target.selectionEnd : selStart;
+      s.query = target.value; render();
+      const next = root.querySelector("[data-model-search]");
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} } return;
+    }
     if (target.matches("[data-model-provider-filter]")) { if (event.type !== "change") return; s.providerFilter = target.value || null; render(); return; }
     if (target.matches("[data-model-slot]")) {
+      if (event.type !== "change") return;
       const slot = slotDraftOf(s, target.dataset.modelSlot);
       s.slotDraft[target.dataset.modelSlot] = { ...slot, provider: target.value || "__keep__" };
       render(); return;
     }
     if (target.matches("[data-model-slot-fallback]")) {
+      if (event.type !== "change") return;
       const slot = slotDraftOf(s, target.dataset.modelSlotFallback);
       s.slotDraft[target.dataset.modelSlotFallback] = { ...slot, fallback: target.value || "__keep__" };
       render(); return;
     }
-    if (target.matches("[data-stale-from]")) { s.staleFrom = target.value; render(); return; }
-    if (target.matches("[data-stale-to]")) { s.staleTo = target.value; render(); return; }
+    if (target.matches("[data-stale-from]")) { if (event.type !== "change") return; s.staleFrom = target.value; render(); return; }
+    if (target.matches("[data-stale-to]")) { if (event.type !== "change") return; s.staleTo = target.value; render(); return; }
     if (target.matches("[data-model-clear-stale-fb]")) { s.clearStaleFallback = Boolean(target.checked); return; }
-    if (target.matches("[data-model-assign]")) { assign(s, target.value); target.value = ""; return; }
-    if (target.matches("[data-model-assign-fallback]")) { assignFallback(s, target.value); target.value = ""; return; }
+    if (target.matches("[data-model-assign]")) { if (event.type !== "change") return; assign(s, target.value); target.value = ""; return; }
+    if (target.matches("[data-model-assign-fallback]")) { if (event.type !== "change") return; assignFallback(s, target.value); target.value = ""; return; }
     const kind = target.dataset.modelKind;
     if (!kind) return;
     const inheritName = target.dataset.modelInherit;
-    if (inheritName) { setFieldInherit(s, kind, inheritName, Boolean(target.checked)); return; }
+    if (inheritName) { if (event.type !== "change") return; setFieldInherit(s, kind, inheritName, Boolean(target.checked)); return; }
     const name = target.dataset.modelField; if (!name || !fields.includes(name)) return;
     const draft = s.drafts.get(kind), task = taskOf(s, kind); if (!draft || !task || draft.pending) return;
     if (!taskFields(task).includes(name)) return;
+    if ((name === "provider" || name === "fallback") && event.type !== "change") return;
     if (name === "provider" && target.value === "__inherit__") {
       setFieldInherit(s, kind, "provider", true); return;
     }
@@ -2172,9 +3086,9 @@ window.CompanionModelsPage = (() => {
     if (adjusted) { s.notice = limitNotice(task, draft, adjusted); s.bad = false; }
     draft.touched = true;
     if (event.type === "change") {
-      if (deferChangeRender && ["prompt", "timeout_seconds", "max_output_tokens"].includes(name)) {
-        deferredRenderPending = true;
+      if (["prompt", "timeout_seconds", "max_output_tokens"].includes(name)) {
         syncInput(kind);
+        renderAfterChange();
       } else {
         render();
       }
@@ -2184,53 +3098,64 @@ window.CompanionModelsPage = (() => {
     if (popOpen) {
       const popKey = popOpen.dataset.fbPopOpen || "";
       if (!popKey) return;
-      s.fbPop = s.fbPop?.key === popKey ? null : { key: popKey, query: "", source: "", activeIndex: 0 };
-      render();
-      if (s.fbPop) root.querySelector("[data-fb-pop-search]")?.focus();
+      const mode = popOpen.dataset.fbPopMode === "ensure" ? "ensure" : "toggle";
+      openFallbackPopover(s, popKey, { mode });
       return;
     }
     if (event.target.closest("[data-fb-pop-close]")) {
-      const prevKey = s.fbPop?.key || "";
-      s.fbPop = null;
+      closeFallbackPopover(s, { restoreFocus: true });
+      return;
+    }
+    if (event.target.closest("[data-fb-pop-search-clear]")) {
+      if (!s.fbPop) return;
+      s.fbPop.query = "";
+      s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
       render();
-      if (prevKey) root.querySelector(`[data-fb-pop-open="${prevKey}"]`)?.focus();
+      root.querySelector?.("[data-fb-pop-search]")?.focus?.();
       return;
     }
     const popToggle = event.target.closest("[data-fb-pop-toggle]");
     if (popToggle) {
-      fallbackChainInput(s, popToggle, "toggle", popToggle.dataset.fbPopToggle);
+      fallbackChainInput(s, popToggle, "toggle", popToggle.dataset.fbPopToggle, s.fbPop?.key || "", { fromPopover: true });
       return;
     }
     const backupAction = event.target.closest("[data-fallback-chain-action]");
     if (backupAction) { fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex); return; }
-    if (s.fbPop && !event.target.closest("[data-fb-picker]")) {
-      s.fbPop = null;
+    if (s.fbPop && !event.target.closest("[data-fb-picker]") && !event.target.closest("[data-fb-popover]")) {
+      const labelEl = event.target.closest("label[for]");
+      const labelFor = labelEl?.htmlFor || labelEl?.getAttribute?.("for") || "";
+      const openTrigger = findFbTriggerEl(s.fbPop.key);
+      if (labelFor && openTrigger && openTrigger.id === labelFor) return;
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
       if (!event.target.closest("button, a, input, select, textarea, label, [data-model-open], [data-provider-pill]")) {
-        render(); return;
+        if (!useLiveDom()) render();
+        return;
       }
     }
-    if (event.target.closest("[data-drawer-close]")) { s.drawer = null; render(); return; }
-    if (event.target.closest("[data-inspector-close]")) { s.expanded = null; render(); return; }
+    if (event.target.closest("[data-drawer-close]")) { clearTransientOverlays(s, { drawer: true, fbPop: true }); render(); return; }
+    if (event.target.closest("[data-inspector-close]")) { clearTransientOverlays(s, { drawer: false, expanded: true, fbPop: true }); render(); return; }
     const step = event.target.closest("[data-inspector-step]");
     if (step) { stepInspector(s, Number(step.dataset.inspectorStep) || 0); return; }
     const openPol = event.target.closest("[data-open-policy]");
-    if (openPol) { s.pol = openPol.dataset.openPolicy; s.sub = "pol"; s.expanded = null; s.drawer = null; render(); return; }
+    if (openPol) { clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true }); s.pol = openPol.dataset.openPolicy; normalizePolicyMode(s); s.sub = "pol"; render(); return; }
     const pill = event.target.closest("[data-provider-pill]");
-    if (pill) { s.expanded = null; s.drawer = s.drawer === pill.dataset.providerPill ? null : pill.dataset.providerPill; render(); return; }
+    if (pill) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.expanded = null; s.drawer = s.drawer === pill.dataset.providerPill ? null : pill.dataset.providerPill; render(); return; }
     const goto = event.target.closest("[data-drawer-goto]");
-    if (goto) { s.drawer = null; s.sub = "cfg"; s.view = "tasks"; s.providerFilter = goto.dataset.drawerGoto; render(); return; }
+    if (goto) { clearTransientOverlays(s, { drawer: true, fbPop: true }); s.sub = "cfg"; s.view = "tasks"; s.providerFilter = goto.dataset.drawerGoto; render(); return; }
     const sub = event.target.closest("[data-model-sub]");
-    if (sub) { s.sub = sub.dataset.modelSub === "map" ? "cfg" : sub.dataset.modelSub; s.expanded = null; render(); return; }
+    if (sub) { clearTransientOverlays(s, { drawer: false, expanded: true, fbPop: true }); s.sub = sub.dataset.modelSub === "map" ? "cfg" : sub.dataset.modelSub; if (s.sub === "pol") normalizePolicyMode(s); render(); return; }
     const layer = event.target.closest("[data-model-layer]");
     if (layer) {
       const selectedLayer = layer.dataset.modelLayer;
       if (selectedLayer === s.layer || selectedLayer === "window" && !windowAvailable) return;
       const pending = [...s.drafts.entries()].some(([kind, draft]) => draft.pending || taskOf(s, kind) && dirty(taskOf(s, kind), draft));
       if (pending) { s.bad = true; s.notice = "请先保存或放弃当前范围的改动，再切换配置作用域。"; render(); return; }
-      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.expanded = null; s.drawer = null; s.followMatrixOpen = false; s.followMatrixDraft = {}; refresh(); return;
+      clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
+      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.followMatrixOpen = false; s.followMatrixDraft = {}; refresh(); return;
     }
     const policyMode = event.target.closest("[data-model-pm]");
-    if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
+    if (policyMode) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.pm = policyMode.dataset.modelPm; normalizePolicyMode(s); render(); return; }
     if (event.target.closest("[data-stale-scan]")) { void scanStaleModels(s); return; }
     if (event.target.closest("[data-stale-replace]")) { void replaceStaleModel(s); return; }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
@@ -2337,6 +3262,7 @@ window.CompanionModelsPage = (() => {
     /* Clicking any task opens its right-side Inspector Drawer cleanly. */
     const openTask = event.target.closest("[data-model-open]");
     if (openTask) { const kind = openTask.dataset.modelOpen, wasTaskList = s.sub === "cfg" && s.view === "tasks";
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
       s.sub = "cfg"; s.view = "tasks"; s.drawer = null; s.expanded = wasTaskList && s.expanded === kind ? null : kind; render();
       return; }
     const mapClear = event.target.closest("[data-map-clear]");
@@ -2698,20 +3624,24 @@ window.CompanionModelsPage = (() => {
           ${v.pending ? '<button type="button" class="button" data-voice-retry>核对原保存结果</button>' : ""}
           ${v.stale ? '<button type="button" class="button" data-voice-rebase>核对后用当前版本保存</button>' : ""}</div></div>
       ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}</div>`; }
+  function voiceSyncSaveButton(v) {
+    const saveBtn = root?.querySelector?.("[data-voice-save]");
+    if (saveBtn) saveBtn.disabled = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
+  }
   function voiceInput(s, event) { const v = s.voice; if (v.loading || v.busy) return; const t = event.target;
-    if (t.matches("[data-voice-provider]")) { if (!v.draft || v.pending) return; v.draft.bindings[voiceCurrent(v).k] = t.value; clearVoiceTest(v); render(); }
-    if (t.matches("[data-voice-channel]")) { if (!v.draft || v.pending) return;
+    if (t.matches("[data-voice-provider]")) { if (event.type !== "change" || !v.draft || v.pending) return; v.draft.bindings[voiceCurrent(v).k] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-channel]")) { if (event.type !== "change" || !v.draft || v.pending) return;
       const channel = t.dataset.voiceChannel; if (!v.draft.channels[channel]) v.draft.channels[channel] = {};
       const lang = t.dataset.voiceMatrixLang || voiceCurrent(v).k;
-      v.draft.channels[channel][lang] = t.value; clearVoiceTest(v); render(); }
-    if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; if (event.type === "change") render(); }
+      v.draft.channels[channel][lang] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; voiceSyncSaveButton(v); if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-field]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       const values = ttsValues(v, item), key = t.dataset.ttsField;
       values[key] = t.type === "checkbox" ? t.checked : (t.type === "number" && Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : t.value);
-      if (event.type === "change") render(); return; }
+      if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-enable]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
-      ttsValues(v, item).enable = t.checked; if (event.type === "change") render(); return; }
-    if (t.matches("[data-tts-type]")) { v.createDraft.key = t.value; render(); return; }
+      ttsValues(v, item).enable = t.checked; if (event.type === "change") renderAfterChange(); return; }
+    if (t.matches("[data-tts-type]")) { if (event.type !== "change") return; v.createDraft.key = t.value; render(); return; }
     if (t.matches("[data-tts-id]")) { v.createDraft.id = t.value; return; }
     if (t.matches("[data-tts-pick]")) { v.editorId = t.value; if (event.type === "change") render(); return; } }
   function voiceClick(s, event) { const v = s.voice, t = event.target;
@@ -2952,7 +3882,7 @@ window.CompanionModelsPage = (() => {
     const wb = pricingWorkbench();
     s.pricing ||= wb?.createState?.() || {loaded: false, loading: false, busy: false, data: null, draft: null};
     return {
-      state: s, p: s.pricing, path, api, render,
+      state: s, p: s.pricing, path, api, render, renderAfterChange,
       isCurrent: ticket => current(ticket, s), ticket: () => version, root: () => root, fail,
     };
   }
@@ -3395,7 +4325,7 @@ window.CompanionModelsPage = (() => {
     if (t.matches("[data-laya-decision]") && l.draft) {
       l.draft.decision_fields[t.dataset.layaDecision] = t.checked;
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; render(); }
+      if (event.type === "change") { l.bad = false; renderAfterChange(); }
       return;
     }
     const rangeKey = t.dataset?.layaRange;
@@ -3407,10 +4337,11 @@ window.CompanionModelsPage = (() => {
       const pillEl = root?.querySelector?.(`[data-laya-rec="${rangeKey}"]`);
       if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; render(); }
+      if (event.type === "change") { l.bad = false; renderAfterChange(); }
       return;
     }
     const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy) return;
+    if (t.tagName === "SELECT" && event.type !== "change") return;
     const value = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
     l.draft[key] = key === "followup_confidence_threshold"
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
@@ -3426,7 +4357,7 @@ window.CompanionModelsPage = (() => {
     // value would otherwise follow the user into the next mode.
     if (key === "mode" && value !== "remote") l.draft.request_format = "native";
     layaSyncSaveButton(l);
-    if (event.type === "change") { l.bad = false; render(); } }
+    if (event.type === "change") { l.bad = false; renderAfterChange(); } }
   function layaClick(s, event) { const t = event.target;
     if (t.closest("[data-laya-refresh]")) { layaRefresh(s); return; }
     if (t.closest("[data-laya-deploy-toggle]")) {
@@ -4048,9 +4979,11 @@ window.CompanionModelsPage = (() => {
   function imageInput(s, event) {
     const i = s.image, t = event.target;
     if (t.matches("[data-img-toggle]") && IMAGE_LABELS[t.dataset.imgToggle] && !i.loading && !i.busy) {
+      if (event.type !== "change") return;
       i.draft[t.dataset.imgToggle] = t.checked; render(); return;
     }
     if (t.matches("[data-img-config-field]") && i.configDraft && !i.configSaving) {
+      if (t.tagName === "SELECT" && event.type !== "change") return;
       const keys = t.dataset.imgConfigField.split("."); let target = i.configDraft;
       for (const key of keys.slice(0, -1)) { target[key] ??= {}; target = target[key]; }
       const key = keys.at(-1), value = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? "" : Number(t.value)) : t.value;
@@ -4060,13 +4993,13 @@ window.CompanionModelsPage = (() => {
       if (key === "api_key" && value) target.clear_api_key = false;
       if (key === "clear_download_proxy" && value) target.download_proxy = "";
       if (key === "download_proxy" && value) target.clear_download_proxy = false;
-      if (event.type === "change") render(); else imageConfigSaveState(i);
+      if (event.type === "change") { imageConfigSaveState(i); renderAfterChange(); } else imageConfigSaveState(i);
       return;
     }
     if (t.matches("[data-img-config-json]") && i.configText && !i.configSaving) {
       i.configText[t.dataset.imgConfigJson] = t.value;
       i.configBad = false; i.configNotice = "";
-      if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) render();
+      if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) { imageConfigSaveState(i); renderAfterChange(); }
       else imageConfigSaveState(i);
     }
   }
@@ -4876,7 +5809,19 @@ window.CompanionModelsPage = (() => {
           <div class="model-rfchips" data-refusal-chips>${terms.map(term => `<span class="model-kchip">${esc(term)}</span>`).join("")}</div></div>
       </div></div>` : ""}
       <div class="model-policy-foot">命中后按本任务的备用模型顺序重试</div></article>`; }
+  function normalizePolicyMode(s, task = policyTask(s)) {
+    if (task && coreReply(task) && s.pm === "refuse") s.pm = "kw";
+    return s.pm;
+  }
+  function syncPolicySaveButton(s, kind) {
+    if (!root || !s || !kind) return;
+    const task = taskOf(s, kind), draft = s.drafts.get(kind);
+    if (!task || !draft) return;
+    const save = [...root.querySelectorAll("[data-policy-save]")].find(button => button.dataset.policySave === kind);
+    if (save) save.disabled = s.busy || s.loading || s.denied || draft.stale || draft.pending || !dirty(task, draft);
+  }
   function replacementPolicy(s) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
+    normalizePolicyMode(s, task);
     const rules = task ? ruleOf(s, task.kind) : [];
     const modes = coreReply(task) ? [["kw", "关键词换模"], ["peak", "高价时段替代"]]
       : [["kw", "关键词换模"], ["peak", "高价时段替代"], ["refuse", "拒答替代"]];
@@ -4928,27 +5873,41 @@ window.CompanionModelsPage = (() => {
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
-  function editRules(s, kind, mutate) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
+  function editRules(s, kind, mutate, { defer = false } = {}) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
     if (!task || !draft || draft.pending || s.busy || s.loading) return;
     const rules = ruleOf(s, kind).slice(); if (mutate(rules) === false) return;
     draft.values.replacement_rules = serializeRules(rules); draft.inherited.replacement_rules = false; draft.touched = true;
-    s.bad = false; s.notice = `${taskName(kind).label} 的替换规则已改动，保存本任务后生效。`; render(); }
+    s.bad = false; s.notice = `${taskName(kind).label} 的替换规则已改动，保存本任务后生效。`;
+    if (defer) { syncPolicySaveButton(s, kind); renderAfterChange(); } else render(); }
   function rulePatch(rule, patch) { Object.assign(rule, patch); }
+  function applyRuleWindowField(rule, t, value) {
+    if (!rule.time_window || typeof rule.time_window !== "object") {
+      rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
+    }
+    if (t.matches("[data-rule-start]")) rule.time_window.start = value;
+    else if (t.matches("[data-rule-end]")) rule.time_window.end = value;
+    else rule.time_window.timezone = value || "Asia/Shanghai";
+  }
   function ruleInput(s, event) { const t = event.target;
-    if (t.matches("[data-model-pol-search]")) { s.rule.query = t.value; render();
+    if (t.matches("[data-model-pol-search]")) {
+      if (event.type === "change" && t.value === (s.rule.query || "")) return;
+      const selStart = typeof t.selectionStart === "number" ? t.selectionStart : t.value.length;
+      const selEnd = typeof t.selectionEnd === "number" ? t.selectionEnd : selStart;
+      s.rule.query = t.value; render();
       const next = root.querySelector("[data-model-pol-search]");
-      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); } return; }
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} } return; }
     if (t.matches("[data-model-pol-json]")) { if (event.type !== "change") return; const task = policyTask(s); if (!task) return;
       const parsed = parseRules(t.value);
-      try { JSON.parse(t.value || "[]"); } catch { s.bad = true; s.notice = "JSON 解析失败，已保留原有规则。"; render(); return; }
-      editRules(s, task.kind, rules => { rules.length = 0; parsed.forEach(rule => rules.push(rule)); }); return; }
-    if (t.matches("[data-peak-provider]")) { s.peak.provider = t.value; render(); return; }
+      try { JSON.parse(t.value || "[]"); } catch { s.bad = true; s.notice = "JSON 解析失败，已保留原有规则。"; renderAfterChange(); return; }
+      editRules(s, task.kind, rules => { rules.length = 0; parsed.forEach(rule => rules.push(rule)); }, { defer: true }); return; }
+    if (t.matches("[data-peak-provider]")) { if (event.type !== "change") return; s.peak.provider = t.value; render(); return; }
     if (t.matches("[data-peak-holiday-country]")) {
+      if (event.type !== "change") return;
       s.peak.holiday_country = t.value === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
       s.peak.workdaysOnly = s.peak.day_scope === "workdays_only" && s.peak.holiday_country === "CN";
       render(); return;
     }
-    if (t.matches("[data-refusal-provider]")) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
+    if (t.matches("[data-refusal-provider]")) { if (event.type !== "change") return; const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.fallback = t.value; draft.inherited.fallback = false;
       const adjusted = fitLimit(s, task, draft); draft.touched = true; s.bad = false;
@@ -4956,8 +5915,10 @@ window.CompanionModelsPage = (() => {
         : `${taskName(task.kind).label} 的拒答备用模型已改动，保存本任务后生效。`;
       render(); return; }
     if (t.matches("[data-peak-start]") || t.matches("[data-peak-end]")) { s.peak[t.matches("[data-peak-start]") ? "start" : "end"] = t.value;
-      if (event.type === "change") { if (timeValid(s.peak.start) && timeValid(s.peak.end) && s.peak.start !== s.peak.end)
-        s.peak.windows = `${s.peak.start}-${s.peak.end}`; render(); } return; }
+      if (timeValid(s.peak.start) && timeValid(s.peak.end) && s.peak.start !== s.peak.end) {
+        s.peak.windows = `${s.peak.start}-${s.peak.end}`;
+      }
+      if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-refusal-terms]")) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.refusal_terms = t.value; draft.inherited.refusal_terms = false; draft.touched = true;
@@ -4966,9 +5927,8 @@ window.CompanionModelsPage = (() => {
       if (count) count.textContent = String(terms.length);
       if (chips) chips.innerHTML = terms.length ? terms.map(term => `<span class="model-kchip">${esc(term)}</span>`).join("")
         : '<span class="model-empty">未填写词条 · 仍识别模型提供方的明确拒答标记</span>';
-      const save = [...root.querySelectorAll("[data-policy-save]")].find(button => button.dataset.policySave === task.kind);
-      if (save) save.disabled = draft.stale || draft.pending || !dirty(task, draft);
-      if (event.type === "change") render(); return; }
+      syncPolicySaveButton(s, task.kind);
+      if (event.type === "change") renderAfterChange(); return; }
     const idRef = t.dataset.ruleId, kwRef = t.dataset.ruleKeywords, matchRef = t.dataset.ruleMatch, logicRef = t.dataset.ruleLogic,
       prioRef = t.dataset.rulePriority, provRef = t.dataset.ruleProvider, modelRef = t.dataset.ruleModel,
       startRef = t.dataset.ruleStart, endRef = t.dataset.ruleEnd, zoneRef = t.dataset.ruleZone,
@@ -4981,14 +5941,18 @@ window.CompanionModelsPage = (() => {
       : t.matches("[data-rule-model]") ? "model"
       : t.matches("[data-rule-day-scope]") ? "day_scope"
       : t.matches("[data-rule-holiday-country]") ? "holiday_country" : "window";
+    const isTextLike = ["id", "keywords", "model", "priority", "window"].includes(name);
+    if (!isTextLike && event.type !== "change") return;
     const value = name === "keywords" ? keywordChips(t.value) : name === "priority" ? (Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : 0) : t.value;
-    /* Free-text fields must not re-render on every keystroke or the caret is lost. */
-    const typing = (name === "id" || name === "keywords" || name === "model") && event.type === "input";
+    /* Free-text and numeric rule fields must not re-render on every keystroke or focus/caret is lost. */
+    const typing = isTextLike && event.type === "input";
     if (typing) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
       if (!task || !draft || draft.pending) return;
       const rules = ruleOf(s, kind).slice(); if (!rules[index]) return;
-      rules[index][name] = value;
+      if (name === "window") applyRuleWindowField(rules[index], t, value);
+      else rules[index][name] = value;
       draft.values.replacement_rules = serializeRules(rules); draft.inherited.replacement_rules = false; draft.touched = true;
+      syncPolicySaveButton(s, kind);
       return; }
     editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
       if (name === "day_scope") {
@@ -5020,10 +5984,7 @@ window.CompanionModelsPage = (() => {
         return;
       }
       if (name !== "window") { rulePatch(rule, { [name]: value }); return; }
-      if (!rule.time_window || typeof rule.time_window !== "object") rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
-      if (t.matches("[data-rule-start]")) rule.time_window.start = value;
-      else if (t.matches("[data-rule-end]")) rule.time_window.end = value;
-      else rule.time_window.timezone = value || "Asia/Shanghai"; }); }
+      applyRuleWindowField(rule, t, value); }, { defer: isTextLike }); }
   function ruleClick(s, event) { const t = event.target;
     const save = t.closest("[data-policy-save]"); if (save) { saveTasks(s, [save.dataset.policySave]); return; }
     const discardButton = t.closest("[data-policy-discard]"); if (discardButton) { discard(s, [discardButton.dataset.policyDiscard]); return; }
@@ -5081,7 +6042,7 @@ window.CompanionModelsPage = (() => {
       draft.values.replacement_scope = scope.dataset.modelScope; draft.inherited.replacement_scope = false; draft.touched = true;
       s.notice = `${taskName(task.kind).label} 的替换范围已改动，保存本任务后生效。`; s.bad = false; render(); return; } }
   function ruleChange(s, event) { const t = event.target;
-    if (t.matches("[data-model-pol-task]")) { s.pol = t.value; render(); return; }
+    if (t.matches("[data-model-pol-task]")) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.pol = t.value; normalizePolicyMode(s); render(); return; }
     if (t.matches("[data-peak-switch]")) { s.peak.on = t.checked; render(); return; }
     if (t.matches("[data-peak-workdays]")) { s.peak.workdaysOnly = t.checked; s.peak.day_scope = t.checked ? "workdays_only" : "all"; render(); return; }
     if (t.matches("[data-refusal-switch]")) { const task = policyTask(s); const draft = task && s.drafts.get(task.kind);
@@ -5145,9 +6106,10 @@ window.CompanionModelsPage = (() => {
       <div class="model-sec"><button type="button" class="button primary" style="width:100%" data-drawer-goto="${esc(id)}">在任务路由中筛选此提供方</button></div>`,
     }; }
   function activeOverlaySpec(s) {
+    if (s.tab !== "fn") return null;
     const providerSpec = providerDrawerSpec(s);
     if (providerSpec) return providerSpec;
-    if (s.tab === "fn" && s.sub !== "pol") return taskInspectorSpec(s);
+    if (s.sub !== "pol") return taskInspectorSpec(s);
     return null;
   }
   function overlayMarkup(spec) {
@@ -5537,6 +6499,7 @@ window.CompanionModelsPage = (() => {
     }
   }
   function render() { if (!root || !state) return; const s = state;
+    renderSeq++;
     const spec = activeOverlaySpec(s);
     const mainHtml = `${tabBar(s)}${(s.bad || s.denied) ? notice(s) : ""}${pane(s)}`;
     if (useLiveDom()) {
@@ -5576,6 +6539,7 @@ window.CompanionModelsPage = (() => {
       }
       syncLiveDock(s);
       syncLiveOverlay(spec);
+      syncFbPortal(s);
       syncModelTabsOverflow();
     } else {
       const prevCard = root.querySelector?.("[data-fncard]");
@@ -5588,44 +6552,162 @@ window.CompanionModelsPage = (() => {
       }
     }
     window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
+  const EXTERNAL_MODAL_SELECTORS = [
+    "dialog[open]",
+    ".companion-tour",
+    ".ctour-layer",
+    '[data-companion-tour="active"]',
+    "#outputAlbumLightbox",
+    '[role="dialog"][aria-modal="true"]',
+  ];
+  const EXTERNAL_MODAL_QUERY = EXTERNAL_MODAL_SELECTORS.join(", ");
+  function isVisibleOverlayElement(el) {
+    if (!el) return false;
+    if (el.hidden === true || el.inert === true) return false;
+    if (el.getAttribute?.("aria-hidden") === "true") return false;
+    if (el.closest?.('[hidden], [aria-hidden="true"]')) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch { }
+    }
+    return true;
+  }
+  function isOwnModelsOverlay(el) {
+    if (!el) return false;
+    return el === wsDrawer
+      || el === fbPortal
+      || Boolean(root?.contains?.(el))
+      || Boolean(fbPortal?.contains?.(el))
+      || Boolean(el.contains?.(root))
+      || Boolean(el.dataset?.fbPopover || el.dataset?.fbPicker)
+      || Boolean(el.matches?.("[data-fb-popover], [data-fb-picker], .model-drawer"))
+      || Boolean(el.closest?.("[data-fb-popover], [data-fb-picker], .model-drawer"));
+  }
+  function hasExternalModalOpen() {
+    if (typeof document === "undefined") return false;
+    if (typeof document.querySelectorAll === "function") {
+      const nodes = document.querySelectorAll(EXTERNAL_MODAL_QUERY);
+      for (const el of nodes) {
+        if (isOwnModelsOverlay(el)) continue;
+        if (isVisibleOverlayElement(el)) return true;
+      }
+      return false;
+    }
+    if (typeof document.querySelector === "function") {
+      for (const sel of EXTERNAL_MODAL_SELECTORS) {
+        const el = document.querySelector(sel);
+        if (el && !isOwnModelsOverlay(el) && isVisibleOverlayElement(el)) return true;
+      }
+    }
+    return false;
+  }
+  function isEditableElement(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+  }
+  function resolveKeyFocusNode(event) {
+    const doc = typeof document !== "undefined" ? document : null;
+    const isDocRoot = node => !node || node === doc || node === doc?.body || node === doc?.documentElement;
+    if (!isDocRoot(event?.target)) return event.target;
+    if (!isDocRoot(doc?.activeElement)) return doc.activeElement;
+    return null;
+  }
+  function isFocusOutsideOwnInteractiveSurface(focusNode) {
+    if (!focusNode) return false;
+    const externalDialog = focusNode.closest?.(
+      'dialog[open], .companion-tour, .ctour-layer, [data-companion-tour="active"], #outputAlbumLightbox, [role="dialog"], [role="alertdialog"], [role="menu"]',
+    );
+    if (externalDialog && !isOwnModelsOverlay(externalDialog) && isVisibleOverlayElement(externalDialog)) {
+      return true;
+    }
+    if (isEditableElement(focusNode) && !isOwnModelsOverlay(focusNode)) {
+      return true;
+    }
+    return false;
+  }
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (hasExternalModalOpen()) return;
+    const focusNode = resolveKeyFocusNode(event);
+    if (isFocusOutsideOwnInteractiveSurface(focusNode)) return;
     const s = state; if (!s || !root?.isConnected) return;
+    const consumeKey = () => {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+    };
     if (s.tab === "quota") {
-      if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) event.preventDefault?.();
+      if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) consumeKey();
       return;
     }
     if (s.tab !== "fn") return;
     if (s.fbPop) {
       if (event.key === "Escape") {
-        const prevKey = s.fbPop.key || "";
-        s.fbPop = null;
-        render();
-        if (prevKey) root.querySelector(`[data-fb-pop-open="${prevKey}"]`)?.focus();
-        event.preventDefault?.();
+        closeFallbackPopover(s, { restoreFocus: true });
+        consumeKey();
         return;
       }
-      if ((event.key === "ArrowDown" || event.key === "ArrowUp")
+      const inFbScope = !focusNode
+        || Boolean(fbPortal?.contains?.(focusNode))
+        || Boolean(focusNode.closest?.("[data-fb-popover], [data-fb-picker]"));
+      if (inFbScope && (event.key === "ArrowDown" || event.key === "ArrowUp")
           && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        if (String(focusNode?.tagName || "").toUpperCase() === "SELECT") return;
         const ctx = fbPopoverContext(s, s.fbPop.key);
         if (ctx && !ctx.disabled) {
           const { selectableIds } = fbPopoverSelectable(
             ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
           );
           if (selectableIds.length) {
-            const cur = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
+            const focusedToggle = focusNode?.closest?.("[data-fb-pop-toggle]");
+            const focusedId = focusedToggle?.dataset?.fbPopToggle || "";
+            const focusedIdx = focusedId ? selectableIds.indexOf(focusedId) : -1;
+            const cur = focusedIdx >= 0
+              ? focusedIdx
+              : (Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0);
             const delta = event.key === "ArrowDown" ? 1 : -1;
             s.fbPop.activeIndex = ((cur + delta) % selectableIds.length + selectableIds.length) % selectableIds.length;
-            render();
-            const searchEl = root.querySelector("[data-fb-pop-search]");
-            searchEl?.focus?.();
-            root.querySelector('[data-fb-pop-active="true"]')?.scrollIntoView?.({ block: "nearest" });
+            if (!useLiveDom() || !syncFbActiveOptionInPlace(s, { focusOption: Boolean(focusedToggle) })) {
+              render();
+              const searchEl = root.querySelector("[data-fb-pop-search]");
+              searchEl?.focus?.();
+              root.querySelector('[data-fb-pop-active="true"]')?.scrollIntoView?.({ block: "nearest" });
+            }
           }
           event.preventDefault?.();
           return;
         }
       }
-      if (event.key === "Enter" && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
-        const isActionBtn = Boolean(event.target?.closest?.("[data-fb-pop-close], [data-fallback-chain-action], [data-fb-pop-source]"));
+      if (inFbScope && event.key === "Enter" && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        const focusedToggle = focusNode?.closest?.("[data-fb-pop-toggle]");
+        if (focusedToggle) {
+          const toggleId = focusedToggle.dataset?.fbPopToggle || "";
+          if (toggleId && !focusedToggle.disabled && !focusedToggle.hasAttribute?.("disabled")) {
+            const ctx = fbPopoverContext(s, s.fbPop.key);
+            if (ctx && !ctx.disabled) {
+              const { selectableIds } = fbPopoverSelectable(
+                ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+              );
+              const matchIdx = selectableIds.indexOf(toggleId);
+              if (matchIdx >= 0) s.fbPop.activeIndex = matchIdx;
+              fallbackChainInput(s, focusedToggle, "toggle", toggleId, s.fbPop.key, {
+                fromPopover: true,
+                preserveToggleFocus: toggleId,
+              });
+              event.preventDefault?.();
+              event.stopPropagation?.();
+            }
+          }
+          return;
+        }
+        const isActionBtn = Boolean(
+          focusNode?.closest?.(
+            "[data-fb-pop-open], [data-fb-pop-close], [data-fallback-chain-action], [data-fb-pop-source], [data-fb-pop-search-clear], button, a[href], select",
+          ),
+        );
         if (!isActionBtn) {
           const ctx = fbPopoverContext(s, s.fbPop.key);
           if (ctx && !ctx.disabled) {
@@ -5635,7 +6717,7 @@ window.CompanionModelsPage = (() => {
             const idx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
             const chosenId = selectableIds[idx];
             if (chosenId) {
-              fallbackChainInput(s, null, "toggle", chosenId, s.fbPop.key);
+              fallbackChainInput(s, null, "toggle", chosenId, s.fbPop.key, { fromPopover: true, fromKeyboard: true });
               event.preventDefault?.();
               return;
             }
@@ -5644,8 +6726,8 @@ window.CompanionModelsPage = (() => {
       }
     }
     if (event.key === "Escape") {
-      if (s.drawer) { s.drawer = null; render(); event.preventDefault?.(); return; }
-      if (s.expanded) { s.expanded = null; render(); event.preventDefault?.(); return; }
+      if (s.drawer) { s.drawer = null; render(); consumeKey(); return; }
+      if (s.expanded) { s.expanded = null; render(); consumeKey(); return; }
     }
     if ((event.key === "ArrowUp" || event.key === "ArrowDown") && s.sub === "cfg" && s.expanded && !s.drawer) {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -5677,9 +6759,16 @@ window.CompanionModelsPage = (() => {
     else if (id === "pricing" && !s.pricing?.loaded) pricingWorkbench()?.refresh?.(pricingCtx(s));
     else if (id === "quota" && !s.quota?.loaded) quotaWorkbench()?.refresh?.(quotaCtx(s));
   }
+  function clearTransientOverlays(s, { drawer = true, expanded = false, fbPop = true } = {}) {
+    if (!s) return;
+    if (fbPop && s.fbPop) closeFallbackPopover(s, { restoreFocus: false, silent: true });
+    if (drawer) s.drawer = null;
+    if (expanded) s.expanded = null;
+  }
   function selectTab(id, { notify = true } = {}) {
     if (!MODEL_TABS.has(id) || !state || !root?.isConnected) return false;
     if (state.tab !== id) {
+      clearTransientOverlays(state, { drawer: true, expanded: false, fbPop: true });
       state.tab = id;
       if (notify) onTabChange?.(id);
       loadTabData(state, id);
@@ -5699,13 +6788,13 @@ window.CompanionModelsPage = (() => {
     const nextMode = options && ["kw", "peak", "refuse"].includes(options.mode) ? options.mode : "";
     let changed = false;
     if (state.sub !== sub) {
+      clearTransientOverlays(state, { drawer: true, expanded: true, fbPop: true });
       state.sub = sub;
-      state.expanded = null;
-      state.drawer = null;
       changed = true;
     }
     if (sub === "pol" && nextMode) {
       if (state.pm !== nextMode) {
+        closeFallbackPopover(state, { restoreFocus: false, silent: true });
         state.pm = nextMode;
         changed = true;
       }
@@ -5714,6 +6803,7 @@ window.CompanionModelsPage = (() => {
         changed = true;
       }
     }
+    if (sub === "pol") normalizePolicyMode(state);
     if (changed) render();
     return true;
   }
@@ -5721,13 +6811,13 @@ window.CompanionModelsPage = (() => {
     if (!kind || !state || !root?.isConnected) return false;
     const s = state;
     selectTab("fn", { notify: false });
+    clearTransientOverlays(s, { drawer: true, expanded: false, fbPop: true });
     s.sub = "cfg";
     s.view = "tasks";
     s.providerFilter = null;
     s.query = "";
     s.custom = null;
     s.lane = "all";
-    s.drawer = null;
     if (!s.status || s.loading) {
       pendingTaskFocus = { kind, openInspector };
       render();
@@ -5768,45 +6858,70 @@ window.CompanionModelsPage = (() => {
     if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state), field);
     return true;
   }
+  const POINTER_DEFER_SELECTOR = 'button, a, label, summary, [role="button"], [role="tab"], [data-inspector-close], [data-drawer-close], [data-adv-toggle], .model-mask';
   function handleDocumentClick(event) {
     const s = state;
+    const startedInsideFb = fbPointerDownInside;
+    fbPointerDownInside = false;
     if (!s || !s.fbPop || !root?.isConnected) return;
-    if (root.contains?.(event.target)) return;
-    s.fbPop = null;
-    render();
+    if (handledInsideClicks.has(event) || startedInsideFb) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : null;
+    if (path) {
+      if (path.includes(root) || (fbPortal && path.includes(fbPortal))) return;
+    } else {
+      if (root.contains?.(event.target) || fbPortal?.contains?.(event.target)) return;
+    }
+    if (event.target && event.target.isConnected === false) return;
+    closeFallbackPopover(s, { restoreFocus: false });
   }
   function handlePointerDown(event) {
-    if (event.target?.closest?.("button, [data-inspector-close], [data-drawer-close], [data-adv-toggle], .model-mask")) {
+    if (!isPrimaryPointerEvent(event)) return;
+    if (event.target?.closest?.("[data-fb-picker], [data-fb-popover]")) {
+      fbPointerDownInside = true;
+      armPointerGuard();
+    } else {
+      fbPointerDownInside = false;
+    }
+    if (event.target?.closest?.(POINTER_DEFER_SELECTOR)) {
       if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
       deferChangeRender = true;
+      armPointerGuard();
     }
   }
   function handlePointerUp() {
-    if (!deferChangeRender) return;
+    if (!deferChangeRender && !fbPointerDownInside) return;
     if (pointerResetTimer) clearTimeout(pointerResetTimer);
     pointerResetTimer = setTimeout(() => {
-      pointerResetTimer = null;
-      deferChangeRender = false;
-      if (deferredRenderPending) {
-        deferredRenderPending = false;
-        render();
-      }
+      resetPointerTransientState({ flushDeferred: true });
     }, 0);
   }
+  function handlePointerAbort() {
+    if (!deferChangeRender && !fbPointerDownInside && !deferredRenderPending && !pointerResetTimer && !pointerGuardTimer) return;
+    resetPointerTransientState({ flushDeferred: true });
+  }
   function click(event) {
-    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    handledInsideClicks.add(event);
+    fbPointerDownInside = false;
+    clearPointerTimers();
+    const wasDeferred = deferredRenderPending;
+    const seqBefore = renderSeq;
     deferChangeRender = false;
     deferredRenderPending = false;
-    if (window.CompanionWorkbench.scopeHintClick(event)) return; const s = state; if (!s || !root?.isConnected) return;
+    if (window.CompanionWorkbench.scopeHintClick(event)) return;
+    const s = state; if (!s || !root?.isConnected) return;
     const tab = event.target.closest("[data-model-tab]");
     if (tab) { selectTab(tab.dataset.modelTab); return; }
-    if (s.tab === "voice") { voiceClick(s, event); return; }
-    if (s.tab === "image") { imageClick(s, event); return; }
-    if (s.tab === "search") { searchClick(s, event); return; }
-    if (s.tab === "laya") { layaClick(s, event); return; }
-    if (s.tab === "pricing") { pricingWorkbench()?.handleClick?.(pricingCtx(s), event); return; }
-    if (s.tab === "quota") { quotaWorkbench()?.handleClick?.(quotaCtx(s), event); return; }
-    fnClick(event); }
+    if (s.tab === "voice") voiceClick(s, event);
+    else if (s.tab === "image") imageClick(s, event);
+    else if (s.tab === "search") searchClick(s, event);
+    else if (s.tab === "laya") layaClick(s, event);
+    else if (s.tab === "pricing") pricingWorkbench()?.handleClick?.(pricingCtx(s), event);
+    else if (s.tab === "quota") quotaWorkbench()?.handleClick?.(quotaCtx(s), event);
+    else fnClick(event);
+    if (wasDeferred && renderSeq === seqBefore && root?.isConnected && state === s) {
+      render();
+    }
+  }
   function providerHover(event) {
     window.CompanionWorkbench.scopeHintReset(event);
     const s = state; if (!s || !root?.isConnected) return;
@@ -5825,7 +6940,7 @@ window.CompanionModelsPage = (() => {
   }
   /* ---------- lifecycle ---------- */
   function unmount() { version++;
-    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    clearPointerTimers();
     if (overlayCloseTimer) { clearTimeout(overlayCloseTimer); overlayCloseTimer = null; }
     if (dockCloseTimer) { clearTimeout(dockCloseTimer); dockCloseTimer = null; }
     if (reportCloseTimer) { clearTimeout(reportCloseTimer); reportCloseTimer = null; }
@@ -5833,12 +6948,13 @@ window.CompanionModelsPage = (() => {
     if (advAnimTimer) { clearTimeout(advAnimTimer); advAnimTimer = null; }
     if (wsDrawer) wsDrawer.removeEventListener("transitionend", handleDrawerTransitionEnd);
     if (wsDock) wsDock.removeEventListener("transitionend", handleDockTransitionEnd);
+    destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
-    deferChangeRender = false; deferredRenderPending = false;
+    deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
     if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
-    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("click", handleDocumentClick); }
-    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); }
-    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.loading = false; state.busy = false; state.globalBusy = false; }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
+    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
     pendingTaskFocus = null;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
@@ -5894,7 +7010,7 @@ window.CompanionModelsPage = (() => {
     state.peak.workdaysOnly ??= true;
     state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
     state.peak.holiday_country ||= "CN";
-    state.fbPop ??= null;
+    state.fbPop = null;
     if (requestedTab) {
       state.tab = requestedTab;
       pricingWorkbench()?.consumePendingTab?.();
@@ -5909,8 +7025,8 @@ window.CompanionModelsPage = (() => {
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
     root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("click", handleDocumentClick); }
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown, true); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("contextmenu", handlePointerAbort); document.addEventListener("click", handleDocumentClick); }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); window.addEventListener("pointerup", handlePointerUp); window.addEventListener("pointercancel", handlePointerUp); window.addEventListener("blur", handlePointerAbort); window.addEventListener("contextmenu", handlePointerAbort); }
     render();
     loadTabData(state, state.tab); }
   /* Only the mounted scope can block navigation. Retained drafts belonging to
