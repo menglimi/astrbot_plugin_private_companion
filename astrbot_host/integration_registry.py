@@ -579,6 +579,50 @@ class UnifiedCompanionExtensionAPI:
     def list_mobile_game_providers(self):
         return self._extension_bus.mobile_game_providers.active_providers()
 
+    def register_media_resolver(
+        self,
+        provider_id,
+        *,
+        resolve,
+        can_handle=None,
+        priority=50,
+        is_active=None,
+        timeout_seconds=20.0,
+    ):
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.register_media_resolver(
+            provider_id,
+            resolve=resolve,
+            can_handle=can_handle,
+            priority=priority,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def unregister_media_resolver(self, token_or_id):
+        return self._extension_bus.unregister_media_resolver(token_or_id)
+
+    def list_media_resolvers(self):
+        return [entry.provider_id for entry in self._extension_bus.media_resolvers.active_providers()]
+
+    def push_mobile_event(self, user_id: str, namespace: str, event_type: str, data: dict[str, Any]) -> int:
+        """Allow an active CEP extension to push a namespaced realtime event to mobile /events/ws."""
+        if getattr(self.controller, "_terminated", False):
+            return 0
+        ns = str(namespace or "").strip().lower()
+        ev = str(event_type or "").strip().lower()
+        if not ns or not ev or not isinstance(data, dict):
+            return 0
+        if not any(entry.namespace == ns for entry in self._extension_bus.gateway_extensions.active_extensions()):
+            return 0
+        native_ext = getattr(self.controller, "native_extensions", None)
+        reality = native_ext.active_service("reality") if native_ext is not None and callable(getattr(native_ext, "active_service", None)) else None
+        broadcaster = getattr(reality, "_mobile_broadcast_event", None) if reality is not None else None
+        if not callable(broadcaster):
+            return 0
+        return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
+
     def close_extensions(self):
         self._extension_bus.close()
 
@@ -1181,9 +1225,22 @@ class UnifiedCompanionExtensionAPI:
         return self.turn_semantics_bus().subscribe(callback, subscriber_id=subscriber_id)
 
     def capabilities(self):
-        return {"api_version": self.api_version, "product_id": PRODUCT_ID,
-                "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
-                "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready"}
+        return {
+            "api_version": self.api_version,
+            "product_id": PRODUCT_ID,
+            "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
+            "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
+            "cep_protocol_version": self._extension_bus.protocol_version,
+            "cep_primitives": [
+                "context_providers",
+                "event_bus",
+                "gateway_extensions",
+                "ui_cards",
+                "mobile_game_providers",
+                "media_resolvers",
+                "mobile_event_push",
+            ],
+        }
 
     @staticmethod
     def _is_private_context(cand: Any) -> bool:

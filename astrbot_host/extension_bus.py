@@ -1678,6 +1678,127 @@ class MobileGameProviderEntry:
     is_active: Callable[[], Any] | None = None
 
 
+@dataclass(slots=True)
+class MediaResolverProviderEntry:
+    provider_id: str
+    token: str
+    resolve_fn: Callable[..., Any]
+    can_handle_fn: Callable[[str], Any] | None
+    priority: int
+    is_active: Callable[[], Any] | None
+    timeout_seconds: float
+
+
+class MediaResolverRegistry:
+    """Thread-safe CEP v1 registry for optional external media URL resolvers."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+        self._host_active = host_active
+        self._lock = threading.RLock()
+        self._entries: dict[str, MediaResolverProviderEntry] = {}
+        self._closed = False
+
+    def register(
+        self,
+        provider_id: str,
+        *,
+        resolve: Callable[..., Any],
+        can_handle: Callable[[str], Any] | None = None,
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = 20.0,
+    ) -> str:
+        if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
+            raise ValueError("provider_id must be a non-blank string")
+        pid = provider_id
+        if not callable(resolve):
+            raise ValueError("resolve must be callable")
+        if can_handle is not None and not callable(can_handle):
+            raise ValueError("can_handle must be callable or None")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        prio = _validate_priority(priority)
+        timeout = max(1.0, min(60.0, float(timeout_seconds)))
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("media resolver registry is closed")
+            token = f"media:{pid}:{uuid4().hex}"
+            self._entries[pid] = MediaResolverProviderEntry(
+                provider_id=pid,
+                token=token,
+                resolve_fn=resolve,
+                can_handle_fn=can_handle,
+                priority=prio,
+                is_active=is_active,
+                timeout_seconds=timeout,
+            )
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        with self._lock:
+            if token_or_id in self._entries:
+                del self._entries[token_or_id]
+                return True
+            for pid, entry in tuple(self._entries.items()):
+                if entry.token == token_or_id:
+                    del self._entries[pid]
+                    return True
+            return False
+
+    def active_providers(self) -> list[MediaResolverProviderEntry]:
+        if self._closed or not self._entries:
+            return []
+        with self._lock:
+            if self._closed or not self._entries or not self._host_active():
+                return []
+            ordered = sorted(self._entries.values(), key=lambda e: (-e.priority, e.provider_id))
+        return [entry for entry in ordered if _check_is_active(entry.is_active)]
+
+    async def resolve_media(self, url: str, *, context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """Try registered media resolvers in priority order; returns normalized dict or None."""
+        cleaned = _clean_text(url, 2000)
+        if not cleaned:
+            return None
+        ctx_copy = dict(context) if isinstance(context, Mapping) else {}
+        for entry in self.active_providers():
+            if entry.can_handle_fn is not None:
+                try:
+                    if not bool(entry.can_handle_fn(cleaned)):
+                        continue
+                except Exception:
+                    continue
+            try:
+                def invoke_resolver() -> Any:
+                    if _accepts_kwarg(entry.resolve_fn, "context"):
+                        return entry.resolve_fn(cleaned, context=ctx_copy)
+                    return entry.resolve_fn(cleaned)
+
+                async def resolve_provider() -> Any:
+                    raw_result = await asyncio.to_thread(invoke_resolver)
+                    if inspect.isawaitable(raw_result):
+                        return await raw_result
+                    return raw_result
+
+                raw = await asyncio.wait_for(resolve_provider(), timeout=entry.timeout_seconds)
+                if isinstance(raw, Mapping) and str(raw.get("source_url") or "").strip():
+                    result = dict(raw)
+                    result.setdefault("provider_id", entry.provider_id)
+                    return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("CEP media resolver failed id=%s error=%s", entry.provider_id, type(exc).__name__)
+                continue
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
 class MobileGameProviderRegistry:
     """Thread-safe registry for optional external mobile game providers."""
 
@@ -1767,6 +1888,7 @@ class CompanionExtensionBus:
         self.gateway_extensions = GatewayExtensionRegistry(host_active=self.is_live)
         self.ui_cards = UIExtensionCardRegistry(host_active=self.is_live)
         self.mobile_game_providers = MobileGameProviderRegistry(host_active=self.is_live)
+        self.media_resolvers = MediaResolverRegistry(host_active=self.is_live)
         if install and host_context is not None:
             try:
                 setattr(host_context, EXTENSION_BUS_ATTRIBUTE, self)
@@ -1923,6 +2045,32 @@ class CompanionExtensionBus:
     def unregister_mobile_game_provider(self, token_or_id: str) -> bool:
         return self.mobile_game_providers.unregister(token_or_id)
 
+    # External Media Resolver Provider Hook
+    def register_media_resolver(
+        self,
+        provider_id: str,
+        *,
+        resolve: Callable[..., Any],
+        can_handle: Callable[[str], Any] | None = None,
+        priority: int = 50,
+        is_active: Callable[[], Any] | None = None,
+        timeout_seconds: float = 20.0,
+    ) -> str:
+        return self.media_resolvers.register(
+            provider_id,
+            resolve=resolve,
+            can_handle=can_handle,
+            priority=priority,
+            is_active=is_active,
+            timeout_seconds=timeout_seconds,
+        )
+
+    def unregister_media_resolver(self, token_or_id: str) -> bool:
+        return self.media_resolvers.unregister(token_or_id)
+
+    async def resolve_external_media(self, url: str, *, context: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        return await self.media_resolvers.resolve_media(url, context=context)
+
     def close(self) -> None:
         self._closed = True
         self.context_providers.close()
@@ -1930,6 +2078,7 @@ class CompanionExtensionBus:
         self.gateway_extensions.close()
         self.ui_cards.close()
         self.mobile_game_providers.close()
+        self.media_resolvers.close()
         if self.host_context is not None and getattr(self.host_context, EXTENSION_BUS_ATTRIBUTE, None) is self:
             try:
                 delattr(self.host_context, EXTENSION_BUS_ATTRIBUTE)
