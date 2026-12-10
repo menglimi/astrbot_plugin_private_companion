@@ -157,11 +157,16 @@ class GroupReplyAdmission:
         wakeup = group_wakeup_settings(settings)
         if mentioned:
             return "mention"
-        if self._quoted_reply(context, reply_ids, instruction, at):
-            return "quoted_reply"
-        if quoted_bot:
-            return "native_quote"
-        if native_wakeup:
+        quoted_own = self._quoted_reply(context, reply_ids, instruction, at)
+        # When the speaker explicitly @-mentions another member without @-mentioning
+        # the bot, quoting an earlier bot message (e.g. discussing an image the bot
+        # sent) must not force-wake and hijack the group queue.
+        if not mentions_others:
+            if quoted_own:
+                return "quoted_reply"
+            if quoted_bot:
+                return "native_quote"
+        if native_wakeup and not (mentions_others and not mentions_all and (quoted_own or quoted_bot)):
             return "mention_all" if mentions_all else "native_wakeup"
         compact = clean_group_text(text)
         direct = list(wakeup["group_wakeup_direct_words"])
