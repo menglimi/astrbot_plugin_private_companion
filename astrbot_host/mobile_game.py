@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 from urllib.parse import quote
+
+_MOBILE_GATEWAY_GAME_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "companion_mobile_gateway_game_ctx", default=False
+)
+
+
+def is_mobile_gateway_game_context() -> bool:
+    return bool(_MOBILE_GATEWAY_GAME_CTX.get())
 
 from companion_v2.execution.models import TaskError, encode
 from .mobile_together import MobileTogetherBridge, REQUEST_ID
@@ -69,8 +78,12 @@ class MobileGameBridge(MobileTogetherBridge):
         arguments = {} if kind == "turtle_soup" else {"difficulty": "normal"}
         if kind == "xiangqi":
             arguments["human_side"] = "red"
-        response = await self._invoke_native(session_token, user_id, session, application, context,
-            registry, declaration, request_id, arguments)
+        ctx_token = _MOBILE_GATEWAY_GAME_CTX.set(bool(via_mobile_gateway))
+        try:
+            response = await self._invoke_native(session_token, user_id, session, application, context,
+                registry, declaration, request_id, arguments)
+        finally:
+            _MOBILE_GATEWAY_GAME_CTX.reset(ctx_token)
         if response.get("state") != "succeeded":
             return response
         game = response.get("result", {}).get("game")

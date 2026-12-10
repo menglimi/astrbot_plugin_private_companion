@@ -234,6 +234,7 @@ class TogetherRoomsMethods:
             if isinstance(close_task, asyncio.Task) and (not close_task.done()):
                 close_task.cancel()
             return room
+        await self._evict_detached_room_if_at_quota(ticket.user_id)
         self._enforce_room_quota(ticket.user_id)
         room = RoomSession(room_id=uuid.uuid4().hex, ticket_token=ticket.token, mode=room_mode, user_id=ticket.user_id, websocket=websocket, native_v2=ticket.native_v2)
         room.call_tts_language = self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
@@ -255,6 +256,27 @@ class TogetherRoomsMethods:
                 if not getattr(room, 'integration_closed', False):
                     seen[room.room_id] = room
         return list(seen.values())
+
+    async def _evict_detached_room_if_at_quota(self, user_id: str) -> None:
+        """Close oldest detached (disconnected) room for user when hitting quota so switching Call->Watch/Read/Work never blocks for 180s."""
+        max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
+        if max_per_user <= 0:
+            return
+        detached_map = getattr(self, 'detached_rooms', None) or {}
+        while True:
+            active = self._active_unique_rooms()
+            user_rooms = [item for item in active if item.user_id == user_id]
+            if len(user_rooms) < max_per_user:
+                return
+            detached_candidates = [
+                item for item in user_rooms
+                if item.resume_token and item.resume_token in detached_map
+            ]
+            if not detached_candidates:
+                return
+            victim = min(detached_candidates, key=lambda r: float(getattr(r, 'created_at', 0.0) or 0.0))
+            logger.info('[TogetherCompanion] 释放已挂起旧房间以腾出新房间配额: room=%s mode=%s user=%s', victim.room_id[:10], victim.mode, user_id or '未指定')
+            await self.close_room(victim)
 
     def _enforce_room_quota(self, user_id: str) -> None:
         max_total = int(getattr(self, 'max_total_rooms', self.DEFAULT_MAX_TOTAL_ROOMS))
