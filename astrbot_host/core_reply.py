@@ -1078,19 +1078,23 @@ def _private_interrupt_mode(state: Mapping) -> str:
     return "text_only"
 
 
-def private_reply_interrupted(state, *, has_media: bool = False):
+def private_reply_interrupt_pending(state, *, has_media: bool = False) -> bool:
     mode = _private_interrupt_mode(state)
     if mode == "off":
         return False
     if mode == "text_only" and has_media:
         return False
     signal = state.get("_private_input_signal")
-    if signal is None or not signal.is_set():
+    return signal is not None and signal.is_set()
+
+
+def private_reply_interrupted(state, *, has_media: bool = False):
+    if not private_reply_interrupt_pending(state, has_media=has_media):
         return False
     if not state.get("reply_interrupted"):
         state["reply_interrupted"] = True
         logger.info("[CompanionV2] 新私聊消息中断未发送的回复分段 event_ref=%s confirmed=%s mode=%s",
-                    state["prepared"].get("event_ref"), state["send_returns"], mode)
+                    state["prepared"].get("event_ref"), state["send_returns"], _private_interrupt_mode(state))
         _keep_confirmed_reply_history(state)
     return True
 
