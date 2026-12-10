@@ -127,11 +127,6 @@ def clear_core_reply_tool_caches() -> None:
     except Exception:
         pass
     try:
-        from .game_access import clear_game_access_cache
-        clear_game_access_cache()
-    except Exception:
-        pass
-    try:
         from companion_v2.conversation.content.provisioning import clear_content_access_cache
         clear_content_access_cache()
     except Exception:
@@ -178,6 +173,7 @@ LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
     "tavily_",
     "bsk_search",
     "bsk_fetch",
+    "game_companion_",
 )
 
 
@@ -1728,8 +1724,6 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     if provision_extension_access and private_chat and (profile == "full" or "extensions" in custom_groups):
         from .content_access import ensure_content_access
         ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
-        from .game_access import ensure_game_access
-        ensure_game_access(application.runtime, session.context, observed_at=application.tasks.now())
     media_enabled = (
         not private_chat or profile == "full" or "media" in custom_groups
     )
@@ -1861,8 +1855,6 @@ async def inject_core_reply_tools_async(event, req, *, application):
         if ext_enabled:
             from .content_access import ensure_content_access
             ensure_content_access(application.runtime, session.context, observed_at=now)
-            from .game_access import ensure_game_access
-            ensure_game_access(application.runtime, session.context, observed_at=now)
         from .image_access import ensure_image_access, is_chat_image_effectively_enabled
         chat_image_on = media_enabled and is_chat_image_effectively_enabled(
             application.runtime,

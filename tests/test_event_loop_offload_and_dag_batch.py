@@ -656,7 +656,6 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await maintain_tasks[0][1], "warmed")
 
     async def test_native_extensions_offload_to_worker_thread_without_blocking_loop(self):
-        from astrbot_host.native_extensions.game.native_context import room_background as game_room_background
         from astrbot_host.native_extensions.reality.host_context import RealityHostContext
         from astrbot_host.native_extensions.together.native_context import (
             room_background as together_room_background,
@@ -675,15 +674,6 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
             return inner
 
         resolved = SimpleNamespace(application=object(), context=ctx, persona_prompt="p")
-        game_rt = SimpleNamespace(private_qq_game_context_enabled=True, controller=SimpleNamespace(now=lambda: NOW))
-        with mock.patch("astrbot_host.native_extensions.game.native_context.build_core_reply_prompt",
-                        side_effect=slow_prompt("game", "game-bg")):
-            out, ticks = await self._measure_concurrent_ticks(
-                game_room_background(game_rt, "room-1", "user-1", "hi", resolved=resolved)
-            )
-        self.assertEqual(out, "game-bg")
-        self.assertGreaterEqual(ticks, 3)
-        self.assertNotEqual(seen_threads["game"], loop_thread)
 
         def slow_analysis(*_args, **_kwargs):
             seen_threads["together_work"] = threading.get_ident()

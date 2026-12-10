@@ -9,9 +9,10 @@
 目前本文覆盖的稳定第三方接口包括：
 
 - 外部记忆 Provider：位于 `extension_api`，版本标识 `memory_provider_api_version == "companion.external-memory.v1"`；
-- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`。
+- 只读角色上下文与主动投递状态：位于 `extension_api`，版本标识 `readonly_context_api_version == "companion.readonly-context.v1"`；
+- 外部游戏扩展（如 `astrbot_plugin_game_companion`）：复用 CEP v1 `register_mobile_game_provider()` 注册表（未显式注册时按鸭子类型扫描已激活插件的 `star_cls` / `service` / `api` / `extension_api`）。
 
-应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Game、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口。
+应先检查对应版本标识，再调用对应方法；未在本文或专门接口文档中列出的内部模块、注册表、HTTP 路由和数据库结构均不构成兼容承诺。随包内置的 Content、Image、Screen、Reality、Together、Live 是陪伴插件自身的模块管理单元，不是第三方注册扩展的通用入口；共同游玩（Game）已拆分为独立外部插件 `astrbot_plugin_game_companion`。
 
 ## 获取并注册记忆 Provider
 
@@ -95,6 +96,19 @@ async def terminate(self):
   - 跨用户探针统一返回 `not_found`；不返回消息正文或原始记录 JSON。
 
 角色活动与操作权威始终保留在宿主内，第三方扩展不应绕过宿主直接向 `role_life` 写入未经宿主发起的 `RoleActivity` 记录。
+
+## 外部游戏扩展（CEP v1 `mobile_game_providers`）
+
+共同游玩不再随陪伴插件本体内置。用户需单独安装并启用外部游戏插件（如 `astrbot_plugin_game_companion`）；宿主与移动网关统一复用 `astrbot_host.mobile_game.discover_external_game_provider()`：优先读取 CEP v1 `extension_bus.mobile_game_providers`，未显式注册时回退扫描已激活插件的 `star_cls`、`service`、`api`、`extension_api`（需同时提供 `mobile_status`、`mobile_create_room`，以及 `room_server` 或 `local_base_url()`），不导入其模块代码。
+
+- **外部目录探测**：实现同步、零副作用的 `extension_api.companion_v2_status()`（`schema == "companion.provider-status.v1"`、`plugin_id`、`enabled: bool`、`runtime_ready: bool | None`），用于陪伴小屋展示安装与运行状态，不得触发启动 HTTP 房间服务或返回敏感信息。
+- **移动端委派**：
+  - `mobile_status([user_id], *, via_mobile_gateway=False) -> dict`：返回有界游戏目录（可选附带 `title` / `category` / `tags` / `icon` / `min_players` / `max_players` / `supports_lite_ui` 元数据）。
+  - `async mobile_create_room(user_id, game_type, *, via_mobile_gateway=False, request_id=None) -> dict`：创建或复用该配对用户的 `/room/...` 房间并返回 `url`、`room_id`、`game_type`（网关会自动剥离旧客户端残留的 `native_v2:` 前缀并派发 CEP v1 `activity.interaction` 事件）。
+  - `async mobile_rematch_room(user_id, room_id, *, force=False, via_mobile_gateway=False) -> dict`（可选）：仅在 `user_id` 所属房间作用域内重开对局，越权或不存在时抛出 `LookupError`。
+  - `room_server.local_base_url` / `local_base_url() -> str`：房间服务运行中时提供本机回环监听地址（`127.0.0.1` / `localhost` / `::1`），供移动网关 `ext_game` 通道反代 `/room/`、`/api/room/`、`/assets/`。
+- **群聊精简工具模式**：`astrbot_host/core_reply_tools.py` 保留 `game_companion_` 前缀的宿主工具，使群聊处于 `lean` 模式时仍可调用外部游戏伴侣的建房、联机与复盘检索工具。
+- **单向角色只读接入**：外部游戏插件应通过 `companion.readonly-context.v1` 的 `get_role_context_snapshot()` 获取有界生活状态与 `role_profile.name`，不要注册 `register_memory_provider` 以免与外部记忆插件竞争唯一槽位。
 
 ## 版本兼容与发布
 

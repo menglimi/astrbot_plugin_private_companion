@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock
 from PIL import Image
 
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
-from astrbot_host.native_extensions.game.activity_methods import GameActivityMethods
 from astrbot_host.native_extensions.reality import reality_touch_camera
 from astrbot_host.native_extensions.reality.reality_touch_camera import RealityTouchCameraMixin
 from astrbot_host.native_extensions.together.model_methods import TogetherModelMethods
@@ -202,17 +201,6 @@ class SevenVisionSilosTests(unittest.IsolatedAsyncioTestCase):
         t = TogetherHarness()
         room = NS(user_id="u1", session_id="s1", native_v2=NS(model_provider_id="deleted-room-model"))
         self.assertIs(t._room_vision_provider(room), live_vision)
-
-        class GameHarness(GameActivityMethods):
-            def __init__(self):
-                self.context = ctx
-                self.draw_guess_vision_provider_id = "deleted-draw-vision"
-
-            def _game_image_capable(self, _p):
-                return True
-
-        g = GameHarness()
-        self.assertIs(g._resolve_vision_provider(user_id="", session_id=""), live_vision)
         forbidden.assert_not_called()
 
     def test_silo7_qzone_media_prefers_host_live_catalog_and_keeps_standalone_fallback(self):
@@ -269,16 +257,7 @@ class SevenVisionSilosTests(unittest.IsolatedAsyncioTestCase):
             reality_model_route=lambda _uid, _kind: multi_route,
         )
 
-        # 1. Game extension skips deleted primary + text-only fb1 and picks fb2-vision.
-        class GameHarness(GameActivityMethods):
-            def __init__(self):
-                self.context = ctx
-                self.controller = NS(integration=integration)
-                self.draw_guess_vision_provider_id = ""
-
-        self.assertIs(GameHarness()._task_vision_provider_for_user("u1"), vision_fb2)
-
-        # 2. Together extension skips deleted primary + text-only fb1 and picks fb2-vision.
+        # 1. Together extension skips deleted primary + text-only fb1 and picks fb2-vision.
         class TogetherHarness(TogetherRoomsMethods, TogetherModelMethods):
             def __init__(self):
                 self.context = ctx

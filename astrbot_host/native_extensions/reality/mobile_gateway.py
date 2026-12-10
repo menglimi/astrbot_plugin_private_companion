@@ -76,15 +76,6 @@ MOBILE_PROXY_ALLOWED_PREFIXES: dict[str, tuple[str, ...]] = {
     'ext_game': ('/assets/', '/api/room/', '/room/'),
 }
 _MOBILE_EXT_REQUEST_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z')
-_NATIVE_V2_GAME_CATALOG: tuple[tuple[str, dict[str, Any]], ...] = (
-    ('tictactoe', {'label': '井字棋', 'description': '经典三连棋对弈', 'category': 'board', 'tags': ['棋类', '双人'], 'icon': 'grid-3x3', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('gomoku', {'label': '五子棋', 'description': '五子连珠黑白对弈', 'category': 'board', 'tags': ['棋类', '双人'], 'icon': 'circle-dot', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('xiangqi', {'label': '中国象棋', 'description': '楚河汉界传统象棋', 'category': 'board', 'tags': ['棋类', '双人'], 'icon': 'crown', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('pig_dice', {'label': '掷骰竞分', 'description': '见好就收的掷骰竞分', 'category': 'casual', 'tags': ['骰子', '休闲'], 'icon': 'dices', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('blackjack', {'label': '二十一点', 'description': '经典 21 点纸牌博弈', 'category': 'card', 'tags': ['牌类', '策略'], 'icon': 'spade', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('turtle_soup', {'label': '海龟汤', 'description': '情景推理问答', 'category': 'deduction', 'tags': ['推理', '文字'], 'icon': 'sparkles', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-    ('draw_guess', {'label': '你画我猜', 'description': '灵魂画手趣味猜词', 'category': 'party', 'tags': ['互动', '画画'], 'icon': 'palette', 'min_players': 2, 'max_players': 2, 'supports_lite_ui': True}),
-)
 _CORE_STATUS_RESERVED_KEYS = frozenset({
     'api_version', 'paired', 'user_id', 'connections', 'reality', 'location',
     'device', 'activity', 'telemetry', 'screen', 'together', 'games',
@@ -371,38 +362,10 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         }
 
     def _discover_external_game_provider(self) -> tuple[str, Any] | None:
-        """Discover an optional external mobile game provider via registry or duck typing."""
-        bus = self._mobile_extension_bus()
-        if bus is not None:
-            registered = bus.mobile_game_providers.active_providers()
-            if registered:
-                return registered[0]
-        context = getattr(self, 'context', None)
-        get_stars = getattr(context, 'get_all_stars', None) if context is not None else None
-        if not callable(get_stars):
-            return None
-        try:
-            builtin_game = self.native_extension('game') if callable(getattr(self, 'native_extension', None)) else None
-        except Exception:
-            builtin_game = None
-        try:
-            stars = get_stars() or ()
-        except Exception:
-            return None
-        for star in stars:
-            if getattr(star, 'activated', False) is not True:
-                continue
-            plugin = getattr(star, 'star_cls', None)
-            for candidate in (plugin, getattr(plugin, 'service', None), getattr(plugin, 'api', None)):
-                if candidate is None or candidate is builtin_game:
-                    continue
-                if (
-                    callable(getattr(candidate, 'mobile_status', None))
-                    and callable(getattr(candidate, 'mobile_create_room', None))
-                    and getattr(candidate, 'room_server', None) is not None
-                ):
-                    return ('external_plugin', candidate)
-        return None
+        """Discover the active external mobile game provider via CEP v1 registry or duck typing."""
+        from ...mobile_game import discover_external_game_provider
+        ctx = getattr(self, 'context', None) or getattr(getattr(self, 'controller', None), 'context', None)
+        return discover_external_game_provider(ctx, extension_bus=self._mobile_extension_bus())
 
     @staticmethod
     def _normalize_external_game_entry(raw: Any, *, default_engine: str = 'external_plugin') -> dict[str, Any] | None:
@@ -1935,117 +1898,105 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
     async def _mobile_game_status(self, *, session_token: str='', user_id: str='') -> dict[str, Any]:
         if not session_token:
-            return {'available': False, 'ready': False, 'providers': [], 'blockers': ['请先配对手机并绑定 V2 私聊目标'], 'games': []}
-        builtin_available = False
-        builtin_enabled = False
-        builtin_running = False
-        builtin_ready = False
-        builtin_matched = False
-        builtin_error = ''
-        games: list[dict[str, Any]] = []
-        providers: list[str] = []
-        try:
-            result = self.v2_host_api().companion_v2_mobile_game_status(session_token)
-            if inspect.isawaitable(result):
-                result = await result
-        except Exception as exc:
-            logger.debug('[RealityCompanion] 读取 V2 手机游戏状态失败: %s', _clean(exc, 160))
-            result = None
-            builtin_error = '暂时无法确认此手机用户的游戏授权'
-        if type(result) is dict and result.get('matched') is True:
-            builtin_matched = True
-            builtin_available = bool(result.get('available'))
-            builtin_enabled = bool(result.get('enabled'))
-            builtin_running = bool(result.get('running'))
-            authorized = result.get('games') if type(result.get('games')) is list else []
-            for kind, meta in _NATIVE_V2_GAME_CATALOG:
-                if kind in authorized:
-                    games.append({
-                        'game_type': 'native_v2:' + kind,
-                        'label': meta['label'],
-                        'title': meta['label'],
-                        'description': meta['description'],
-                        'enabled': True,
-                        'mode': 'native_v2',
-                        'engine': 'native_v2',
-                        'source': 'builtin',
-                        'category': meta['category'],
-                        'tags': list(meta['tags']),
-                        'icon': meta['icon'],
-                        'min_players': meta['min_players'],
-                        'max_players': meta['max_players'],
-                        'supports_lite_ui': meta['supports_lite_ui'],
-                    })
-            builtin_ready = bool(result.get('ready') and games)
-            if builtin_available:
-                providers.append('native_v2')
-        elif not builtin_error:
-            builtin_error = '请先在 V2 配置中绑定此手机用户的私聊目标'
-
-        ext_available = False
-        ext_running = False
-        ext_ready = False
+            return {
+                'available': False,
+                'enabled': False,
+                'running': False,
+                'ready': False,
+                'providers': [],
+                'blockers': ['请先配对手机并绑定 V2 私聊目标'],
+                'games': [],
+            }
+        resolved_uid = _clean(user_id, 120) or self._mobile_session_user_for_v2(session_token)
+        if not resolved_uid:
+            return {
+                'available': False,
+                'enabled': False,
+                'running': False,
+                'ready': False,
+                'providers': [],
+                'blockers': ['请先在 V2 配置中绑定此手机用户的私聊目标'],
+                'games': [],
+            }
         discovered = self._discover_external_game_provider()
-        if discovered is not None:
-            ext_provider_id, ext_provider = discovered
-            resolved_uid = _clean(user_id, 120) or self._mobile_session_user_for_v2(session_token)
+        if discovered is None:
+            return {
+                'available': False,
+                'enabled': False,
+                'running': False,
+                'ready': False,
+                'providers': [],
+                'blockers': ['请先安装并启用外部游戏扩展插件'],
+                'games': [],
+            }
+        ext_provider_id, ext_provider = discovered
+        try:
+            status_fn = ext_provider.mobile_status
             try:
-                status_fn = ext_provider.mobile_status
-                try:
-                    sig = inspect.signature(status_fn)
-                    takes_arg = any(
-                        p.kind in (
-                            inspect.Parameter.POSITIONAL_ONLY,
-                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                            inspect.Parameter.VAR_POSITIONAL,
-                        )
-                        and p.name != 'via_mobile_gateway'
-                        for p in sig.parameters.values()
+                sig = inspect.signature(status_fn)
+                takes_arg = any(
+                    p.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
                     )
-                except (TypeError, ValueError):
-                    takes_arg = True
-                ext_status = await asyncio.wait_for(
-                    self._mobile_call_gateway_aware(status_fn, resolved_uid)
-                    if takes_arg
-                    else self._mobile_call_gateway_aware(status_fn),
-                    timeout=MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS,
+                    and p.name != 'via_mobile_gateway'
+                    for p in sig.parameters.values()
                 )
-            except Exception as exc:
-                logger.debug('[RealityCompanion] 读取外部游戏提供者状态失败: %s', _clean(exc, 160))
-                ext_status = None
-            if isinstance(ext_status, dict) and ext_status.get('ready'):
-                raw_ext_games = ext_status.get('games') if isinstance(ext_status.get('games'), list) else []
-                default_engine = _clean(ext_status.get('engine'), 48) or 'external_plugin'
-                ext_games: list[dict[str, Any]] = []
-                for item in raw_ext_games:
-                    normalized_item = self._normalize_external_game_entry(item, default_engine=default_engine)
-                    if normalized_item is not None:
-                        ext_games.append(normalized_item)
-                if ext_games:
-                    ext_available = True
-                    ext_running = bool(ext_status.get('running', True))
-                    ext_ready = True
-                    games.extend(ext_games)
-                    provider_tag = _clean(ext_status.get('provider_id') or ext_provider_id, 64) or 'external_plugin'
-                    if provider_tag not in providers:
-                        providers.append(provider_tag)
-
-        available = bool(builtin_available or ext_available)
-        ready = bool(builtin_ready or ext_ready)
-        if ready:
-            blockers: list[str] = []
-        elif not builtin_matched and not ext_ready and builtin_error:
-            blockers = [builtin_error]
-        else:
-            blockers = ['游戏房间未启用或此私聊目标尚未授权可用游戏']
+            except (TypeError, ValueError):
+                takes_arg = True
+            ext_status = await asyncio.wait_for(
+                self._mobile_call_gateway_aware(status_fn, resolved_uid)
+                if takes_arg
+                else self._mobile_call_gateway_aware(status_fn),
+                timeout=MOBILE_STATUS_DISCOVERY_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.debug('[RealityCompanion] 读取外部游戏提供者状态失败: %s', _clean(exc, 160))
+            return {
+                'available': False,
+                'enabled': False,
+                'running': False,
+                'ready': False,
+                'providers': [],
+                'blockers': ['暂时无法读取外部游戏插件状态'],
+                'games': [],
+            }
+        if not isinstance(ext_status, dict):
+            return {
+                'available': False,
+                'enabled': False,
+                'running': False,
+                'ready': False,
+                'providers': [],
+                'blockers': ['外部游戏插件返回了无效状态'],
+                'games': [],
+            }
+        raw_ext_games = ext_status.get('games') if isinstance(ext_status.get('games'), list) else []
+        default_engine = _clean(ext_status.get('engine'), 48) or 'external_plugin'
+        games: list[dict[str, Any]] = []
+        for item in raw_ext_games:
+            normalized_item = self._normalize_external_game_entry(item, default_engine=default_engine)
+            if normalized_item is not None:
+                games.append(normalized_item)
+        enabled = bool(ext_status.get('enabled', True))
+        available = bool(ext_status.get('available', True))
+        running = bool(ext_status.get('running', True))
+        ready = bool(ext_status.get('ready') and games)
+        provider_tag = _clean(ext_status.get('provider_id') or ext_provider_id, 64) or 'external_plugin'
+        raw_blockers = ext_status.get('blockers') if isinstance(ext_status.get('blockers'), list) else []
+        blockers = [] if ready else (
+            [_clean(item, 120) for item in raw_blockers[:4] if _clean(item, 120)]
+            or ['外部游戏插件未启用或暂无可用游戏']
+        )
         return {
-            'available': available,
-            'enabled': bool(builtin_enabled or ext_available),
-            'running': bool(builtin_running or ext_running),
+            'available': available if ready else False,
+            'enabled': enabled,
+            'running': running if ready else False,
             'ready': ready,
-            'providers': providers,
+            'providers': [provider_tag] if ready else [],
             'blockers': blockers,
-            'games': games,
+            'games': games if ready else [],
         }
 
     async def _mobile_status_response(self, auth: dict[str, Any], *, session_token: str='',
@@ -2652,150 +2603,61 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'game_not_active': '当前对局已结束，请重新开局',
             'game_not_found': '找不到对应的游戏房间',
             'game_not_found_in_scope': '找不到当前会话对应的游戏房间',
-            'mobile_game_unavailable': 'V2 游戏房间服务未启用',
-            'mobile_game_not_authorized': '当前私聊尚未授权此游戏',
+            'external_game_plugin_missing': '请先安装并启用外部游戏扩展插件',
+            'mobile_request_id_conflict': '对局请求参数与上次不一致，请重新选择游戏后开局',
+            'mobile_game_unavailable': '外部游戏房间服务未启用',
+            'mobile_game_not_authorized': '外部游戏插件暂未开放此游戏',
             'mobile_together_request_conflict': '对局请求参数与上次不一致，请重新选择游戏后开局',
             'mobile_game_timeout': '游戏房间准备超时，请稍后重试',
             'mobile_together_result_unknown': '对局准备超时，状态暂未同步，请稍后重试',
         }.get(code, fallback)
 
     def _mobile_game_unavailable_error(self) -> tuple[dict[str, Any], int]:
-        registry = getattr(getattr(self, 'controller', None), 'native_extensions', None)
-        issues = tuple(getattr(registry, 'issues', ()) or ()) if registry is not None else ()
-        blocked_ids = getattr(registry, '_blocked_extension_ids', ()) if registry is not None else ()
-        game_issue = next(
-            (
-                str(code or '')
-                for pkg_id, code in issues
-                if isinstance(pkg_id, str) and (pkg_id == 'game' or pkg_id.endswith('.game'))
-            ),
-            '',
+        body, status_code = self._mobile_json_error(
+            '请先安装并启用外部游戏扩展插件',
+            503,
         )
-        if 'game' in blocked_ids or game_issue in {'capability_descriptor_conflict', 'capability_identity_conflict'}:
-            body, status_code = self._mobile_json_error(
-                'V2 游戏模块因版本校验冲突被阻断，请升级或重载电脑端陪伴插件后重试',
-                503,
-            )
-            body['code'] = game_issue or 'capability_descriptor_conflict'
-            return body, status_code
-        status_fn = getattr(registry, 'status', None) if registry is not None else None
-        runtime_state = str((status_fn('game') or {}).get('state') or '') if callable(status_fn) else ''
-        if runtime_state == 'starting':
-            body, status_code = self._mobile_json_error('V2 游戏模块正在启动中，请稍候几秒再试', 503)
-            body['code'] = 'game_starting'
-            return body, status_code
-        if runtime_state == 'failed':
-            body, status_code = self._mobile_json_error('V2 游戏模块启动失败，请检查电脑端陪伴插件日志后重试', 503)
-            body['code'] = 'game_start_failed'
-            return body, status_code
-        body, status_code = self._mobile_json_error('V2 游戏模块未启用，请在电脑端陪伴小屋启用游戏模块', 503)
-        body['code'] = 'mobile_game_unavailable'
+        body['code'] = 'external_game_plugin_missing'
         return body, status_code
 
     async def mobile_create_game_room(self) -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
-        game = self.native_extension('game')
         discovered = self._discover_external_game_provider()
-        if game is None and discovered is None:
+        if discovered is None:
             return self._mobile_game_unavailable_error()
         payload = await self._mobile_request_payload()
-        raw_game_type = _clean(payload.get('game_type'), 80)
+        raw_game_type = _clean(payload.get('game_type'), 80).removeprefix('native_v2:')
+        if not raw_game_type:
+            body, status_code = self._mobile_json_error('游戏类型不可用', 409)
+            body['code'] = 'mobile_game_invalid'
+            return body, status_code
         request_id = payload.get('request_id')
         user_id = _clean(auth.get('user_id'), 120)
-
-        if raw_game_type and not raw_game_type.startswith('native_v2:') and discovered is not None:
-            _ext_provider_id, ext_provider = discovered
-            if request_id is not None and (
-                type(request_id) is not str or not _MOBILE_EXT_REQUEST_ID_RE.fullmatch(request_id)
-            ):
-                body, status_code = self._mobile_json_error('创建游戏需要保持不变的 request_id', 409)
-                body['code'] = 'mobile_request_id_required'
-                return body, status_code
-            try:
-                creator = ext_provider.mobile_create_room
-                kwargs: dict[str, Any] = {}
-                try:
-                    sig = inspect.signature(creator)
-                    params = sig.parameters
-                    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-                    if has_var_kw or 'via_mobile_gateway' in params:
-                        kwargs['via_mobile_gateway'] = True
-                    if (has_var_kw or 'request_id' in params) and request_id is not None:
-                        kwargs['request_id'] = request_id
-                except (TypeError, ValueError):
-                    kwargs['via_mobile_gateway'] = True
-                ext_raw = creator(user_id, raw_game_type, **kwargs)
-                if inspect.isawaitable(ext_raw):
-                    ext_raw = await asyncio.wait_for(ext_raw, timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
-                body, status_code = self._mobile_json_error(
-                    self._mobile_game_error_message('mobile_game_timeout', '游戏房间创建超时，请保留原 request_id 稍后重试'),
-                    504,
-                )
-                body['code'] = 'mobile_game_timeout'
-                body['uncertain'] = True
-                return body, status_code
-            except Exception as exc:
-                code = _clean(getattr(exc, 'code', ''), 100)
-                body, status_code = self._mobile_json_error(
-                    self._mobile_game_error_message(code, _clean(exc, 180) or '外部游戏房间创建失败'),
-                    409 if code else 503,
-                )
-                if code:
-                    body['code'] = code
-                return body, status_code
-            ext_result = ext_raw.get('result') if isinstance(ext_raw, dict) and isinstance(ext_raw.get('result'), dict) else ext_raw
-            raw_url = str((ext_result or {}).get('url') or (ext_result or {}).get('room_url') or '') if isinstance(ext_result, dict) else ''
-            if not isinstance(ext_result, dict) or not raw_url:
-                return self._mobile_json_error('外部游戏提供者没有返回可用房间链接', 503)
-            rewritten_url = self._mobile_room_url_via_gateway(raw_url)
-            data = {
-                **ext_result,
-                'room_id': str(ext_result.get('room_id') or ext_result.get('game_id') or ''),
-                'url': rewritten_url,
-                'room_url': rewritten_url,
-                'game_type': str(ext_result.get('game_type') or raw_game_type),
-                'engine': str(ext_result.get('engine') or 'external_plugin'),
-                'reused_room': bool(ext_result.get('reused_room', False)),
-                'switched_game': bool(ext_result.get('switched_game', False)),
-                'uncertain': bool(ext_result.get('uncertain', False)),
-            }
-            bus = self._mobile_extension_bus()
-            if bus is not None:
-                bus.emit_event_nowait('activity.interaction', {
-                    'schema': 'cep.activity.v1',
-                    'extension': 'game',
-                    'source': 'game',
-                    'kind': 'game_room_created',
-                    'user_id': user_id,
-                    'game_type': data['game_type'],
-                    'engine': data['engine'],
-                    'room_id': data['room_id'],
-                    'co_present': True,
-                    'active': True,
-                })
-            return ({'ok': True, 'data': data}, 200)
-
-        if game is None:
-            return self._mobile_game_unavailable_error()
+        _ext_provider_id, ext_provider = discovered
+        if request_id is not None and (
+            type(request_id) is not str or not _MOBILE_EXT_REQUEST_ID_RE.fullmatch(request_id)
+        ):
+            body, status_code = self._mobile_json_error('创建游戏需要保持不变的 request_id', 409)
+            body['code'] = 'mobile_request_id_required'
+            return body, status_code
         try:
-            response = await asyncio.wait_for(
-                self.v2_host_api().companion_v2_mobile_game_create(
-                    self._mobile_token_from_request(), request_id, _clean(raw_game_type, 40),
-                    via_mobile_gateway=True),
-                timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS,
-            )
-            if response.get('state') != 'succeeded':
-                code = _clean(response.get('code'), 100)
-                fallback = '对局状态暂未同步，请稍后重试' if response.get('state') == 'unknown' else '游戏房间未能创建，请检查游戏服务与授权状态'
-                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, fallback), 409)
-                if code:
-                    body['code'] = code
-                body['uncertain'] = response.get('state') == 'unknown'
-                return body, status_code
-            result = response['result']
+            creator = ext_provider.mobile_create_room
+            kwargs: dict[str, Any] = {}
+            try:
+                sig = inspect.signature(creator)
+                params = sig.parameters
+                has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if has_var_kw or 'via_mobile_gateway' in params:
+                    kwargs['via_mobile_gateway'] = True
+                if (has_var_kw or 'request_id' in params) and request_id is not None:
+                    kwargs['request_id'] = request_id
+            except (TypeError, ValueError):
+                kwargs['via_mobile_gateway'] = True
+            ext_raw = creator(user_id, raw_game_type, **kwargs)
+            if inspect.isawaitable(ext_raw):
+                ext_raw = await asyncio.wait_for(ext_raw, timeout=MOBILE_GAME_CREATE_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             body, status_code = self._mobile_json_error(
                 self._mobile_game_error_message('mobile_game_timeout', '游戏房间创建超时，请保留原 request_id 稍后重试'),
@@ -2806,36 +2668,42 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             return body, status_code
         except (ValueError, PermissionError) as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
-            body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409)
-            if code:
-                body['code'] = code
-            return body, status_code
-        except (RuntimeError, OSError) as exc:
-            code = _clean(getattr(exc, 'code', ''), 100)
-            body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 503)
+            body, status_code = self._mobile_json_error(
+                self._mobile_game_error_message(code, _clean(exc, 180) or '外部游戏房间创建失败'),
+                409,
+            )
             if code:
                 body['code'] = code
             return body, status_code
         except Exception as exc:
             code = _clean(getattr(exc, 'code', ''), 100)
+            body, status_code = self._mobile_json_error(
+                self._mobile_game_error_message(code, _clean(exc, 180) or '外部游戏房间创建失败'),
+                409 if code else 503,
+            )
             if code:
-                body, status_code = self._mobile_json_error(self._mobile_game_error_message(code, str(exc)), 409)
                 body['code'] = code
-                return body, status_code
-            logger.exception('[RealityCompanion] 手机游戏房间创建失败: %s', _clean(exc, 180))
-            return self._mobile_json_error('手机游戏房间创建失败', 500)
-        if not isinstance(result, dict) or not result.get('url'):
-            return self._mobile_json_error('游戏伴侣没有返回可用房间链接', 503)
-        result = dict(result)
-        rewritten = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
-        result['url'] = rewritten
-        result['room_url'] = rewritten
-        result.setdefault('room_id', str(result.get('game_id') or ''))
-        result.setdefault('game_type', raw_game_type)
-        result.setdefault('engine', 'native_v2')
-        result.setdefault('reused_room', False)
-        result.setdefault('switched_game', False)
-        result.setdefault('uncertain', False)
+            return body, status_code
+        from ...mobile_game import validated_external_room_url
+        ext_result = ext_raw.get('result') if isinstance(ext_raw, dict) and isinstance(ext_raw.get('result'), dict) else ext_raw
+        raw_url = validated_external_room_url(
+            (ext_result or {}).get('url') or (ext_result or {}).get('room_url') if isinstance(ext_result, dict) else '',
+            require_loopback=False,
+        )
+        if not isinstance(ext_result, dict) or not raw_url:
+            return self._mobile_json_error('外部游戏提供者没有返回可用房间链接', 503)
+        rewritten_url = self._mobile_room_url_via_gateway(raw_url)
+        data = {
+            **ext_result,
+            'room_id': str(ext_result.get('room_id') or ext_result.get('game_id') or ''),
+            'url': rewritten_url,
+            'room_url': rewritten_url,
+            'game_type': str(ext_result.get('game_type') or raw_game_type),
+            'engine': str(ext_result.get('engine') or 'external_plugin'),
+            'reused_room': bool(ext_result.get('reused_room', False)),
+            'switched_game': bool(ext_result.get('switched_game', False)),
+            'uncertain': bool(ext_result.get('uncertain', False)),
+        }
         bus = self._mobile_extension_bus()
         if bus is not None:
             bus.emit_event_nowait('activity.interaction', {
@@ -2844,20 +2712,19 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 'source': 'game',
                 'kind': 'game_room_created',
                 'user_id': user_id,
-                'game_type': result.get('game_type', ''),
-                'engine': result.get('engine', 'native_v2'),
-                'room_id': result.get('room_id', ''),
+                'game_type': data['game_type'],
+                'engine': data['engine'],
+                'room_id': data['room_id'],
                 'co_present': True,
                 'active': True,
             })
-        return ({'ok': True, 'data': result}, 200)
+        return ({'ok': True, 'data': data}, 200)
 
     async def mobile_rematch_game_room(self, room_id: str = '') -> tuple[dict[str, Any], int]:
         auth = self._mobile_authorize()
         if not auth:
             return self._mobile_json_error('未授权的移动端请求', 401)
-        game = self.native_extension('game')
-        if game is None:
+        if self._discover_external_game_provider() is None:
             return self._mobile_game_unavailable_error()
         payload = await self._mobile_request_payload()
         state = _mobile_request_state.get()
@@ -2901,7 +2768,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not isinstance(result, dict) or not result.get('url'):
             return self._mobile_json_error('游戏伴侣没有返回新一局链接', 503)
         result = dict(result)
-        result['url'] = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
+        rewritten_rematch = self._mobile_room_url_via_gateway(str(result.get('url') or ''))
+        result['url'] = rewritten_rematch
+        result['room_url'] = rewritten_rematch
         return ({'ok': True, 'data': result}, 200)
 
     async def mobile_prepare_rooms(self) -> tuple[dict[str, Any], int]:
@@ -2947,11 +2816,19 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     def _mobile_room_upstream(self, service: str) -> str:
         if service not in {'together', 'game', 'ext_game'}:
             return ''
+        if service == 'game':
+            self._mobile_room_upstream_cache.pop(service, None)
+            return ''
         if service == 'ext_game':
+            from ...mobile_game import external_game_provider_base_url
             discovered = self._discover_external_game_provider()
-            plugin = discovered[1] if discovered is not None else None
-        else:
-            plugin = self.native_extension(service)
+            base = external_game_provider_base_url(discovered[1]) if discovered is not None else ''
+            if base:
+                self._mobile_room_upstream_cache[service] = base
+            else:
+                self._mobile_room_upstream_cache.pop(service, None)
+            return base
+        plugin = self.native_extension(service)
         base = ''
         if plugin is not None:
             room_server = getattr(plugin, 'room_server', None)
@@ -3131,17 +3008,15 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 await session.close()
 
     async def _mobile_game_room_proxy(self, aio_request: Any) -> Any:
-        """Prefer external game provider for /room/* & /api/room/*, falling back to built-in game."""
-        service = 'ext_game' if self._mobile_room_upstream('ext_game') else 'game'
-        return await self._mobile_room_proxy(aio_request, service)
+        """Forward /room/* & /api/room/* strictly to the CEP v1 external game provider."""
+        return await self._mobile_room_proxy(aio_request, 'ext_game')
 
     async def _mobile_room_assets_proxy(self, aio_request: Any) -> Any:
         referer = str(aio_request.headers.get('Referer') or '')
         if '/native/' in referer:
             return await self._mobile_room_proxy(aio_request, 'game')
         if '/room/' in referer:
-            service = 'ext_game' if self._mobile_room_upstream('ext_game') else 'game'
-            return await self._mobile_room_proxy(aio_request, service)
+            return await self._mobile_room_proxy(aio_request, 'ext_game')
         if '/join/' in referer:
             return await self._mobile_room_proxy(aio_request, 'together')
         first = await self._mobile_room_proxy(aio_request, 'together')
@@ -3151,8 +3026,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ext_resp = await self._mobile_room_proxy(aio_request, 'ext_game')
             if ext_resp.status < 400:
                 return ext_resp
-        second = await self._mobile_room_proxy(aio_request, 'game')
-        return second if second.status < 400 else first
+        return first
 
     async def _mobile_extension_dispatch(self, aio_request: Any) -> Any:
         """Dynamically dispatch registered CEP v1 gateway extension prefixes; 404 otherwise."""

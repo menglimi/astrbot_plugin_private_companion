@@ -412,7 +412,10 @@ class UnifiedCompanionExtensionAPI:
         from .mobile_together import MobileTogetherBridge
         self._mobile_together = MobileTogetherBridge(controller)
         from .mobile_game import MobileGameBridge
-        self._mobile_game = MobileGameBridge(controller)
+        self._mobile_game = MobileGameBridge(
+            controller,
+            extension_bus_getter=lambda: getattr(self, "_extension_bus", None),
+        )
         from .native_extensions.reality.host_context import RealityHostContext
         from .native_extensions.reality.host_delivery import RealityHostDelivery
         self._reality_context = RealityHostContext(controller, self._mobile_together)
@@ -1078,6 +1081,11 @@ class UnifiedCompanionExtensionAPI:
             "snapshot_authorized": snapshot_authorized,
             "camera_authorized": camera_authorized,
         }
+
+    def companion_v2_external_game_available(self) -> bool:
+        if getattr(self.controller, "_terminated", False):
+            return False
+        return self._mobile_game.available()
 
     def companion_v2_mobile_game_status(self, session_token):
         return self._mobile_game.status(session_token)

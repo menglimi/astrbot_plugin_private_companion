@@ -1,7 +1,7 @@
 /* Settings and lifecycle for capability services owned by the V2 plugin. */
 "use strict";
 window.CompanionNativeExtensionPanel = (() => {
-  const names = {reality:"现实触及", together:"一起房间", game:"游戏棋桌", live:"直播与表演"};
+  const names = {reality:"现实触及", together:"一起房间", live:"直播与表演"};
   const descriptions = {
     reality:"连接手机、摄像头和家居设备；在当前会话中按授权使用。",
     together:"配置实时房间、语音、一起看和一起阅读。",
@@ -230,11 +230,6 @@ window.CompanionNativeExtensionPanel = (() => {
       if (!groups.has(id)) groups.set(id, {id, title, fields:[], hint:field.type === "object" ? field.hint : ""});
       groups.get(id).fields.push([key, field]);
     }
-    if (name === "game" && groups.has("native_v2")) {
-      const native = groups.get("native_v2");
-      groups.delete("native_v2");
-      return [native, ...groups.values()];
-    }
     if (name === "live" && groups.has("connection")) {
       const connection = groups.get("connection");
       groups.delete("connection");
@@ -414,7 +409,7 @@ window.CompanionNativeExtensionPanel = (() => {
         : `<header class="native-extension-head"><div><span class="native-extension-kicker">V2 内置能力</span><h3>${escape(names[this.name])}</h3><p>${escape(descriptions[this.name])}</p></div><div data-native-runtime></div></header><div class="native-extension-lifecycle" data-native-lifecycle></div>`;
       const mobileLink = this.name === "reality" && !mobileOnly && this.record.schema.mobile
         ? '<button class="button small native-extension-device-link" type="button" data-go="manage" data-manage="mobile"><i data-lucide="link-2" aria-hidden="true"></i>手机端连接</button>' : "";
-      const management = !mobileOnly && ["reality", "live", "game"].includes(this.name)
+      const management = !mobileOnly && ["reality", "live"].includes(this.name)
         ? '<div data-native-management></div>' : "";
       const searchLabel = mobileOnly ? "查找手机端连接设置项" : `查找${names[this.name]}设置项`;
       const search = mobileOnly
@@ -917,10 +912,6 @@ window.CompanionNativeExtensionPanel = (() => {
             if (record.runtime?.state === "failed") this.notice("模块启动失败，请检查连接设置。", true);
             if (record.runtime?.state !== "starting") {
               try { await window.CompanionProduct.refreshIntegrations?.(); } catch (_) {}
-              if (this.name === "game" && this.current(ticket)) {
-                window.CompanionGameAccess?.refresh?.();
-                if (record.management) this.management?.update?.(this.record);
-              }
             }
             if (this.current(ticket)) this.updateStatus();
           } catch (_) {
@@ -1017,7 +1008,6 @@ window.CompanionNativeExtensionPanel = (() => {
         this.notice(record.runtime?.state === "failed" ? "设置已保存，模块启动失败，请检查连接设置。" : "设置已保存并应用。", record.runtime?.state === "failed");
         this.options.onApplied?.(this.name);
         try { await window.CompanionProduct.refreshIntegrations?.(); } catch (_) {}
-        if (this.name === "game" && this.current(ticket)) window.CompanionGameAccess?.refresh?.();
         if (this.current(ticket)) this.updateStatus();
       } catch (error) { if (this.current(ticket)) this.notice(errorText(error), true); }
       finally { if (this.current(ticket)) this.setBusy(false); }
@@ -1049,7 +1039,6 @@ window.CompanionNativeExtensionPanel = (() => {
           }
         }
         this.updateStatus();
-        if (this.name === "game") window.CompanionGameAccess?.refresh?.();
         this.notice(this.record.runtime?.state === "failed" ? "模块启动失败，请检查连接设置后重试。" : action === "pause" ? "模块已暂停。" : "模块已启用。", this.record.runtime?.state === "failed");
       } catch (error) {
         if (error?.code === "capability_revision_conflict") operations.delete(signature);

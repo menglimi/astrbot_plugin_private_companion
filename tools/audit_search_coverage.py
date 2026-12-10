@@ -925,7 +925,7 @@ def run_audit() -> dict[str, Any]:
 
     # Gate 4 (JSON Duplicate Keys): Reject duplicate keys in _conf_schema.json & all 4 native extension schemas
     errors.extend(verify_json_no_duplicate_keys(CONF_SCHEMA_PATH))
-    for ext_id in ("game", "live", "reality", "together"):
+    for ext_id in ("live", "reality", "together"):
         errors.extend(verify_json_no_duplicate_keys(NATIVE_EXTENSIONS_ROOT / ext_id / "settings-schema.json"))
 
     # 1. Verify _conf_schema.json 100% visible leaf coverage & secret safety
@@ -958,7 +958,7 @@ def run_audit() -> dict[str, Any]:
                 errors.append(f"Non-boolean _conf_schema key must not expose current_value: {item['path']}")
 
     # 2. Verify all 4 native extension schemas 100% visible leaf coverage
-    expected_exts = ("game", "live", "reality", "together")
+    expected_exts = ("live", "reality", "together")
     actual_exts = {ext["id"]: ext for ext in catalog.get("native_extensions", [])}
     for ext_id in expected_exts:
         schema_path = NATIVE_EXTENSIONS_ROOT / ext_id / "settings-schema.json"

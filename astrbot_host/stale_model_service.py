@@ -40,7 +40,6 @@ VALID_SCOPES = frozenset({
     "extensions",
     "together",
     "reality",
-    "game",
 })
 
 _NON_TEXT_PROVIDER_TYPES = frozenset({
@@ -454,7 +453,6 @@ def _scan_global_defaults(controller: Any, live_set: set[str]) -> list[dict[str,
 _EXTENSION_PROVIDER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("together", ("conversation.chat_provider_id", "conversation.vision_provider_id")),
     ("reality", ("vision_provider_id",)),
-    ("game", ("draw_guess.vision_provider_id",)),
 )
 
 
@@ -609,7 +607,6 @@ def _normalize_scopes(scopes: Any) -> set[str]:
             "global_defaults",
             "together",
             "reality",
-            "game",
         }
     if not isinstance(scopes, (list, tuple, set)):
         raise TaskError("stale_replace_invalid_scope", "scopes must be a list of scope identifiers")
@@ -623,7 +620,7 @@ def _normalize_scopes(scopes: Any) -> set[str]:
         if name == "configuration":
             expanded.update({"model_tasks", "replacement_rules", "image_review"})
         elif name == "extensions":
-            expanded.update({"together", "reality", "game"})
+            expanded.update({"together", "reality"})
         else:
             expanded.add(name)
     if not expanded:
@@ -958,9 +955,6 @@ def _replace_extensions(
                         elif ext_name == "reality":
                             if getattr(svc, "plugin_vision_provider_id", None) == from_pid:
                                 setattr(svc, "plugin_vision_provider_id", to_pid)
-                        elif ext_name == "game":
-                            if getattr(svc, "draw_guess_vision_provider_id", None) == from_pid:
-                                setattr(svc, "draw_guess_vision_provider_id", to_pid)
 
     if "together" in active_scopes:
         together_svc = _extension_service(controller, "together")
@@ -1046,7 +1040,7 @@ def replace_stale_provider(
         details.extend(_replace_semantic_catalog(data_root, from_pid=from_pid, to_pid=to_pid))
     if "global_defaults" in active_scopes:
         details.extend(_replace_global_defaults(controller, from_pid=from_pid, to_pid=to_pid))
-    if active_scopes & {"together", "reality", "game"}:
+    if active_scopes & {"together", "reality"}:
         details.extend(
             _replace_extensions(
                 controller,

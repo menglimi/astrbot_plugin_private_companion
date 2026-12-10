@@ -22,10 +22,6 @@ NATIVE_EXTENSIONS_ROOT = PLUGIN_ROOT / "astrbot_host" / "native_extensions"
 SKILLS_ROOT = PLUGIN_ROOT / "skills"
 
 NATIVE_EXTENSION_META: dict[str, dict[str, str]] = {
-    "game": {
-        "name": "游戏棋桌",
-        "description": "管理聊天内游戏、网页房间与棋类引擎。",
-    },
     "live": {
         "name": "直播与表演",
         "description": "连接 VTube Studio、直播间、OBS 和字幕，调整角色的表演。",

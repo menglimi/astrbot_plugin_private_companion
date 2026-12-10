@@ -662,14 +662,14 @@ test("home calendar action opens the calendar furniture with planning expanded",
 
 test("native companion furniture opens its real workbench or settings surface", () => {
   const h = harness();
-  const ids = ["content", "image", "screen", "reality", "together", "game", "live"];
+  const ids = ["content", "image", "screen", "reality", "together", "live"];
   h.manifest.extensions = ids.map(id => ({capability_id:id, label:`${id} label`, reason:`${id} ready`,
     owner:"companion_v2", extension_id:id, assembled:true, desired_state:"active",
     integration_state:"connected", installed_revision:1}));
 
   const destinations = JSON.parse(h.run("JSON.stringify(directory.filter(item=>item.cap).map(({id,detail})=>[id,detail]))"));
   assert.deepEqual(destinations, [["content", "books"], ["image", "cap-image"], ["together", "cap-together"],
-    ["game", "cap-game"], ["screen", "cap-screen"], ["reality", "cap-reality"], ["live", "cap-live"],
+    ["game-companion", "cap-external_game"], ["screen", "cap-screen"], ["reality", "cap-reality"], ["live", "cap-live"],
     ["video-vision", "cap-video_vision"]]);
 
   /* 创作书架和其他家具走同一条路：先给真实的装配状态与作品库入口。未装配时
@@ -696,19 +696,19 @@ test("native companion furniture opens its real workbench or settings surface", 
     } else if (id === "screen") {
       assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
       assert.match(h.dialogContent.innerHTML, /data-perception-tab-target="config-screen"/);
-    } else if (["reality", "together", "game", "live"].includes(id)) {
+    } else if (["reality", "together", "live"].includes(id)) {
       assert.match(h.dialogContent.innerHTML, new RegExp(`data-native-extension-host="${id}"`));
       assert.equal(h.nativeMounts.at(-1), id, `${id} mounts its settings panel`);
     } else assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
   }
-  assert.deepEqual(h.nativeMounts, ["reality", "together", "game", "live"]);
-  assert.deepEqual(h.nativeUnmounts, ["reality", "together", "game"]);
+  assert.deepEqual(h.nativeMounts, ["reality", "together", "live"]);
+  assert.deepEqual(h.nativeUnmounts, ["reality", "together"]);
 });
 
 test("furniture directory filters, search and attention counts use the same records", () => {
   const h = harness();
   const labels = {content: "创作与 QQ 空间", image: "生图与相册", together: "共处与实时活动",
-    game: "共同游玩", screen: "屏幕陪伴", reality: "现实触及", live: "直播与表演"};
+    screen: "屏幕陪伴", reality: "现实触及", live: "直播与表演"};
   h.manifest.extensions = Object.entries(labels).map(([capability_id, label]) => ({capability_id,
     label, owner: "companion_v2", assembled: true, desired_state: "active", integration_state: "connected"}));
   h.manifest.providers = [{capability_id: "image", label: "旧版图像插件", integration_state: "missing"}];
@@ -716,28 +716,26 @@ test("furniture directory filters, search and attention counts use the same reco
   const ids = () => Array.from(h.run("filteredFurniture().map(item=>item.id)"));
   h.run("furnitureFilter='extensions'");
   assert.deepEqual(ids(),
-    ["content", "image", "together", "game", "screen", "reality", "live", "video-vision"]);
+    ["content", "image", "together", "game-companion", "screen", "reality", "live", "video-vision"]);
   h.run("furnitureFilter='base'");
   assert.equal(ids().length, 7);
   h.run("furnitureFilter='all';furnitureQuery='生图与相册'");
   assert.deepEqual(ids(), ["image"]);
   h.run("furnitureQuery='';furnitureFilter='attention';state.modules.image='removed'");
-  /* 外部提供方没有自报 connected 就留在待检查：这份夹具里没有它的状态记录，
-     所以「观影机」和其余没连上的能力走同一个判据，不额外开后门。 */
-  assert.deepEqual(ids(), ["video-vision"], "native service state owns availability despite an old local furniture flag or missing external plugin");
+  /* 外部提供方没有自报 connected 就留在待检查：这份夹具里没有它们的状态记录，
+     所以外部扩展和其余没连上的能力走同一个判据，不额外开后门。 */
+  assert.deepEqual(ids(), ["game-companion", "video-vision"], "native service state owns availability despite an old local furniture flag or missing external plugin");
   Object.assign(extension("together"), {desired_state: "paused", integration_state: "stopped"});
-  Object.assign(extension("game"), {desired_state: "discarded", assembled: false, integration_state: "unassembled"});
   Object.assign(extension("screen"), {integration_state: "degraded"});
   Object.assign(extension("live"), {desired_state: "paused", integration_state: "stopped"});
-  assert.deepEqual(ids(), ["together", "game", "screen", "live", "video-vision"]);
+  assert.deepEqual(ids(), ["together", "game-companion", "screen", "live", "video-vision"]);
   assert.equal(h.run("capabilityStatus('image')[0]"), "已装配");
   assert.equal(h.run("capabilityStatus('together')[0]"), "已暂停");
-  assert.equal(h.run("capabilityStatus('game')[0]"), "未装配");
   const html = h.run("renderDirectory()");
   assert.match(html, /data-furniture-filter="attention"[^>]*>待检查<span>5<\/span>/);
   assert.match(html, /显示 5 \/ 15 件/);
   Object.assign(extension("together"), {desired_state: "active", integration_state: "connected"});
-  assert.deepEqual(ids(), ["game", "screen", "live", "video-vision"]);
+  assert.deepEqual(ids(), ["game-companion", "screen", "live", "video-vision"]);
   assert.match(h.run("renderDirectory()"), /待检查<span>4<\/span>/);
   h.run("furnitureQuery='不存在的家具'");
   assert.match(h.run("renderDirectory()"), /没有符合条件的家具/);

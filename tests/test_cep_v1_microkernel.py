@@ -333,10 +333,10 @@ class Matrix1ZeroExtensionsTests(unittest.IsolatedAsyncioTestCase):
         resp = await gw._mobile_extension_dispatch(fake_req)
         self.assertEqual(resp.status, 404)
 
-        # /status reports native_v2 only and no stray features
+        # /status reports no built-in game providers and no stray features
         status_body = await gw._mobile_status_response({"user_id": "u1"}, session_token=TOKEN)
         data = status_body["data"]
-        self.assertEqual(data["games"]["providers"], ["native_v2"])
+        self.assertEqual(data["games"]["providers"], [])
         self.assertNotIn("features", data)
 
         # /health stays lightweight
@@ -787,18 +787,17 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         # Register external game provider via CEP v1 API
         game_tok = api.register_mobile_game_provider("external_plugin", ext_provider)
 
-        # GET /status merges providers and metadata
+        # GET /status exposes registered external provider metadata (bundled native game removed)
         status_body = await gw._mobile_status_response({"user_id": "u-7"}, session_token=TOKEN)
         games_block = status_body["data"]["games"]
         self.assertTrue(games_block["available"])
         self.assertTrue(games_block["ready"])
-        self.assertEqual(games_block["providers"], ["native_v2", "external_plugin"])
+        self.assertEqual(games_block["providers"], ["external_plugin"])
         by_type = {item["game_type"]: item for item in games_block["games"]}
-        self.assertIn("native_v2:gomoku", by_type)
+        self.assertNotIn("native_v2:gomoku", by_type)
         self.assertIn("werewolf", by_type)
         self.assertNotIn("disabled_game", by_type)
         for key in ("label", "title", "enabled", "engine", "source", "category", "tags", "icon", "description", "min_players", "max_players", "supports_lite_ui"):
-            self.assertIn(key, by_type["native_v2:gomoku"])
             self.assertIn(key, by_type["werewolf"])
 
         # POST /game/room/create for external game preserves ?visitor_token=
@@ -826,7 +825,7 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ext_data["uncertain"])
         self.assertEqual(ext_calls, [("u-7", "werewolf", True, "req-ext-1")])
 
-        # POST /game/room/create for native_v2:gomoku dispatches to built-in
+        # POST /game/room/create strips legacy native_v2: prefix and dispatches to external provider
         nat_state = _MobileRequestState(
             headers={"authorization": f"Bearer {TOKEN}"},
             payload={"game_type": "native_v2:gomoku", "request_id": "req-nat-1"},
@@ -837,13 +836,13 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
         finally:
             _mobile_request_state.reset(t_ctx2)
         self.assertEqual(nat_code, 200)
-        self.assertEqual(nat_body["data"]["engine"], "native_v2")
-        self.assertEqual(nat_body["data"]["room_url"], "https://companion.example.test:6322/native/nat_tok_1")
-        self.assertEqual(builtin_calls, [("req-nat-1", "native_v2:gomoku", True)])
+        self.assertEqual(nat_body["data"]["game_type"], "gomoku")
+        self.assertEqual(nat_body["data"]["engine"], "external_plugin")
+        self.assertEqual(builtin_calls, [])
 
-        # Proxy physical isolation: /room/* & /api/room/* & Referer:/room/ -> ext_game; /native/* -> game
+        # Proxy isolation: /room/* & /api/room/* & Referer:/room/ -> ext_game; removed built-in game upstream is empty
         self.assertEqual(gw._mobile_room_upstream("ext_game"), "http://127.0.0.1:6331")
-        self.assertEqual(gw._mobile_room_upstream("game"), "http://127.0.0.1:6323")
+        self.assertEqual(gw._mobile_room_upstream("game"), "")
 
         routed_services = []
 
@@ -866,11 +865,13 @@ class Matrix2ExtensionMicrokernelTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        # Hot unregister restores built-in fallback & providers == ["native_v2"]
+        # Hot unregister clears upstream and reports missing external game plugin
         self.assertTrue(api.unregister_mobile_game_provider(game_tok))
         self.assertEqual(gw._mobile_room_upstream("ext_game"), "")
         after_status = await gw._mobile_status_response({"user_id": "u-7"}, session_token=TOKEN)
-        self.assertEqual(after_status["data"]["games"]["providers"], ["native_v2"])
+        self.assertEqual(after_status["data"]["games"]["providers"], [])
+        self.assertFalse(after_status["data"]["games"]["ready"])
+        self.assertIn("外部游戏扩展插件", after_status["data"]["games"]["blockers"][0])
 
         # Duck-typing discovery without explicit registration also works without plugin name hardcoding
         duck_star = NS(root_dir_name="third_party_board_pack", activated=True, star_cls=ext_provider)
