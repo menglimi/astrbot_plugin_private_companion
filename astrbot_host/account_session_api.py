@@ -462,7 +462,8 @@ class AccountSessionWebAPI:
             return {"status": "ok", "data": {"saved": True, "configured": enabled,
                                                    "target_id": target_id if enabled else None,
                                                    "requires_reload": result["requires_reload"],
-                                                   "requires_initialize": result["requires_initialize"]}}
+                                                   "requires_initialize": result["requires_initialize"],
+                                                   "waiting_accounts": list(result.get("waiting_accounts") or ())}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError):
@@ -711,6 +712,18 @@ class AccountSessionWebAPI:
                 section.update(enabled=enabled, accounts=[{"platform_id": key[0], "account_id": key[1], "bot_id": key[2]}
                                                           for key in sorted(selected)],
                                targets=private, personas=mapped, group_targets=group_rows)
+                raw_links = section.get("window_links")
+                if isinstance(raw_links, list):
+                    kept_private_ids = {row["target_id"] for row in private}
+                    cleaned_links = []
+                    for link in raw_links:
+                        if not isinstance(link, dict):
+                            continue
+                        primary_id = link.get("primary_target_id")
+                        aliases = [aid for aid in (link.get("alias_target_ids") or []) if aid in kept_private_ids]
+                        if primary_id in kept_private_ids and aliases:
+                            cleaned_links.append({**link, "alias_target_ids": aliases})
+                    section["window_links"] = cleaned_links
                 repaired = repair_host_policy_sections(candidate)
                 if repaired:
                     logger.warning("[CompanionV2] 保存角色映射时自动修复旧策略字段：%s", repaired)
