@@ -20,6 +20,7 @@ from companion_v2.agenda.calendar_prompt import (
     ORCHESTRATED_SCHEDULE_RULES,
 )
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
+from companion_v2.conversation.behavior.prompts import INSTRUCTION as GROUP_BEHAVIOR_INSTRUCTION
 from companion_v2.conversation.date_context import (
     ALMANAC_INSTRUCTION,
     CALENDAR_INSTRUCTION,
@@ -62,6 +63,7 @@ from companion_v2.role_work.state.humanized import BAND_INSTRUCTION as STATE_BAN
 from companion_v2.role_work.state.mood.prompts import REPLY as MOOD_REPLY_INSTRUCTION
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.system_prompts.catalog import (
+    CORE_REPLY_LIFE_STYLE,
     CORE_REPLY_POLICY,
     CORE_REPLY_STYLE,
     CORE_REPLY_TIME_STYLE,
@@ -90,7 +92,10 @@ from .core_reply_mobile import (
 
 
 logger = logging.getLogger(__name__)
-_POLICY = CORE_REPLY_POLICY + "\n" + PRIVATE_REPLY_INSTRUCTION
+SLIM_PRIVATE_REPLY_INSTRUCTION = (
+    "private_reply_context 记录本轮到达前后消息先后顺序（含 repeat_suppressed 与未落盘主动触达），按序承接最近未完话头。"
+)
+_POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
 _FALLBACK_SESSION_LOCKS = defaultdict(asyncio.Lock)
 _PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
@@ -100,28 +105,120 @@ _INTERNAL_PROTOCOL_TAG_RE = re.compile(r"<<[A-Z0-9_:-]+>>")
 _WHITESPACE_COLLAPSE_RE = re.compile(r"\s+")
 _CONTEXT_PREFIX = "<companion_v2_context>\n"
 _CONTEXT_SUFFIX = "\n</companion_v2_context>"
+_SCENE_PREFIX = "<companion_scene>\n"
+_SCENE_SUFFIX = "\n</companion_scene>"
 _HOST_KB_RESULTS_MARKER = "[Related Knowledge Base Results]:"
 _OFFICIAL_KB_MATERIAL_PREFIX = "knowledge_reference:astrbot:"
 _EMOJI_EXPRESSION_INSTRUCTION = (
-    "本轮对方用表情/表情包表达情绪，不是空白消息，也不是要你复述或识别表情。"
-    "结合上下文接住这份情绪，用一两句自然回应，或同样回一个表情；"
-    "不要问「你发了什么」「发个表情是什么意思」，也不要要求对方改用文字。"
+    "对方单发表情包是在传递当下情绪，顺着语境自然接住一两句或回敬贴切表情。"
 )
 _MODALITY_LABELS = {
     "text": "文本", "image": "图片", "audio": "音频", "video": "视频", "tools": "工具调用",
 }
 
+SLIM_CALENDAR_RULE = "节气、农历与节假日仅在自然相关时顺带一提。"
+SLIM_ALMANAC_RULE = "黄历宜忌仅在对方聊起择日民俗时轻作谈资。"
+SLIM_PERSONAL_DATE_RULE = "生日与纪念日按既定日期自然问候，不擅推虚岁或编造庆祝细节。"
+SLIM_EMBODIED_PROSE_STATE_RULE = (
+    "角色状态是你此刻自身的体感与心绪（非对方处境）：化作语气的松紧与温度，仅触及时轻带半句，不作状态汇报，跨窗保持连续体感。"
+)
+SLIM_ORCHESTRATED_SCHEDULE_RULE = (
+    "今日日程展示当前前后生活脉络：身处安排中保持对应现场感与忙碌度，不背诵时间表，无完成回执只作打算。"
+)
+SLIM_CONTINUOUS_SCHEDULE_RULE = (
+    "连续日程反映角色此刻推进的生活轨迹与地点：顺着当下场景自然接话，不播报节点，未发生项只作打算。"
+)
+SLIM_EXPRESSION_STYLE_RULE = (
+    "表达习惯参考是相处形成的口吻小默契：仅语境与条件契合且顺口时轻巧化用，绝不强行凑句或覆盖角色原声。"
+)
+SLIM_CROSS_WINDOW_RULE = "跨窗在场仅保持角色时空连续感，不跨窗泄露隐私。"
+SLIM_MEMBER_CLUE_RULE = "成员资料仅归属对应账号本人，按公开事实自然接话。"
+SLIM_TRAILING_META_RULE = (
+    "台词写完后，仅在确有收尾、越界或生活变化约定时，末尾附单行 <pc_meta>{closing,boundary,room_hint,life_lease}</pc_meta>。"
+)
+SLIM_SENT_CONTINUATION_RULE = (
+    "已送达主动消息按序承接最近未完话头或邀约，只回最新一句、不补答旧消息，不加时间戳括号外壳。"
+)
+SLIM_INSPIRATION_RULE = "主动灵感清单仅确认已聊出处，不重复当新话题。"
+SLIM_LIFE_RULE = "角色生活、阅读与梦境余韵属自身日常，仅契合时轻带一笔，不套到对方身上。"
+SLIM_GROWTH_RULE = "角色成长体现近期心境微变，化入分寸而不自述总结。"
+SLIM_SELF_REVIEW_RULE = "自省备忘仅悄悄调分寸，绝不提及后台反思。"
+SLIM_OPEN_ITEMS_RULE = "未完事项仅在聊到相关安排时自然承接，不催办。"
+SLIM_GROUP_PARTICIPATION_RULES = (
+    "群聊接话与旁听：默认旁听；他人互聊、提同名他人、话未落或无需接话时调 group.participation.choose(mode=skip) 静默跳过；"
+    "决定接话直接开口，无需先调 group.participation.choose，简短有分寸、不借复读扩题。"
+)
+SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED = (
+    "群聊接话分寸：本轮前置判断已确认准入，直接像群里熟人简短自然回应，不解释内部规则、不借复读扩题。"
+)
+SLIM_GROUP_BEHAVIOR_RULE = (
+    "群习惯工具已挂载时，仅在自然互动确需时克制调用，不播报工具机制。"
+)
+
+# Legacy verbose rules emitted by companion_v2 domain modules that must be stripped
+# from Zone C whenever the corresponding slim static rule is hoisted in Zone A.
+_LEGACY_RULE_STRIP_PAIRS: dict[str, tuple[str, ...]] = {
+    "current_time": (CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE, CURRENT_TIME_MEANING, CORE_REPLY_TIME_STYLE),
+    "calendar": (CALENDAR_INSTRUCTION, SLIM_CALENDAR_RULE),
+    "almanac": (ALMANAC_INSTRUCTION, SLIM_ALMANAC_RULE),
+    "personal_date": (PERSONAL_DATE_INSTRUCTION, SLIM_PERSONAL_DATE_RULE),
+    "state_projection_embodied_prose": (
+        SLIM_EMBODIED_PROSE_STATE_RULE,
+        STATE_INSTRUCTION,
+        FEELING_ONLY_STATE_INSTRUCTION,
+        MOOD_REPLY_INSTRUCTION,
+        CYCLE_INSTRUCTION,
+        CYCLE_VARIATION,
+        STATE_BAND_INSTRUCTION,
+    ),
+    "role_state": (STATE_INSTRUCTION,),
+    "role_state_feeling_only": (FEELING_ONLY_STATE_INSTRUCTION,),
+    "mood": (MOOD_REPLY_INSTRUCTION,),
+    "cycle": (CYCLE_INSTRUCTION, CYCLE_VARIATION),
+    "state_band": (STATE_BAND_INSTRUCTION,),
+    "schedule_orchestrated": (ORCHESTRATED_SCHEDULE_RULES, CONTINUOUS_SCHEDULE_RULES, SLIM_ORCHESTRATED_SCHEDULE_RULE),
+    "schedule_continuous": (CONTINUOUS_SCHEDULE_RULES, ORCHESTRATED_SCHEDULE_RULES, SLIM_CONTINUOUS_SCHEDULE_RULE),
+    "expression_style": (EXPRESSION_STYLE_INSTRUCTION, SLIM_EXPRESSION_STYLE_RULE),
+    "cross_window": (CROSS_WINDOW_INSTRUCTION, SLIM_CROSS_WINDOW_RULE),
+    "memory": (MEMORY_INSTRUCTION,),
+    "knowledge": (KNOWLEDGE_INSTRUCTION,),
+    "knowledge_member": (MEMBER_CLUE_INSTRUCTION, SLIM_MEMBER_CLUE_RULE),
+    "emoji": (_EMOJI_EXPRESSION_INSTRUCTION,),
+    "trailing_meta": (TRAILING_META_STATIC_INSTRUCTION, SLIM_TRAILING_META_RULE),
+    "sent_messages": (SENT_CONTINUATION_INSTRUCTION, SLIM_SENT_CONTINUATION_RULE),
+    "inspirations": (INSPIRATION_INSTRUCTION, SLIM_INSPIRATION_RULE),
+    "relationship": (RELATIONSHIP_INSTRUCTION,),
+    "life": (LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE, CORE_REPLY_LIFE_STYLE, SLIM_LIFE_RULE),
+    "growth": (ROLE_GROWTH_INSTRUCTION, SLIM_GROWTH_RULE),
+    "self_review": (SELF_REVIEW_INSTRUCTION, SLIM_SELF_REVIEW_RULE),
+    "open_items": (OPEN_ITEMS_INSTRUCTION, SLIM_OPEN_ITEMS_RULE),
+    "health": (HEALTH_INSTRUCTION,),
+    "phone": (PHONE_CONTEXT_INSTRUCTION,),
+    "location": (LOCATION_CONTEXT_INSTRUCTION,),
+    "device": (DEVICE_CONTEXT_INSTRUCTION,),
+    "desktop_presence": (DESKTOP_PRESENCE_INSTRUCTION,),
+    "desktop_live_capture": (DESKTOP_LIVE_CAPTURE_INSTRUCTION,),
+    "legacy_memory": (LEGACY_MEMORY_INSTRUCTION,),
+    "group_core": (GROUP_INSTRUCTION, STATIC_GROUP_PARTICIPATION_RULES, STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED),
+    "private_group_context": (PRIVATE_GROUP_CONTEXT_INSTRUCTION,),
+    "group_behavior_tools": (GROUP_BEHAVIOR_INSTRUCTION, SLIM_GROUP_BEHAVIOR_RULE),
+}
+
 # Channel-level static contracts hoisted once into the cacheable system_prompt
 # prefix. Every entry is an immutable module constant (no timestamps, toggles,
 # or speaker-specific text), so system_hash stays byte-identical across turns
-# while <companion_v2_context> carries only compact dynamic facts.
+# while Zone C carries only compact dynamic facts.
 _COMMON_HOISTED_RULES = (
     CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE,
     CURRENT_TIME_MEANING,
     CORE_REPLY_TIME_STYLE,
     CALENDAR_INSTRUCTION,
+    SLIM_CALENDAR_RULE,
     ALMANAC_INSTRUCTION,
+    SLIM_ALMANAC_RULE,
     PERSONAL_DATE_INSTRUCTION,
+    SLIM_PERSONAL_DATE_RULE,
+    SLIM_EMBODIED_PROSE_STATE_RULE,
     STATE_INSTRUCTION,
     FEELING_ONLY_STATE_INSTRUCTION,
     MOOD_REPLY_INSTRUCTION,
@@ -130,22 +227,38 @@ _COMMON_HOISTED_RULES = (
     STATE_BAND_INSTRUCTION,
     ORCHESTRATED_SCHEDULE_RULES,
     CONTINUOUS_SCHEDULE_RULES,
+    SLIM_ORCHESTRATED_SCHEDULE_RULE,
+    SLIM_CONTINUOUS_SCHEDULE_RULE,
     EXPRESSION_STYLE_INSTRUCTION,
+    SLIM_EXPRESSION_STYLE_RULE,
     CROSS_WINDOW_INSTRUCTION,
+    SLIM_CROSS_WINDOW_RULE,
     MEMORY_INSTRUCTION,
     KNOWLEDGE_INSTRUCTION,
     MEMBER_CLUE_INSTRUCTION,
+    SLIM_MEMBER_CLUE_RULE,
     _EMOJI_EXPRESSION_INSTRUCTION,
     TRAILING_META_STATIC_INSTRUCTION,
+    SLIM_TRAILING_META_RULE,
 )
 _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
+    PRIVATE_REPLY_INSTRUCTION,
+    SLIM_PRIVATE_REPLY_INSTRUCTION,
     SENT_CONTINUATION_INSTRUCTION,
+    SLIM_SENT_CONTINUATION_RULE,
     INSPIRATION_INSTRUCTION,
+    SLIM_INSPIRATION_RULE,
     RELATIONSHIP_INSTRUCTION,
     LIFE_INSTRUCTION,
+    LIFE_MATERIAL_GUIDANCE,
+    CORE_REPLY_LIFE_STYLE,
+    SLIM_LIFE_RULE,
     ROLE_GROWTH_INSTRUCTION,
+    SLIM_GROWTH_RULE,
     SELF_REVIEW_INSTRUCTION,
+    SLIM_SELF_REVIEW_RULE,
     OPEN_ITEMS_INSTRUCTION,
+    SLIM_OPEN_ITEMS_RULE,
     HEALTH_INSTRUCTION,
     PHONE_CONTEXT_INSTRUCTION,
     LOCATION_CONTEXT_INSTRUCTION,
@@ -157,38 +270,42 @@ _PRIVATE_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
 _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
     GROUP_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
+    STATIC_GROUP_PARTICIPATION_RULES,
+    STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED,
+    GROUP_BEHAVIOR_INSTRUCTION,
 )), key=len, reverse=True))
 
-_STATIC_CONTRACT_HEADER = "【陪伴上下文静态规则】下列规则固定适用于 <companion_v2_context> 中对应的动态事实块，后续轮次不再重复："
+_STATIC_CONTRACT_HEADER = "【陪伴静态规则】以下准则固定适用于本会话动态背景："
 _COMMON_RULE_ENTRIES = (
     ("current_time", CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE),
-    ("calendar", CALENDAR_INSTRUCTION),
-    ("almanac", ALMANAC_INSTRUCTION),
-    ("personal_date", PERSONAL_DATE_INSTRUCTION),
+    ("calendar", SLIM_CALENDAR_RULE),
+    ("almanac", SLIM_ALMANAC_RULE),
+    ("personal_date", SLIM_PERSONAL_DATE_RULE),
+    ("state_projection_embodied_prose", SLIM_EMBODIED_PROSE_STATE_RULE),
     ("role_state", STATE_INSTRUCTION),
     ("role_state_feeling_only", FEELING_ONLY_STATE_INSTRUCTION),
     ("mood", MOOD_REPLY_INSTRUCTION),
     ("cycle", CYCLE_INSTRUCTION),
     ("cycle", CYCLE_VARIATION),
     ("state_band", STATE_BAND_INSTRUCTION),
-    ("schedule", ORCHESTRATED_SCHEDULE_RULES),
-    ("schedule", CONTINUOUS_SCHEDULE_RULES),
-    ("expression_style", EXPRESSION_STYLE_INSTRUCTION),
-    ("cross_window", CROSS_WINDOW_INSTRUCTION),
+    ("schedule_orchestrated", SLIM_ORCHESTRATED_SCHEDULE_RULE),
+    ("schedule_continuous", SLIM_CONTINUOUS_SCHEDULE_RULE),
+    ("expression_style", SLIM_EXPRESSION_STYLE_RULE),
+    ("cross_window", SLIM_CROSS_WINDOW_RULE),
     ("memory", MEMORY_INSTRUCTION),
     ("knowledge", KNOWLEDGE_INSTRUCTION),
-    ("knowledge_member", MEMBER_CLUE_INSTRUCTION),
+    ("knowledge_member", SLIM_MEMBER_CLUE_RULE),
     ("emoji", _EMOJI_EXPRESSION_INSTRUCTION),
-    ("trailing_meta", TRAILING_META_STATIC_INSTRUCTION),
+    ("trailing_meta", SLIM_TRAILING_META_RULE),
 )
 _PRIVATE_RULE_ENTRIES = (
-    ("sent_messages", SENT_CONTINUATION_INSTRUCTION),
-    ("inspirations", INSPIRATION_INSTRUCTION),
+    ("sent_messages", SLIM_SENT_CONTINUATION_RULE),
+    ("inspirations", SLIM_INSPIRATION_RULE),
     ("relationship", RELATIONSHIP_INSTRUCTION),
-    ("life", LIFE_INSTRUCTION),
-    ("growth", ROLE_GROWTH_INSTRUCTION),
-    ("self_review", SELF_REVIEW_INSTRUCTION),
-    ("open_items", OPEN_ITEMS_INSTRUCTION),
+    ("life", SLIM_LIFE_RULE),
+    ("growth", SLIM_GROWTH_RULE),
+    ("self_review", SLIM_SELF_REVIEW_RULE),
+    ("open_items", SLIM_OPEN_ITEMS_RULE),
     ("health", HEALTH_INSTRUCTION),
     ("phone", PHONE_CONTEXT_INSTRUCTION),
     ("location", LOCATION_CONTEXT_INSTRUCTION),
@@ -200,13 +317,22 @@ _PRIVATE_RULE_ENTRIES = (
 _GROUP_RULE_ENTRIES = (
     ("group_core", GROUP_INSTRUCTION),
     ("private_group_context", PRIVATE_GROUP_CONTEXT_INSTRUCTION),
-    ("group_core", STATIC_GROUP_PARTICIPATION_RULES),
+    ("group_core", SLIM_GROUP_PARTICIPATION_RULES),
+    ("group_behavior_tools", SLIM_GROUP_BEHAVIOR_RULE),
 )
+_DEFAULT_DISABLED_STATIC_FLAGS = frozenset({
+    "role_state_feeling_only",
+    "state_projection_embodied_prose",
+    "schedule_continuous",
+    "group_behavior_tools",
+})
 _COMMON_STATIC_CONTRACT = "\n".join(
-    (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag != "role_state_feeling_only"))
+    (_STATIC_CONTRACT_HEADER, *(rule for flag, rule in _COMMON_RULE_ENTRIES if flag not in _DEFAULT_DISABLED_STATIC_FLAGS))
 )
 _PRIVATE_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _PRIVATE_RULE_ENTRIES)))
-_GROUP_STATIC_CONTRACT = "\n".join((_COMMON_STATIC_CONTRACT, *(rule for _, rule in _GROUP_RULE_ENTRIES)))
+_GROUP_STATIC_CONTRACT = "\n".join(
+    (_COMMON_STATIC_CONTRACT, *(rule for flag, rule in _GROUP_RULE_ENTRIES if flag not in _DEFAULT_DISABLED_STATIC_FLAGS))
+)
 
 
 def build_static_contract(scope_kind, features=None):
@@ -233,20 +359,51 @@ def build_static_contract(scope_kind, features=None):
     pre_settled_group = bool(
         scope_kind is ScopeKind.GROUP and features.get("group_admission_pre_settled", False)
     )
+    embodied_prose_mode = bool(features.get("state_projection_embodied_prose", False))
+    schedule_master = bool(features.get("schedule", True))
+    if not schedule_master:
+        sched_continuous_on = False
+        sched_orchestrated_on = False
+    elif "schedule_continuous" in features or "schedule_orchestrated" in features:
+        sched_continuous_on = bool(features.get("schedule_continuous", False))
+        sched_orchestrated_on = (
+            False
+            if sched_continuous_on
+            else bool(features.get("schedule_orchestrated", True))
+        )
+    else:
+        sched_continuous_on = False
+        sched_orchestrated_on = True
+
     selected = []
     hoisted = []
+    if scope_kind is ScopeKind.PRIVATE:
+        hoisted.extend((PRIVATE_REPLY_INSTRUCTION, SLIM_PRIVATE_REPLY_INSTRUCTION))
     for flag, rule in entries:
-        if flag == "role_state_feeling_only":
+        if flag == "state_projection_embodied_prose":
+            enabled = embodied_prose_mode
+        elif flag in ("role_state", "role_state_feeling_only", "mood", "cycle", "state_band"):
+            if embodied_prose_mode:
+                enabled = False
+            elif flag == "role_state_feeling_only":
+                enabled = bool(features.get(flag, False))
+            elif flag == "state_band":
+                enabled = bool(features.get(flag, features.get("role_state", True)))
+            else:
+                enabled = bool(features.get(flag, True))
+        elif flag == "schedule_orchestrated":
+            enabled = sched_orchestrated_on
+        elif flag == "schedule_continuous":
+            enabled = sched_continuous_on
+        elif flag == "group_behavior_tools":
             enabled = bool(features.get(flag, False))
-        elif flag == "state_band":
-            enabled = bool(features.get(flag, features.get("role_state", True)))
         else:
             enabled = bool(features.get(flag, True))
         if not enabled:
             continue
         effective_rule = (
-            STATIC_GROUP_PARTICIPATION_RULES_PRE_SETTLED
-            if (pre_settled_group and rule == STATIC_GROUP_PARTICIPATION_RULES)
+            SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED
+            if (pre_settled_group and rule == SLIM_GROUP_PARTICIPATION_RULES)
             else rule
         )
         if flag == "life" and features.get("custom_life_reference_style"):
@@ -254,10 +411,14 @@ def build_static_contract(scope_kind, features=None):
         if flag == "current_time" and features.get("custom_time_style"):
             effective_rule = CURRENT_TIME_MEANING
         selected.append(effective_rule)
-        if rule != STATIC_GROUP_PARTICIPATION_RULES:
+        if rule not in (SLIM_GROUP_PARTICIPATION_RULES, SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED):
             hoisted.append(effective_rule)
-        if flag == "current_time" and effective_rule == rule:
-            hoisted.extend((CURRENT_TIME_MEANING, CORE_REPLY_TIME_STYLE))
+        for legacy_str in _LEGACY_RULE_STRIP_PAIRS.get(flag, ()):
+            if flag == "life" and features.get("custom_life_reference_style") and legacy_str == CORE_REPLY_LIFE_STYLE:
+                continue
+            if flag == "current_time" and features.get("custom_time_style") and legacy_str != CURRENT_TIME_MEANING:
+                continue
+            hoisted.append(legacy_str)
     if not selected:
         return "", (), channel
     contract = "\n".join((_STATIC_CONTRACT_HEADER, *selected))
@@ -597,6 +758,75 @@ def _group_participation_hint(prepared):
     return hint
 
 
+def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[str]]:
+    """Resolve same-day Zone B pinned micro-card without duplicating stable_prompt_instruction."""
+    from .core_reply_zone_c_delta import ZONE_B_PINNABLE_TITLES
+
+    stable_inst = str(prepared.get("stable_prompt_instruction") or "")
+    if "【今日定锚背景】" in stable_inst:
+        return "", ZONE_B_PINNABLE_TITLES
+    explicit_card = str(prepared.get("daily_pinned_card") or "").strip()
+    static_features = prepared.get("static_contract_features")
+    want_pin = bool(
+        explicit_card
+        or prepared.get("zone_c_format") == "scene"
+        or (isinstance(static_features, Mapping) and static_features.get("state_projection_embodied_prose"))
+    )
+    if not want_pin:
+        return "", frozenset()
+    if explicit_card:
+        return explicit_card, ZONE_B_PINNABLE_TITLES
+    blocks = prepared.get("prompt_context_blocks")
+    if not isinstance(blocks, (list, tuple)) or not blocks:
+        return "", frozenset()
+    by_title = {
+        blk.get("title"): blk.get("materials", ())
+        for blk in blocks
+        if isinstance(blk, Mapping) and blk.get("title")
+    }
+    outfit_val = None
+    local_day = ""
+    raw_perc = prepared.get("perception_context")
+    if isinstance(raw_perc, str) and raw_perc.strip():
+        try:
+            perc_doc = json.loads(raw_perc)
+            if isinstance(perc_doc, Mapping):
+                outfit_val = perc_doc.get("today_outfit")
+                clk = perc_doc.get("local_calendar_context") or perc_doc.get("current_local_time")
+                if isinstance(clk, Mapping):
+                    local_day = str(clk.get("local_date") or clk.get("date") or "").strip()
+        except (TypeError, ValueError):
+            pass
+    from .core_reply_extra_slimmer import render_daily_pinned_micro_card
+
+    loader = lambda: render_daily_pinned_micro_card(
+        life_materials=by_title.get("角色生活", ()),
+        reading_materials=by_title.get("角色近期阅读书目", ()),
+        relationship_materials=by_title.get("相处背景", ()),
+        group_memory_materials=by_title.get("群公共记忆", ()),
+        today_outfit=outfit_val,
+    )
+    app = state.get("application") if isinstance(state, Mapping) else None
+    ctx = prepared.get("context")
+    if app is not None and ctx is not None and getattr(ctx, "key", ""):
+        from .core_reply_context import _ensure_daily_pin_cache
+
+        cache = _ensure_daily_pin_cache(app)
+        scope_val = getattr(getattr(ctx, "scope", None), "kind", None)
+        scope_str = getattr(scope_val, "value", str(scope_val or "private"))
+        if cache is not None:
+            card = cache.get_or_pin(
+                role_key=str(ctx.key),
+                scope_kind=scope_str,
+                local_day=local_day or "same-day",
+                section="daily_scene_card",
+                loader=loader,
+            )
+            return (card, ZONE_B_PINNABLE_TITLES) if card else ("", frozenset())
+    card = loader()
+    return (card, ZONE_B_PINNABLE_TITLES) if card else ("", frozenset())
+
+
 def inject_core_reply_perception_policy(event, request):
     """Inject a fixed policy on every core turn to keep the system prefix stable."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -614,18 +844,25 @@ def inject_core_reply_perception_policy(event, request):
     policy_body = prepared.get("perception_policy")
     if not isinstance(policy_body, str):
         policy_body = CORE_REPLY_POLICY
-    effective_policy = "\n".join(filter(None, (policy_body, PRIVATE_REPLY_INSTRUCTION)))
     scope_kind = getattr(getattr(prepared.get("context"), "scope", None), "kind", None)
+    is_group = scope_kind is ScopeKind.GROUP or str(prepared.get("channel") or "").strip().lower() == "group"
+    private_clause = "" if is_group else SLIM_PRIVATE_REPLY_INSTRUCTION
+    effective_policy = "\n".join(filter(None, (policy_body, private_clause)))
     static_features = prepared.get("static_contract_features")
     static_contract, hoisted_rules, hoisted_channel = build_static_contract(
         scope_kind, static_features)
-    block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(filter(None, (style, effective_policy, static_contract)))
+    pinned_card, pinned_titles = _resolve_daily_pinned_zone_b_card(prepared, state)
+    pinned_section = f"【今日定锚背景】\n{pinned_card}" if pinned_card else ""
+    block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(
+        filter(None, (style, effective_policy, static_contract, pinned_section))
+    )
     if block not in prompt:
         prompt = prompt.rstrip() + block
     request.system_prompt = prompt
     state["_perception_policy"] = block
     state["_hoisted_static_rules"] = hoisted_rules
     state["_hoisted_channel"] = hoisted_channel
+    state["_zone_b_pinned_titles"] = pinned_titles
     state["_hoisted_group_pre_settled"] = bool(
         scope_kind is ScopeKind.GROUP
         and isinstance(static_features, Mapping)
@@ -1407,7 +1644,6 @@ def _compact_private_reply_context(context, request):
             and isinstance(prompt, str) and isinstance(inputs[0].get("text"), str)
             and inputs[0]["text"].strip() == prompt.strip() and prompt.strip()):
         current = dict(inputs[0])
-        current.pop("text")
         current["text_in_current_prompt"] = True
         result["current_inputs"] = [current]
     result["last_sent_reply_turn_id"] = turn_ref(context.get("last_sent_reply_turn_id"))
@@ -1559,6 +1795,43 @@ def _catchup_confirmed_contacts(
     if return_parts:
         return tuple(contacts), eligible, updated_parts
     return tuple(contacts), eligible
+
+
+def _diagnostic_routes_requested(prepared) -> bool:
+    """Return True only when explicit route diagnostics are requested (disabled on ordinary turns)."""
+    if not isinstance(prepared, Mapping):
+        return False
+    return bool(prepared.get("diagnostic_route_enabled"))
+
+
+def _use_companion_scene_wire_format(prepared, details) -> bool:
+    """Return True when Zone C should render as crisp natural-Chinese ``<companion_scene>``."""
+    if not isinstance(prepared, Mapping):
+        return False
+    fmt = str(prepared.get("zone_c_format") or "").strip().lower()
+    if fmt == "scene":
+        return True
+    if fmt == "json":
+        return False
+    features = prepared.get("static_contract_features")
+    if isinstance(features, Mapping) and features.get("state_projection_embodied_prose"):
+        return True
+    bg = details.get("companion_background") if isinstance(details, Mapping) else None
+    sections = bg.get("sections") if isinstance(bg, Mapping) else None
+    if isinstance(sections, (list, tuple)):
+        for sec in sections:
+            if not isinstance(sec, Mapping) or sec.get("title") != "角色当前状态":
+                continue
+            for mat in sec.get("materials") or ():
+                content = mat.get("content") if isinstance(mat, Mapping) else None
+                if not isinstance(content, Mapping):
+                    continue
+                if content.get("embodied_prose"):
+                    return True
+                sim = content.get("simulation")
+                if isinstance(sim, Mapping) and sim.get("embodied_prose"):
+                    return True
+    return False
 
 
 def request_has_host_kb_results(request) -> bool:
@@ -1751,9 +2024,10 @@ async def prefetch_core_reply_perception_io(event, request, *, native_context=No
     if (type(options) is tuple and len(options) == 3
             and all(type(value) is bool for value in options)):
         _, route_enabled, modalities_enabled = options
-        if route_enabled or modalities_enabled:
+        diag_routes = _diagnostic_routes_requested(prepared)
+        if diag_routes and (route_enabled or modalities_enabled):
             tasks["selected_provider"] = _selected_provider(native_context, event)
-        if route_enabled:
+        if diag_routes and route_enabled:
             tasks["tts_route"] = _tts_route(native_context, event, prepared)
 
     world_reg = getattr(application, "world_location_registry", None) or getattr(native_context, "world_location_registry", None)
@@ -1838,6 +2112,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     parts[:] = [part for part in parts
                 if not (isinstance(_part_text(part), str)
                         and (_part_text(part).startswith(_CONTEXT_PREFIX)
+                             or _part_text(part).startswith(_SCENE_PREFIX)
                              or _part_text(part).startswith("【本轮情绪底色】")))]
 
     details = {}
@@ -2084,52 +2359,55 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     if (type(options) is tuple and len(options) == 3
             and all(type(value) is bool for value in options)):
         platform_enabled, route_enabled, modalities_enabled = options
+        diag_routes = _diagnostic_routes_requested(prepared)
+        current_video_state = video_request_state(request) if modalities_enabled else _VIDEO_ABSENT
         perception = {}
-        scope = getattr(prepared.get("context"), "scope", None)
-        if platform_enabled:
-            platform = _single_line(getattr(scope, "platform", ""), 80)
-            if platform:
-                perception["platform"] = platform
+        if diag_routes:
+            scope = getattr(prepared.get("context"), "scope", None)
+            if platform_enabled:
+                platform = _single_line(getattr(scope, "platform", ""), 80)
+                if platform:
+                    perception["platform"] = platform
 
-        provider = None
-        if route_enabled or modalities_enabled:
-            if "selected_provider" in prefetched:
-                cand = prefetched["selected_provider"]
-                provider = None if isinstance(cand, BaseException) else cand
+            provider = None
+            if route_enabled or modalities_enabled:
+                if "selected_provider" in prefetched:
+                    cand = prefetched["selected_provider"]
+                    provider = None if isinstance(cand, BaseException) else cand
+                else:
+                    provider = await _selected_provider(native_context, event)
+            if provider is not None:
+                provider_id, model, declared = _provider_metadata(provider, request)
             else:
-                provider = await _selected_provider(native_context, event)
-        if provider is not None:
-            provider_id, model, declared = _provider_metadata(provider, request)
-        else:
-            provider_id, model, declared = "", _single_line(getattr(request, "model", None)), None
+                provider_id, model, declared = "", _single_line(getattr(request, "model", None)), None
 
-        if route_enabled:
-            route = {"status": "available" if provider_id or model else "unavailable",
-                     "identity": "AstrBot chat Provider configuration",
-                     "verified_server_model": False}
-            if provider_id:
-                route["provider_id"] = provider_id
-            if model:
-                route["model"] = model
-            perception["chat_route"] = route
-            if "tts_route" in prefetched and not isinstance(prefetched["tts_route"], BaseException):
-                perception["tts_route"] = prefetched["tts_route"]
-            else:
-                perception["tts_route"] = await _tts_route(native_context, event, prepared)
+            if route_enabled:
+                route = {"status": "available" if provider_id or model else "unavailable",
+                         "identity": "AstrBot chat Provider configuration",
+                         "verified_server_model": False}
+                if provider_id:
+                    route["provider_id"] = provider_id
+                if model:
+                    route["model"] = model
+                perception["chat_route"] = route
+                if "tts_route" in prefetched and not isinstance(prefetched["tts_route"], BaseException):
+                    perception["tts_route"] = prefetched["tts_route"]
+                else:
+                    perception["tts_route"] = await _tts_route(native_context, event, prepared)
 
-        if modalities_enabled:
-            perception["configured_input_modalities"] = (
-                {"status": "declared", "values": list(declared)} if declared else
-                {"status": "not_explicitly_declared"})
-            perception["request_contents"] = {
-                "image": bool(getattr(request, "image_urls", None)),
-                "audio": bool(getattr(request, "audio_urls", None) or stt_transcribed),
-                "structured_tools": bool(getattr(getattr(request, "func_tool", None), "tools", None)),
-                # 外部视频插件在本插件之后（-300000）才追加内容块，所以这里只能
-                # 看到它之前的样子；最终视频状态由 -1000000 的钩子就地重写
-                # （rewrite_core_reply_video_state）。
-                "video": video_request_state(request),
-            }
+            if modalities_enabled:
+                perception["configured_input_modalities"] = (
+                    {"status": "declared", "values": list(declared)} if declared else
+                    {"status": "not_explicitly_declared"})
+                perception["request_contents"] = {
+                    "image": bool(getattr(request, "image_urls", None)),
+                    "audio": bool(getattr(request, "audio_urls", None) or stt_transcribed),
+                    "structured_tools": bool(getattr(getattr(request, "func_tool", None), "tools", None)),
+                    "video": current_video_state,
+                }
+        elif modalities_enabled and current_video_state != _VIDEO_ABSENT:
+            # 保留极简视频占位状态供 -1000000 钩子 rewrite_core_reply_video_state 就地更新，不塞任何路由诊断噪声。
+            perception["request_contents"] = {"video": current_video_state}
 
         if perception:
             details["environment"] = perception
@@ -2141,28 +2419,58 @@ async def inject_core_reply_perception_context(event, request, *, native_context
         pass
     from astrbot.core.agent.message import TextPart
 
+    reply_temp_hint = await _compute_reply_temperature_hint(prepared, application, query_text, event=event)
+    use_scene = _use_companion_scene_wire_format(prepared, details)
+    pinned_titles = (
+        state.get("_zone_b_pinned_titles", frozenset())
+        if isinstance(state, Mapping)
+        else frozenset()
+    )
+
     dynamic_context_chars = 0
     wire_details = details
-    if details:
-        if application is not None:
+    if details or (use_scene and reply_temp_hint):
+        if details:
             try:
-                from .core_reply_zone_c_delta import apply_zone_c_state_delta
-                wire_details, delta_metrics = apply_zone_c_state_delta(
-                    details,
-                    event=event,
-                    request=request,
-                    prepared=prepared,
-                    application=application,
-                    now=now,
-                )
-                state["_zone_c_delta_metrics"] = delta_metrics
+                from .core_reply_zone_c_delta import apply_zone_c_state_delta, strip_pinned_zone_b_sections
+                if application is not None:
+                    wire_details, delta_metrics = apply_zone_c_state_delta(
+                        details,
+                        event=event,
+                        request=request,
+                        prepared=prepared,
+                        application=application,
+                        now=now,
+                        pinned_zone_b_titles=pinned_titles,
+                    )
+                    state["_zone_c_delta_metrics"] = delta_metrics
+                elif pinned_titles:
+                    wire_details = strip_pinned_zone_b_sections(details, pinned_titles=pinned_titles)
             except Exception:
                 wire_details = details
-        try:
-            text = _CONTEXT_PREFIX + json.dumps(wire_details, ensure_ascii=False, sort_keys=True,
-                                                separators=(",", ":"), allow_nan=False) + _CONTEXT_SUFFIX
-        except (TypeError, ValueError):
-            text = ""
+        if use_scene:
+            from .core_reply_zone_c_delta import render_companion_scene
+            turn_notes = state.get("_turn_notes") if isinstance(state, Mapping) else None
+            text = render_companion_scene(
+                wire_details,
+                reply_temperature_hint=reply_temp_hint,
+                turn_notes=turn_notes if isinstance(turn_notes, Mapping) else None,
+            )
+        else:
+            try:
+                text = (
+                    _CONTEXT_PREFIX
+                    + json.dumps(
+                        wire_details,
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+                    + _CONTEXT_SUFFIX
+                ) if wire_details else ""
+            except (TypeError, ValueError):
+                text = ""
         if text:
             parts.append(TextPart(text=text).mark_as_temp())
             dynamic_context_chars = len(text)
@@ -2180,21 +2488,18 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             )
         except Exception:
             pass
-    await _append_reply_temperature_part(parts, prepared, application, query_text, event=event)
+    if reply_temp_hint and not use_scene:
+        parts.append(TextPart(text=reply_temp_hint).mark_as_temp())
 
 
-async def _append_reply_temperature_part(parts, prepared, application, query_text, *, event=None):
-    """Append a <=80-char ephemeral reply-temperature undertone strictly to trailing user parts.
-
-    Never touches ``system_prompt`` (0% KV-cache penalty) and appends nothing when
-    disabled, neutral, or outside a resolved private human conversation.
-    """
+async def _compute_reply_temperature_hint(prepared, application, query_text, *, event=None) -> str:
+    """Compute a <=80-char ephemeral reply-temperature undertone without mutating ``system_prompt``."""
     if application is None or not isinstance(prepared, Mapping):
-        return
+        return ""
     runtime = getattr(application, "runtime", None)
     context = prepared.get("context")
     if runtime is None or context is None:
-        return
+        return ""
     try:
         from companion_v2.relationships.affect_dynamics import AffectDynamicsStore, pair_from_context
         from companion_v2.relationships.reply_temperature import (
@@ -2205,7 +2510,7 @@ async def _append_reply_temperature_part(parts, prepared, application, query_tex
 
         pair = pair_from_context(context)
         if pair is None:
-            return
+            return ""
         role_id, user_key, bot_id = pair
         tasks = getattr(application, "tasks", None)
         now = tasks.now() if tasks is not None and callable(getattr(tasks, "now", None)) else datetime.now(timezone.utc)
@@ -2261,13 +2566,19 @@ async def _append_reply_temperature_part(parts, prepared, application, query_tex
             )
             return projection.hint
 
-        hint = await asyncio.to_thread(_compute_hint)
-        if hint:
-            from astrbot.core.agent.message import TextPart
-
-            parts.append(TextPart(text=hint).mark_as_temp())
+        return await asyncio.to_thread(_compute_hint) or ""
     except Exception as error:
         logger.debug("[CompanionV2] 互动情绪温度提示降级 error_type=%s", type(error).__name__)
+        return ""
+
+
+async def _append_reply_temperature_part(parts, prepared, application, query_text, *, event=None):
+    """Backward-compatible wrapper appending reply-temperature undertone to trailing user parts."""
+    hint = await _compute_reply_temperature_hint(prepared, application, query_text, event=event)
+    if hint:
+        from astrbot.core.agent.message import TextPart
+
+        parts.append(TextPart(text=hint).mark_as_temp())
 
 
 def _trusted_external_stt_text(event):
@@ -2564,21 +2875,45 @@ def video_request_state(request):
 
 
 def rewrite_core_reply_video_state(request):
-    """在所有晚于本插件的请求钩子跑完之后，把视频状态就地改写进那段 JSON。
+    """在所有晚于本插件的请求钩子跑完之后，把视频状态就地改写进那段感知块。
 
-    感知 JSON 在 priority 250000 生成，那时外部视频插件（-300000）还没往请求里
-    追加内容块，所以那份 JSON 只可能写着 absent/placeholder_only。这里不重新
-    生成（那会重跑选 provider、抓上下文等有副作用的路径），只找到本插件写的那
-    段 JSON，改一个字段再写回同一个内容块；mark_as_temp 的标记原样保留。
-
-    幂等：同一份请求改写两次得到逐字节相同的文本，重复触发不会累加内容块。
-
-    Returns:
-        是否真的改写了一个字段（找不到本插件的 payload 或已经是目标值时 False）。
+    支持 ``<companion_v2_context>``（经典结构化）与 ``<companion_scene>``（自然场景微白描）两种形态，
+    改写幂等且保留 ``mark_as_temp`` 标记。
     """
     parts = getattr(request, "extra_user_content_parts", None)
     if not isinstance(parts, list):
         return False
+    scene_target = next(
+        (
+            part for part in parts
+            if isinstance(_part_text(part), str) and _part_text(part).startswith(_SCENE_PREFIX)
+        ),
+        None,
+    )
+    if scene_target is not None:
+        raw_scene = _part_text(scene_target)
+        body_scene = raw_scene[len(_SCENE_PREFIX):]
+        if body_scene.endswith(_SCENE_SUFFIX):
+            body_scene = body_scene[:-len(_SCENE_SUFFIX)]
+        scene_lines = body_scene.splitlines()
+        media_idx = next(
+            (i for i, line in enumerate(scene_lines) if line.startswith("[媒体输入] 视频状态：")),
+            -1,
+        )
+        if media_idx < 0:
+            return False
+        value = video_request_state(request)
+        desired_line = f"[媒体输入] 视频状态：{value}"
+        if scene_lines[media_idx] == desired_line:
+            return False
+        scene_lines[media_idx] = desired_line
+        new_scene = _SCENE_PREFIX + "\n".join(scene_lines) + _SCENE_SUFFIX
+        if isinstance(scene_target, Mapping):
+            scene_target["text"] = new_scene
+        else:
+            scene_target.text = new_scene
+        return True
+
     target = next((part for part in parts
                    if isinstance(_part_text(part), str)
                    and _part_text(part).startswith(_CONTEXT_PREFIX)), None)

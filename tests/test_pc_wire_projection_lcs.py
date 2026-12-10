@@ -119,6 +119,48 @@ class _FakeRunner429:
 
 
 class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
+    def test_wire_projection_trims_completed_tool_reasoning_and_keeps_current_tool_loop(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-history-think")
+        old_call = ToolCall(
+            id="call_old",
+            function=ToolCall.FunctionBody(name="lookup", arguments="{}"),
+        )
+        current_call = ToolCall(
+            id="call_current",
+            function=ToolCall.FunctionBody(name="lookup", arguments="{}"),
+        )
+        messages = [
+            Message(
+                role="assistant",
+                content=[ThinkPart(think="旧轮次大段推理" * 100), TextPart(text="已完成查询")],
+                tool_calls=[old_call],
+            ),
+            Message(role="tool", tool_call_id="call_old", content="旧查询结果"),
+            Message(role="user", content="当前问题"),
+            Message(
+                role="assistant",
+                content=[ThinkPart(think="当前工具循环的推理"), TextPart(text="正在查询")],
+                tool_calls=[current_call],
+            ),
+            Message(role="tool", tool_call_id="call_current", content="当前查询结果"),
+        ]
+        before = copy.deepcopy(messages)
+        request = NS(prompt="当前问题", func_tool=ToolSet(tools=[_DummyTool("lookup")]))
+
+        projected, stats = project_wire_messages(messages, event=event, req=request)
+
+        self.assertEqual(stats.reasoning_trimmed, 1)
+        self.assertEqual(messages, before)
+        self.assertEqual(projected[0].content, [TextPart(text="已完成查询")])
+        self.assertEqual(projected[0].tool_calls, [old_call])
+        self.assertEqual(projected[1].content, "旧查询结果")
+        self.assertEqual(projected[2].content, "当前问题")
+        self.assertEqual(projected[3].content[0].think, "当前工具循环的推理")
+        self.assertEqual(projected[3].tool_calls, [current_call])
+        self.assertEqual(projected[4].content, "当前查询结果")
+        self.assertTrue(tool_call_pairing_is_legal(projected))
+
     async def test_managed_turn_projects_all_repairs_with_zero_context_rebased(self):
         from astrbot.core.astr_agent_runtime.history import ConversationHistoryObserver
 
@@ -218,11 +260,11 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("call_stray_orphan", wire_dump)
         # Missing tool result for web_search was synthesized on wire.
         self.assertIn(MISSING_TOOL_RESULT_TEXT, wire_dump)
-        # Replayed reasoning trimmed and <pc_instr> moved ahead of <pc_tts>.
+        # Historical reasoning is omitted and <pc_instr> moved ahead of <pc_tts>.
         assistant_wire = [m for m in wire if m.role == "assistant" and isinstance(m.content, list)][0]
-        self.assertNotIn("中文重演2", assistant_wire.content[0].think)
+        self.assertFalse(any(part.type == "think" for part in assistant_wire.content))
         self.assertEqual(
-            assistant_wire.content[1].text,
+            assistant_wire.content[0].text,
             "<pc_instr>语气轻一点。</pc_instr>\n<pc_tts>晚安啦。</pc_tts>",
         )
 

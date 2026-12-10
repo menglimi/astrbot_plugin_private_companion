@@ -148,7 +148,7 @@ class JudgeDuplicateGuardTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(cached.allowed)
         self.assertEqual(cached.category, "duplicate")
 
-        # Also verify PersonaJudge.withheld() always populates skip_reason='persona_review'.
+        # PersonaJudge.withheld() records truthful non-review skip_reason and score=None (never fake persona_review).
         contact_row = self.contacts(app)[0]
         raw = json.loads(contact_row["record_json"])
         raw["decision"] = "judge_pending"
@@ -167,7 +167,9 @@ class JudgeDuplicateGuardTests(JudgeFixture, unittest.IsolatedAsyncioTestCase):
                 (contact_row["contact_id"],),
             )[0]
         )
-        self.assertEqual((updated["decision"], updated["skip_reason"]), ("skip", "persona_review"))
+        self.assertEqual((updated["decision"], updated["skip_reason"]), ("skip", "judge_unavailable"))
+        self.assertEqual(updated["judge"]["decision"], "withheld")
+        self.assertIsNone(updated["judge"]["score"])
 
 
 if __name__ == "__main__":

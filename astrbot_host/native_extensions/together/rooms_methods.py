@@ -234,6 +234,7 @@ class TogetherRoomsMethods:
             if isinstance(close_task, asyncio.Task) and (not close_task.done()):
                 close_task.cancel()
             return room
+        await self._evict_detached_room_if_at_quota(ticket.user_id)
         self._enforce_room_quota(ticket.user_id)
         room = RoomSession(room_id=uuid.uuid4().hex, ticket_token=ticket.token, mode=room_mode, user_id=ticket.user_id, websocket=websocket, native_v2=ticket.native_v2)
         room.call_tts_language = self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
@@ -255,6 +256,37 @@ class TogetherRoomsMethods:
                 if not getattr(room, 'integration_closed', False):
                     seen[room.room_id] = room
         return list(seen.values())
+
+    async def _evict_detached_room_if_at_quota(self, user_id: str) -> None:
+        """Close the oldest detached room when this user needs a new room slot."""
+        max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
+        if max_per_user <= 0:
+            return
+        detached_rooms = getattr(self, 'detached_rooms', None) or {}
+        while True:
+            user_rooms = [room for room in self._active_unique_rooms() if room.user_id == user_id]
+            if len(user_rooms) < max_per_user:
+                return
+            detached_candidates = [
+                room for room in user_rooms
+                if room.resume_token and detached_rooms.get(room.resume_token) is room
+                and not any(
+                    getattr(member, 'websocket', None) is not None
+                    and not bool(getattr(member.websocket, 'closed', False))
+                    for member in (getattr(room, 'members', None) or {}).values()
+                )
+            ]
+            if not detached_candidates:
+                return
+            victim = min(
+                detached_candidates,
+                key=lambda room: float(getattr(room, 'created_at', 0.0) or 0.0),
+            )
+            logger.info(
+                '[TogetherCompanion] 释放已挂起旧房间以腾出新房间配额: room=%s mode=%s user=%s',
+                victim.room_id[:10], victim.mode, user_id or '未指定',
+            )
+            await self.close_room(victim)
 
     def _enforce_room_quota(self, user_id: str) -> None:
         max_total = int(getattr(self, 'max_total_rooms', self.DEFAULT_MAX_TOTAL_ROOMS))

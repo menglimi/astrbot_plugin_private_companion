@@ -10,6 +10,10 @@ from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
+from .projection_policy import (
+    DEFAULT_STATE_PROJECTION_STYLE,
+    STATE_PROJECTION_STYLES,
+)
 from .settings_scope import PRESENCE_FIELDS, PhysicalSettingsOwner, role_preference
 from ..background_gate import (
     DEFAULT_BACKGROUND_GATE_ENGINE,
@@ -53,6 +57,7 @@ DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     "energy_enabled": True, "sleep_enabled": True, "busy_enabled": True, "location_enabled": True,
     "reply_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
     "proactive_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "state_projection_style": DEFAULT_STATE_PROJECTION_STYLE,
     "reply_cycle_hint_mode": DEFAULT_REPLY_CYCLE_HINT_MODE,
     "energy_expression_prompt": "", "hunger_expression_prompt": "", "health_expression_prompt": "",
     "home_show_energy": True, "home_show_health": True, "home_show_hunger": True,
@@ -124,6 +129,15 @@ def validate_reply_cycle_hint_mode(values):
         raise ConfigurationError(
             "state_cycle_hint_mode_invalid",
             "reply_cycle_hint_mode must be 'default', 'phase_preference', or 'off'",
+        )
+
+
+def validate_state_projection_style(values):
+    style = values.get("state_projection_style", DEFAULT_STATE_PROJECTION_STYLE)
+    if type(style) is not str or style not in STATE_PROJECTION_STYLES:
+        raise ConfigurationError(
+            "state_projection_style_invalid",
+            "state_projection_style must be 'structured' or 'embodied_prose'",
         )
 
 
@@ -297,6 +311,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_background_gate_engine(values)
         validate_presence_priority(values)
         validate_injection_modes(values)
+        validate_state_projection_style(values)
         validate_reply_cycle_hint_mode(values)
         validate_maintenance_context(values)
         return result
@@ -326,6 +341,7 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_background_gate_engine(proposed)
             validate_presence_priority(proposed)
             validate_injection_modes(proposed)
+            validate_state_projection_style(proposed)
             validate_reply_cycle_hint_mode(proposed)
             validate_maintenance_context(proposed)
             saved = super().write(target, fields, changes=changes, reset=reset,

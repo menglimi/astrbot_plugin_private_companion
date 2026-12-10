@@ -71,7 +71,7 @@ DEFAULTS = {
     "private_application_enabled": True,
     "group_application_enabled": True,
     "sample_review_enabled": False,
-    "style_review_enabled": True,
+    "style_review_enabled": False,
     "group_daily_batch_limit": 6,
     "group_new_messages": 20,
     "group_member_mode": "all",
@@ -470,7 +470,7 @@ class ExpressionLearningSettings:
     private_application_enabled: bool = True
     group_application_enabled: bool = True
     sample_review_enabled: bool = False
-    style_review_enabled: bool = True
+    style_review_enabled: bool = False
     group_daily_batch_limit: int = 6
     group_new_messages: int = 20
     group_member_mode: str = "all"

@@ -1,0 +1,292 @@
+"""Policy registry for private rest-sleep inbound handling (defer_15m vs hold_until_wake).
+
+Uses a clean ``Protocol + PolicyRegistry`` boundary so ``rest_gate.py`` retains its
+original bounded 900s ``ConversationFlow`` contract untouched, while opt-in
+``hold_until_wake`` silently records inbound private messages into ``rest_backlog``
+before ``begin_inflight_turn`` and skips ``watchdog.note_chat_input()``.
+
+Zero hardcoded keyword/crisis/emotion wordlists are defined here: urgent wake-up
+delegates strictly to existing ``has_hard_crisis_signal`` and Laya
+``turn_intent_bundle`` (``wake_urgency == "urgent"``).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from types import MappingProxyType
+from typing import Any, Literal, Protocol
+
+from companion_v2.configuration.models import ConfigurationError
+from companion_v2.decision.turn_intent_bundle import (
+    coerce_turn_intent_bundle,
+    has_hard_crisis_signal,
+)
+from companion_v2.execution.models import digest, stamp
+from companion_v2.foundation.refs import SourceRef, VersionRef, normalize_utc
+from companion_v2.sources.models import SourceRecord
+from companion_v2.sources.repositories import SourceRepository
+
+
+REST_SLEEP_ACTION_DEFER = "defer_15m"
+REST_SLEEP_ACTION_HOLD = "hold_until_wake"
+REST_SLEEP_ACTIONS = (REST_SLEEP_ACTION_DEFER, REST_SLEEP_ACTION_HOLD)
+DEFAULT_REST_SLEEP_ACTION = REST_SLEEP_ACTION_DEFER
+PRIVATE_SLEEP_HOLD_REASON = "private_sleep_hold"
+REST_BACKLOG_SOURCE_OWNER = "role.life.rest_backlog"
+
+
+@dataclass(frozen=True)
+class RestActionOutcome:
+    kind: Literal["defer", "hold_backlog", "wake_now"]
+    defer_until: datetime | None
+    record_backlog: bool
+    reason: str
+
+
+class RestSleepActionPolicy(Protocol):
+    name: str
+
+    def decide(
+        self,
+        *,
+        now: datetime,
+        sleep: dict[str, Any],
+        inbound_text: str,
+        turn_intent_bundle: Any = None,
+    ) -> RestActionOutcome:
+        ...
+
+
+class Defer15mClassicPolicy:
+    """Preserves the original bounded 900s rest-gate deferral contract."""
+
+    name = REST_SLEEP_ACTION_DEFER
+
+    def decide(
+        self,
+        *,
+        now: datetime,
+        sleep: dict[str, Any],
+        inbound_text: str,
+        turn_intent_bundle: Any = None,
+    ) -> RestActionOutcome:
+        del now, inbound_text, turn_intent_bundle
+        return RestActionOutcome(
+            kind="defer",
+            defer_until=sleep.get("wake_at"),
+            record_backlog=False,
+            reason="defer_15m_classic",
+        )
+
+
+class HoldUntilWakeNaturalPolicy:
+    """True-sleep silent hold: wakes only on hard crisis or Laya urgent intent."""
+
+    name = REST_SLEEP_ACTION_HOLD
+
+    def decide(
+        self,
+        *,
+        now: datetime,
+        sleep: dict[str, Any],
+        inbound_text: str,
+        turn_intent_bundle: Any = None,
+    ) -> RestActionOutcome:
+        del now
+        if has_hard_crisis_signal(inbound_text):
+            return RestActionOutcome(
+                kind="wake_now",
+                defer_until=None,
+                record_backlog=False,
+                reason="hard_safety_crisis",
+            )
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("wake_urgency"):
+            if bundle.wake_urgency == "urgent":
+                return RestActionOutcome(
+                    kind="wake_now",
+                    defer_until=None,
+                    record_backlog=False,
+                    reason="laya_wake_urgent",
+                )
+        return RestActionOutcome(
+            kind="hold_backlog",
+            defer_until=sleep.get("wake_at"),
+            record_backlog=True,
+            reason=PRIVATE_SLEEP_HOLD_REASON,
+        )
+
+
+REST_SLEEP_ACTION_REGISTRY: Mapping[str, RestSleepActionPolicy] = MappingProxyType({
+    REST_SLEEP_ACTION_DEFER: Defer15mClassicPolicy(),
+    REST_SLEEP_ACTION_HOLD: HoldUntilWakeNaturalPolicy(),
+})
+
+
+def normalize_rest_sleep_action(value: Any, *, strict: bool = False) -> str:
+    raw = str(value or "").strip().lower()
+    if raw in REST_SLEEP_ACTION_REGISTRY:
+        return raw
+    if strict:
+        raise ConfigurationError(
+            "rest_gate_settings_invalid",
+            "rest_sleep_action must be 'defer_15m' or 'hold_until_wake'",
+        )
+    return DEFAULT_REST_SLEEP_ACTION
+
+
+def resolve_rest_sleep_action(name: str | None) -> RestSleepActionPolicy:
+    normalized = normalize_rest_sleep_action(name, strict=False)
+    return REST_SLEEP_ACTION_REGISTRY[normalized]
+
+
+def _publish_backlog_source(runtime, context, *, text: str, event_id: str, now: datetime) -> SourceRef | None:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return None
+    try:
+        identifier = "rest-backlog-" + digest([context.key, event_id or stamp(now), cleaned])
+        ref = SourceRef(
+            identifier,
+            REST_BACKLOG_SOURCE_OWNER,
+            context.scope,
+            VersionRef(identifier, 1),
+            now,
+        )
+        SourceRepository(runtime).publish(
+            SourceRecord(ref, context.audience, digest(cleaned), cleaned),
+            observed_at=now,
+        )
+        return ref
+    except Exception:
+        return None
+
+
+def private_sleep_hold_decision(
+    runtime,
+    context,
+    *,
+    now: datetime,
+    text: str = "",
+    event_id: str = "",
+    source: SourceRef | None = None,
+    capability: str = "",
+    turn_intent_bundle: Any = None,
+    settings=None,
+) -> dict[str, Any]:
+    """Evaluate private true-sleep silent hold before ``begin_inflight_turn``.
+
+    Aligned with ``group_sleep_mute_decision``: only activates when the role has an
+    active execution-confirmed sleep receipt AND ``role.life.rest_sleep_action`` is
+    set to ``hold_until_wake`` (default ``defer_15m`` is a zero-impact no-op here).
+    """
+    from . import rest_gate
+
+    utc_now = normalize_utc(now, field="rest sleep hold time")
+    life_settings = settings or rest_gate.read_settings(runtime, context)
+    action_name = normalize_rest_sleep_action(
+        getattr(life_settings, "rest_sleep_action", DEFAULT_REST_SLEEP_ACTION),
+        strict=False,
+    )
+    policy = resolve_rest_sleep_action(action_name)
+    if action_name != REST_SLEEP_ACTION_HOLD:
+        return {
+            "held": False,
+            "resting": False,
+            "action": action_name,
+            "outcome": "defer",
+            "reason": "defer_15m_classic",
+            "sleep": None,
+            "wake_at": None,
+            "recorded_backlog": False,
+        }
+
+    sleep = rest_gate.active_sleep_execution(runtime, context, now=utc_now)
+    if not sleep.get("resting"):
+        return {
+            "held": False,
+            "resting": False,
+            "action": action_name,
+            "outcome": "wake_now",
+            "reason": sleep.get("reason") or "not_sleeping",
+            "sleep": sleep.get("sleep"),
+            "wake_at": sleep.get("wake_at"),
+            "recorded_backlog": False,
+        }
+
+    state = rest_gate.document(runtime, context)
+    grace = rest_gate.awake_grace(state, now=utc_now)
+    grace_key = rest_gate.sleep_grace_key(sleep)
+    if grace.get("active") and grace_key is not None and grace.get("sleep") == grace_key:
+        return {
+            "held": False,
+            "resting": True,
+            "action": action_name,
+            "outcome": "wake_now",
+            "reason": "awake_grace",
+            "sleep": sleep.get("sleep"),
+            "wake_at": sleep.get("wake_at"),
+            "recorded_backlog": False,
+        }
+
+    outcome = policy.decide(
+        now=utc_now,
+        sleep=sleep,
+        inbound_text=text,
+        turn_intent_bundle=turn_intent_bundle,
+    )
+    recorded_backlog = False
+    if outcome.kind == "hold_backlog":
+        stored_source = source or _publish_backlog_source(
+            runtime, context, text=text, event_id=event_id, now=utc_now,
+        )
+        updated = rest_gate.append_backlog(
+            state,
+            now=utc_now,
+            settings=life_settings,
+            entry=rest_gate.backlog_entry(
+                now=utc_now,
+                reason=outcome.reason,
+                source=stored_source,
+                capability=capability,
+                sleep=sleep.get("sleep"),
+            ),
+        )
+        rest_gate.save(runtime, context, updated)
+        recorded_backlog = bool(life_settings.enable_rest_backlog_reply)
+    elif outcome.kind == "wake_now":
+        updated = rest_gate.mark_awake(
+            state, now=utc_now, settings=life_settings, sleep=grace_key,
+        )
+        rest_gate.save(runtime, context, updated)
+
+    return {
+        "held": outcome.kind == "hold_backlog",
+        "resting": True,
+        "action": action_name,
+        "outcome": outcome.kind,
+        "reason": outcome.reason,
+        "sleep": sleep.get("sleep"),
+        "wake_at": outcome.defer_until,
+        "recorded_backlog": recorded_backlog,
+    }
+
+
+__all__ = [
+    "DEFAULT_REST_SLEEP_ACTION",
+    "Defer15mClassicPolicy",
+    "HoldUntilWakeNaturalPolicy",
+    "PRIVATE_SLEEP_HOLD_REASON",
+    "REST_BACKLOG_SOURCE_OWNER",
+    "REST_SLEEP_ACTIONS",
+    "REST_SLEEP_ACTION_DEFER",
+    "REST_SLEEP_ACTION_HOLD",
+    "REST_SLEEP_ACTION_REGISTRY",
+    "RestActionOutcome",
+    "RestSleepActionPolicy",
+    "normalize_rest_sleep_action",
+    "private_sleep_hold_decision",
+    "resolve_rest_sleep_action",
+]

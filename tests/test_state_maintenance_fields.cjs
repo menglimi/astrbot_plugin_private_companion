@@ -255,8 +255,8 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   const base={schedule_simulation_mode:"orchestrated",planning_timezone:"Asia/Shanghai",planning_horizon_days:90,planning_refine_minutes:15,
     planning_max_items:12,planning_outfit_prompt_enabled:false,planning_prompt:"",planning_annual_calendars:"",planning_weather_enabled:false,
     planning_weather_location:"",planning_weather_max_age_minutes:120,planning_enabled:true,calendar_enabled:true};
-  // Omitted planning_density defaults cleanly to sparse during normalization and form rendering.
-  assert.equal(m.normalized("planning",base).planning_density,"sparse");
+  // Omitted planning_density defaults to balanced; explicit legacy sparse remains selectable.
+  assert.equal(m.normalized("planning",base).planning_density,"balanced");
   assert.equal(m.normalized("planning",{...base,planning_density:"full_day"}).planning_density,"full_day");
   const form=m.form({kind:"planning",values:{...base,planning_density:"balanced"}},String);
   assert.match(form,/data-state-field="planning_density"/);
@@ -295,6 +295,24 @@ test("普通私聊与主动联系状态注入模式支持完整状态与仅带�
   const search=m.searchEntries();
   assert.ok(search.some(item=>item.field==="reply_state_injection_mode"&&item.aliases.includes("仅带当前感受")));
   assert.ok(search.some(item=>item.field==="proactive_state_injection_mode"&&item.aliases.includes("主动联系仅带当前感受")));
+});
+
+test("普通私聊状态投影样式支持结构化与自然体感描写并保留结构化缺省",()=>{
+  const m=load();
+  assert.ok(m.fields("home").includes("state_projection_style"));
+  assert.equal(m.validField("state_projection_style","structured"),true);
+  assert.equal(m.validField("state_projection_style","embodied_prose"),true);
+  assert.equal(m.validField("state_projection_style","other"),false);
+  const values={enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,
+    energy_enabled:true,home_show_energy:true,health_enabled:true,home_show_health:true,home_only_special_health:false,
+    hunger_enabled:true,home_show_hunger:true,home_only_special_hunger:false,sleep_enabled:true,home_show_sleep:true,home_only_special_sleep:false,
+    cycle_enabled:false,home_show_cycle:true,home_only_special_cycle:false,mood_enabled:true,home_show_mood:true,
+    busy_enabled:true,home_show_busy:true,home_only_special_busy:false,location_enabled:true,home_show_location:true};
+  assert.equal(m.normalized("home",values).state_projection_style,"structured");
+  const form=m.form({kind:"home",values:{...values,state_projection_style:"embodied_prose"}},String);
+  assert.match(form,/data-state-field="state_projection_style"/);
+  assert.match(form,/自然体感描写/);
+  assert.ok(m.searchEntries().some(item=>item.field==="state_projection_style"&&item.aliases.includes("embodied_prose")));
 });
 
 test("普通聊天阶段表达建议支持默认/仅角色阶段偏好/关闭，且兼容缺省快照",()=>{

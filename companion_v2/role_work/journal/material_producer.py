@@ -1,15 +1,18 @@
 """Conservative, source-bound journal material from trusted role and conversation records."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
+from companion_v2.agenda.calendar import CalendarService
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
-from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, SourceRef, VersionRef
+from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, SourceRef, VersionRef, normalize_utc
 from companion_v2.role_work.models import (RoleActivityState, RoleArtifactJournalMeaning,
                                          RoleArtifactKind)
 from companion_v2.sources.repositories import SourceRepository
+from companion_v2.storage.runtime import table_exists
+from companion_v2.storage.versioned_records import owner_key as conversation_owner_key
 
 from .materials import JournalMaterial, MaterialKind, source_origin
 from .models import JournalContext
@@ -88,8 +91,118 @@ class RoleActivityJournalMaterialProducer:
         return JournalMaterialPage(tuple(materials), next_cursor)
 
 
+class RoleCalendarJournalMaterialProducer:
+    """Project elapsed accepted role_plan blocks on the target day as lived schedule background.
+
+    Carries no external chat ``SourceRef`` so private message withdrawal never cascades
+    into invalidating the role's own daily diary, and explicitly frames schedule blocks
+    as the role's day rhythm rather than hard external execution receipts.
+    """
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    def _day_occurrences(self, task_context: TaskContext, target: JournalContext, *, at: datetime):
+        if self.runtime is None or not table_exists(self.runtime, "calendar_records"):
+            return ()
+        observed_at = normalize_utc(at, field="journal calendar observation time")
+        zone = ZoneInfo(target.timezone)
+        target_day = date.fromisoformat(target.key.local_date)
+        day_start = datetime.combine(target_day, time.min, zone)
+        day_end = datetime.combine(target_day + timedelta(days=1), time.min, zone)
+        role_storage_key = digest(["calendar-role.v1", target.key.owner])
+        local_storage_key = conversation_owner_key(task_context)
+        rows = self.runtime.read_all(
+            """SELECT owner_key, record_id, record_json FROM calendar_records
+               WHERE owner_key IN (?, ?)
+                 AND json_extract(record_json, '$.kind') = 'role_plan'
+                 AND json_extract(record_json, '$.state') = 'accepted'
+               ORDER BY record_id""",
+            (role_storage_key, local_storage_key),
+        )
+        records_by_id = {}
+        for row in rows:
+            try:
+                record = json.loads(row["record_json"])
+            except (TypeError, ValueError):
+                continue
+            rid = record.get("id")
+            if not isinstance(rid, str) or not rid:
+                continue
+            if row["owner_key"] == role_storage_key or rid not in records_by_id:
+                records_by_id[rid] = (row["owner_key"] != role_storage_key, record)
+
+        matched = []
+        for window_owned, record in records_by_id.values():
+            if record.get("kind") != "role_plan" or record.get("state") != "accepted":
+                continue
+            sources = record.get("sources") or ()
+            if window_owned and not sources:
+                continue
+            if any(
+                not (isinstance(s, dict) and str(s.get("owner") or "").startswith("role."))
+                for s in sources
+            ):
+                continue
+            try:
+                expanded = CalendarService._window_occurrences(record, day_start, day_end)
+            except Exception:
+                continue
+            details = record.get("details") if isinstance(record.get("details"), dict) else {}
+            title = " ".join(str(record.get("title") or "").split()).strip()
+            if not title:
+                continue
+            for sequence, start_dt, duration in expanded:
+                end_dt = start_dt + duration
+                start_local = start_dt.astimezone(zone)
+                end_local = end_dt.astimezone(zone)
+                if start_local.date().isoformat() != target.key.local_date:
+                    continue
+                if end_dt.astimezone(timezone.utc) > observed_at:
+                    continue
+                cursor_key = f"{start_local.isoformat()}|{record['id']}|{sequence}"
+                raw_detail = str(details.get(str(sequence)) or record.get("detail") or "")
+                detail = " ".join(raw_detail.split()).strip()[:240]
+                span = f"{start_local.strftime('%H:%M')}–{end_local.strftime('%H:%M')}"
+                summary = f"{title}（{detail}）" if detail else title
+                material = JournalMaterial(
+                    material_id="role-plan-" + digest([record["id"], record.get("revision", 1), sequence, target.key.local_date]),
+                    kind=MaterialKind.PLAN,
+                    text=f"今日日程脉络（角色自己的生活底色，非硬性完成回执）：{span} {summary}",
+                    origin="role-calendar-plan-" + digest([record["id"], sequence]),
+                    local_date=target.key.local_date,
+                )
+                matched.append((cursor_key, material))
+        matched.sort(key=lambda pair: pair[0])
+        return tuple(matched)
+
+    def for_day(
+        self, task_context: TaskContext, target: JournalContext, *, at: datetime, limit=50, after_id=None
+    ) -> JournalMaterialPage:
+        if not isinstance(task_context, TaskContext) or not isinstance(target, JournalContext):
+            raise ValueError("calendar journal materials need an authorized task and dated scope")
+        if type(limit) is not int or not 1 <= limit <= 64:
+            raise ReferenceValidationError("journal material page size must be between 1 and 64")
+        owner = RoleOwnerRef(
+            target.scope.installation_id,
+            target.scope.bot_id,
+            task_context.role_binding.role.subject_id,
+        )
+        if task_context.scope != target.scope or target.key.owner != owner:
+            raise ReferenceValidationError("calendar journal material must retain its exact role and scope")
+        entries = self._day_occurrences(task_context, target, at=at)
+        if after_id is not None:
+            idx = next((i for i, (ckey, _) in enumerate(entries) if ckey == after_id), None)
+            if idx is None:
+                raise TaskError("journal_calendar_cursor_invalid", "calendar writing cursor is no longer valid")
+            entries = entries[idx + 1:]
+        page_slice = entries[:limit]
+        next_cursor = page_slice[-1][0] if len(entries) > limit and page_slice else None
+        return JournalMaterialPage(tuple(mat for _, mat in page_slice), next_cursor)
+
+
 class RoleConversationJournalMaterialProducer:
-    """Project authorized, non-withdrawn inbound messages as attributed dialogue."""
+    """Project authorized, non-withdrawn inbound messages and confirmed assistant replies."""
 
     def __init__(self, conversations):
         self.conversations = conversations
@@ -105,8 +218,13 @@ class RoleConversationJournalMaterialProducer:
                 or target.key.owner != owner):
             raise ReferenceValidationError("conversation material must retain its exact role and scope")
         native_prefix = "native-observation:"
+        assistant_prefix = "native-assistant:"
         if isinstance(after_id, str) and after_id.startswith(native_prefix):
             return self._native_page(task_context, target, limit=limit, after_id=after_id[len(native_prefix):])
+        if isinstance(after_id, str) and after_id.startswith(assistant_prefix):
+            return self._native_standalone_assistant_page(
+                task_context, target, limit=limit, after_id=after_id[len(assistant_prefix):],
+            )
         page = self.conversations.journal_inputs(task_context, limit=limit, after_id=after_id)
         zone = ZoneInfo(target.timezone)
         materials = []
@@ -134,13 +252,115 @@ class RoleConversationJournalMaterialProducer:
             return JournalMaterialPage(tuple(materials) + native.materials, native.next_cursor)
         return JournalMaterialPage(tuple(materials), page.next_cursor)
 
+    def _same_turn_assistant_reply(self, runtime, context, target, turn_id, now) -> str:
+        from companion_v2.conversation.native_observations import validate_observation
+        from companion_v2.memory.codec import source
+
+        if not isinstance(turn_id, str) or not turn_id:
+            return ""
+        reply_rows = runtime.read_all(
+            """SELECT * FROM conversation_native_observations
+               WHERE context_key = ? AND turn_id = ?
+                 AND kind = 'assistant' AND delivery_state = 'send_returned'
+               ORDER BY observed_at, observation_id LIMIT 4""",
+            (context.key, turn_id),
+        )
+        parts = []
+        for a_row in reply_rows:
+            try:
+                a_ref = source(json.loads(a_row["source_json"]))
+                validate_observation(runtime, a_row, context, a_ref)
+                if a_ref.scope != target.scope:
+                    continue
+                a_rec = self.conversations._read_source(a_ref, context, "text", now)
+                if a_rec.content_hash != a_row["content_hash"]:
+                    continue
+            except TaskError:
+                continue
+            cleaned = " ".join(a_rec.payload.strip().split())
+            if cleaned:
+                if len(cleaned) > 600:
+                    cleaned = cleaned[:600] + "……"
+                parts.append(cleaned)
+        return " / ".join(parts)
+
+    def _native_standalone_assistant_page(self, context, target, *, limit, after_id=None):
+        from companion_v2.conversation.native_observations import observations_available, validate_observation
+        from companion_v2.memory.codec import source
+
+        runtime = self.conversations.runtime
+        self.conversations.authorize(context)
+        if not observations_available(runtime) or limit <= 0:
+            return JournalMaterialPage((), None)
+        values = [context.key, context.key]
+        condition = ""
+        if after_id is not None:
+            cursor = runtime.read_one(
+                """SELECT observed_at FROM conversation_native_observations
+                   WHERE context_key = ? AND kind = 'assistant'
+                     AND delivery_state = 'send_returned' AND observation_id = ?""",
+                (context.key, after_id),
+            )
+            if cursor is None:
+                raise TaskError("message_cursor_invalid", "native assistant cursor belongs to another conversation")
+            condition = " AND (n.observed_at > ? OR (n.observed_at = ? AND n.observation_id > ?))"
+            values.extend((cursor["observed_at"], cursor["observed_at"], after_id))
+        values.append(limit)
+        rows = runtime.read_all(
+            """SELECT n.* FROM conversation_native_observations n
+               WHERE n.context_key = ?
+                 AND n.kind = 'assistant'
+                 AND n.delivery_state = 'send_returned'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM conversation_native_observations inp
+                     WHERE inp.context_key = ?
+                       AND inp.turn_id = n.turn_id
+                       AND inp.kind = 'input'
+                       AND inp.delivery_state = 'input_observed'
+                 )"""
+            + condition
+            + " ORDER BY n.observed_at, n.observation_id LIMIT ?",
+            tuple(values),
+        )
+        zone, materials = ZoneInfo(target.timezone), []
+        now = self.conversations.tasks.now()
+        for row in rows:
+            try:
+                reference = source(json.loads(row["source_json"]))
+                validate_observation(runtime, row, context, reference)
+                if reference.scope != target.scope:
+                    continue
+                local_date = datetime.fromisoformat(row["observed_at"]).astimezone(zone).date().isoformat()
+                if local_date != target.key.local_date:
+                    continue
+                record = self.conversations._read_source(reference, context, "text", now)
+                if record.content_hash != row["content_hash"]:
+                    raise TaskError("message_input_changed", "native journal reply no longer matches its source")
+            except TaskError:
+                continue
+            detail = " ".join(record.payload.strip().split())
+            if not detail:
+                continue
+            if len(detail) > 600:
+                detail = detail[:600] + "……"
+            materials.append(JournalMaterial(
+                material_id="conversation-reply-" + digest(row["observation_id"]),
+                kind=MaterialKind.CONVERSATION,
+                text="自己当时回应：" + detail,
+                origin="native-conversation-reply-" + digest(row["observation_id"]),
+                local_date=local_date,
+                source=reference,
+            ))
+        next_cursor = "native-assistant:" + rows[-1]["observation_id"] if len(rows) == limit else None
+        return JournalMaterialPage(tuple(materials), next_cursor)
+
     def _native_page(self, context, target, *, limit, after_id=None):
         from companion_v2.conversation.native_observations import observations_available, validate_observation
         from companion_v2.memory.codec import source
 
         runtime = self.conversations.runtime
         self.conversations.authorize(context)
-        if not observations_available(runtime):
+        if not observations_available(runtime) or limit <= 0:
             return JournalMaterialPage((), None)
         values = [context.key]
         condition = ""
@@ -156,6 +376,7 @@ class RoleConversationJournalMaterialProducer:
             WHERE context_key = ? AND kind = 'input' AND delivery_state = 'input_observed'""" + condition
             + " ORDER BY observed_at, observation_id LIMIT ?", tuple(values))
         zone, materials = ZoneInfo(target.timezone), []
+        now = self.conversations.tasks.now()
         for row in rows:
             try:
                 reference = source(json.loads(row["source_json"]))
@@ -165,7 +386,7 @@ class RoleConversationJournalMaterialProducer:
                 local_date = datetime.fromisoformat(row["observed_at"]).astimezone(zone).date().isoformat()
                 if local_date != target.key.local_date:
                     continue
-                record = self.conversations._read_source(reference, context, "text", self.conversations.tasks.now())
+                record = self.conversations._read_source(reference, context, "text", now)
                 if record.content_hash != row["content_hash"]:
                     raise TaskError("message_input_changed", "native journal input no longer matches its source")
             except TaskError:
@@ -173,13 +394,22 @@ class RoleConversationJournalMaterialProducer:
             detail = record.payload.strip()
             if len(detail) > 8192:
                 detail = detail[:8192] + "……（消息较长，仅保留开头）"
+            text = "对方当时表达：" + detail
+            reply_summary = self._same_turn_assistant_reply(runtime, context, target, row["turn_id"], now)
+            if reply_summary:
+                text = f"{text}\n自己当时回应：{reply_summary}"
             materials.append(JournalMaterial(
                 material_id="conversation-message-" + digest(row["observation_id"]),
-                kind=MaterialKind.CONVERSATION, text="对方当时表达：" + detail,
+                kind=MaterialKind.CONVERSATION, text=text,
                 origin="native-conversation-input-" + digest(row["observation_id"]),
                 local_date=local_date, source=reference))
-        cursor = "native-observation:" + rows[-1]["observation_id"] if len(rows) == limit else None
-        return JournalMaterialPage(tuple(materials), cursor)
+        if len(rows) == limit:
+            return JournalMaterialPage(tuple(materials), "native-observation:" + rows[-1]["observation_id"])
+        remaining = limit - len(rows)
+        if remaining > 0:
+            standalone = self._native_standalone_assistant_page(context, target, limit=remaining)
+            return JournalMaterialPage(tuple(materials) + standalone.materials, standalone.next_cursor)
+        return JournalMaterialPage(tuple(materials), None)
 
 
 class RoleTextArtifactJournalMaterialProducer:

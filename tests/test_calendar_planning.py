@@ -251,7 +251,7 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
 
     async def ready(self, *, automatic=False):
         host, app, context, manager = self.setup_state()
-        self.configure(manager, calendar_enabled=True, planning_enabled=True)
+        self.configure(manager, calendar_enabled=True, planning_enabled=True, planning_density="sparse")
         await self.start(host)
         app.state_maintenance.bind(context, "这是原角色，喜欢阅读也愿意休息。")
         if not automatic:

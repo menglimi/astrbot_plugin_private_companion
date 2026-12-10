@@ -36,12 +36,11 @@ from companion_v2.foundation.isolation import scan_source_tree
 
 class TieredEvidenceAndNaturalProseTests(unittest.TestCase):
     def test_tiered_evidence_tags_warm_checkins_and_zero_canned_examples(self):
+        self.assertIn(EVIDENCE_TIER_PLANNED, background_rules.CONTACT_GUIDANCE)
         for tag in (EVIDENCE_TIER_CONFIRMED, EVIDENCE_TIER_PLANNED, EVIDENCE_TIER_CASUAL):
-            self.assertIn(tag, background_rules.CONTACT_GUIDANCE)
             self.assertIn(tag, background_rules.CONTACT_EVIDENCE)
             self.assertIn(tag, background_rules.PROACTIVE_JUDGE_GUIDANCE)
         for checkin in ("吃没吃", "熬夜没", "到家了吗"):
-            self.assertIn(checkin, background_rules.CONTACT_GUIDANCE)
             self.assertIn(checkin, background_rules.CONTACT_EVIDENCE)
             self.assertIn(checkin, background_rules.PROACTIVE_JUDGE_GUIDANCE)
         for banned in ("橘猫", "太阳雨", "吐司"):

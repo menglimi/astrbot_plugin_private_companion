@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import date
 import json
 
-from companion_v2.execution.models import TaskError, digest, require
+from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
@@ -118,10 +118,16 @@ class RoleLifeManagement:
         data = {"kind": key.kind.value, "local_date": key.local_date, "revision": head.revision,
                 "state": head.state.value, "body": None, "afterglow": None, "recall": None,
                 "summary": None, "dream_fragments": [], "unavailable_reason": None,
+                "unavailable_details": {}, "dependent_journals": [],
                 "view_token": self.token(operator, access, entry_key, head.revision)}
         if head.state is JournalState.ACTIVE:
             try:
-                entry = journal.get(key, observed_at=now)
+                entry = journal.get_for_audience(
+                    key,
+                    scope=self.context.scope,
+                    recipient=self.context.actor.subject,
+                    observed_at=now,
+                )
                 for source in entry.draft.sources:
                     require(journal.sources.validate_reference_for_audience(source,
                         recipient=self.context.actor.subject, observed_at=now))
@@ -132,7 +138,42 @@ class RoleLifeManagement:
                     data.update(summary=derived.material.summary, dream_fragments=derived.material.dream_fragments)
             except TaskError as error:
                 data["unavailable_reason"] = error.code
+                data["unavailable_details"] = error.details
         return data
+
+    def _journal_dependency_index(self):
+        rows = self.runtime.read_all(
+            """SELECT * FROM role_journals WHERE owner_key = ? AND state = 'active'
+               AND json_extract(context_json, '$.scope') = json(?)""",
+            (digest(self.owner), encode(self.context.scope)),
+        )
+        children = {}
+        for row in rows:
+            try:
+                entry = codec.entry_from_row(row)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if entry.draft.context.scope != self.context.scope:
+                continue
+            child_key = entry.reference.key
+            for dependency in entry.draft.journals:
+                children.setdefault(dependency.key, set()).add(child_key)
+        return children
+
+    @staticmethod
+    def _journal_dependents(key, children):
+        descendants = set()
+        pending = [key]
+        while pending:
+            current = pending.pop()
+            for child in children.get(current, ()):
+                if child not in descendants and child != key:
+                    descendants.add(child)
+                    pending.append(child)
+        return [
+            {"kind": item.kind.value, "local_date": item.local_date}
+            for item in sorted(descendants, key=lambda item: (item.local_date, item.kind.value))
+        ]
 
     def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None):
         access = self.authorize(operator)
@@ -172,6 +213,7 @@ class RoleLifeManagement:
                 tuple(entry_keys),
             ):
                 deriv_cache[drow["entry_key"]] = drow
+        dependency_index = self._journal_dependency_index() if rows else {}
         journals = []
         distinct_dates = set()
         last_local_date = None
@@ -180,7 +222,11 @@ class RoleLifeManagement:
             distinct_dates.add(target.key.local_date)
             last_local_date = target.key.local_date
             if target.scope == self.context.scope:
-                journals.append(self._journal(target.key, operator, access, now=now, row=row, target=target))
+                journal = self._journal(target.key, operator, access, now=now, row=row, target=target)
+                dependents = self._journal_dependents(target.key, dependency_index)
+                journal["dependent_journals"] = dependents[:20]
+                journal["dependent_journal_count"] = len(dependents)
+                journals.append(journal)
         archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
                                                        after_id=after_activity, limit=31)
         activities = archive[:30]

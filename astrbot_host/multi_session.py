@@ -1923,6 +1923,30 @@ class MultiHostSession:
                 if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 if context.scope.kind is ScopeKind.PRIVATE:
+                    from companion_v2.role_work.life.rest_actions import (
+                        PRIVATE_SLEEP_HOLD_REASON,
+                        private_sleep_hold_decision,
+                    )
+                    from .turn_intent_router import get_event_turn_intent_bundle
+                    sleep_hold = await asyncio.to_thread(
+                        private_sleep_hold_decision,
+                        self.runtime,
+                        context,
+                        now=self.now(),
+                        text=captured.text,
+                        event_id=captured.event_id,
+                        turn_intent_bundle=get_event_turn_intent_bundle(event),
+                    )
+                    if sleep_hold["held"]:
+                        logger.info(
+                            "[CompanionV2] 角色真睡眠静默挂起私聊 target=%s event_id=%s sleep=%s wake_at=%s",
+                            target.target_id, captured.event_id,
+                            sleep_hold.get("sleep"), sleep_hold.get("wake_at"),
+                        )
+                        return Outcome.failed(
+                            PRIVATE_SLEEP_HOLD_REASON,
+                            "role is actively sleeping and holding private messages until wake",
+                        )
                     await self._prepare_telegram_media(event, context)
                     self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])

@@ -82,6 +82,21 @@ class RoleJournalService:
         return tuple(codec.head_from_row(row) for row in rows)
 
     def _validated(self, key, at, *, expected_revision=None, forbidden=None, scope=None, recipient=None):
+        def dependency_changed(dependency_key, expected, current):
+            details = {}
+            if scope is not None:
+                details["dependency"] = {
+                    "kind": dependency_key.kind.value,
+                    "local_date": dependency_key.local_date,
+                    "expected_revision": expected,
+                    "current_revision": current,
+                }
+            return TaskError(
+                "journal_dependency_changed",
+                "journal input revision is no longer current",
+                details=details,
+            )
+
         batch = self._read_only_batch(at) if forbidden is None else None
         validated_cache = (
             batch.extras.setdefault("role_journal.validated", {})
@@ -98,14 +113,14 @@ class RoleJournalService:
             cached_root = validated_cache.get(key)
             if cached_root is not None:
                 if expected_revision is not None and cached_root.reference.revision != expected_revision:
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
+                    raise dependency_changed(key, expected_revision, cached_root.reference.revision)
                 return cached_root
         if audience_cache is not None:
             cached_audience = audience_cache.get(key)
             if cached_audience is not None:
                 cached_root, _ = cached_audience
                 if expected_revision is not None and cached_root.reference.revision != expected_revision:
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
+                    raise dependency_changed(key, expected_revision, cached_root.reference.revision)
                 return cached_root
         pending = [(key, expected_revision)]
         checked = {}
@@ -120,12 +135,12 @@ class RoleJournalService:
                 raise TaskError("journal_dependency_cycle", "journal writing cannot depend on itself indirectly")
             if current in checked:
                 if expected is not None and checked[current] != expected:
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
+                    raise dependency_changed(current, expected, checked[current])
                 continue
             if validated_cache is not None and current in validated_cache:
                 cached_entry = validated_cache[current]
                 if expected is not None and cached_entry.reference.revision != expected:
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
+                    raise dependency_changed(current, expected, cached_entry.reference.revision)
                 if result is None:
                     result = cached_entry
                 checked[current] = cached_entry.reference.revision
@@ -135,9 +150,18 @@ class RoleJournalService:
             if audience_cache is not None and current in audience_cache:
                 cached_entry, cached_ancestry = audience_cache[current]
                 if expected is not None and cached_entry.reference.revision != expected:
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
-                if any(k in checked and checked[k] != rev for k, rev in cached_ancestry.items()):
-                    raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
+                    raise dependency_changed(current, expected, cached_entry.reference.revision)
+                mismatch = next(
+                    ((dependency_key, checked[dependency_key], revision)
+                     for dependency_key, revision in cached_ancestry.items()
+                     if dependency_key in checked and checked[dependency_key] != revision),
+                    None,
+                )
+                if mismatch is not None:
+                    dependency_key, current_revision, expected_dependency_revision = mismatch
+                    raise dependency_changed(
+                        dependency_key, expected_dependency_revision, current_revision,
+                    )
                 if len(checked.keys() | cached_ancestry.keys()) > 64:
                     raise TaskError("journal_dependency_limit", "foreground journal ancestry exceeds its read budget")
                 if result is None:
@@ -148,8 +172,6 @@ class RoleJournalService:
             row = self._row(current, batch=batch)
             if row is None or row["state"] != JournalState.ACTIVE.value:
                 raise TaskError("journal_unavailable", "journal date is absent or deleted")
-            if expected is not None and row["revision"] != expected:
-                raise TaskError("journal_dependency_changed", "journal input revision is no longer current")
             entry_key = row["entry_key"]
             entry = None
             if entry_cache is not None:
@@ -169,6 +191,8 @@ class RoleJournalService:
                 if (entry.updated_at > at
                         or current.local_date > at.astimezone(ZoneInfo(entry.draft.context.timezone)).date().isoformat()):
                     raise TaskError("journal_not_active", "journal is not available at this time")
+            if expected is not None and row["revision"] != expected:
+                raise dependency_changed(current, expected, row["revision"])
             if result is None:
                 result = entry
             checked[current] = entry.reference.revision
@@ -407,5 +431,17 @@ class RoleJournalService:
             if row is None:
                 return None
             if row["entry_revision"] != entry.reference.revision:
-                raise TaskError("journal_dependency_changed", "derived material belongs to an older journal")
+                details = {}
+                if _validated_entry is not None:
+                    details["dependency"] = {
+                        "kind": key.kind.value,
+                        "local_date": key.local_date,
+                        "expected_revision": row["entry_revision"],
+                        "current_revision": entry.reference.revision,
+                    }
+                raise TaskError(
+                    "journal_dependency_changed",
+                    "derived material belongs to an older journal",
+                    details=details,
+                )
             return codec.derivatives_from_json(row["record_json"])

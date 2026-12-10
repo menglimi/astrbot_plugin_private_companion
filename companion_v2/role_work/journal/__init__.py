@@ -4,6 +4,7 @@ from .models import (DerivativeRecord, DreamRecall, JournalContext, JournalDeriv
                      JournalEntry, JournalHead, JournalKey, JournalKind, JournalOrigin, JournalReceipt, JournalRef, JournalState)
 from .service import RoleJournalService
 from .material_producer import (JournalMaterialPage, RoleActivityJournalMaterialProducer,
+                                RoleCalendarJournalMaterialProducer,
                                 RoleConversationJournalMaterialProducer,
                                 RoleTextArtifactJournalMaterialProducer)
 from .materials import JournalMaterial, MaterialKind
@@ -13,6 +14,6 @@ from .reading_materials import RoleReadingJournalMaterialProducer
 __all__ = ["DerivativeRecord", "DreamRecall", "JournalContext", "JournalDerivatives", "JournalDraft",
            "JournalEntry", "JournalHead", "JournalKey", "JournalKind", "JournalOrigin", "JournalReceipt",
            "JournalRef", "JournalState", "RoleJournalService", "JournalMaterial", "MaterialKind",
-           "JournalMaterialPage", "RoleActivityJournalMaterialProducer", "RoleConversationJournalMaterialProducer",
-           "RoleTextArtifactJournalMaterialProducer", "RoleReadingJournalMaterialProducer",
-           "JournalDayMaterials", "JournalMaterialCollector"]
+           "JournalMaterialPage", "RoleActivityJournalMaterialProducer", "RoleCalendarJournalMaterialProducer",
+           "RoleConversationJournalMaterialProducer", "RoleTextArtifactJournalMaterialProducer",
+           "RoleReadingJournalMaterialProducer", "JournalDayMaterials", "JournalMaterialCollector"]

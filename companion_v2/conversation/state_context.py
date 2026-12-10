@@ -23,8 +23,15 @@ from companion_v2.role_work.state import humanized, mood
 from companion_v2.role_work.state.configuration import (
     DEFAULT_REPLY_CYCLE_HINT_MODE,
     DEFAULT_STATE_INJECTION_MODE,
+    DEFAULT_STATE_PROJECTION_STYLE,
     REPLY_CYCLE_HINT_MODES,
     STATE_INJECTION_MODES,
+    STATE_PROJECTION_STYLES,
+)
+from companion_v2.role_work.state.projection_policy import (
+    EMBODIED_PROSE_STATE_INSTRUCTION,
+    STATE_PROJECTION_STYLE_EMBODIED_PROSE,
+    resolve_state_projection_policy,
 )
 from companion_v2.role_work.state.cycle_prompts import reply_instruction
 from companion_v2.role_work.state.service import (
@@ -208,7 +215,9 @@ class ConversationStateContext:
                 **({"humanized_max_facets": max_facets} if max_facets else {}),
                 **({"humanized_max_chars": max_chars} if max_chars else {}),
                 "state_injection_mode": self._injection_mode(context),
-                "cycle_hint_mode": self._cycle_hint_mode(context)}
+                "cycle_hint_mode": self._cycle_hint_mode(context),
+                **({"state_projection_style": proj_style}
+                   if (proj_style := self._projection_style(context)) != DEFAULT_STATE_PROJECTION_STYLE else {})}
         except TaskError:
             return None
 
@@ -254,6 +263,15 @@ class ConversationStateContext:
             return DEFAULT_REPLY_CYCLE_HINT_MODE
         return mode if type(mode) is str and mode in REPLY_CYCLE_HINT_MODES else DEFAULT_REPLY_CYCLE_HINT_MODE
 
+    def _projection_style(self, context):
+        """Seal the state projection style (structured vs embodied_prose) alongside the snapshot."""
+        try:
+            values, _token = self.service.settings(context)
+            style = values.get("state_projection_style", DEFAULT_STATE_PROJECTION_STYLE)
+        except (TaskError, ValueError, KeyError):
+            return DEFAULT_STATE_PROJECTION_STYLE
+        return style if type(style) is str and style in STATE_PROJECTION_STYLES else DEFAULT_STATE_PROJECTION_STYLE
+
     def contributions(self, snapshot, context, at, *, historical=False, fallback_source=None):
         if snapshot is None:
             return ()
@@ -288,11 +306,13 @@ class ConversationStateContext:
         sealed_fields.discard("cycle_hint_mode")
         sealed_fields.discard("calendar_remaining")
         sealed_fields.discard("schedule_timezone")
+        sealed_fields.discard("state_projection_style")
         intensity = snapshot.get("humanized_intensity")
         humanized_max_facets = snapshot.get("humanized_max_facets", 0)
         humanized_max_chars = snapshot.get("humanized_max_chars", 0)
         injection_mode = snapshot.get("state_injection_mode", DEFAULT_STATE_INJECTION_MODE)
         cycle_hint_mode = snapshot.get("cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+        projection_style = snapshot.get("state_projection_style", DEFAULT_STATE_PROJECTION_STYLE)
         schedule_fields = {"schedule_simulation_mode", "calendar", "schedule_source"}
         has_schedule = sealed_fields & schedule_fields
         base_fields = sealed_fields - schedule_fields
@@ -308,6 +328,7 @@ class ConversationStateContext:
                     or not 0 <= humanized_max_chars <= humanized.MAX_HUMANIZED_CHARS)
                 or (type(injection_mode) is not str or injection_mode not in STATE_INJECTION_MODES)
                 or (type(cycle_hint_mode) is not str or cycle_hint_mode not in REPLY_CYCLE_HINT_MODES)
+                or (type(projection_style) is not str or projection_style not in STATE_PROJECTION_STYLES)
                 or "projection_version" in snapshot and (type(snapshot["projection_version"]) is not int
                     or snapshot["projection_version"] not in (2, 3))
                 or snapshot.get("projection_version") == 3 and snapshot.get("storage") not in ("role", "window")
@@ -356,8 +377,16 @@ class ConversationStateContext:
 
         scope_kind = getattr(getattr(context, "scope", None), "kind", None)
         feeling_only = injection_mode == "feeling_only" or intensity == 0
-        if feeling_only:
-            projected_simulation = project_feeling_only_simulation(state, scope_kind=scope_kind)
+        projection_policy = resolve_state_projection_policy(projection_style)
+        projected_simulation = projection_policy.project(
+            state,
+            scope_kind=scope_kind,
+            cycle_hint_mode=cycle_hint_mode,
+            feeling_only=feeling_only,
+            feeling_projector=project_feeling_only_simulation,
+            cycle_off_projector=project_cycle_hint_off_simulation,
+        )
+        if projection_style == STATE_PROJECTION_STYLE_EMBODIED_PROSE or feeling_only:
             role_state_payload = {
                 "simulation": projected_simulation,
                 **({"activities": activities} if activities.get("items") else {}),
@@ -365,15 +394,6 @@ class ConversationStateContext:
                    if snapshot.get("projection_version") in (2, 3) else {}),
             }
         else:
-            projected_simulation = (
-                project_cycle_hint_off_simulation(state)
-                if cycle_hint_mode == "off"
-                else state
-            )
-            if scope_kind is ScopeKind.GROUP:
-                projected_simulation = PrivacyBoundaryEnforcer.strip_private_role_state(
-                    projected_simulation, scope_kind=ScopeKind.GROUP,
-                )
             role_state_payload = {
                 "simulation": projected_simulation,
                 "activities": activities,
@@ -578,8 +598,23 @@ class ConversationStateContext:
                     pass
         return False
 
+    @staticmethod
+    def is_embodied_prose(materials):
+        for item in materials:
+            if item.purpose == "role_state":
+                try:
+                    simulation = json.loads(item.payload).get("simulation")
+                    if (isinstance(simulation, dict)
+                            and simulation.get("projection_style") == STATE_PROJECTION_STYLE_EMBODIED_PROSE):
+                        return True
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    pass
+        return False
+
     @classmethod
     def base_instruction(cls, materials):
+        if cls.is_embodied_prose(materials):
+            return EMBODIED_PROSE_STATE_INSTRUCTION
         return FEELING_ONLY_STATE_INSTRUCTION if cls.is_feeling_only(materials) else STATE_INSTRUCTION
 
     @staticmethod
@@ -632,7 +667,9 @@ class ConversationStateContext:
                     intensity = None
         for projection in simulations:
             simulation = projection["simulation"]
-            if simulation.get("mode") == "feeling_only" or intensity == 0:
+            if (simulation.get("mode") == "feeling_only"
+                    or simulation.get("projection_style") == STATE_PROJECTION_STYLE_EMBODIED_PROSE
+                    or intensity == 0):
                 continue
             dynamics = simulation.get("mood_dynamics") or {}
             hint_mode = cycle_hint_mode
@@ -653,8 +690,12 @@ class ConversationStateContext:
         blocks.extend(schedule_instruction(item, include_items=False) for item in schedules)
         if intensity:
             # Zero injects nothing at all; a positive dial adds one bounded block.
-            blocks.extend(humanized.instruction(
-                projection["simulation"], intensity=intensity,
-                max_facets=max_facets, max_chars=max_chars,
-            ) for projection in simulations)
+            blocks.extend(
+                humanized.instruction(
+                    projection["simulation"], intensity=intensity,
+                    max_facets=max_facets, max_chars=max_chars,
+                )
+                for projection in simulations
+                if projection["simulation"].get("projection_style") != STATE_PROJECTION_STYLE_EMBODIED_PROSE
+            )
         return "".join(blocks)

@@ -169,7 +169,7 @@ const NEW_KINDS = {
       'sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes',
       'reading_enabled', 'derive_enabled', 'diary_style_prompt', 'dream_theme_candidates',
       'dream_mixed_themes_enabled', 'dream_intimate_theme_enabled', 'dream_afterglow_mode',
-      'enable_rest_reply_simulation', 'rest_reply_mode', 'rest_reply_probability',
+      'enable_rest_reply_simulation', 'rest_sleep_action', 'rest_reply_mode', 'rest_reply_probability',
       'rest_reply_llm_threshold', 'rest_reply_active_windows', 'rest_reply_awake_grace_minutes',
       'enable_rest_backlog_reply', 'rest_backlog_max_messages'].map(name => [name,
       ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes'].includes(name)
@@ -179,7 +179,7 @@ const NEW_KINDS = {
       reading_enabled: false, derive_enabled: true,
       diary_style_prompt: '', dream_theme_candidates: '', dream_mixed_themes_enabled: false,
       dream_intimate_theme_enabled: false, dream_afterglow_mode: 'auto',
-      enable_rest_reply_simulation: false, rest_reply_mode: 'probability', rest_reply_probability: 18,
+      enable_rest_reply_simulation: false, rest_sleep_action: 'defer_15m', rest_reply_mode: 'probability', rest_reply_probability: 18,
       rest_reply_llm_threshold: 65, rest_reply_active_windows: '23:00-08:30,12:20-13:40',
       rest_reply_awake_grace_minutes: 30, enable_rest_backlog_reply: true,
       rest_backlog_max_messages: 4},
@@ -189,7 +189,7 @@ const NEW_KINDS = {
       derive_enabled: ['boolean'],
       diary_style_prompt: ['text'], dream_theme_candidates: ['text'],
       dream_mixed_themes_enabled: ['boolean'], dream_intimate_theme_enabled: ['boolean'],
-      dream_afterglow_mode: ['text'], enable_rest_reply_simulation: ['boolean'],
+      dream_afterglow_mode: ['text'], enable_rest_reply_simulation: ['boolean'], rest_sleep_action: ['text'],
       rest_reply_mode: ['text'], rest_reply_probability: ['integer', 0, 100],
       rest_reply_llm_threshold: ['integer', 0, 100], rest_reply_active_windows: ['text'],
       rest_reply_awake_grace_minutes: ['integer', 0, 240],
@@ -1541,9 +1541,12 @@ test('the rest gate mode and dream afterglow are edited as selects, not free tex
   /* 注册表里这两项是 TEXT，取值合法性只有内核的 valid() 知道；
      漏传 choices 就会被当成任意文本放过，填错后静默回默认值。 */
   assert.match(painted, /<select[^>]*data-wb-field="rest_reply_mode"/);
+  assert.match(painted, /<select[^>]*data-wb-field="rest_sleep_action"/);
   assert.match(painted, /<select[^>]*data-wb-field="dream_afterglow_mode"/);
   assert.match(painted, /value="probability"[^>]*>概率判定/);
   assert.match(painted, /value="llm"[^>]*>模型判定/);
+  assert.match(painted, /value="defer_15m"[^>]*>约 15 分钟后重试/);
+  assert.match(painted, /value="hold_until_wake"[^>]*>醒后补看并自然回应/);
   assert.match(painted, /value="auto"[^>]*>自动/);
   assert.match(painted, /rest_reply_active_windows[\s\S]{0,400}23:00-08:30/);
 });
@@ -1674,7 +1677,7 @@ test('the life section separates routines, writing, the rest gate and the backlo
   /* 时区是单行文本，不是多行框——TEXT 且没声明 rows 时内核会画成 textarea。 */
   assert.match(painted, /<input type="text" data-wb-field="timezone"/);
   assert.match(painted, /<input type="text" data-wb-field="sleep_timezone"/);
-  /* 分组不能把没提到的字段弄丢：全部 24 项都要在界面上。 */
+  /* 分组不能把没提到的字段弄丢：全部已注册项都要在界面上。 */
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   assert.deepEqual(rendered.sort(), plain(Object.keys(NEW_KINDS.life.settings)).sort());

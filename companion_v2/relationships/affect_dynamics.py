@@ -834,6 +834,9 @@ class AffectDynamicsStore:
         turn_semantics: Mapping[str, Any] | None = None,
         prototype_router: Any = None,
         query_vector: Any = None,
+        platform: str = "",
+        scope: str = "private",
+        session_id: str = "",
     ) -> tuple[InteractionDynamics, InteractionSignal]:
         resolved = (
             signal
@@ -855,6 +858,27 @@ class AffectDynamicsStore:
                 at = max(at, current.updated_at)
             updated = apply_interaction_turn(current, resolved, at=at, settings=settings)
             self.save_state(updated, bot_id=bot_id)
+        if resolved.kind != "neutral" or updated.turn_count != current.turn_count:
+            try:
+                from .emotion_event_bridge import (
+                    build_affect_turn_emotion_event,
+                    shared_emotion_event_bridge,
+                )
+                event = build_affect_turn_emotion_event(
+                    role_id=role_id,
+                    user_key=user_key,
+                    signal=resolved,
+                    before_state=current,
+                    after_state=updated,
+                    at=at,
+                    bot_id=bot_id,
+                    platform=platform,
+                    scope=scope,
+                    session_id=session_id,
+                )
+                shared_emotion_event_bridge().publish(event)
+            except Exception:
+                pass
         return updated, resolved
 
     def reset_state(

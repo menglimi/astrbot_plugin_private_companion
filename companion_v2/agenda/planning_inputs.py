@@ -12,7 +12,9 @@ from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
-from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
+from .calendar import event_data
+from .models import Schedule
+from .planning_config import (PLANNING_DENSITY_BALANCED, SCHEDULE_MODE_ORCHESTRATED,
                               configured_annual_calendars, configured_weather_location,
                               configured_weather_max_age, configured_weekly_schedule,
                               planning_values, resolve_planning_timezone)
@@ -364,6 +366,193 @@ def _occupied_role_plan_occurrences(app, context, *, start, end, refresh_ids, ro
     summaries.sort(key=lambda row: (row["start"], row["end"], row["id"]))
     return tuple(intervals), tuple(summaries)
 
+def _is_role_owned_sources(sources) -> bool:
+    """True only when every source belongs strictly to role-owned modules (zero private chat sources)."""
+    return all(
+        isinstance(getattr(ref, "owner", None), str) and ref.owner.startswith("role.")
+        for ref in (sources or ())
+    )
+
+
+def _role_continuity_summary(app, context, at, zone, *, current_weather=None, recent_daily_plans=()):
+    """Role-perspective sanitized cross-day continuity for role_global planning.
+
+    Strictly reads role-owned entries (zero private chat sources) so no private
+    chat text or window-scoped material can ever cross conversations.
+    """
+    from companion_v2.foundation.refs import RoleOwnerRef
+    from companion_v2.role_work.growth.models import GrowthKind, GrowthState
+
+    role = getattr(getattr(context, "role_binding", None), "role", None)
+    scope = getattr(context, "scope", None)
+    if role is None or scope is None or not getattr(scope, "bot_id", None):
+        return None
+    owner = RoleOwnerRef(scope.installation_id, scope.bot_id, role.subject_id)
+    summary = {}
+
+    journal_service = getattr(app, "role_journal", None)
+    if journal_service is not None:
+        try:
+            today_iso = at.astimezone(zone).date().isoformat()
+            heads = journal_service.recent_days(owner, through_date=today_iso, limit=6)
+            afterglows = []
+            for head in heads:
+                try:
+                    entry = journal_service.get(head.key, observed_at=at)
+                except Exception:
+                    continue
+                draft = getattr(entry, "draft", entry)
+                if not _is_role_owned_sources(getattr(draft, "sources", ())):
+                    continue
+                text = (getattr(draft, "afterglow", "") or getattr(draft, "summary", "") or "").strip()
+                if not text:
+                    continue
+                afterglows.append({
+                    "date": head.key.local_date,
+                    "kind": head.key.kind.value,
+                    "afterglow": text[:120],
+                })
+                if len(afterglows) >= 2:
+                    break
+            if afterglows:
+                summary["recent_journal_afterglow"] = afterglows
+        except Exception:
+            pass
+
+    growth_ledger = getattr(app, "role_growth", None)
+    if growth_ledger is not None:
+        try:
+            records = growth_ledger.for_role(
+                owner, kind=GrowthKind.GOAL, state=GrowthState.ACTIVE, limit=12,
+            )
+            active_goals = []
+            for record in records:
+                if not _is_role_owned_sources(record.sources):
+                    continue
+                item = {"title": record.title[:64]}
+                if record.progress_note.strip():
+                    item["progress_note"] = record.progress_note.strip()[:96]
+                active_goals.append(item)
+                if len(active_goals) >= 4:
+                    break
+            if active_goals:
+                summary["active_role_goals"] = active_goals
+        except Exception:
+            pass
+
+    if isinstance(current_weather, dict):
+        weather_hint = {}
+        for key in ("condition", "temperature_c", "apparent_temperature_c", "summary"):
+            val = current_weather.get(key)
+            if val is not None and str(val).strip():
+                weather_hint[key] = val if isinstance(val, (int, float)) else str(val).strip()[:80]
+        if weather_hint:
+            summary["weather_rhythm"] = weather_hint
+
+    if recent_daily_plans:
+        threads = []
+        seen_titles = set()
+        for entry in recent_daily_plans[:8]:
+            title = str(entry.get("title") or "").strip()[:64]
+            if not title or title in seen_titles:
+                continue
+            seen_titles.add(title)
+            threads.append({"date": entry.get("date"), "title": title})
+            if len(threads) >= 3:
+                break
+        if threads:
+            summary["recent_threads"] = threads
+
+    if not summary:
+        return None
+    summary["basis"] = "role_global_sanitized_continuity"
+    return summary
+
+
+def _adjacent_occurrences(inventory_items, occurrence, zone):
+    """Collect the immediately preceding tail and following preview on the same local day."""
+    from .calendar import CalendarService
+
+    if not occurrence or not occurrence.get("start") or not occurrence.get("end"):
+        return None
+    try:
+        target_start = datetime.fromisoformat(occurrence["start"])
+        target_end = datetime.fromisoformat(occurrence["end"])
+    except (ValueError, TypeError):
+        return None
+    if target_start.tzinfo is None or target_end.tzinfo is None:
+        return None
+    local_day = target_start.astimezone(zone).date()
+    day_start = datetime.combine(local_day, time.min, zone)
+    day_end = datetime.combine(local_day + timedelta(days=1), time.min, zone)
+    target_key = (occurrence.get("id"), occurrence.get("sequence"))
+    previous_item, previous_end = None, None
+    next_item, next_start = None, None
+    for record in inventory_items:
+        if record.get("state") == "cancelled":
+            continue
+        try:
+            expanded = CalendarService._window_occurrences(record, day_start, day_end)
+        except Exception:
+            continue
+        details = record.get("details") or {}
+        for sequence, start_dt, duration in expanded:
+            if (record.get("id"), sequence) == target_key:
+                continue
+            end_dt = start_dt + duration
+            detail_text = str(details.get(str(sequence)) or record.get("detail") or "").strip()[:120]
+            if end_dt <= target_start:
+                if previous_end is None or end_dt > previous_end:
+                    previous_end = end_dt
+                    previous_item = {
+                        "title": str(record.get("title") or "")[:96],
+                        "start": start_dt.astimezone(zone).isoformat(),
+                        "end": end_dt.astimezone(zone).isoformat(),
+                        "tail_summary": detail_text,
+                    }
+            elif start_dt >= target_end:
+                if next_start is None or start_dt < next_start:
+                    next_start = start_dt
+                    next_item = {
+                        "title": str(record.get("title") or "")[:96],
+                        "start": start_dt.astimezone(zone).isoformat(),
+                        "end": end_dt.astimezone(zone).isoformat(),
+                        "preview": detail_text,
+                    }
+    if previous_item is None and next_item is None:
+        return None
+    return {"previous": previous_item, "next": next_item}
+
+
+def _horizon_candidates(inventory_items, at, zone):
+    """Collect active future generated horizon role_plans eligible for same-day theme dedup."""
+    candidates = []
+    for item in inventory_items:
+        if item.get("state") != "accepted" or item.get("kind") != "role_plan":
+            continue
+        planning_meta = item.get("planning")
+        if not isinstance(planning_meta, dict) or planning_meta.get("mode") != "horizon":
+            continue
+        sched = item.get("schedule") or {}
+        if sched.get("frequency") != "once":
+            continue
+        anchor = item.get("exceptions", {}).get("0", sched.get("anchor"))
+        if not isinstance(anchor, str) or not anchor:
+            continue
+        try:
+            start_dt = datetime.fromisoformat(anchor)
+        except ValueError:
+            continue
+        if start_dt.tzinfo is None or start_dt < at:
+            continue
+        candidates.append({
+            "id": item["id"],
+            "revision": item["revision"],
+            "title": item["title"],
+            "local_date": start_dt.astimezone(zone).date().isoformat(),
+            "start": anchor,
+        })
+    return tuple(candidates)
 
 def _daily_replacements(app, context, start, end, *, at, effective_tz=None):
     # Pending generated daily role_plans belong to the role schedule and may be
@@ -643,7 +832,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
     material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
         "timezone": effective_tz, "max_items": settings["planning_max_items"],
-        "planning_density": settings.get("planning_density", PLANNING_DENSITY_SPARSE),
+        "planning_density": settings.get("planning_density", PLANNING_DENSITY_BALANCED),
         "planning_preferences": settings["planning_prompt"], "calendar_context": calendar_context,
         "planning_scope": "role" if role_global else "conversation",
         "current_reports": inputs,
@@ -651,6 +840,13 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         "calendar": calendar, "confirmed_goals_and_skills": goals, "memories": memories,
         "coverage": coverage, "occurrence_to_refine": ({key: occurrence[key] for key in
             ("id", "revision", "sequence", "kind", "state", "title", "start", "end")} if occurrence else None)}
+    if mode == "refine" and occurrence is not None:
+        adjacent = _adjacent_occurrences(inventory["items"], occurrence, zone)
+        if adjacent is not None:
+            size = len(json.dumps(adjacent, ensure_ascii=False, separators=(",", ":")))
+            if used_chars + size <= MATERIAL_CHARS:
+                material["adjacent_occurrences"] = adjacent
+                used_chars += size
     if current_weather is not None:
         material["current_weather"] = current_weather
     if today_scheduled or in_progress_end > at_utc:
@@ -770,11 +966,27 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 coverage["recent_daily_plans_partial"] = True
                 break
         material["recent_daily_plans"] = recent_daily_plans
+    if role_global and mode in ("daily", "horizon"):
+        role_continuity = _role_continuity_summary(
+            app,
+            context,
+            at,
+            zone,
+            current_weather=current_weather,
+            recent_daily_plans=material.get("recent_daily_plans", ()),
+        )
+        if role_continuity is not None:
+            size = len(json.dumps(role_continuity, ensure_ascii=False, separators=(",", ":")))
+            if used_chars + size <= MATERIAL_CHARS:
+                material["role_continuity"] = role_continuity
+                used_chars += size
+    horizon_candidates = _horizon_candidates(inventory["items"], at, zone) if mode == "horizon" else ()
     return {"context": context, "instruction": instruction, "mode": mode, "slot": slot, "at": at, "end": end,
         "settings": settings, "sources": (), "reference_hints": tuple(reference_hints),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
          "experience_refs": experience_refs, "existing": existing, "refresh_plans": refresh_plans,
-         "replace_daily": replace_daily, "fixed_weekly_items": tuple(fixed_weekly_items),
+         "replace_daily": replace_daily, "horizon_candidates": horizon_candidates,
+         "fixed_weekly_items": tuple(fixed_weekly_items),
          "fixed_weekly_windows": tuple(fixed_weekly_windows),
          "active_sleep_window": active_sleep_window,
          "occupied_intervals": occupied_intervals, "free_from": in_progress_end,

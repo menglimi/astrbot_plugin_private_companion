@@ -140,6 +140,7 @@ class CEPGameProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("internal", json.dumps(first))
         self.assertEqual(second["result"]["url"], first["result"]["url"])
         self.ext_api.mobile_create_room.assert_awaited_once()
+        self.assertTrue(self.ext_api.mobile_create_room.await_args.kwargs["via_mobile_gateway"])
         self.assertEqual(self.ext_api.mobile_create_room.await_args.kwargs["request_id"], "req-game-1")
 
         with self.assertRaises(TaskError) as raised:

@@ -8,10 +8,9 @@ from companion_v2.proactive.prompts import INSTRUCTION, PURPOSE_INSTRUCTIONS
 class ProactivePromptGuidanceTests(unittest.TestCase):
     def test_proactive_instruction_prefers_a_concrete_slice_over_a_status_report(self):
         self.assertIn("报备进度", INSTRUCTION)
-        self.assertIn("我正在吃饭", INSTRUCTION)
-        self.assertIn("不是禁句", INSTRUCTION)
-        self.assertIn("让对方有得接", INSTRUCTION)
-        self.assertIn("表达偏好", INSTRUCTION)
+        self.assertIn("鲜活小切口", INSTRUCTION)
+        self.assertIn("具体态度或小感受", INSTRUCTION)
+        self.assertIn("真实态度与小脾气", PURPOSE_INSTRUCTIONS["life"])
 
     def test_meal_purpose_prefers_a_food_detail_or_a_light_guess(self):
         meal = PURPOSE_INSTRUCTIONS["meal"]
