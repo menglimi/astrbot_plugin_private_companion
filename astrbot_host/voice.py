@@ -1228,6 +1228,33 @@ class NativeVoiceReply:
                     logger.info("[CompanionV2] AstrBot TTS 不可用，尝试 MiMo Voice Clone 工具桥")
                     audio = await self._synthesize(mimo, base_text, timeout_seconds, allow_data=True)
             if audio is not None:
+                if (
+                    asmr_active
+                    and resolved_asmr_cfg is not None
+                    and resolved_asmr_cfg.dsp_profile != "off"
+                ):
+                    from .audio.asmr_dsp import process_asmr_audio
+
+                    dsp_result = await asyncio.to_thread(
+                        process_asmr_audio,
+                        audio,
+                        cue=effective_cue,
+                        config=resolved_asmr_cfg,
+                    )
+                    processed_audio = dsp_result.audio
+                    if dsp_result.route.delivery_kind == "stereo_file":
+                        ext = "mp3" if dsp_result.route.output_format == "mp3" else "wav"
+                        return {
+                            "type": "file",
+                            "data": {
+                                "file": "base64://" + base64.b64encode(processed_audio).decode("ascii"),
+                                "name": f"asmr_binaural.{ext}",
+                                "asmr_stereo": True,
+                            },
+                        }
+                    if dsp_result.route.output_format == "wav":
+                        processed_audio = await asyncio.to_thread(_prepare_audio_bytes, processed_audio)
+                    audio = processed_audio
                 return {"type": "record", "data": {"file": "base64://" + base64.b64encode(audio).decode("ascii")}}
         except VoiceAudioTooLargeError:
             raise

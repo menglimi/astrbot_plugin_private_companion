@@ -79,6 +79,22 @@ window.CompanionReplyPage = (() => {
     voice_language: {zh: "中文", ja: "日语", en: "英语"},
     voice_foreign_text_mode: {original: "原文", translation: "中文译文", bilingual: "双语"},
     voice_direction_mode: {off: "关闭", auto: "自动识别", indextts2: "IndexTTS2", fishaudio: "FishAudio", breeze: "Breeze"},
+    voice_asmr_mode: {auto: "自动感知", always: "始终开启", manual: "仅主动要求"},
+    voice_asmr_dsp_profile: {
+      off: "关闭",
+      close_whisper: "贴耳温润降齿音（兼容 QQ 语音条）",
+      binaural_ear: "双耳 3D 空间立体声（耳机最佳）",
+    },
+    voice_asmr_ear_motion: {
+      auto: "由角色自动决定",
+      gentle_sway: "轻柔左右耳移动",
+      center_close: "正中贴耳",
+    },
+    voice_asmr_qq_stereo_mode: {
+      voice_bubble_mono_safe: "QQ 语音条（自动转单声道防刺耳）",
+      stereo_file: "立体声 MP3 文件（保留真双耳）",
+    },
+    voice_asmr_room_tone: {off: "关闭", night_quiet: "静谧夜室微风（-52 dB）"},
     video_understanding_oversize_action: {
       compress: "自动压缩后再发送",
       truncate: "截断至最大时长并压缩",
@@ -250,6 +266,13 @@ window.CompanionReplyPage = (() => {
       voice_primary_mention_keywords: "核心用户提及语音词",
       voice_primary_mention_probability: "核心用户提及概率",
       voice_primary_mention_prompt: "核心用户提及提示",
+      voice_asmr_enabled: "启用 ASMR 语音适配",
+      voice_asmr_mode: "ASMR 触发方式",
+      voice_asmr_reference_id: "ASMR 专属轻声音色 ID",
+      voice_asmr_dsp_profile: "声学贴耳处理",
+      voice_asmr_ear_motion: "双耳声像方位",
+      voice_asmr_qq_stereo_mode: "QQ 端双耳发送方式",
+      voice_asmr_room_tone: "静室氛围微底噪",
     },
     helps: {
       enabled: "让一轮回复自然地分成多条消息。",
@@ -333,6 +356,13 @@ window.CompanionReplyPage = (() => {
       voice_group_zh_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_ja_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_en_provider_id: "可选，优先于通用与语种绑定。",
+      voice_asmr_enabled: "开启后，角色在深夜轻哄、说悄悄话等场景会自动切换为轻柔贴耳的气声语音；关闭时零开销、不改变日常语音。",
+      voice_asmr_mode: "自动感知：AI 按聊天氛围自然切换；始终开启：本窗口一直轻声耳语；仅主动要求：只有你开口要听才开。",
+      voice_asmr_reference_id: "选填。填写轻声/气声参考音色 ID，ASMR 时自动切换、日常说话仍用原音色；留空则无缝复用主音色。",
+      voice_asmr_dsp_profile: "贴耳温润降齿音兼容 QQ 语音条；双耳 3D 空间立体声戴耳机听左右耳与缓移最佳。",
+      voice_asmr_ear_motion: "控制双耳 3D 空间立体声的方位；选由角色自动决定时会随语境在左耳、右耳与缓移间自然切换。",
+      voice_asmr_qq_stereo_mode: "QQ 语音条默认单声道，选语音条会自动安全降级防相位发闷；选立体声 MP3 文件可保留真双耳左右声道。",
+      voice_asmr_room_tone: "极轻 -52 dB 夜室氛围微底噪，防止气声停顿处听起来像被突然静音。",
       group_wakeup_enabled: "关闭后群聊不使用这组参与判断。此设置跟随角色，同一角色的群聊共用。",
       group_wakeup_direct_words: "在同一角色的群聊中，直呼词作为明确参与信号。",
       group_wakeup_context_words: "在同一角色的群聊中，用于识别与角色有关的上下文。",
@@ -544,6 +574,11 @@ window.CompanionReplyPage = (() => {
                 "voice_primary_mention_prompt"]},
       {id: "voice_extra", title: "关键词与语气", help: "触发关键词留空使用默认值；语音表达偏好只补充朗读语气，不改变朗读内容。",
        fields: ["voice_trigger_keywords", "voice_extra_prompt"]},
+      {id: "voice_asmr", title: "ASMR 沉浸语音适配", collapsible: true, openWhenField: "voice_asmr_enabled",
+       help: "按语境自动切换轻柔贴耳气声与渠道感知声学处理；留空专属音色 ID 时无缝复用主音色，关闭时零开销。",
+       fields: ["voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
+                "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
+                "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone"]},
       {id: "voice_channels", title: "私聊 / 群聊覆盖", help: "同一语种可为私聊和群聊指定不同的 TTS；留空时沿用上面的语种绑定。",
        fields: ["voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
                 "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id"]},
@@ -619,6 +654,12 @@ window.CompanionReplyPage = (() => {
       private_debounce_image_mode: {private_debounce_enabled: true, private_debounce_image_enabled: true},
       private_debounce_image_wait_ms: {private_debounce_enabled: true, private_debounce_image_enabled: true, private_debounce_image_mode: "timed"},
       multimodal_gate_engine: {voice_gate_engine: undefined, sticker_gate_engine: undefined, visual_gate_engine: undefined},
+      voice_asmr_mode: {voice_asmr_enabled: true},
+      voice_asmr_reference_id: {voice_asmr_enabled: true},
+      voice_asmr_dsp_profile: {voice_asmr_enabled: true},
+      voice_asmr_ear_motion: {voice_asmr_enabled: true},
+      voice_asmr_qq_stereo_mode: {voice_asmr_enabled: true},
+      voice_asmr_room_tone: {voice_asmr_enabled: true},
     },
     listFields: {
       split_words: {maxItems: 80, maxLength: 40, unique: "exact", trim: true,
@@ -721,6 +762,27 @@ window.CompanionReplyPage = (() => {
       private_reply_decision_max_silent_per_hour: [
         "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
       ],
+      voice_asmr_enabled: [
+        "ASMR", "沉浸语音", "耳语", "气声", "轻声", "贴耳", "哄睡语音", "voice_asmr_enabled",
+      ],
+      voice_asmr_mode: [
+        "ASMR 触发方式", "自动感知", "始终开启耳语", "仅主动要求", "voice_asmr_mode",
+      ],
+      voice_asmr_reference_id: [
+        "ASMR 专属音色", "轻声音色 ID", "耳语音色", "reference_id", "voice_asmr_reference_id",
+      ],
+      voice_asmr_dsp_profile: [
+        "声学贴耳处理", "贴耳温润降齿音", "双耳 3D 空间立体声", "HRTF", "HRIR", "降齿音", "voice_asmr_dsp_profile",
+      ],
+      voice_asmr_ear_motion: [
+        "双耳声像方位", "左右耳移动", "正中贴耳", "pan_lr", "voice_asmr_ear_motion",
+      ],
+      voice_asmr_qq_stereo_mode: [
+        "QQ 端双耳发送方式", "QQ 语音条单声道", "立体声 MP3 文件", "SILK", "voice_asmr_qq_stereo_mode",
+      ],
+      voice_asmr_room_tone: [
+        "静室氛围微底噪", "夜室微风", "底噪", "room_tone", "voice_asmr_room_tone",
+      ],
     },
   };
   const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
@@ -798,7 +860,7 @@ window.CompanionReplyPage = (() => {
   const expressionModuleSections = {
     "expression-text": ["segment", "style", "cleanup"],
     "expression-voice": ["voice", "voice_render", "voice_engine", "voice_limits",
-      "voice_primary", "voice_extra", "voice_channels"],
+      "voice_primary", "voice_extra", "voice_asmr", "voice_channels"],
     "expression-platform": ["components", "checks"],
   };
   const expressionModuleDefaults = {

@@ -820,6 +820,28 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     }
 
 
+def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: str):
+    """Build an AstrBot ``File`` component for QQ stereo ASMR audio, falling back to ``Record``."""
+    try:
+        import base64
+        from pathlib import Path
+        from uuid import uuid4
+        from astrbot.core.message.components import File
+        from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+        raw_name = str(audio_data.get("name") or "asmr_binaural.mp3").strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name) or "asmr_binaural.mp3"
+        suffix = Path(safe_name).suffix or ".mp3"
+        payload = base64.b64decode(file_value[len("base64://"):])
+        temp_dir = Path(get_astrbot_temp_path())
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        out_path = temp_dir / f"companion_asmr_{uuid4().hex[:12]}{suffix}"
+        out_path.write_bytes(payload)
+        return File(name=safe_name, file=str(out_path))
+    except Exception:
+        return Record(file=file_value, text=chunk)
+
+
 async def _render_chunk(
     event,
     context,
@@ -874,11 +896,15 @@ async def _render_chunk(
         audio = await asyncio.wait_for(render, timeout=budget)
     else:
         audio = await render
-    audio_data = audio.get("data") if isinstance(audio, dict) and audio.get("type") == "record" else None
+    audio_type = audio.get("type") if isinstance(audio, dict) else None
+    audio_data = audio.get("data") if isinstance(audio, dict) and audio_type in {"record", "file"} else None
     file_value = audio_data.get("file") if isinstance(audio_data, dict) else None
     if not isinstance(file_value, str) or not file_value.startswith("base64://"):
         raise ValueError("tts_audio_unavailable")
-    record = Record(file=file_value, text=chunk)
+    if audio_type == "file":
+        record = _build_stereo_file_component(file_value, audio_data, chunk)
+    else:
+        record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:
         object.__setattr__(record, "_companion_v2_optional_singing", True)
