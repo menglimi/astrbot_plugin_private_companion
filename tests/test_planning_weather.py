@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from astrbot_host.weather import ENDPOINT, OpenMeteoWeatherPort, normalize_open_meteo
+from astrbot_host.weather import ENDPOINT, GEOCODING_ENDPOINT, OpenMeteoWeatherPort, normalize_open_meteo
 from companion_v2.agenda.planning import planning_profile
 from companion_v2.agenda.planning_config import (DEFAULTS as PLANNING_DEFAULTS, MAXIMUMS as PLANNING_MAXIMUMS,
     WEATHER_MAX_AGE_MINIMUM, WeatherLocation, configured_weather_location, configured_weather_max_age)
@@ -184,6 +184,78 @@ class OpenMeteoPortTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(request["session"]["trust_env"])
         self.assertEqual(request["limit"], 16385)
         self.assertEqual(snapshot.condition, "晴")
+
+    @staticmethod
+    def _mock_session(replies, calls):
+        iterator = iter(replies)
+
+        class Response:
+            status = 200
+            content_length = None
+
+            def __init__(self, payload):
+                self.content = self
+                self._raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+            async def read(self, _limit):
+                return self._raw
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+        class Session:
+            def __init__(self, **_kwargs):
+                pass
+
+            def get(self, url, **kwargs):
+                calls.append((url, kwargs["params"]))
+                return Response(next(iterator))
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+        return Session
+
+    async def test_geocoding_falls_back_to_city_suffix_and_prefers_populated_city(self):
+        calls = []
+        session_cls = self._mock_session([
+            {"results": [{"name": "东莞", "feature_code": "PPL", "population": None,
+                          "latitude": 20.30, "longitude": 109.99, "admin1": "广东", "admin2": "湛江市"}]},
+            {"results": [{"name": "东莞市", "feature_code": "PPLA2", "population": 9644871,
+                          "latitude": 23.02, "longitude": 113.75, "admin1": "广东", "admin2": "东莞市"}]},
+            {"utc_offset_seconds": 0, "current": {"time": "2026-09-21T09:15", "weather_code": 3,
+             "temperature_2m": 17.0, "relative_humidity_2m": 71, "wind_speed_10m": 8.6}},
+        ], calls)
+        with patch("astrbot_host.weather.aiohttp.ClientSession", session_cls):
+            snapshot = await OpenMeteoWeatherPort().fetch(WeatherLocation("东莞", None, None))
+        self.assertEqual(calls[0], (GEOCODING_ENDPOINT, {"name": "东莞", "count": 10, "language": "zh", "format": "json"}))
+        self.assertEqual(calls[1], (GEOCODING_ENDPOINT, {"name": "东莞市", "count": 10, "language": "zh", "format": "json"}))
+        self.assertEqual(calls[2][0], ENDPOINT)
+        self.assertEqual((calls[2][1]["latitude"], calls[2][1]["longitude"]), (23.02, 113.75))
+        self.assertEqual(snapshot.temperature_c, 17.0)
+
+    async def test_geocoding_skips_suffix_fallback_for_major_city_and_honors_alert_city(self):
+        calls = []
+        session_cls = self._mock_session([
+            {"results": [
+                {"name": "同名", "feature_code": "PPLA2", "population": 2000000,
+                 "latitude": 31.0, "longitude": 120.0, "admin1": "甲省", "admin2": "甲市"},
+                {"name": "同名", "feature_code": "PPLA2", "population": 1000000,
+                 "latitude": 23.0, "longitude": 113.0, "admin1": "乙省", "admin2": "乙市"},
+            ]},
+            {"utc_offset_seconds": 0, "current": {"time": "2026-09-21T09:15", "weather_code": 0,
+             "temperature_2m": 20.0, "relative_humidity_2m": 60, "wind_speed_10m": 5.0}},
+        ], calls)
+        with patch("astrbot_host.weather.aiohttp.ClientSession", session_cls):
+            await OpenMeteoWeatherPort().fetch(WeatherLocation("同名", None, None, "乙市", "乙区"))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual((calls[1][1]["latitude"], calls[1][1]["longitude"]), (23.0, 113.0))
 
 
 class _FixedObservationPort:
