@@ -33,7 +33,7 @@ class LearningBudgetTests(unittest.TestCase):
     def test_a_larger_ceiling_unlocks_the_product_caps(self):
         self.assertEqual(learning.signal_limit("light", 8192), 3)
         self.assertEqual(learning.signal_limit("balanced", 8192), 6)
-        self.assertEqual(learning.signal_limit("aggressive", 8192), 12)
+        self.assertEqual(learning.signal_limit("aggressive", 8192), learning.MAX_SIGNALS_PER_RUN)
 
     def test_the_ask_never_promises_more_than_the_answer_share(self):
         share, total = learning.LEARNING_ANSWER_SHARE

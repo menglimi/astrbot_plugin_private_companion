@@ -54,7 +54,7 @@ APPLICABILITY_FIELDS = frozenset({
 })
 MAX_KEYWORDS = 8
 MAX_KEYWORD_CHARS = 32
-MAX_SIGNALS_PER_RUN = 12
+MAX_SIGNALS_PER_RUN = 7
 MAX_SUMMARY_CHARS = 500
 MAX_OBSERVATION_CHARS = 800
 MAX_PROPOSAL_CHARS = 1200
@@ -77,7 +77,7 @@ LEARNING_SIGNAL_TOKENS = 400
 LEARNING_SUMMARY_TOKENS = 150
 LEARNING_ANSWER_SHARE = (2, 3)
 CHARS_PER_TOKEN = (9, 5)
-MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": 12}
+MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": MAX_SIGNALS_PER_RUN}
 
 
 def signal_limit(mode, max_output_tokens):
@@ -510,6 +510,7 @@ class ExpressionLearningOutput:
     summary: str
     signals: tuple[StyleSignal, ...]
     rejected_signals: tuple[RejectedStyleSignal, ...] = ()
+    truncated_signals: int = 0
 
 
 def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | frozenset[str],
@@ -593,10 +594,11 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     runs), each candidate is validated independently so valid signals in the
     same batch are preserved while invalid ones are recorded in
     ``rejected_signals`` (and minor formatting overshoots such as extra
-    advisory keys, overlong summaries, or duplicated valid evidence handles are
-    normalized rather than discarding the entire paid completion); if a
-    non-empty batch produces zero valid signals, the first concrete parse
-    failure is raised with its exact field path.
+    advisory keys, overlong summaries, duplicated valid evidence handles, or
+    mildly over-limit candidate lists are normalized/truncated to keep the
+    first ``ceiling`` valid signals rather than discarding the entire paid
+    completion); if a non-empty batch produces zero valid signals, the first
+    concrete parse failure is raised with its exact field path.
     """
     if type(raw) is str:
         value = raw.strip()
@@ -616,18 +618,25 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     elif set(raw) != {"summary", "signals"}:
         raise ExpressionOutputParseError("invalid_shape", field_path="$")
     summary, signals = raw["summary"], raw["signals"]
-    ceiling = MAX_SIGNALS_PER_RUN if type(limit) is not int else min(limit, MAX_SIGNALS_PER_RUN)
+    ceiling = MAX_SIGNALS_PER_RUN if type(limit) is not int else max(0, min(limit, MAX_SIGNALS_PER_RUN))
     if type(summary) is not str:
         raise ExpressionOutputParseError("invalid_shape", field_path="summary")
     if len(summary) > MAX_SUMMARY_CHARS:
         if not tolerate_invalid_signals:
             raise ExpressionOutputParseError("invalid_shape", field_path="summary")
         summary = summary.strip()[:MAX_SUMMARY_CHARS]
-    if not isinstance(signals, list) or len(signals) > ceiling:
+    if not isinstance(signals, list):
+        raise ExpressionOutputParseError("invalid_shape", field_path="signals")
+    over_limit = len(signals) > ceiling
+    if over_limit and not tolerate_invalid_signals:
         raise ExpressionOutputParseError("invalid_shape", field_path="signals")
     accepted = []
     rejected = []
+    truncated_signals = 0
     for index, item in enumerate(signals):
+        if len(accepted) >= ceiling:
+            truncated_signals = len(signals) - index
+            break
         try:
             accepted.append(_validate_signal(item, index, allowed_evidence=allowed_evidence,
                                              default_channels=default_channels,
@@ -636,7 +645,42 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
             if not tolerate_invalid_signals:
                 raise
             rejected.append(RejectedStyleSignal(index, error.reason, error.field_path))
+    if over_limit:
+        if truncated_signals > 0:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，已截断保留前 %d 条有效信号 "
+                "received=%d limit=%d kept=%d rejected=%d truncated=%d",
+                len(accepted),
+                len(signals),
+                ceiling,
+                len(accepted),
+                len(rejected),
+                truncated_signals,
+            )
+        elif not accepted:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，且全部候选校验失败即将拒收 "
+                "received=%d limit=%d kept=0 rejected=%d truncated=0",
+                len(signals),
+                ceiling,
+                len(rejected),
+            )
+        else:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，过滤无效项后保留 %d 条有效信号（未发生截断） "
+                "received=%d limit=%d kept=%d rejected=%d truncated=0",
+                len(accepted),
+                len(signals),
+                ceiling,
+                len(accepted),
+                len(rejected),
+            )
     if signals and not accepted and rejected:
         first = rejected[0]
         raise ExpressionOutputParseError(first.reason, field_path=first.field_path, rejected_count=len(rejected))
-    return ExpressionLearningOutput(summary.strip(), tuple(accepted), rejected_signals=tuple(rejected))
+    return ExpressionLearningOutput(
+        summary.strip(),
+        tuple(accepted),
+        rejected_signals=tuple(rejected),
+        truncated_signals=truncated_signals,
+    )
