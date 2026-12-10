@@ -236,8 +236,11 @@ class NewsJsonPort:
             # return a bot-check page without one). Keep the request identity
             # explicit and stable so the default AI daily feed is read the same
             # way in background maintenance and in the verified contact path.
+            # trust_env=True keeps AstrBot's exported http_proxy/https_proxy and
+            # the system proxy in play; trust_env=False made the feed bypass the
+            # proxy and hang until timeout on networks where the host is blocked.
             async with aiohttp.ClientSession(
-                    timeout=timeout, trust_env=False,
+                    timeout=timeout, trust_env=True,
                     headers={"Accept-Encoding": "gzip, deflate",
                              "User-Agent": "AstrBotCompanionV2/2.0"}) as session:
                 async with session.get(url or self.url, headers=self.headers, allow_redirects=False) as response:
@@ -415,7 +418,7 @@ class DeepSeekSearchNewsPort:
         timeout = aiohttp.ClientTimeout(total=12)
         try:
             async with aiohttp.ClientSession(
-                    timeout=timeout, trust_env=False,
+                    timeout=timeout, trust_env=True,
                     headers={"User-Agent": "AstrBotCompanionV2/2.0"}) as session:
                 async with session.post(url, json=payload, headers=self.headers, allow_redirects=False) as response:
                     if response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES:
@@ -689,7 +692,7 @@ class HotTrendNewsPort:
     async def fetch(self):
         timeout = aiohttp.ClientTimeout(total=12)
         headers = {"User-Agent": "AstrBotCompanionV2/2.0", "Accept": "application/json"}
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=True) as session:
             calls = [self._weibo(session) if name == "weibo" else self._hackernews(session)
                      for name in self.sources]
             batches = await asyncio.gather(*calls, return_exceptions=True)
