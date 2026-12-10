@@ -304,8 +304,8 @@ def configuration_fields():
                 # Natural persona-voiced reminders and bounded unreplied follow-ups (both default off).
                 "reminder_persona_voice_enabled": False,
                 "reminder_followup_enabled": False,
-                # Opt-in cache-sharing multi-turn proactive composition (default off for safe
-                # backward compatibility; reuses only sanitized pure role prefix + full materials).
+                # Cache-sharing multi-turn proactive composition (default on; reuses sanitized
+                # pure role prefix + normalized multi-turn history to maximize KV-cache hits).
                 "cache_sharing_proactive": True}
     defaults.update(PROMPT_DEFAULTS)
     for purpose in PURPOSES:

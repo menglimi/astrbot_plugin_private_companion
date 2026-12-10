@@ -280,10 +280,9 @@ class CurrentReplySendTool(SendMessageToUserTool):
                     props["finish_turn"] = {
                         "type": "boolean",
                         "description": (
-                            "Optional. When sending text or mention_user to the current session, "
-                            "defaults to true (this turn is complete; emit <pc_turn_done/> afterwards). "
-                            "Set to false only when sending pure media or an interim notice and you still need "
-                            "to send distinct follow-up information in the final reply."
+                            "可选。向当前会话发送正文或 @ 提及（mention_user）时默认为 true"
+                            "（表示本轮已答完整，调用后仅输出 <pc_turn_done/> 静默结束）；"
+                            "仅当只发送纯媒体或阶段进度提示、且仍需在最终回复补充独立新内容时设为 false。"
                         ),
                     }
         super().__init__(name=original.name, description=description,
