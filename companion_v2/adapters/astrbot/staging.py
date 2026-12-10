@@ -32,7 +32,7 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.personas import RuntimeIdentity
-from companion_v2.conversation.content.authoring_tasks import authoring_profiles
+from companion_v2.conversation.content.authoring_tasks import authoring_output_budget, authoring_profiles
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
 from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
@@ -345,7 +345,7 @@ class AstrBotStagingSession:
                     phone_profile(profile.provider_id, max_output_tokens=min(1024, profile.max_output_tokens)),
                     image_prompt_authoring_profile(profile.provider_id, max_output_tokens=min(4096, profile.max_output_tokens)),
                     *native_video_profiles) + self.writing_profiles + (self.reading_profile,) + authoring_profiles(
-                        profile.provider_id, draft_tokens=profile.max_output_tokens)
+                        profile.provider_id, draft_tokens=authoring_output_budget(profile.max_output_tokens, self.models))
         local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)
         profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.

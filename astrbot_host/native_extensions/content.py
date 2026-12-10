@@ -4,12 +4,16 @@ from contextlib import contextmanager
 from dataclasses import replace
 import inspect
 import json
+import logging
 
 from companion_v2.capabilities.native import json_document
 from companion_v2.conversation.content.access import (ACTIONS, ContentAccess, document, owner_for,
                                                        record_authoring_request)
+from companion_v2.conversation.content.cover_assets import ContentCoverService
 from companion_v2.conversation.content.sources import ContentSources
 from companion_v2.execution.models import TaskContext, TaskError, encode
+
+logger = logging.getLogger(__name__)
 
 
 class ContentConsumer:
@@ -165,6 +169,46 @@ class ContentConsumer:
             if action != "content.work.retract":
                 self.sources.anchor(invocation.context, document(invocation.descriptor.binding),
                                     receipt["work_id"], receipt["version_id"])
+                if action in ("content.work.create", "content.work.save_candidate") and (
+                    arguments.get("cover_asset_id") is not None or arguments.get("cover_content_hash") is not None
+                ):
+                    try:
+                        current = self.state(owner_for(invocation.context), receipt["work_id"], receipt["version_id"])
+                        head_version = (
+                            receipt["version_id"]
+                            if action == "content.work.create"
+                            else arguments.get("base_version")
+                        )
+                        self.access.record_cover(
+                            invocation,
+                            arguments,
+                            work_id=receipt["work_id"],
+                            version_id=receipt["version_id"],
+                            content_hash=current["content_hash"],
+                            head_version=head_version,
+                        )
+                    except Exception as error:  # noqa: BLE001 - cover binding must never interrupt a committed manuscript
+                        logger.warning(
+                            "[CompanionV2] 作品封面关联跳过 action=%s work_id=%s code=%s",
+                            action,
+                            receipt["work_id"],
+                            getattr(error, "code", type(error).__name__),
+                        )
+                elif action == "content.work.adopt":
+                    try:
+                        current = self.state(owner_for(invocation.context), receipt["work_id"], receipt["version_id"])
+                        ContentCoverService(self.application.runtime, context=invocation.context).on_head_adopted(
+                            receipt["work_id"],
+                            head_version=receipt["version_id"],
+                            head_hash=current["content_hash"],
+                            at=self.application.messages.tasks.now(),
+                        )
+                    except Exception as error:  # noqa: BLE001 - cover state sync must never interrupt a committed adoption
+                        logger.warning(
+                            "[CompanionV2] 作品采用后封面状态同步跳过 work_id=%s code=%s",
+                            receipt["work_id"],
+                            getattr(error, "code", type(error).__name__),
+                        )
         elif action == "content.work.read":
             if (result.get("work_id"), result.get("version_id"), result.get("offset")) != (
                     arguments["work_id"], arguments["version_id"], arguments.get("offset", 0)):
