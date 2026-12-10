@@ -509,11 +509,11 @@ def image_scene_context_requested(session):
     return False
 
 
-async def prepare_image_scene_context(session):
-    """Snapshot current local time and one verified role-weather observation per turn."""
+async def prefetch_image_scene_context(session):
+    """Read local clock and verified role-weather observation without mutating ``session.state``."""
     state = getattr(session, "state", None)
-    if not isinstance(state, dict):
-        return ""
+    if not isinstance(state, Mapping):
+        return None
     app = session.application
     at = app.tasks.now()
     timezone_name = getattr(getattr(app, "messages", None), "timezone_name", None) or "Asia/Shanghai"
@@ -560,7 +560,6 @@ async def prepare_image_scene_context(session):
             constraint = scene_weather_constraint(payload, at)
             if constraint:
                 valid_weather = payload
-                state["_image_scene_weather"] = payload
                 parts.append(constraint)
         except asyncio.CancelledError:
             raise
@@ -568,6 +567,7 @@ async def prepare_image_scene_context(session):
             logger.info("[CompanionV2][image] current weather unavailable error_type=%s", type(error).__name__)
     guidance = " ".join(parts)
     visual_hint = scene_visual_hint(clock, valid_weather)
+    extension_visual_brief = ""
     from companion_v2.foundation.refs import ScopeKind
     from .extension_bus import extension_bus_for
     ext_bus = (
@@ -594,18 +594,48 @@ async def prepare_image_scene_context(session):
                 max_chars=160,
             )
             if ext_brief:
-                state["_image_scene_extension_visual_brief"] = ext_brief
+                extension_visual_brief = ext_brief
                 guidance = f"{guidance} 当前场景氛围参考：{ext_brief}".strip()
                 visual_hint = f"{visual_hint}, {ext_brief}" if visual_hint else ext_brief
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.debug("[CompanionV2][image] extension visual brief skipped error_type=%s", type(error).__name__)
-    state["_image_scene_clock"] = clock
+    return {
+        "clock": clock,
+        "weather": valid_weather,
+        "context": guidance,
+        "visual_hint": visual_hint,
+        "extension_visual_brief": extension_visual_brief,
+    }
+
+
+def apply_image_scene_context(state, prefetched) -> str:
+    """Deterministically apply prefetched image scene context onto ``state``."""
+    if not isinstance(state, dict) or not isinstance(prefetched, Mapping):
+        return ""
+    if prefetched.get("weather") is not None:
+        state["_image_scene_weather"] = prefetched["weather"]
+    guidance = str(prefetched.get("context") or "")
+    state["_image_scene_clock"] = prefetched.get("clock")
     state["_image_scene_context"] = guidance
-    state["_image_scene_visual_hint"] = visual_hint
+    state["_image_scene_visual_hint"] = prefetched.get("visual_hint")
+    extension_visual_brief = str(prefetched.get("extension_visual_brief") or "").strip()
+    if extension_visual_brief:
+        state["_image_scene_extension_visual_brief"] = extension_visual_brief
+    else:
+        state.pop("_image_scene_extension_visual_brief", None)
     state["_image_scene_turn_note_delivered"] = False
     return guidance
+
+
+async def prepare_image_scene_context(session):
+    """Snapshot current local time and one verified role-weather observation per turn."""
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return ""
+    prefetched = await prefetch_image_scene_context(session)
+    return apply_image_scene_context(state, prefetched)
 
 
 def _active_daily_outfit_slots(state, arguments, prompt: str) -> dict[str, Mapping]:

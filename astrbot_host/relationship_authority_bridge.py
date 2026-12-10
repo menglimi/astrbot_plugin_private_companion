@@ -364,6 +364,40 @@ def attach_v2_relationship_authority(
     return apply_v2_relationship_authority(event, req, authority)
 
 
+async def prefetch_v2_relationship_authority_io(
+    prepared: Any,
+    *,
+    application: Any = None,
+    now: Callable[[], Any] | None = None,
+    cache: Mapping[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any] | None] | None:
+    """Read V2 relationship profile fields off-loop without mutating event, req, or cache."""
+    if not is_private_relationship_context(prepared):
+        return None
+    context = prepared["context"]
+    cache_key = (id(prepared), prepared.get("turn_id"), prepared.get("event_id"), context.key)
+    if isinstance(cache, Mapping) and cache.get(_CACHE_KEY_FIELD) == cache_key and _CACHE_VALUE_FIELD in cache:
+        return None
+    sections = _context_sections(prepared)
+    should_read_profile = "relationship_profile" in sections or "context_sections" not in prepared
+    if not should_read_profile or application is None:
+        return None
+    prewarm_rel = prepared.get("_prewarm_relationship_profile")
+    if isinstance(prewarm_rel, Mapping) and prewarm_rel.get("context_key") == context.key:
+        return None
+    messages = getattr(application, "messages", None)
+    owner = getattr(messages, "relationship_profile_context", None)
+    if not callable(getattr(owner, "capture", None)):
+        return None
+    observed_at = now() if callable(now) else None
+    return await asyncio.to_thread(
+        read_v2_relationship_profile_fields,
+        application,
+        context,
+        at=observed_at,
+    )
+
+
 async def attach_v2_relationship_authority_async(
     event: Any,
     req: Any,
@@ -372,6 +406,7 @@ async def attach_v2_relationship_authority_async(
     application: Any = None,
     now: Callable[[], Any] | None = None,
     cache: dict[str, Any] | None = None,
+    prefetched_profile: tuple[bool, dict[str, Any] | None] | None = None,
 ) -> bool:
     """Resolve V2 private relationship authority off-loop and stamp event and req."""
     if not is_private_relationship_context(prepared):
@@ -387,7 +422,9 @@ async def attach_v2_relationship_authority_async(
     live_available = False
     profile_fields: dict[str, Any] | None = None
 
-    if should_read_profile and application is not None:
+    if prefetched_profile is not None:
+        live_available, profile_fields = prefetched_profile
+    elif should_read_profile and application is not None:
         prewarm_rel = prepared.get("_prewarm_relationship_profile")
         if (
             isinstance(prewarm_rel, Mapping)
@@ -423,6 +460,7 @@ __all__ = [
     "PREFERRED_ADDRESS_MAX_CHARS",
     "ROLE_RELATION_MAX_CHARS",
     "V2RelationshipAuthority",
+    "prefetch_v2_relationship_authority_io",
     "V2_RELATIONSHIP_PROJECTION_AUTHORITY",
     "V2_RELATIONSHIP_PROJECTION_SCHEMA",
     "V2_RELATIONSHIP_PROJECTION_VERSION",

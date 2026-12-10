@@ -1704,12 +1704,26 @@ class CoreReplyToolSession:
                 "operation_id": receipt.operation_id}
 
 
+@dataclass(frozen=True)
+class PrefetchedCoreReplyTools:
+    """Off-loop tool manifest and scene data ready for deterministic application."""
+
+    session: CoreReplyToolSession
+    offered: tuple[Any, ...]
+    image_values: Any
+    image_scene_context: dict[str, Any] | None = None
+    image_reference_material: Any = _UNSET
+    reaction_inputs: Any = _UNSET
+    group_pre_gate: Any = _UNSET
+
+
 def inject_core_reply_tools(event, req, *, application, provision_image_access: bool = True,
                             provision_extension_access: bool = True, precomputed_catalog=None,
                             precomputed_image_tools=_UNSET,
                             precomputed_image_reference_material=_UNSET,
                             precomputed_reaction_inputs=_UNSET,
-                            precomputed_group_pre_gate=_UNSET):
+                            precomputed_group_pre_gate=_UNSET,
+                            prefetched: PrefetchedCoreReplyTools | None = None):
     """Copy the request's ToolSet and append authorized tools for this event only."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
@@ -1720,48 +1734,58 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         notes.pop("image", None)
     else:
         state["_turn_notes"] = {}
-    session = state.get("_tool_session")
-    if (not isinstance(session, CoreReplyToolSession) or session.application is not application
-            or session.prepared is not state.get("prepared")):
-        session = CoreReplyToolSession(event, state, application)
+    from .core_reply_image_prompt import apply_image_scene_context, core_image_tools, inject_core_image_prompt
+    if isinstance(prefetched, PrefetchedCoreReplyTools):
+        session = prefetched.session
         state["_tool_session"] = session
-    from .core_reply_image_prompt import core_image_tools, inject_core_image_prompt
-    private_chat = session.context.scope.kind is ScopeKind.PRIVATE
-    profile = session.private_tool_profile
-    custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
-    if provision_extension_access and private_chat and (profile == "full" or "extensions" in custom_groups):
-        from .content_access import ensure_content_access
-        ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
-        from .game_access import ensure_game_access
-        ensure_game_access(application.runtime, session.context, observed_at=application.tasks.now())
-    media_enabled = (
-        not private_chat or profile == "full" or "media" in custom_groups
-    )
-    if precomputed_image_tools is not _UNSET:
-        offered, image_values = precomputed_image_tools
-    elif media_enabled:
-        from .image_access import ensure_image_access, is_chat_image_effectively_enabled
-        chat_image_on = is_chat_image_effectively_enabled(
-            application.runtime,
-            session.context,
-            native_tool_port=getattr(application, "native_tool_port", None),
-        )
-        if not chat_image_on:
-            base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
-            offered = tuple(item for item in base_catalog if item.spec.action not in IMAGE_ACTIONS)
-            image_values = None
-        else:
-            if provision_image_access:
-                # Consent is scoped to the exact AstrBot conversation. A new conversation id
-                # (persona switch, restart, new private session) makes every retained image
-                # capability invisible until it is provisioned for this scope again, so do it
-                # here, on the real event context, before the catalogue is filtered.
-                ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
-            base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
-            offered, image_values = core_image_tools(session, base_catalog)
+        if prefetched.image_scene_context is not None:
+            apply_image_scene_context(state, prefetched.image_scene_context)
+        private_chat = session.context.scope.kind is ScopeKind.PRIVATE
+        profile = session.private_tool_profile
+        offered = prefetched.offered
+        image_values = prefetched.image_values
+        precomputed_image_reference_material = prefetched.image_reference_material
+        precomputed_reaction_inputs = prefetched.reaction_inputs
+        precomputed_group_pre_gate = prefetched.group_pre_gate
     else:
-        offered = precomputed_catalog if precomputed_catalog is not None else session.catalog()
-        image_values = None
+        session = state.get("_tool_session")
+        if (not isinstance(session, CoreReplyToolSession) or session.application is not application
+                or session.prepared is not state.get("prepared")):
+            session = CoreReplyToolSession(event, state, application)
+            state["_tool_session"] = session
+        private_chat = session.context.scope.kind is ScopeKind.PRIVATE
+        profile = session.private_tool_profile
+        custom_groups = session.private_tool_groups if profile == "custom" else frozenset()
+        if (provision_extension_access and private_chat
+                and (profile == "full" or "extensions" in custom_groups)):
+            from .content_access import ensure_content_access
+            ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
+            from .game_access import ensure_game_access
+            ensure_game_access(application.runtime, session.context, observed_at=application.tasks.now())
+        media_enabled = (
+            not private_chat or profile == "full" or "media" in custom_groups
+        )
+        if precomputed_image_tools is not _UNSET:
+            offered, image_values = precomputed_image_tools
+        elif media_enabled:
+            from .image_access import ensure_image_access, is_chat_image_effectively_enabled
+            chat_image_on = is_chat_image_effectively_enabled(
+                application.runtime,
+                session.context,
+                native_tool_port=getattr(application, "native_tool_port", None),
+            )
+            if not chat_image_on:
+                base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+                offered = tuple(item for item in base_catalog if item.spec.action not in IMAGE_ACTIONS)
+                image_values = None
+            else:
+                if provision_image_access:
+                    ensure_image_access(application.runtime, session.context, observed_at=application.tasks.now())
+                base_catalog = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+                offered, image_values = core_image_tools(session, base_catalog)
+        else:
+            offered = precomputed_catalog if precomputed_catalog is not None else session.catalog()
+            image_values = None
     session._image_tool_values = image_values
     semantic = getattr(application.tools, "semantic", None)
     if semantic is not None and (
@@ -1842,11 +1866,11 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     return tuple(tool._action for tool in appended)
 
 
-async def inject_core_reply_tools_async(event, req, *, application):
-    """Async variant of :func:`inject_core_reply_tools` that offloads SQLite reads/writes."""
+async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreReplyTools | None:
+    """Build the authorized tool manifest and supporting reads without changing the request."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
-        return ()
+        return None
     existing_session = state.get("_tool_session")
     reuse_session = (
         isinstance(existing_session, CoreReplyToolSession)
@@ -1909,23 +1933,41 @@ async def inject_core_reply_tools_async(event, req, *, application):
         reaction_inputs,
         group_pre_gate,
     ) = await asyncio.to_thread(_provision_and_build_catalog)
-    state["_tool_session"] = session
+    image_scene_context = None
     if any(item.spec.action in IMAGE_ACTIONS for item in offered):
-        from .core_reply_image_prompt import (image_scene_context_requested,
-                                              prepare_image_scene_context)
+        from .core_reply_image_prompt import image_scene_context_requested, prefetch_image_scene_context
         if image_scene_context_requested(session):
-            await prepare_image_scene_context(session)
+            image_scene_context = await prefetch_image_scene_context(session)
+    return PrefetchedCoreReplyTools(
+        session=session,
+        offered=tuple(offered),
+        image_values=image_values,
+        image_scene_context=image_scene_context,
+        image_reference_material=image_ref_material,
+        reaction_inputs=reaction_inputs,
+        group_pre_gate=group_pre_gate,
+    )
+
+
+async def inject_core_reply_tools_async(
+    event,
+    req,
+    *,
+    application,
+    prefetched: PrefetchedCoreReplyTools | None = None,
+):
+    """Apply the prefetched tool manifest, or prepare it for direct legacy callers."""
+    if not isinstance(prefetched, PrefetchedCoreReplyTools):
+        prefetched = await prefetch_core_reply_tools_io(event, application=application)
+    if prefetched is None:
+        return ()
     return inject_core_reply_tools(
         event,
         req,
         application=application,
         provision_image_access=False,
         provision_extension_access=False,
-        precomputed_catalog=offered,
-        precomputed_image_tools=(offered, image_values),
-        precomputed_image_reference_material=image_ref_material,
-        precomputed_reaction_inputs=reaction_inputs,
-        precomputed_group_pre_gate=group_pre_gate,
+        prefetched=prefetched,
     )
 
 
@@ -1960,12 +2002,96 @@ def format_group_multitarget_turn_note(slots) -> str:
     return "\n".join(lines)
 
 
-async def prepare_group_turn_notes(event, prepared, *, application, now):
-    """Populate group-only ephemeral user turn notes (burst peer context, joke boundary, multitarget).
+async def prefetch_group_turn_notes_io(event, prepared, *, application, now) -> dict[str, str] | None:
+    """Read group burst recall filtering and joke boundary off-loop without mutating ``state``."""
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    if not isinstance(state, Mapping) or not isinstance(prepared, Mapping):
+        return None
+    context = prepared.get("context")
+    scope = getattr(context, "scope", None)
+    if getattr(scope, "kind", None) is not ScopeKind.GROUP:
+        return None
 
-    All notes ride ``_turn_notes`` -> ``extra_user_content_parts`` as temporary
-    parts so the system prompt prefix remains KV-cache identical across turns.
-    """
+    from .group_debounce import format_group_burst_context, read_group_burst_context
+
+    burst_records = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
+    recalls = getattr(getattr(application, "messages", None), "recalls", None)
+    runtime = getattr(application, "runtime", None) if application is not None else None
+    principal = getattr(getattr(context, "actor", None), "principal", None)
+    speaker_id = str(getattr(principal, "native_account_id", "") or "").strip()
+
+    async def _load_burst() -> str:
+        if not burst_records or recalls is None:
+            return ""
+
+        def current_burst():
+            return format_group_burst_context([
+                item for item in burst_records
+                if item.get("message_id") and item.get("sender_id")
+                and not recalls.recalled(scope, item["message_id"], item["sender_id"])
+            ])
+
+        return await asyncio.to_thread(current_burst)
+
+    async def _load_boundary() -> str:
+        if runtime is None or not speaker_id:
+            return ""
+
+        def _read_boundary_hint():
+            from companion_v2.conversation.group_joke_boundary import (
+                GroupJokeBoundaryStore,
+                joke_boundary_owner_key,
+            )
+
+            group_owner = joke_boundary_owner_key(context)
+            if not group_owner:
+                return ""
+            observed_at = now() if callable(now) else now
+            return GroupJokeBoundaryStore(runtime).boundary_hint(group_owner, speaker_id, at=observed_at)
+
+        return await asyncio.to_thread(_read_boundary_hint)
+
+    burst_text, boundary_text = await asyncio.gather(_load_burst(), _load_boundary())
+    from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+
+    multitarget_bundle = event.get_extra(GROUP_MULTITARGET_EXTRA)
+    raw_slots = tuple(multitarget_bundle.get("slots") or ()) if isinstance(multitarget_bundle, Mapping) else ()
+    multitarget_note = ""
+    if raw_slots:
+        def _filter_multitarget_slots():
+            kept = []
+            for item in raw_slots:
+                if not isinstance(item, Mapping) or item.get("recalled"):
+                    continue
+                slot = dict(item)
+                message_ids = tuple(slot.get("message_ids") or ())
+                if not message_ids and slot.get("quote_msg_id"):
+                    message_ids = (slot["quote_msg_id"],)
+                sender_id = str(slot.get("sender_id") or "")
+                if (recalls is not None and message_ids and sender_id
+                        and all(recalls.recalled(scope, message_id, sender_id) for message_id in message_ids)):
+                    continue
+                kept.append(slot)
+            return kept
+
+        surviving_slots = await asyncio.to_thread(_filter_multitarget_slots)
+        multitarget_note = format_group_multitarget_turn_note(surviving_slots)
+    return {
+        "group_burst_context": burst_text,
+        "group_joke_boundary": boundary_text,
+        "group_multitarget": multitarget_note,
+    }
+
+
+async def prepare_group_turn_notes(
+    event,
+    prepared,
+    *,
+    application,
+    now,
+    prefetched: Mapping[str, str] | None = None,
+):
+    """Apply temporary per-turn group notes without changing the system prompt."""
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict) or not isinstance(prepared, Mapping):
         return
@@ -1978,68 +2104,13 @@ async def prepare_group_turn_notes(event, prepared, *, application, now):
         notes = {}
         state["_turn_notes"] = notes
 
-    from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
-    from .group_debounce import format_group_burst_context, read_group_burst_context
-
-    burst_records = read_group_burst_context(event) or prepared.get("group_burst_context") or ()
-    recalls = getattr(getattr(application, "messages", None), "recalls", None)
-    notes["group_burst_context"] = ""
-    if burst_records and recalls is not None:
-        def current_burst():
-            return format_group_burst_context([
-                item for item in burst_records
-                if item.get("message_id") and item.get("sender_id")
-                and not recalls.recalled(scope, item["message_id"], item["sender_id"])
-            ])
-
-        notes["group_burst_context"] = await asyncio.to_thread(current_burst)
-
-    notes["group_multitarget"] = ""
-    multitarget_bundle = event.get_extra(GROUP_MULTITARGET_EXTRA) if callable(getattr(event, "get_extra", None)) else None
-    if isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots"):
-        raw_slots = tuple(multitarget_bundle.get("slots") or ())
-        if recalls is not None:
-            def _filter_multitarget_slots():
-                kept = []
-                for item in raw_slots:
-                    if not isinstance(item, dict) or item.get("recalled"):
-                        continue
-                    mids = tuple(item.get("message_ids") or ())
-                    if not mids and item.get("quote_msg_id"):
-                        mids = (item["quote_msg_id"],)
-                    spk = str(item.get("sender_id") or "")
-                    if mids and spk and all(recalls.recalled(scope, mid, spk) for mid in mids):
-                        item["recalled"] = True
-                        continue
-                    kept.append(item)
-                return kept
-
-            surviving_slots = await asyncio.to_thread(_filter_multitarget_slots)
-        else:
-            surviving_slots = [item for item in raw_slots if isinstance(item, Mapping) and not item.get("recalled")]
-        if surviving_slots:
-            notes["group_multitarget"] = format_group_multitarget_turn_note(surviving_slots)
-
-    runtime = getattr(application, "runtime", None) if application is not None else None
-    principal = getattr(getattr(context, "actor", None), "principal", None)
-    speaker_id = str(getattr(principal, "native_account_id", "") or "").strip()
-    if runtime is None or not speaker_id:
-        notes["group_joke_boundary"] = ""
-        return
-
-    def _read_boundary_hint():
-        from companion_v2.conversation.group_joke_boundary import (
-            GroupJokeBoundaryStore,
-            joke_boundary_owner_key,
-        )
-
-        group_owner = joke_boundary_owner_key(context)
-        if not group_owner:
-            return ""
-        observed_at = now() if callable(now) else now
-        return GroupJokeBoundaryStore(runtime).boundary_hint(group_owner, speaker_id, at=observed_at)
-
-    notes["group_joke_boundary"] = await asyncio.to_thread(_read_boundary_hint)
+    loaded = prefetched
+    if not isinstance(loaded, Mapping):
+        loaded = await prefetch_group_turn_notes_io(event, prepared, application=application, now=now)
+    if isinstance(loaded, Mapping):
+        notes["group_burst_context"] = str(loaded.get("group_burst_context") or "")
+        notes["group_joke_boundary"] = str(loaded.get("group_joke_boundary") or "")
+        notes["group_multitarget"] = str(loaded.get("group_multitarget") or "")
 
 
 def inject_core_turn_notes(event, req):
