@@ -41,6 +41,8 @@ from astrbot_host.native_extensions.screen_observer import (
     POWER_KEYS,
     PRESENCE_KEYS,
     PRESENCE_PROTOCOL,
+    PRESENCE_PROTOCOL_V2,
+    PRESENCE_V2_KEYS,
     PresenceUnsupportedError,
     fetch_remote_presence,
     parse_presence_payload,
@@ -57,6 +59,9 @@ from companion_v2.conversation import desktop_presence as desktop_presence_mod
 from companion_v2.conversation.desktop_presence import (
     ALLOWED_APP_CATEGORIES,
     ALLOWED_DISPLAY_POWER,
+    ALLOWED_DISPLAY_TOPOLOGIES,
+    ALLOWED_INPUT_SOURCES,
+    ALLOWED_LID_STATES,
     ALLOWED_MEDIA_STATUSES,
     ALLOWED_STATES,
     DESKTOP_LIVE_CAPTURE_INSTRUCTION,
@@ -119,6 +124,12 @@ def _sample(
     media=None,
     power=None,
     gaps=(),
+    input_source=None,
+    physical_idle_seconds=None,
+    display_topology=None,
+    lid_state=None,
+    mic_active=None,
+    gamepad_active=None,
 ):
     return DesktopPresenceSample(
         device_id=device_id,
@@ -135,6 +146,12 @@ def _sample(
         media=media,
         power=power,
         gaps=gaps,
+        input_source=input_source,
+        physical_idle_seconds=physical_idle_seconds,
+        display_topology=display_topology,
+        lid_state=lid_state,
+        mic_active=mic_active,
+        gamepad_active=gamepad_active,
     )
 
 
@@ -189,6 +206,27 @@ def _presence_doc(
         "power": power,
         "gaps": [] if gaps is None else gaps,
     }
+
+
+def _presence_v2_doc(
+    *,
+    input_source="physical",
+    physical_idle_seconds=10,
+    display_topology="physical_external",
+    lid_state="open",
+    mic_active=False,
+    gamepad_active=False,
+    **base_kwargs,
+):
+    doc = _presence_doc(**base_kwargs)
+    doc["schema"] = PRESENCE_PROTOCOL_V2
+    doc["input_source"] = input_source
+    doc["physical_idle_seconds"] = physical_idle_seconds
+    doc["display_topology"] = display_topology
+    doc["lid_state"] = lid_state
+    doc["mic_active"] = mic_active
+    doc["gamepad_active"] = gamepad_active
+    return doc
 
 
 def _stub_messages():
@@ -430,11 +468,31 @@ class DesktopPresenceProjectionTests(unittest.TestCase):
         self.assertFalse(hasattr(desktop_presence_mod, "DesktopSummarySample"))
         self.assertNotIn("visual_hash", PRESENCE_KEYS)
         self.assertEqual(len(PRESENCE_KEYS), 14)
+        self.assertEqual(len(PRESENCE_V2_KEYS), 20)
         self.assertEqual(MEDIA_KEYS, frozenset(("status", "title", "artist", "source_app")))
         self.assertEqual(POWER_KEYS, frozenset(("has_battery", "on_ac", "battery_percent", "charging", "battery_saver")))
         self.assertEqual(len(PROMPT_INJECTION_MARKERS), 17)
         self.assertNotIn("screen_summary", DESKTOP_PRESENCE_INSTRUCTION)
-        for token in ("app_name", "window_title", "media", "power", "recent_activity", "stale", "privacy_redacted"):
+        for token in (
+            "desktop_presence",
+            "app_name",
+            "window_title",
+            "media",
+            "power",
+            "recent_activity",
+            "stale",
+            "stale=true",
+            "online=false",
+            "privacy_redacted",
+            "privacy_redacted=true",
+            "app_category=private",
+            "群聊",
+            "input_source",
+            "physical_idle_seconds",
+            "display_topology",
+            "mic_active",
+            "gamepad_active",
+        ):
             self.assertIn(token, DESKTOP_PRESENCE_INSTRUCTION)
 
     def test_projects_all_seven_states_with_chinese_status_text(self):
@@ -764,7 +822,193 @@ class DesktopPresenceProjectionTests(unittest.TestCase):
         self.assertTrue(ALLOWED_STATES >= {"active", "watching_media", "idle", "afk", "locked", "screen_off", "unknown"})
         self.assertTrue(ALLOWED_DISPLAY_POWER >= {"on", "off", "dim", "unknown"})
         self.assertTrue(ALLOWED_MEDIA_STATUSES == frozenset(("playing", "paused", "stopped", "unknown")))
+        self.assertEqual(
+            ALLOWED_INPUT_SOURCES,
+            frozenset(("physical", "gamepad", "remote_or_synthetic", "legacy_os", "none", "unknown")),
+        )
+        self.assertEqual(
+            ALLOWED_DISPLAY_TOPOLOGIES,
+            frozenset(("physical_internal", "physical_external", "physical_dual", "virtual_only", "none", "unknown")),
+        )
+        self.assertEqual(ALLOWED_LID_STATES, frozenset(("open", "closed", "unknown")))
         self.assertIn("private", ALLOWED_APP_CATEGORIES)
+
+    def test_projects_tier1_fields_status_text_privacy_locked_and_stale_clearing(self):
+        # 1. mic_active=True with and without app_name
+        mic_with_app = project_desktop_presence(
+            _sample(
+                state="active",
+                app_category="chat",
+                app_name="QQ",
+                input_source="physical",
+                physical_idle_seconds=45,
+                display_topology="physical_external",
+                lid_state="open",
+                mic_active=True,
+                gamepad_active=False,
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(mic_with_app["status_text"], "语音通话/开麦活跃中（QQ）")
+        self.assertIs(mic_with_app["mic_active"], True)
+        self.assertNotIn("gamepad_active", mic_with_app)
+        self.assertEqual(mic_with_app["input_source"], "physical")
+        self.assertEqual(mic_with_app["physical_idle_seconds"], 45)
+        self.assertEqual(mic_with_app["display_topology"], "physical_external")
+        self.assertEqual(mic_with_app["lid_state"], "open")
+
+        mic_no_app = project_desktop_presence(
+            _sample(state="active", app_category="other", mic_active=True, lid_state="unknown"),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(mic_no_app["status_text"], "语音通话/开麦活跃中")
+        self.assertNotIn("lid_state", mic_no_app)
+
+        # 2. gamepad_active=True
+        gamepad_proj = project_desktop_presence(
+            _sample(
+                state="active",
+                app_category="game",
+                input_source="gamepad",
+                physical_idle_seconds=2,
+                display_topology="physical_dual",
+                gamepad_active=True,
+                mic_active=False,
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(gamepad_proj["status_text"], "手柄操作活跃")
+        self.assertIs(gamepad_proj["gamepad_active"], True)
+        self.assertNotIn("mic_active", gamepad_proj)
+
+        # 3. remote_or_synthetic input_source
+        remote_proj = project_desktop_presence(
+            _sample(
+                state="active",
+                idle_seconds=4,
+                input_source="remote_or_synthetic",
+                physical_idle_seconds=900,
+                display_topology="physical_external",
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(remote_proj["status_text"], "远程操控活跃（非桌前物理操作）")
+        self.assertEqual(remote_proj["input_source"], "remote_or_synthetic")
+        self.assertEqual(remote_proj["physical_idle_seconds"], 900)
+
+        # 4. virtual_only active & virtual_only afk
+        v_active = project_desktop_presence(
+            _sample(
+                state="active",
+                input_source="physical",
+                display_topology="virtual_only",
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(v_active["status_text"], "虚拟屏会话活跃（物理显示器未亮）")
+
+        v_afk = project_desktop_presence(
+            _sample(
+                state="afk",
+                idle_seconds=5,
+                physical_idle_seconds=1200,
+                input_source="remote_or_synthetic",
+                display_topology="virtual_only",
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(v_afk["status_text"], "不在电脑桌前（仅虚拟屏活动 / 已离开 20 分钟）")
+
+        # 5. screen_off + lid_state="closed"
+        lid_closed = project_desktop_presence(
+            _sample(
+                state="screen_off",
+                display_power="off",
+                idle_seconds=600,
+                physical_idle_seconds=600,
+                input_source="none",
+                display_topology="none",
+                lid_state="closed",
+                gamepad_active=True,
+                mic_active=True,
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertEqual(lid_closed["status_text"], "合盖熄屏（已离开电脑）")
+        self.assertEqual(lid_closed["lid_state"], "closed")
+        self.assertEqual(lid_closed["display_topology"], "none")
+        self.assertEqual(lid_closed["input_source"], "none")
+        self.assertEqual(lid_closed["physical_idle_seconds"], 600)
+        self.assertNotIn("gamepad_active", lid_closed)
+        self.assertIs(lid_closed["mic_active"], True)
+
+        # 6. locked omits gamepad_active and keeps unredacted mic_active=True
+        locked_proj = project_desktop_presence(
+            _sample(
+                state="locked",
+                display_power="on",
+                input_source="none",
+                physical_idle_seconds=120,
+                display_topology="physical_external",
+                lid_state="open",
+                mic_active=True,
+                gamepad_active=True,
+            ),
+            observed_at=AT + timedelta(seconds=5),
+        )
+        self.assertNotIn("gamepad_active", locked_proj)
+        self.assertIs(locked_proj["mic_active"], True)
+        self.assertEqual(locked_proj["display_topology"], "physical_external")
+
+        # 7. privacy_redacted or app_category=="private" omits mic_active, keeps other Tier-1 fields
+        for label, kwargs in (
+            ("privacy_redacted", {"privacy_redacted": True, "app_category": "browser"}),
+            ("app_private", {"privacy_redacted": False, "app_category": "private"}),
+        ):
+            with self.subTest(case=label):
+                priv_proj = project_desktop_presence(
+                    _sample(
+                        state="active",
+                        input_source="physical",
+                        physical_idle_seconds=3,
+                        display_topology="physical_internal",
+                        lid_state="open",
+                        mic_active=True,
+                        gamepad_active=True,
+                        **kwargs,
+                    ),
+                    observed_at=AT + timedelta(seconds=5),
+                )
+                self.assertNotIn("mic_active", priv_proj)
+                self.assertEqual(priv_proj["input_source"], "physical")
+                self.assertEqual(priv_proj["physical_idle_seconds"], 3)
+                self.assertEqual(priv_proj["display_topology"], "physical_internal")
+                self.assertEqual(priv_proj["lid_state"], "open")
+                self.assertIs(priv_proj["gamepad_active"], True)
+
+        # 8. stale=True omits all 6 Tier-1 live fields
+        stale_proj = project_desktop_presence(
+            _sample(
+                state="active",
+                input_source="physical",
+                physical_idle_seconds=10,
+                display_topology="physical_external",
+                lid_state="open",
+                mic_active=True,
+                gamepad_active=True,
+            ),
+            observed_at=AT + timedelta(seconds=PRESENCE_STALE_SECONDS + 1),
+        )
+        self.assertTrue(stale_proj["stale"])
+        for cleared in (
+            "input_source",
+            "physical_idle_seconds",
+            "display_topology",
+            "lid_state",
+            "mic_active",
+            "gamepad_active",
+        ):
+            self.assertNotIn(cleared, stale_proj)
 
 
 class DesktopScreenObserverTests(unittest.IsolatedAsyncioTestCase):
@@ -1371,6 +1615,226 @@ class DesktopScreenObserverTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(expected_exc):
                     fetch_remote_presence(settings, now=AT)
 
+    def test_parse_presence_payload_v1_and_v2_validation(self):
+        # v1 (14 keys) parses cleanly and defaults all 6 Tier-1 fields to None
+        v1_doc = _presence_doc(device_id="pc-1", state="active", app_category="coding", app_name="VS Code")
+        v1_sample = parse_presence_payload(v1_doc, expected_device_id="pc-1", now=AT)
+        self.assertIsNone(v1_sample.input_source)
+        self.assertIsNone(v1_sample.physical_idle_seconds)
+        self.assertIsNone(v1_sample.display_topology)
+        self.assertIsNone(v1_sample.lid_state)
+        self.assertIsNone(v1_sample.mic_active)
+        self.assertIsNone(v1_sample.gamepad_active)
+
+        # v1 strictly forbids extra v2 Tier-1 keys
+        with self.assertRaises(ValueError):
+            parse_presence_payload({**v1_doc, "input_source": "physical"}, expected_device_id="pc-1", now=AT)
+
+        # v2 full 20 keys
+        v2_doc = _presence_v2_doc(
+            device_id="pc-1",
+            state="active",
+            app_category="chat",
+            app_name="QQ",
+            window_title="私聊",
+            input_source="remote_or_synthetic",
+            physical_idle_seconds=600,
+            display_topology="virtual_only",
+            lid_state="closed",
+            mic_active=True,
+            gamepad_active=False,
+        )
+        v2_sample = parse_presence_payload(v2_doc, expected_device_id="pc-1", now=AT)
+        self.assertEqual(v2_sample.input_source, "remote_or_synthetic")
+        self.assertEqual(v2_sample.physical_idle_seconds, 600)
+        self.assertEqual(v2_sample.display_topology, "virtual_only")
+        self.assertEqual(v2_sample.lid_state, "closed")
+        self.assertIs(v2_sample.mic_active, True)
+        self.assertIs(v2_sample.gamepad_active, False)
+        self.assertEqual(v2_sample.app_name, "QQ")
+        self.assertIsNone(v2_sample.window_title)
+
+        # v2 partial subset of optional keys (e.g. only display_topology + mic_active)
+        v2_partial = {
+            **_presence_doc(device_id="pc-1", state="active"),
+            "schema": PRESENCE_PROTOCOL_V2,
+            "display_topology": "physical_dual",
+            "mic_active": True,
+        }
+        partial_sample = parse_presence_payload(v2_partial, expected_device_id="pc-1", now=AT)
+        self.assertEqual(partial_sample.display_topology, "physical_dual")
+        self.assertIs(partial_sample.mic_active, True)
+        self.assertIsNone(partial_sample.input_source)
+        self.assertIsNone(partial_sample.physical_idle_seconds)
+        self.assertIsNone(partial_sample.lid_state)
+        self.assertIsNone(partial_sample.gamepad_active)
+
+        # v2 rejects unknown extra keys and invalid Tier-1 enums/types/bounds
+        bad_v2_cases = [
+            {**v2_doc, "extra_tier1": 1},
+            {k: v for k, v in v2_doc.items() if k != "gaps"},
+            {**v2_doc, "input_source": "bluetooth"},
+            {**v2_doc, "input_source": 123},
+            {**v2_doc, "physical_idle_seconds": -1},
+            {**v2_doc, "physical_idle_seconds": True},
+            {**v2_doc, "physical_idle_seconds": 30 * 24 * 60 * 60 + 1},
+            {**v2_doc, "display_topology": "triple_virtual"},
+            {**v2_doc, "lid_state": "ajar"},
+            {**v2_doc, "mic_active": "yes"},
+            {**v2_doc, "gamepad_active": 1},
+        ]
+        for bad in bad_v2_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse_presence_payload(bad, expected_device_id="pc-1", now=AT)
+
+    async def test_fetch_remote_presence_v2_header_v1_fallback_and_local_schema_negotiation(self):
+        seen_headers = []
+
+        class NegotiatingHandler(BaseHTTPRequestHandler):
+            mode = "v2"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                seen_headers.append(self.headers.get("X-Companion-Presence-Schema"))
+                if self.mode == "v2" and self.headers.get("X-Companion-Presence-Schema") == "2":
+                    payload = _presence_v2_doc(
+                        device_id="pc-1",
+                        input_source="physical",
+                        physical_idle_seconds=5,
+                        display_topology="physical_external",
+                        lid_state="open",
+                        mic_active=True,
+                        gamepad_active=False,
+                    )
+                else:
+                    payload = _presence_doc(device_id="pc-1")
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        port = self._start_mock_server(NegotiatingHandler)
+        settings = self._remote_settings(port, device_id="pc-1")
+
+        # 1. Collector honors X-Companion-Presence-Schema: 2 -> returns v2 sample
+        sample_v2 = fetch_remote_presence(settings, now=AT)
+        self.assertEqual(seen_headers[-1], "2")
+        self.assertEqual(sample_v2.input_source, "physical")
+        self.assertEqual(sample_v2.display_topology, "physical_external")
+        self.assertIs(sample_v2.mic_active, True)
+
+        # 2. Legacy v1 collector ignores header and returns 14-key v1 -> degrades cleanly
+        NegotiatingHandler.mode = "v1"
+        sample_v1 = fetch_remote_presence(settings, now=AT)
+        self.assertEqual(seen_headers[-1], "2")
+        self.assertIsNone(sample_v1.input_source)
+        self.assertIsNone(sample_v1.display_topology)
+
+        # 3. _probe_local passes schema_version=2 when accepted, falls back when not
+        _seed_screen_runtime(self.runtime, presence_enabled=True)
+        local_source = {"mode": "local", "remote_url": "", "remote_token": "", "device_id": "local-pc", "timeout_seconds": 5}
+        seen_schema_versions = []
+
+        def v2_local_probe(config, *, now=None, schema_version=1):
+            seen_schema_versions.append(schema_version)
+            return _presence_v2_doc(
+                device_id=config["device_id"],
+                captured_at=now or AT,
+                display_topology="physical_internal",
+                lid_state="open",
+            )
+
+        obs_v2 = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: local_source,
+            local_presence_prober=v2_local_probe,
+        )
+        local_sample = await obs_v2.poll_once()
+        self.assertEqual(seen_schema_versions, [2])
+        self.assertEqual(local_sample.display_topology, "physical_internal")
+
+        obs_v1 = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: local_source,
+            local_presence_prober=lambda cfg, *, now=None: _presence_doc(device_id=cfg["device_id"], captured_at=now or AT),
+        )
+        local_v1_sample = await obs_v1.poll_once()
+        self.assertIsNotNone(local_v1_sample)
+        self.assertIsNone(local_v1_sample.display_topology)
+
+    async def test_remote_transient_reconnect_log_rate_limiting_and_recovery(self):
+        from urllib import error as url_error
+
+        _seed_screen_runtime(self.runtime, presence_enabled=True)
+        queue = [
+            TimeoutError("sleep 1"),
+            url_error.URLError("reconnect 2"),
+            OSError("reset 3"),
+            TimeoutError("outage 4"),
+            url_error.URLError("outage 5"),
+            _sample(device_id="win-pc", captured_at=AT, received_at=AT),
+            TimeoutError("new outage 1"),
+            ValueError("bad auth or protocol"),
+        ]
+
+        def flaky_fetch(_settings, *, now=None):
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        observer = DesktopScreenObserver(
+            self.registry,
+            self.app,
+            now=lambda: AT,
+            source_reader=lambda: self._remote_settings(19998),
+            remote_presence_fetcher=flaky_fetch,
+        )
+
+        # 1st transient failure -> 1 INFO, 0 WARN
+        with self.assertLogs("astrbot_host.native_extensions.screen_observer", level="INFO") as cap1:
+            self.assertIsNone(await observer.poll_once())
+        self.assertEqual(len(cap1.records), 1)
+        self.assertEqual(cap1.records[0].levelname, "INFO")
+
+        # 2nd and 3rd transient failures (alternating URLError/OSError) -> 0 logs
+        with self.assertNoLogs("astrbot_host.native_extensions.screen_observer", level="INFO"):
+            self.assertIsNone(await observer.poll_once())
+            self.assertIsNone(await observer.poll_once())
+
+        # 4th transient failure (>3 consecutive) -> 1 WARNING
+        with self.assertLogs("astrbot_host.native_extensions.screen_observer", level="INFO") as cap4:
+            self.assertIsNone(await observer.poll_once())
+        self.assertEqual(len(cap4.records), 1)
+        self.assertEqual(cap4.records[0].levelname, "WARNING")
+
+        # 5th transient failure -> 0 logs (no warning flood)
+        with self.assertNoLogs("astrbot_host.native_extensions.screen_observer", level="INFO"):
+            self.assertIsNone(await observer.poll_once())
+
+        # Recovery -> 1 INFO recovery log
+        with self.assertLogs("astrbot_host.native_extensions.screen_observer", level="INFO") as cap_rec:
+            recovered = await observer.poll_once()
+        self.assertIsNotNone(recovered)
+        self.assertEqual(len(cap_rec.records), 1)
+        self.assertEqual(cap_rec.records[0].levelname, "INFO")
+        self.assertIn("恢复", cap_rec.records[0].getMessage())
+
+        # New outage starts fresh with 1 INFO; non-transient ValueError logs WARNING immediately
+        with self.assertLogs("astrbot_host.native_extensions.screen_observer", level="INFO") as cap_new:
+            self.assertIsNone(await observer.poll_once())
+            self.assertIsNone(await observer.poll_once())
+        self.assertEqual([r.levelname for r in cap_new.records], ["INFO", "WARNING"])
+
 
 class DesktopPresenceCoreReplyInjectionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -1742,6 +2206,39 @@ class DesktopScreenObserverLifecycleAndIntegrationTests(unittest.IsolatedAsyncio
         self.assertEqual(sample.media.title, "夜曲")
         self.assertEqual(sample.power.battery_percent, 100)
         self.assertEqual(len(registry.screen_observer.recent_activity()), 1)
+
+    async def test_real_collector_make_server_degrades_cleanly_to_v1_under_v2_header(self):
+        from tools.remote_screen_collector import make_server
+
+        collector_cfg = {"host": "127.0.0.1", "port": 0, "token": VALID_TOKEN, "device_id": "real-pc"}
+        server = make_server(
+            collector_cfg,
+            presence=lambda cfg, *, now=None: _presence_doc(
+                device_id=cfg["device_id"],
+                captured_at=(now() if callable(now) else (now or AT)),
+                state="active",
+                app_category="coding",
+                app_name="VS Code",
+            ),
+            now=lambda: AT,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), thread.join(timeout=2)))
+
+        port = server.server_address[1]
+        settings = {
+            "mode": "remote",
+            "remote_url": f"http://127.0.0.1:{port}/capture",
+            "remote_token": VALID_TOKEN,
+            "device_id": "real-pc",
+            "timeout_seconds": 5,
+        }
+        sample = fetch_remote_presence(settings, now=AT)
+        self.assertEqual(sample.device_id, "real-pc")
+        self.assertEqual(sample.state, "active")
+        self.assertIsNone(sample.input_source)
+        self.assertIsNone(sample.display_topology)
 
 
 def _make_jpeg_bytes(width: int, height: int) -> bytes:

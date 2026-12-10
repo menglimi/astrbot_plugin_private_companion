@@ -21,6 +21,9 @@ from tools import remote_screen_collector as collector_mod
 from tools.remote_screen_collector import (
     ALLOWED_APP_CATEGORIES,
     ALLOWED_DISPLAY_POWER,
+    ALLOWED_DISPLAY_TOPOLOGIES,
+    ALLOWED_INPUT_SOURCES,
+    ALLOWED_LID_STATES,
     ALLOWED_MEDIA_STATUSES,
     ALLOWED_PRESENCE_STATES,
     MAX_IDLE_SECONDS,
@@ -28,7 +31,9 @@ from tools.remote_screen_collector import (
     MEDIA_RESPONSE_KEYS,
     POWER_RESPONSE_KEYS,
     PRESENCE_PROTOCOL,
+    PRESENCE_PROTOCOL_V2,
     PRESENCE_RESPONSE_KEYS,
+    PRESENCE_V2_RESPONSE_KEYS,
     PROTOCOL,
     Collector,
     classify_foreground,
@@ -176,7 +181,7 @@ class PresenceClassificationTests(unittest.TestCase):
                 ),
                 "active",
             )
-        # 5. watching_media (180..1799 with media_active or video/music)
+        # 5. watching_media (180..1799 strictly requires media_active; paused video/music tabs fall through!)
         self.assertEqual(
             classify_presence(
                 locked=False, display_power="on", idle_seconds=300,
@@ -186,17 +191,24 @@ class PresenceClassificationTests(unittest.TestCase):
         )
         self.assertEqual(
             classify_presence(
+                locked=False, display_power="on", idle_seconds=600,
+                app_category="video", privacy_redacted=False, media_active=False,
+            ),
+            "idle",
+        )
+        self.assertEqual(
+            classify_presence(
                 locked=False, display_power="on", idle_seconds=1799,
                 app_category="video", privacy_redacted=False, media_active=False,
             ),
-            "watching_media",
+            "afk",
         )
         self.assertEqual(
             classify_presence(
                 locked=False, display_power="on", idle_seconds=600,
                 app_category="music", privacy_redacted=False, media_active=False,
             ),
-            "watching_media",
+            "idle",
         )
         # reading without active media falls through to idle / afk
         self.assertEqual(
@@ -206,7 +218,7 @@ class PresenceClassificationTests(unittest.TestCase):
             ),
             "idle",
         )
-        # privacy_redacted suppresses video category heuristic
+        # privacy_redacted without media_active stays idle
         self.assertEqual(
             classify_presence(
                 locked=False, display_power="on", idle_seconds=600,
@@ -214,7 +226,21 @@ class PresenceClassificationTests(unittest.TestCase):
             ),
             "idle",
         )
-        # 6. idle (180..899) including dim display
+        # 6. idle (180..899; dim accelerates idle at 60s while < 60s stays active)
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="dim", idle_seconds=59,
+                app_category="coding", privacy_redacted=False, media_active=False,
+            ),
+            "active",
+        )
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="dim", idle_seconds=60,
+                app_category="coding", privacy_redacted=False, media_active=False,
+            ),
+            "idle",
+        )
         self.assertEqual(
             classify_presence(
                 locked=False, display_power="dim", idle_seconds=899,
@@ -223,6 +249,13 @@ class PresenceClassificationTests(unittest.TestCase):
             "idle",
         )
         # 7. afk (>= 900 normal, >= 1800 media)
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="dim", idle_seconds=900,
+                app_category="coding", privacy_redacted=False, media_active=False,
+            ),
+            "afk",
+        )
         self.assertEqual(
             classify_presence(
                 locked=False, display_power="on", idle_seconds=900,
@@ -512,6 +545,16 @@ class PlatformProbeBranchTests(unittest.TestCase):
         ), patch(
             "tools.remote_screen_collector._probe_windows_display_power", return_value="on",
         ), patch(
+            "tools.remote_screen_collector._probe_windows_display_topology", return_value=("physical_external", False),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_lid_state", return_value="open",
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_gamepad", return_value=(False, None),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_raw_input", return_value=("none", None),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_mic_active", return_value=False,
+        ), patch(
             "tools.remote_screen_collector._probe_windows_media", return_value=(False, None),
         ), patch(
             "tools.remote_screen_collector._probe_windows_foreground",
@@ -545,6 +588,16 @@ class PlatformProbeBranchTests(unittest.TestCase):
             "tools.remote_screen_collector._probe_windows_locked", return_value=False,
         ), patch(
             "tools.remote_screen_collector._probe_windows_display_power", return_value="off",
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_display_topology", return_value=("virtual_only", False),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_lid_state", return_value="unknown",
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_gamepad", return_value=(False, None),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_raw_input", return_value=("remote_or_synthetic", 600),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_mic_active", return_value=False,
         ), patch(
             "tools.remote_screen_collector._probe_windows_media", return_value=(True, media),
         ), patch(
@@ -771,6 +824,16 @@ class PlatformProbeBranchTests(unittest.TestCase):
             "tools.remote_screen_collector._probe_windows_locked", return_value=False,
         ), patch(
             "tools.remote_screen_collector._probe_windows_display_power", return_value="on",
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_display_topology", return_value=("physical_external", False),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_lid_state", return_value="open",
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_gamepad", return_value=(False, None),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_raw_input", return_value=("physical", 5),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_mic_active", return_value=False,
         ), patch(
             "tools.remote_screen_collector._probe_windows_media", return_value=(False, None),
         ), patch(
@@ -1015,6 +1078,443 @@ class PresenceHttpEndpointTests(unittest.TestCase):
             captured = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(captured["schema"], PROTOCOL)
         self.assertEqual(captured["request_id"], "req-compat-1")
+
+    def test_get_presence_v2_header_negotiation(self):
+        v2_payload = {
+            **self.presence_payload,
+            "schema": PRESENCE_PROTOCOL_V2,
+            "input_source": "physical",
+            "physical_idle_seconds": 7,
+            "display_topology": "physical_external",
+            "lid_state": "open",
+            "mic_active": False,
+            "gamepad_active": False,
+        }
+
+        def _negotiating_stub(config, *, now=None, schema_version=1):
+            self.presence_calls += 1
+            if schema_version == 2:
+                return dict(v2_payload)
+            return dict(self.presence_payload)
+
+        srv = make_server(
+            self.config,
+            capture=lambda _: _jpeg_bytes(),
+            presence=_negotiating_stub,
+            now=lambda: self.now,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = "http://127.0.0.1:%d/presence" % srv.server_address[1]
+
+        # Default request without X-Companion-Presence-Schema returns exact 14-key v1
+        with urlopen(Request(url, headers={"Authorization": "Bearer " + self.token}), timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            b1 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(set(b1), PRESENCE_RESPONSE_KEYS)
+        self.assertEqual(len(b1), 14)
+        self.assertEqual(b1["schema"], PRESENCE_PROTOCOL)
+
+        # Request with X-Companion-Presence-Schema: 2 returns exact 20-key v2
+        with urlopen(
+            Request(
+                url,
+                headers={
+                    "Authorization": "Bearer " + self.token,
+                    "X-Companion-Presence-Schema": "2",
+                },
+            ),
+            timeout=5,
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+            b2 = json.loads(resp.read().decode("utf-8"))
+        self.assertEqual(set(b2), PRESENCE_V2_RESPONSE_KEYS)
+        self.assertEqual(len(b2), 20)
+        self.assertEqual(b2["schema"], PRESENCE_PROTOCOL_V2)
+        self.assertIn(b2["input_source"], ALLOWED_INPUT_SOURCES)
+        self.assertIn(b2["display_topology"], ALLOWED_DISPLAY_TOPOLOGIES)
+        self.assertIn(b2["lid_state"], ALLOWED_LID_STATES)
+        self.assertEqual(b2["physical_idle_seconds"], 7)
+        self.assertIs(b2["mic_active"], False)
+        self.assertIs(b2["gamepad_active"], False)
+
+
+class Tier1PresenceAccuracyTests(unittest.TestCase):
+    def setUp(self):
+        collector_mod._reset_presence_state()
+        self.now = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+
+    def tearDown(self):
+        collector_mod._reset_presence_state()
+
+    def test_v2_schema_constants_and_probe_negotiation(self):
+        self.assertEqual(len(PRESENCE_RESPONSE_KEYS), 14)
+        self.assertEqual(len(PRESENCE_V2_RESPONSE_KEYS), 20)
+        self.assertTrue(PRESENCE_RESPONSE_KEYS.issubset(PRESENCE_V2_RESPONSE_KEYS))
+
+        raw_win = {
+            "locked": False,
+            "idle_seconds": 3,
+            "display_power": "on",
+            "app_category": "coding",
+            "app_name": "Visual Studio Code",
+            "window_title": "app.py",
+            "privacy_redacted": False,
+            "media_active": False,
+            "media": None,
+            "power": None,
+            "gaps": [],
+            "input_source": "remote_or_synthetic",
+            "physical_idle_seconds": 950,
+            "display_topology": "physical_external",
+            "lid_state": "closed",
+            "mic_active": False,
+            "gamepad_active": False,
+        }
+        with patch("tools.remote_screen_collector.sys.platform", "win32"), patch(
+            "tools.remote_screen_collector._probe_windows", return_value=raw_win,
+        ):
+            v1 = probe_presence({"device_id": "desk"}, now=self.now)
+            v2 = probe_presence({"device_id": "desk"}, now=self.now, schema_version=2)
+
+        # v1 keeps exact 14 keys while benefiting from physical_idle_seconds & refined state
+        self.assertEqual(set(v1), PRESENCE_RESPONSE_KEYS)
+        self.assertEqual(v1["schema"], PRESENCE_PROTOCOL)
+        self.assertEqual(v1["idle_seconds"], 950)
+        self.assertEqual(v1["state"], "afk")
+
+        self.assertEqual(set(v2), PRESENCE_V2_RESPONSE_KEYS)
+        self.assertEqual(v2["schema"], PRESENCE_PROTOCOL_V2)
+        self.assertEqual(v2["idle_seconds"], 950)
+        self.assertEqual(v2["physical_idle_seconds"], 950)
+        self.assertEqual(v2["input_source"], "remote_or_synthetic")
+        self.assertEqual(v2["display_topology"], "physical_external")
+        self.assertEqual(v2["lid_state"], "closed")
+        self.assertIs(v2["mic_active"], False)
+        self.assertIs(v2["gamepad_active"], False)
+        self.assertEqual(v2["state"], "afk")
+
+        with self.assertRaises(ValueError):
+            probe_presence({"device_id": "desk"}, now=self.now, schema_version=3)
+
+    def test_raw_input_device_path_filter_and_anti_bump(self):
+        for phys_path in (
+            r"\\?\HID#VID_258A&PID_010C&MI_00#7&1234&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\ACPI#MSFT0001#4&1a2b3c&0#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+            r"\\?\HID#ELAN0412&Col04#5&9988&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        ):
+            self.assertTrue(collector_mod._classify_raw_input_device_path(phys_path), phys_path)
+
+        for virt_path in (
+            "",
+            r"\\?\HID#VID_5E2A&PID_71B4#1&0#{378de44c}",
+            r"\\?\VIRTUAL_DIGITIZER",
+            r"\\?\ROOT\SYSTEM\0001",
+            r"\\?\ROOT#MEDIA#0000",
+            r"\\?\HID#MICROSOFT KEYBOARD RID#1",
+            r"\\?\HID#FEIZVKB&Col01",
+            r"\\?\HID#FEIZVMO&Col01",
+            r"\\?\HID#ORAY_VHID#1",
+        ):
+            self.assertFalse(collector_mod._classify_raw_input_device_path(virt_path), virt_path)
+
+        mon = collector_mod._WindowsRawInputMonitor()
+        mon._device_physical_cache = {101: True, 202: False}
+
+        # 1. hDevice==0 (SendInput/UU inject) and virtual device never reset physical idle
+        self.assertFalse(mon.process_input_event(dw_type=0, h_device=0, us_button_flags=0x0001, now_mono=10.0))
+        self.assertIsNone(mon._last_physical_input_mono)
+        self.assertEqual(mon._last_synthetic_input_mono, 10.0)
+
+        self.assertFalse(mon.process_input_event(dw_type=1, h_device=202, vkey=0x41, now_mono=11.0))
+        self.assertIsNone(mon._last_physical_input_mono)
+        self.assertEqual(mon._last_synthetic_input_mono, 11.0)
+
+        # 2. Anti-bump: single 1-2px or <12px move does NOT reset physical idle
+        self.assertFalse(mon.process_input_event(dw_type=0, h_device=101, last_x=2, last_y=1, now_mono=20.0))
+        self.assertFalse(mon.process_input_event(dw_type=0, h_device=101, last_x=3, last_y=2, now_mono=20.5))
+        self.assertIsNone(mon._last_physical_input_mono)
+
+        # Stale moves (>2.0s apart) decay without triggering
+        self.assertFalse(mon.process_input_event(dw_type=0, h_device=101, last_x=3, last_y=2, now_mono=23.0))
+        self.assertIsNone(mon._last_physical_input_mono)
+
+        # 3. >=3 moves AND >=6px within 2.0s window triggers reset
+        self.assertFalse(mon.process_input_event(dw_type=0, h_device=101, last_x=2, last_y=0, now_mono=23.2))
+        self.assertTrue(mon.process_input_event(dw_type=0, h_device=101, last_x=2, last_y=0, now_mono=23.4))
+        self.assertEqual(mon._last_physical_input_mono, 23.4)
+
+        # 4. Single >=12px Manhattan move triggers immediately
+        self.assertTrue(mon.process_input_event(dw_type=0, h_device=101, last_x=-7, last_y=5, now_mono=30.0))
+        self.assertEqual(mon._last_physical_input_mono, 30.0)
+
+        # 5. Mouse button, wheel, and valid VKey reset immediately; VKey 0/0xFF ignored
+        self.assertTrue(mon.process_input_event(dw_type=0, h_device=101, us_button_flags=0x0001, now_mono=35.0))
+        self.assertEqual(mon._last_physical_input_mono, 35.0)
+        self.assertTrue(mon.process_input_event(dw_type=0, h_device=101, us_button_flags=0x0400, now_mono=40.0))
+        self.assertEqual(mon._last_physical_input_mono, 40.0)
+        self.assertFalse(mon.process_input_event(dw_type=1, h_device=101, vkey=0xFF, now_mono=42.0))
+        self.assertEqual(mon._last_physical_input_mono, 40.0)
+        self.assertTrue(mon.process_input_event(dw_type=1, h_device=101, vkey=0x20, now_mono=45.0))
+        self.assertEqual(mon._last_physical_input_mono, 45.0)
+
+    def test_raw_input_startup_grace_and_remote_reconciliation(self):
+        # Startup grace (<180s, no physical WM_INPUT yet, OS idle predates monitor): legacy_os
+        self.assertEqual(
+            collector_mod._reconcile_windows_input(
+                os_idle_seconds=20, raw_physical_idle_seconds=None,
+                monitor_uptime_seconds=10.0, synthetic_seen_recently=False,
+                gamepad_idle_seconds=None, uu_virtual_active=False,
+            ),
+            ("legacy_os", None),
+        )
+        # Startup grace + uu_virtual_active -> remote_or_synthetic immediately
+        self.assertEqual(
+            collector_mod._reconcile_windows_input(
+                os_idle_seconds=5, raw_physical_idle_seconds=None,
+                monitor_uptime_seconds=10.0, synthetic_seen_recently=False,
+                gamepad_idle_seconds=None, uu_virtual_active=True,
+            ),
+            ("remote_or_synthetic", 180),
+        )
+        # Post-grace (>=180s) + OS idle reset without physical WM_INPUT -> remote_or_synthetic
+        self.assertEqual(
+            collector_mod._reconcile_windows_input(
+                os_idle_seconds=3, raw_physical_idle_seconds=None,
+                monitor_uptime_seconds=240.0, synthetic_seen_recently=False,
+                gamepad_idle_seconds=None, uu_virtual_active=False,
+            ),
+            ("remote_or_synthetic", 240),
+        )
+        # Confirmed physical input overrides OS mismatch once idle
+        self.assertEqual(
+            collector_mod._reconcile_windows_input(
+                os_idle_seconds=2, raw_physical_idle_seconds=600,
+                monitor_uptime_seconds=900.0, synthetic_seen_recently=True,
+                gamepad_idle_seconds=None, uu_virtual_active=False,
+            ),
+            ("remote_or_synthetic", 600),
+        )
+        self.assertEqual(
+            collector_mod._reconcile_windows_input(
+                os_idle_seconds=12, raw_physical_idle_seconds=12,
+                monitor_uptime_seconds=900.0, synthetic_seen_recently=False,
+                gamepad_idle_seconds=None, uu_virtual_active=False,
+            ),
+            ("physical", 12),
+        )
+
+    def test_display_topology_and_lid_clamshell_rules(self):
+        self.assertEqual(collector_mod._classify_display_topology([]), ("none", False))
+        self.assertEqual(
+            collector_mod._classify_display_topology([{"output_technology": 0x80000000, "friendly_name": "Internal"}]),
+            ("physical_internal", False),
+        )
+        self.assertEqual(
+            collector_mod._classify_display_topology([{"output_technology": 5, "friendly_name": "U24PF24"}]),
+            ("physical_external", False),
+        )
+        self.assertEqual(
+            collector_mod._classify_display_topology([
+                {"output_technology": 11, "friendly_name": "eDP"},
+                {"output_technology": 5, "friendly_name": "HDMI"},
+            ]),
+            ("physical_dual", False),
+        )
+        self.assertEqual(
+            collector_mod._classify_display_topology([
+                {"output_technology": 16, "friendly_name": "GameViewer Virtual Display", "target_path": "DISPLAY#DELD0E6"},
+            ]),
+            ("virtual_only", True),
+        )
+        self.assertEqual(
+            collector_mod._classify_display_topology([
+                {"output_technology": 16, "friendly_name": "MttVDD", "adapter_path": "ROOT#DISPLAY#0000"},
+            ]),
+            ("virtual_only", False),
+        )
+
+        # Lid closed + internal/virtual/none -> screen_off; lid closed + external/dual (clamshell) -> active!
+        for topo in ("physical_internal", "virtual_only", "none"):
+            self.assertEqual(
+                classify_presence(
+                    locked=False, display_power="on", idle_seconds=5,
+                    app_category="coding", privacy_redacted=False, media_active=False,
+                    display_topology=topo, lid_state="closed",
+                ),
+                "screen_off",
+            )
+        for topo in ("physical_external", "physical_dual"):
+            self.assertEqual(
+                classify_presence(
+                    locked=False, display_power="on", idle_seconds=5,
+                    app_category="coding", privacy_redacted=False, media_active=False,
+                    display_topology=topo, lid_state="closed",
+                ),
+                "active",
+            )
+
+        # virtual_only with display_power="on" and low remote idle -> afk (never active)
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="on", idle_seconds=0,
+                app_category="coding", privacy_redacted=False, media_active=False,
+                display_topology="virtual_only", lid_state="open",
+            ),
+            "afk",
+        )
+
+    def test_wasapi_exclusions_smtc_mute_gate_and_mic_active(self):
+        for excluded in (
+            "GenshinImpact.exe",
+            "MyGame-Win64-Shipping.exe",
+            "QQ.exe",
+            "WeChat.exe",
+            "wallpaper32.exe",
+            "wallpaper64.exe",
+            "ui32.exe",
+            "audiodg.exe",
+            "GameViewer.exe",
+            "GameViewerService.exe",
+            "mstsc.exe",
+            "Parsec.exe",
+            "Sunshine.exe",
+            "ToDesk.exe",
+        ):
+            self.assertTrue(collector_mod._is_excluded_wasapi_render_process(excluded), excluded)
+
+        for allowed in ("vlc.exe", "cloudmusic.exe", "PotPlayerMini64.exe", "chrome.exe"):
+            self.assertFalse(collector_mod._is_excluded_wasapi_render_process(allowed), allowed)
+
+        for cap_excl in (
+            "audiodg.exe", "svchost.exe", "RtkAudUService64.exe",
+            "nvcontainer.exe", "NVIDIA Broadcast.exe", "voicemeeter.exe",
+            "SearchHost.exe", "TextInputHost.exe", "ctfmon.exe",
+        ):
+            self.assertTrue(collector_mod._is_excluded_wasapi_capture_process(cap_excl), cap_excl)
+
+        # Master mute gates SMTC media_active to False
+        fake_combase = SimpleNamespace(
+            RoInitialize=lambda _mode: 0,
+            RoUninitialize=lambda: None,
+        )
+        with patch("tools.remote_screen_collector.ctypes.WinDLL", return_value=fake_combase, create=True), patch(
+            "tools.remote_screen_collector._probe_windows_wasapi_in_apartment",
+            return_value=(False, None, True),
+        ), patch(
+            "tools.remote_screen_collector._probe_windows_smtc_in_apartment",
+            return_value={"status": "playing", "title": "Song", "artist": "Artist", "source_app": "Spotify"},
+        ):
+            m_active, m_info = collector_mod._probe_windows_media_once()
+        self.assertFalse(m_active)
+        self.assertEqual(m_info["status"], "playing")
+
+        # mic_active keeps user active even with hands off KB/M when display is on
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="on", idle_seconds=600,
+                app_category="chat", privacy_redacted=False, media_active=False,
+                physical_idle_seconds=600, mic_active=True,
+            ),
+            "active",
+        )
+
+    def test_xinput_packet_change_and_virtual_only_suppression(self):
+        # Initial connect must NOT fire
+        self.assertFalse(
+            collector_mod._process_xinput_slot(0, 1, 0, 0, 0, 0, 0, 0, 0, now_mono=10.0),
+        )
+        self.assertIsNone(collector_mod._WIN_XINPUT_LAST_ACTIVE_MONO)
+
+        # Deadzone stick drift (<=8689) even on packet increment must NOT fire
+        self.assertFalse(
+            collector_mod._process_xinput_slot(0, 2, 0, 10, 0, 4000, -5000, 0, 0, now_mono=15.0),
+        )
+        self.assertIsNone(collector_mod._WIN_XINPUT_LAST_ACTIVE_MONO)
+
+        # Meaningful button press with changed packet fires
+        self.assertTrue(
+            collector_mod._process_xinput_slot(0, 3, 0x1000, 0, 0, 0, 0, 0, 0, now_mono=20.0),
+        )
+        self.assertEqual(collector_mod._WIN_XINPUT_LAST_ACTIVE_MONO, 20.0)
+
+        # Trigger > 30 fires
+        self.assertTrue(
+            collector_mod._process_xinput_slot(0, 4, 0, 80, 0, 0, 0, 0, 0, now_mono=25.0),
+        )
+        self.assertEqual(collector_mod._WIN_XINPUT_LAST_ACTIVE_MONO, 25.0)
+
+        # virtual_only suppresses gamepad_active in classify_presence and _probe_windows_gamepad
+        self.assertEqual(
+            classify_presence(
+                locked=False, display_power="on", idle_seconds=500,
+                app_category="game", privacy_redacted=False, media_active=False,
+                display_topology="virtual_only", gamepad_active=True,
+            ),
+            "afk",
+        )
+
+    def test_privacy_modes_preserved_under_v2_schema(self):
+        raw = {
+            "locked": False,
+            "idle_seconds": 5,
+            "display_power": "on",
+            "app_category": "browser",
+            "app_name": "Google Chrome",
+            "window_title": "支付宝 - 收银台 - Google Chrome",
+            "privacy_redacted": False,
+            "media_active": False,
+            "media": None,
+            "power": None,
+            "gaps": [],
+            "input_source": "physical",
+            "physical_idle_seconds": 5,
+            "display_topology": "physical_external",
+            "lid_state": "open",
+            "mic_active": False,
+            "gamepad_active": False,
+        }
+        with patch("tools.remote_screen_collector.sys.platform", "win32"), patch(
+            "tools.remote_screen_collector._probe_windows", return_value=raw,
+        ):
+            strict_res = probe_presence(
+                {"device_id": "priv", "presence_share_app_name": True, "presence_share_window_title": True, "presence_privacy_mode": "strict"},
+                now=self.now, schema_version=2,
+            )
+            cred_res = probe_presence(
+                {"device_id": "priv", "presence_share_app_name": True, "presence_share_window_title": True, "presence_privacy_mode": "credentials_only"},
+                now=self.now, schema_version=2,
+            )
+            off_res = probe_presence(
+                {"device_id": "priv", "presence_share_app_name": True, "presence_share_window_title": True, "presence_privacy_mode": "off"},
+                now=self.now, schema_version=2,
+            )
+
+        self.assertEqual(set(strict_res), PRESENCE_V2_RESPONSE_KEYS)
+        self.assertTrue(strict_res["privacy_redacted"])
+        self.assertEqual(strict_res["app_category"], "private")
+        self.assertIsNone(strict_res["app_name"])
+        self.assertIsNone(strict_res["window_title"])
+
+        self.assertEqual(set(cred_res), PRESENCE_V2_RESPONSE_KEYS)
+        self.assertFalse(cred_res["privacy_redacted"])
+        self.assertEqual(cred_res["app_name"], "Google Chrome")
+        self.assertEqual(cred_res["window_title"], "支付宝 - 收银台")
+
+        self.assertEqual(set(off_res), PRESENCE_V2_RESPONSE_KEYS)
+        self.assertFalse(off_res["privacy_redacted"])
+
+    def test_linux_lid_state_probe_and_v2_defaults(self):
+        with TemporaryDirectory() as tmpdir:
+            lid_dir = Path(tmpdir)
+            (lid_dir / "LID0").mkdir()
+            (lid_dir / "LID0" / "state").write_text("state:      closed\n", encoding="utf-8")
+            self.assertEqual(collector_mod._probe_linux_lid_state(lid_dir), "closed")
+            (lid_dir / "LID0" / "state").write_text("state:      open\n", encoding="utf-8")
+            self.assertEqual(collector_mod._probe_linux_lid_state(lid_dir), "open")
+        self.assertEqual(collector_mod._probe_linux_lid_state(Path(tmpdir) / "missing"), "unknown")
 
 
 if __name__ == "__main__":
