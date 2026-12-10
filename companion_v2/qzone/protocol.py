@@ -44,7 +44,20 @@ FIELD_ALIASES = {"pskey": "p_skey", "p-skey": "p_skey", "bkn": "g_tk", "gtk": "g
 COOKIE_KEY_HINTS = ("uin", "p_uin", "ptui_loginuin", "luin", "skey", "p_skey", "pskey", "skey2",
                     "g_tk", "gtk", "bkn", "qzonetoken", "pt4_token", "pt_key", "clientkey", "superkey")
 AUTH_MARKERS = ("code=-3000", "请先登录", "未登录", "login", "cookie", "p_skey", "pskey", "skey",
-                "g_tk", "gtk")
+                "g_tk", "gtk", "http 401", "http 403")
+AUTH_HTTP_STATUSES = frozenset({401, 403})
+AUTH_FAILURE_CODES = frozenset({"-3000", "-3001", "-4009"})
+_REDACT_PAIR_RE = re.compile(
+    r"(?i)\b(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key"
+    r"|clientkey|superkey|csrf_token|cookies?)\s*=\s*[^\s;,\"']+"
+)
+_REDACT_JSON_RE = re.compile(
+    r'(?i)(["\'])(p_skey|pskey|skey2|skey|p_uin|uin|g_tk|gtk|bkn|qzonetoken|pt4_token|pt_key'
+    r'|clientkey|superkey|csrf_token|cookies?)\1\s*:\s*(["\'])[^"\']*\3'
+)
+_REDACT_JSON_NUM_RE = re.compile(
+    r'(?i)(["\'])(g_tk|gtk|bkn|csrf_token)\1\s*:\s*[0-9]+'
+)
 MAX_FEED_TEXT = 400
 MAX_COMMENT_CHARS = 120
 MAX_PUBLISH_CHARS = 300
@@ -233,9 +246,36 @@ def response_code(payload):
     return 0
 
 
+def is_auth_failure_status(status) -> bool:
+    """HTTP 401/403 indicates an expired or rejected session before delivery."""
+    try:
+        return int(status or 0) in AUTH_HTTP_STATUSES
+    except (TypeError, ValueError):
+        return False
+
+
+def is_auth_failure_code(code) -> bool:
+    """Known QQ Zone JSON error codes signalling login/g_tk invalidation."""
+    if code is None:
+        return False
+    return str(code).strip() in AUTH_FAILURE_CODES
+
+
+def redact_secret_text(text, *, limit=160) -> str:
+    """Return one bounded single-line string with cookie/key/g_tk tokens redacted."""
+    cleaned = _REDACT_PAIR_RE.sub(r"\1=***", str(text or ""))
+    cleaned = _REDACT_JSON_RE.sub(r'\1\2\1: "***"', cleaned)
+    cleaned = _REDACT_JSON_NUM_RE.sub(r'\1\2\1: "***"', cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()[:limit]
+
+
 def looks_like_auth_failure(*messages):
     text = " ".join(str(item or "") for item in messages).lower()
-    return bool(text) and any(marker in text for marker in AUTH_MARKERS)
+    if not text:
+        return False
+    if any(marker in text for marker in AUTH_MARKERS):
+        return True
+    return bool(re.search(r"(?<![0-9])-3000(?![0-9])", text))
 
 
 def missing_credential_reason(reason):
@@ -484,14 +524,14 @@ def friends_feed_request(credential, *, page=1, count=10):
         "aisortOffset": 0, "getAisort": 0, "aisortBeginTime": 0, "begintime": 0, "format": "json",
         "g_tk": credential.g_tk, "useutf8": 1, "outputhtmlfeed": 1,
         **({"qzonetoken": credential.qzonetoken} if credential.qzonetoken else {}),
-    }, headers={"Referer": credential.referer()}, description="feed.friends")
+    }, headers={"Referer": credential.referer()}, description="feed.friends", credential=credential)
 
 
 def h5_index_request(credential):
     return QzoneRequest("GET", H5_INDEX_URL, headers={
         "Referer": credential.referer(),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }, description="credential.qzonetoken")
+    }, description="credential.qzonetoken", credential=credential)
 
 
 def post_like_key(post):
@@ -649,12 +689,15 @@ def clean_text(value, *, limit, field="text", allow_newlines=False):
     return text
 
 
-__all__ = ["AUTH_MARKERS", "COMMENT_URL", "COOKIE_ACTIONS", "COOKIE_DOMAINS", "FEED_LEGACY_URL",
+__all__ = ["AUTH_FAILURE_CODES", "AUTH_HTTP_STATUSES", "AUTH_MARKERS", "COMMENT_URL", "COOKIE_ACTIONS",
+           "COOKIE_DOMAINS", "FEED_LEGACY_URL",
            "FEED_LIST_URL", "H5_INDEX_URL", "LIKE_URL", "MAX_COMMENT_CHARS", "MAX_FEED_TEXT",
            "MAX_PUBLISH_CHARS", "PUBLISH_URL", "QzoneCredential", "QzoneRequest", "REFERER_ROOT",
            "SECRET_KEYS", "USER_AGENT", "balanced_objects", "clean_text", "comment_request",
            "cookie_header", "cookie_uin", "credential_from_cookies", "feed_request",
            "friends_feed_request", "gtk", "h5_index_request", "has_identity_and_secret",
+           "is_auth_failure_code", "is_auth_failure_status",
            "like_request", "load_lenient_json", "looks_like_auth_failure",
            "missing_credential_reason", "normalize_cookie_fields", "parse_cookie_text",
-           "parse_response", "publish_request", "qzonetoken_from_index", "response_code"]
+           "parse_response", "publish_request", "qzonetoken_from_index", "redact_secret_text",
+           "response_code"]

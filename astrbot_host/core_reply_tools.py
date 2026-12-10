@@ -913,9 +913,21 @@ class CoreReplyToolSession:
             )
         if self.context.scope.kind is ScopeKind.PRIVATE:
             offered = self._prune_disabled_private_relay(offered)
+            offered = self._prune_disabled_private_qzone(offered)
             if self.private_tool_profile != "full":
                 return private_tool_manifest(offered, self.private_tool_profile, self.private_tool_groups)
         return tuple(offered)
+
+    def _prune_disabled_private_qzone(self, offered):
+        """Omit Qzone tools whose static role-level switches are disabled."""
+        from .qzone_access import prune_disabled_qzone_tools
+
+        return prune_disabled_qzone_tools(
+            self.application,
+            self.context,
+            offered,
+            at=self.application.tasks.now(),
+        )
 
     def _prune_disabled_private_relay(self, offered):
         """Omit relay tools in private chat when window relay is fully disabled."""
@@ -1762,6 +1774,8 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
             ensure_content_access(application.runtime, session.context, observed_at=application.tasks.now())
             from .game_access import ensure_game_access
             ensure_game_access(application.runtime, session.context, observed_at=application.tasks.now())
+            from .qzone_access import ensure_qzone_access
+            ensure_qzone_access(application, session.context, observed_at=application.tasks.now())
         media_enabled = (
             not private_chat or profile == "full" or "media" in custom_groups
         )
@@ -1891,6 +1905,8 @@ async def prefetch_core_reply_tools_io(event, *, application) -> PrefetchedCoreR
             ensure_content_access(application.runtime, session.context, observed_at=now)
             from .game_access import ensure_game_access
             ensure_game_access(application.runtime, session.context, observed_at=now)
+            from .qzone_access import ensure_qzone_access
+            ensure_qzone_access(application, session.context, observed_at=now)
         from .image_access import ensure_image_access, is_chat_image_effectively_enabled
         chat_image_on = media_enabled and is_chat_image_effectively_enabled(
             application.runtime,
