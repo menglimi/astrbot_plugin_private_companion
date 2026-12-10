@@ -1578,7 +1578,12 @@ class MultiHostSession:
             except Exception as error:
                 logger.warning("[CompanionV2] 私聊防抖设置暂不可读，保留普通回复 error_type=%s",
                                type(error).__name__)
-            if context.scope.kind is ScopeKind.PRIVATE and debounce is not None and debounce.semantic_mode == "laya":
+            if (
+                context.scope.kind is ScopeKind.PRIVATE
+                and debounce is not None
+                and debounce.text_active
+                and debounce.semantic_mode == "laya"
+            ):
                 try:
                     from .private_debounce_prewarm import read_recent_private_dialogue
                     recent_dialogue = await asyncio.to_thread(

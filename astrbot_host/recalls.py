@@ -338,6 +338,12 @@ async def receive_notice(controller, event):
             result = controller.session.application.platform_recall(record)
             if result.failure is None:
                 recalled_record = record
+                setter = getattr(event, "set_extra", None)
+                if callable(setter):
+                    try:
+                        setter("_companion_v2_authenticated_recall", record)
+                    except Exception:
+                        pass
                 counts = result.unwrap()
                 from .core_reply import abort_active_core_reply
                 aborted = abort_active_core_reply(

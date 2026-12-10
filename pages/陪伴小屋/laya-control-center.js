@@ -841,6 +841,9 @@ window.CompanionLayaControlCenter = (() => {
       if (replySnap?.settings?.private_debounce_enabled === false) {
         return { label: "父功能未开启 · 去开启", detail: "私聊连续输入防抖总开关未开启，补话判断当前不会触发", jump: spec.jump };
       }
+      if (replySnap?.settings?.private_debounce_text_enabled === false) {
+        return { label: "父功能未开启 · 去开启", detail: "文本消息防抖未开启，语义补话判断当前不会触发", jump: spec.jump };
+      }
       return null;
     }
     if (spec.id === "group_wakeup_semantic_review_enabled") {

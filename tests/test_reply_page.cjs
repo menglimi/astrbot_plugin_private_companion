@@ -1,4 +1,4 @@
-﻿const assert = require('node:assert/strict');
+const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -51,10 +51,13 @@ const DEFAULTS = {
   group_burst_enabled: false, group_burst_merge_scope: 'speaker',
   group_burst_window_seconds: 10, group_burst_rate_threshold: 4,
   group_burst_merge_seconds: 6, group_burst_max_messages: 8,
-  private_debounce_enabled: true, private_debounce_preset: 'balanced',
+  private_debounce_enabled: true, private_debounce_text_enabled: true,
+  private_debounce_preset: 'balanced',
   private_debounce_semantic_enabled: false,
   private_debounce_semantic_mode: 'off', private_debounce_min_ms: 1200,
   private_debounce_max_ms: 3000, private_debounce_total_ms: 10000,
+  private_debounce_image_enabled: true, private_debounce_image_mode: 'timed',
+  private_debounce_image_wait_ms: 1800,
   group_conversation_followup_enabled: true, group_conversation_followup_seconds: 120,
   group_conversation_followup_max_turns: 3,
   enable_group_injection_guard: true, enable_group_privacy_guard: true,
@@ -119,7 +122,7 @@ const LIMITS = {
   group_burst_rate_threshold: [2, 30], group_burst_merge_seconds: [4, 8],
   group_burst_max_messages: [2, 16],
   private_debounce_min_ms: [10, 120000], private_debounce_max_ms: [10, 120000],
-  private_debounce_total_ms: [10, 120000],
+  private_debounce_total_ms: [10, 120000], private_debounce_image_wait_ms: [10, 120000],
   private_image_vision_cache_max_items: [0, 2000], private_image_vision_max_chars: [120, 4000],
   private_image_vision_wait_seconds: [1, 30], private_image_provider_failure_cooldown_seconds: [0, 3600],
   video_understanding_max_chars: [200, 6000], video_understanding_wait_seconds: [1, 60],
@@ -147,9 +150,11 @@ const FIELDS = Object.fromEntries(Object.entries(DEFAULTS).map(([name, value]) =
     'group_debounce_max_ms', 'group_debounce_total_ms', 'group_burst_enabled',
     'group_burst_merge_scope', 'group_burst_window_seconds', 'group_burst_rate_threshold',
     'group_burst_merge_seconds', 'group_burst_max_messages',
-    'private_debounce_enabled', 'private_debounce_preset', 'private_debounce_semantic_enabled',
-    'private_debounce_semantic_mode', 'private_debounce_min_ms', 'private_debounce_max_ms',
-    'private_debounce_total_ms', 'multimodal_gate_engine',
+    'private_debounce_enabled', 'private_debounce_text_enabled', 'private_debounce_preset',
+    'private_debounce_semantic_enabled', 'private_debounce_semantic_mode',
+    'private_debounce_min_ms', 'private_debounce_max_ms', 'private_debounce_total_ms',
+    'private_debounce_image_enabled', 'private_debounce_image_mode',
+    'private_debounce_image_wait_ms', 'multimodal_gate_engine',
     ...Object.keys(DEFAULTS).filter(name => name.startsWith('group_wakeup_') && !GROUP_SCOPE_FIELDS.has(name)),
   ]);
   const entry = {kind, default: value, apply_mode: 'immediate',
@@ -2182,6 +2187,236 @@ test('group_debounce exposes progressive depends visibility, live Chinese previe
   assert.match(replyCss, /\.reply-debounce-badge>span\{[^}]*min-width:0[^}]*overflow-wrap:anywhere/);
   assert.match(decisionCss, /@media\(max-width:760px\)[\s\S]*?\.decision-current\{[^}]*max-width:100%[^}]*white-space:normal/);
   assert.match(decisionCss, /@media\(max-width:760px\)[\s\S]*?\.decision-stats,\.decision-stats-four,\.decision-stats-three\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
+
+  h.page.unmount();
+});
+
+test('private_debounce splits text and pure-image controls with progressive depends, live image mode badge, and search aliases', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'decision'});
+  await drains();
+  h.requests[0].resolve(status());
+  await drains();
+  assert.equal(h.page.selectSection('private_debounce'), true);
+
+  const instance = live(h);
+  const group = instance.state.container.groups.find(item => item.id === 'private_debounce');
+  assert.deepEqual(plain(group.fields), [
+    'private_debounce_enabled',
+    'private_debounce_text_enabled',
+    'private_debounce_preset',
+    'private_debounce_semantic_mode',
+    'private_debounce_min_ms',
+    'private_debounce_max_ms',
+    'private_debounce_total_ms',
+    'private_debounce_image_enabled',
+    'private_debounce_image_mode',
+    'private_debounce_image_wait_ms',
+  ]);
+
+  /* Choices, bounds, and role-shared layers match backend contract. */
+  assert.deepEqual(plain(instance.state.container.fields.private_debounce_image_mode.choices), {
+    timed: '限时等待（超时后送入对话）',
+    infinite: '无限图片防抖（等补文字或凑满 8 张）',
+  });
+  for (const name of [
+    'private_debounce_text_enabled', 'private_debounce_image_enabled',
+    'private_debounce_image_mode', 'private_debounce_image_wait_ms',
+  ]) {
+    assert.deepEqual(plain(instance.state.container.fields[name].editable), ['role', 'window']);
+  }
+  assert.equal(instance.state.container.fields.private_debounce_image_wait_ms.minimum, 10);
+  assert.equal(instance.state.container.fields.private_debounce_image_wait_ms.maximum, 120000);
+
+  /* Progressive visibility dependency metadata. */
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_text_enabled').conditions.map(c => c.field)),
+    ['private_debounce_enabled']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_preset').conditions.map(c => c.field)),
+    ['private_debounce_enabled', 'private_debounce_text_enabled']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_semantic_mode').conditions.map(c => c.field)),
+    ['private_debounce_enabled', 'private_debounce_text_enabled']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_min_ms').conditions.map(c => c.field)),
+    ['private_debounce_enabled', 'private_debounce_text_enabled', 'private_debounce_preset']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_image_enabled').conditions.map(c => c.field)),
+    ['private_debounce_enabled']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_image_mode').conditions.map(c => c.field)),
+    ['private_debounce_enabled', 'private_debounce_image_enabled']);
+  assert.deepEqual(plain(h.page.dependencyOf('private_debounce_image_wait_ms').conditions.map(c => [c.field, c.expected])),
+    [['private_debounce_enabled', true], ['private_debounce_image_enabled', true], ['private_debounce_image_mode', 'timed']]);
+
+  /* Default state: text preset/semantic and image mode/wait_ms visible; timed badge active. */
+  const initialHtml = h.slots.settings.innerHTML;
+  assert.doesNotMatch(initialHtml, /data-wb-row="private_debounce_text_enabled" hidden/);
+  assert.doesNotMatch(initialHtml, /data-wb-row="private_debounce_preset" hidden/);
+  assert.doesNotMatch(initialHtml, /data-wb-row="private_debounce_image_enabled" hidden/);
+  assert.doesNotMatch(initialHtml, /data-wb-row="private_debounce_image_mode" hidden/);
+  assert.doesNotMatch(initialHtml, /data-wb-row="private_debounce_image_wait_ms" hidden/);
+  assert.match(initialHtml, /data-wb-field-note="private_debounce_image_mode"/);
+  assert.match(initialHtml, /data-reply-debounce-image-badge/);
+  assert.match(initialHtml, /限时等待：纯静态图独立等待 1\.8 秒（1800 毫秒）/);
+
+  /* Turning text_enabled OFF hides text controls while preserving image controls and preset. */
+  const textToggle = {
+    tagName: 'INPUT', type: 'checkbox', checked: false,
+    dataset: {wbField: 'private_debounce_text_enabled'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: textToggle});
+  h.listeners['root:change']({target: textToggle});
+  const textOffHtml = h.slots.settings.innerHTML;
+  assert.match(textOffHtml, /data-wb-row="private_debounce_preset" hidden/);
+  assert.match(textOffHtml, /data-wb-row="private_debounce_semantic_mode" hidden/);
+  assert.match(textOffHtml, /data-wb-row="private_debounce_min_ms" hidden/);
+  assert.doesNotMatch(textOffHtml, /data-wb-row="private_debounce_image_enabled" hidden/);
+  assert.doesNotMatch(textOffHtml, /data-wb-row="private_debounce_image_mode" hidden/);
+  assert.doesNotMatch(textOffHtml, /data-wb-row="private_debounce_image_wait_ms" hidden/);
+  assert.equal(instance.state.draft.private_debounce_preset, 'balanced');
+
+  /* Switching image_mode to infinite hides image_wait_ms, updates badge, and keeps preset untouched. */
+  const imageModeSelect = {
+    tagName: 'SELECT', value: 'infinite',
+    dataset: {wbField: 'private_debounce_image_mode'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: imageModeSelect});
+  h.listeners['root:change']({target: imageModeSelect});
+  const infiniteHtml = h.slots.settings.innerHTML;
+  assert.match(infiniteHtml, /data-wb-row="private_debounce_image_wait_ms" hidden/);
+  assert.match(infiniteHtml, /无限图片防抖：普通静态图持续暂存/);
+  assert.match(infiniteHtml, /表情包、贴纸与 GIF 动图立即直通/);
+  assert.match(infiniteHtml, /凑满 8 张/);
+  assert.equal(instance.state.draft.private_debounce_preset, 'balanced');
+
+  /* Switching image_mode back to timed reveals image_wait_ms; editing wait_ms refreshes image mode badge live. */
+  imageModeSelect.value = 'timed';
+  h.listeners['settings:change']({target: imageModeSelect});
+  h.listeners['root:change']({target: imageModeSelect});
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-wb-row="private_debounce_image_wait_ms" hidden/);
+
+  const imageBadgeSlot = {innerHTML: '', querySelectorAll: () => []};
+  const origRootQs = h.root.querySelector;
+  h.root.querySelector = sel => sel === '[data-wb-field-note="private_debounce_image_mode"]'
+    ? imageBadgeSlot : origRootQs(sel);
+  const waitInput = {
+    tagName: 'INPUT', value: '3500', valueAsNumber: 3500,
+    dataset: {wbField: 'private_debounce_image_wait_ms'}, closest: () => null,
+  };
+  h.listeners['settings:input']({target: waitInput});
+  h.listeners['root:input']({target: waitInput});
+  assert.equal(instance.state.draft.private_debounce_image_wait_ms, 3500);
+  assert.match(imageBadgeSlot.innerHTML, /3\.5 秒（3500 毫秒）/);
+  assert.equal(instance.state.draft.private_debounce_preset, 'balanced');
+  h.root.querySelector = origRootQs;
+
+  /* Saving the split fields sends clean payload without touching preset. */
+  const saving = instance.save(false);
+  await drains();
+  assert.deepEqual(plain(h.requests[1].body.changes), {
+    private_debounce_text_enabled: false,
+    private_debounce_image_wait_ms: 3500,
+  });
+  h.requests[1].resolve({
+    result: {operation_id: 'private-split-save', replayed: false},
+    status: status({private_debounce_text_enabled: false, private_debounce_image_wait_ms: 3500}, 'd'.repeat(64)),
+  });
+  await saving;
+  await drains();
+
+  /* Turning image_enabled OFF hides image_mode and image_wait_ms. */
+  const imageToggle = {
+    tagName: 'INPUT', type: 'checkbox', checked: false,
+    dataset: {wbField: 'private_debounce_image_enabled'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: imageToggle});
+  h.listeners['root:change']({target: imageToggle});
+  const imageOffHtml = h.slots.settings.innerHTML;
+  assert.match(imageOffHtml, /data-wb-row="private_debounce_image_mode" hidden/);
+  assert.match(imageOffHtml, /data-wb-row="private_debounce_image_wait_ms" hidden/);
+
+  /* Turning master switch OFF hides both text_enabled and image_enabled. */
+  const masterToggle = {
+    tagName: 'INPUT', type: 'checkbox', checked: false,
+    dataset: {wbField: 'private_debounce_enabled'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: masterToggle});
+  h.listeners['root:change']({target: masterToggle});
+  const masterOffHtml = h.slots.settings.innerHTML;
+  assert.match(masterOffHtml, /data-wb-row="private_debounce_text_enabled" hidden/);
+  assert.match(masterOffHtml, /data-wb-row="private_debounce_image_enabled" hidden/);
+
+  /* Badge helper direct assertions for timed & infinite modes. */
+  const timedMeta = h.page.debounceImageModeStatusMeta('timed', {private_debounce_image_wait_ms: 2500});
+  assert.equal(timedMeta.tone, 'muted');
+  assert.match(timedMeta.text, /2\.5 秒（2500 毫秒）/);
+  assert.match(timedMeta.text, /表情包、贴纸与 GIF 动图/);
+  const infiniteMeta = h.page.debounceImageModeStatusMeta('infinite', {});
+  assert.equal(infiniteMeta.tone, 'ok');
+  assert.match(infiniteMeta.text, /凑满 8 张/);
+  assert.match(infiniteMeta.text, /撤回或会话重置/);
+
+  /* Search entries index all 4 fields with Chinese aliases and complete help guidance. */
+  const entries = h.page.searchEntries();
+  const byName = Object.fromEntries(entries.map(item => [item.field, item]));
+  assert.equal(byName.private_debounce_text_enabled.section, 'private_debounce');
+  assert.ok(byName.private_debounce_text_enabled.aliases.includes('文本消息防抖'));
+  assert.equal(byName.private_debounce_image_enabled.section, 'private_debounce');
+  assert.ok(byName.private_debounce_image_enabled.aliases.includes('图片防抖'));
+  assert.match(byName.private_debounce_image_enabled.help, /表情包.*GIF/);
+  assert.equal(byName.private_debounce_image_mode.section, 'private_debounce');
+  assert.ok(byName.private_debounce_image_mode.aliases.includes('无限图片防抖'));
+  assert.match(byName.private_debounce_image_mode.help, /8 张/);
+  assert.match(byName.private_debounce_image_mode.help, /撤回/);
+  assert.match(byName.private_debounce_image_mode.help, /\/new/);
+  assert.equal(byName.private_debounce_image_wait_ms.section, 'private_debounce');
+  assert.ok(byName.private_debounce_image_wait_ms.aliases.includes('图片防抖等待'));
+
+  /* Legacy payload omitting private_debounce_text_enabled keeps text controls visible without dirtying draft. */
+  const legacy = harness();
+  legacy.page.mount(legacy.root, {view: 'decision'});
+  await drains();
+  const oldStatus = status();
+  delete oldStatus.settings.private_debounce_text_enabled;
+  legacy.requests[0].resolve(oldStatus);
+  await drains();
+  assert.equal(legacy.page.selectSection('private_debounce'), true);
+  assert.equal(live(legacy).state.draft.private_debounce_text_enabled, true);
+  assert.equal(live(legacy).state.dirty(), false);
+  assert.doesNotMatch(legacy.slots.settings.innerHTML, /data-wb-row="private_debounce_preset" hidden/);
+
+  h.page.unmount();
+  legacy.page.unmount();
+});
+
+test('private text debounce order validation warning is suppressed when private_debounce_text_enabled is false', async () => {
+  const h = harness();
+  h.page.mount(h.root, {view: 'decision'});
+  await drains();
+  h.requests[0].resolve(status({
+    private_debounce_enabled: true,
+    private_debounce_text_enabled: true,
+    private_debounce_preset: 'custom',
+    private_debounce_min_ms: 900,
+    private_debounce_max_ms: 200,
+    private_debounce_total_ms: 500,
+  }));
+  await drains();
+  assert.equal(h.page.selectSection('private_debounce'), true);
+
+  assert.match(h.slots.settings.innerHTML, /最短等待（900 毫秒）不能大于最长等待（200 毫秒）/);
+  assert.match(h.slots.settings.innerHTML, /data-reply-debounce-fix="private"/);
+
+  const textToggle = {
+    tagName: 'INPUT', type: 'checkbox', checked: false,
+    dataset: {wbField: 'private_debounce_text_enabled'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: textToggle});
+  h.listeners['root:change']({target: textToggle});
+  assert.doesNotMatch(h.slots.settings.innerHTML, /不能大于最长等待/);
+  assert.doesNotMatch(h.slots.settings.innerHTML, /data-reply-debounce-fix="private"/);
+
+  textToggle.checked = true;
+  h.listeners['settings:change']({target: textToggle});
+  h.listeners['root:change']({target: textToggle});
+  assert.match(h.slots.settings.innerHTML, /最短等待（900 毫秒）不能大于最长等待（200 毫秒）/);
+  assert.match(h.slots.settings.innerHTML, /data-reply-debounce-fix="private"/);
 
   h.page.unmount();
 });

@@ -1747,11 +1747,67 @@ class PrivateCompanionV2StagingPlugin(Star):
             await self.staging.recover_accounts()
             self._schedule_host_start()
 
+    def _clear_recalled_private_held_image(self, event) -> int:
+        manager = getattr(self, "_private_debounce", None)
+        if not isinstance(manager, PrivateDebounce):
+            return 0
+        getter = getattr(event, "get_extra", None)
+        record = getter("_companion_v2_authenticated_recall") if callable(getter) else None
+        if record is None or getattr(getattr(record, "kind", None), "value", None) != "private":
+            return 0
+        target_key = None
+        settings = getattr(self.staging, "settings", None)
+        if settings is not None:
+            resolver = getattr(settings, "private_target", None)
+            if callable(resolver):
+                try:
+                    raw_target = resolver(record.platform, record.account_id, record.native_scope_id)
+                    if raw_target is not None:
+                        eff = getattr(settings, "effective_private_target", None)
+                        target_obj = eff(raw_target) if callable(eff) else raw_target
+                        target_key = getattr(target_obj, "target_id", None)
+                except Exception:
+                    target_key = None
+        scope_key = (
+            str(getattr(record, "platform", "") or "").strip(),
+            str(getattr(record, "account_id", "") or "").strip(),
+            str(getattr(record, "native_scope_id", "") or "").strip(),
+        )
+        removed = manager.remove_recalled_held_image(
+            getattr(record, "message_id", None),
+            target_key=target_key,
+            scope_key=scope_key if all(scope_key) else None,
+        )
+        if removed > 0:
+            logger.info(
+                "[CompanionV2] 撤回已移除暂存图片 target=%s message_id=%s removed=%d",
+                target_key or record.native_scope_id,
+                getattr(record, "message_id", ""),
+                removed,
+            )
+        return removed
+
+    def _clear_private_held_images_for_target(self, target) -> int:
+        manager = getattr(self, "_private_debounce", None)
+        if not isinstance(manager, PrivateDebounce) or target is None:
+            return 0
+        if getattr(target, "group_id", None):
+            return 0
+        target_key = getattr(target, "target_id", None)
+        if not isinstance(target_key, str) or not target_key:
+            return 0
+        removed = manager.clear_held_images(target_key)
+        if removed > 0:
+            logger.info("[CompanionV2] 会话重置已清空暂存图片 target=%s removed=%d", target_key, removed)
+        return removed
+
     @filter.event_message_type(filter.EventMessageType.ALL, priority=240000)
     async def observe_companion_recall(self, event: AstrMessageEvent):
         result = await self.staging.receive_notice(event)
         if result is not None and result.failure is not None:
             logger.warning("[CompanionV2] 原生通知未受理: %s", result.failure.code)
+        elif result is not None and result.failure is None:
+            self._clear_recalled_private_held_image(event)
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=235000)
     async def observe_companion_group_early(self, event: AstrMessageEvent):
@@ -2293,6 +2349,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                     self._record_no_reply(event, reset_command.failure.code, origin_key=origin_key,
                                           channel=channel, event_ref=event_ref, stage="command")
                 else:
+                    reset_payload = reset_command.unwrap() if callable(getattr(reset_command, "unwrap", None)) else {}
+                    if isinstance(reset_payload, Mapping) and (
+                        reset_payload.get("reset_executed") is True
+                        or str(reset_payload.get("text") or "").startswith(("已执行：", "部分完成："))
+                    ):
+                        self._clear_private_held_images_for_target(target)
                     logger.info("[CompanionV2] 全部重置由专用流程处理 event_ref=%s", event_ref)
                 return
             # 答疑确认/取消走确定性直发快路径，免去 LLM 与 TTS 往返。
@@ -2626,16 +2688,43 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 effective_policy = forward_burst_debounce_policy(
                     policy, has_forwards=burst_has_forwards)
-                real_debounce_enabled = bool(effective_policy is not None and effective_policy.enabled)
+                real_text_debounce_enabled = bool(
+                    effective_policy is not None and effective_policy.text_active
+                )
+                real_image_debounce_enabled = bool(
+                    effective_policy is not None and effective_policy.image_active
+                )
+                real_debounce_enabled = real_text_debounce_enabled or real_image_debounce_enabled
                 judge_private_text = (
                     private_decision_settings is not None
                     and private_decision_settings.enabled
                     and plain_text is not None
                     and not burst_has_forwards
                 )
-                if judge_private_text and not real_debounce_enabled:
+                if judge_private_text and not real_text_debounce_enabled:
                     from companion_v2.conversation.private_debounce import Policy
-                    effective_policy = Policy(min_seconds=0.01, max_seconds=0.01, total_seconds=0.01)
+                    effective_policy = Policy(
+                        enabled=True,
+                        min_seconds=0.01,
+                        max_seconds=0.01,
+                        total_seconds=0.01,
+                        text_enabled=True,
+                        image_enabled=(
+                            bool(effective_policy.image_enabled)
+                            if effective_policy is not None and effective_policy.enabled
+                            else False
+                        ),
+                        image_mode=(
+                            effective_policy.image_mode
+                            if effective_policy is not None
+                            else "timed"
+                        ),
+                        image_wait_seconds=(
+                            effective_policy.image_wait_seconds
+                            if effective_policy is not None
+                            else None
+                        ),
+                    )
                 prewarm_fn = getattr(self.staging, "prewarm_core_reply_static", None)
                 prewarm_starter = (
                     (lambda _plan=core_reply_plan: prewarm_fn(_plan))
@@ -2651,6 +2740,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 )
                 if status == "configuring":
                     status = await debounce_manager.wait_for_resolution(debounce_pending, event)
+                if status == "held":
+                    self._suppress_debounced_private_event(
+                        event, target, event_ref, debounce_manager, debounce_pending,
+                        reason="private_image_debounce_held")
+                    return
                 if status == "active":
                     status = await debounce_manager.wait_for_quiet(debounce_pending, event)
                     if (status == "ready" and judge_private_text
@@ -2665,8 +2759,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                         if debounced_entries is None:
                             status = "superseded"
                     if status == "ready" and debounced_entries:
-                        debounce_active_for_turn = real_debounce_enabled
                         debounced_attachments = tuple(debounce_pending.pending.attachments)
+                        debounce_active_for_turn = (
+                            real_text_debounce_enabled
+                            or (real_image_debounce_enabled and bool(debounced_attachments))
+                        )
                         debounced_rollback_count = int(getattr(debounce_pending.pending, "rollback_count", 0) or 0)
                         prewarm_bundle = await debounce_manager.harvest_prewarm(debounce_pending, timeout=0.05)
                         tentatively_silent = (
@@ -4469,6 +4566,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         if result.failure is not None:
             logger.warning("[CompanionV2] 窗口临时上下文清理失败 code=%s", result.failure.code)
         elif result.unwrap().get("handled") and not result.unwrap().get("replayed"):
+            target_for_event = getattr(self.staging, "target_for_event", None)
+            if callable(target_for_event):
+                try:
+                    self._clear_private_held_images_for_target(target_for_event(event))
+                except Exception:
+                    pass
             logger.info("[CompanionV2] 窗口临时上下文已清理")
 
     async def terminate(self) -> None:
