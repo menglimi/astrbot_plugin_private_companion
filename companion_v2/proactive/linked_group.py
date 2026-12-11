@@ -66,9 +66,11 @@ class LinkedProactiveCoordinator:
         """Return the active linked group when ``proactive.mode`` is ``specified`` or ``random``."""
         if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
             return None
+        if getattr(self.runtime, "configuration_store", None) is None:
+            return None
         try:
             current = member_for(context)
-        except TaskError:
+        except (TaskError, AttributeError, TypeError):
             return None
         group = PrivateAccountLinks(self.runtime).group_for(context)
         if not isinstance(group, dict):

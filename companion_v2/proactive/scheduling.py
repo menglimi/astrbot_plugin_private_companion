@@ -921,7 +921,8 @@ class ContactSchedule:
             if foreground_busy(self.runtime, context, at=at):
                 self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
                 return None
-            if self.contacts.has_inflight_contact(context, at) is not None:
+            has_inflight = getattr(self.contacts, "has_inflight_contact", None)
+            if callable(has_inflight) and has_inflight(context, at) is not None:
                 self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
                 return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
