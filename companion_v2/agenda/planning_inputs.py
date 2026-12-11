@@ -12,6 +12,7 @@ from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
+from companion_v2.sources.privacy import redact_public_text
 from .calendar import event_data
 from .models import Schedule
 from .planning_config import (PLANNING_DENSITY_BALANCED, SCHEDULE_MODE_ORCHESTRATED,
@@ -374,7 +375,8 @@ def _is_role_owned_sources(sources) -> bool:
     )
 
 
-def _role_continuity_summary(app, context, at, zone, *, current_weather=None, recent_daily_plans=()):
+def _role_continuity_summary(app, context, at, zone, *, current_weather=None, recent_daily_plans=(),
+                             sleep_schedule=None, sleep_execution=None):
     """Role-perspective sanitized cross-day continuity for role_global planning.
 
     Strictly reads role-owned entries (zero private chat sources) so no private
@@ -389,6 +391,8 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
         return None
     owner = RoleOwnerRef(scope.installation_id, scope.bot_id, role.subject_id)
     summary = {}
+    yesterday = (at.astimezone(zone).date() - timedelta(days=1)).isoformat()
+    residue = {}
 
     journal_service = getattr(app, "role_journal", None)
     if journal_service is not None:
@@ -401,18 +405,30 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
                     entry = journal_service.get(head.key, observed_at=at)
                 except Exception:
                     continue
-                draft = getattr(entry, "draft", entry)
-                if not _is_role_owned_sources(getattr(draft, "sources", ())):
+                draft = entry.draft
+                # The resulting schedule is shared by all windows of the role.
+                if draft.journals or draft.activities or not _is_role_owned_sources(draft.sources):
                     continue
-                text = (getattr(draft, "afterglow", "") or getattr(draft, "summary", "") or "").strip()
+                text = draft.afterglow
+                if not text:
+                    try:
+                        derivative = journal_service.derivatives(head.key, observed_at=at, _validated_entry=entry)
+                    except TaskError:
+                        derivative = None
+                    if derivative is not None:
+                        text = derivative.material.continuity or derivative.material.summary
+                text = redact_public_text(text or draft.summary)[:120]
                 if not text:
                     continue
                 afterglows.append({
                     "date": head.key.local_date,
                     "kind": head.key.kind.value,
-                    "afterglow": text[:120],
+                    "afterglow": text,
                 })
-                if len(afterglows) >= 2:
+                if head.key.local_date == yesterday:
+                    residue.setdefault("lingering_thought", text)
+                # Keep a separate bound on the prompt even when many dates are usable.
+                if len(afterglows) == 3:
                     break
             if afterglows:
                 summary["recent_journal_afterglow"] = afterglows
@@ -422,23 +438,49 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
     growth_ledger = getattr(app, "role_growth", None)
     if growth_ledger is not None:
         try:
-            records = growth_ledger.for_role(
-                owner, kind=GrowthKind.GOAL, state=GrowthState.ACTIVE, limit=12,
-            )
             active_goals = []
-            for record in records:
-                if not _is_role_owned_sources(record.sources):
-                    continue
-                item = {"title": record.title[:64]}
-                if record.progress_note.strip():
-                    item["progress_note"] = record.progress_note.strip()[:96]
-                active_goals.append(item)
-                if len(active_goals) >= 4:
+            kinds = (GrowthKind.GOAL, GrowthKind.SKILL) if skills_enabled(app.runtime, context) else (GrowthKind.GOAL,)
+            for kind in kinds:
+                records = growth_ledger.for_role(owner, kind=kind, state=GrowthState.ACTIVE, limit=12)
+                for record in records:
+                    if not all(ref.owner.startswith(("role.", "dashboard.growth.")) for ref in record.sources):
+                        continue
+                    item = {"kind": kind.value, "title": redact_public_text(record.title)[:64]}
+                    progress = redact_public_text(record.progress_note)[:96]
+                    if progress:
+                        item["progress_note"] = progress
+                    active_goals.append(item)
+                    if len(active_goals) == 6:
+                        break
+                if len(active_goals) == 6:
                     break
             if active_goals:
                 summary["active_role_goals"] = active_goals
         except Exception:
             pass
+
+    if isinstance(sleep_execution, dict) and isinstance(sleep_schedule, dict) and sleep_schedule.get("enabled"):
+        debt = sleep_execution.get("debt_minutes")
+        if type(debt) is int and debt > 30:
+            residue["debt_minutes"] = debt
+        if sleep_execution.get("sleep_kind") == "night" and sleep_execution.get("started_at"):
+            try:
+                raw_start = datetime.fromisoformat(sleep_execution["started_at"])
+                if raw_start.tzinfo is None:
+                    raise ValueError("sleep execution must include its timezone")
+                sleep_zone = ZoneInfo(sleep_schedule["timezone"])
+                actual = raw_start.astimezone(sleep_zone)
+                nominal = time.fromisoformat(sleep_schedule["sleep_time"])
+                scheduled = datetime.combine(actual.date(), nominal, sleep_zone)
+                if scheduled > actual:
+                    scheduled -= timedelta(days=1)
+                late = int((actual - scheduled).total_seconds() // 60)
+                if 45 < late <= 600 and timedelta(0) <= at - raw_start <= timedelta(hours=30):
+                    residue["late_sleep_minutes"] = late
+            except (KeyError, TypeError, ValueError):
+                pass
+    if residue:
+        summary["yesterday_rhythm_residue"] = residue
 
     if isinstance(current_weather, dict):
         weather_hint = {}
@@ -972,6 +1014,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             zone,
             current_weather=current_weather,
             recent_daily_plans=material.get("recent_daily_plans", ()),
+            sleep_schedule=sleep_schedule,
+            sleep_execution=sleep_execution,
         )
         if role_continuity is not None:
             size = len(json.dumps(role_continuity, ensure_ascii=False, separators=(",", ":")))

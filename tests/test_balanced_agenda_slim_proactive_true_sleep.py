@@ -23,7 +23,7 @@ from companion_v2.agenda.planning_config import (
     PLANNING_DENSITY_FULL_DAY,
     PLANNING_DENSITY_SPARSE,
 )
-from companion_v2.agenda.planning_inputs import capture
+from companion_v2.agenda.planning_inputs import _role_continuity_summary, capture
 from companion_v2.agenda.planning_output import evaluate_daily_plan_quality, themes_similar
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
@@ -74,9 +74,11 @@ from companion_v2.role_work.growth.progress import growth_progress_profile
 from companion_v2.role_work.journal.models import (
     DreamRecall,
     JournalContext,
+    JournalDerivatives,
     JournalDraft,
     JournalKey,
     JournalKind,
+    JournalRef,
 )
 from companion_v2.role_work.life import rest_gate
 from companion_v2.role_work.life.configuration import (
@@ -196,6 +198,23 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(res_retry["saved"], 4)
         await app.close()
 
+    def test_role_global_sleep_residue_uses_last_nights_real_receipt(self):
+        context = SimpleNamespace(
+            scope=SimpleNamespace(installation_id="install", bot_id="bot"),
+            role_binding=SimpleNamespace(role=SimpleNamespace(subject_id="role")),
+        )
+        schedule = {"enabled": True, "sleep_time": "23:30", "timezone": "Asia/Shanghai"}
+        noon = datetime(2026, 12, 11, 12, 0, tzinfo=SHANGHAI)
+        execution = {"sleep_kind": "night", "started_at": "2026-12-11T00:50:00+08:00", "debt_minutes": 95}
+        actual = _role_continuity_summary(
+            SimpleNamespace(), context, noon, SHANGHAI, sleep_schedule=schedule, sleep_execution=execution,
+        )
+        self.assertEqual(actual["yesterday_rhythm_residue"], {"late_sleep_minutes": 80, "debt_minutes": 95})
+        old_execution = {**execution, "started_at": "2026-12-08T00:50:00+08:00", "debt_minutes": 0}
+        self.assertIsNone(_role_continuity_summary(
+            SimpleNamespace(), context, noon, SHANGHAI, sleep_schedule=schedule, sleep_execution=old_execution,
+        ))
+
     async def test_role_global_continuity_horizon_dedup_and_refine_neighbors(self):
         host, app, context, manager = self.setup_state()
         self.configure(manager, calendar_enabled=True, planning_enabled=True, planning_timezone="Asia/Shanghai")
@@ -245,6 +264,18 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             operation_id="private-sourced-diary",
             observed_at=NOW - timedelta(hours=1),
         )
+        diary_key = JournalKey(owner, JournalKind.DIARY, (day - timedelta(days=2)).isoformat())
+        diary = app.role_journal.save(
+            JournalDraft(context=JournalContext(diary_key, context.scope, "Asia/Shanghai"), body="写了几页速写札记。"),
+            expected_revision=0,
+            operation_id="role-only-diary",
+            observed_at=NOW - timedelta(days=1),
+        )
+        app.role_journal.save_derivatives(
+            JournalDerivatives(JournalRef(diary_key, diary.head.revision), continuity="给街角的画留了一个空白"),
+            operation_id="role-only-derivative",
+            observed_at=NOW - timedelta(hours=5),
+        )
         # Active role-owned goal vs private-chat-sourced goal (private-chat goal must be excluded!).
         role_goal_src = SourceRef("role-journal-src-1", "role.journal", context.scope, VersionRef("role-journal-src-1", 1), NOW - timedelta(hours=4))
         app.messages.sources.publish(
@@ -266,6 +297,26 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         app.role_growth.confirm(
             "goal-role-sketch", owner=owner, scope=context.scope, expected_revision=1,
             operation_id="conf-role-goal", actor=self.core.subject, observed_at=NOW - timedelta(hours=3),
+        )
+        seed = SourceRef("growth-seed", "dashboard.growth.seed", context.scope, VersionRef("growth-seed", 1), NOW - timedelta(hours=4))
+        app.messages.sources.publish(
+            SourceRecord(seed, context.audience, "hs", "管理员配置的角色技能"),
+            observed_at=NOW - timedelta(hours=4),
+        ).unwrap()
+        app.role_growth.propose(
+            RoleGrowthRecord(
+                owner=owner, growth_id="skill-role-sketch", scope=context.scope,
+                kind=GrowthKind.SKILL, state=GrowthState.PROPOSED, revision=1,
+                title="街景速写", description="练习观察与构图", progress_note="",
+                sources=(seed,), proposed_by=self.core.subject, confirmed_by=None,
+                changed_by=self.core.subject, created_at=NOW - timedelta(hours=4),
+                updated_at=NOW - timedelta(hours=4),
+            ),
+            operation_id="propose-skill-sketch",
+        )
+        app.role_growth.confirm(
+            "skill-role-sketch", owner=owner, scope=context.scope, expected_revision=1,
+            operation_id="confirm-skill-sketch", actor=self.core.subject, observed_at=NOW - timedelta(hours=3),
         )
         app.role_growth.propose(
             RoleGrowthRecord(
@@ -293,7 +344,9 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNotNone(continuity)
         serialized_cont = json.dumps(continuity, ensure_ascii=False)
         self.assertIn("海风的咸意", serialized_cont)
+        self.assertIn("给街角的画留了一个空白", serialized_cont)
         self.assertIn("手绘速写集", serialized_cont)
+        self.assertIn({"kind": "skill", "title": "街景速写"}, continuity["active_role_goals"])
         self.assertNotIn("秘密私聊原文绝不能跨窗口", serialized_cont)
         self.assertNotIn("绝不能跨窗口泄漏的私聊目标", serialized_cont)
 
