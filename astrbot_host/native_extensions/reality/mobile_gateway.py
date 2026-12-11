@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import uuid4
-from ...extension_bus import extension_bus_for
+from ...extension_bus import CEP_PROTOCOL_VERSION, extension_bus_for
 from .amap_geocode import amap_cache_key, reverse_geocode
 from .mobile_gateway_auth_v2 import (
     MOBILE_API_VERSION_V2,
@@ -312,6 +312,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     ) -> dict[str, Any]:
         uid = _clean(auth.get('user_id'), 120) if isinstance(auth, dict) else ''
         device_id = _clean(auth.get('device_id') or auth.get('device_name'), 120) if isinstance(auth, dict) else ''
+        platform = _clean(auth.get('platform'), 32) if isinstance(auth, dict) else ''
         tok_str = str(session_token or '')
         session_key = self._mobile_token_key(tok_str) if tok_str else ''
 
@@ -354,6 +355,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             'session_token': tok_str,
             'user_id': uid,
             'device_id': device_id,
+            'platform': platform,
             'headers': dict(headers) if isinstance(headers, dict) else {},
             'cookie_ttl_seconds': MOBILE_EXT_COOKIE_DEFAULT_TTL_SECONDS,
             'is_session_active': _is_session_active,
@@ -2122,6 +2124,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 capabilities.update(ext_caps)
             if ext_features:
                 data['features'] = ext_features
+            bus = self._mobile_extension_bus()
+            if bus is not None and callable(getattr(bus, 'mobile_extension_catalog', None)):
+                catalog = bus.mobile_extension_catalog()
+                if any(catalog.get(key) for key in (
+                    'gateway_extensions', 'actions', 'media_resolvers', 'game_providers',
+                )):
+                    data['extensions'] = catalog
         return {'ok': True, 'data': data}
 
     @staticmethod
@@ -3120,6 +3129,101 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if self._mobile_room_upstream("ext_game"):
             return await self._mobile_room_proxy(aio_request, "ext_game")
         return first
+
+    async def mobile_extensions(self) -> tuple[dict[str, Any], int]:
+        """Return the active CEP v1 mobile extension catalog for dynamic client discovery."""
+        auth = self._mobile_authorize()
+        if not auth:
+            return self._mobile_json_error('未授权的移动端请求', 401)
+        bus = self._mobile_extension_bus()
+        if bus is None or not callable(getattr(bus, 'mobile_extension_catalog', None)):
+            return ({'ok': True, 'data': {
+                'cep_version': CEP_PROTOCOL_VERSION,
+                'gateway_extensions': [],
+                'actions': {},
+                'media_resolvers': [],
+                'game_providers': [],
+            }}, 200)
+        return ({'ok': True, 'data': bus.mobile_extension_catalog()}, 200)
+
+    async def _mobile_aiohttp_ext_action(self, aio_request: Any) -> Any:
+        """Authorize the paired device and read its action payload through the gateway."""
+        auth = self._mobile_authorize_aiohttp_request(aio_request, allow_query_token=False)
+        if not auth:
+            return self._mobile_aiohttp_response(
+                self._mobile_json_error_v2('未授权的移动端请求', 401, code='unauthorized')
+            )
+
+        async def handle_action() -> tuple[dict[str, Any], int]:
+            state = _mobile_request_state.get()
+            assert state is not None
+            return await self._mobile_invoke_extension_action(
+                state.path_params.get('namespace'),
+                state.path_params.get('action'),
+                state.payload,
+                auth=auth,
+                session_token=self._mobile_token_from_request(),
+                headers=state.headers,
+            )
+
+        # Enforce the limit during the read for chunked bodies too. The shared
+        # parser checks the inclusive limit across aiohttp versions.
+        bounded_request = aio_request.clone(client_max_size=MOBILE_MAX_BODY_BYTES + 1)
+        return await self._mobile_aiohttp_dispatch(bounded_request, handler=handle_action)
+
+    async def _mobile_invoke_extension_action(
+        self,
+        namespace: Any,
+        action: Any,
+        payload: Any,
+        *,
+        auth: dict[str, Any],
+        session_token: str,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        namespace = _clean(namespace, 65).lower()
+        action = _clean(action, 65)
+        if not namespace or not action:
+            return self._mobile_json_error_v2(
+                '缺少扩展命名空间或动作名称', 400, code='invalid_argument',
+            )
+        if not isinstance(payload, dict):
+            return self._mobile_json_error_v2('动作数据必须是 JSON 对象', 400, code='invalid_argument')
+        bus = self._mobile_extension_bus()
+        invoke = getattr(bus, 'invoke_mobile_action', None)
+        if not callable(invoke):
+            return self._mobile_json_error_v2(
+                '扩展动作总线不可用', 404, code='extension_action_not_found',
+            )
+        auth_ctx = self._mobile_build_extension_auth_ctx(
+            namespace, auth=auth, session_token=session_token, headers=headers,
+        )
+        try:
+            result = await invoke(namespace, action, payload, auth_ctx=auth_ctx)
+        except KeyError:
+            return self._mobile_json_error_v2(
+                '未注册该扩展动作或扩展未激活', 404, code='extension_action_not_found',
+            )
+        except asyncio.TimeoutError:
+            return self._mobile_json_error_v2('扩展动作执行超时', 504, code='extension_action_timeout')
+        except ValueError as exc:
+            return self._mobile_json_error_v2(_clean(exc, 200) or '参数无效', 400, code='invalid_argument')
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                '[RealityCompanion] 扩展动作执行失败 ns=%s action=%s error=%s',
+                namespace, action, type(exc).__name__,
+            )
+            return self._mobile_json_error_v2('扩展动作执行失败', 502, code='extension_action_failed')
+        return ({
+            'ok': True,
+            'data': {
+                'namespace': namespace,
+                'action': action,
+                'result': result,
+            },
+        }, 200)
 
     async def _mobile_extension_dispatch(self, aio_request: Any) -> Any:
         """Dynamically dispatch registered CEP v1 gateway extension prefixes; 404 otherwise."""
@@ -4349,6 +4453,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             ('POST', '/auth/qr-claim', self.mobile_auth_qr_redeem),
             ('GET', '/companion/presence', self.mobile_companion_presence),
             ('GET', '/status', self.mobile_status),
+            ('GET', '/extensions', self.mobile_extensions),
             ('GET', '/persona', self.mobile_get_persona),
             ('POST', '/persona', self.mobile_set_persona),
             ('POST', '/moment', self.mobile_moment),
@@ -4392,6 +4497,8 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             app.router.add_route('POST', path, self._mobile_aiohttp_delete_device)
         for path in ('/events/ws', *(f'{route_prefix}/events/ws' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, self._mobile_events_ws_handler)
+        for path in ('/ext/{namespace}/{action}', *(f'{route_prefix}/ext/{{namespace}}/{{action}}' for route_prefix in legacy_prefixes)):
+            app.router.add_route('POST', path, self._mobile_aiohttp_ext_action)
         for path in ('/snapshot', *(f'{route_prefix}/snapshot' for route_prefix in legacy_prefixes)):
             app.router.add_route('GET', path, functools.partial(self._mobile_aiohttp_dispatch, handler=self.mobile_snapshot))
         if self._mobile_proxy_rooms_enabled() and aiohttp is not None:

@@ -1,52 +1,77 @@
-# CEP v1 陪伴中心化跨插件与移动端通信规范
+# CEP v1 移动端扩展协议
 
-本文档定义以「我会永远陪着你」（`astrbot_plugin_private_companion`）为核心枢纽，连接第三方联动插件（如陪伴地图 `map_companion`、刷视频插件 `video_watch`、游戏插件 `game_companion`）与跨端移动端（Android / iOS）的轻量级扩展通信接口。
+「我会永远陪着你」为 Android、iOS 和第三方插件提供共用的配对、鉴权与移动端网关。扩展可以注册动作、独立网关入口、媒体解析器或游戏 Provider。通过 `extension_api.capabilities()["cep_primitives"]` 检查当前宿主支持的接口，停用或热重载时凭注册令牌注销。
 
-## 1. 架构定位（Hub-and-Spoke，零硬编码依赖）
+## 移动端动作
 
-```text
-Android / iOS 客户端
-        │ (唯一入口: 6322 端口 + Bearer/Refresh/QR + /events/ws)
-        ▼
-astrbot_plugin_private_companion (MobileGateway + CEP v1 ExtensionBus)
-   ├── register_gateway_extension()    -> /map/*, /video/* 等 HTTP/WS 统一鉴权反代
-   ├── register_mobile_game_provider() -> 外部棋牌/桌游目录与建房接入（如 game_companion）
-   ├── register_media_resolver()       -> 外部视频源解析接入（如 video_watch 解析 B 站/抖音）
-   ├── push_mobile_event()             -> 向移动端 /events/ws 推送命名空间隔离的 ext.<ns>.<event>
-   └── subscribe_event() / context_providers / ui_cards -> 事件总线、上下文与小屋卡片
+扩展可以将同步或异步处理函数注册为移动端动作。
+
+```python
+token = api.register_mobile_action(
+    "video",
+    "resolve_preview",
+    handler=resolve_preview,  # async (payload: dict, *, auth_ctx: dict) -> dict
+    description="解析视频摘要",
+    timeout_seconds=15.0,
+    is_active=lambda: self.enabled,
+)
 ```
 
-- 宿主**不硬编码**任何第三方插件名、数据库或内部类。
-- 未安装任何第三方插件时，所有注册表 O(1) 短路，零后台任务、零额外内存/提示词开销。
-- 第三方插件通过 `extension_api.capabilities()["cep_primitives"]` 在运行时探测能力，热重载与停用时自动通过注册令牌注销。
+- HTTP 使用配对会话鉴权后，向 `POST /ext/<namespace>/<action>` 发送最多 256 KiB 的 JSON 对象。成功返回 `{"ok": true, "data": {"namespace": "video", "action": "resolve_preview", "result": {}}}`。
+- 在已配对的 `/events/ws` 连接上，可以发送以下 JSON 对象。单条消息上限为 64 KiB。通过 `request_id` 对应请求和 `ext_action_result`，结果在 `data` 字段。收到动作时，网关会重新验证当前连接的配对会话。
 
-## 2. 外部媒体解析器接口（`register_media_resolver`）
+```json
+{"type": "ext_action", "request_id": "req-1", "namespace": "video", "action": "resolve_preview", "data": {}}
+```
 
-适用于 `astrbot_plugin_video_watch` 等视频理解/解析插件，使手机端「一起看」发送 `resolve_media` 时能复用其已登录 Cookie 与多平台解析能力，而无需把 Cookie 或解析逻辑复制到陪伴插件：
+处理函数可以通过 `auth_ctx` 读取配对会话的 `user_id`、`device_id` 和 `platform`。执行超时返回 HTTP 504 或 WebSocket 错误码 `extension_action_timeout`。同步函数超时后仍可能完成正在执行的工作，有副作用的动作应自行识别重试。
+
+## 外部媒体解析器
+
+「一起看」接收 `resolve_media` 后，按优先级查找已注册的解析器。扩展从 `context` 取得 `session_id` 和 `user_id`。
 
 ```python
 token = api.register_media_resolver(
-    "video_watch.bilibili",
-    can_handle=lambda url: "bilibili.com" in url or "b23.tv" in url,
-    resolve=my_async_resolve_fn,  # async (url, *, room_id="") -> dict | None
+    "my_media.video",
+    namespace="my_media",
+    description="解析媒体链接",
+    can_handle=supports_media_url,
+    resolve=resolve_media,  # async (url, *, context=None) -> dict | None
     priority=80,
     is_active=lambda: self.enabled,
     timeout_seconds=20.0,
 )
 ```
 
-返回字典至少包含 `source_url`；可选 `audio_source_url`、`playback_mode`（`progressive`/`dash`）、`title`、`duration`、`quality`、`quality_label`、`request_headers`、`subtitle_cues`。若返回 `None` 或抛出异常，宿主自动优雅回退到内置 `BilibiliMediaResolver`。
+结果至少提供 `source_url`。还可以提供 `source`、`audio_source_url`、`playback_mode`（`progressive` 或 `dash`）、`title`、`uploader`、`category`、`description`、`tags`、`duration`、`quality`、`quality_label`、`request_headers`、`subtitle_cues` 和 `subtitle_language`。所有外部解析器都跳过或失败时，宿主尝试原有的 B 站链接解析。
 
-## 3. 外部游戏接入（`register_mobile_game_provider`）
+## 网关扩展与移动端目录
 
-游戏插件先检查 `extension_api.capabilities()["cep_primitives"]` 是否包含 `mobile_game_providers`，再将实现 `mobile_status` 和 `mobile_create_room` 的 Provider 注册到 `extension_api.register_mobile_game_provider(provider_id, provider, priority=50, is_active=...)`。可选实现 `mobile_rematch_room` 与 `local_base_url`。手机端 `/status` 聚合已注册 Provider 的游戏目录，建房和房间 HTTP/WS 由主网关代理。停用或重载时须通过 `unregister_mobile_game_provider(token)` 注销，宿主不扫描第三方插件模块或 Star 对象。
+有独立 HTTP 或 WebSocket 服务的扩展可调用 `register_gateway_extension()`，并通过可选的 `mobile_manifest` 提供 `display_name`、`subtitle`、`icon`、`version`、`entry_path`、`ws_path` 和 `capabilities`。端点路径使用网关内的绝对路径。
 
-## 4. 命名空间隔离的移动端实时推送（`push_mobile_event`）
+已配对的客户端可通过 `GET /extensions` 读取活跃扩展。接入扩展后，同一目录也出现在 `GET /status` 的 `data.extensions` 中。
 
-已注册活跃网关扩展（`namespace`）的第三方插件可调用：
-
-```python
-sent = api.push_mobile_event(user_id, "video", "media_suggested", {"title": "...", "url": "..."})
+```json
+{
+  "ok": true,
+  "data": {
+    "cep_version": "cep.v1",
+    "gateway_extensions": [{"namespace": "map", "prefix": "/map", "has_ws": true, "manifest": {}}],
+    "actions": {"video": [{"action": "resolve_preview", "description": "解析视频摘要"}]},
+    "media_resolvers": [{"provider_id": "my_media.video", "namespace": "my_media", "priority": 80}],
+    "game_providers": [{"provider_id": "ext.games", "namespace": "ext"}]
+  }
+}
 ```
 
-- 宿主自动校验 `namespace` 已注册且活跃，强制前缀 `ext.<namespace>.<event_type>` 防止伪造核心事件（如 `presence_update` / `auth_revoked`），并复用现有 `/events/ws` 长连接投递给已认证的移动端会话。
+## 外部游戏 Provider
+
+游戏插件先检查 `cep_primitives` 中的 `mobile_game_providers`，再调用 `register_mobile_game_provider(provider_id, provider, priority=50, is_active=...)`。Provider 实现 `mobile_status` 和 `mobile_create_room`，也可以实现 `mobile_rematch_room` 与 `local_base_url`。手机端 `/status` 聚合游戏目录，主网关代理房间 HTTP 和 WebSocket。停用或重载时调用 `unregister_mobile_game_provider(token)`。
+
+## 实时事件
+
+有活跃的网关入口、移动端动作、媒体解析器或游戏 Provider 的扩展可按命名空间推送。事件会经 `/events/ws` 发送给该用户的配对设备，事件名形如 `ext.video.media_suggested`。
+
+```python
+sent = api.push_mobile_event(user_id, "video", "media_suggested", {"title": "片段标题"})
+```

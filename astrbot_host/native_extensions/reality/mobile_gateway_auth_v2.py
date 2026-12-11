@@ -1556,40 +1556,58 @@ class MobileGatewayAuthV2Mixin:
         if not uid:
             return 0
         with self._mobile_state_lock:
-            clients = list(self._mobile_event_ws_clients.get(uid, ()))
+            clients = [
+                (ws, self._mobile_event_ws_meta.get(id(ws), {}).get('loop'))
+                for ws in self._mobile_event_ws_clients.get(uid, ())
+            ]
         if not clients:
             return 0
         payload = json.dumps({'type': event_type, 'data': data, 'ts': time.time()}, ensure_ascii=False)
+
+        def _forget(ws: Any) -> None:
+            with self._mobile_state_lock:
+                group = self._mobile_event_ws_clients.get(uid)
+                if group is not None:
+                    group.discard(ws)
+                self._mobile_event_ws_meta.pop(id(ws), None)
 
         async def _send(ws: Any) -> None:
             try:
                 if not getattr(ws, 'closed', True):
                     await ws.send_str(payload)
             except Exception:
-                with self._mobile_state_lock:
-                    group = self._mobile_event_ws_clients.get(uid)
-                    if group is not None:
-                        group.discard(ws)
-                    self._mobile_event_ws_meta.pop(id(ws), None)
+                _forget(ws)
 
-        scheduled = 0
-        for ws in clients:
-            if getattr(ws, 'closed', True):
-                with self._mobile_state_lock:
-                    group = self._mobile_event_ws_clients.get(uid)
-                    if group is not None:
-                        group.discard(ws)
-                    self._mobile_event_ws_meta.pop(id(ws), None)
-                continue
+        def _schedule(ws: Any) -> bool:
+            send = _send(ws)
             try:
                 creator = getattr(self, '_create_lifecycle_background_task', None)
                 if callable(creator):
-                    creator(_send(ws), label='mobile_events_ws_push')
+                    creator(send, label='mobile_events_ws_push')
                 else:
-                    asyncio.create_task(_send(ws))
-                scheduled += 1
+                    asyncio.create_task(send)
             except RuntimeError:
-                break
+                send.close()
+                return False
+            return True
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        scheduled = 0
+        for ws, ws_loop in clients:
+            if getattr(ws, 'closed', True):
+                _forget(ws)
+                continue
+            if ws_loop is not None and ws_loop is not current_loop:
+                try:
+                    ws_loop.call_soon_threadsafe(_schedule, ws)
+                except RuntimeError:
+                    continue
+                scheduled += 1
+            elif current_loop is not None and _schedule(ws):
+                scheduled += 1
         return scheduled
 
     async def _mobile_events_ws_handler(self, aio_request: Any) -> Any:
@@ -1604,6 +1622,7 @@ class MobileGatewayAuthV2Mixin:
             )
         user_id = _clean_text(auth.get('user_id'), 120)
         device_id = _clean_device_id(auth.get('device_id'))
+        session_token = self._extract_explicit_aiohttp_token(aio_request, allow_query_token=True)
         ws = web.WebSocketResponse(heartbeat=25.0, autoping=True, max_msg_size=65536)
         await ws.prepare(aio_request)
 
@@ -1618,6 +1637,7 @@ class MobileGatewayAuthV2Mixin:
             self._mobile_event_ws_meta[id(ws)] = {
                 'user_id': user_id,
                 'device_id': device_id,
+                'loop': asyncio.get_running_loop(),
                 'connected_at': time.time(),
             }
         if evicted_ws is not None and not getattr(evicted_ws, 'closed', True):
@@ -1649,6 +1669,30 @@ class MobileGatewayAuthV2Mixin:
                         elif mtype == 'request_presence':
                             presence = await self._mobile_build_presence(user_id)
                             await ws.send_json({'type': 'presence_update', 'data': presence})
+                        elif mtype == 'ext_action':
+                            ns = _clean_text(parsed.get('namespace'), 65).lower()
+                            act = _clean_text(parsed.get('action'), 65)
+                            reply = {
+                                'type': 'ext_action_result',
+                                'request_id': _clean_text(parsed.get('request_id'), 80),
+                                'namespace': ns,
+                                'action': act,
+                            }
+                            current_auth = self._mobile_authorize(token=session_token)
+                            if not current_auth:
+                                body, _ = self._mobile_json_error_v2(
+                                    '未授权的移动端请求', 401, code='unauthorized',
+                                )
+                                await ws.send_json({**reply, **body})
+                                await ws.close(code=4001, message=b'session_inactive')
+                                break
+                            body, _ = await self._mobile_invoke_extension_action(
+                                ns, act, parsed.get('data', {}), auth=current_auth,
+                                session_token=session_token,
+                            )
+                            if body['ok']:
+                                body = {'ok': True, 'data': body['data']['result']}
+                            await ws.send_json({**reply, **body})
                 elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE):
                     break
         except asyncio.CancelledError:

@@ -237,15 +237,17 @@ class TogetherMediaMethods:
         if selected_text:
             room.novel_context += f'\n用户本轮在阅读器中选中的原文：\n{selected_text[:2400]}'
 
-    async def _resolve_via_cep_media_resolver(self, page_url: str, *, room_id: str) -> ResolvedMedia | None:
+    async def _resolve_via_cep_media_resolver(
+        self, page_url: str, *, room_id: str, user_id: str = '',
+    ) -> ResolvedMedia | None:
         from astrbot_host.extension_bus import extension_bus_for
-        import secrets
-        import time
 
         bus = extension_bus_for(getattr(self, 'context', None))
-        if bus is None or not bus.media_resolvers.active_providers():
+        if bus is None:
             return None
-        resolved = await bus.resolve_external_media(page_url, context={'session_id': str(room_id or '')})
+        resolved = await bus.resolve_external_media(
+            page_url, context={'session_id': str(room_id or ''), 'user_id': str(user_id or '')},
+        )
         if not isinstance(resolved, dict):
             return None
         source_url = str(resolved.get('source_url') or '').strip()
@@ -254,6 +256,8 @@ class TogetherMediaMethods:
         duration = max(0.0, float(resolved.get('duration') or 0.0))
         ttl = min(12 * 60 * 60, max(3 * 60 * 60, duration + 90 * 60))
         headers = resolved.get('request_headers') if isinstance(resolved.get('request_headers'), dict) else {}
+        tags = resolved.get('tags')
+        tags = tags if isinstance(tags, (list, tuple)) else []
         return ResolvedMedia(
             token=secrets.token_urlsafe(24),
             room_id=str(room_id or ''),
@@ -262,6 +266,9 @@ class TogetherMediaMethods:
             page_url=str(resolved.get('page_url') or page_url).strip()[:2000],
             bvid=str(resolved.get('bvid') or '').strip()[:32],
             uploader=str(resolved.get('uploader') or '').strip()[:100],
+            category=str(resolved.get('category') or '').strip()[:60],
+            description=str(resolved.get('description') or '').strip()[:600],
+            tags=[label for item in tags[:16] if (label := _single_line(item, 40))],
             duration=duration,
             quality=max(0, int(resolved.get('quality') or 0)),
             quality_label=str(resolved.get('quality_label') or '').strip()[:40],
@@ -272,13 +279,14 @@ class TogetherMediaMethods:
             request_headers={str(k): str(v) for k, v in headers.items() if k and v},
             subtitle_cues=list(resolved.get('subtitle_cues') or [])[:12000],
             subtitle_language=str(resolved.get('subtitle_language') or '').strip()[:40],
+            source=str(resolved.get('source') or resolved.get('platform') or 'external').strip()[:32] or 'external',
             expires_at=time.time() + ttl,
         )
 
     async def _resolve_media_for_room(self, room: RoomSession, page_url: str) -> None:
         await self.send_room_payload(room, {'type': 'media_resolving', 'message': '正在解析视频链接'})
         try:
-            source = await self._resolve_via_cep_media_resolver(page_url, room_id=room.room_id)
+            source = await self._resolve_via_cep_media_resolver(page_url, room_id=room.room_id, user_id=room.user_id)
             if source is None:
                 bilibili_state = await self._sync_bilibili_bot_cookie()
                 runtime_headers = bilibili_state.get('headers') if isinstance(bilibili_state, dict) else None
@@ -298,7 +306,7 @@ class TogetherMediaMethods:
         room.reset_watch(media_token=source.token)
         room.media_state = {}
         room.append_watch_event('media', f'开始观看《{source.title}》', media_time=0.0)
-        await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '', 'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language})
+        await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '', 'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': getattr(source, 'source', 'bilibili') or 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language})
         self._schedule_watch_knowledge(room, source)
 
     def resolve_media_source(self, token: str) -> ResolvedMedia | None:
