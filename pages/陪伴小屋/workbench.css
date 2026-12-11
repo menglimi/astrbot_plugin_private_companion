@@ -987,3 +987,12 @@
 @media (prefers-reduced-motion: reduce){
   .wb-glossary-btn{transition:none}
 }
+
+/* 搜索与校验滚动留白：跟随顶部吸顶导航高度，移动端与带吸顶子栏页面绝不裁切首行。 */
+.wb-field,
+.wb-row,
+.wb-group,
+.wb-group-collapsible,
+.host-options-row{
+  scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)));
+}

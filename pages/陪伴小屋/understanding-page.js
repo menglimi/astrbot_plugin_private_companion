@@ -206,5 +206,6 @@ window.CompanionUnderstandingPage = (() => {
     paintMetrics();
   }
 
-  return {mount, unmount, select, activeTab: () => active, updateReplyStatus, updateHostOptions};
+  const VALID_TABS = Object.freeze(tabs.map(([id]) => id));
+  return {mount, unmount, select, activeTab: () => active, updateReplyStatus, updateHostOptions, VALID_TABS};
 })();

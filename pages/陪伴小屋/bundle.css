@@ -8392,6 +8392,15 @@ body.state-connected{min-width:320px}
   .wb-glossary-btn{transition:none}
 }
 
+/* 搜索与校验滚动留白：跟随顶部吸顶导航高度，移动端与带吸顶子栏页面绝不裁切首行。 */
+.wb-field,
+.wb-row,
+.wb-group,
+.wb-group-collapsible,
+.host-options-row{
+  scroll-margin-top:var(--shell-scroll-pad-top,calc(var(--shell-sticky-top,0px) + var(--sp-4)));
+}
+
 /* console.css */
 /* 配置控制台组件层
    十一个配置页共用的外壳与原子件。全部走 tokens.css 的语义令牌，
@@ -34089,6 +34098,7 @@ dialog:not([open])::backdrop { pointer-events: none; }
   }
 }
 .is-search-target {
+  scroll-margin-top: var(--shell-scroll-pad-top, calc(var(--shell-sticky-top, 0px) + var(--sp-4)));
   border-radius: var(--r-sm);
   outline: 2px solid color-mix(in srgb, var(--t-accent) 68%, transparent);
   outline-offset: 2px;

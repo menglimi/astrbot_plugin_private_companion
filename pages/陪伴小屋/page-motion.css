@@ -380,6 +380,7 @@ dialog:not([open])::backdrop { pointer-events: none; }
   }
 }
 .is-search-target {
+  scroll-margin-top: var(--shell-scroll-pad-top, calc(var(--shell-sticky-top, 0px) + var(--sp-4)));
   border-radius: var(--r-sm);
   outline: 2px solid color-mix(in srgb, var(--t-accent) 68%, transparent);
   outline-offset: 2px;

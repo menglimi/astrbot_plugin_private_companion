@@ -2128,12 +2128,48 @@ window.CompanionConfigEditors = (() => {
     return true;
   }
 
-  function dependencyOf(fieldName) {
-    for (const definition of Object.values(spec)) {
+  function sectionOfField(group, fieldName) {
+    const definition = spec[group];
+    if (!definition) return "";
+    for (const section of definition.sections || []) {
+      if (Array.isArray(section.fields) && section.fields.includes(fieldName)) return section.id || "";
+    }
+    return "";
+  }
+
+  function sectionIdsFor(group) {
+    const definition = spec[group];
+    if (!definition || !Array.isArray(definition.sections)) return Object.freeze([]);
+    return Object.freeze(definition.sections.map(section => section.id).filter(Boolean));
+  }
+
+  function collapsibleGroupIds(group = "") {
+    if (group) {
+      const definition = spec[group];
+      return Object.freeze((definition?.sections || [])
+        .filter(section => section.collapsible === true)
+        .map(section => section.id));
+    }
+    const items = [];
+    for (const [groupName, definition] of Object.entries(spec)) {
+      for (const section of definition.sections || []) {
+        if (section.collapsible === true) items.push(Object.freeze({group: groupName, section: section.id}));
+      }
+    }
+    return Object.freeze(items);
+  }
+
+  function dependencyOf(fieldName, preferredGroup = "") {
+    const orderedEntries = preferredGroup && Object.hasOwn(spec, preferredGroup)
+      ? [[preferredGroup, spec[preferredGroup]], ...Object.entries(spec).filter(([g]) => g !== preferredGroup)]
+      : Object.entries(spec);
+    for (const [groupName, definition] of orderedEntries) {
       const rule = definition.visibility?.[fieldName];
       if (!rule || typeof rule !== "object") continue;
       const conditions = Object.entries(rule).map(([parentField, expected]) => ({
         field: parentField,
+        group: groupName,
+        section: sectionOfField(groupName, parentField),
         label: definition.labels?.[parentField] || parentField,
         expected,
         expectedLabel: expected === true ? "开启"
@@ -2141,7 +2177,13 @@ window.CompanionConfigEditors = (() => {
             : definition.choices?.[parentField]?.[expected] || String(expected),
       }));
       if (conditions.length) {
-        return {field: fieldName, label: definition.labels?.[fieldName] || fieldName, conditions};
+        return {
+          group: groupName,
+          section: sectionOfField(groupName, fieldName),
+          field: fieldName,
+          label: definition.labels?.[fieldName] || fieldName,
+          conditions,
+        };
       }
     }
     return null;
@@ -2399,6 +2441,13 @@ window.CompanionConfigEditors = (() => {
         }
       },
       selectSection(id) { for (const instance of instances) instance.selectSection(id); },
+      openCollapsibleGroup(groupId) {
+        let opened = false;
+        for (const instance of instances) {
+          if (instance.openCollapsibleGroup?.(groupId)) opened = true;
+        }
+        return opened;
+      },
       setVisibleGroups(ids, preferredId, options) {
         for (const instance of instances) {
           if (options === undefined) instance.setVisibleGroups?.(ids, preferredId);
@@ -2442,7 +2491,7 @@ window.CompanionConfigEditors = (() => {
     });
   }
 
-  return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
+  return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
 
 
