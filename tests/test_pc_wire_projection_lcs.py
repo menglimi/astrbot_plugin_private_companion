@@ -161,6 +161,27 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[4].content, "当前查询结果")
         self.assertTrue(tool_call_pairing_is_legal(projected))
 
+    def test_disabled_reasoning_trim_preserves_history_but_still_repairs_tool_pairs(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-keep-history-think")
+        old_thought = ThinkPart(think="此前的推理")
+        old_call = ToolCall(
+            id="call_old",
+            function=ToolCall.FunctionBody(name="lookup", arguments="{}"),
+        )
+        messages = [
+            Message(role="assistant", content=[old_thought], tool_calls=[old_call]),
+            Message(role="user", content="当前问题"),
+        ]
+        request = NS(prompt="当前问题", func_tool=ToolSet(tools=[_DummyTool("lookup")]))
+        projected, stats = project_wire_messages(
+            messages, event=event, req=request, trim_historical_reasoning=False,
+        )
+        self.assertEqual(stats.reasoning_trimmed, 0)
+        self.assertEqual(projected[0].content, [old_thought])
+        self.assertTrue(tool_call_pairing_is_legal(projected))
+        self.assertEqual(len(messages), 2)
+
     async def test_managed_turn_projects_all_repairs_with_zero_context_rebased(self):
         from astrbot.core.astr_agent_runtime.history import ConversationHistoryObserver
 

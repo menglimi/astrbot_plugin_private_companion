@@ -4340,10 +4340,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
-        if install_core_reply_wire_projection(event, run_context):
+        trim_historical_reasoning = self.config.get("trim_historical_reasoning", True) is not False
+        if install_core_reply_wire_projection(
+            event, run_context, trim_historical_reasoning=trim_historical_reasoning,
+        ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
-        repair_run_context_history(event, run_context)
+        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):

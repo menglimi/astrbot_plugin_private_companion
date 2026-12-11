@@ -255,6 +255,7 @@ def project_wire_messages(
     req: Any = None,
     func_tool: Any = _UNSET,
     include_orphan_pairing: bool = True,
+    trim_historical_reasoning: bool = True,
     where: str = "wire_projection",
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
@@ -274,9 +275,11 @@ def project_wire_messages(
         return projected, WireProjectionStats(orphan_batches_removed=removed)
 
     working: list[Any] = messages
-    working, reasoning_trimmed = _project_trim_reasoning(
-        working, current_prompt=getattr(req, "prompt", None),
-    )
+    reasoning_trimmed = 0
+    if trim_historical_reasoning:
+        working, reasoning_trimmed = _project_trim_reasoning(
+            working, current_prompt=getattr(req, "prompt", None),
+        )
     if reasoning_trimmed:
         logger.info(
             "[CompanionV2] 出站投影已清理历史助手思考 mode=wire_projection where=%s messages=%s event_ref=%s",
@@ -369,7 +372,9 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
-def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
+def install_core_reply_wire_projection(
+    event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+) -> bool:
     """Install a read-only outbound wire projection wrapper on the active runner.
 
     Returns ``True`` when the outbound wrapper is active (so callers must NOT mutate
@@ -403,6 +408,7 @@ def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
                 contexts,
                 event=event,
                 req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
                 func_tool=func_tool,
                 where="runner._recorded_responses",
             )
@@ -440,6 +446,7 @@ def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
                 contexts,
                 event=event,
                 req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
                 where="runner._sanitize_contexts_for_provider",
             )
             _record_projection_stats(event, stats)

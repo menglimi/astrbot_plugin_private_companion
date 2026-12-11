@@ -136,6 +136,12 @@
       }
     }
   },
+  "trim_historical_reasoning": {
+    "description": "裁剪历史轮次的未签名思考",
+    "hint": "在发送模型请求前裁剪已完成轮次的未签名思考，减小历史体积。签名思考和当前工具轮保留，AstrBot 的会话记录不受影响。",
+    "type": "bool",
+    "default": true
+  },
   "host_fault_notice_enabled": {
     "description": "宿主故障时通知核心管理员",
     "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
