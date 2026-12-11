@@ -926,6 +926,10 @@ class ProactiveCachePrefixAndAfterglowTests(ContactScheduleFixture, unittest.Iso
         self.assertIsNotNone(cand)
         _opp, _intents, marker = cand
         afterglow_origin = {**origin, "followup_event": marker}
+        # Each verdict is an independent example, with cooldown covered separately.
+        cooldown = patch.object(app.proactive, "skip_cooldown_state", return_value=None)
+        cooldown.start()
+        self.addCleanup(cooldown.stop)
 
         async def _run_judged_case(case_id: str, judge_payload: dict):
             async def _behavior(envelope):

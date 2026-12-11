@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 from companion_v2.configuration.models import ConfigLayer
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.execution.models import digest, stamp
-from companion_v2.role_work.life.configuration import GROUP as LIFE_GROUP, OWNER as LIFE_OWNER, target_for
+from companion_v2.role_work.life.configuration import (
+    GROUP as LIFE_GROUP, OWNER as LIFE_OWNER, migrate_life_timezone_to_role, target_for,
+)
 from companion_v2.role_work.life.scheduling import bedtime_at, next_bedtime, sleep_rhythm, variation_for
 from companion_v2.foundation.refs import RoleOwnerRef
 from companion_v2.host.tick_offload import advance_life_runtime_async
@@ -83,12 +85,14 @@ class RoleSleepConfigurationTests(MultiLifeFixture, unittest.IsolatedAsyncioTest
             SparseConfigurationOwner.write(owner, target, fields,
                 changes={LIFE_GROUP + ".timezone": timezone, LIFE_GROUP + ".sleep_enabled": True,
                          LIFE_GROUP + ".sleep_time": sleep_time, LIFE_GROUP + ".sleep_minutes": minutes},
-                reset=(), expected_revision=legacy.revision, observed_at=self.clock.now())
+                reset=(), expected_revision=legacy.revision,
+                observed_at=self.clock.now() - timedelta(minutes=int(target_id == "second")))
 
+        self.assertEqual(migrate_life_timezone_to_role(app.runtime), 1)
         first = await self.status("first", "role-a")
         second = await self.status("second", "role-a")
         self.assertEqual(first["config"]["sleep_timezone"], "Europe/London")
-        self.assertEqual(second["config"]["sleep_timezone"], "America/New_York")
+        self.assertEqual(second["config"]["sleep_timezone"], "Europe/London")
         await self.command("configure", "first", "role-a", changes={"diary_enabled": False})
         adopted_first = await self.status("first", "role-a")
         adopted_second = await self.status("second", "role-a")
@@ -101,7 +105,7 @@ class RoleSleepConfigurationTests(MultiLifeFixture, unittest.IsolatedAsyncioTest
         # when no layer supplies a sleep timezone at all.
         self.assertEqual((adopted_second["config"]["sleep_time"], adopted_second["config"]["sleep_timezone"],
                           adopted_second["config"]["sleep_minutes"]), ("23:20", "Europe/London", 420))
-        self.assertEqual(adopted_second["config"]["timezone"], "America/New_York")
+        self.assertEqual(adopted_second["config"]["timezone"], "Europe/London")
 
     async def test_only_selected_valid_window_starts_shared_automatic_sleep(self):
         app = await self.initialize(self.shared_role_config())

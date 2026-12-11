@@ -475,7 +475,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         self.assertEqual(len(seen_requests), 1)
         req = seen_requests[0]
         self.assertEqual(req.output_format, "role_state")
-        self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.instruction)
+        self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.user_instruction)
         purposes = {m.purpose for m in req.context.materials}
         self.assertIn("maintenance_basis", purposes)
         self.assertIn("planning_material", purposes)
@@ -504,7 +504,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
 
         async def model(envelope):
             fmt = envelope.original.output_format
-            if fmt == "role_state" and COMBINED_INTERVENTION_INSTRUCTION in envelope.original.instruction:
+            if fmt == "role_state" and COMBINED_INTERVENTION_INSTRUCTION in envelope.original.user_instruction:
                 call_order.append("combined")
                 # Degraded combined output: wrong top-level shape -> triggers sequential fallback!
                 return answered('{"unexpected_key": true}')
