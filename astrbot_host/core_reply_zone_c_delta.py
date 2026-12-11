@@ -1032,6 +1032,17 @@ def render_companion_scene(
         if isinstance(video_st, str) and video_st and video_st != "absent":
             lines.append(f"[媒体输入] 视频状态：{video_st}")
 
+    current_inputs = prc.get("current_inputs") if isinstance(prc, Mapping) else None
+    if isinstance(current_inputs, list):
+        current_texts = [
+            text for entry in current_inputs
+            if isinstance(entry, Mapping) and isinstance(text := entry.get("text"), str) and text.strip()
+        ]
+        if current_texts:
+            # Quote the original messages so their line breaks and tags stay inside the input.
+            quoted = canonical_json(current_texts).replace("<", r"\u003c")
+            lines.append("[当前输入] " + quoted)
+
     if not lines:
         return ""
     return COMPANION_SCENE_PREFIX + "\n".join(lines) + COMPANION_SCENE_SUFFIX

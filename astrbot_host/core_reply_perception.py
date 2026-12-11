@@ -2946,7 +2946,7 @@ def rewrite_core_reply_video_state(request):
         body_scene = raw_scene[len(_SCENE_PREFIX):]
         if body_scene.endswith(_SCENE_SUFFIX):
             body_scene = body_scene[:-len(_SCENE_SUFFIX)]
-        scene_lines = body_scene.splitlines()
+        scene_lines = body_scene.split("\n")
         media_idx = next(
             (i for i, line in enumerate(scene_lines) if line.startswith("[媒体输入] 视频状态：")),
             -1,
