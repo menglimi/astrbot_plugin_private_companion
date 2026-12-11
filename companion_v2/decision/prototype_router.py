@@ -1112,14 +1112,24 @@ OFFLINE_DEBOUNCE_HOLD_ROUTES: tuple[PrototypeRoute, ...] = (
 )
 
 
-from .qq_emoji_prototypes import (  # noqa: E402
-    QQ_BUBBLE_EMOJI_ABSTAIN_ROUTE_NAMES,
-    QQ_BUBBLE_EMOJI_MIN_MARGIN,
-    QQ_BUBBLE_EMOJI_ROUTES,
-    QQ_BUBBLE_EMOJI_SPECS,
-    QQ_BUBBLE_EMOJI_THRESHOLD,
-    QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
-)
+_LAZY_QQ_EMOJI_EXPORTS = frozenset({
+    "QQ_BUBBLE_EMOJI_ABSTAIN_ROUTE_NAMES",
+    "QQ_BUBBLE_EMOJI_MIN_MARGIN",
+    "QQ_BUBBLE_EMOJI_ROUTES",
+    "QQ_BUBBLE_EMOJI_SPECS",
+    "QQ_BUBBLE_EMOJI_THRESHOLD",
+    "QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES",
+})
+
+
+def __getattr__(name: str):
+    if name in _LAZY_QQ_EMOJI_EXPORTS:
+        from . import qq_emoji_prototypes as _qq_emoji_prototypes
+
+        value = getattr(_qq_emoji_prototypes, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

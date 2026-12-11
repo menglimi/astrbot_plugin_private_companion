@@ -515,45 +515,63 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_qq_pre_reply_reaction_picker_mode_read_save_and_validation(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
         picker_schema = schema["qq_pre_reply_reaction"]["items"]["picker_mode"]
-        self.assertEqual(picker_schema["options"], ["auto_jev", "static"])
-        self.assertEqual(picker_schema["default"], "auto_jev")
+        self.assertEqual(picker_schema["options"], ["hybrid", "embedding", "laya_only", "static"])
+        self.assertEqual(picker_schema["default"], "hybrid")
+        self.assertIs(schema["qq_pre_reply_reaction"]["items"]["enabled"]["default"], False)
         self.assertIn("表情", picker_schema["description"])
 
         current = await self.snapshot()
-        self.assertEqual(current["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertEqual(current["qq_pre_reply_reaction"]["picker_mode"], "hybrid")
         self.assertEqual(current["apply_modes"]["qq_pre_reply_reaction"], "immediate")
+        self.assertEqual(
+            set(current["qq_pre_reply_reaction"]),
+            {"enabled", "semantics_mode", "emoji_id", "scope", "channel_scope",
+             "clear_after_reply", "picker_mode", "turn_note_enabled"},
+        )
 
-        saved_static = await self.call("qq_pre_reply_reaction", {
-            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
-            "changes": {"picker_mode": "static"},
-        })
-        self.assertEqual(saved_static["status"], "ok", saved_static)
-        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
-        self.assertEqual(saved_static["data"]["qq_pre_reply_reaction"]["picker_mode"], "static")
+        # Save all 4 canonical modes cleanly
+        token = current["edit_tokens"]["qq_pre_reply_reaction"]
+        for mode in ("embedding", "laya_only", "static", "hybrid"):
+            saved_mode = await self.call("qq_pre_reply_reaction", {
+                "edit_token": token,
+                "changes": {"picker_mode": mode},
+            })
+            self.assertEqual(saved_mode["status"], "ok", saved_mode)
+            self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], mode)
+            self.assertEqual(saved_mode["data"]["qq_pre_reply_reaction"]["picker_mode"], mode)
+            token = saved_mode["data"]["edit_tokens"]["qq_pre_reply_reaction"]
 
-        # Legacy "fixed" alias normalizes cleanly to "static"
-        saved_alias = await self.call("qq_pre_reply_reaction", {
-            "edit_token": saved_static["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+        # Legacy "fixed" alias normalizes cleanly to "static", and legacy "auto_jev" normalizes to "hybrid"
+        saved_fixed = await self.call("qq_pre_reply_reaction", {
+            "edit_token": token,
             "changes": {"picker_mode": "fixed"},
         })
-        self.assertEqual(saved_alias["status"], "ok", saved_alias)
+        self.assertEqual(saved_fixed["status"], "ok", saved_fixed)
         self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
 
-        # Stale token rejected
-        stale = await self.call("qq_pre_reply_reaction", {
-            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
+        saved_legacy_jev = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_fixed["data"]["edit_tokens"]["qq_pre_reply_reaction"],
             "changes": {"picker_mode": "auto_jev"},
+        })
+        self.assertEqual(saved_legacy_jev["status"], "ok", saved_legacy_jev)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "hybrid")
+        self.assertEqual(saved_legacy_jev["data"]["qq_pre_reply_reaction"]["picker_mode"], "hybrid")
+
+        # Stale token from previous "static" state is rejected when current state is "hybrid"
+        stale = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_fixed["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "embedding"},
         })
         self.assertEqual(stale["message"], "host_options_conflict")
 
         # Invalid picker_mode rejected
         bad = await self.call("qq_pre_reply_reaction", {
-            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "edit_token": saved_legacy_jev["data"]["edit_tokens"]["qq_pre_reply_reaction"],
             "changes": {"picker_mode": "invalid_mode"},
         })
         self.assertEqual(bad["message"], "host_options_invalid")
 
-        # Dual-track semantics, channel_scope, turn_note_enabled, and Unicode emoji_id
+        # Full 8/8 field round-trip: dual-track semantics, channel_scope, turn_note_enabled, Unicode 0x10FFFF
         items = schema["qq_pre_reply_reaction"]["items"]
         self.assertEqual(items["semantics_mode"]["options"], ["auto", "emotional_keep", "processing_ack"])
         self.assertEqual(items["semantics_mode"]["default"], "auto")
@@ -564,20 +582,33 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["qq_pre_reply_reaction"]["channel_scope"], "group_only")
         self.assertIs(current["qq_pre_reply_reaction"]["turn_note_enabled"], True)
 
-        saved_plan_b = await self.call("qq_pre_reply_reaction", {
-            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+        saved_all_8 = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_legacy_jev["data"]["edit_tokens"]["qq_pre_reply_reaction"],
             "changes": {
+                "enabled": True,
+                "picker_mode": "embedding",
                 "semantics_mode": "processing_ack",
                 "channel_scope": "all",
+                "scope": "companion",
+                "emoji_id": 0x10FFFF,
+                "clear_after_reply": False,
                 "turn_note_enabled": False,
-                "emoji_id": 128064,
             },
         })
-        self.assertEqual(saved_plan_b["status"], "ok", saved_plan_b)
-        self.assertEqual(self.config["qq_pre_reply_reaction"]["semantics_mode"], "processing_ack")
-        self.assertEqual(self.config["qq_pre_reply_reaction"]["channel_scope"], "all")
-        self.assertIs(self.config["qq_pre_reply_reaction"]["turn_note_enabled"], False)
-        self.assertEqual(self.config["qq_pre_reply_reaction"]["emoji_id"], 128064)
+        self.assertEqual(saved_all_8["status"], "ok", saved_all_8)
+        self.assertEqual(
+            saved_all_8["data"]["qq_pre_reply_reaction"],
+            {
+                "enabled": True,
+                "picker_mode": "embedding",
+                "semantics_mode": "processing_ack",
+                "channel_scope": "all",
+                "scope": "companion",
+                "emoji_id": 0x10FFFF,
+                "clear_after_reply": False,
+                "turn_note_enabled": False,
+            },
+        )
 
         for invalid_changes in (
             {"semantics_mode": "bad_track"},
@@ -586,7 +617,7 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             {"emoji_id": 0x110000},
         ):
             rejected = await self.call("qq_pre_reply_reaction", {
-                "edit_token": saved_plan_b["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+                "edit_token": saved_all_8["data"]["edit_tokens"]["qq_pre_reply_reaction"],
                 "changes": invalid_changes,
             })
             self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
