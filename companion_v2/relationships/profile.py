@@ -60,21 +60,103 @@ def target_for(context):
     )
 
 
-def validate_values(values):
-    if type(values) is not dict or set(values) != set(FIELD_LIMITS):
-        raise ConfigurationError("relationship_profile_configuration_invalid",
-                                  "relationship profile fields are incomplete")
+def _validate_relationship_field(name, value):
+    limit = FIELD_LIMITS[name]
+    if type(value) is not str:
+        return {
+            "field": name, "code": "invalid_type", "limit": limit, "actual": None,
+            "message": f"{name} must be text no longer than {limit} characters",
+        }
+    if len(value) > limit:
+        return {
+            "field": name, "code": "max_length_exceeded", "limit": limit, "actual": len(value),
+            "message": f"{name} must be text no longer than {limit} characters",
+        }
+    return None
+
+
+def validate_fields(values, *, allow_partial: bool = False):
+    """Validate relationship profile fields and return ``(normalized, field_errors)``."""
+    if type(values) is not dict:
+        return {}, [{
+            "field": "_root", "code": "invalid_type", "limit": None, "actual": None,
+            "message": "relationship profile fields are incomplete",
+        }]
+    unknown = sorted(set(values) - set(FIELD_LIMITS))
+    missing = sorted(set(FIELD_LIMITS) - set(values))
+    errors = []
+    for name in unknown:
+        errors.append({
+            "field": name, "code": "unknown_field", "limit": None, "actual": None,
+            "message": f"{name} is not a supported relationship profile field",
+        })
+    if missing and not allow_partial:
+        for name in missing:
+            errors.append({
+                "field": name, "code": "missing_field", "limit": FIELD_LIMITS[name], "actual": None,
+                "message": "relationship profile fields are incomplete",
+            })
+        return {}, errors
+    normalized = {name: values.get(name, "") for name in FIELD_LIMITS}
     total = 0
-    for name, limit in FIELD_LIMITS.items():
-        value = values[name]
-        if type(value) is not str or len(value) > limit:
-            raise ConfigurationError("relationship_profile_configuration_invalid",
-                                      f"{name} must be text no longer than {limit} characters")
-        total += len(value)
+    for name in FIELD_LIMITS:
+        err = _validate_relationship_field(name, normalized[name])
+        if err is not None:
+            errors.append(err)
+        else:
+            total += len(normalized[name])
     if total > TOTAL_CHAR_LIMIT:
-        raise ConfigurationError("relationship_profile_configuration_invalid",
-                                  f"the complete relationship profile must be no longer than {TOTAL_CHAR_LIMIT} characters")
-    return values
+        errors.append({
+            "field": "_total", "code": "total_length_exceeded", "limit": TOTAL_CHAR_LIMIT, "actual": total,
+            "message": f"the complete relationship profile must be no longer than {TOTAL_CHAR_LIMIT} characters",
+        })
+    return normalized, errors
+
+
+def partition_profile_changes(current_values, changes):
+    """Split *changes* into ``(valid_changes, field_errors)`` so valid edits are never lost."""
+    base = {name: current_values.get(name, "") for name in FIELD_LIMITS}
+    valid_changes = {}
+    field_errors = []
+    for name, value in changes.items():
+        if name not in FIELD_LIMITS:
+            field_errors.append({
+                "field": name, "code": "unknown_field", "limit": None, "actual": None,
+                "message": f"{name} is not a supported relationship profile field",
+            })
+            continue
+        err = _validate_relationship_field(name, value)
+        if err is not None:
+            field_errors.append(err)
+            continue
+        valid_changes[name] = value
+    merged = dict(base)
+    running_total = sum(len(merged[k]) for k in FIELD_LIMITS if isinstance(merged[k], str))
+    accepted = {}
+    for name, value in valid_changes.items():
+        old_len = len(merged[name]) if isinstance(merged[name], str) else 0
+        new_total = running_total - old_len + len(value)
+        if new_total > TOTAL_CHAR_LIMIT:
+            field_errors.append({
+                "field": name, "code": "total_length_exceeded", "limit": TOTAL_CHAR_LIMIT, "actual": new_total,
+                "message": f"the complete relationship profile must be no longer than {TOTAL_CHAR_LIMIT} characters",
+            })
+            continue
+        merged[name] = value
+        running_total = new_total
+        accepted[name] = value
+    return accepted, field_errors
+
+
+def validate_values(values, *, allow_partial: bool = False):
+    normalized, errors = validate_fields(values, allow_partial=allow_partial)
+    if errors:
+        raise ConfigurationError(
+            "relationship_profile_configuration_invalid",
+            errors[0]["message"],
+            details={"field_errors": errors},
+        )
+    return normalized
 
 
 class RelationshipProfileConfigurationOwner(SparseConfigurationOwner):
@@ -85,10 +167,11 @@ class RelationshipProfileConfigurationOwner(SparseConfigurationOwner):
     @staticmethod
     def _values(snapshot, fields):
         prefix = GROUP + "."
-        return {
+        raw = {
             field.field_id.removeprefix(prefix): snapshot.fields[field.field_id].value
             for field in fields
         }
+        return {name: raw.get(name, "") for name in FIELD_LIMITS}
 
     def read(self, target, fields):
         snapshot = super().read(target, fields)
