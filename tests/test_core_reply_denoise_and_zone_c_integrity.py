@@ -100,6 +100,30 @@ def _flagship_persona_prompt() -> str:
 
 
 class CoreReplyDenoiseAndZoneCIntegrityTests(unittest.IsolatedAsyncioTestCase):
+    def test_scene_card_refreshes_across_local_days_with_time_and_calendar_hidden(self):
+        app = NS()
+        event = _Event()
+        context = NS(key="private-scene", scope=NS(kind=ScopeKind.PRIVATE))
+
+        def render(title, local_day):
+            prepared = {"context": context, "zone_c_format": "scene", "daily_pin_date": local_day,
+                        "prompt_context_blocks": [{"title": "角色生活", "materials": [
+                            {"activities": [{"description": title}]},
+                        ]}]}
+            event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"application": app, "prepared": prepared})
+            request = NS(system_prompt="角色人格")
+            inject_core_reply_perception_policy(event, request)
+            return request.system_prompt
+
+        first = render("整理老照片", "2026-12-10")
+        later = render("清点旅行用品", "2026-12-10")
+        tomorrow = render("清点旅行用品", "2026-12-11")
+        self.assertIn("整理老照片", first)
+        self.assertEqual(first, later)
+        self.assertIn("清点旅行用品", tomorrow)
+        self.assertNotIn("整理老照片", tomorrow)
+        self.assertNotIn("2026-12-11", tomorrow)
+
     def test_static_features_follow_role_projection_and_schedule_configuration(self):
         state_values = {
             "enabled": True,

@@ -176,6 +176,7 @@ class CoreReplyPrompt:
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
     section_snapshots: tuple[dict, ...] = ()
+    daily_pin_date: str = ""
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -1556,6 +1557,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
         section_snapshots=tuple(section_snapshots),
+        daily_pin_date=pin_day,
     )
 
 

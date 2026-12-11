@@ -790,7 +790,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
         if isinstance(blk, Mapping) and blk.get("title")
     }
     outfit_val = None
-    local_day = ""
+    local_day = str(prepared.get("daily_pin_date") or "").strip()
     raw_perc = prepared.get("perception_context")
     if isinstance(raw_perc, str) and raw_perc.strip():
         try:
@@ -798,7 +798,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
             if isinstance(perc_doc, Mapping):
                 outfit_val = perc_doc.get("today_outfit")
                 clk = perc_doc.get("local_calendar_context") or perc_doc.get("current_local_time")
-                if isinstance(clk, Mapping):
+                if not local_day and isinstance(clk, Mapping):
                     local_day = str(clk.get("local_date") or clk.get("date") or "").strip()
         except (TypeError, ValueError):
             pass
@@ -813,7 +813,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
     )
     app = state.get("application") if isinstance(state, Mapping) else None
     ctx = prepared.get("context")
-    if app is not None and ctx is not None and getattr(ctx, "key", ""):
+    if app is not None and ctx is not None and getattr(ctx, "key", "") and local_day:
         from .core_reply_context import _ensure_daily_pin_cache
 
         cache = _ensure_daily_pin_cache(app)
@@ -823,7 +823,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
             card = cache.get_or_pin(
                 role_key=str(ctx.key),
                 scope_kind=scope_str,
-                local_day=local_day or "same-day",
+                local_day=local_day,
                 section="daily_scene_card",
                 loader=loader,
             )

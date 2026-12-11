@@ -2117,6 +2117,7 @@ class MultiHostSession:
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_section_snapshots = ()
+                daily_pin_date = ""
                 context_sections, expression_signal_ids = (), ()
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
@@ -2290,6 +2291,7 @@ class MultiHostSession:
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
                         context_section_snapshots = getattr(prompt, "section_snapshots", ())
+                        daily_pin_date = getattr(prompt, "daily_pin_date", "")
                         stable_prompt_instruction = getattr(prompt, "stable_instruction", "")
                         context_sections = prompt.sections
                         expression_signal_ids = getattr(prompt, "expression_signal_ids", ())
@@ -2459,6 +2461,7 @@ class MultiHostSession:
                     "prompt_context_instruction": prompt_context_instruction,
                     "prompt_context_blocks": prompt_context_blocks,
                     "context_section_snapshots": context_section_snapshots,
+                    "daily_pin_date": daily_pin_date,
                     "native_contact_parts": native_contact_parts,
                     "stable_prompt_instruction": stable_prompt_instruction,
                     "target_id": target.target_id,
