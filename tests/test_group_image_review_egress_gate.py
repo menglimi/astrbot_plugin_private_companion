@@ -32,6 +32,7 @@ from astrbot_host.core_reply_image_review_gate import (
     _read_local_bytes_bounded,
     _resolve_local_path,
     enforce_group_image_review_gate,
+    review_image_bytes_for_group_gate,
 )
 from astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
@@ -339,6 +340,18 @@ class GroupImageReviewEgressGateTests(unittest.IsolatedAsyncioTestCase):
         sent_chain = event.sent[0].chain
         self.assertTrue(any(isinstance(c, Plain) and c.text == "画好啦" for c in sent_chain))
         self.assertFalse(any(isinstance(c, Image) for c in sent_chain))
+
+    async def test_multimodal_review_receives_configured_timeout(self):
+        event, _, _ = self._prepare_event(config_overrides={
+            "enable_group_nsfw_private_fallback": True,
+            "group_nsfw_image_review_timeout_seconds": 12,
+        })
+        decision = AsyncMock(return_value={"provider_id": "vision", "label": "safe", "confidence": 0.95})
+        with patch("astrbot_host.core_reply_image_review_gate._resolve_multimodal_decision_service", return_value=object()), \
+                patch("astrbot_host.core_reply_image_review_gate.evaluate_multimodal_image_decision", decision):
+            verdict = await review_image_bytes_for_group_gate(event, _PNG_1X1, source="test")
+        self.assertTrue(verdict.allowed)
+        self.assertEqual(decision.await_args.kwargs["timeout_seconds"], 12)
 
     async def test_fail_closed_on_timeout_error_missing_provider_and_low_confidence(self):
         img_file = self.tmp_path / "check.png"
