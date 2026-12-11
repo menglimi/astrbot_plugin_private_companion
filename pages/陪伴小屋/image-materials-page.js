@@ -1158,7 +1158,7 @@ window.CompanionImageMaterialsPage = (() => {
       label: "产出相册自动保留天数（超期清理）",
       help: "按天数自动清理过期的非受保护产出相册图片；设为 0 表示不限制。",
       aliases: ["相册保留", "相册保留天数", "产出相册清理", "相册自动清理", "album retention", "album", "retention_days", "image.album.retention_days"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_days"], #imageMaterialsWorkspace' },
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_days"]' },
     },
     {
       group: "materials.surface",
@@ -1169,7 +1169,7 @@ window.CompanionImageMaterialsPage = (() => {
       label: "产出相册最大保留张数（超量清理）",
       help: "限制产出相册保留的最大图片数量，超出后清理最旧的非受保护图片；设为 0 表示不限制。",
       aliases: ["相册保留", "相册最大张数", "相册保留数量", "产出相册清理", "相册张数上限", "album retention", "album", "retention_max_count", "image.album.retention_max_count"],
-      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_max_count"], #imageMaterialsWorkspace' },
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_max_count"]' },
     },
   ]);
 
