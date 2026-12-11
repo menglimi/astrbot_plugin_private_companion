@@ -86,8 +86,9 @@ def configured_platform_families(context):
 
 
 class PlatformDisplayNames:
-    def __init__(self, context):
+    def __init__(self, context, *, group_roster=None):
         self.context = context
+        self._group_roster = group_roster
         self._cache = {}
         self._locks = {}
         self._slots = asyncio.Semaphore(6)
@@ -139,6 +140,15 @@ class PlatformDisplayNames:
         account_id, native_id = _identifier(account_id), _identifier(native_id)
         if not platform_id or not account_id or not native_id:
             return ""
+        if kind == "group" and self._group_roster is not None:
+            try:
+                snapshot = self._group_roster.peek_cached(
+                    platform_id, account_id, native_id, allow_stale=True,
+                )
+            except Exception:
+                snapshot = None
+            if snapshot is not None and snapshot.group_name:
+                return _name(snapshot.group_name)
         key = (platform_id, account_id, kind, native_id)
         if cached_only:
             # Last-known labels are presentation only; never wait for OneBot
@@ -228,6 +238,10 @@ class PlatformDisplayNames:
 def display_names(controller):
     resolver = getattr(controller, "_display_names", None)
     if resolver is None:
-        resolver = PlatformDisplayNames(getattr(controller, "context", None))
+        from .group_roster import group_roster_service
+        resolver = PlatformDisplayNames(
+            getattr(controller, "context", None),
+            group_roster=group_roster_service(controller),
+        )
         controller._display_names = resolver
     return resolver

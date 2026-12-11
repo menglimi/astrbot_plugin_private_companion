@@ -24,7 +24,11 @@ from .recalls import authenticate_notice_route
 
 def parse_group_control(text):
     command = parse_functional_command(text, channel="group")
-    return command if command is not None and command.intent in GROUP_CONTROL_INTENTS else None
+    if command is None:
+        return None
+    if command.intent in GROUP_CONTROL_INTENTS or command.intent == "group_members":
+        return command
+    return None
 
 
 def _core_sender(session, route, target, *, at):
@@ -126,7 +130,22 @@ async def receive_group_llm_command(controller, event, *, target=None):
                           bot_id=target.bot_id, group_id=target.group_id)
     block = GroupLLMBlock(session.runtime, now=controller.now)
     at = controller.now()
-    if command.intent in ("group_image_enable", "group_image_disable"):
+    if command.intent == "group_members":
+        is_admin = _core_sender(session, route, target, at=at)
+        if not is_admin:
+            if block.status(key) is not None:
+                return Outcome.success({
+                    "handled": True, "intent": command.intent, "suppressed": True, "text": "",
+                })
+            from .zero_token_commands import _current_timestamp, _rate_limiter_for
+            limiter = _rate_limiter_for(controller)
+            if not limiter.allow(target.group_id, route.sender, _current_timestamp(controller)):
+                return Outcome.success({
+                    "handled": True, "intent": command.intent, "suppressed": True, "text": "",
+                })
+        from .group_roster import format_group_members_command
+        text = await format_group_members_command(controller, event, target, command.argument)
+    elif command.intent in ("group_image_enable", "group_image_disable"):
         if not _core_sender(session, route, target, at=at):
             text = "未执行：只有安装管理员可以更改本群生图权限。"
         else:

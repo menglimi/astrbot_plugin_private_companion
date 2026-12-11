@@ -139,10 +139,10 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-11.1"
+TOOL_MANIFEST_VERSION = "2026-12-11.2"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search")
+                         "reaction.search", "slang.search", "group.people")
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -316,6 +316,67 @@ TOOL_INSTRUCTION = """陪伴工具作用于当前会话与角色，日常聊天�
 按完整本轮原话分清双方先手与颜色，已被更正的旧选择不沿用。human_side 是用户方：五子棋中“你执黑”“你先下”或点名角色“黑先”表示角色黑、用户白，human_side=white；“我执黑”“我先下”才是 human_side=black。
 access_scope=same_device 的链接仅供运行 AstrBot 的电脑使用；public_access=unavailable 表示公网入口未就绪，不能把本机链接说成手机或外网入口。
 对方明确点名要你戳一戳/拍一拍某个人时，调用 interaction.poke，target 用对方给出的昵称、群名片或 QQ；只戳被点名的人，不猜同名，同一轮对同一人只戳一次。不要用文字假装已经戳过；结果未知时如实说明，不重复调用。"""
+GROUP_PEOPLE_ACTION = "group.people"
+GROUP_PEOPLE_SPEC = ToolSpec(
+    GROUP_PEOPLE_ACTION,
+    "只读查询当前群成员名录与本群公开熟人（仅作用于当前群，不含私聊关系）："
+    "action=summary查群人数/群主管理；regulars查本群熟人；search按昵称/群名片/别名/头衔/账号搜人；"
+    "member查单人在群状态与公开印象；list按角色或状态筛选分页列表。",
+    encode({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["summary", "regulars", "search", "member", "list"],
+                "description": "查询动作类型。",
+            },
+            "filter": {
+                "type": "string",
+                "enum": ["muted", "titled", "recent_joined", "recent_active", "inactive", "bots", "known_only"],
+                "description": "可选成员状态筛选。",
+            },
+            "fresh": {
+                "type": "boolean",
+                "description": "是否请求刷新实时名录缓存（受15秒冷却保护）。",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 25,
+                "description": "每页最多返回条数（默认15，上限25）。",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000,
+                "description": "分页偏移量。",
+            },
+            "query": {
+                "type": "string",
+                "maxLength": 64,
+                "description": "search或member动作的关键词（名片/昵称/曾用名/头衔/账号）。",
+            },
+            "role": {
+                "type": "string",
+                "enum": ["owner", "admin", "staff", "member"],
+                "description": "可选角色筛选。",
+            },
+            "sort": {
+                "type": "string",
+                "enum": ["familiarity", "recent_active", "join_time", "role"],
+                "description": "可选排序方式。",
+            },
+            "user_id": {
+                "type": "string",
+                "maxLength": 64,
+                "description": "member动作的精确成员账号（支持O(1)实时探针）。",
+            },
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    }),
+)
+
 EVIDENCE_SPEC = ToolSpec("turn.evidence", "读取本轮已认证发言的证据句柄，供记忆、日历、成长和关系提案使用。",
                         encode({"type": "object", "properties": {}, "additionalProperties": False}))
 
@@ -692,6 +753,11 @@ class CoreReplyToolSession:
                 pass
         return False
 
+    def _group_people_delegated_to_external(self) -> bool:
+        """Return True when an active external memory provider declares ``handles_group_people=True``."""
+        from .group_roster import external_handles_group_people
+        return external_handles_group_people(self.application, self.event)
+
     def _manifest_cache_key(self):
         runtime = getattr(self.application, "runtime", None)
         epoch_token = capability_config_epoch_token(runtime)
@@ -718,6 +784,7 @@ class CoreReplyToolSession:
             except Exception:
                 mem_external = False
         grp_external = self._group_memory_delegated_to_external() if scope.kind is ScopeKind.GROUP else False
+        grp_people_external = self._group_people_delegated_to_external() if scope.kind is ScopeKind.GROUP else False
         platform_name = getattr(getattr(getattr(self, "event", None), "platform_meta", None), "name", "")
         phone = getattr(app, "phone_actions", None)
         phone_available = bool(phone.available(context)) if (scope.kind is ScopeKind.PRIVATE and phone is not None) else False
@@ -762,6 +829,7 @@ class CoreReplyToolSession:
             component_flags,
             mem_external,
             grp_external,
+            grp_people_external,
             _field(self.prepared, "native_input") is not None,
         )
 
@@ -873,8 +941,12 @@ class CoreReplyToolSession:
             group = getattr(tools, "group_memory", None)
             if group is not None and not self._group_memory_delegated_to_external():
                 offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
+            if not self._group_people_delegated_to_external():
+                offered.append(_OfferedTool(GROUP_PEOPLE_SPEC, "group_people"))
         acquaintance = getattr(tools, "acquaintance", None)
-        if acquaintance is not None:
+        if acquaintance is not None and not (
+            context.scope.kind is ScopeKind.GROUP and self._group_people_delegated_to_external()
+        ):
             offered.extend(_OfferedTool(spec, "acquaintance") for spec in acquaintance.catalog_for(context))
         weather = getattr(tools, "weather", None)
         if weather is not None:
@@ -1154,26 +1226,39 @@ class CoreReplyToolSession:
                 "payload": {"action": action, "target": user_id, "display": display}}
 
     async def _resolve_group_member(self, call, hint):
-        """Resolve one group member by QQ, nickname, card or relationship alias."""
+        """Resolve one group member by QQ, nickname, card or relationship alias via shared GroupRosterService."""
         scope = self.context.scope
         group_id = str(scope.native_scope_id)
         if hint.isdigit():
             return hint, hint
-        rows = []
-        try:
-            members = await call("get_group_member_list", group_id=int(group_id))
-        except Exception:  # noqa: BLE001 - 读不到成员列表就要求直接给 QQ
-            raise TaskError("interaction_member_unavailable", "读不到群成员列表，请直接给 QQ 号。") from None
-        for item in members if isinstance(members, list) else ():
-            if not isinstance(item, dict):
-                continue
-            user_id = str(item.get("user_id") or "").strip()
-            if user_id:
-                rows.append((user_id, str(item.get("nickname") or "").strip(),
-                             str(item.get("card") or "").strip()))
-        exact = [user_id for user_id, nickname, card in rows if hint in (user_id, nickname, card)]
-        hits = exact or [user_id for user_id, nickname, card in rows
-                         if hint and (hint in nickname or hint in card)]
+        from .group_roster import group_roster_service, sanitize_roster_text
+        roster = group_roster_service(self.application)
+        snapshot = await roster.get_snapshot(
+            self.event,
+            call_action=call,
+            platform_id=scope.platform,
+            bot_self_id=scope.account_id,
+            group_id=group_id,
+            include_group_info=False,
+            pass_self_id=False,
+        )
+        if not snapshot.platform_roster_supported and not snapshot.members:
+            raise TaskError("interaction_member_unavailable", "读不到群成员列表，请直接给 QQ 号。")
+        rows = [
+            (member.user_id, member.nickname, member.card)
+            for member in snapshot.members
+            if member.user_id
+        ]
+        sanitized_hint = sanitize_roster_text(hint)
+        match_hints = tuple(dict.fromkeys(h for h in (hint, sanitized_hint) if h))
+        exact = [
+            user_id for user_id, nickname, card in rows
+            if any(candidate in (user_id, nickname, card) for candidate in match_hints)
+        ]
+        hits = exact or [
+            user_id for user_id, nickname, card in rows
+            if any(candidate and (candidate in nickname or candidate in card) for candidate in match_hints)
+        ]
         if not hits:
             aliases = self._relationship_aliases(group_id)
             hits = [user_id for user_id, values in aliases.items() if hint in values]
@@ -1204,6 +1289,42 @@ class CoreReplyToolSession:
                       for entry in item.get("aliases", ()) if isinstance(entry, dict)]
             result[str(account_id)] = tuple(value for value in values if value)
         return result
+
+    async def _group_people(self, arguments) -> str:
+        """Execute standalone single-install ``companion_v2_group_people`` strictly for current group."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            raise TaskError("group_people_scope_required", "该工具仅限群聊使用。")
+        group_id = str(self.context.scope.native_scope_id)
+        from .group_roster import execute_group_people_query, group_roster_service
+        from companion_v2.memory.person.service import read_group_person_clues
+
+        runtime = getattr(self.application, "runtime", None)
+        role_id = getattr(getattr(self.context, "role_binding", None), "role", None)
+        role_subject = str(getattr(role_id, "subject_id", "") or role_id or "") or None
+        clues = {}
+        if runtime is not None:
+            clues = await asyncio.to_thread(
+                read_group_person_clues,
+                runtime,
+                group_id,
+                None,
+                platform=self.context.scope.platform,
+                account_id=self.context.scope.account_id,
+                bot_id=self.context.scope.bot_id,
+                role_id=role_subject,
+                include_msg_count=True,
+            )
+        aliases = self._relationship_aliases(group_id)
+        roster = group_roster_service(self.application)
+        _payload, compact_str = await execute_group_people_query(
+            roster_service=roster,
+            event=self.event,
+            group_id=group_id,
+            arguments=arguments,
+            clues=clues,
+            network_aliases=aliases,
+        )
+        return compact_str
 
     def assert_current(self):
         if (self.event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not self.state
@@ -1279,6 +1400,10 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "group_people":
+                compact_json = await self._group_people(arguments)
+                await self.authorize(wrapper)
+                return compact_json
             elif offered.owner == "agenda":
                 try:
                     canonical_action, canonical_args = resolve_agenda_action(action, arguments)

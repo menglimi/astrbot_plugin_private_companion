@@ -524,16 +524,34 @@ class GroupRelationshipStore:
         if not document:
             return None
         ids = {str(event.principal.native_account_id) for event in events}
-        members = {str(item["native_account_id"]): item for item in project_document(
-            document, group_id=context.scope.native_scope_id)["members"]}
+        projected = project_document(document, group_id=context.scope.native_scope_id)
+        members = {str(item["native_account_id"]): item for item in projected["members"]}
         current = [members[account] for account in sorted(ids) if account in members]
         edge_values = []
-        for edge in project_document(document, group_id=context.scope.native_scope_id)["edges"]:
+        for edge in projected["edges"]:
             if edge["a"] in ids or edge["b"] in ids:
                 edge_values.append(edge)
         if not edge_values:
-            edge_values = project_document(document, group_id=context.scope.native_scope_id)["edges"][:MAX_PROMPT_EDGES]
-        payload = {"current_members": current[:4], "nearby_interactions": edge_values[:MAX_PROMPT_EDGES],
+            edge_values = projected["edges"][:MAX_PROMPT_EDGES]
+
+        def _edge_display_name(account_id: str) -> str:
+            raw_name = (members.get(str(account_id)) or {}).get("display_name")
+            if not isinstance(raw_name, str) or not raw_name:
+                return ""
+            from companion_v2.foundation.display_names import sanitize_display_name, truncate_graphemes
+            escaped = raw_name.replace("<", "&lt;").replace(">", "&gt;")
+            cleaned = sanitize_display_name(escaped, max_graphemes=48)
+            return truncate_graphemes(cleaned.replace("<", "&lt;").replace(">", "&gt;"), 48) if cleaned else ""
+
+        enriched_edges = [
+            {
+                **edge,
+                "a_name": _edge_display_name(edge["a"]),
+                "b_name": _edge_display_name(edge["b"]),
+            }
+            for edge in edge_values[:MAX_PROMPT_EDGES]
+        ]
+        payload = {"current_members": current[:4], "nearby_interactions": enriched_edges,
                    "instruction": ("账号是本轮认证归因；名称、熟人卡和互动边只是参考，互动边不代表现实关系。"
                                    "name_collision=true 表示同名或与别的账号旧名相同，必须以账号区分，不能认亲、合并身份或套用称呼；"
                                    "recent_renames 只是改名痕迹，旧名不能当作新账号的身份证明。")}
@@ -542,7 +560,7 @@ class GroupRelationshipStore:
             payload["current_members"] = [{"native_account_id": item["native_account_id"],
                                             "display_name": item.get("display_name"),
                                             "acquaintance": item.get("acquaintance")} for item in current[:2]]
-            payload["nearby_interactions"] = edge_values[:2]
+            payload["nearby_interactions"] = enriched_edges[:2]
             text = encode(payload)
         if not text or len(text) > char_limit:
             return None

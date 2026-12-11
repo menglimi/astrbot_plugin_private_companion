@@ -44,24 +44,36 @@ class MemoryProviderRegistration:
     summary: Callable | None = None
     is_active: Callable | None = None
     linked_memory_read: bool = False
+    handles_group_people: bool = False
 
 
 class ExternalMemoryProviderRegistry:
     """Callbacks are leased to one live Star instance and one host lifetime."""
 
-    def __init__(self, context, *, host_active=lambda: True, owner=None, install=True):
+    def __init__(self, context, *, host_active=lambda: True, owner=None, install=True,
+                 read_group_roster=None, read_group_person_clues=None):
         self.context = context
         self._host_active = host_active
         self._entries = {}
         self._read_leases = {}
         self._closed = False
         self.owner = owner
+        self._group_roster_reader = read_group_roster
+        self._group_person_clues_reader = read_group_person_clues
         if install:
             setattr(context, REGISTRY_ATTRIBUTE, self)
 
+    def bind_group_people_hooks(self, *, read_group_roster=None, read_group_person_clues=None):
+        """Attach optional host-provided read-only pure-dict group people hooks."""
+        if read_group_roster is not None:
+            self._group_roster_reader = read_group_roster
+        if read_group_person_clues is not None:
+            self._group_person_clues_reader = read_group_person_clues
+
     def register(self, provider_id, *, plugin, read=None, write=None, summary=None,
                  display_name="", priority=0, handles_model_memory=False,
-                 is_active=None, timeout_seconds=5.0, linked_memory_read=False):
+                 is_active=None, timeout_seconds=5.0, linked_memory_read=False,
+                 handles_group_people=False):
         if self._closed or not self._host_active() or memory_provider_registry(self.context) is not self:
             raise ValueError("memory provider registry is closed")
         if not isinstance(provider_id, str) or not provider_id.strip() or provider_id != provider_id.strip():
@@ -73,7 +85,8 @@ class ExternalMemoryProviderRegistry:
         if any(value is not None and not callable(value) for value in (read, write, summary, is_active)):
             raise ValueError("memory provider callbacks must be callable")
         if (not isinstance(display_name, str) or type(priority) is not int
-                or type(handles_model_memory) is not bool or type(linked_memory_read) is not bool):
+                or type(handles_model_memory) is not bool or type(linked_memory_read) is not bool
+                or type(handles_group_people) is not bool):
             raise ValueError("invalid memory provider metadata")
         if (type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
                 or timeout_seconds <= 0):
@@ -83,7 +96,8 @@ class ExternalMemoryProviderRegistry:
             raise ValueError("memory provider_id belongs to another active plugin")
         entry = MemoryProviderRegistration(provider_id, uuid4().hex, plugin,
             display_name.strip() or provider_id, priority, handles_model_memory,
-            float(timeout_seconds), read, write, summary, is_active, linked_memory_read)
+            float(timeout_seconds), read, write, summary, is_active, linked_memory_read,
+            handles_group_people)
         self._entries[provider_id] = entry
         return entry.registration_id
 
@@ -131,20 +145,57 @@ class ExternalMemoryProviderRegistry:
         except Exception:
             return False
 
-    def select(self, capability=None, *, handles_model_memory=None):
+    def select(self, capability=None, *, handles_model_memory=None, handles_group_people=None):
         for entry in self._ordered():
             if capability is not None and getattr(entry, capability, None) is None:
                 continue
             if handles_model_memory is not None and entry.handles_model_memory is not handles_model_memory:
                 continue
+            if handles_group_people is not None and entry.handles_group_people is not handles_group_people:
+                continue
             if self.active(entry):
                 return entry
         return None
+
+    def handles_group_people(self) -> bool:
+        """Return True when an active external memory provider handles group people tools/views."""
+        return self.select(handles_group_people=True) is not None
+
+    async def read_group_roster(self, event, *, fresh: bool = False, user_id: str = "") -> dict | None:
+        """Fail-Open pure-dict read of the host's shared GroupRosterService snapshot."""
+        if self._closed or not self.host_active():
+            return None
+        reader = self._group_roster_reader
+        if not callable(reader):
+            return None
+        try:
+            result = reader(event, fresh=bool(fresh), user_id=str(user_id or ""))
+            if inspect.isawaitable(result):
+                result = await result
+            return result if isinstance(result, dict) else None
+        except Exception:
+            return None
+
+    def read_group_person_clues(self, group_id: str, user_ids: list[str] | None = None, *,
+                                event=None, registration_id: str | None = None) -> dict[str, dict]:
+        """Read group clues from an admitted event for an active group-people provider."""
+        if event is None or not registration_id or not callable(self._group_person_clues_reader):
+            return {}
+        entry = next((entry for entry in self._entries.values()
+                      if entry.registration_id == registration_id and entry.handles_group_people), None)
+        if entry is None or not self.active(entry):
+            return {}
+        try:
+            result = self._group_person_clues_reader(event, str(group_id or "").strip(), user_ids)
+            return result if isinstance(result, dict) else {}
+        except Exception:
+            return {}
 
     def snapshot(self):
         return [{"provider_id": entry.provider_id, "display_name": entry.display_name,
                  "priority": entry.priority, "active": self.active(entry),
                  "handles_model_memory": entry.handles_model_memory,
+                 "handles_group_people": entry.handles_group_people,
                  "linked_memory_read": entry.linked_memory_read,
                  "capabilities": [name for name in ("read", "write", "summary")
                                   if getattr(entry, name) is not None]}

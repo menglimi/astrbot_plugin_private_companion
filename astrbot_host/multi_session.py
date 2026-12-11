@@ -554,9 +554,11 @@ class MultiHostSession:
                  provider_fingerprint, runtime_instance_id, now, native_tool_port=None, news_port=None,
                  solar_term_port=None, qzone_transport=None, balance_port=None, weather_ports=None,
                  persona_window_snapshot_lookup=None, persona_window_snapshot_update=None, private_session_lookup=None,
-                 search_port_factory=None, connection_manager=None, config_reader=None):
+                 search_port_factory=None, connection_manager=None, config_reader=None, group_roster=None):
         self.runtime, self.settings, self.authority, self.types, self.now = runtime, settings, authority, native_types, now
         self.native_context = native_context
+        from .group_roster import GroupRosterService
+        self.group_roster = group_roster if isinstance(group_roster, GroupRosterService) else GroupRosterService()
         self._provider_fingerprint = provider_fingerprint
         self._config_reader = config_reader
         self.native_tool_port = native_tool_port
@@ -680,7 +682,7 @@ class MultiHostSession:
         modes = ["onebot_private", "onebot_group"]
         self.sender_binding = ProviderBinding("message.delivery", "astrbot-multi." + ".".join(modes),
             native_types.version, digest([runtime.installation_id, *modes]))
-        relay_port = RelayToolPort(self.bridge, native_types=native_types)
+        relay_port = RelayToolPort(self.bridge, native_types=native_types, group_roster=self.group_roster)
         tool_port = CompositeAstrBotToolPort(native_tool_port, relay_port)
         registry_fields = configuration_fields(profiles)
         registry_ids = {item.field_id for item in registry_fields}
@@ -730,6 +732,8 @@ class MultiHostSession:
             wake_port=self._wake_snapshot,
             presence_port=MultiPresence(self))
         self.application = self.host.application
+        self.application.group_roster = self.group_roster
+        self.application.host_context = native_context
         from .external_memory import background_external_memory_reader
         self.application.proactive.attach_external_memory(
             background_external_memory_reader(native_context, self.application)
@@ -2758,9 +2762,19 @@ class MultiHostSession:
         event. Optional derivation: any failure only costs a name, never intake."""
         try:
             nickname, card = event_person_names(event)
+            group = context.scope.kind is ScopeKind.GROUP
+            if group and getattr(self, "group_roster", None) is not None:
+                # O(1) live in-memory patch when group roster cache is warm (zero API calls).
+                self.group_roster.patch_from_inbound_message(
+                    platform_id=context.scope.platform,
+                    bot_self_id=context.scope.account_id,
+                    group_id=context.scope.native_scope_id,
+                    user_id=context.actor.principal.native_account_id,
+                    card=card,
+                    nickname=nickname,
+                )
             if not nickname and not card:
                 return
-            group = context.scope.kind is ScopeKind.GROUP
             if not group and context.scope.native_scope_id != context.actor.principal.native_account_id:
                 return
             self.application.messages.acquaintance.record_platform_names(
