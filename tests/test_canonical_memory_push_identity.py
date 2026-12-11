@@ -95,6 +95,28 @@ class CanonicalSessionAndSanitizerTests(unittest.TestCase):
 
 
 class MemoryPushAdapterIdentityTests(MemoryPluginDeclaration, unittest.IsolatedAsyncioTestCase):
+    async def test_video_watch_push_keeps_attribution_in_both_bridge_paths(self):
+        plugin = object()
+        native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write)
+        record = MemoryPushRecord(memory_id="watch-receipt", content="电影里的乘客收到了巧克力。",
+                                  tags=("video_watch",), metadata=(("event_type", "video_watch"),))
+        self.assertEqual(await memory_push_provider(native).push(record), record.memory_id)
+        bridge = self.live_plugin()
+        await memory_push_provider(None).push(record)
+        legacy = bridge.only("record_persona_life")
+        self.assertEqual(writes[0]["content"], legacy["content"])
+        self.assertTrue(writes[0]["content"].startswith("观看记录。"))
+        self.assertIn(record.content, writes[0]["content"])
+
     async def test_proactive_push_canonicalizes_and_enriches_both_registered_write_and_legacy_bridge(self):
         ctx = _make_context()
         record = MemoryPushRecord(

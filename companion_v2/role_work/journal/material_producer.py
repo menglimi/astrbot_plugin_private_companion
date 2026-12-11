@@ -67,7 +67,10 @@ class RoleActivityJournalMaterialProducer:
             local_date = occurred_at.astimezone(zone).date().isoformat()
             if local_date != target.key.local_date:
                 continue
-            detail = "；".join(value for value in (activity.description, activity.checkpoint) if value.strip())
+            if activity.is_video_watch:
+                detail = "观看记录：" + (activity.description.strip() or "视频")
+            else:
+                detail = "；".join(value for value in (activity.description, activity.checkpoint) if value.strip())
             source = activity.reading.source if activity.reading is not None else None
             if activity.reading is not None:
                 receipt = activity.reading

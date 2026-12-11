@@ -8,6 +8,7 @@ from companion_v2.sources.privacy import redact_text
 from companion_v2.conversation.reset import batch_current
 
 from . import codec
+from .activity_receipts import RECEIPT_SOURCE_OWNER, VIDEO_WATCH_PERSPECTIVE, project_video_watch_experience
 from .models import AtomRef, Evidence, owner_key, timestamp
 from .reflection_inputs import span_key
 
@@ -167,7 +168,7 @@ class RecallObjects:
                     return
                 for raw in statement["evidence"]:
                     evidence = codec.evidence(raw)
-                    if evidence.source.owner == "memory.role_activity_receipt":
+                    if evidence.source.owner == RECEIPT_SOURCE_OWNER:
                         try:
                             self.query.access.evidence(context, evidence)
                         except TaskError as error:
@@ -185,6 +186,7 @@ class RecallObjects:
                     if json.loads(head["record_json"]).get("forgotten"):
                         return
             reference = codec.source(json.loads(row["source_json"]))
+            value = project_video_watch_experience(identifier, value)
             yield {"id": "experience:" + identifier, "kind": "experience", "revision": row["revision"],
                    "text": " ".join([value["title"], *value["entities"], *(s["text"] for s in value["statements"])])}, {
                        "entities": value["entities"], "observed_at": value["occurred_at"] or stamp(reference.issued_at)}
@@ -217,6 +219,8 @@ class RecallObjects:
         if candidate["producer"] == "experience":
             visible = {key: value[key] for key in ("view_id", "revision", "title", "entities", "links", "occurred_at")}
             visible.update(kind="experience", statements=[], meaning="derived_summary_not_independent_evidence")
+            if value["perspective"] == VIDEO_WATCH_PERSPECTIVE:
+                visible["perspective"] = VIDEO_WATCH_PERSPECTIVE
             for statement in value["statements"]:
                 evidence = list(statement["evidence"])
                 for raw in statement["atoms"]:

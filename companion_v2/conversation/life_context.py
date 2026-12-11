@@ -38,6 +38,7 @@ LIFE_MATERIAL_GUIDANCE = (
     "阅读只确认 completed_reading_receipt 的 [start_offset,end_offset) 原文字符区间。"
     "book_progress.completed_book=true 表示全部片段已完成。收存和 planned_reading_span 记录的是准备阅读，"
     "reflection 记录的是读后联想。日记是角色当时的主观记述，梦境、碎片与余韵属于梦中经历，derived 是对应正文的摘要。"
+    "video_watch 记录观看活动。提到内容时说清是从视频里看到的，保留视频中人物的归属。"
     "保留原日期、记忆程度和事实归属。selection_partial 表示材料不完整，"
     "缺少回执时不把阅读、写作或其他计划说成已经做完，也不据此推断用户的现实行为、情绪或关系。"
 )
