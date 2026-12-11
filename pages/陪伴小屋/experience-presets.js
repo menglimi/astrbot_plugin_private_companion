@@ -24,7 +24,7 @@ window.CompanionExperiencePresets = (() => {
       subtitle: "Classic · 熟悉稳健",
       badge: "熟悉稳健",
       tagline: "完全沿用经典互动节奏与表达风格，随时可无缝切换",
-      summary: "采用标准群聊防抖、温和提示空气护栏、默认关闭触发引用（经典固定策略）、保留动作括号、睡眠延后 15 分钟、自然适中篇幅、关闭话题漂移与结构化状态。",
+      summary: "采用标准群聊防抖、温和提示空气护栏、默认关闭触发引用（经典固定策略）、保留动作括号、睡眠延后 15 分钟、自然适中篇幅、关闭话题联想，采用结构化状态。",
       highlights: Object.freeze([
         "标准防抖 · 温和提示护栏",
         "经典固定引用 · 保留动作括号",
@@ -383,7 +383,7 @@ window.CompanionExperiencePresets = (() => {
     if (!observed) {
       return { id: "unknown", label: "等待连接角色", detail: "选中私聊窗口后自动检测当前模式", observed: 0 };
     }
-    if (natural.observed > 0 && natural.matched === natural.observed) {
+    if (natural.matched === natural.observed && natural.matched > classic.matched) {
       return {
         id: "natural_upgraded",
         label: "当前生效：✨ 灵动升级",
@@ -394,7 +394,7 @@ window.CompanionExperiencePresets = (() => {
         matchedClassic: classic.matched,
       };
     }
-    if (classic.observed > 0 && classic.matched === classic.observed) {
+    if (classic.matched === classic.observed && classic.matched > natural.matched) {
       return {
         id: "classic_original",
         label: "当前生效：🌿 经典原味",
@@ -612,12 +612,15 @@ window.CompanionExperiencePresets = (() => {
       void refreshLiveStatus({force: true});
     }
     notifyListeners();
+    const unavailable = diff.groups.filter(group => !group.available).map(group => group.groupLabel);
     return {
       ok: true,
       presetId: preset.id,
       appliedCount,
       savedGroups,
-      message: `已切换至「${preset.title}」（更新 ${appliedCount} 项配置），随时可一键撤销或单独微调。`,
+      message: unavailable.length
+        ? `已保存 ${appliedCount} 项配置。「${unavailable.join("、")}」在当前会话不可写。`
+        : `已切换至「${preset.title}」，更新 ${appliedCount} 项配置。`,
     };
   }
 
@@ -760,8 +763,8 @@ window.CompanionExperiencePresets = (() => {
         const res = await applyExperiencePreset(presetId, { liveState });
         busyDialog = false;
         if (res.ok) {
-          if (typeof onApplied === "function") onApplied(res);
           finish(res);
+          if (typeof onApplied === "function") onApplied(res);
         } else {
           confirmBtn.textContent = "请重新预览";
           if (statusEl) {
