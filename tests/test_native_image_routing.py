@@ -197,6 +197,21 @@ class NativeImageRoutingTests(unittest.TestCase):
         self.assertEqual(backend._request_options("https://images.example.test/result.png"),
                          {"proxy": "http://127.0.0.1:7890"})
 
+    def test_gateway_proxy_preference_survives_partial_configuration_updates(self):
+        current = self.api.output_configuration()
+        saved = self.api.save_output_configuration(current["revision"], {
+            "network": {"proxy_api_requests": True, "use_environment_proxy": True},
+        })
+        self.assertTrue(saved["settings"]["network"]["proxy_api_requests"])
+        updated = self.api.save_output_configuration(saved["revision"], {
+            "network": {"use_environment_proxy": False},
+        })
+        self.assertTrue(updated["settings"]["network"]["proxy_api_requests"])
+        reset = self.api.save_output_configuration(updated["revision"], {
+            "network": {"proxy_api_requests": False},
+        })
+        self.assertFalse(reset["settings"]["network"].get("proxy_api_requests", False))
+
     def test_comfyui_http_timeout_uses_saved_configuration(self):
         import asyncio
 

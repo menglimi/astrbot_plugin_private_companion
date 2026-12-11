@@ -409,15 +409,17 @@ def public_configuration(plugin):
 
 def _network(value, previous):
     if not isinstance(value, dict) or value.keys() - {"download_proxy", "download_proxy_set",
-                                                       "use_environment_proxy", "clear_download_proxy"}:
+                                                       "use_environment_proxy", "clear_download_proxy",
+                                                       "proxy_api_requests"}:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
     proxy = result.get("download_proxy", previous.get("download_proxy", ""))
     use_environment_proxy = result.get("use_environment_proxy", previous.get("use_environment_proxy", False))
+    proxy_api_requests = result.get("proxy_api_requests", previous.get("proxy_api_requests", False))
     result.pop("download_proxy_set", None)
     clear = result.pop("clear_download_proxy", False)
     if (not isinstance(proxy, str) or len(proxy) > 2048 or type(use_environment_proxy) is not bool
-            or type(clear) is not bool):
+            or type(clear) is not bool or type(proxy_api_requests) is not bool):
         raise NativeImageError("invalid_configuration")
     if clear:
         proxy = ""
@@ -431,7 +433,10 @@ def _network(value, previous):
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password \
         or parsed.fragment:
             raise NativeImageError("invalid_configuration")
-    return {"download_proxy": proxy.rstrip("/"), "use_environment_proxy": use_environment_proxy}
+    network = {"download_proxy": proxy.rstrip("/"), "use_environment_proxy": use_environment_proxy}
+    if proxy_api_requests:
+        network["proxy_api_requests"] = True
+    return network
 
 
 def _legacy_options(value, previous):

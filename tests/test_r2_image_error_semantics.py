@@ -228,6 +228,27 @@ class FakeHttpCase(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 class EndpointClassificationTests(FakeHttpCase):
+    async def test_gateway_submission_can_share_the_download_proxy(self):
+        image_url = "https://cdn.example.test/image.png"
+        payload = json.dumps({"data": [{"url": image_url}]}).encode("utf-8")
+        self.http.reply(generate_url(), FakeResponse(payload))
+        self.http.reply(image_url, FakeResponse(PNG_BYTES))
+        proxy = "http://localhost:7890"
+
+        for submit_via_proxy in (False, True):
+            self.http.calls.clear()
+            network = {"download_proxy": proxy}
+            if submit_via_proxy:
+                network["proxy_api_requests"] = True
+            backend = output_routing.OnlineImageBackend(endpoint(), network)
+            result = await backend.execute(invocation(), (), lambda: None)
+
+            self.assertEqual(result.images, (PNG_BYTES,))
+            submit, download = self.http.calls
+            self.assertEqual(submit["kwargs"].get("proxy"), proxy if submit_via_proxy else None)
+            self.assertEqual(download["kwargs"].get("proxy"), proxy)
+            self.assertNotIn("headers", download["kwargs"])
+
     async def test_successful_http_unparsable_body_keeps_only_redacted_shape_diagnostics(self):
         config = endpoint()
         response_body = b"data: [private prompt and base64 must not be recorded]"

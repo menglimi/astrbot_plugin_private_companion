@@ -769,6 +769,11 @@ class OnlineImageBackend:
                     return {"proxy": proxy}
         return {}
 
+    def _api_request_options(self, url):
+        if self.network.get("proxy_api_requests") is True:
+            return self._request_options(url)
+        return {}
+
     @property
     def operations(self):
         config = self.config
@@ -989,7 +994,8 @@ class OnlineImageBackend:
                                  parameters=parameters, reference_roles=[ref.role for ref in references],
                                  boundary="http_request_body")
                 request_started = True
-                async with session.post(url, headers=submit_headers, allow_redirects=False, **kwargs) as response:
+                async with session.post(url, headers=submit_headers, allow_redirects=False,
+                                        **self._api_request_options(url), **kwargs) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if minimax_h3 and isinstance(failure, Rejected):
@@ -1308,13 +1314,14 @@ class OnlineImageBackend:
         bytes.  Uploading them first keeps the edit request JSON-only.
         """
         uploaded = []
+        url = self._xai_files_url()
         try:
             for index, reference in enumerate(references, start=1):
                 form = aiohttp.FormData()
                 form.add_field("file", reference.data, filename=f"reference-{index}.png",
                                content_type="image/png")
-                async with session.post(self._xai_files_url(), headers=headers, data=form,
-                                        allow_redirects=False) as response:
+                async with session.post(url, headers=headers, data=form, allow_redirects=False,
+                                        **self._api_request_options(url)) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if isinstance(failure, Rejected):
@@ -1344,8 +1351,9 @@ class OnlineImageBackend:
         """Best-effort deletion of uploaded references; never masks the result."""
         for file_id in file_ids:
             try:
-                async with session.delete(self._xai_files_url(file_id), headers=headers,
-                                          allow_redirects=False) as response:
+                url = self._xai_files_url(file_id)
+                async with session.delete(url, headers=headers, allow_redirects=False,
+                                          **self._api_request_options(url)) as response:
                     reader = getattr(response, "read", None)
                     if callable(reader):
                         await reader()
