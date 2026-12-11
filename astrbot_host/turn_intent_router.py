@@ -378,11 +378,13 @@ async def prepare_turn_intent_bundle(
     Returns ``None`` cleanly whenever Laya is disabled, opted out, in
     ``rules_only`` mode, rule-skipped, or unavailable/timed out.
     """
-    def _mark_outcome(outcome: str, reason: str = "") -> None:
+    def _mark_outcome(outcome: str, reason: str = "", *, elapsed_ms: int | None = None) -> None:
         if isinstance(prepared, dict):
             prepared["_laya_bundle_outcome"] = outcome
             if reason:
                 prepared["_laya_bundle_reason"] = reason
+            if elapsed_ms is not None:
+                prepared["_laya_bundle_elapsed_ms"] = max(0, int(elapsed_ms))
 
     if isinstance(prepared, Mapping):
         existing = coerce_turn_intent_bundle(prepared.get("laya_turn_bundle"))
@@ -612,7 +614,7 @@ async def prepare_turn_intent_bundle(
             )
             if not isinstance(response, Mapping) or response.get("status") != "ok":
                 reason = str(response.get("reason") or "laya_bundle_failed") if isinstance(response, Mapping) else "laya_response_invalid"
-                _mark_outcome("bundle_failed", reason)
+                _mark_outcome("bundle_failed", reason, elapsed_ms=round((perf_counter() - started) * 1000))
                 return None
             answers = response.get("answers")
             mode = str(response.get("mode") or (store_values or {}).get("mode") or "unknown")
@@ -628,34 +630,40 @@ async def prepare_turn_intent_bundle(
                 else coro
             )
             if not isinstance(raw, Mapping):
-                _mark_outcome("bundle_failed", "laya_response_invalid")
+                _mark_outcome("bundle_failed", "laya_response_invalid", elapsed_ms=round((perf_counter() - started) * 1000))
                 return None
             answers = raw.get("answers") if isinstance(raw.get("answers"), Mapping) else raw
             mode = str(getattr(client, "mode", "custom") or "custom")
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
+        failed_elapsed_ms = round((perf_counter() - started) * 1000)
         logger.warning(
             "[CompanionV2] Laya 单次意图路由降级回退本地规则 error_type=TimeoutError code=laya_inference_timeout",
         )
-        _mark_outcome("bundle_failed", "laya_inference_timeout")
+        _mark_outcome("bundle_failed", "laya_inference_timeout", elapsed_ms=failed_elapsed_ms)
         return None
     except Exception as error:
+        failed_elapsed_ms = round((perf_counter() - started) * 1000)
         logger.warning(
             "[CompanionV2] Laya 单次意图路由降级回退本地规则 error_type=%s code=%s",
             type(error).__name__,
             getattr(error, "code", "-"),
         )
-        _mark_outcome("bundle_failed", str(getattr(error, "code", None) or type(error).__name__))
+        _mark_outcome(
+            "bundle_failed",
+            str(getattr(error, "code", None) or type(error).__name__),
+            elapsed_ms=failed_elapsed_ms,
+        )
         return None
 
     elapsed_ms = round((perf_counter() - started) * 1000)
     bundle = parse_turn_intent_bundle(answers, asked_questions=questions, scope_kind=scope_kind)
     if not bundle.is_laya_bundle:
-        _mark_outcome("bundle_failed", "laya_response_invalid")
+        _mark_outcome("bundle_failed", "laya_response_invalid", elapsed_ms=elapsed_ms)
         return None
 
-    _mark_outcome("ok")
+    _mark_outcome("ok", elapsed_ms=elapsed_ms)
     _attach_bundle(prepared, event, bundle)
     resolved_turn_id = str(
         (prepared.get("turn_id") if isinstance(prepared, Mapping) else None)

@@ -1327,7 +1327,7 @@ class ExpressionStyleService:
             raise TaskError("model_task_unregistered", "style learning needs its background profile")
         if prepared is None:
             await self.guard(context, instruction)
-            job = self.prepare(context, instruction, self.tasks.now())
+            job = await asyncio.to_thread(self.prepare, context, instruction, self.tasks.now())
         else:
             job = prepared
         if job is None:
@@ -1634,7 +1634,7 @@ class ExpressionStyleService:
         context = job["context"]
         try:
             await self.guard(context, job["instruction"])
-            run.validate()
+            await asyncio.to_thread(run.validate)
             mode = job["policy"].learning_mode
             rules = job["existing_rules"]
             # 本轮实际执行的路由上限（#456 的降载重试会把更小的 ask 预先放进 job）。
@@ -1729,155 +1729,159 @@ class ExpressionStyleService:
             # every write keep exactly the order and conditions they had.
             counters = {"invalid": len(output.rejected_signals), "signature": 0, "form": 0,
                         "capacity": 0, "support": 0, "confidence": 0}
-            with self.runtime.transaction() as connection:
-                run.validate()
-                run.begin_effect()
-                owner_key = digest(self.samples.role_owner(context))
-                policy = self._policy(context, self.tasks.now())
-                confidence_floor = policy.minimum_confidence
-                # The budget and the deduplication priors belong to the family the
-                # rules are read and counted under, not to this one window: a rotated
-                # conversation would otherwise repeat a rule its owner already holds
-                # and spend the remaining family budget on it.
-                family_keys = tuple(job.get("family_keys") or self._family_keys(context))
-                placeholders = ",".join("?" for _ in family_keys)
-                active_count = active_rule_count(self.runtime, context, owner_key, family_keys,
-                                                 samples=self.samples, at=self.tasks.now(),
-                                                 connection=connection)
-                remaining = max(0, policy.active_signal_limit - active_count)
-                now_commit = self.tasks.now()
-                current_scope_key = digest(context.scope)
-                raw_existing_rows = connection.execute(f"""SELECT s.signal_id, s.dimension,
-                        s.observation, s.proposal, s.applicability_json, s.evidence_json, s.state,
-                        s.scope_key, r.sample_json
-                    FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
-                    WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
-                    ORDER BY CASE s.state WHEN 'adopted' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-                             s.created_at DESC, s.signal_id DESC""",
-                    (owner_key, *family_keys)).fetchall()
-                existing_forms_by_id = rule_details.read_many(
-                    self.runtime, [row["signal_id"] for row in raw_existing_rows])
-                existing_rows = []
-                for row in raw_existing_rows:
-                    if row["state"] in ("pending", "adopted"):
-                        if row_usable(context, row, samples=self.samples, at=now_commit,
-                                      family_keys=family_keys):
+            def _commit_sync():
+                with self.runtime.transaction() as connection:
+                    run.validate()
+                    run.begin_effect()
+                    owner_key = digest(self.samples.role_owner(context))
+                    policy = self._policy(context, self.tasks.now())
+                    confidence_floor = policy.minimum_confidence
+                    # The budget and the deduplication priors belong to the family the
+                    # rules are read and counted under, not to this one window: a rotated
+                    # conversation would otherwise repeat a rule its owner already holds
+                    # and spend the remaining family budget on it.
+                    family_keys = tuple(job.get("family_keys") or self._family_keys(context))
+                    placeholders = ",".join("?" for _ in family_keys)
+                    active_count = active_rule_count(self.runtime, context, owner_key, family_keys,
+                                                     samples=self.samples, at=self.tasks.now(),
+                                                     connection=connection)
+                    remaining = max(0, policy.active_signal_limit - active_count)
+                    now_commit = self.tasks.now()
+                    current_scope_key = digest(context.scope)
+                    raw_existing_rows = connection.execute(f"""SELECT s.signal_id, s.dimension,
+                            s.observation, s.proposal, s.applicability_json, s.evidence_json, s.state,
+                            s.scope_key, r.sample_json
+                        FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
+                        WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
+                        ORDER BY CASE s.state WHEN 'adopted' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                                 s.created_at DESC, s.signal_id DESC""",
+                        (owner_key, *family_keys)).fetchall()
+                    existing_forms_by_id = rule_details.read_many(
+                        self.runtime, [row["signal_id"] for row in raw_existing_rows])
+                    existing_rows = []
+                    for row in raw_existing_rows:
+                        if row["state"] in ("pending", "adopted"):
+                            if row_usable(context, row, samples=self.samples, at=now_commit,
+                                          family_keys=family_keys):
+                                existing_rows.append(row)
+                        else:
+                            # Keep rejected/retired rules as suppression priors even if their
+                            # original conversation text expired so rejected rules do not resurrect.
                             existing_rows.append(row)
-                    else:
-                        # Keep rejected/retired rules as suppression priors even if their
-                        # original conversation text expired so rejected rules do not resurrect.
-                        existing_rows.append(row)
-                signatures = set()
-                forms = {}
-                dedupe_entries = []
-                for row in existing_rows:
-                    detail = existing_forms_by_id.get(row["signal_id"])
-                    stored_form = detail["form"] if isinstance(detail, Mapping) else None
-                    try:
-                        applicability = learning.normalize_applicability(json.loads(row["applicability_json"]))
-                        signatures.add(learning.candidate_signature(
-                            row["dimension"], row["observation"], row["proposal"], applicability, stored_form))
-                    except (TypeError, ValueError):
-                        pass
-                    try:
-                        stored_handles = json.loads(row["evidence_json"])
-                        if type(stored_handles) is not list:
+                    signatures = set()
+                    forms = {}
+                    dedupe_entries = []
+                    for row in existing_rows:
+                        detail = existing_forms_by_id.get(row["signal_id"])
+                        stored_form = detail["form"] if isinstance(detail, Mapping) else None
+                        try:
+                            applicability = learning.normalize_applicability(json.loads(row["applicability_json"]))
+                            signatures.add(learning.candidate_signature(
+                                row["dimension"], row["observation"], row["proposal"], applicability, stored_form))
+                        except (TypeError, ValueError):
+                            pass
+                        try:
+                            stored_handles = json.loads(row["evidence_json"])
+                            if type(stored_handles) is not list:
+                                stored_handles = []
+                        except (TypeError, ValueError):
                             stored_handles = []
-                    except (TypeError, ValueError):
-                        stored_handles = []
-                    identity = learning.form_identity(stored_form)
-                    if identity is not None and (identity not in forms or row["state"] in ("pending", "adopted")):
-                        forms[identity] = row
-                    if stored_form is not None:
-                        dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
-                accepted_signals = []
-                for item in output.signals:
-                    if item.confidence < confidence_floor:
-                        # A one-off form the model itself barely believes is not a
-                        # habit worth reviewing; keep the pool to reusable rules.
-                        counters["confidence"] += 1
-                        continue
-                    signature = learning.candidate_signature(item.dimension, item.observation, item.proposal,
-                                                             item.applicability, item.expression)
-                    identity = learning.form_identity(item.expression)
-                    matched_duplicate = False
-                    matched_prior = None
-                    if identity is not None and identity in forms:
-                        matched_duplicate = True
-                        matched_prior = forms[identity]
-                    elif item.expression is not None:
-                        for prior_row, prior_form, prior_handles, prior_scope in dedupe_entries:
-                            if learning.forms_match_duplicate(
-                                item.expression,
-                                prior_form,
-                                left_handles=item.evidence_handles,
-                                right_handles=prior_handles,
-                                same_scope=(prior_scope == current_scope_key),
-                            ):
-                                matched_duplicate = True
-                                matched_prior = prior_row
-                                break
-                    if matched_duplicate:
-                        if (matched_prior is not None
-                                and matched_prior["state"] in ("pending", "adopted")
-                                and job["sample_document"].get("source_kind") == INPUT_SAMPLE_SOURCE
-                                and json.loads(matched_prior["sample_json"]).get("source_kind") == INPUT_SAMPLE_SOURCE):
-                            rule_support.record(self.runtime, matched_prior["signal_id"],
-                                window={**job["sample_document"], "context_key": job["sample_context_key"]},
-                                handles=item.evidence_handles,
-                                original_handles=json.loads(matched_prior["evidence_json"]),
-                                connection=connection)
-                            counters["support"] += 1
-                        counters["form"] += 1
-                        continue
-                    if signature in signatures:
-                        counters["signature"] += 1
-                        continue
-                    signatures.add(signature)
-                    if identity is not None:
-                        forms[identity] = None
-                    if item.expression is not None:
-                        dedupe_entries.append((None, item.expression, tuple(item.evidence_handles), current_scope_key))
-                    if len(accepted_signals) < remaining:
-                        accepted_signals.append(item)
-                    else:
-                        counters["capacity"] += 1
-                counters["inserted"] = len(accepted_signals)
-                run_id = "expression-run:" + digest([context.key, job["request_key"]])
-                now = self.tasks.now()
-                at = stamp(now)
-                snapshot = sample_snapshot(job["samples"], {
-                    handle for item in accepted_signals for handle in item.evidence_handles})
-                run_document = {**job["sample_document"],
-                                "context_key": job["sample_context_key"]}
-                if snapshot:
-                    run_document["texts"] = snapshot
-                connection.execute("""INSERT INTO expression_style_runs VALUES
-                    (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
-                    (run_id, owner_key, digest(context.scope), encode(run_document),
-                     job["material_hash"], output.summary, at))
-                for ordinal, item in enumerate(accepted_signals):
-                    connection.execute("""INSERT INTO expression_style_signals
-                        (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
-                         applicability_json, confidence, evidence_json, state, created_at, decided_at,
-                         decided_by, decision_key, ordinal)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
-                        (run_id + ":signal:" + str(ordinal), run_id, owner_key, digest(context.scope),
-                         item.dimension, item.observation, item.proposal, encode(item.applicability),
-                         item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
-                    if item.expression is not None:
-                        rule_details.write(self.runtime, run_id + ":signal:" + str(ordinal), item.expression,
-                            at=self.tasks.now(), actor="learning_model", operation_key=run_id)
-                # The batch slot and the new-message checkpoint are part of the
-                # same commit as the candidates. A run that raised above never
-                # reaches this block, so neither one can be consumed by it.
-                if context.scope.kind is ScopeKind.GROUP:
-                    self._commit_group_batch(connection, context, now, job["latest_sequence"])
-                self._advance_cursor(self._cursor_key(context), now, connection=connection)
-                require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
-                self.committed.add(run.task.task_id)
-                run.record_operation(run.task.task_id)
+                        identity = learning.form_identity(stored_form)
+                        if identity is not None and (identity not in forms or row["state"] in ("pending", "adopted")):
+                            forms[identity] = row
+                        if stored_form is not None:
+                            dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
+                    accepted = []
+                    for item in output.signals:
+                        if item.confidence < confidence_floor:
+                            # A one-off form the model itself barely believes is not a
+                            # habit worth reviewing; keep the pool to reusable rules.
+                            counters["confidence"] += 1
+                            continue
+                        signature = learning.candidate_signature(item.dimension, item.observation, item.proposal,
+                                                                 item.applicability, item.expression)
+                        identity = learning.form_identity(item.expression)
+                        matched_duplicate = False
+                        matched_prior = None
+                        if identity is not None and identity in forms:
+                            matched_duplicate = True
+                            matched_prior = forms[identity]
+                        elif item.expression is not None:
+                            for prior_row, prior_form, prior_handles, prior_scope in dedupe_entries:
+                                if learning.forms_match_duplicate(
+                                    item.expression,
+                                    prior_form,
+                                    left_handles=item.evidence_handles,
+                                    right_handles=prior_handles,
+                                    same_scope=(prior_scope == current_scope_key),
+                                ):
+                                    matched_duplicate = True
+                                    matched_prior = prior_row
+                                    break
+                        if matched_duplicate:
+                            if (matched_prior is not None
+                                    and matched_prior["state"] in ("pending", "adopted")
+                                    and job["sample_document"].get("source_kind") == INPUT_SAMPLE_SOURCE
+                                    and json.loads(matched_prior["sample_json"]).get("source_kind") == INPUT_SAMPLE_SOURCE):
+                                rule_support.record(self.runtime, matched_prior["signal_id"],
+                                    window={**job["sample_document"], "context_key": job["sample_context_key"]},
+                                    handles=item.evidence_handles,
+                                    original_handles=json.loads(matched_prior["evidence_json"]),
+                                    connection=connection)
+                                counters["support"] += 1
+                            counters["form"] += 1
+                            continue
+                        if signature in signatures:
+                            counters["signature"] += 1
+                            continue
+                        signatures.add(signature)
+                        if identity is not None:
+                            forms[identity] = None
+                        if item.expression is not None:
+                            dedupe_entries.append((None, item.expression, tuple(item.evidence_handles), current_scope_key))
+                        if len(accepted) < remaining:
+                            accepted.append(item)
+                        else:
+                            counters["capacity"] += 1
+                    counters["inserted"] = len(accepted)
+                    committed_run_id = "expression-run:" + digest([context.key, job["request_key"]])
+                    now = self.tasks.now()
+                    at = stamp(now)
+                    snapshot = sample_snapshot(job["samples"], {
+                        handle for item in accepted for handle in item.evidence_handles})
+                    run_document = {**job["sample_document"],
+                                    "context_key": job["sample_context_key"]}
+                    if snapshot:
+                        run_document["texts"] = snapshot
+                    connection.execute("""INSERT INTO expression_style_runs VALUES
+                        (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
+                        (committed_run_id, owner_key, digest(context.scope), encode(run_document),
+                         job["material_hash"], output.summary, at))
+                    for ordinal, item in enumerate(accepted):
+                        connection.execute("""INSERT INTO expression_style_signals
+                            (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
+                             applicability_json, confidence, evidence_json, state, created_at, decided_at,
+                             decided_by, decision_key, ordinal)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
+                            (committed_run_id + ":signal:" + str(ordinal), committed_run_id, owner_key, digest(context.scope),
+                             item.dimension, item.observation, item.proposal, encode(item.applicability),
+                             item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
+                        if item.expression is not None:
+                            rule_details.write(self.runtime, committed_run_id + ":signal:" + str(ordinal), item.expression,
+                                at=self.tasks.now(), actor="learning_model", operation_key=committed_run_id)
+                    # The batch slot and the new-message checkpoint are part of the
+                    # same commit as the candidates. A run that raised above never
+                    # reaches this block, so neither one can be consumed by it.
+                    if context.scope.kind is ScopeKind.GROUP:
+                        self._commit_group_batch(connection, context, now, job["latest_sequence"])
+                    self._advance_cursor(self._cursor_key(context), now, connection=connection)
+                    require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
+                        next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+                    self.committed.add(run.task.task_id)
+                    run.record_operation(run.task.task_id)
+                    return committed_run_id, accepted
+
+            run_id, accepted_signals = await asyncio.to_thread(_commit_sync)
             leave_stage(job, "commit")
             self._note_parsed(run.task.task_id, job, len(output.signals), counters)
             self._note_committed(run.task.task_id, job, run_id, usage_known=completion.usage_known,

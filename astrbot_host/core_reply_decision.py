@@ -678,6 +678,13 @@ async def prepare_core_reply_decision(event, prepared, *, application, now=None)
                     "status": "failed",
                     "reason": str(prepared.get("_laya_bundle_reason") or "laya_bundle_failed"),
                 }
+                bundle_elapsed = prepared.get("_laya_bundle_elapsed_ms")
+                if (
+                    isinstance(bundle_elapsed, (int, float))
+                    and not isinstance(bundle_elapsed, bool)
+                    and bundle_elapsed >= 0
+                ):
+                    result["elapsed_ms"] = round(bundle_elapsed)
             elif not isinstance(prior, dict):
                 if callable(resolver):
                     service = await asyncio.to_thread(resolver, prepared.get("context"))

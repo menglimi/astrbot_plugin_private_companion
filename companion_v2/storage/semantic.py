@@ -10,7 +10,9 @@ import re
 import sqlite3
 import struct
 import tempfile
+import threading
 import time
+import weakref
 
 try:
     import numpy as _NP
@@ -206,10 +208,18 @@ SETTING_OPTIONS = {
 class SemanticStore:
     BUSY_TIMEOUT_MS = 5000
 
-    def __init__(self, root, *, profile=None):
+    def __init__(self, root, *, profile=None, persistent_reader: bool = False):
         self.root = Path(root)
         self.path = self.root / "semantic-catalog.sqlite3"
         self._explicit_profile = profile
+        self._persistent_reader = bool(persistent_reader)
+        self._read_lock = threading.RLock()
+        self._read_conn: sqlite3.Connection | None = None
+        self._read_finalizer = None
+        self._write_epoch = 0
+        self._settings_cache_key = None
+        self._settings_cache_value = None
+        self._closed = False
         is_new = not self.path.exists()
         with self.db(enable_wal=True, set_incremental_vacuum=is_new) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -391,8 +401,111 @@ class SemanticStore:
             record["content"] = self._load_reaction_bytes(record["content"])
         return record
 
+    @staticmethod
+    def _close_connection_quietly(conn) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _close_read_conn_unlocked(self) -> None:
+        finalizer = self._read_finalizer
+        self._read_finalizer = None
+        if finalizer is not None:
+            try:
+                finalizer.detach()
+            except Exception:
+                pass
+        conn = self._read_conn
+        self._read_conn = None
+        self._close_connection_quietly(conn)
+
+    def _get_read_conn_unlocked(self) -> sqlite3.Connection:
+        conn = self._read_conn
+        if conn is not None:
+            return conn
+        conn = sqlite3.connect(
+            self.path,
+            timeout=self.BUSY_TIMEOUT_MS / 1000.0,
+            check_same_thread=False,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            apply_sidecar_pragmas(
+                conn,
+                profile=self._profile,
+                enable_wal=False,
+                read_only=True,
+                busy_timeout_ms=self.BUSY_TIMEOUT_MS,
+                foreign_keys=False,
+            )
+        except BaseException:
+            self._close_connection_quietly(conn)
+            raise
+        self._read_conn = conn
+        self._read_finalizer = weakref.finalize(self, self._close_connection_quietly, conn)
+        return conn
+
+    def _file_stat_signature(self) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+        def _one(target: Path) -> tuple[int, int] | None:
+            try:
+                st = os.stat(target)
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        return (_one(self.path), _one(Path(f"{self.path}-wal")))
+
+    def _invalidate_settings_cache(self) -> None:
+        with self._read_lock:
+            self._write_epoch += 1
+            self._settings_cache_key = None
+            self._settings_cache_value = None
+
+    @staticmethod
+    def _clone_configuration_snapshot(snapshot: dict) -> dict:
+        return {
+            "revision": snapshot["revision"],
+            "values": dict(snapshot["values"]),
+            "explicit": snapshot["explicit"],
+        }
+
+    def close(self) -> None:
+        """Close any persistent read-only SQLite connection and clear cached settings."""
+        with self._read_lock:
+            self._closed = True
+            self._settings_cache_key = None
+            self._settings_cache_value = None
+            self._close_read_conn_unlocked()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
     @contextmanager
     def db(self, *, enable_wal=False, read_only=False, set_incremental_vacuum=False):
+        if read_only and self._persistent_reader and not self._closed:
+            with self._read_lock:
+                conn = self._get_read_conn_unlocked()
+                try:
+                    yield conn
+                except sqlite3.Error:
+                    self._close_read_conn_unlocked()
+                    raise
+                finally:
+                    if self._read_conn is conn:
+                        try:
+                            if conn.in_transaction:
+                                conn.rollback()
+                        except sqlite3.Error:
+                            self._close_read_conn_unlocked()
+            return
+
         db = sqlite3.connect(self.path, timeout=self.BUSY_TIMEOUT_MS / 1000.0)
         db.row_factory = sqlite3.Row
         try:
@@ -413,6 +526,8 @@ class SemanticStore:
                 yield db
         finally:
             db.close()
+            if not read_only:
+                self._invalidate_settings_cache()
 
     def settings(self):
         snapshot = self.configuration_snapshot()
@@ -420,11 +535,48 @@ class SemanticStore:
 
     def configuration_snapshot(self):
         """Return semantic settings and which values were explicitly configured."""
+        if self._persistent_reader and not self._closed:
+            with self._read_lock:
+                conn = self._get_read_conn_unlocked()
+                try:
+                    data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                    cache_key = ("dv", data_version, self._write_epoch)
+                    if self._settings_cache_key == cache_key and self._settings_cache_value is not None:
+                        return self._clone_configuration_snapshot(self._settings_cache_value)
+                    row = conn.execute("SELECT revision, payload, explicit FROM settings WHERE id=1").fetchone()
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error:
+                    self._close_read_conn_unlocked()
+                    raise
+                configured = json.loads(row["payload"])
+                snapshot = {
+                    "revision": row["revision"],
+                    "values": {**DEFAULTS, **configured},
+                    "explicit": frozenset(json.loads(row["explicit"])),
+                }
+                self._settings_cache_key = cache_key
+                self._settings_cache_value = snapshot
+                return self._clone_configuration_snapshot(snapshot)
+
+        stat_sig = self._file_stat_signature()
+        with self._read_lock:
+            cache_key = ("stat", stat_sig, self._write_epoch)
+            if self._settings_cache_key == cache_key and self._settings_cache_value is not None:
+                return self._clone_configuration_snapshot(self._settings_cache_value)
         with self.db(read_only=True) as db:
             row = db.execute("SELECT revision, payload, explicit FROM settings WHERE id=1").fetchone()
         configured = json.loads(row["payload"])
-        return {"revision": row["revision"], "values": {**DEFAULTS, **configured},
-                "explicit": frozenset(json.loads(row["explicit"]))}
+        snapshot = {
+            "revision": row["revision"],
+            "values": {**DEFAULTS, **configured},
+            "explicit": frozenset(json.loads(row["explicit"])),
+        }
+        post_sig = self._file_stat_signature()
+        with self._read_lock:
+            self._settings_cache_key = ("stat", post_sig, self._write_epoch)
+            self._settings_cache_value = snapshot
+        return self._clone_configuration_snapshot(snapshot)
 
     @staticmethod
     def validate_changes(changes):
