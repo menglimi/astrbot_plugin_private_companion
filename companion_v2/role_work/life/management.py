@@ -139,6 +139,12 @@ class RoleLifeManagement:
             except TaskError as error:
                 data["unavailable_reason"] = error.code
                 data["unavailable_details"] = error.details
+                if error.code == "journal_dependency_changed":
+                    pending = journal.preview_dependency_realign(
+                        key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=now,
+                    )
+                    if pending:
+                        data["unavailable_details"] = {**error.details, "realign_token": pending}
         return data
 
     def _journal_dependency_index(self):
@@ -458,7 +464,7 @@ class RoleLifeManagement:
             if type(revision) is not int or revision < 0:
                 raise ValueError("original revision required")
             journal_target = None
-            if action in ("edit", "delete", "restore", "derive"):
+            if action in ("edit", "delete", "restore", "derive", "realign_journal_dependencies"):
                 journal_target = JournalContext(JournalKey(self.owner, JournalKind(data["kind"]), data["local_date"]),
                     self.context.scope, data.get("timezone", "Asia/Shanghai"))
                 identifier = digest(journal_target.key)
@@ -559,6 +565,13 @@ class RoleLifeManagement:
                                 self.app.life_runtime.cancel_activity(related.activity_id)
                     self.app.role_life.delete_activity(identifier, owner=self.owner)
                     result = {"removed": identifier}
+                elif action == "realign_journal_dependencies":
+                    receipt = self.app.role_journal.realign_journal_dependencies(
+                        journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,
+                        expected_revision=revision, dependency_token=data["dependency_token"],
+                        operation_id=op_id + ":realign", observed_at=self.app.now(),
+                    )
+                    result = {"revision": receipt.head.revision, "action": receipt.action}
                 elif action in ("edit", "delete", "restore"):
                     old = self._journal(journal_target.key, operator, access)
                     if old is None or old["revision"] != revision:

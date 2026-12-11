@@ -4,6 +4,7 @@ Only current, unrevoked inputs are available to consumers. Subjective writing is
 never published as a factual SourceRecord or written to a relationship account.
 """
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from threading import get_ident
@@ -81,7 +82,8 @@ class RoleJournalService:
         # Metadata does not imply that the content's source dependencies are still current.
         return tuple(codec.head_from_row(row) for row in rows)
 
-    def _validated(self, key, at, *, expected_revision=None, forbidden=None, scope=None, recipient=None):
+    def _validated(self, key, at, *, expected_revision=None, forbidden=None, scope=None, recipient=None,
+                   realign_direct=False):
         def dependency_changed(dependency_key, expected, current):
             details = {}
             if scope is not None:
@@ -97,7 +99,7 @@ class RoleJournalService:
                 details=details,
             )
 
-        batch = self._read_only_batch(at) if forbidden is None else None
+        batch = self._read_only_batch(at) if forbidden is None and not realign_direct else None
         validated_cache = (
             batch.extras.setdefault("role_journal.validated", {})
             if (batch is not None and scope is None and recipient is None)
@@ -131,7 +133,7 @@ class RoleJournalService:
         result = None
         while pending:
             current, expected = pending.pop()
-            if current == forbidden:
+            if current == forbidden or (realign_direct and current == key and result is not None):
                 raise TaskError("journal_dependency_cycle", "journal writing cannot depend on itself indirectly")
             if current in checked:
                 if expected is not None and checked[current] != expected:
@@ -193,6 +195,11 @@ class RoleJournalService:
                     raise TaskError("journal_not_active", "journal is not available at this time")
             if expected is not None and row["revision"] != expected:
                 raise dependency_changed(current, expected, row["revision"])
+            if realign_direct and current == key:
+                journals = self._current_journal_inputs(entry)
+                if journals == entry.draft.journals:
+                    raise TaskError("journal_dependencies_already_aligned", "journal already uses current inputs")
+                entry = replace(entry, draft=replace(entry.draft, journals=journals))
             if result is None:
                 result = entry
             checked[current] = entry.reference.revision
@@ -253,6 +260,52 @@ class RoleJournalService:
                     {ancestor: checked[ancestor] for ancestor in reachable},
                 )
         return result
+
+    def _current_journal_inputs(self, entry):
+        replacements = []
+        for original in entry.draft.journals:
+            current = self.head(original.key)
+            if current.state is not JournalState.ACTIVE:
+                raise TaskError("journal_unavailable", "referenced journal is absent or deleted")
+            if (current.revision != original.revision
+                    and not self._journal_input_history_preserved(original, current, entry.draft.context.scope)):
+                raise TaskError("journal_realign_provenance_changed", "referenced journal's original sources could have changed")
+            replacements.append(JournalRef(original.key, current.revision))
+        return tuple(replacements)
+
+    def _journal_input_history_preserved(self, original, current, scope):
+        rows = self.runtime.read_all(
+            """SELECT operation_id, json_extract(result_json, '$.action') AS action,
+                      json_extract(result_json, '$.head.revision') AS revision
+                 FROM role_journal_operations
+                WHERE owner_key = ? AND json_extract(result_json, '$.head.key.kind') = ?
+                  AND json_extract(result_json, '$.head.key.local_date') = ?
+                  AND json_extract(result_json, '$.action') IN ('save', 'delete', 'restore', 'realign_dependencies')
+                  AND revision > ? AND revision <= ?
+                ORDER BY revision""",
+            (self._owner(original.key.owner), original.key.kind.value, original.key.local_date,
+             original.revision, current.revision),
+        )
+        if len(rows) != current.revision - original.revision:
+            return False
+        for next_revision, row in enumerate(rows, start=original.revision + 1):
+            if row["revision"] != next_revision:
+                return False
+            if row["action"] == "realign_dependencies":
+                continue
+            # The life management edit uses the original draft and only changes
+            # its wording. Other saves can replace the source dependencies.
+            command, separator, suffix = row["operation_id"].rpartition(":")
+            if row["action"] != "save" or not command or not separator or suffix != "journal":
+                return False
+            operation = self.operations.get(command)
+            if not operation.is_success:
+                return False
+            receipt = operation.unwrap()
+            if (receipt.operation.owner != "role.life.management" or receipt.operation.scope != scope
+                    or receipt.state is not OperationState.COMPLETED):
+                return False
+        return True
 
     def recent_days(self, owner, *, through_date, limit=8):
         """Latest metadata for bounded writing context; content still needs get()."""
@@ -333,6 +386,57 @@ class RoleJournalService:
     def delete(self, context, *, expected_revision, operation_id, observed_at=None):
         """Also records a tombstone for a day whose background writer has not committed yet."""
         return self._write(context, None, "delete", expected_revision, operation_id, observed_at)
+
+    def preview_dependency_realign(self, key, *, scope, recipient, observed_at=None):
+        """Return the digest of the exact direct input revisions offered for confirmation."""
+        if scope is None or recipient is None:
+            return None
+        at = self._time(observed_at)
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            try:
+                candidate = self._validated(key, at, scope=scope, recipient=recipient, realign_direct=True)
+            except (TaskError, ValueError):
+                return None
+        return digest([candidate.reference, candidate.draft.journals])
+
+    def realign_journal_dependencies(self, key, *, scope, recipient, expected_revision, dependency_token,
+                                     operation_id, observed_at=None):
+        """Advance a journal after explicitly confirming eligible direct input revisions."""
+        if scope is None or recipient is None or not isinstance(dependency_token, str) or len(dependency_token) != 64:
+            raise ValueError("a scoped dependency confirmation is required")
+        revision(expected_revision)
+        at = self._time(observed_at)
+        entry_key = digest(key)
+        with self.runtime.transaction() as connection, validation_batch(self.runtime, at):
+            row = self._row(key)
+            if row is None:
+                raise TaskError("journal_unavailable", "journal is absent")
+            context = codec.context(json.loads(row["context_json"]))
+            if context.scope != scope:
+                raise TaskError("journal_context_mismatch", "journal belongs to another conversation")
+            replay = self._reserve(
+                context, operation_id, [context, "realign_dependencies", expected_revision, dependency_token, recipient], at,
+            )
+            if replay is not None:
+                return replay
+            if row["revision"] != expected_revision:
+                raise TaskError("journal_revision_conflict", "journal changed after confirmation")
+            candidate = self._validated(
+                key, at, expected_revision=expected_revision, scope=scope, recipient=recipient, realign_direct=True,
+            )
+            if digest([candidate.reference, candidate.draft.journals]) != dependency_token:
+                raise TaskError("journal_realign_stale", "referenced journal revisions changed after confirmation")
+            updated = JournalHead(key, expected_revision + 1, JournalState.ACTIVE, at)
+            content = encode(replace(candidate, reference=JournalRef(key, updated.revision), updated_at=at))
+            changed = connection.execute(
+                """UPDATE role_journals SET revision = ?, updated_at = ?, content_json = ?
+                   WHERE entry_key = ? AND revision = ? AND state = 'active'""",
+                (updated.revision, stamp(at), content, entry_key, expected_revision),
+            )
+            if changed.rowcount != 1:
+                raise TaskError("journal_revision_conflict", "journal changed before commit")
+            connection.execute("DELETE FROM role_journal_derivatives WHERE entry_key = ?", (entry_key,))
+            return self._finish(connection, JournalReceipt(operation_id, "realign_dependencies", updated), at)
 
     def _write(self, context, draft, action, expected_revision, operation_id, observed_at):
         revision(expected_revision, allow_zero=True)
