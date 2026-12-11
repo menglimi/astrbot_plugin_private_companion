@@ -148,7 +148,15 @@ class ImageRequestGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_explicit_image_request(bare))
             self.assertFalse(is_rule_image_request(bare, explicit_only=True))
 
-        self.assertTrue(is_explicit_image_request("帮我画一张星空插画"))
+        # Zero-wordlist: raw text without TurnIntentBundle/prototype fails open (False),
+        # while authoritative TurnIntentBundle accurately routes image_gen vs none.
+        self.assertFalse(is_explicit_image_request("帮我画一张星空插画"))
+        self.assertTrue(
+            is_explicit_image_request(
+                "帮我画一张星空插画",
+                turn_intent_bundle=_laya_bundle(media_request="image_gen"),
+            )
+        )
         self.assertFalse(
             is_explicit_image_request(
                 "别给我画大饼了",
@@ -258,11 +266,13 @@ class BackgroundGateLayaFirstTests(unittest.IsolatedAsyncioTestCase):
 class ConflictGateAndProactiveVisualWorthyTests(unittest.IsolatedAsyncioTestCase):
     async def test_laya_playful_posture_prevents_false_conflict_while_structural_and_crisis_guards_hold(self):
         playful = _laya_bundle(turn_posture="playful", turn_tone="playful")
+        serious = _laya_bundle(turn_posture="serious", turn_tone="upset")
         for line in ("别开玩笑哈哈", "剧里分手了笑死"):
             with self.subTest(line=line):
-                # Without Laya, regex conservatively flags serious_conflict.
-                self.assertIn("serious_conflict", detect_suppressor_signals(user_text=line))
-                # With Laya playful posture, voice & stickers are NOT blocked!
+                # Zero-wordlist: without Laya bundle, casual banter fails open (never false-conflicts).
+                self.assertEqual(detect_suppressor_signals(user_text=line), ())
+                # Authoritative serious posture suppresses; playful posture does NOT block voice or stickers.
+                self.assertIn("serious_conflict", detect_suppressor_signals(user_text=line, turn_intent_bundle=serious))
                 self.assertEqual(detect_suppressor_signals(user_text=line, turn_intent_bundle=playful), ())
                 self.assertTrue(
                     evaluate_voice_turn_gate(user_text=line, turn_intent_bundle=playful, engine="auto_jev").allow

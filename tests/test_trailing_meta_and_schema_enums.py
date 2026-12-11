@@ -1085,13 +1085,21 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
                 (owner, "b-1", "sticker-1", actor, self.clock.now().timestamp()),
             )
 
-        # Explicit request check still works at intake without triggering regex feedback!
+        # Explicit request via TurnIntentBundle works at intake without regex heuristics!
+        from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
+
         self.clock.advance(timedelta(seconds=5))
         req_input = NS(event_id="ev-req", text="给我发表情包", at=self.clock.now())
-        prepare_reaction_turn(service, ctx, req_input, "turn-req")
+        prepare_reaction_turn(
+            service,
+            ctx,
+            req_input,
+            "turn-req",
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "explicit_request"}),
+        )
         self.assertEqual(prefs.state(ctx, "turn-req"), (False, True))
 
-        # Intake on "别发表情包啦哈哈" (matches OPT_OUT regex!) must NOT strike or flip auto_disabled pre-LLM!
+        # Intake on playful banter "别发表情包啦哈哈" without authoritative bundle must NOT strike or flip auto_disabled!
         self.clock.advance(timedelta(seconds=5))
         ev_banter = self.event(identifier="pc58-react-banter", text="别发表情包啦哈哈")
         prep_banter = (await self.controller.prepare_core_reply(ev_banter)).unwrap()
@@ -1112,19 +1120,34 @@ class OnLlmResponseTrailingMetaIntegrationTests(MultiFixture, unittest.IsolatedA
         self.assertEqual(prefs.scores(ctx), {})
         self.assertEqual(prefs.state(ctx)[0], False)
 
-        # Post-LLM WITHOUT <pc_meta> falls back to regex and records negative affinity cleanly!
+        # Zero-wordlist: Post-LLM WITHOUT <pc_meta> strictly Fails Open (zero regex fallback!).
+        self.clock.advance(timedelta(seconds=5))
+        ev_no_meta = self.event(identifier="pc58-react-nometa", text="刚才那张表情包不合适")
+        prep_no_meta = (await self.controller.prepare_core_reply(ev_no_meta)).unwrap()
+        await self._drain_observer()
+        prepare_reaction_turn(service, ctx, prep_no_meta["native_input"], prep_no_meta["turn_id"])
+        ev_no_meta.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep_no_meta})
+        resp_no_meta = NS(
+            role="assistant", is_chunk=False, tools_call_name=(),
+            completion_text="抱歉，下次我会选更贴切的。",
+            result_chain=MessageChain([Plain("抱歉，下次我会选更贴切的。")]),
+        )
+        await self.plugin.observe_companion_model_session(ev_no_meta, resp_no_meta)
+        await self._drain_observer()
+        self.assertEqual(prefs.scores(ctx), {})
+
+        # Authoritative <pc_meta>.user_feedback records negative affinity cleanly!
         self.clock.advance(timedelta(seconds=5))
         ev_neg = self.event(identifier="pc58-react-neg", text="刚才那张表情包不合适")
         prep_neg = (await self.controller.prepare_core_reply(ev_neg)).unwrap()
         await self._drain_observer()
         prepare_reaction_turn(service, ctx, prep_neg["native_input"], prep_neg["turn_id"])
-        # Still untouched pre-LLM!
         self.assertEqual(prefs.scores(ctx), {})
         ev_neg.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep_neg})
         resp_neg = NS(
             role="assistant", is_chunk=False, tools_call_name=(),
-            completion_text="抱歉，下次我会选更贴切的。",
-            result_chain=MessageChain([Plain("抱歉，下次我会选更贴切的。")]),
+            completion_text='抱歉，下次我会选更贴切的。<pc_meta>{"user_feedback":{"target":"sticker","polarity":"neg"}}</pc_meta>',
+            result_chain=MessageChain([Plain('抱歉，下次我会选更贴切的。<pc_meta>{"user_feedback":{"target":"sticker","polarity":"neg"}}</pc_meta>')]),
         )
         await self.plugin.observe_companion_model_session(ev_neg, resp_neg)
         await self._drain_observer()

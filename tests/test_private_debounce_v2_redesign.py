@@ -243,6 +243,7 @@ class Layer0SemanticSwitchAndFastPathTests(unittest.TestCase):
                 runtime.close()
 
     def test_fast_path_never_short_circuits_short_bare_punct_or_deferral_cues(self):
+        # Structural guards (<=4 visible chars, bare punctuation, ellipsis) never fast-path.
         for tricky in (
             "？",
             "???",
@@ -252,14 +253,15 @@ class Layer0SemanticSwitchAndFastPathTests(unittest.TestCase):
             "……",
             "等一下！",
             "先别回。",
-            "我发个图！",
-            "等一下我发张图。",
-            "截个图给你看！",
             "你看下！",
             "马上发！",
         ):
             with self.subTest(text=tricky):
                 self.assertIsNone(fast_path_complete_reason(tricky, 5.0))
+        # Semantic debounce_hold prevents fast-path even on longer punctuated sentences.
+        for hold_text in ("我发个图！", "等一下我发张图。", "截个图给你看！"):
+            with self.subTest(hold_text=hold_text):
+                self.assertIsNone(fast_path_complete_reason(hold_text, 5.0, debounce_hold=True))
         self.assertEqual(fast_path_complete_reason("明天几点一起吃晚饭？", 5.0), "terminal_punctuation")
         self.assertEqual(fast_path_complete_reason("我刚到家已经洗完澡准备休息啦。", 5.0), "terminal_punctuation")
 
@@ -282,12 +284,13 @@ class Layer1AdaptiveEndpointingAndParallelJevTests(unittest.IsolatedAsyncioTestC
             self.assertGreaterEqual(t_short, 2.6, short_text)
             self.assertLessEqual(t_short, 3.2, short_text)
 
-        # 3. Explicit deferral / media-coming cue: 6.0-8.0s
-        t_cue = quiet_seconds("等一下我发张图！", policy)
+        # 3. Semantic deferral / media-coming hold: 6.0-8.0s (zero-wordlist: Fail-Open without signal)
+        self.assertFalse(has_deferral_or_media_cue("等一下我发张图！"))
+        t_cue = quiet_seconds("等一下我发张图！", policy, debounce_hold=True)
         self.assertGreaterEqual(t_cue, 6.0)
         self.assertLessEqual(t_cue, 8.0)
-        self.assertTrue(has_deferral_or_media_cue("等一下我发张图！"))
-        self.assertEqual(classify_turn_signal("等一下我发张图！"), "deferral_cue")
+        self.assertTrue(has_deferral_or_media_cue("等一下我发张图！", debounce_hold=True))
+        self.assertEqual(classify_turn_signal("等一下我发张图！", debounce_hold=True), "deferral_cue")
 
         # 4. Auto-release rapidly once promised image arrives
         t_released = quiet_seconds("", policy, has_attachment=True, deferral_satisfied=True)
@@ -307,7 +310,7 @@ class Layer1AdaptiveEndpointingAndParallelJevTests(unittest.IsolatedAsyncioTestC
         img = NS(type="Image", file="screenshot.png")
         e2 = _private_event(text="", parts=[img], message_id="d-2")
 
-        r1 = manager.reserve("target", e1, "等一下我发张图")
+        r1 = manager.reserve("target", e1, "等一下我发张图", debounce_hold=True)
         self.assertTrue(r1.pending.deferral_cue_active)
         self.assertGreaterEqual(manager._quiet_for(r1.pending), 6.0)
 
@@ -410,7 +413,7 @@ class Layer1AdaptiveEndpointingAndParallelJevTests(unittest.IsolatedAsyncioTestC
         called = AsyncMock()
         fake_svc = NS(store=NS(raw=lambda: {"enabled": True, "timeout_seconds": 6}), classify_turn_completeness=called)
         laya = LayaTurnCompleteness(lambda _ctx: fake_svc)
-        outcome = await laya.classify_turn_state("等一下我发个图！", 5.0)
+        outcome = await laya.classify_turn_state("等一下我发个图！", 5.0, debounce_hold=True)
         self.assertIsNotNone(outcome)
         self.assertEqual(outcome["turn_state"], "unfinished")
         self.assertEqual(outcome["reason"], "deferral_cue")
@@ -1572,10 +1575,10 @@ class AdaptiveDebounceHardeningRegressionTests(_MainPipelineTestMixin, unittest.
     async def test_settle_override_respects_deferral_and_cancelled_semantic_refunds_quota_and_long_tilde(self):
         from astrbot_host.private_debounce import MAX_SEMANTIC_JUDGMENTS_PER_TURN
 
-        # 1. settle_override_seconds (0.8s) must NOT short-circuit explicit deferral cues!
+        # 1. settle_override_seconds (0.8s) must NOT short-circuit semantic deferral hold!
         policy = Policy()  # min=1.2, max=3.0, total=10.0
         self.assertGreaterEqual(
-            quiet_seconds("等一下我找张图", policy, settle_override_seconds=0.8),
+            quiet_seconds("等一下我找张图", policy, settle_override_seconds=0.8, debounce_hold=True),
             6.0,
         )
         self.assertAlmostEqual(
