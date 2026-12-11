@@ -145,6 +145,58 @@ CROSS_TIMEZONE_JUDGE_INSTRUCTION = (
     "而草稿声称角色「刚醒」「刚起床」「准备吃早饭」，或与刚发出的主动消息/私聊直接自相矛盾，"
     "必须输出 drop（category=facts 或 timing）。"
 )
+MERGED_REPLY_TURN_INSTRUCTION = (
+    "最近一条普通回复材料已按发送顺序合并同一触发轮的全部已发分段（见 segments 与 text）；"
+    "若主动草稿与其中任意一段重复或衔接突兀，给出 drop 或 rewrite。"
+)
+
+
+def merge_trigger_turn_reply(last_reply, *, extra_segments=()):
+    """Normalize or merge multiple confirmed segments belonging to one trigger reply turn."""
+    if last_reply is None and not extra_segments:
+        return None
+    base = dict(last_reply) if isinstance(last_reply, dict) else {}
+    collected = []
+    seen = set()
+
+    def _add_segment(text, delivered_at):
+        if not isinstance(text, str) or not text.strip():
+            return
+        stamp_text = delivered_at if isinstance(delivered_at, str) else ""
+        key = (stamp_text, text)
+        if key in seen:
+            return
+        seen.add(key)
+        collected.append({"text": text, "delivered_at": stamp_text})
+
+    raw_segments = base.get("segments")
+    if isinstance(raw_segments, (list, tuple)) and raw_segments:
+        for seg in raw_segments:
+            if isinstance(seg, dict):
+                _add_segment(seg.get("text"), seg.get("delivered_at") or base.get("delivered_at"))
+            elif isinstance(seg, str):
+                _add_segment(seg, base.get("delivered_at"))
+    elif isinstance(base.get("text"), str) and base["text"].strip():
+        _add_segment(base["text"], base.get("delivered_at"))
+
+    for seg in extra_segments or ():
+        if isinstance(seg, dict):
+            _add_segment(seg.get("text"), seg.get("delivered_at") or base.get("delivered_at"))
+        elif isinstance(seg, str):
+            _add_segment(seg, base.get("delivered_at"))
+
+    if len(collected) <= 1:
+        return last_reply
+
+    collected.sort(key=lambda item: item["delivered_at"])
+    merged = dict(base)
+    merged["text"] = "\n".join(item["text"] for item in collected)
+    merged["segments"] = collected
+    merged["segment_count"] = len(collected)
+    latest_ts = max((item["delivered_at"] for item in collected if item["delivered_at"]), default="")
+    if latest_ts:
+        merged["delivered_at"] = latest_ts
+    return merged
 
 
 @dataclass(frozen=True)
@@ -277,8 +329,16 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
     slim_dialogue = _slim_judge_dialogue(job.get("dialogue", ()))
     timezone_name = local_fields.get("timezone") if isinstance(local_fields, dict) else None
     history_anchor = job.get("history_anchor_at") or job.get("observed_at")
+    merged_last_reply = merge_trigger_turn_reply(
+        job.get("last_reply"),
+        extra_segments=job.get("last_reply_segments") or (),
+    )
+    has_merged_reply_segments = (
+        isinstance(merged_last_reply, dict)
+        and int(merged_last_reply.get("segment_count") or 0) > 1
+    )
     materials.extend(history_materials(slim_history, dialogue=slim_dialogue,
-                                       last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
+                                       last_reply=merged_last_reply, dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction),
                                        now=history_anchor, timezone_name=timezone_name))
     if expression_rules:
@@ -303,6 +363,7 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
         MEMORY_INSTRUCTION if memory_materials else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         CROSS_TIMEZONE_JUDGE_INSTRUCTION if isinstance(role_local, dict) and role_local.get("timezone") else "",
+        MERGED_REPLY_TURN_INSTRUCTION if has_merged_reply_segments else "",
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))

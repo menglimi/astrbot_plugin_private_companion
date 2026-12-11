@@ -40,6 +40,21 @@ from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE
 from companion_v2.storage.read_cache import capability_config_epoch_token
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply_bookshelf import (
+    BOOKSHELF_LIST_ACTION,
+    BOOKSHELF_LIST_SPEC,
+    BOOKSHELF_READ_NEXT_ACTION,
+    BOOKSHELF_READ_NEXT_SPEC,
+    bookshelf_available,
+    execute_bookshelf_list,
+    execute_bookshelf_read_next,
+)
+from .core_reply_group_guards import (
+    MAX_GROUP_MUTE_MINUTES,
+    MIN_GROUP_MUTE_MINUTES,
+    group_mute_key,
+    group_mute_registry_for,
+)
 from .core_reply_tool_execution import executor_for, supports_native_external
 
 
@@ -139,10 +154,11 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-12-02.1"
+TOOL_MANIFEST_VERSION = "2026-12-11.1"
+GROUP_MUTE_ACTION = "group.mute_temporarily"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
-                         "reaction.search", "slang.search")
+                         "reaction.search", "slang.search", GROUP_MUTE_ACTION)
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
 LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
@@ -212,7 +228,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "calendar"
     if owner == "memory":
         return "memory"
-    if owner in ("source", "growth", "relationships", "timeline", "acquaintance"):
+    if owner in ("source", "growth", "relationships", "timeline", "acquaintance", "bookshelf"):
         return "records"
     if owner in ("interaction", "semantic", "weather", "news"):
         return "interaction"
@@ -354,6 +370,24 @@ STATE_REVIEW_SPEC = ToolSpec(
         "after_minutes": {"type": "integer", "minimum": 1, "maximum": STATE_REVIEW_MAX_MINUTES,
                           "description": "仅 set 提供，表示从现在到复核的分钟数。"},
     }, "required": ["action"], "additionalProperties": False}))
+
+GROUP_MUTE_SPEC = ToolSpec(
+    GROUP_MUTE_ACTION,
+    "在当前群聊中开启一段时间的临时静默（期间不再插话或自动回复，直到到期或管理员/成员手动解除）。"
+    "当群里明确希望你先安静一会或暂时别说话时调用本工具，并按对方意图填写分钟数。",
+    encode({"type": "object", "properties": {
+        "minutes": {
+            "type": "integer",
+            "minimum": MIN_GROUP_MUTE_MINUTES,
+            "maximum": MAX_GROUP_MUTE_MINUTES,
+            "description": f"临时静默的分钟数（{MIN_GROUP_MUTE_MINUTES} 到 {MAX_GROUP_MUTE_MINUTES}）。",
+        },
+        "reason": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "可选，简要说明本次临时静默的触发原因。",
+        },
+    }, "required": ["minutes"], "additionalProperties": False}))
 
 
 _GROUP_ADMIN_DENIAL_REASONS = {
@@ -712,6 +746,7 @@ class CoreReplyToolSession:
             getattr(tools, "authoring", None) is not None,
             getattr(app, "relay_settings", None) is not None,
             phone_available,
+            bookshelf_available(app, context),
         )
         return (
             epoch_token,
@@ -824,6 +859,9 @@ class CoreReplyToolSession:
                 reader = getattr(tools, owner, None)
                 if reader is not None:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
+            if bookshelf_available(app, context):
+                offered.append(_OfferedTool(BOOKSHELF_LIST_SPEC, "bookshelf"))
+                offered.append(_OfferedTool(BOOKSHELF_READ_NEXT_SPEC, "bookshelf"))
         else:
             participation = getattr(tools, "group_participation", None)
             # Mount or omit group.participation.choose strictly by window-level
@@ -842,6 +880,7 @@ class CoreReplyToolSession:
             group = getattr(tools, "group_memory", None)
             if group is not None and not self._group_memory_delegated_to_external():
                 offered.extend(_OfferedTool(spec, "group") for spec in group.catalog_for(context))
+            offered.append(_OfferedTool(GROUP_MUTE_SPEC, "group_mute"))
         acquaintance = getattr(tools, "acquaintance", None)
         if acquaintance is not None:
             offered.extend(_OfferedTool(spec, "acquaintance") for spec in acquaintance.catalog_for(context))
@@ -1240,6 +1279,19 @@ class CoreReplyToolSession:
                         lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "group_mute":
+                result = self._mute_group_temporarily(arguments)
+            elif offered.owner == "bookshelf":
+                if action == BOOKSHELF_LIST_ACTION:
+                    result = await asyncio.to_thread(execute_bookshelf_list, self, arguments)
+                elif action == BOOKSHELF_READ_NEXT_ACTION:
+                    result = execute_bookshelf_read_next(
+                        self,
+                        arguments,
+                        call_id=native_call_id(wrapper, action, arguments),
+                    )
+                else:
+                    raise TaskError("core_tool_unavailable", "unknown bookshelf action")
             elif offered.owner == "agenda":
                 try:
                     canonical_action, canonical_args = resolve_agenda_action(action, arguments)
@@ -1555,6 +1607,44 @@ class CoreReplyToolSession:
             if allowed_contents:
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)), *allowed_contents])
         return encode(result)
+
+    def _mute_group_temporarily(self, arguments):
+        """Record a structured temporary mute deadline for the current group scope."""
+        scope = self.context.scope
+        if scope.kind is not ScopeKind.GROUP:
+            raise TaskError("group_mute_scope_invalid", "temporary group mute is only available in group chat")
+        key = group_mute_key(scope)
+        if not key:
+            raise TaskError("group_mute_scope_invalid", "group scope is missing its group identifier")
+        minutes = arguments.get("minutes")
+        if isinstance(minutes, bool) or type(minutes) is not int:
+            raise TaskError("invalid_tool_arguments", "minutes must be an integer")
+        if not (MIN_GROUP_MUTE_MINUTES <= minutes <= MAX_GROUP_MUTE_MINUTES):
+            raise TaskError("invalid_tool_arguments", "minutes is outside the allowed mute duration range")
+        now = self.application.tasks.now()
+        reason = str(arguments.get("reason") or "").strip()
+        actor_id = str(getattr(getattr(self.context, "actor", None), "subject", "") or "")
+        record = group_mute_registry_for(self.application).set_mute(
+            key,
+            minutes=minutes,
+            now=now,
+            reason=reason,
+            source="tool",
+            actor_id=actor_id,
+        )
+        logger.info("[CompanionV2] 群聊临时静默已启用 group=%s minutes=%d until=%s",
+                    key, record.minutes, record.until.isoformat())
+        return {
+            "state": "succeeded",
+            "effect": "committed",
+            "payload": {
+                "group_id": str(scope.native_scope_id),
+                "muted": True,
+                "minutes": record.minutes,
+                "until": record.until.isoformat(),
+                "reason": record.reason,
+            },
+        }
 
     def _phone_task(self, action, arguments):
         """Register one due phone task; execution happens in the background loop."""

@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 CORE_REPLY_CONTEXT_EXTRA = "_companion_v2_core_reply_context"
 _COMPANION_PLUGIN_NAME = "astrbot_plugin_private_companion"
 SOFT_BARGE_IN_EXTRA = "_companion_v2_soft_barge_in_aborted"
+DELAYED_AT_OTHER_CANCELLED_EXTRA = "companion_v2_delayed_at_other_cancelled"
 
 
 def is_core_reply_turn_discarded(event: Any) -> bool:
@@ -32,9 +33,9 @@ def is_core_reply_turn_discarded(event: Any) -> bool:
         return False
     getter = getattr(event, "get_extra", None)
     if not callable(getter):
-        return False
+        return bool(getattr(event, "_companion_v2_delayed_at_other_cancelled", False))
     try:
-        if getter(SOFT_BARGE_IN_EXTRA) is True:
+        if getter(SOFT_BARGE_IN_EXTRA) is True or getter(DELAYED_AT_OTHER_CANCELLED_EXTRA) is True:
             return True
         state = getter(CORE_REPLY_CONTEXT_EXTRA)
     except Exception:
@@ -44,6 +45,7 @@ def is_core_reply_turn_discarded(event: Any) -> bool:
     return bool(
         state.get("recall_aborted")
         or state.get("silent_suppressed")
+        or state.get("delayed_at_other_cancelled")
         or state.get("soft_barge_in_aborted")
         or (state.get("group_participation") or {}).get("mode") == "skip"
     )
@@ -812,6 +814,42 @@ def abort_active_core_reply(
             astrbot_context=astrbot_context,
         )
     return aborted
+
+
+def cancel_unsent_core_reply_event(event: Any, *, reason: str = "delayed_at_other") -> bool:
+    """Cancel an in-flight core reply event iff it has not started sending yet.
+
+    Used by structural group guards (such as same-speaker delayed ``@other``
+    cancellation) so an already-sent reply is never touched while an un-sent
+    candidate is cleanly suppressed and aborted before touching the wire.
+    """
+    if event is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    state = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+    if isinstance(state, dict):
+        if int(state.get("send_attempts", 0) or 0) > 0 or int(state.get("send_returns", 0) or 0) > 0:
+            return False
+        state["silent_suppressed"] = True
+        state["cancel_reason"] = str(reason or "cancelled")
+        if reason == "delayed_at_other":
+            state["delayed_at_other_cancelled"] = True
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter("agent_stop_requested", True)
+            if reason == "delayed_at_other":
+                setter(DELAYED_AT_OTHER_CANCELLED_EXTRA, True)
+        except Exception:
+            pass
+    _clear_suppressed_result_chain(event)
+    suppress_recalled_turn_history(event)
+    _invoke_event_runner_abort(event)
+    try:
+        finish_core_reply_presence(event, force=True)
+    except ImportError:
+        pass
+    return True
 
 
 Authorize = Callable[[Any], Awaitable[Any]]
@@ -2144,7 +2182,7 @@ def adopt_core_reply_event(
         # unknown or already-attempted sends stay fenced by guarded_send.
         if not state.get("send_unknown") and not state.get("send_attempts"):
             state["denial_notified"] = False
-            if not state.get("recall_aborted"):
+            if not state.get("recall_aborted") and not state.get("delayed_at_other_cancelled"):
                 state["silent_suppressed"] = False
             state["_presence_finished"] = False
             state.pop("_text_presentation", None)

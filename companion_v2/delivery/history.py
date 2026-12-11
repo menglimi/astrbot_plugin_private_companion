@@ -349,6 +349,50 @@ class BackgroundHistory:
         return {**latest, "contacts_since_last_input": counts["unanswered"],
                 "unresolved_contacts": counts["unresolved"], "recipient_read": "unknown"}
 
+    def _verify_sent_history_row(self, row, context, at):
+        """Verify one ``conversation_sent_history`` joined row against receipts and payload hash."""
+        if (row["state"] != "delivered" or row["part_receipt_ref"] != row["receipt_ref"]
+                or row["part_delivered_at"] != row["delivered_at"]
+                or row["part_batch_id"] != row["batch_id"] or not row["platform_ref"]
+                or TaskContext.restore(json.loads(row["context_json"])).key != context.key):
+            return None
+        proof = json.loads(row["receipt_json"])
+        if any(proof.get(key) != value for key, value in {
+            "part_id": row["part_id"], "operation_id": row["operation_id"],
+            "origin_key": context.key, "payload_hash": row["payload_hash"],
+            "status": "delivered", "delivered_at": row["delivered_at"],
+            "sender": json.loads(row["sender_json"]), "platform_ref": row["platform_ref"],
+            "receipt_ref": row["receipt_ref"],
+        }.items()):
+            return None
+        if self.verify_platform_message is not None:
+            self.verify_platform_message(context.scope, row["platform_ref"])
+        if self.messages is None:
+            return None
+        batch = self.messages.batch(row["batch_id"])
+        active = self._reply_reads.get()
+        if row["part_id"] in active or len(active) >= 32:
+            raise TaskError("delivery_history_invalid", "reply history ancestry is cyclic or too deep")
+        token = self._reply_reads.set(active | {row["part_id"]})
+        try:
+            request = self.messages._request(batch, context, at, include_tools=False, historical=True)
+            owner = self.messages.confirmed_reply_sources
+            if owner is not None:
+                owner._tool_dependencies(context, row["batch_id"], request)
+            images, _, image_position = self.messages.reply_images.for_part(
+                row, batch, context, at, request=request, with_position=True)
+        finally:
+            self._reply_reads.reset(token)
+        if payload_hash(row["text"], images, image_position=image_position) != row["payload_hash"]:
+            return None
+        return {
+            "owner": "conversation.confirmed_reply",
+            "delivered_at": row["delivered_at"],
+            "recipient_read": "unknown",
+            "text": row["text"],
+            "reference": {key: row[key] for key in ("part_id", "payload_hash", "receipt_ref", "delivered_at")},
+        }
+
     def latest_reply(self, context, at, *, within_minutes, action="proactive.contact", part_id=None, historical=False):
         """The last confirmed foreground text in this window, if its receipt still verifies."""
         self._authorize(context, action, at)
@@ -396,52 +440,208 @@ class BackgroundHistory:
                 break
             for row in rows:
                 try:
-                    if (row["state"] != "delivered" or row["part_receipt_ref"] != row["receipt_ref"]
-                        or row["part_delivered_at"] != row["delivered_at"]
-                        or row["part_batch_id"] != row["batch_id"] or not row["platform_ref"]
-                        or TaskContext.restore(json.loads(row["context_json"])).key != context.key):
-                        continue
-                    proof = json.loads(row["receipt_json"])
-                    if any(proof.get(key) != value for key, value in {
-                        "part_id": row["part_id"], "operation_id": row["operation_id"],
-                        "origin_key": context.key, "payload_hash": row["payload_hash"],
-                        "status": "delivered", "delivered_at": row["delivered_at"],
-                        "sender": json.loads(row["sender_json"]), "platform_ref": row["platform_ref"],
-                        "receipt_ref": row["receipt_ref"],
-                    }.items()):
-                        continue
-                    if self.verify_platform_message is not None:
-                        self.verify_platform_message(context.scope, row["platform_ref"])
-                    if self.messages is None:
-                        continue
-                    batch = self.messages.batch(row["batch_id"])
-                    active = self._reply_reads.get()
-                    if row["part_id"] in active or len(active) >= 32:
-                        raise TaskError("delivery_history_invalid", "reply history ancestry is cyclic or too deep")
-                    token = self._reply_reads.set(active | {row["part_id"]})
-                    try:
-                        request = self.messages._request(batch, context, at, include_tools=False, historical=True)
-                        owner = self.messages.confirmed_reply_sources
-                        if owner is not None:
-                            owner._tool_dependencies(context, row["batch_id"], request)
-                        images, _, image_position = self.messages.reply_images.for_part(
-                            row, batch, context, at, request=request, with_position=True)
-                    finally:
-                        self._reply_reads.reset(token)
-                    if payload_hash(row["text"], images, image_position=image_position) != row["payload_hash"]:
-                        continue
+                    verified = self._verify_sent_history_row(row, context, at)
                 except (TaskError, ValueError, KeyError, TypeError):
                     continue
-                if native_reply is not None and native_reply["delivered_at"] >= row["delivered_at"]:
+                if verified is None:
+                    continue
+                if native_reply is not None and native_reply["delivered_at"] >= verified["delivered_at"]:
                     return native_reply
-                return {"owner": "conversation.confirmed_reply", "delivered_at": row["delivered_at"],
-                        "recipient_read": "unknown", "text": row["text"],
-                        "reference": {key: row[key] for key in ("part_id", "payload_hash", "receipt_ref", "delivered_at")}}
+                return verified
             if len(rows) < page_limit:
                 break
             before_seq = rows[-1]["history_sequence"]
             page_limit = 16
         return native_reply
+
+    def _merge_reply_segments(self, anchor, segments, *, turn_key_field=None, turn_key=None):
+        """Merge chronological reply segments for one trigger turn onto the anchor reply view."""
+        if not segments:
+            return anchor
+        merged_parts = [seg["text"] for seg in segments if isinstance(seg.get("text"), str) and seg["text"].strip()]
+        merged_text = "\n".join(merged_parts) if merged_parts else anchor.get("text", "")
+        delivered_times = [seg["delivered_at"] for seg in segments if isinstance(seg.get("delivered_at"), str) and seg["delivered_at"]]
+        latest_delivered = max(delivered_times) if delivered_times else anchor.get("delivered_at", "")
+        merged = {
+            **anchor,
+            "text": merged_text,
+            "delivered_at": latest_delivered,
+            "segment_count": len(segments),
+        }
+        if len(segments) > 1:
+            merged["segments"] = [
+                {"text": seg["text"], "delivered_at": seg["delivered_at"]}
+                for seg in segments
+            ]
+        if turn_key_field and turn_key:
+            merged[turn_key_field] = turn_key
+        return merged
+
+    def _collect_turn_segments_for_reference(self, anchor, reference, context, at, *, historical=False):
+        """Expand one verified reply reference to all confirmed segments of its foreground turn."""
+        if isinstance(reference, dict) and reference.get("kind") == "native_reply":
+            if self.messages is None:
+                return anchor
+            from companion_v2.conversation.native_history import body, reference as native_ref
+            from companion_v2.conversation.native_observations import observations_available
+            if not observations_available(self.runtime):
+                return anchor
+            anchor_row = self.runtime.read_one(
+                "SELECT turn_id FROM conversation_native_observations WHERE observation_id = ?",
+                (reference["observation_id"],),
+            )
+            turn_id = str(anchor_row["turn_id"] or "") if anchor_row is not None else ""
+            if not turn_id:
+                return anchor
+            sibling_rows = self.runtime.read_all(
+                """SELECT * FROM conversation_native_observations
+                WHERE context_key = ? AND kind = 'assistant' AND delivery_state = 'send_returned'
+                  AND turn_id = ? AND effective_at <= ?
+                ORDER BY effective_at ASC, rowid ASC""",
+                (context.key, turn_id, stamp(at)),
+            )
+            segments = []
+            seen_ids = set()
+            for row in sibling_rows:
+                obs_id = row["observation_id"]
+                if obs_id in seen_ids:
+                    continue
+                try:
+                    ref = native_ref(row)
+                    item = body(self.messages, ref, context, at, historical=historical)
+                except (TaskError, ValueError, KeyError, TypeError):
+                    continue
+                seen_ids.add(obs_id)
+                segments.append({
+                    "id": obs_id,
+                    "text": item["text"],
+                    "delivered_at": item["delivered_at"],
+                    "reference": ref,
+                })
+            if not segments:
+                return anchor
+            return self._merge_reply_segments(anchor, segments, turn_key_field="turn_id", turn_key=turn_id)
+
+        part_id = reference.get("part_id") if isinstance(reference, dict) else None
+        if not part_id:
+            return anchor
+        reset = None if historical else boundary(self.runtime, context.scope)
+        anchor_row = self.runtime.read_one(
+            "SELECT batch_id FROM conversation_sent_history WHERE part_id = ? AND origin_key = ?",
+            (part_id, context.key),
+        )
+        batch_id = str(anchor_row["batch_id"] or "") if anchor_row is not None else ""
+        if not batch_id:
+            return anchor
+        rows = self.runtime.read_all(
+            """SELECT h.*, p.text, p.payload_hash, p.operation_id,
+                p.sender_json, p.platform_ref, p.state, p.receipt_ref AS part_receipt_ref,
+                p.delivered_at AS part_delivered_at, p.batch_id AS part_batch_id,
+                b.context_json, r.receipt_json
+                FROM conversation_sent_history h JOIN conversation_parts p ON p.part_id = h.part_id
+                JOIN conversation_batches b ON b.batch_id = h.batch_id
+                JOIN conversation_delivery_receipts r ON r.part_id = h.part_id AND r.receipt_ref = h.receipt_ref
+                WHERE h.origin_key = ? AND h.batch_id = ? AND h.delivered_at <= ? AND b.rowid > ?
+                ORDER BY h.history_sequence ASC""",
+            (context.key, batch_id, stamp(at), reset["batch_sequence"] if reset is not None else 0),
+        )
+        segments = []
+        seen_ids = set()
+        for row in rows:
+            pid = row["part_id"]
+            if pid in seen_ids:
+                continue
+            try:
+                verified = self._verify_sent_history_row(row, context, at)
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+            if verified is None:
+                continue
+            seen_ids.add(pid)
+            segments.append({
+                "id": pid,
+                "text": verified["text"],
+                "delivered_at": verified["delivered_at"],
+                "reference": verified["reference"],
+            })
+        if not segments:
+            return anchor
+        return self._merge_reply_segments(anchor, segments, turn_key_field="batch_id", turn_key=batch_id)
+
+    def latest_reply_turn(self, context, at, *, reference=None, within_minutes=0,
+                          action="proactive.contact", historical=False):
+        """Return a merged view of all confirmed reply segments belonging to one foreground turn.
+
+        When ``reference`` is provided it is verified first via ``verify_reply`` so
+        tamper/withdrawal checks remain strict, then expanded to include all verified
+        segments from the same ``turn_id`` (native) or ``batch_id`` (V2) up to ``at``.
+        """
+        if reference is not None:
+            anchor = self.verify_reply(reference, context, at, historical=historical)
+            return self._collect_turn_segments_for_reference(anchor, reference, context, at, historical=historical)
+        latest = self.latest_reply(context, at, within_minutes=within_minutes, action=action, historical=historical)
+        if latest is None:
+            return None
+        return self._collect_turn_segments_for_reference(latest, latest["reference"], context, at, historical=historical)
+
+    def latest_reply_cursor(self, context, at, *, action="proactive.contact", historical=False):
+        """Return a deterministic cursor for the newest delivered foreground reply segment.
+
+        Used by proactive pre-send guards so any newer foreground normal reply segment
+        sent between draft preparation and dispatch cleanly invalidates the stale draft.
+        """
+        latest = self.latest_reply(context, at, within_minutes=0, action=action, historical=historical)
+        if latest is None:
+            return None
+        ref = latest["reference"]
+        if isinstance(ref, dict) and ref.get("kind") == "native_reply":
+            obs_id = ref["observation_id"]
+            row = self.runtime.read_one(
+                "SELECT turn_id FROM conversation_native_observations WHERE observation_id = ?",
+                (obs_id,),
+            )
+            turn_id = str(row["turn_id"] or "") if row is not None else ""
+            if turn_id:
+                count_row = self.runtime.read_one(
+                    """SELECT COUNT(*) AS cnt FROM conversation_native_observations
+                    WHERE context_key = ? AND kind = 'assistant' AND delivery_state = 'send_returned'
+                      AND turn_id = ? AND effective_at <= ?""",
+                    (context.key, turn_id, stamp(at)),
+                )
+                segment_count = int(count_row["cnt"]) if count_row is not None else 1
+            else:
+                segment_count = 1
+            return {
+                "kind": "native_reply",
+                "latest_id": obs_id,
+                "delivered_at": latest["delivered_at"],
+                "turn_key": turn_id or obs_id,
+                "segment_count": max(1, segment_count),
+            }
+        part_id = ref["part_id"]
+        row = self.runtime.read_one(
+            "SELECT batch_id FROM conversation_sent_history WHERE part_id = ? AND origin_key = ?",
+            (part_id, context.key),
+        )
+        batch_id = str(row["batch_id"] or "") if row is not None else ""
+        if batch_id:
+            reset = None if historical else boundary(self.runtime, context.scope)
+            count_row = self.runtime.read_one(
+                """SELECT COUNT(*) AS cnt FROM conversation_sent_history h
+                JOIN conversation_batches b ON b.batch_id = h.batch_id
+                WHERE h.origin_key = ? AND h.batch_id = ? AND h.delivered_at <= ? AND b.rowid > ?""",
+                (context.key, batch_id, stamp(at), reset["batch_sequence"] if reset is not None else 0),
+            )
+            segment_count = int(count_row["cnt"]) if count_row is not None else 1
+        else:
+            segment_count = 1
+        return {
+            "kind": "confirmed_reply",
+            "latest_id": part_id,
+            "delivered_at": latest["delivered_at"],
+            "turn_key": batch_id or part_id,
+            "segment_count": max(1, segment_count),
+        }
 
     def verify_reply(self, reference, context, at, *, historical=False):
         if isinstance(reference, dict) and reference.get("kind") == "native_reply":

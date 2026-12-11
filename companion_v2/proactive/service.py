@@ -1192,6 +1192,43 @@ class ProactiveContacts:
             return {key: value for key, value in origin.items() if key != "relationship_event"}
         return origin
 
+    def _capture_reply_cursor(self, context, at, *, administrator_test=False, origin=None):
+        """Capture the latest foreground reply cursor when preparing a proactive draft."""
+        if self.history is None or administrator_test:
+            return False, None
+        marker = reminder_voice_marker(origin)
+        if marker is not None and marker["kind"] == "reminder_due":
+            return False, None
+        cursor_fn = getattr(self.history, "latest_reply_cursor", None)
+        if not callable(cursor_fn):
+            return False, None
+        return True, cursor_fn(context, at, action=GROUP)
+
+    def _reply_cursor_changed(self, context, document, at):
+        """Return True when a newer normal foreground reply segment arrived after draft prep."""
+        if self.history is None or not isinstance(document, dict) or "reply_cursor" not in document:
+            return False
+        if document.get("administrator_test") is True:
+            return False
+        marker = reminder_voice_marker(document.get("automatic_origin"))
+        if marker is not None and marker["kind"] == "reminder_due":
+            return False
+        cursor_fn = getattr(self.history, "latest_reply_cursor", None)
+        if not callable(cursor_fn):
+            return False
+        return cursor_fn(context, at, action=GROUP) != document["reply_cursor"]
+
+    def _latest_reply_for_review(self, context, at, *, reference=None, within_minutes=0):
+        """Read the full merged trigger-turn reply view when supported by history."""
+        if self.history is None:
+            return None
+        turn_fn = getattr(self.history, "latest_reply_turn", None)
+        if callable(turn_fn):
+            return turn_fn(context, at, reference=reference, within_minutes=within_minutes, action=GROUP)
+        if reference is not None:
+            return self.history.verify_reply(reference, context, at)
+        return self.history.latest_reply(context, at, within_minutes=within_minutes, action=GROUP)
+
     def _require_current_input(self, job):
         marker = reminder_voice_marker(job.automatic_origin)
         if marker is not None and marker["kind"] == "reminder_due":
@@ -2487,8 +2524,10 @@ class ProactiveContacts:
                     dlg = self.history.conversation.read(snap, job.context, at, round_metadata=True)
                 last_rep = None
                 if not job.administrator_test and self.history is not None and prefs.values["dedup_last_message_enabled"]:
-                    last_rep = self.history.latest_reply(job.context, at,
-                        within_minutes=prefs.values["dedup_last_message_window_minutes"], action=GROUP)
+                    last_rep = self._latest_reply_for_review(
+                        job.context, at,
+                        within_minutes=prefs.values["dedup_last_message_window_minutes"],
+                    )
                 calendars = self._annual_calendars(job.context)
                 return prefs, None, (overrides, hist_count, recs, hist, dlg, last_rep, calendars)
 
@@ -2752,10 +2791,15 @@ class ProactiveContacts:
                     reply_dedup_enabled = (preferences.dedup_applies(job.intent.purpose, source_origin)
                                            and preferences.values["dedup_last_message_enabled"])
                     reply_window = preferences.values["dedup_last_message_window_minutes"]
-                    last_reply = (self.history.latest_reply(job.context, at,
-                        within_minutes=reply_window, action=GROUP)
+                    last_reply = (self._latest_reply_for_review(job.context, at,
+                        within_minutes=reply_window)
                         if not job.administrator_test and self.history is not None
                         and reply_dedup_enabled else None)
+                    reply_cursor_tracked, reply_cursor = self._capture_reply_cursor(
+                        job.context, at,
+                        administrator_test=job.administrator_test,
+                        origin=job.automatic_origin,
+                    )
                     if last_reply is not None:
                         prepared_job = replace(job, last_reply=last_reply["reference"])
                     history = self.history.read(job.history, job.context, at, action=GROUP,
@@ -2830,10 +2874,12 @@ class ProactiveContacts:
                         prepared_job = replace(prepared_job, history=history_snapshot, dialogue_history=dialogue_snapshot)
                     calendars = self._annual_calendars(job.context)
                     return (rx_avail, img_preflight, gen_img_avail, v_avail, p_avail,
-                            last_reply, history, cadence_history, dialogue, calendars, prepared_job)
+                            last_reply, reply_cursor_tracked, reply_cursor,
+                            history, cadence_history, dialogue, calendars, prepared_job)
 
             (reactions_available, image_preflight, generated_images_available,
-             voice_available, poke_available, last_reply, history, cadence_history,
+             voice_available, poke_available, last_reply, reply_cursor_tracked, reply_cursor,
+             history, cadence_history,
              dialogue, annual_calendars, job) = await asyncio.to_thread(_prepare_generate_materials_sync)
             self._pending[run.task.task_id] = job
             presentation = text_policy(job.presentation_settings or {})
@@ -3407,6 +3453,8 @@ class ProactiveContacts:
                 document["request_hash"] = job.request_hash
             if spill_signal is not None and spill_signal.active and body is not None:
                 document["emotional_spill_used"] = True
+            if reply_cursor_tracked:
+                document["reply_cursor"] = reply_cursor
             def _commit_generated_contact_sync():
                 nonlocal body, offered, segments, generated, judge_task
                 # Perform read-only task validation, live preference checks, and
@@ -3428,6 +3476,15 @@ class ProactiveContacts:
                             document["decision"] = "skip"
                             document["skip_reason"] = "proactive_disabled"
                             generated = None
+                    if body is not None and self._reply_cursor_changed(job.context, document, pre_at):
+                        body, offered = None, None
+                        segments = ()
+                        judge_task = None
+                        if judge is not None and judge.pending:
+                            document["judge"] = None
+                        document["decision"] = "skip"
+                        document["skip_reason"] = "reply_cursor_changed"
+                        generated = None
                     if body is not None:
                         matched_dedup = self._duplicate_reason(
                             job.context, body, preferences, self.tasks.now(),
@@ -3924,7 +3981,7 @@ class ProactiveContacts:
             if (data.get("decision") in ("send", "skip") and judge.get("state") == "resolved"
                     and (judge.get("model_call_id") or judge.get("prescreen_engine")
                          or judge.get("passthrough")
-                         or data.get("skip_reason") == "recent_contact_cooldown")
+                         or data.get("skip_reason") in ("recent_contact_cooldown", "reply_cursor_changed"))
                     and (not judge.get("failure") or judge.get("passthrough"))
                     and task.state in ("running", "cancelling") and task.effect == "unknown"
                     and task.attempt_id == judge.get("attempt_id") and receipt.is_success):
@@ -3952,6 +4009,9 @@ class ProactiveContacts:
                 jdg = doc.get("judge") or {}
                 if doc.get("decision") != "judge_pending" or jdg.get("task_id") != run.task.task_id:
                     raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
+                if self._reply_cursor_changed(context, doc, at):
+                    return (r, doc, orig, diag_orig, jdg, None, None, (), None,
+                            (), (), None, None, None, None, False, None, None, None, None, None, "reply_cursor_changed")
                 if self.schedule is None:
                     raise TaskError("contact_judge_persona_unavailable", "judgement needs the original accepted persona")
                 guard_check = None
@@ -3990,9 +4050,10 @@ class ProactiveContacts:
                     cooldown_drop = self.other_contact_sent_since(
                         context, r["created_at"], at, exclude_contact_id=contact_id, cooldown=cooldown
                     )
-                if cooldown_drop:
+                pre_drop_reason = "recent_contact_cooldown" if cooldown_drop else None
+                if pre_drop_reason is not None:
                     return (r, doc, orig, diag_orig, jdg, b, guard_check, recs, prefs,
-                            (), (), None, None, None, None, False, None, None, None, True)
+                            (), (), None, None, None, None, False, None, None, None, None, None, pre_drop_reason)
                 hist, dlg, last_rep = (), (), None
                 if not doc.get("administrator_test") and any(
                         doc.get(key) is not None for key in ("history", "dialogue_history", "last_reply")):
@@ -4004,7 +4065,7 @@ class ProactiveContacts:
                         dlg = self.history.conversation.read(doc["dialogue_history"], context, at,
                                                              round_metadata=True)
                     if doc.get("last_reply") is not None:
-                        last_rep = self.history.verify_reply(doc["last_reply"], context, at)
+                        last_rep = self._latest_reply_for_review(context, at, reference=doc["last_reply"])
                 # Merge any newly confirmed proactive deliveries that completed after compose
                 # so the judge never evaluates a draft against stale background history.
                 if not doc.get("administrator_test") and self.history is not None:
@@ -4056,21 +4117,26 @@ class ProactiveContacts:
                 overrides = self.system_prompts.overrides(context)
                 return (r, doc, orig, diag_orig, jdg, b, guard_check, recs, prefs,
                         hist, dlg, last_rep, calendars, role_summary, state_opts,
-                        style_review_on, inv_sched, daily_sched, rec_life, overrides, tz_pol, False)
+                        style_review_on, inv_sched, daily_sched, rec_life, overrides, tz_pol, None)
 
         (row, data, origin, diagnostic_origin, judge, batch, guard_check, records, preferences,
          history, dialogue, last_reply, annual_calendars, role_state_summary, state_opts,
          style_review_on, invitation_schedule, daily_schedule, recent_life, prompt_overrides,
-         tz_policy, cooldown_drop) = await asyncio.to_thread(_prepare_judge_head_sync)
+         tz_policy, pre_drop_reason) = await asyncio.to_thread(_prepare_judge_head_sync)
         if guard_check is not None:
             guard, expected_instruction = guard_check
             if guard is not None and await guard(context.scope, context.role_binding) != expected_instruction:
                 raise TaskError("contact_persona_changed", "the host persona changed before judgement")
-        if cooldown_drop:
+        if pre_drop_reason is not None:
             operation = OperationRef("save-" + run.task.task_id, JUDGE_KIND, context.scope,
                                      VersionRef(contact_id, 1), run.task.task_id)
+            drop_note = (
+                "另一条主动联系已发出，本条按跨触发冷却取消发送"
+                if pre_drop_reason == "recent_contact_cooldown"
+                else "草稿准备后已有新的普通回复分段发出，当前主动草稿自动作废"
+            )
 
-            def _drop_cooled_down_judge_sync():
+            def _drop_superseded_judge_sync():
                 with self.runtime.transaction() as connection:
                     now_at = self.tasks.now()
                     with validation_batch(self.runtime, now_at):
@@ -4089,13 +4155,13 @@ class ProactiveContacts:
                             document.pop(key, None)
                         document["parts"] = []
                         document["decision"] = "skip"
-                        document["skip_reason"] = "recent_contact_cooldown"
+                        document["skip_reason"] = pre_drop_reason
                         document["judge"] = {
                             **judge,
                             "state": "resolved",
                             "decision": "drop",
                             "score": 0,
-                            "reason": "另一条主动联系已发出，本条按跨触发冷却取消发送",
+                            "reason": drop_note,
                             "allowed": False,
                             "cached": False,
                             "category": "timing",
@@ -4133,7 +4199,7 @@ class ProactiveContacts:
                         ))
                         run.record_operation(operation.operation_id)
 
-            await asyncio.to_thread(_drop_cooled_down_judge_sync)
+            await asyncio.to_thread(_drop_superseded_judge_sync)
             self.notify()
             return TaskResult("succeeded", effect="committed", result_ref=contact_id,
                               operation_id=operation.operation_id, receipt_ref=operation.operation_id)
@@ -4490,6 +4556,11 @@ class ProactiveContacts:
                         send = False
                         post_review_skip_reason = "proactive_disabled"
                         generated = None
+                if allowed and self._reply_cursor_changed(context, pre_document, pre_at):
+                    allowed = False
+                    send = False
+                    post_review_skip_reason = "reply_cursor_changed"
+                    generated = None
                 pre_body = pre_row["body"] or ""
                 if allowed and reviewed_final is not None:
                     reviewed_body_text, _reviewed_segments = reviewed_final
@@ -5036,6 +5107,9 @@ class ProactiveContacts:
             if request.not_before < earliest:
                 raise TaskError("contact_part_spacing_changed", "contact part spacing is earlier than its sealed policy")
         administrator_test = data.get("administrator_test") is True
+        if not administrator_test and not initial_reminder and self._reply_cursor_changed(request.context, data, at):
+            raise TaskError("contact_reply_cursor_changed",
+                            "a newer foreground reply segment superseded the proactive draft")
         if not administrator_test and not initial_reminder:
             from companion_v2.conversation.native_turns import foreground_busy
             if foreground_busy(self.runtime, request.context, at=at):

@@ -169,6 +169,14 @@ from .astrbot_host.core_reply_followup_guard import (
     CoreReplyFollowUpGuard,
     event_requires_media_serialization,
 )
+from .astrbot_host.core_reply_group_guards import (
+    delayed_at_other_tracker_for,
+    group_mute_key,
+    group_mute_registry_for,
+    is_delayed_at_other_cancelled,
+    is_standalone_at_other_message,
+    parse_group_mute_command,
+)
 from .astrbot_host.event_routing import (
     COMPANION_INTAKE_PRIORITY, competing_command_handler, suppress_default_reply,
 )
@@ -727,6 +735,17 @@ class PrivateCompanionV2StagingPlugin(Star):
             manager = GroupDebounce(high_intensity=high_intensity)
             self._group_debounce = manager
         return manager
+
+    def _group_guard_owner(self):
+        session = getattr(self.staging, "session", None)
+        app = getattr(session, "application", None)
+        return app if app is not None else self
+
+    def _group_mute_registry(self):
+        return group_mute_registry_for(self._group_guard_owner())
+
+    def _group_delayed_at_other_tracker(self):
+        return delayed_at_other_tracker_for(self._group_guard_owner())
 
     async def _resolve_group_debounce_settings(self, event, target):
         """Read this group's live debounce policy (window > role > installation fallback)."""
@@ -2345,6 +2364,59 @@ class PrivateCompanionV2StagingPlugin(Star):
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
             group_now = self.staging.now()
+            try:
+                early_group_route = group_event_route(event)
+            except Exception:
+                early_group_route = None
+            early_group_key = group_mute_key(event=event, route=early_group_route, target=target)
+            mute_cmd = parse_group_mute_command(str(getattr(event, "message_str", "") or ""))
+            if mute_cmd is not None and early_group_key:
+                mute_registry = self._group_mute_registry()
+                actor_id = (early_group_route.sender_id if early_group_route is not None
+                            else str(self._harassment_user(event) or ""))
+                if mute_cmd.action == "mute":
+                    rec = mute_registry.set_mute(
+                        early_group_key, minutes=mute_cmd.minutes, now=group_now,
+                        source="command", actor_id=actor_id,
+                    )
+                    mute_notice = f"已在该群临时静默 {rec.minutes} 分钟。发送 /group_unmute 可提前解除。"
+                elif mute_cmd.action == "unmute":
+                    cleared = mute_registry.clear_mute(early_group_key)
+                    mute_notice = "已解除该群临时静默。" if cleared else "当前群聊未处于临时静默状态。"
+                elif mute_cmd.action == "status":
+                    rec = mute_registry.get_mute(early_group_key, now=group_now)
+                    if rec is None:
+                        mute_notice = "当前群聊未处于临时静默状态。"
+                    else:
+                        rem_min = max(1, (rec.remaining_seconds(now=group_now) + 59) // 60)
+                        mute_notice = f"当前群聊处于临时静默中，约剩余 {rem_min} 分钟。"
+                else:
+                    mute_notice = mute_cmd.error
+                manager = getattr(self, "_group_debounce", None)
+                if manager is not None:
+                    manager.observe(str(getattr(target, "target_id", "") or ""), "", eligible=False)
+                try:
+                    from astrbot.core.message.components import Plain
+                    from astrbot.core.message.message_event_result import MessageChain
+                    await event.send(MessageChain([Plain(mute_notice)]))
+                except Exception:
+                    pass
+                suppress_default_reply(event)
+                return
+            if early_group_key and is_standalone_at_other_message(event):
+                early_sender = (early_group_route.sender_id if early_group_route is not None
+                                else str(self._harassment_user(event) or ""))
+                self._group_delayed_at_other_tracker().handle_incoming_at_other(
+                    event, group_key=early_group_key, speaker_id=early_sender,
+                )
+            if early_group_key and self._group_mute_registry().is_muted(early_group_key, now=group_now):
+                manager = getattr(self, "_group_debounce", None)
+                if manager is not None:
+                    manager.observe(str(getattr(target, "target_id", "") or ""), "", eligible=False)
+                suppress_default_reply(event)
+                self._record_no_reply(event, "group_temporary_mute", origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="admission")
+                return
             group_mentions, _ = self._harassment_features(event)
             flood = self._harassment_guard().check_group_member(
                 scope=self._harassment_scope(event),
@@ -2514,6 +2586,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 group_route = group_event_route(event)
             except Exception:
                 group_route = None
+            guard_group_key = group_mute_key(event=event, route=group_route, target=target)
+            guard_sender_id = (group_route.sender_id if group_route is not None
+                               else str(self._harassment_user(event) or ""))
+            if guard_group_key and guard_sender_id and not is_standalone_at_other_message(event):
+                self._group_delayed_at_other_tracker().register_candidate(
+                    guard_group_key, guard_sender_id, event, mentioned=False,
+                )
             group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
             if group_debounce_cfg is not None and not group_debounce_cfg.active:
                 existing_group_debounce = getattr(self, "_group_debounce", None)
@@ -2651,6 +2730,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                                     group_target, len(group_owner_entries))
         group_admission = None
         if channel == "group":
+            if is_delayed_at_other_cancelled(event):
+                self._group_delayed_at_other_tracker().unregister_candidate(event)
+                suppress_default_reply(event)
+                self._record_no_reply(event, "group_delayed_at_other_cancelled", origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="admission")
+                return
             try:
                 candidate_kwargs = {}
                 if group_debounced_entries and len(group_debounced_entries) > 1:
@@ -2690,6 +2775,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
                 return
             if not group_admission["admitted"]:
+                self._group_delayed_at_other_tracker().unregister_candidate(event)
                 suppress_default_reply(event)
                 # 群聊「故意不说话」不写台账（那是 SUPPRESSED 的语义），但也不能
                 # 什么都不留：用户反馈「机器人不理我」时，这行是唯一能区分
@@ -2697,6 +2783,14 @@ class PrivateCompanionV2StagingPlugin(Star):
                 logger.info("[CompanionV2] 群聊本轮保持沉默 event_ref=%s reason=%s mentioned=%s",
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
+                return
+            if group_admission.get("mentioned"):
+                self._group_delayed_at_other_tracker().mark_mentioned(event)
+            elif is_delayed_at_other_cancelled(event):
+                self._group_delayed_at_other_tracker().unregister_candidate(event)
+                suppress_default_reply(event)
+                self._record_no_reply(event, "group_delayed_at_other_cancelled", origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="admission")
                 return
             if candidate_kwargs.get("merged_event_ids"):
                 group_admission = dict(group_admission)
@@ -4364,6 +4458,10 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._finish_private_turn_lifecycle(event)
         restore_core_voice_authoring(event)
         await close_core_reply_turn(event)
+        try:
+            self._group_delayed_at_other_tracker().unregister_candidate(event)
+        except Exception:
+            pass
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if isinstance(state, dict):
             getter = getattr(event, "get_result", None)
