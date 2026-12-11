@@ -6366,6 +6366,31 @@ body.state-connected{min-width:320px}
     height:44px;
   }
 }
+.state-tz-callout{
+  display:flex;align-items:flex-start;gap:var(--sp-2);
+  margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  border:1px solid color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+  font-size:var(--fs-tiny);line-height:1.55;
+  min-width:0;max-width:100%;overflow-wrap:anywhere;
+}
+.state-tz-callout-dot{
+  width:7px;height:7px;margin-top:var(--sp-2);flex:none;border-radius:var(--r-pill);
+  background:var(--t-accent);
+}
+.state-tz-paused-wrap{
+  opacity:.72;padding:var(--sp-2);
+  border:1px dashed var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-sunken);
+  transition:opacity var(--dur) ease;
+}
+.state-tz-paused-note{
+  margin:var(--sp-2) 0 0;color:var(--t-text-faint);
+  font-size:var(--fs-micro);line-height:1.5;overflow-wrap:anywhere;
+}
+:root[data-motion="off"] .state-tz-paused-wrap{transition:none}
+@media(prefers-reduced-motion:reduce){.state-tz-paused-wrap{transition:none}}
 
 /* state-config.css */
 /* 状态子页的五段骨架；颜色、字号和圆角跟随小屋主题。 */
@@ -8387,9 +8412,50 @@ body.state-connected{min-width:320px}
   width:100%;
 }
 .wb-glossary-card strong{color:var(--t-accent-ink);font-weight:600}
-:root[data-motion="off"] .wb-glossary-btn{transition:none}
+.wb-tz-callout{
+  display:flex;align-items:flex-start;gap:var(--sp-2);
+  padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  border:1px solid color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
+  background:var(--t-accent-quiet);
+  color:var(--t-accent-ink);
+  font-size:var(--fs-tiny);line-height:1.55;
+  min-width:0;max-width:100%;overflow-wrap:anywhere;
+  transition:background var(--dur) ease,border-color var(--dur) ease,color var(--dur) ease;
+}
+.wb-tz-callout.is-role-city{
+  border-color:var(--t-line-firm);
+  background:var(--t-surface-soft);
+  color:var(--t-text-soft);
+}
+.wb-tz-callout-dot{
+  width:7px;height:7px;margin-top:var(--sp-2);flex:none;border-radius:var(--r-pill);
+  background:var(--t-accent);
+}
+.wb-tz-callout.is-role-city .wb-tz-callout-dot{background:var(--t-text-faint)}
+.wb-prov-badge.is-paused{
+  border-color:color-mix(in srgb,var(--t-accent) 30%,var(--t-line));
+  background:var(--t-surface-sunken);
+  color:var(--t-text-faint);
+}
+.wb-field.is-policy-paused{
+  opacity:.72;
+  border-style:dashed!important;
+  border-color:var(--t-line)!important;
+  background:var(--t-surface-sunken)!important;
+  transition:opacity var(--dur) ease,background var(--dur) ease,border-color var(--dur) ease;
+}
+.wb-paused-note{
+  margin:var(--sp-1) 0 0;
+  color:var(--t-text-faint);
+  font-size:var(--fs-micro);line-height:1.5;
+  overflow-wrap:anywhere;
+}
+:root[data-motion="off"] .wb-glossary-btn,
+:root[data-motion="off"] .wb-tz-callout,
+:root[data-motion="off"] .wb-field.is-policy-paused{transition:none}
 @media (prefers-reduced-motion: reduce){
-  .wb-glossary-btn{transition:none}
+  .wb-glossary-btn,.wb-tz-callout,.wb-field.is-policy-paused{transition:none}
 }
 
 /* 搜索与校验滚动留白：跟随顶部吸顶导航高度，移动端与带吸顶子栏页面绝不裁切首行。 */
@@ -21235,6 +21301,29 @@ body.room-editing .product-scope{display:none}
   color:var(--t-text-faint);
   border:1px solid var(--t-line);
 }
+.native-tz-callout{
+  display:flex;align-items:flex-start;gap:var(--sp-2);
+  margin:0 0 var(--sp-3);padding:var(--sp-2) var(--sp-3);
+  border-radius:var(--r-sm);
+  border:1px solid color-mix(in srgb,var(--t-accent) 34%,var(--t-line));
+  background:var(--t-accent-quiet);color:var(--t-accent-ink);
+  font-size:var(--fs-tiny);line-height:1.55;
+  min-width:0;max-width:100%;overflow-wrap:anywhere;
+}
+.native-tz-callout-dot{
+  width:7px;height:7px;margin-top:var(--sp-2);flex:none;border-radius:var(--r-pill);
+  background:var(--t-accent);
+}
+.native-prov-badge.is-paused{
+  border-color:color-mix(in srgb,var(--t-accent) 30%,var(--t-line));
+  background:var(--t-surface-sunken);color:var(--t-text-faint);
+}
+.perception-setting.is-policy-paused{
+  opacity:.72;border-style:dashed;background:var(--t-surface-sunken);
+  transition:opacity var(--dur) ease;
+}
+:root[data-motion="off"] .perception-setting.is-policy-paused{transition:none}
+@media (prefers-reduced-motion: reduce){.perception-setting.is-policy-paused{transition:none}}
 
 /* understanding-page.css */
 .understanding-page{display:grid;gap:var(--sp-4);min-width:0;padding-bottom:var(--sp-6);color:var(--t-text);container:understanding-page / inline-size}

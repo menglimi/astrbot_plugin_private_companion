@@ -200,20 +200,24 @@ class ImageQuotaGate:
         return row[0] + native[0]
 
     def _day_start(self, at, context=None):
-        """The local day boundary, resolved the same way the role's calendar is.
+        """The local day boundary, resolved through the authoritative conversation timezone policy."""
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
 
-        Counting from a different zone than the calendar the role reasons with made
-        the quota reset at a different midnight than the role's own day. The
-        perception setting is the operator-visible one, so it wins; the
-        conversation timezone stays as the fallback.
-        """
         zone = None
         if context is not None:
+            raw_tz = None
             try:
                 snapshot = PerceptionConfigurationOwner(self.runtime).read(
                     perception_target_for(context), PERCEPTION_TIMEZONE_FIELDS)
                 candidate = snapshot.fields.get(PERCEPTION_TIMEZONE_FIELD)
-                zone = ZoneInfo(candidate.value) if candidate is not None and candidate.value else None
+                raw_tz = candidate.value if candidate is not None and candidate.value else None
+            except (ValueError, KeyError, TaskError):
+                raw_tz = None
+            try:
+                effective_tz = effective_conversation_timezone(
+                    self.runtime, raw_tz, context=context, fallback=self.timezone_name,
+                )
+                zone = ZoneInfo(effective_tz) if effective_tz else None
             except (ZoneInfoNotFoundError, ValueError, KeyError, TaskError):
                 zone = None
         if zone is None:

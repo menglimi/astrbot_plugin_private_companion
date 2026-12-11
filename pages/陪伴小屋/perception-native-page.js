@@ -10,7 +10,8 @@ window.CompanionNativePerceptionPage = (() => {
     if (!/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) return raw;
     const date = new Date(raw);
     if (Number.isNaN(date.getTime())) return raw;
-    const tz = status?.model?.settings?.calendar_timezone
+    const tz = status?.timezone_policy?.effective_role_timezone
+      || status?.model?.settings?.calendar_timezone
       || status?.environment?.settings?.planning_timezone
       || "";
     try {
@@ -459,17 +460,24 @@ window.CompanionNativePerceptionPage = (() => {
     const id = "native-" + section + "-" + name.replaceAll(".", "-");
     const common = `id="${id}" data-native-field="${esc(name)}"`;
     const meta = section === "model" ? modelProvenanceMeta(name) : {overridden:false, badge:"", resetBtn:""};
-    const overClass = meta.overridden ? " is-window-override" : "";
-    const titleRow = `<span class="native-setting-head"><strong>${label}</strong>${meta.badge}${meta.resetBtn}</span>`;
-    if (type === "bool") return `<div class="perception-setting perception-setting-toggle${overClass}"><span>${titleRow}${hint ? `<small>${hint}</small>` : ""}</span><label class="model-switch"><input ${common} type="checkbox" ${value ? "checked" : ""}><i></i></label></div>`;
-    if (type === "select") return `<label class="perception-setting${overClass}" for="${id}">${titleRow}<select ${common}>${(options || []).map(([option, text]) => `<option value="${esc(option)}" ${value === option ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>${hint ? `<small>${hint}</small>` : ""}</label>`;
+    const isFollowUserPaused = section === "model" && name === "calendar_timezone"
+      && status?.timezone_policy?.timezone_mode === "follow_user";
+    const pausedBadge = isFollowUserPaused
+      ? '<span class="native-prov-badge is-paused" data-native-policy-paused="true">同频暂停生效</span>' : "";
+    const effectiveHint = isFollowUserPaused
+      ? "当前处于「同频陪伴」模式，对话日期自动跟随用户时区；下方独立城市时区暂停生效（原值已保留）。" : hint;
+    const overClass = (meta.overridden ? " is-window-override" : "")
+      + (isFollowUserPaused ? " is-policy-paused" : "");
+    const titleRow = `<span class="native-setting-head"><strong>${label}</strong>${meta.badge}${pausedBadge}${meta.resetBtn}</span>`;
+    if (type === "bool") return `<div class="perception-setting perception-setting-toggle${overClass}"><span>${titleRow}${effectiveHint ? `<small>${effectiveHint}</small>` : ""}</span><label class="model-switch"><input ${common} type="checkbox" ${value ? "checked" : ""}><i></i></label></div>`;
+    if (type === "select") return `<label class="perception-setting${overClass}" for="${id}">${titleRow}<select ${common}>${(options || []).map(([option, text]) => `<option value="${esc(option)}" ${value === option ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>${effectiveHint ? `<small>${effectiveHint}</small>` : ""}</label>`;
     const control = type === "textarea"
       ? `<textarea ${common} rows="3" spellcheck="false">${esc(value)}</textarea>`
       /* 只有纬度经度容忍小数；其余整数字段必须 step=1，
          否则浏览器会放过 12.5 这类值，到后端才被拒。 */
-      : `<input ${common} type="${type === "number" ? "number" : "text"}" value="${esc(value)}" ${type === "number" ? `step="${name.startsWith("location_") ? "any" : "1"}"` : 'autocomplete="off"'}>`;
+      : `<input ${common} type="${type === "number" ? "number" : "text"}" value="${esc(value)}" ${type === "number" ? `step="${name.startsWith("location_") ? "any" : "1"}"` : 'autocomplete="off"'}${isFollowUserPaused ? " disabled" : ""}>`;
     const budgetStrip = section === "model" && type === "number" ? budgetStripMarkup(name, draft.values) : "";
-    return `<label class="perception-setting${overClass}" for="${id}">${titleRow}${control}${budgetStrip}${hint ? `<small>${hint}</small>` : ""}</label>`;
+    return `<label class="perception-setting${overClass}" for="${id}"${isFollowUserPaused ? ' data-native-policy-paused-row="calendar_timezone"' : ""}>${titleRow}${control}${budgetStrip}${effectiveHint ? `<small>${effectiveHint}</small>` : ""}</label>`;
   }
   function context(section) {
     if (section === "environment") {
@@ -582,10 +590,15 @@ window.CompanionNativePerceptionPage = (() => {
       ? contextBudgetFields.filter(([name]) => Object.hasOwn(draft.values, name)) : [];
     const budgetsOpen = node.querySelector?.("[data-native-context-budgets]")?.open;
     const disabled = pending || busy ? "disabled" : "";
+    const followUserBanner = section === "calendar" && status?.timezone_policy?.timezone_mode === "follow_user"
+      ? `<div class="native-tz-callout" role="status" data-native-tz-callout="follow_user">`
+        + `<span class="native-tz-callout-dot" aria-hidden="true"></span>`
+        + `<span><strong>当前有效时区：${esc(status.timezone_policy.effective_role_timezone || status.timezone_policy.user_timezone || "Asia/Shanghai")}</strong>（跟随用户自动同步，下方独立城市时区暂停生效）</span></div>`
+      : "";
     const formMarkup=`<form class="perception-settings-form native-perception-form" data-native-section="${sourceSection}">
       <div class="perception-settings-heading"><div><h4>${title}</h4></div>
         <div class="perception-settings-heading-actions">${refreshButton("刷新")}${draft.stale ? `<button class="button small" type="button" data-native-action="rebase" data-native-section="${sourceSection}" ${busy ? "disabled" : ""}>采用最新版本</button>` : ""}<button class="button primary small" type="submit" ${busy ? "disabled" : ""}>${pending ? "核对原保存" : "保存设置"}</button></div></div>
-      ${sourceSection === "model" ? modelLayerBanner(section) : ""}
+      ${sourceSection === "model" ? modelLayerBanner(section) : ""}${followUserBanner}
       <fieldset class="perception-settings-grid native-perception-fieldset" ${disabled}>${specs.filter(([name]) => !contextBudgetNames.has(name)).map(spec => field(sourceSection, spec, draft)).join("")}</fieldset>
       ${budgetSpecs.length ? `<details data-native-context-budgets ${budgetsOpen ? "open" : ""}><summary>私聊上下文取量（12 模块统一受安全上限约束）</summary>
         <p class="native-budget-caption">策略值与安全上限分离：你的设置会在超过安全上限或父级总预算时自动收敛，下方实时显示「你的设置 / 安全上限 / 实际生效」。</p>

@@ -95,9 +95,12 @@ from companion_v2.role_work.reading import RoleReadingService
 from companion_v2.role_work.reader import RoleReader
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
 from companion_v2.role_work.life.context import RoleLifeContextReader
-from companion_v2.role_work.life.configuration import LifeConfigurationOwner
+from companion_v2.role_work.life.configuration import (
+    LifeConfigurationOwner,
+    configuration_fields as life_configuration_fields,
+    migrate_life_timezone_to_role,
+)
 from companion_v2.role_work.timeline import RoleTimeline
-from companion_v2.role_work.life.configuration import configuration_fields as life_configuration_fields
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.role_work.journal import (RoleActivityJournalMaterialProducer, RoleConversationJournalMaterialProducer, RoleJournalService,
                                             RoleTextArtifactJournalMaterialProducer)
@@ -379,6 +382,10 @@ class CompanionApplication:
             migrate_presence_to_role(configuration_runtime)
         except Exception as error:
             logger.warning("[CompanionV2] QQ presence scope migration failed error_type=%s", type(error).__name__)
+        try:
+            migrate_life_timezone_to_role(configuration_runtime)
+        except Exception as error:
+            logger.warning("[CompanionV2] role.life.timezone scope migration failed error_type=%s", type(error).__name__)
         self.reply_settings = ReplySettings(self.configuration)
         self.perception_settings = PerceptionSettings(self.configuration)
         self.screen_settings = ScreenSettings(self.configuration)

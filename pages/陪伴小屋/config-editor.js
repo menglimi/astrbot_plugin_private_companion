@@ -1070,7 +1070,7 @@ window.CompanionConfigEditors = (() => {
     },
     life: {
       title: "日记、梦境与休息",
-      note: "日记与阅读日程、生活执行权限和写作偏好按配置范围生效；自动睡眠时刻与时长按角色共享。角色状态页的睡眠状态模拟是另一项设置。",
+      note: "日记与阅读日程、生活执行权限和写作偏好按配置范围生效；角色时区模式、日记时区与自动睡眠作息按角色共享。角色状态页的睡眠状态模拟是另一项设置。",
       labels: {
         enabled: "启用生活日程总开关",
         diary_enabled: "每天自动写日记",
@@ -1135,6 +1135,36 @@ window.CompanionConfigEditors = (() => {
                 dream_afterglow_mode: {auto: "自动", "轻": "轻", "标准": "标准", "明显": "明显"}},
       suggestions: {timezone: ["Asia/Shanghai", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Singapore",
         "Europe/London", "America/New_York", "America/Los_Angeles", "UTC"]},
+      fieldNotes: {
+        timezone_mode: (value, state) => {
+          const policy = state?.status?.timezone_policy || {};
+          const esc = v => String(v ?? "").replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
+          if (value === "follow_user") {
+            const effectiveTz = policy.user_timezone || policy.effective_role_timezone || "Asia/Shanghai";
+            return `<div class="wb-tz-callout is-follow-user" role="status" data-wb-tz-callout="follow_user">`
+              + `<span class="wb-tz-callout-dot" aria-hidden="true"></span>`
+              + `<span><strong>当前有效时区：${esc(effectiveTz)}</strong>（跟随用户自动同步，下方独立城市时区暂停生效，原值已保留供切回时使用）</span>`
+              + `</div>`;
+          }
+          const cityTz = state?.draft?.sleep_timezone || state?.draft?.timezone || policy.configured_role_timezone || "Asia/Shanghai";
+          return `<div class="wb-tz-callout is-role-city" role="status" data-wb-tz-callout="role_city">`
+            + `<span class="wb-tz-callout-dot" aria-hidden="true"></span>`
+            + `<span><strong>当前有效时区：${esc(cityTz)}</strong>（独立角色城市模式 · 按角色当地时区计算作息、日记与日程）</span>`
+            + `</div>`;
+        },
+      },
+      pausedWhen: {
+        timezone: {
+          timezone_mode: "follow_user",
+          badge: "同频暂停生效",
+          note: "当前处于「同频陪伴」模式，此独立城市时区暂停生效；原值已保留，切回「独立角色城市」后自动恢复。",
+        },
+        sleep_timezone: {
+          timezone_mode: "follow_user",
+          badge: "同频暂停生效",
+          note: "当前处于「同频陪伴」模式，睡眠作息跟随用户时区；原值已保留，切回「独立角色城市」后自动恢复。",
+        },
+      },
       searchAliases: {
         timezone_mode: ["时区模式", "同频陪伴", "跟随用户时区", "独立角色城市", "异地时区"],
         timezone: ["日记时区", "生活例程时区", "日记记在哪一天"],
@@ -2284,7 +2314,7 @@ window.CompanionConfigEditors = (() => {
         for (const key of ["title", "note", "scopeNote", "scopeBadge", "restrictionAction", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields", "visibility", "fieldNotes"]) {
+        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields", "visibility", "pausedWhen", "fieldNotes"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
@@ -2331,6 +2361,7 @@ window.CompanionConfigEditors = (() => {
       catalogs: current.catalogs || {},
       fieldNotes: current.fieldNotes || {},
       visibility: current.visibility || {},
+      pausedWhen: current.pausedWhen || {},
       rows: current.rows || {},
       /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],

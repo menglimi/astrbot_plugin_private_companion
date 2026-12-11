@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.appointments import AppointmentSilence, occurrence_at, upcoming_occurrences
 from companion_v2.agenda.models import AgendaError, Schedule
@@ -99,18 +100,34 @@ class CalendarContactEvents:
         return Opportunity("calendar-" + digest([context.key, record["id"], sequence, stamp(due)]),
             context.scope, opened, expires)
 
+    def _active_timezone(self, context, record) -> str:
+        """Resolve the role's active effective timezone instead of stale record timezone."""
+        from companion_v2.role_work.life.timezone_policy import (
+            resolve_role_timezone_policy,
+            valid_timezone,
+        )
+        try:
+            policy = resolve_role_timezone_policy(self.runtime, context)
+            if policy is not None and valid_timezone(policy.effective_role_timezone):
+                return policy.effective_role_timezone
+        except Exception:
+            pass
+        return Schedule.restore(record["schedule"]).timezone_name
+
     @staticmethod
-    def _material(record, sequence, due, *, phase="upcoming"):
+    def _material(record, sequence, due, *, phase="upcoming", timezone_name=None):
         schedule = Schedule.restore(record["schedule"])
+        tz_name = timezone_name or schedule.timezone_name
+        zone = ZoneInfo(tz_name)
         duration = timedelta(minutes=record["duration_minutes"])
         ends = due + duration
         if phase == "post_commitment":
             return {"event": "accepted_commitment_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
-                "local_start": due.astimezone(schedule.zone()).isoformat(),
-                "local_end": ends.astimezone(schedule.zone()).isoformat(),
-                "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+                "local_start": due.astimezone(zone).isoformat(),
+                "local_end": ends.astimezone(zone).isoformat(),
+                "timezone": tz_name, "duration_minutes": record["duration_minutes"],
                 "meaning": "这是双方此前已接受、且预定时间段已经结束的约定；这只证明原定时间已过，不证明双方线下见过面或完成了约定事项，结合期间实际聊天情况自然回味或轻声问候。"}
         if phase == "role_plan_finished":
             planning = record.get("planning")
@@ -124,16 +141,16 @@ class CalendarContactEvents:
             return {"event": "role_plan_window_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
-                "local_start": due.astimezone(schedule.zone()).isoformat(),
-                "local_end": ends.astimezone(schedule.zone()).isoformat(),
-                "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+                "local_start": due.astimezone(zone).isoformat(),
+                "local_end": ends.astimezone(zone).isoformat(),
+                "timezone": tz_name, "duration_minutes": record["duration_minutes"],
                 "presence": record.get("presence", ""),
                 **({"share_seed": seed} if seed else {}),
                 "meaning": "这是角色自己日程表上刚到收尾时段的一项安排；日程代表原定生活节奏，不证明实际执行或已确认回执。可顺着此刻状态与近期对话，把它当作自然的生活切口随口分享或轻轻过渡。"}
         return {"event": "accepted_commitment_upcoming", "title": record["title"],
             "detail": record["detail"], "sequence": sequence,
-            "starts_at": stamp(due), "local_start": due.astimezone(schedule.zone()).isoformat(),
-            "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+            "starts_at": stamp(due), "local_start": due.astimezone(zone).isoformat(),
+            "timezone": tz_name, "duration_minutes": record["duration_minutes"],
             "meaning": "这是人类明确接受、尚未开始的约定；不能据此声称已经见面、出席或完成。"}
 
     @staticmethod
@@ -152,7 +169,9 @@ class CalendarContactEvents:
             "record_hash": digest(record)}
         if phase != "upcoming":
             receipt["phase"] = phase
-        payload = json.dumps({**self._material(record, sequence, due, phase=phase), "_receipt": receipt},
+        active_tz = self._active_timezone(context, record)
+        payload = json.dumps({**self._material(record, sequence, due, phase=phase, timezone_name=active_tz),
+                              "_receipt": receipt},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         with self.runtime.transaction():
             require(self.contacts.sources.publish(
@@ -180,10 +199,11 @@ class CalendarContactEvents:
             context = TaskContext.restore(receipt["context"])
             record = self._record(context, receipt["id"], at, phase=phase)
             due = occurrence_at(record, receipt["sequence"])
+            active_tz = self._active_timezone(context, record)
             if (due is None or source.reference != self._source_ref(context, record, receipt["sequence"], due, phase=phase)
                     or source.audience != context.audience or record["revision"] != receipt["revision"]
                     or digest(record) != receipt["record_hash"] or stamp(due) != receipt["starts_at"]
-                    or payload != self._material(record, receipt["sequence"], due, phase=phase)
+                    or payload != self._material(record, receipt["sequence"], due, phase=phase, timezone_name=active_tz)
                     or source.content_hash != digest(source.payload)):
                 raise ValueError("original calendar commitment changed")
         except TaskError:

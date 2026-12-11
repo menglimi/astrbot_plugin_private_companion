@@ -199,8 +199,15 @@ class GroupEditor:
         """Bounds and kinds the workbench renders controls from."""
         return contract_of(self.app.configuration.registry, self.group)
 
+    def _extra_status(self, operator, snapshot):
+        """Optional group-owned metadata attached to the status projection."""
+        return {}
+
     def _after_configure(self, operator, data, result):
         """Apply group-owned side effects inside the configuration transaction."""
+
+    def _post_commit_configure(self, operator, data, result):
+        """Apply group-owned runtime refreshes after the configuration transaction commits."""
 
     @outcome
     def status(self, operator):
@@ -235,7 +242,8 @@ class GroupEditor:
                     "shadowed_window_fields": shadowed_fields,
                     "shadowed_windows": shadowed_windows,
                     "window_override_fields": window_overrides,
-                    "fields": self._field_contract()}
+                    "fields": self._field_contract(),
+                    **self._extra_status(operator, snapshot)}
 
     @outcome
     def configure(self, operator, data, *, allow_unstarted=False):
@@ -283,6 +291,10 @@ class GroupEditor:
             result["edit_token"] = snapshot.edit_token
         except (TaskError, ConfigurationError):
             result["edit_token"] = ""
+        try:
+            self._post_commit_configure(operator, data, result)
+        except Exception:
+            pass
         self.app.notify()
         return result
 
@@ -1010,12 +1022,25 @@ class DiaryAndRestManagement(GroupEditor):
                                               else [ConfigLayer.WINDOW.value])
         return contract
 
+    def _extra_status(self, operator, snapshot):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        try:
+            return {"timezone_policy": resolve_role_timezone_policy(self.runtime, self.context).document()}
+        except Exception:
+            return {}
+
     def _after_configure(self, operator, data, result):
         if "enabled" not in data["changes"]:
             return
         from companion_v2.role_work.life.management import RoleLifeManagement
         RoleLifeManagement(self.app, self.context).sync_configuration_grant(
             operator, data["changes"]["enabled"], result)
+
+    def _post_commit_configure(self, operator, data, result):
+        touched = set(data["changes"]) | set(data.get("reset_to_inherit") or ())
+        if touched & {"timezone_mode", "timezone", "sleep_timezone"}:
+            from companion_v2.role_work.life.runtime import reconcile_role_timezone_change
+            reconcile_role_timezone_change(self.app, self.context, now=self.app.now())
 
 
 class GroupParticipationManagement(GroupEditor):
@@ -1107,3 +1132,9 @@ class ProactiveContactManagement(GroupEditor):
                 entry["editable_layers"] = [layer for layer in entry["editable_layers"]
                                             if layer != ConfigLayer.RELATIONSHIP.value]
         return contract
+
+    def _post_commit_configure(self, operator, data, result):
+        touched = set(data["changes"]) | set(data.get("reset_to_inherit") or ())
+        if "quiet_timezone" in touched:
+            from companion_v2.role_work.life.runtime import reconcile_installation_timezone_change
+            reconcile_installation_timezone_change(self.app, now=self.app.now())

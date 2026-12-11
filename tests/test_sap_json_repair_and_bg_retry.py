@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
 import unittest
+from zoneinfo import ZoneInfo
 
 from companion_v2.adapters.astrbot.model_wire import ModelWire, decode_text_response
 from companion_v2.agenda.planning import planning_profile
@@ -262,7 +263,7 @@ class SapExtractorIntegrationTests(NativeFixture, unittest.IsolatedAsyncioTestCa
             "calendar_refs": {},
             "existing": set(),
         }
-        start_iso = (NOW + timedelta(hours=1)).isoformat()
+        start_iso = (NOW + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
         raw = (
             '思考草稿：{"step": 1}\n'
             "```json\n"

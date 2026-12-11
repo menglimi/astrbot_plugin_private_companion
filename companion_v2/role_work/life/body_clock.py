@@ -443,12 +443,16 @@ class RoleBodyClock:
         return total
 
     def sleep_settings(self, context):
-        """Best-effort read of the role's sleep schedule configuration."""
+        """Best-effort read of the role's effective sleep schedule configuration."""
         from .configuration import LifeConfigurationOwner, configuration_fields, target_for, values
+        from .timezone_policy import effective_sleep_settings
         try:
             store = getattr(self.runtime, "configuration_store", self.runtime)
             snapshot = LifeConfigurationOwner(store).read(target_for(context), configuration_fields())
-            return values(snapshot)
+            resolved, _policy = effective_sleep_settings(
+                self.runtime, context, values(snapshot), life_snapshot=snapshot,
+            )
+            return resolved
         except Exception:
             return None
 

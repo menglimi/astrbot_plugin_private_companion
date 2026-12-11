@@ -49,6 +49,16 @@ class WeatherContactEvents:
         settings, _ = self.role_state.settings(context)
         return configured_weather_max_age(settings)
 
+    def _timezone_context(self, context):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        try:
+            policy = resolve_role_timezone_policy(self.runtime, context)
+            if policy is not None:
+                return policy.effective_role_timezone, policy.effective_mode
+        except Exception:
+            pass
+        return None, None
+
     def _slot(self, context, preferences, at):
         if not preferences.values["weather_checkin_enabled"] or preferences.reason("environment"):
             return None
@@ -137,7 +147,11 @@ class WeatherContactEvents:
         if current is None or current[1] != slot:
             return None
         max_age = self._max_age(context, at)
-        material = planning_weather_material(snapshot, location, at, max_age=max_age)
+        effective_tz, tz_mode = self._timezone_context(context)
+        material = planning_weather_material(
+            snapshot, location, at, max_age=max_age,
+            effective_tz=effective_tz, timezone_mode=tz_mode,
+        )
         if material is None:
             retry_dt, _ = self._retry_backoff.record_failure(
                 context.key,
@@ -172,7 +186,11 @@ class WeatherContactEvents:
                 "本次真实天气接口获取失败：" + type(error).__name__, stage="weather_fetch") from error
         at = self.contacts.tasks.now()
         max_age = self._max_age(context, at)
-        material = planning_weather_material(snapshot, location, at, max_age=max_age)
+        effective_tz, tz_mode = self._timezone_context(context)
+        material = planning_weather_material(
+            snapshot, location, at, max_age=max_age,
+            effective_tz=effective_tz, timezone_mode=tz_mode,
+        )
         if material is None:
             raise DiagnosticSourceError("contact_weather_unavailable", "天气接口返回的地点或观测时效无效", stage="weather_fetch")
         identifier = "weather-diagnostic-" + digest([context.key, test_id])
@@ -238,8 +256,12 @@ class WeatherContactEvents:
                 datetime.fromisoformat(body["observed_at"]), body["temperature_c"], body["condition"],
                 body["humidity_pct"], body["wind_kph"], (), body.get("weather_code"))
             # Reapply the window recorded with this payload, never the current setting.
-            material = planning_weather_material(snapshot, location, record.reference.issued_at,
-                                                 max_age=timedelta(seconds=recorded))
+            effective_tz, tz_mode = self._timezone_context(context)
+            material = planning_weather_material(
+                snapshot, location, record.reference.issued_at,
+                max_age=timedelta(seconds=recorded),
+                effective_tz=effective_tz, timezone_mode=tz_mode,
+            )
             if material is None or body != self._body(material) or (original is not None and material != original):
                 raise ValueError("original weather observation changed")
             expires = min(opportunity.expires_at, datetime.fromisoformat(material["valid_until"]))

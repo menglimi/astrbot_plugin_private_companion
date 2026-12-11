@@ -420,30 +420,19 @@ class RoleLifeRuntime:
             self._handle_effective_timezone_switch(settings["timezone"], now)
 
     def _handle_effective_timezone_switch(self, effective_tz: str, now: datetime) -> None:
-        """Cancel in-progress plans from the old timezone and mark role state stale."""
+        """Cancel same-day foreign-TZ daily/routine plans, invalidate planner and mark role state stale."""
         if self.context is None or self.app is None:
             return
-        calendar = getattr(self.app, "calendar", None)
-        if calendar is not None:
-            records = getattr(calendar, "records", None)
-            finder = getattr(records, "in_progress_foreign_timezone_daily_plans", None)
-            if callable(finder):
-                try:
-                    foreign = finder(self.context, at=now, effective_tz=effective_tz)
-                except Exception:
-                    foreign = ()
-                for item in foreign:
-                    try:
-                        calendar.command(
-                            self.context,
-                            identifier=item["id"],
-                            action="cancel",
-                            expected_revision=item["revision"],
-                            operation_key="tz-switch-cancel:" + effective_tz + ":" + item["id"] + ":" + str(item["revision"]),
-                            sources=item.get("sources") or (),
-                        )
-                    except Exception:
-                        continue
+        self._next_writing_plan_check = None
+        self.next_reading_at = None
+        _cancel_foreign_timezone_plans(self.app, self.context, effective_tz=effective_tz, now=now)
+        planner = getattr(self.app, "calendar_planning", None)
+        invalidate = getattr(planner, "invalidate", None)
+        if callable(invalidate):
+            try:
+                invalidate(self.context)
+            except Exception:
+                pass
         maintenance = getattr(self.app, "state_maintenance", None)
         marker = getattr(maintenance, "mark_state_stale", None)
         if callable(marker):
@@ -1260,3 +1249,132 @@ class RoleLifeRuntime:
                 if not worker.cancelled():
                     worker.exception()
                 del self._workers[key]
+
+
+def _cancel_foreign_timezone_plans(app, context, *, effective_tz: str, now: datetime) -> int:
+    calendar = getattr(app, "calendar", None)
+    if calendar is None:
+        return 0
+    records = getattr(calendar, "records", None)
+    finder = getattr(records, "foreign_timezone_same_day_plans", None) or getattr(
+        records, "in_progress_foreign_timezone_daily_plans", None
+    )
+    if not callable(finder):
+        return 0
+    try:
+        foreign = finder(context, at=now, effective_tz=effective_tz)
+    except Exception:
+        return 0
+    cancelled = 0
+    for item in foreign:
+        try:
+            calendar.command(
+                context,
+                identifier=item["id"],
+                action="cancel",
+                expected_revision=item["revision"],
+                operation_key="tz-switch-cancel:" + effective_tz + ":" + item["id"] + ":" + str(item["revision"]),
+                sources=item.get("sources") or (),
+            )
+            cancelled += 1
+        except Exception:
+            continue
+    return cancelled
+
+
+def reconcile_role_timezone_change(app, context, *, now: datetime | None = None) -> dict:
+    """Reconcile schedules, state freshness, and RoleLifeRuntime immediately after a timezone change."""
+    from .timezone_policy import resolve_role_timezone_policy
+
+    if app is None or context is None:
+        return {"cancelled": 0, "refreshed": 0, "state_stale": False}
+    at = now if now is not None else app.now()
+    policy = resolve_role_timezone_policy(app.runtime, context)
+    effective_tz = policy.effective_role_timezone
+    cancelled = _cancel_foreign_timezone_plans(app, context, effective_tz=effective_tz, now=at)
+    planner = getattr(app, "calendar_planning", None)
+    invalidate = getattr(planner, "invalidate", None)
+    if callable(invalidate):
+        try:
+            invalidate(context)
+        except Exception:
+            pass
+    state_stale = False
+    maintenance = getattr(app, "state_maintenance", None)
+    marker = getattr(maintenance, "mark_state_stale", None)
+    if callable(marker):
+        try:
+            state_stale = bool(marker(context, reason="timezone_changed", at=at))
+        except Exception:
+            state_stale = False
+    refreshed = 0
+    life_runtime = getattr(app, "life_runtime", None)
+    routines = getattr(life_runtime, "routines", None)
+    if isinstance(routines, dict):
+        scope = getattr(context, "scope", None)
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        target_owner = (
+            RoleOwnerRef(scope.installation_id, scope.bot_id, role.subject_id)
+            if scope is not None and role is not None and getattr(scope, "bot_id", None)
+            else None
+        )
+        for routine in tuple(dict.fromkeys(routines.values())):
+            if routine._closed or routine._retired or routine.instruction is None:
+                continue
+            if target_owner is not None and routine.owner != target_owner:
+                continue
+            try:
+                routine._next_writing_plan_check = None
+                routine.next_reading_at = None
+                routine.refresh()
+                refreshed += 1
+            except Exception:
+                continue
+    return {
+        "effective_timezone": effective_tz,
+        "timezone_mode": policy.effective_mode,
+        "cancelled": cancelled,
+        "refreshed": refreshed,
+        "state_stale": state_stale,
+    }
+
+
+def reconcile_installation_timezone_change(app, *, now: datetime | None = None) -> int:
+    """Reconcile all bound roles after installation-wide ``quiet_timezone`` changes."""
+    from .timezone_policy import resolve_role_timezone_policy
+
+    if app is None:
+        return 0
+    at = now if now is not None else app.now()
+    seen_roles = set()
+    contexts = []
+    life_runtime = getattr(app, "life_runtime", None)
+    for routine in tuple(dict.fromkeys((getattr(life_runtime, "routines", None) or {}).values())):
+        ctx = getattr(routine, "context", None)
+        if ctx is None or routine._closed or routine._retired:
+            continue
+        role_id = getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", None)
+        key = (getattr(ctx.scope, "bot_id", None), role_id)
+        if key not in seen_roles:
+            seen_roles.add(key)
+            contexts.append(ctx)
+    maintenance = getattr(app, "state_maintenance", None)
+    for binding in tuple((getattr(maintenance, "bindings", None) or {}).values()):
+        ctx = binding[0] if binding else None
+        if ctx is None:
+            continue
+        role_id = getattr(getattr(getattr(ctx, "role_binding", None), "role", None), "subject_id", None)
+        key = (getattr(ctx.scope, "bot_id", None), role_id)
+        if key not in seen_roles:
+            seen_roles.add(key)
+            contexts.append(ctx)
+    reconciled = 0
+    for ctx in contexts:
+        try:
+            policy = resolve_role_timezone_policy(app.runtime, ctx)
+            if policy.effective_mode == "follow_user":
+                reconcile_role_timezone_change(app, ctx, now=at)
+                reconciled += 1
+        except Exception:
+            continue
+    return reconciled

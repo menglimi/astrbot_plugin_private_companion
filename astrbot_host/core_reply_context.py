@@ -899,7 +899,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     pin_day = ""
     if pin_cache is not None:
         try:
-            tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
+            tz = ZoneInfo(conversation_timezone()[0])
             pin_day = at.astimezone(tz).date().isoformat()
         except Exception:
             pin_day = at.date().isoformat()

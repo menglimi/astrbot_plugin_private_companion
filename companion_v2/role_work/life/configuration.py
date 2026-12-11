@@ -25,9 +25,13 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
             **REST_GATE_DEFAULTS}
 OWNER = "role.life.settings"
-SLEEP_FIELDS = frozenset(("timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
-                          "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
-                          "reading_share_in_group"))
+ROLE_SHARED_LIFE_FIELDS = frozenset((
+    "timezone", "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
+    "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+    "reading_share_in_group",
+))
+# Backward-compatible alias imported by configuration management, soul presets and tests.
+SLEEP_FIELDS = ROLE_SHARED_LIFE_FIELDS
 AFTERGLOW_MODES = ("auto", "轻", "标准", "明显")
 
 
@@ -94,10 +98,13 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
     legacy_owner_ids = ("configuration",)
 
     def is_shared(self, field):
-        return field.group_id == GROUP and field.field_id.rsplit(".", 1)[-1] in SLEEP_FIELDS
+        return field.group_id == GROUP and field.field_id.rsplit(".", 1)[-1] in ROLE_SHARED_LIFE_FIELDS
+
+    def role_explicit_value_overrides_window(self, field):
+        return field.field_id == GROUP + ".timezone"
 
     def adopt_window_value_on_write(self, field, changed_fields):
-        if field.field_id == GROUP + ".timezone_mode":
+        if field.field_id in (GROUP + ".timezone_mode", GROUP + ".timezone"):
             return field.field_id in changed_fields
         return super().adopt_window_value_on_write(field, changed_fields)
 
@@ -168,3 +175,58 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
                      if value.source == previous and snapshot.fields[key].source is None}
         return replace(snapshot, fields={**snapshot.fields, **inherited},
                        dependencies=tuple(dict.fromkeys((*snapshot.dependencies, *prior.dependencies))))
+
+
+def migrate_life_timezone_to_role(runtime):
+    """Promote legacy window-layer ``role.life.timezone`` to role scope and clean orphaned window overrides.
+
+    Idempotent and safe to run on every startup:
+    1. Promotes any valid private-window ``role.life.timezone`` onto its role target
+       when the role target does not yet have an explicit ``role.life.timezone``.
+    2. Removes orphaned window-layer ``role.life.timezone`` rows so the Dashboard
+       never displays a misleading per-session ``(本会话覆盖)`` badge on a role-shared field.
+    """
+    from companion_v2.configuration.migrations import promote_values_to_role
+    from companion_v2.storage.runtime import table_exists
+
+    store = getattr(runtime, "configuration_store", runtime)
+    if (store is None or not table_exists(store, "configuration_targets")
+            or not table_exists(store, "configuration_values")):
+        return {"promoted": 0, "cleaned_window_overrides": 0}
+    tz_field_id = GROUP + ".timezone"
+    tz_fields = tuple(field for field in configuration_fields() if field.field_id == tz_field_id)
+    promoted = promote_values_to_role(store, tz_fields)
+    cleaned = 0
+    installation_id = getattr(store, "installation_id", None)
+    with store.transaction() as connection:
+        rows = connection.execute(
+            """SELECT v.target_key, t.target_json
+               FROM configuration_values AS v
+               JOIN configuration_targets AS t USING (target_key)
+               WHERE v.field_id = ?""",
+            (tz_field_id,),
+        ).fetchall()
+        window_keys = []
+        for row in rows:
+            try:
+                target_doc = json.loads(row["target_json"])
+            except (TypeError, ValueError):
+                continue
+            if (type(target_doc) is not dict
+                    or target_doc.get("layer") != ConfigLayer.WINDOW.value):
+                continue
+            if installation_id and target_doc.get("installation_id") != installation_id:
+                continue
+            window_keys.append(row["target_key"])
+        for target_key in window_keys:
+            cur = connection.execute(
+                "DELETE FROM configuration_values WHERE target_key = ? AND field_id = ?",
+                (target_key, tz_field_id),
+            )
+            if cur.rowcount:
+                cleaned += cur.rowcount
+                connection.execute(
+                    "UPDATE configuration_targets SET revision = revision + 1 WHERE target_key = ?",
+                    (target_key,),
+                )
+    return {"promoted": len(promoted), "cleaned_window_overrides": cleaned}

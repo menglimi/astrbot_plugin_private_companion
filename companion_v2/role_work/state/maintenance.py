@@ -443,9 +443,14 @@ def _cycle_round_context(timeline, *, enabled, default_guidance):
     return hint if default_guidance else None, hint is None
 
 
-def _round_user_instruction(job, mood_round, *, post_wake_effect=None):
+def _round_user_instruction(job, mood_round, *, post_wake_effect=None, tz_policy=None):
     """Per-round dynamic notes placed in the user message so the system prefix stays KV-cacheable."""
     parts = []
+    if tz_policy is not None and getattr(tz_policy, "effective_mode", None) == "follow_user":
+        parts.append(
+            '同频陪伴模式（timezone_mode="follow_user"）：角色当前钟点、昼夜与作息严格以 now_schedule.now_local'
+            f"（{tz_policy.effective_role_timezone}）为准，绝不按角色设定城市的异地太阳钟点描写白天、午后日光或阳光。"
+        )
     if job["settings"]["mood_enabled"]:
         if not mood_round["axes"]:
             parts.append("mood 本轮首次给出结构对象。")
@@ -1189,8 +1194,7 @@ class StateMaintenance:
             if context is not None:
                 tz_policy = resolve_role_timezone_policy(
                     self.runtime, context, planning_timezone=effective_tz)
-                if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
-                    effective_tz = tz_policy.effective_role_timezone
+                effective_tz = tz_policy.effective_role_timezone
             return project_local_date(
                 at,
                 effective_tz,
@@ -1211,8 +1215,7 @@ class StateMaintenance:
             from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
             tz_policy = resolve_role_timezone_policy(
                 self.runtime, context, planning_timezone=settings.get("planning_timezone"))
-            if tz_policy.mode_explicit and tz_policy.effective_mode == "follow_user":
-                return tz_policy.effective_role_timezone
+            return tz_policy.effective_role_timezone
         return (settings.get("planning_timezone")
                 or settings.get("daily_state_patrol_timezone")
                 or getattr(getattr(self.app, "messages", None), "timezone_name", None)
@@ -2292,13 +2295,22 @@ class StateMaintenance:
             job["cycle_timeline"], enabled=job["settings"]["cycle_enabled"],
             default_guidance="state_cycle" not in overrides,
         )
+        now_schedule = {
+            **_schedule_at(job["calendar"], job["at"], tz_policy.effective_role_timezone),
+            "timezone": tz_policy.effective_role_timezone,
+            "timezone_mode": tz_policy.effective_mode,
+            "is_cross_timezone": tz_policy.is_cross_timezone,
+        }
         basis_document = {
             "at": job["at"], "today": job.get("today"),
+            "timezone_mode": tz_policy.effective_mode,
+            "effective_timezone": tz_policy.effective_role_timezone,
+            "is_cross_timezone": tz_policy.is_cross_timezone,
             "review_due_at": job["review_appointment"]["due_at"],
             "review_due": review_appointment.is_due(job["review_appointment"], job["at"]),
             "previous_simulation": previous, "settings": _maintenance_settings(job["settings"]),
             "cycle_timeline": job["cycle_timeline"], "calendar_plans": job["calendar"],
-            "now_schedule": _schedule_at(job["calendar"], job["at"], job["settings"].get("planning_timezone")),
+            "now_schedule": now_schedule,
             "mood_settlement": {
                 "axes_initialized": bool(mood_round["axes"]),
                 "gate": mood_round["gate"],
@@ -2357,7 +2369,9 @@ class StateMaintenance:
             + combined_extra_instruction
         )
         pending_post_wake = self._pending_post_wake_effect(context, job["at"])
-        round_guidance = _round_user_instruction(job, mood_round, post_wake_effect=pending_post_wake)
+        round_guidance = _round_user_instruction(
+            job, mood_round, post_wake_effect=pending_post_wake, tz_policy=tz_policy,
+        )
         stable_role_instruction, role_expression_suffix = split_background_role_instruction(job["instruction"])
         full_user_instruction = "\n".join(filter(None, (
             role_expression_suffix,

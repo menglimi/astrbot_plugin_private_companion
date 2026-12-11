@@ -1055,9 +1055,12 @@ class MemoryPageAPI:
         return False
 
     def _resolve_timezone(self, runtime: Any = None) -> ZoneInfo:
-        """Resolve the configured role/installation timezone, falling back to Asia/Shanghai."""
+        """Resolve the effective role/installation timezone, falling back to Asia/Shanghai."""
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
         session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
         application = getattr(session, "application", None)
+        app_runtime = getattr(application, "runtime", None) or runtime
         perception_settings = getattr(application, "perception_settings", None)
         target = getattr(getattr(session, "profile", None), "target", None)
         if perception_settings is not None and target is not None:
@@ -1066,16 +1069,51 @@ class MemoryPageAPI:
                 at = now_fn() if callable(now_fn) else _local_now()
                 captured = perception_settings.capture(target, at)
                 settings_map = captured.get("settings") if isinstance(captured, dict) else None
-                zone = _zone_or_none(settings_map.get("calendar_timezone") if isinstance(settings_map, dict) else None)
+                raw_tz = settings_map.get("calendar_timezone") if isinstance(settings_map, dict) else None
+                effective_tz = effective_conversation_timezone(app_runtime, raw_tz, context=target)
+                zone = _zone_or_none(effective_tz)
                 if zone is not None:
                     return zone
             except Exception:
                 pass
-        if runtime is not None:
+        if app_runtime is not None:
             try:
                 from companion_v2.configuration.store import open_configuration_store
 
-                store = open_configuration_store(runtime) or runtime
+                store = open_configuration_store(app_runtime) or app_runtime
+                installation_id = str(getattr(app_runtime, "installation_id", "") or "")
+                try:
+                    mode_rows = store.read_all(
+                        """SELECT v.field_id, v.value_json, t.target_json
+                           FROM configuration_values AS v
+                           JOIN configuration_targets AS t USING (target_key)
+                           WHERE v.field_id IN (?, ?)
+                           ORDER BY t.updated_at DESC, t.target_key""",
+                        ("role.life.timezone_mode", "proactive.contact.quiet_timezone"),
+                    )
+                except Exception:
+                    mode_rows = ()
+                resolved_mode = None
+                quiet_zone = None
+                for row in mode_rows:
+                    try:
+                        field_id = row["field_id"]
+                        target_doc = json.loads(row["target_json"])
+                        val = json.loads(row["value_json"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not isinstance(target_doc, dict):
+                        continue
+                    if installation_id and target_doc.get("installation_id") != installation_id:
+                        continue
+                    if field_id == "role.life.timezone_mode" and resolved_mode is None:
+                        if target_doc.get("layer") == "role" and val in ("follow_user", "role_city"):
+                            resolved_mode = val
+                    elif field_id == "proactive.contact.quiet_timezone" and quiet_zone is None:
+                        quiet_zone = _zone_or_none(val)
+                if resolved_mode == "follow_user" and quiet_zone is not None:
+                    return quiet_zone
+
                 rows = store.read_all(
                     """SELECT v.value_json, t.target_json
                        FROM configuration_values AS v
@@ -1084,7 +1122,6 @@ class MemoryPageAPI:
                        ORDER BY t.updated_at DESC, t.target_key""",
                     ("conversation.perception.calendar_timezone",),
                 )
-                installation_id = str(getattr(runtime, "installation_id", "") or "")
                 installation_zone = None
                 for row in rows:
                     try:

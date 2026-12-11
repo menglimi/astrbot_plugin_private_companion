@@ -183,12 +183,81 @@ def _sleep_execution_summary(app, context, at):
         summary["started_at"] = raw["started_at"]
     if isinstance(raw.get("planned_wake_at"), str) and raw["planned_wake_at"]:
         summary["planned_wake_at"] = raw["planned_wake_at"]
+    if isinstance(raw.get("ended_at"), str) and raw["ended_at"]:
+        summary["ended_at"] = raw["ended_at"]
     if raw.get("kind") in ("night", "nap", "manual"):
         summary["sleep_kind"] = raw["kind"]
     debt = raw.get("sleep_debt_minutes")
     if isinstance(debt, (int, float)):
         summary["debt_minutes"] = int(debt)
     return summary
+
+
+def _projected_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone):
+    """Project nominal sleep windows intersecting ``[at, end)`` in UTC.
+
+    Skips windows already superseded by an active sleep execution receipt (which
+    carries the exact actual bedtime/wake) or by a night sleep that already
+    completed before ``at``.
+    """
+    if not isinstance(sleep_schedule, dict) or not sleep_schedule.get("enabled"):
+        return ()
+    raw_time = sleep_schedule.get("sleep_time")
+    raw_minutes = sleep_schedule.get("duration_minutes")
+    if not isinstance(raw_time, str) or type(raw_minutes) is not int or raw_minutes <= 0:
+        return ()
+    try:
+        bedtime = time.fromisoformat(raw_time)
+    except ValueError:
+        return ()
+    raw_tz = sleep_schedule.get("timezone")
+    try:
+        sleep_zone = ZoneInfo(raw_tz) if isinstance(raw_tz, str) and raw_tz.strip() else zone
+    except Exception:
+        sleep_zone = zone
+    duration = timedelta(minutes=max(1, min(1440, raw_minutes)))
+    at_utc = at.astimezone(timezone.utc)
+    horizon_end = min(end, at + timedelta(days=31))
+    end_utc = horizon_end.astimezone(timezone.utc)
+    if end_utc <= at_utc:
+        return ()
+    active_utc = (
+        (active_sleep_window[0].astimezone(timezone.utc), active_sleep_window[1].astimezone(timezone.utc))
+        if active_sleep_window is not None
+        else None
+    )
+    completed_start_utc = None
+    completed_end_utc = None
+    if isinstance(sleep_execution, dict) and sleep_execution.get("state") == "awake":
+        try:
+            raw_s = sleep_execution.get("started_at")
+            raw_e = sleep_execution.get("ended_at")
+            if isinstance(raw_s, str) and raw_s and isinstance(raw_e, str) and raw_e:
+                cs = datetime.fromisoformat(raw_s)
+                ce = datetime.fromisoformat(raw_e)
+                if cs.tzinfo is not None and ce.tzinfo is not None and ce.astimezone(timezone.utc) <= at_utc:
+                    completed_start_utc = cs.astimezone(timezone.utc)
+                    completed_end_utc = ce.astimezone(timezone.utc)
+        except (ValueError, TypeError):
+            pass
+    first_day = at_utc.astimezone(sleep_zone).date() - timedelta(days=1)
+    last_day = end_utc.astimezone(sleep_zone).date()
+    windows = []
+    day = first_day
+    while day <= last_day:
+        s_start = datetime.combine(day, bedtime, tzinfo=sleep_zone).astimezone(timezone.utc)
+        s_end = s_start + duration
+        day += timedelta(days=1)
+        if s_end <= at_utc or s_start >= end_utc:
+            continue
+        if active_utc is not None:
+            if s_start - timedelta(hours=2) < active_utc[1] and active_utc[0] < s_end + timedelta(hours=2):
+                continue
+        if completed_start_utc is not None and completed_end_utc is not None:
+            if s_start - timedelta(hours=4) <= completed_start_utc <= s_end:
+                continue
+        windows.append((s_start, s_end))
+    return tuple(windows)
 
 
 def _structural_state_signals(app, context):
@@ -364,6 +433,7 @@ def _occupied_role_plan_occurrences(app, context, *, start, end, refresh_ids, ro
         intervals.append((occ_start, occ_end))
         summaries.append({
             "id": occ["id"],
+            "sequence": occ.get("sequence", 0),
             "title": occ.get("title", ""),
             "start": occ_start,
             "end": occ_end,
@@ -489,7 +559,7 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
 
     if isinstance(current_weather, dict):
         weather_hint = {}
-        for key in ("condition", "temperature_c", "apparent_temperature_c", "summary"):
+        for key in ("condition", "temperature_c", "apparent_temperature_c", "summary", "local_daylight", "sky_at_local_time"):
             val = current_weather.get(key)
             if val is not None and str(val).strip():
                 weather_hint[key] = val if isinstance(val, (int, float)) else str(val).strip()[:80]
@@ -636,9 +706,11 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
     if mode != "intervention" and settings["schedule_simulation_mode"] != SCHEDULE_MODE_ORCHESTRATED:
         raise TaskError("planning_mode_inactive", "automatic planning is inactive in continuous schedule mode")
     from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
-    effective_tz = effective_planning_timezone(
-        app.runtime, resolve_planning_timezone(settings), context=context,
+    effective_tz, tz_policy = effective_planning_timezone(
+        app.runtime, resolve_planning_timezone(settings), context=context, return_policy=True,
     )
+    tz_mode = tz_policy.effective_mode if tz_policy is not None else None
+    user_tz = tz_policy.user_timezone if tz_policy is not None else None
     settings = {**settings, "planning_timezone": effective_tz}
     zone = ZoneInfo(effective_tz)
     daily_at = at.astimezone(zone) if mode == "daily" else None
@@ -721,6 +793,8 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 at,
                 max_age=configured_weather_max_age(settings),
                 worldview_note=weather_worldview or None,
+                effective_tz=effective_tz,
+                timezone_mode=tz_mode,
             )
         if current_weather is None:
             coverage["weather_unavailable"] = True
@@ -875,8 +949,10 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
             coverage["memory_partial"] = True
     existing = [(item["title"], item["schedule"]["anchor"], item["duration_minutes"])
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
-    material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
+    material = {"mode": mode, "now": at.astimezone(zone).isoformat(), "end": end.astimezone(zone).isoformat(),
         "timezone": effective_tz, "max_items": settings["planning_max_items"],
+        **({"timezone_mode": tz_mode} if tz_mode else {}),
+        **({"user_timezone": user_tz} if user_tz else {}),
         "planning_density": settings.get("planning_density", PLANNING_DENSITY_BALANCED),
         "planning_preferences": settings["planning_prompt"], "calendar_context": calendar_context,
         "planning_scope": "role" if role_global else "conversation",
@@ -898,18 +974,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         material["today_already_scheduled"] = today_scheduled
         material["free_from"] = free_from_iso
     sleep_schedule = _sleep_schedule_summary(app, context)
-    if sleep_schedule is not None:
-        size = len(json.dumps(sleep_schedule, ensure_ascii=False, separators=(",", ":")))
-        if used_chars + size <= MATERIAL_CHARS:
-            material["sleep_schedule"] = sleep_schedule
-            used_chars += size
     sleep_execution = _sleep_execution_summary(app, context, at)
     active_sleep_window = None
     if sleep_execution is not None:
-        size = len(json.dumps(sleep_execution, ensure_ascii=False, separators=(",", ":")))
-        if used_chars + size <= MATERIAL_CHARS:
-            material["sleep_execution"] = sleep_execution
-            used_chars += size
         if (sleep_execution.get("state") == "sleeping"
                 and sleep_execution.get("started_at")
                 and sleep_execution.get("planned_wake_at")):
@@ -920,6 +987,24 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                     active_sleep_window = (s_start, s_end)
             except (ValueError, TypeError):
                 active_sleep_window = None
+    scheduled_sleep_windows = (
+        _projected_sleep_windows(sleep_schedule, sleep_execution, active_sleep_window, at, end, zone)
+        if mode in ("daily", "intervention") else ()
+    )
+    if sleep_schedule is not None:
+        sleep_schedule_doc = dict(sleep_schedule)
+        if scheduled_sleep_windows:
+            sleep_schedule_doc["next_sleep_start"] = scheduled_sleep_windows[0][0].astimezone(zone).isoformat()
+            sleep_schedule_doc["next_sleep_end"] = scheduled_sleep_windows[0][1].astimezone(zone).isoformat()
+        size = len(json.dumps(sleep_schedule_doc, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + size <= MATERIAL_CHARS:
+            material["sleep_schedule"] = sleep_schedule_doc
+            used_chars += size
+    if sleep_execution is not None:
+        size = len(json.dumps(sleep_execution, ensure_ascii=False, separators=(",", ":")))
+        if used_chars + size <= MATERIAL_CHARS:
+            material["sleep_execution"] = sleep_execution
+            used_chars += size
     role_state = _role_state_summary(app, context, at, role_global=role_global)
     if role_state is not None:
         size = len(json.dumps(role_state, ensure_ascii=False, separators=(",", ":")))
@@ -1050,7 +1135,9 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
          "fixed_weekly_items": tuple(fixed_weekly_items),
          "fixed_weekly_windows": tuple(fixed_weekly_windows),
          "active_sleep_window": active_sleep_window,
-         "occupied_intervals": occupied_intervals, "free_from": in_progress_end,
+         "scheduled_sleep_windows": scheduled_sleep_windows,
+         "occupied_intervals": occupied_intervals, "occupied_occurrences": occupied_summaries,
+         "free_from": in_progress_end,
          "calendar_active_since": active_since,
         "occurrence": occurrence, "role_global": role_global, "material": material,
         "allow_share_seed": allow_share_seed,

@@ -320,7 +320,15 @@ class NativePerceptionWebAPI:
         weather = app.contact_schedule.weather_events
         alerts = app.contact_schedule.official_alert_events
         weather_port = getattr(weather, "port", None) if weather is not None else None
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        try:
+            tz_policy_doc = resolve_role_timezone_policy(
+                app.runtime, context, planning_timezone=state_settings.get("planning_timezone"),
+            ).document()
+        except Exception:
+            tz_policy_doc = None
         return {"model": model, "contact": contact,
+                **({"timezone_policy": tz_policy_doc} if tz_policy_doc is not None else {}),
                 "environment": {"settings": state_settings,
                                 "sources": {"weather_ready": weather_port is not None,
                                             "weather_provider": getattr(weather_port, "provider", ""),

@@ -23,10 +23,13 @@ class RecallManagement:
         self.app, self.context = app, context
 
     def _settings(self):
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
         settings = RecallSettings(self.app.configuration).read(self.context, self.app.now())
-        timezone = self.app.perception_settings.snapshot(
+        raw_timezone = self.app.perception_settings.snapshot(
             self.context.actor, self.context, self.app.now()).values.get(
                 PERCEPTION_GROUP + ".calendar_timezone", "Asia/Shanghai")
+        timezone = effective_conversation_timezone(self.app.runtime, raw_timezone, context=self.context)
         return {**settings, "timezone": timezone}
 
     @outcome

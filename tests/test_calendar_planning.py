@@ -41,8 +41,8 @@ from tests.test_role_state import StateFixture, calendar_data, state_data
 from tests.test_role_tool_loop import answered
 
 
-def output(at=NOW, **changes):
-    return {"title": "读下一小节", "start": (at + timedelta(hours=1)).isoformat(), "minutes": 30,
+def output(at=NOW, *, tz="Asia/Shanghai", **changes):
+    return {"title": "读下一小节", "start": (at + timedelta(hours=1)).astimezone(ZoneInfo(tz)).isoformat(), "minutes": 30,
             "detail": "先回顾上次疑问，再读一小节"} | changes
 
 
@@ -115,7 +115,7 @@ class PlanningOutputTests(unittest.TestCase):
 
     def test_fence_and_optional_fields_do_not_lose_valid_siblings(self):
         text = "```json\n" + json.dumps({"items": [output(), output(title="错误时长", minutes=-1),
-            output(title="散步", detail="想看看落叶", start=(NOW + timedelta(hours=2)).isoformat())]}, ensure_ascii=False) + "\n```"
+            output(title="散步", detail="想看看落叶", start=(NOW + timedelta(hours=2)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat())]}, ensure_ascii=False) + "\n```"
         items, rejected = parse_output(text, self.job())
         self.assertEqual([i[0]["title"] for i in items], ["读下一小节", "散步"])
         self.assertEqual(rejected, ({"index": 1, "code": "invalid_plan_item"},))
@@ -123,7 +123,7 @@ class PlanningOutputTests(unittest.TestCase):
     def test_activity_kind_overrides_title_and_keeps_legacy_plans_readable(self):
         items, rejected = parse_output(json.dumps({"items": [
             output(title="食堂门口发呆", activity_kind="post-meal"),
-            output(title="去吃午饭", activity_kind={"unknown": True}, start=(NOW + timedelta(hours=2)).isoformat()),
+            output(title="去吃午饭", activity_kind={"unknown": True}, start=(NOW + timedelta(hours=2)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()),
         ]}), self.job())
         self.assertEqual(rejected, ())
         self.assertEqual(items[0][1]["activity_kind"], "post_meal")
@@ -590,7 +590,7 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         app.role_growth.confirm("watercolor", owner=owner, scope=context.scope, expected_revision=1,
             operation_id="confirm-watercolor", actor=self.core.subject, observed_at=NOW)
         async def horizon(envelope):
-            return answered(json.dumps({"items": [output(title="尝试第一张风景", start=(NOW + timedelta(days=7)).isoformat(), goal_id="watercolor")]}))
+            return answered(json.dumps({"items": [output(title="尝试第一张风景", start=(NOW + timedelta(days=7)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat(), goal_id="watercolor")]}))
         self.model_behavior = horizon
         result = await self.plan(app, context, mode="horizon", slot="long-node")
         self.assertEqual(result["state"], "succeeded", result)
@@ -1280,7 +1280,7 @@ class ContinuousScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTestC
         from companion_v2.agenda.planning_output import parse_output
         from companion_v2.role_work.life.calendar_work import reserve_routine_slot
 
-        start = NOW + timedelta(hours=1)
+        start = (NOW + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai"))
         job = {
             "mode": "daily",
             "at": NOW,

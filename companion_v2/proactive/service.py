@@ -4221,8 +4221,8 @@ class ProactiveContacts:
                  "role_state": role_state_for_prompt(
                      role_state_summary, data["purpose"],
                      **dict(zip(("injection_mode", "intensity"), state_opts)))}
+        entry["timezone_mode"] = tz_policy.effective_mode
         if tz_policy.is_cross_timezone:
-            entry["timezone_mode"] = tz_policy.effective_mode
             entry["role_local"] = local_time_fields(
                 at, tz_policy.effective_role_timezone, annual_calendars)
         pending_review = data.get("pending_expression_review")
