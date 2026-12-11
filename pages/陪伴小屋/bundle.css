@@ -17429,6 +17429,18 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
 .product-journals p{line-height:1.8;color:var(--t-text-soft);font-size:var(--fs-body);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .product-workspace{min-width:0;background:var(--t-canvas);border:1px solid var(--t-line);border-radius:var(--r-lg);overflow:hidden}
 .product-workspace-frame{width:100%;height:900px;min-height:620px;border:0;display:block;background:var(--t-canvas)}
+.confirmation-dialog.reading-source-dialog{width:640px;max-width:calc(100vw - 24px);max-height:none;overflow:hidden}
+.reading-source-dialog form{display:flex;flex-direction:column;max-height:min(82dvh,640px)}
+.reading-source-head,.reading-source-dialog footer{flex:none}
+.reading-source-head{padding:var(--sp-4) var(--sp-5);border-bottom:1px solid var(--t-line)}
+.reading-source-head h2{margin:0;font-size:var(--fs-title);color:var(--t-text-strong)}
+.reading-source-body{display:grid;gap:var(--sp-3);min-height:0;padding:var(--sp-4) var(--sp-5);overflow:auto;overscroll-behavior:contain}
+.reading-source-body p{margin:0;color:var(--t-text-soft)}
+.reading-source-dialog label{display:grid;gap:var(--sp-1);font-weight:600}
+.reading-source-dialog :is(input,textarea){width:100%;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface);color:var(--t-text);font:inherit;font-weight:400}
+.reading-source-dialog textarea{min-height:110px;resize:vertical}
+.reading-source-dialog :is(input,textarea):focus-visible{outline:2px solid var(--t-focus);outline-offset:1px}
+.reading-source-body [role=alert]{color:var(--t-risk-ink)}
 .product-domain-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 var(--sp-5);margin-bottom:var(--sp-6)}
 .product-domain-grid article{padding:var(--sp-4) 0;border-bottom:1px solid var(--t-line);font-size:var(--fs-lead)}
 .product-domain-grid p{font-size:var(--fs-body);line-height:1.7;color:var(--t-text-soft);margin:var(--sp-2) 0}

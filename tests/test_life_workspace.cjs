@@ -91,6 +91,52 @@ test("life workspace sends with getRandomValues and localizes command errors", a
   assert.equal(elements.get("notice").textContent, "生活记录或操作信息已变化，请刷新后重新尝试。");
 });
 
+test("reading source dialog refreshes the book list after a host save", async () => {
+  const sourcePath = path.join(__dirname, "..", "pages", "日记与生活", "app.js");
+  const source = fs.readFileSync(sourcePath, "utf8");
+  const ids = new Set([...source.matchAll(/\$\("([^"]+)"\)/g)].map(match => match[1]));
+  const elements = new Map([...ids].map(id => [id, new Element()]));
+  const status = {
+    role_id: "role-modal", host_state: "running", view_token: "view-test",
+    config: {enabled: true, sleep_minutes: 480, timezone: "UTC", diary_time: "22:00", sleep_time: "23:00"},
+    journals: [], activities: [], receipts: [], running: [],
+  };
+  const tokens = [];
+  let reads = 0;
+  let saved = true;
+  const bridge = {
+    ready: async () => bridge,
+    getContext: () => ({display: {role_name: "测试角色"}}),
+    apiGet: async () => { reads += 1; return status; },
+    apiPost: async () => assert.fail("the cottage already saved the reading source"),
+    addReadingSource: async token => { tokens.push(token); return saved; },
+  };
+  const sandbox = {
+    window: {AstrBotPluginPage: bridge},
+    document: {hidden: false, getElementById: id => elements.get(id) || new Element(),
+      createElement: () => new Element(), querySelectorAll: () => [], addEventListener() {}},
+    Option: class extends Element { constructor(label, value) { super(); this.textContent = label; this.value = value; } },
+    setTimeout, clearTimeout,
+  };
+  vm.runInNewContext(source, sandbox, {filename: sourcePath});
+  await new Promise(setImmediate);
+
+  const addSource = elements.get("add-text").listeners.get("click");
+  await addSource();
+  assert.deepEqual(tokens, ["view-test"]);
+  assert.equal(reads, 2);
+  assert.equal(elements.get("editor").open, false);
+
+  saved = false;
+  await addSource();
+  assert.equal(reads, 2);
+  assert.equal(elements.get("editor").open, false);
+
+  saved = null;
+  await addSource();
+  assert.equal(elements.get("editor").open, true);
+});
+
 test("life workspace mobile compact spacing overrides roomy density in cascade order", () => {
   const cssPath = path.join(__dirname, "..", "pages", "日记与生活", "style.css");
   const css = fs.readFileSync(cssPath, "utf8");

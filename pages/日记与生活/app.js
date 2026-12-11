@@ -10,6 +10,7 @@
     configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。" };
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
+  let openingReadingSource = false;
   let embedded = false, sleepOverviewUserToggled = false, settingSleepOverview = false;
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   function setRefreshState(active) {
@@ -472,6 +473,21 @@
       }
     }
   }
+  async function openReadingSource() {
+    if (!state || busy || openingReadingSource) return;
+    openingReadingSource = true;
+    try {
+      const saved = await bridge?.addReadingSource?.(state.view_token);
+      if (saved == null && state) open("add_text");
+      if (saved === true) {
+        notice("操作已完成。");
+        await load(true);
+      }
+      if (saved != null) $("add-text").focus?.({preventScroll: true});
+    } finally {
+      openingReadingSource = false;
+    }
+  }
   function open(action, item = null) {
     dialogAction = action; dialogItem = item;
     const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境" };
@@ -539,7 +555,7 @@
   }
   $("start-host").addEventListener("click", () => hostControl("start"));
   $("stop-host").addEventListener("click", () => hostControl("stop"));
-  $("add-text").addEventListener("click", () => { if (state) open("add_text"); });
+  $("add-text").addEventListener("click", openReadingSource);
   $("start-sleep").addEventListener("click", () => open("sleep"));
   $("write-diary").addEventListener("click", () => send("diary"));
   $("older").addEventListener("click", () => { datePages[++datePage] = state.next_date; load(); });

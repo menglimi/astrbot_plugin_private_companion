@@ -1545,7 +1545,91 @@ window.CompanionProduct = (() => {
     return {host:"#manage",life:"#life/diary"+(["reading","sleep","receipts"].includes(tab)?"/"+tab:""),
       relationships:"#manage/identity-feelings",identity:"#manage/identity",persona:"#manage/governance/questionnaire",designer:"#manage/governance/questionnaire"}[name]||"";
   }
+  let activeReadingSource = null;
+  function openReadingSource(owner, context, viewToken) {
+    const dialog = document.getElementById("readingSourceDialog");
+    if (typeof dialog?.showModal !== "function") return Promise.resolve(null);
+    if (activeReadingSource) return Promise.resolve(false);
+
+    const form = dialog.querySelector("form");
+    const title = form.elements.namedItem("title");
+    const text = form.elements.namedItem("text");
+    const cancel = form.querySelector("[data-reading-source-cancel]");
+    const submit = form.querySelector("[type=submit]");
+    const status = form.querySelector("[role=alert]");
+    const listeners = new AbortController();
+    const eventOptions = {signal: listeners.signal};
+    const operations = context.lifetime.readingSourceOperations ??= new Map();
+    let saving = false;
+
+    return new Promise(resolve => {
+      function setSaving(value) {
+        saving = value;
+        form.setAttribute("aria-busy", String(value));
+        title.readOnly = text.readOnly = cancel.disabled = submit.disabled = value;
+        submit.textContent = value ? "正在收存…" : "收存原文";
+      }
+      function finish(saved) {
+        if (activeReadingSource?.finish !== finish) return;
+        activeReadingSource = null;
+        listeners.abort();
+        if (dialog.open) dialog.close();
+        form.reset();
+        status.hidden = true;
+        setSaving(false);
+        resolve(saved);
+      }
+      function showError(message) {
+        status.textContent = message;
+        status.hidden = false;
+      }
+      activeReadingSource = {owner, key: context.key, finish};
+      cancel.addEventListener("click", () => { if (!saving) finish(false); }, eventOptions);
+      dialog.addEventListener("cancel", event => {
+        event.preventDefault();
+        if (!saving) finish(false);
+      }, eventOptions);
+      dialog.addEventListener("close", () => {
+        if (!dialog.open) finish(false);
+      }, eventOptions);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (saving) return;
+        const roleApi = workspaceApi("life");
+        if (!roleApi || scopeKey() !== context.key || !owner.isConnected
+            || workspaceFrames.get(owner)?.lifetime !== context.lifetime) {
+          finish(false);
+          return;
+        }
+        const body = {action: "add_text", view_token: viewToken, title: title.value, text: text.value};
+        if (!body.title.trim() || !body.text.trim()) {
+          showError("请填写标题和原文。");
+          (!body.title.trim() ? title : text).focus();
+          return;
+        }
+        const signature = JSON.stringify(body);
+        if (!operations.has(signature)) operations.set(signature, crypto.randomUUID());
+        body.operation_key = operations.get(signature);
+        status.hidden = true;
+        setSaving(true);
+        try {
+          await api("POST", relative(roleApi) + "/command", body);
+          operations.delete(signature);
+          finish(true);
+        } catch (error) {
+          if (activeReadingSource?.finish !== finish) return;
+          setSaving(false);
+          showError(error.code === "life_view_stale"
+            ? "角色或权限已发生变化。请复制原文，刷新书架后重新打开。"
+            : error.message || "收存未完成，请核对后重试。");
+        }
+      }, eventOptions);
+      try { dialog.showModal(); } catch { finish(null); return; }
+      title.focus({preventScroll: true});
+    });
+  }
   function unmountWorkspace() {
+    activeReadingSource?.finish(false);
     for(const context of workspaceFrames.values())clearTimeout(context.loadTimer);
     for(const pending of workspaceDraftRequests.values()){
       clearTimeout(pending.timer);pending.resolve({error:"成员编辑页面已关闭，请重新读取后核对保存结果。"});
@@ -1710,6 +1794,7 @@ window.CompanionProduct = (() => {
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
+        readingSource:context.kind==="life"&&typeof document.getElementById("readingSourceDialog")?.showModal==="function",
         selection:{...selected},member_edit:context.member_edit||null,
         handoff,
         display:{role_name:roleLabel(),account_name:accountLabel(roleTarget()||{}),subject_name:subjectLabel(target()),scope_kind:context.scope_kind,
@@ -1717,8 +1802,15 @@ window.CompanionProduct = (() => {
   }
   function rebindWorkspaceContexts() {
     for (const [owner, previous] of workspaceFrames) {
-      if (!owner.isConnected) {workspaceFrames.delete(owner);continue;}
+      if (!owner.isConnected) {
+        if (activeReadingSource?.owner === owner) activeReadingSource.finish(false);
+        workspaceFrames.delete(owner);
+        continue;
+      }
       const context=workspaceContext(owner);
+      if (activeReadingSource?.owner === owner && activeReadingSource.key !== context.key) {
+        activeReadingSource.finish(false);
+      }
       context.lifetime=previous.lifetime;
       // Account and person directories have installation scope. Keep their DOM
       // and in-flight reads while the selected role's routing context changes.
@@ -1866,6 +1958,20 @@ window.CompanionProduct = (() => {
       try{ confirmed=(await window.CompanionConfirm(message.request))===true; }
       catch(error){ code=error?.code||"host_confirm_failed"; }
       send({kind:"confirm-result",requestId:message.requestId,confirmed,code});
+      return;
+    }
+    if (message.kind === "reading-source") {
+      if (context.kind !== "life" || typeof message.requestId !== "string" || message.requestId.length > 80) return;
+      let saved = false;
+      try {
+        valid();
+        if (typeof message.viewToken === "string" && message.viewToken) {
+          saved = await openReadingSource(owner, context, message.viewToken);
+        }
+      } catch (error) {
+        if (error?.code !== "scope_changed") console.warn("[CompanionV2] Reading source dialog could not open");
+      }
+      send({kind: "reading-source-result", requestId: message.requestId, saved});
       return;
     }
     if(message.kind==="designer-mode"){
