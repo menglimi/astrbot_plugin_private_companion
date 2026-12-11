@@ -110,6 +110,9 @@ window.CompanionStateMaintenance = (() => {
     typing_enabled:{label:"启用正在输入提示",type:"boolean"},
     typing_refresh_seconds:{label:"输入提示刷新间隔（秒）",type:"number",min:1,max:10},
     presence_enabled:{label:"启用 QQ 自定义短状态",type:"boolean"},
+    online_status_enabled:{label:"启用 QQ 在线状态",type:"boolean"},
+    presence_priority:{label:"QQ 状态展示优先策略",type:"select",
+      choices:{custom_first:"自定义短状态优先",online_first:"在线状态优先"}},
     ...Object.fromEntries(Object.entries(phases).map(([key,label])=>["cycle_"+key+"_days",{label:label+"天数",type:"number",max:30}])),
     /* 六阶段的能量、氛围词与提示词。能量是 -50–30 的偏移量（负值表示该阶段精力偏低），
        氛围词上限 80 字，提示词上限 512 字，三者均在「生理期参数 → 阶段表达」视图中渲染。*/
@@ -575,8 +578,18 @@ window.CompanionStateMaintenance = (() => {
   }
   function form(draft,e) {
     const values=draft.values;
-    if(draft.kind==="settings")return configGroup(1,"展示开关","关闭后不再请求对应展示；授权未通过时不会发送。",
-      ["typing_enabled","presence_enabled","typing_refresh_seconds"].map(name=>configField(name,values,e,{tile:name==="typing_refresh_seconds",help:name==="typing_refresh_seconds"?"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。":""})).join(""));
+    if(draft.kind==="settings"){
+      const hasWindowTyping=Object.hasOwn(values,"typing_enabled");
+      const typing=hasWindowTyping?configField("typing_enabled",values,e,{help:"仅对当前私聊窗口生效。"}):"";
+      const refresh=hasWindowTyping?configField("typing_refresh_seconds",values,e,{tile:true,
+        help:"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。"}):"";
+      const priority=configField("presence_priority",{...values,presence_priority:values.presence_priority??"custom_first"},e,{
+        tile:true,help:"真实回复恢复在线优先，其次是日程公开文案。其余时段按所选策略展示。"});
+      return configGroup(1,"展示开关","QQ 在线状态、自定义短状态和展示优先策略按角色保存。",
+        typing+configField("presence_enabled",values,e,{help:"将角色的公开短文案显示为 QQ 自定义短状态。"})
+        +configField("online_status_enabled",values,e,{help:"根据角色状态同步 QQ 在线或隐身。"})
+        +`<div class="state-config-grid">${priority}${refresh}</div>`);
+    }
     if(draft.kind==="home") {
       return '<aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含后台状态与日记预筛）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'
         +configGroup(1,"后台状态维护","定期更新角色的身体与心理状态，设置随当前人格共享；与「每日状态巡视」不同，巡视只定时看一眼并留记录，不改数值。",
@@ -794,9 +807,7 @@ window.CompanionStateMaintenance = (() => {
     if(checked)selected.add(value);else selected.delete(value);
     return Object.keys(spec.choices).filter(item=>selected.has(item)).join(",");
   }
-  /* 全局搜索用。role.state 这一组 85 个字段此前整组不在搜索索引里，
-     搜「生理期」「心情」都只能靠记住它在状态页的哪一格。
-     QQ 展示设置不在 definitions 里（它由 state-editor 自己渲染表单），单独补三条。 */
+  /* 展示设置使用自己的读写范围，因此单独编入状态页搜索。 */
   const presentationFields=[
     ["typing_enabled","启用正在输入提示","仅对所选私聊窗口生效；从收到消息并通过身份校验开始，持续到最后一条分段发送结束。"],
     ["typing_refresh_seconds","输入提示刷新间隔（秒）","每隔几秒续一次「正在输入」，取值 1–10。"],

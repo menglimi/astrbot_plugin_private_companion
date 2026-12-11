@@ -602,7 +602,7 @@ window.CompanionStateEditor = (() => {
           if(keys.some(key=>key.startsWith("mood_")))return "mood";
           if(keys.some(key=>key.startsWith("daily_state_patrol_")))return "patrol";
           if(keys.includes("humanized_state_intensity")||keys.includes("energy_expression_prompt"))return "energy";
-          if(keys.some(key=>["typing_enabled","typing_refresh_seconds","presence_enabled","online_status_enabled"].includes(key)))return "presentation";
+          if(keys.some(key=>fields.includes(key)))return "presentation";
           if(keys.some(key=>["health_enabled","health_expression_prompt"].includes(key)))return "health";
           if(keys.some(key=>["hunger_enabled","hunger_expression_prompt"].includes(key)))return "hunger";
         }

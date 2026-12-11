@@ -40,6 +40,57 @@ const sameList=(left,right)=>{
   left.forEach((value,index)=>assert.equal(value,right[index],`第 ${index} 项`));
 };
 
+test("QQ 展示开关保存角色级优先策略，输入提示仍属于当前私聊窗口",async()=>{
+  for(const windowSelected of [false,true]){
+    const context=vm.createContext({window:{},Intl,Date,TextEncoder,structuredClone,
+      crypto:{randomUUID:()=>"operation-1"}});
+    for(const module of ["state-maintenance.js","state-editor.js"]){
+      vm.runInContext(fs.readFileSync(path.join(pageRoot,module),"utf8"),context,{filename:module});
+    }
+    const writes=[];
+    const editor=context.window.CompanionStateEditor.create({
+      api:async(method,path,body)=>{
+        writes.push({method,path,body});
+        return {operation_id:"operation-1"};
+      },
+      changed(){},refresh:async()=>{},failed(){},
+    });
+    editor.setScope({installation_id:"install",operator_id:"operator",path:"state/target",window_selected:windowSelected});
+    editor.setStatus({
+      role_edit_token:"role-edit",edit_token:windowSelected?"window-edit":null,
+      settings:{presence_enabled:true,online_status_enabled:false,
+        ...(windowSelected?{typing_enabled:true,typing_refresh_seconds:4}:{})},
+    });
+    assert.equal(editor.open("settings"),true);
+    const html=editor.markup({feature:"presentation"});
+    assert.match(html,/data-state-field="online_status_enabled" type="checkbox"/);
+    assert.match(html,/data-state-field="presence_priority"/);
+    assert.match(html,/<option value="custom_first" selected>/);
+    assert.match(html,/<option value="online_first"/);
+    assert.equal(html.includes('data-state-field="typing_enabled"'),windowSelected);
+    assert.equal(html.includes('data-state-field="typing_refresh_seconds"'),windowSelected);
+
+    const change=(name,properties)=>editor.input({
+      target:{matches:selector=>selector==="[data-state-field]",dataset:{stateField:name},...properties},
+    });
+    change("online_status_enabled",{type:"checkbox",checked:true});
+    change("presence_priority",{type:"select-one",value:"online_first"});
+    if(windowSelected)change("typing_refresh_seconds",{type:"number",value:"6"});
+    editor.submit({target:{id:"state-edit-form"},preventDefault(){}});
+    await new Promise(setImmediate);
+    assert.equal(writes.length,1);
+    const {method,path:route,body}=writes[0];
+    assert.equal(method,"POST");
+    assert.equal(route,"state/target/command");
+    assert.equal(body.action,windowSelected?"configure":"configure_role");
+    assert.equal(body.role_edit_token,"role-edit");
+    assert.equal(body.edit_token,windowSelected?"window-edit":undefined);
+    assert.deepEqual(body.changes,{online_status_enabled:true,presence_priority:"online_first",
+      ...(windowSelected?{typing_refresh_seconds:6}:{})});
+    editor.destroy();
+  }
+});
+
 test("阶段能量接受负数，且拒绝超出 −50–30 的值",()=>{
   const m=load();
   for(const [name,value,ok] of [["cycle_menstrual_energy",-12,true],["cycle_pms_energy",-8,true],
