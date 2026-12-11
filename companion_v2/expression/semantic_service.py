@@ -78,7 +78,7 @@ class SemanticService:
             raise ValueError("reaction role count must be a bounded non-negative integer")
         self.app = app
         self.reaction_role_count = reaction_role_count
-        self.store = SemanticStore(app.runtime.data_root)
+        self.store = SemanticStore(app.runtime.data_root, persistent_reader=True)
         cache_namespace = str(app.runtime.data_root.resolve())
         self.gateway = EmbeddingGateway(
             port,
@@ -985,6 +985,7 @@ class SemanticService:
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
+        self.store.close()
 
     async def configure(self, changes, revision):
         result = self.store.configure(changes, revision)

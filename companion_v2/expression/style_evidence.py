@@ -22,6 +22,7 @@ batch without a code change.
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
@@ -480,25 +481,26 @@ class ExpressionSampleCatalog:
                     if sample.handle in known:
                         descriptions[sample.handle] = sample.text
                         known.discard(sample.handle)
-                for row in self._input_rows(context, opened_at, closed_at, limit=512):
-                    # ``sample_handle`` is the identifier this row would resolve to,
-                    # computed without re-reading the message behind it. A row that
-                    # cannot be one of the requested samples is skipped instead of
-                    # paying a source recheck per message in the window. Legacy rows
-                    # carry no identifier and keep the exact old path.
-                    reported = row["sample_handle"] if "sample_handle" in row.keys() else None
-                    if reported is not None and reported not in known:
-                        continue
-                    try:
-                        event, text = self._input_text(row, context, at, durable=durable)
-                    except TaskError:
-                        continue
-                    handle = self.input_handle(event)
-                    if handle in known:
-                        descriptions[handle] = text
-                        known.discard(handle)
-                    if not known:
-                        break
+                if known:
+                    for row in self._input_rows(context, opened_at, closed_at, limit=512):
+                        # ``sample_handle`` is the identifier this row would resolve to,
+                        # computed without re-reading the message behind it. A row that
+                        # cannot be one of the requested samples is skipped instead of
+                        # paying a source recheck per message in the window. Legacy rows
+                        # carry no identifier and keep the exact old path.
+                        reported = row["sample_handle"] if "sample_handle" in row.keys() else None
+                        if reported is not None and reported not in known:
+                            continue
+                        try:
+                            event, text = self._input_text(row, context, at, durable=durable)
+                        except TaskError:
+                            continue
+                        handle = self.input_handle(event)
+                        if handle in known:
+                            descriptions[handle] = text
+                            known.discard(handle)
+                        if not known:
+                            break
                 if known:
                     raise TaskError("expression_sample_changed", "original conversation samples are no longer available")
                 return [descriptions[handle] for handle in requested]
@@ -518,6 +520,59 @@ class ExpressionSampleCatalog:
             raise TaskError("expression_sample_changed",
                             "original expression samples are no longer available")
         return [descriptions[handle] for handle in requested]
+
+    async def describe_handles_async(self, handles, opened_at, closed_at, context, at, *,
+                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+        """Offload ``describe_handles`` SQLite evidence verification off the event loop."""
+        return await asyncio.to_thread(
+            self.describe_handles,
+            handles,
+            opened_at,
+            closed_at,
+            context,
+            at,
+            source_kind=source_kind,
+            durable=durable,
+        )
+
+    async def resolve_handles_async(self, handles, opened_at, closed_at, context, at, *,
+                                    source_kind=REPLY_SAMPLE_SOURCE):
+        """Offload ``resolve_handles`` evidence recheck off the event loop."""
+        return await asyncio.to_thread(
+            self.resolve_handles,
+            handles,
+            opened_at,
+            closed_at,
+            context,
+            at,
+            source_kind=source_kind,
+        )
+
+    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None):
+        """Offload ``new_inputs`` SQLite scan off the event loop."""
+        return await asyncio.to_thread(
+            self.new_inputs,
+            context,
+            at,
+            after_sequence=after_sequence,
+            window_hours=window_hours,
+            member_ids=member_ids,
+        )
+
+    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None):
+        """Offload ``inspect_inputs`` SQLite scan off the event loop."""
+        return await asyncio.to_thread(
+            self.inspect_inputs,
+            context,
+            at,
+            window_hours=window_hours,
+            sample_chars=sample_chars,
+            member_ids=member_ids,
+        )
+
+    async def collect_async(self, context, at, **kwargs):
+        """Offload ``collect`` SQLite sample collection off the event loop."""
+        return await asyncio.to_thread(self.collect, context, at, **kwargs)
 
     def catalogue(self, samples):
         return [{"handle": item.handle, "text": item.text} for item in samples.samples]

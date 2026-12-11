@@ -43,6 +43,7 @@ DEFAULT_MAX_RECORDS = 64
 _MAX_STACK_FRAMES = 4
 _MAX_STACK_WALK = 64
 _MAX_DEBUG_LAGS = 32
+_LAUNCHER_FRAME_BASENAMES = frozenset({"main.py", "launch_backend.py", "runpy.py"})
 
 
 def _compute_stdlib_roots() -> tuple[str, ...]:
@@ -89,16 +90,31 @@ def _compact_frame_path(filename: str) -> str:
     return "".join(char if char.isprintable() else "?" for char in relative[-160:]) or "<unknown>"
 
 
+def _is_launcher_only_app_frames(filenames: list[str]) -> bool:
+    """Return True when every kept app frame is a top-level launcher entrypoint."""
+    if not filenames:
+        return False
+    for raw in filenames:
+        base = raw.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base not in _LAUNCHER_FRAME_BASENAMES:
+            return False
+    return True
+
+
 def extract_blocker_stack(frame: Any, *, max_frames: int = _MAX_STACK_FRAMES) -> tuple[str, ...]:
     """Extract a compact top-N stack summary from a live frame (innermost first).
 
     Prefers application frames by skipping stdlib/asyncio boilerplate, falling
     back to the innermost raw frames if the thread is purely inside stdlib/C wait.
+    When every remaining app frame is only a top-level launcher frame (e.g.
+    ``main.py`` / ``launch_backend.py``), prepend the innermost raw stdlib/C
+    frame so OS/socket/path stalls remain immediately legible.
     """
     if frame is None or max_frames <= 0:
         return ()
     all_frames: list[str] = []
     app_frames: list[str] = []
+    app_filenames: list[str] = []
     current = frame
     depth = 0
     while current is not None and depth < _MAX_STACK_WALK:
@@ -113,10 +129,21 @@ def extract_blocker_stack(frame: Any, *, max_frames: int = _MAX_STACK_FRAMES) ->
         all_frames.append(entry)
         if not _is_boilerplate_frame(filename):
             app_frames.append(entry)
+            app_filenames.append(filename)
             if len(app_frames) >= max_frames:
                 break
         current = getattr(current, "f_back", None)
-    selected = app_frames if app_frames else all_frames
+    if app_frames:
+        if (
+            all_frames
+            and all_frames[0] not in app_frames
+            and _is_launcher_only_app_frames(app_filenames)
+        ):
+            selected = [all_frames[0], *app_frames]
+        else:
+            selected = app_frames
+    else:
+        selected = all_frames
     return tuple(selected[:max_frames])
 
 

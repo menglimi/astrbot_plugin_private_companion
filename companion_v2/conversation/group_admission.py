@@ -414,9 +414,10 @@ class GroupReplyAdmission:
 
     def _current_core_turns(self, context, instruction, at, *, instruction_digest=None):
         reset = boundary(self.runtime, context.scope)
+        expected_digest = instruction_digest or digest(instruction)
         return [turn for turn in self._core_turns(context)
                 if turn.get("scope_key") == context.scope.key
-                and turn.get("instruction_digest") == (instruction_digest or digest(instruction))
+                and turn.get("instruction_digest") == expected_digest
                 and (when := parse_moment(turn.get("admitted_at"))) is not None and when <= at
                 and (reset is None or stamp(when) > reset["reset_at"])]
 
