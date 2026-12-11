@@ -503,3 +503,107 @@ test("前端白盒预览公式与后端 PersonaSoulProfile 1-to-1 对齐", () =>
   assert.strictEqual(expressive.autoVoice, 0.325);
   assert.strictEqual(expressive.cadenceMultiplier, 0.80);
 });
+
+test("全局搜索注册覆盖灵魂预设、六维滑块与世界观时代称呼", () => {
+  const registered = new Map();
+  const windowObj = {
+    CompanionSearchRegistry: {
+      register(id, provider) {
+        registered.set(id, provider);
+      },
+    },
+  };
+  const ctx = vm.createContext({
+    window: windowObj,
+    globalThis: {},
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    Math,
+    Date,
+  });
+  vm.runInContext(fs.readFileSync(JS_PATH, "utf8"), ctx);
+  assert.ok(registered.has("module.soulPanel"), "soul-panel.js 必须向 CompanionSearchRegistry 注册 module.soulPanel");
+  const entries = registered.get("module.soulPanel")();
+  const fields = new Set(entries.map(item => item.field));
+  for (const requiredField of [
+    "soul_presets",
+    "role.soul.profile_enabled",
+    "soul_profile.clinginess",
+    "soul_profile.tsundere",
+    "soul_profile.night_owl",
+    "soul_profile.humor_edge",
+    "soul_profile.voice_affinity",
+    "soul_profile.poke_affinity",
+    "soul_profile.worldview_era",
+  ]) {
+    assert.ok(fields.has(requiredField), `缺少全局搜索条目：${requiredField}`);
+  }
+  const presetEntry = entries.find(item => item.field === "soul_presets");
+  assert.strictEqual(presetEntry.location.root, "#soulPresetsWorkspace");
+  const clingyEntry = entries.find(item => item.field === "soul_profile.clinginess");
+  assert.strictEqual(clingyEntry.location.root, "#soulProfileWorkspace");
+  assert.strictEqual(clingyEntry.location.selector, '[data-soul-slider="clinginess"]');
+});
+
+test("灵魂画像行为联动总开关默认关闭（role.soul.profile_enabled = false），显式勾选才提交开启并复用稳定 operation_key", async () => {
+  let failOnce = true;
+  const {page, calls} = loadSoulPage({
+    handler: async (method, endpoint, body) => {
+      if (method === "GET" && endpoint === "soul/profile") {
+        return {
+          ...SAMPLE_PROFILE,
+          profile_enabled: false,
+          profile_enabled_field: "role.soul.profile_enabled",
+        };
+      }
+      if (method === "POST" && endpoint === "soul/profile") {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient network error");
+        }
+        return {
+          ...SAMPLE_PROFILE,
+          profile_enabled: Boolean(body.profile_enabled),
+          edit_token: "tok-profile-optin-2",
+        };
+      }
+      return SAMPLE_PROFILE;
+    },
+  });
+  const host = createStubHost();
+  page.mountProfile(host);
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.ok(host.innerHTML.includes("data-soul-profile-enabled"), "必须渲染行为联动总开关");
+  assert.ok(host.innerHTML.includes("默认关闭 · 仅预览"), "默认关闭时必须展示显式状态徽标");
+  assert.ok(!host.innerHTML.includes("data-soul-profile-enabled checked"), "总开关默认不可勾选");
+  assert.strictEqual(page.isDirty(), false);
+
+  host.emit("change", {target: {dataset: {soulProfileEnabled: ""}, checked: true}});
+  assert.strictEqual(page.isDirty(), true);
+  assert.ok(host.innerHTML.includes("联动已开启"));
+
+  // First save fails transiently; retry MUST reuse the exact same operation_key!
+  host.emit("click", {target: {closest: sel => (sel === "[data-soul-profile-action]" ? {dataset: {soulProfileAction: "save"}} : null)}});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  host.emit("click", {target: {closest: sel => (sel === "[data-soul-profile-action]" ? {dataset: {soulProfileAction: "save"}} : null)}});
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  const postCalls = calls.filter(c => c.method === "POST" && c.endpoint === "soul/profile");
+  assert.strictEqual(postCalls.length, 2);
+  assert.strictEqual(postCalls[0].body.profile_enabled, true);
+  assert.strictEqual(postCalls[1].body.profile_enabled, true);
+  assert.ok(postCalls[0].body.operation_key, "POST /soul/profile 必须携带稳定 operation_key");
+  assert.strictEqual(postCalls[0].body.operation_key, postCalls[1].body.operation_key, "同草稿重试必须复用相同 operation_key");
+  page.unmountProfile();
+});

@@ -752,6 +752,8 @@ window.CompanionSoulPage = (() => {
     feedbackError: false,
     data: null,
     editToken: "",
+    pendingSaveOpKey: "",
+    pendingSaveSignature: "",
     baseline: null,
     draft: null,
     listeners: [],
@@ -759,6 +761,7 @@ window.CompanionSoulPage = (() => {
   };
 
   const DRAFT_COMPARE_FIELDS = [
+    "profile_enabled",
     ...TRAIT_SPECS.map(s => s.key),
     "worldview_era",
     "allowance_metaphor",
@@ -766,6 +769,7 @@ window.CompanionSoulPage = (() => {
   ];
 
   const DRAFT_FIELD_LABELS = {
+    profile_enabled: "灵魂画像行为联动总开关",
     clinginess: "黏人度",
     tsundere: "傲娇度",
     night_owl: "夜猫子",
@@ -780,6 +784,7 @@ window.CompanionSoulPage = (() => {
   function makeDraftFromData(data) {
     const p = data?.profile || {};
     return {
+      profile_enabled: Boolean(data?.profile_enabled === true),
       clinginess: clamp01(p.clinginess, 0.5),
       tsundere: clamp01(p.tsundere, 0.25),
       night_owl: clamp01(p.night_owl, 0.4),
@@ -923,16 +928,27 @@ window.CompanionSoulPage = (() => {
           <div class="soul-head-copy">
             <div class="soul-eyebrow-row">
               <span class="soul-eyebrow">白盒行为画像</span>
+              <span class="soul-badge ${d.profile_enabled ? "is-ok" : "is-warn"}" data-soul-enabled-badge>${d.profile_enabled ? "联动已开启" : "默认关闭 · 仅预览"}</span>
               <span class="soul-badge is-accent" data-soul-source>${esc(sourceLabel)}</span>
               <span class="soul-badge is-mono" title="当前宿主人设 SHA-256 指纹">指纹 #${esc(shortHash)}</span>
               ${d.manual_override_lock ? `<span class="soul-badge is-warn">已锁定手动微调</span>` : ""}
               <span class="soul-badge is-warn" data-soul-dirty-pill${dirtyNow ? "" : " hidden"}>有未保存修改</span>
             </div>
             <h3 class="soul-title">角色灵魂画像</h3>
-            <p class="soul-subtitle">一次离线识别人设气质并持久化保存；切换人设时按指纹自动刷新（开启锁定则保留你的手动微调）。</p>
+            <p class="soul-subtitle">一次离线识别人设气质并持久化保存；默认仅白盒预览，显式开启总开关后才参与调节主动语感与联系节奏。</p>
           </div>
           <button type="button" class="soul-btn is-ghost" data-soul-profile-action="reload"${profile.busy ? " disabled" : ""}>刷新</button>
         </div>
+
+        <label class="soul-optin-card${d.profile_enabled ? " is-enabled" : ""}" data-soul-optin-card>
+          <input type="checkbox" data-soul-profile-enabled${d.profile_enabled ? " checked" : ""}>
+          <span class="soul-optin-copy">
+            <strong>启用灵魂画像行为联动（默认关闭）</strong>
+            <small>${d.profile_enabled
+              ? "已显式开启：当前私聊角色将按下方参数温和调节未回追问间隔、发前轻戳与投递层自动语音比例。"
+              : "当前关闭（role.soul.profile_enabled = false）：可自由查看、识别与微调画像草稿，但绝不自动改动主动语音、拍一拍或联系节奏。"}</small>
+          </span>
+        </label>
 
         <div class="soul-redline-note">
           <strong>只驱动程序节奏 · 绝不向对话提示词注入扁平数值</strong>
@@ -1035,6 +1051,8 @@ window.CompanionSoulPage = (() => {
       if (ticket !== profile.version) return;
       profile.data = data;
       profile.editToken = String(data?.edit_token || "");
+      profile.pendingSaveOpKey = "";
+      profile.pendingSaveSignature = "";
       profile.draft = makeDraftFromData(data);
       profile.baseline = makeDraftFromData(data);
       profile.dirty = false;
@@ -1056,7 +1074,9 @@ window.CompanionSoulPage = (() => {
     profile.feedback = "";
     profile.feedbackError = false;
     const lockFlag = forceLock === true ? true : Boolean(profile.draft.manual_override_lock);
+    const editToken = String(profile.editToken || profile.data?.edit_token || "");
     const payload = {
+      profile_enabled: Boolean(profile.draft.profile_enabled),
       clinginess: clamp01(profile.draft.clinginess, 0.5),
       tsundere: clamp01(profile.draft.tsundere, 0.25),
       night_owl: clamp01(profile.draft.night_owl, 0.4),
@@ -1066,14 +1086,22 @@ window.CompanionSoulPage = (() => {
       worldview_era: profile.draft.worldview_era || "modern",
       allowance_metaphor: String(profile.draft.allowance_metaphor || "").trim() || "零花钱",
       manual_override_lock: lockFlag,
-      edit_token: String(profile.editToken || profile.data?.edit_token || ""),
+      edit_token: editToken,
     };
+    const signature = JSON.stringify(payload);
+    if (!profile.pendingSaveOpKey || profile.pendingSaveSignature !== signature) {
+      profile.pendingSaveSignature = signature;
+      profile.pendingSaveOpKey = `soul-profile-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    }
+    payload.operation_key = profile.pendingSaveOpKey;
     renderProfile();
     try {
       const saved = await requestSoul("POST", "profile", payload);
       if (ticket !== profile.version) return true;
       profile.data = saved;
       profile.editToken = String(saved?.edit_token || "");
+      profile.pendingSaveOpKey = "";
+      profile.pendingSaveSignature = "";
       profile.draft = makeDraftFromData(saved);
       profile.baseline = makeDraftFromData(saved);
       profile.dirty = false;
@@ -1191,6 +1219,12 @@ window.CompanionSoulPage = (() => {
   function onProfileChange(event) {
     if (!profile.draft) return;
     const target = event.target;
+    if (target?.dataset && "soulProfileEnabled" in target.dataset) {
+      profile.draft.profile_enabled = Boolean(target.checked);
+      syncDirtyIndicators();
+      renderProfile();
+      return;
+    }
     if (target?.dataset && "soulLock" in target.dataset) {
       profile.draft.manual_override_lock = Boolean(target.checked);
       syncDirtyIndicators();
@@ -1296,6 +1330,77 @@ window.CompanionSoulPage = (() => {
     unmountPresets();
     unmountProfile();
   }
+
+  window.CompanionSearchRegistry?.register?.("module.soulPanel", () => [
+    {
+      group: "soul.presets",
+      groupTitle: "主动与联系 · 灵魂预设",
+      section: "presets",
+      sectionTitle: "开箱即活 · 灵魂预设",
+      field: "soul_presets",
+      label: "灵魂预设（安静轻伴 / 自然日常 / 热恋高黏）",
+      help: "一键预览并原子应用三档主动联系、状态日程、作息日记与衣柜穿搭预设。",
+      aliases: ["开箱即活", "三档预设", "安静轻伴", "自然日常", "热恋高黏", "灵魂预设", "lhys"],
+      location: {
+        next: "manage", tab: "contact",
+        root: "#soulPresetsWorkspace",
+        selector: "#soulPresetsWorkspace",
+        scopeRequirement: "private",
+        scopeHint: "灵魂预设为私聊角色专属设置；请切换到私聊窗口后配置。",
+      },
+    },
+    {
+      group: "soul.profile",
+      groupTitle: "自我 · 角色灵魂画像",
+      section: "optin",
+      sectionTitle: "行为联动总开关",
+      field: "role.soul.profile_enabled",
+      label: "角色灵魂画像 · 行为联动总开关（默认关闭）",
+      help: "显式控制当前私聊角色是否启用灵魂画像联动主动语音、拍一拍与未回追问节奏；默认关闭，零隐式改写。",
+      aliases: ["role.soul.profile_enabled", "灵魂画像总开关", "灵魂画像开关", "行为联动开关", "白盒灵魂开关"],
+      location: {
+        next: "manage", tab: "governance", subtab: "profile",
+        root: "#soulProfileWorkspace",
+        selector: "[data-soul-profile-enabled]",
+        scopeRequirement: "private",
+        scopeHint: "角色灵魂画像总开关仅对私聊角色生效；请切换到私聊窗口后配置。",
+      },
+    },
+    ...TRAIT_SPECS.map(spec => ({
+      group: "soul.profile",
+      groupTitle: "自我 · 角色灵魂画像",
+      section: "traits",
+      sectionTitle: "白盒行为参数",
+      field: `soul_profile.${spec.key}`,
+      label: `角色灵魂画像 · ${spec.label}`,
+      help: `${spec.hint}（仅作用于程序节奏与投递策略，绝不向模型提示词注入数值标签）。`,
+      aliases: ["灵魂画像", "白盒灵魂", spec.label, spec.low, spec.high, spec.key],
+      location: {
+        next: "manage", tab: "governance", subtab: "profile",
+        root: "#soulProfileWorkspace",
+        selector: `[data-soul-slider="${spec.key}"]`,
+        scopeRequirement: "private",
+        scopeHint: "角色灵魂画像仅对私聊角色生效；请切换到私聊窗口后编辑。",
+      },
+    })),
+    {
+      group: "soul.profile",
+      groupTitle: "自我 · 角色灵魂画像",
+      section: "worldview",
+      sectionTitle: "时代与经费称呼",
+      field: "soul_profile.worldview_era",
+      label: "角色灵魂画像 · 世界观时代与零花钱称呼",
+      help: "配置角色的现代日常、校园青春、古风江湖、奇幻异界或科幻星际时代标签及生活化经费称呼。",
+      aliases: ["世界观时代", "零花钱称呼", "饭卡", "银两", "金币", "星币", "灵魂锁定", "manual_override_lock"],
+      location: {
+        next: "manage", tab: "governance", subtab: "profile",
+        root: "#soulProfileWorkspace",
+        selector: "[data-soul-metaphor-input], [data-soul-lock]",
+        scopeRequirement: "private",
+        scopeHint: "角色灵魂画像仅对私聊角色生效；请切换到私聊窗口后编辑。",
+      },
+    },
+  ]);
 
   return {
     mount,
