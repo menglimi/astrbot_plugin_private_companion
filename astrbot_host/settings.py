@@ -174,6 +174,7 @@ class HostSettings:
     replacement_rules: str = "[]"
     fallback_on_refusal: bool = False
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
+    strip_completed_turn_reasoning: bool = True
 
     @property
     def installation_id(self) -> str:
@@ -296,6 +297,7 @@ class HostSettings:
                 _integer(runtime.get("queued_per_lane", 64), minimum=1, maximum=10_000),
                 _integer(runtime.get("retained_tasks", 10_000), minimum=1, maximum=100_000),
             ),
+            strip_completed_turn_reasoning=_boolean(runtime.get("strip_completed_turn_reasoning", True)),
         )
 
     def require_ready(self, *, require_enabled: bool = True) -> None:

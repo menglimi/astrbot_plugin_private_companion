@@ -4335,15 +4335,27 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.telegram_request import protect_telegram_messages
         protect_telegram_messages(event, run_context)
 
+    def _strip_completed_turn_reasoning_enabled(self) -> bool:
+        config = getattr(self, "config", None)
+        runtime = config.get("runtime") if isinstance(config, Mapping) else None
+        if isinstance(runtime, Mapping) and "strip_completed_turn_reasoning" in runtime:
+            return bool(runtime["strip_completed_turn_reasoning"])
+        return True
+
     @filter.on_agent_begin(priority=-1000000)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
         if _is_host_wakeup_event(event):
             return
+        strip_reasoning = self._strip_completed_turn_reasoning_enabled()
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
-        if install_core_reply_wire_projection(event, run_context):
+        if install_core_reply_wire_projection(
+            event, run_context, strip_completed_turn_reasoning=strip_reasoning,
+        ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
-        repair_run_context_history(event, run_context)
+        repair_run_context_history(
+            event, run_context, strip_completed_turn_reasoning=strip_reasoning,
+        )
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):

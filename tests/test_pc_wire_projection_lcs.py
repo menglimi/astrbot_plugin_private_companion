@@ -305,6 +305,87 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         restore_core_reply_wire_projection(event, runner.run_context)
         self.assertIsNone(event.get_extra(CORE_WIRE_PROJECTION_EXTRA))
 
+    async def test_wrappers_forward_extra_provider_kwargs_cleanly(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-kwargs-1")
+        msgs = [Message(role="system", content="sys"), Message(role="user", content="hi")]
+        req = NS(func_tool=ToolSet(tools=[]))
+        sentinel_provider = object()
+
+        received_recorded: list[dict] = []
+
+        class _Runner430WithProvider(_FakeRunner430):
+            async def _recorded_responses(self, payload, *, contexts, streaming, provider=None):
+                received_recorded.append({"contexts": list(contexts), "streaming": streaming, "provider": provider})
+                yield LLMResponse(role="assistant", completion_text="ok")
+
+        runner430 = _Runner430WithProvider(event, req, msgs)
+        self.assertTrue(install_core_reply_wire_projection(event, runner430.run_context))
+        got = [
+            resp
+            async for resp in runner430._recorded_responses(
+                {"func_tool": req.func_tool},
+                contexts=runner430.run_context.messages,
+                streaming=True,
+                provider=sentinel_provider,
+            )
+        ]
+        self.assertEqual(len(got), 1)
+        self.assertEqual(len(received_recorded), 1)
+        self.assertIs(received_recorded[0]["provider"], sentinel_provider)
+        self.assertTrue(received_recorded[0]["streaming"])
+        restore_core_reply_wire_projection(event, runner430.run_context)
+
+        event2 = _FakeEvent()
+        mark_managed_turn(event2, channel="private", event_ref="ev-kwargs-2")
+        received_sanitize: list[tuple] = []
+
+        class _RunnerSanitizeWithProvider(_FakeRunner429):
+            def _sanitize_contexts_for_provider(self, contexts, *, provider=None):
+                received_sanitize.append((list(contexts), provider))
+                return contexts
+
+        runner429 = _RunnerSanitizeWithProvider(event2, req, msgs)
+        self.assertTrue(install_core_reply_wire_projection(event2, runner429.run_context))
+        out = runner429._sanitize_contexts_for_provider(runner429.run_context.messages, provider=sentinel_provider)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(len(received_sanitize), 1)
+        self.assertIs(received_sanitize[0][1], sentinel_provider)
+        restore_core_reply_wire_projection(event2, runner429.run_context)
+
+    def test_strip_completed_turn_reasoning_toggle_preserves_historical_think_when_disabled(self):
+        from astrbot_host.core_reply_history_guard import repair_request_history
+        from astrbot_host.settings import HostSettings
+
+        self.assertTrue(HostSettings.parse({}).strip_completed_turn_reasoning)
+        self.assertFalse(
+            HostSettings.parse({"runtime": {"strip_completed_turn_reasoning": False}}).strip_completed_turn_reasoning
+        )
+
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-toggle-off")
+        messages = [
+            Message(role="user", content="上一轮"),
+            Message(role="assistant", content=[ThinkPart(think="旧思考"), TextPart(text="旧回复")]),
+            Message(role="user", content="本轮"),
+        ]
+        req = NS(prompt="本轮", contexts=list(messages), func_tool=ToolSet(tools=[]))
+
+        projected_off, stats_off = project_wire_messages(
+            messages, event=event, req=req, strip_completed_turn_reasoning=False,
+        )
+        self.assertEqual(stats_off.reasoning_trimmed, 0)
+        self.assertTrue(any(part.type == "think" for part in projected_off[1].content))
+
+        projected_on, stats_on = project_wire_messages(
+            messages, event=event, req=req, strip_completed_turn_reasoning=True,
+        )
+        self.assertEqual(stats_on.reasoning_trimmed, 1)
+        self.assertFalse(any(part.type == "think" for part in projected_on[1].content))
+
+        repair_request_history(event, req, strip_completed_turn_reasoning=False)
+        self.assertTrue(any(part.type == "think" for part in req.contexts[1].content))
+
     def test_telegram_clean_history_avoids_copy_or_reassignment(self):
         token = "123456:SECRET_TG_TOKEN"
         event = NS(bot=NS(token=token), platform_meta=NS(name="telegram"))

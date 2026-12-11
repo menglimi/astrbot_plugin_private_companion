@@ -1226,6 +1226,13 @@
       if (field.startsWith("forward_")) {
         return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace", targetField: field.slice("forward_".length) };
       }
+      if (field === "strip_completed_turn_reasoning") {
+        return {
+          next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+          selector: "#maintenanceWorkspace",
+          hostConfigHint: "「清理已完成轮次的历史思考过程」为插件全局配置（默认开启，可减少长上下文思考链回传并省 Token，同时严格保留签名思考块与当前工具循环），请在 AstrBot 后台「插件配置 → 运行」中修改。",
+        };
+      }
       return {
         next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
         selector: "#maintenanceWorkspace",
@@ -2416,6 +2423,10 @@
       "storage.retention_count": ["备份保留份数", "保留份数", "备份数量"],
       "weather.api_key": ["和风天气 API Key", "天气 API Key", "天气密钥"],
       "weather.jwt_private_key": ["和风天气私钥", "和风 JWT 私钥", "天气私钥"],
+      "runtime.strip_completed_turn_reasoning": [
+        "清理历史思考", "思考过程剥离", "思考清理", "reasoning", "reasoning_content",
+        "省 Token", "省token", "历史思考过程", "思考链清理", "strip_completed_turn_reasoning",
+      ],
     };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
