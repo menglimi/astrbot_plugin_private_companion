@@ -868,8 +868,9 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         old_authorize = AsyncMock(return_value=Outcome.failed(
             "host_not_claimed", "the native event is outside the active configured targets"))
         on_denied = Mock()
+        old_owner = object()
         ENTRY.prepare_core_reply_event(
-            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=object())
+            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=old_owner)
         ENTRY.activate_core_reply_delivery_guard(event)
 
         with self.assertRaises(TaskError):
@@ -888,6 +889,14 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
 
         await plugin.guard_companion_core_delivery(event)
         state = event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)
+        self.assertIs(state["owner"], old_owner)
+        self.assertTrue(state["denial_notified"])
+        new_authorize.assert_not_awaited()
+
+        require_running = Mock()
+        plugin.staging.session.application = NS(require_running=require_running)
+        await plugin.guard_companion_core_delivery(event)
+        require_running.assert_called_once()
         self.assertIs(state["owner"], plugin._core_reply_owner_token())
         self.assertFalse(state["denial_notified"])
 
