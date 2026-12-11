@@ -55,6 +55,43 @@ class CoreReplyEvent:
 
 
 class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_group_bare_mention_prefers_the_same_speakers_unanswered_text(self):
+        from astrbot.core.agent.message import TextPart
+        from astrbot.core.message.components import At, Plain
+        from astrbot.core.provider.entities import ProviderRequest
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.staging = NS()
+        native_prompt = (
+            "注意，你正在社交媒体上中与用户进行聊天，用户只是通过@来唤醒你，但并未在这条消息中输入内容，他可能会在接下来一条发送他想发送的内容。"
+            "你友好地询问用户想要聊些什么或者需要什么帮助，回复要符合人设，不要太过机械化。"
+            "请注意，你仅需要输出要回复用户的内容，不要输出其他任何东西"
+        )
+        group_history = TextPart(text="[甲/20:01:20]: 扣掉的发给我吧\n[乙/20:01:24]: 刚回家")
+        for group_id, components, use_continuation in (
+            ("group", [At(qq="100")], True),
+            ("group", [At(qq="201")], False),
+            ("group", [At(qq="100"), Plain("在吗")], False),
+            ("", [At(qq="100")], False),
+        ):
+            with self.subTest(group_id=group_id, components=components):
+                event = CoreReplyEvent()
+                event.message_obj = NS(group_id=group_id, self_id="100", message=components)
+                wrapped_prompt = f"[回复风格] {native_prompt} [结束]"
+                request = ProviderRequest(prompt=wrapped_prompt, extra_user_content_parts=[group_history])
+
+                await plugin.prepare_companion_core_request(event, request)
+
+                self.assertEqual(request.extra_user_content_parts, [group_history])
+                if use_continuation:
+                    self.assertTrue(request.prompt.startswith("[回复风格] "))
+                    self.assertTrue(request.prompt.endswith(" [结束]"))
+                    self.assertIn("先看同一发言人刚在本群说过的话", request.prompt)
+                    self.assertIn("衔接明确且你还没回应过前文时，直接接着答", request.prompt)
+                    self.assertNotIn("他可能会在接下来一条发送", request.prompt)
+                else:
+                    self.assertEqual(request.prompt, wrapped_prompt)
+
     async def test_private_text_image_quote_and_followup_reach_one_latest_event(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         target = NS(key="target", target_id="target")

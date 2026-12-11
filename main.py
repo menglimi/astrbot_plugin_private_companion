@@ -87,7 +87,7 @@ from .astrbot_host.core_reply_turn_gate import close_core_reply_turn, install_co
 from .astrbot_host.core_reply_tool_guard import (
     close_core_reply_tool_guard, install_core_reply_tool_guard, managed_turn, mark_managed_turn,
 )
-from .astrbot_host.core_reply_mentions import prepare_bare_mention_request
+from .astrbot_host.core_reply_mentions import prefer_group_mention_continuation, prepare_bare_mention_request
 from .astrbot_host.core_reply_forwards import (
     PARSED_FORWARDS_EXTRA,
     _extract_reply_snippet,
@@ -3548,6 +3548,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
+        # The built-in empty-mention handler can reach this hook before companion intake.
+        prefer_group_mention_continuation(event, req)
         # Never mutate req.contexts in place here: AstrBot 4.30's
         # ConversationHistoryObserver treats any in-place history rewrite as
         # context.rebased(origin="plugin"), which rewrites persisted history and

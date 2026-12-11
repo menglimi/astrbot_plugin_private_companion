@@ -4,11 +4,56 @@ from collections.abc import Mapping
 import logging
 import re
 
+from companion_v2.adapters.astrbot.group_mentions import component_kind
 from companion_v2.conversation.group_timing import SELF_MENTION
+from companion_v2.conversation.participation_prompts import BARE_GROUP_MENTION_GUIDANCE
 
 
 logger = logging.getLogger(__name__)
 BARE_MENTION_SENTINEL_PROMPT = " "
+
+
+# AstrBot 4.29 embeds the Chinese text in the handler. Newer versions
+# localize it separately. Match the complete text to preserve prompt wrappers.
+_HOST_EMPTY_MENTION_PROMPTS = {
+    (
+        "注意，你正在社交媒体上中与用户进行聊天，用户只是通过@来唤醒你，但并未在这条消息中输入内容，他可能会在接下来一条发送他想发送的内容。"
+        "你友好地询问用户想要聊些什么或者需要什么帮助，回复要符合人设，不要太过机械化。"
+        "请注意，你仅需要输出要回复用户的内容，不要输出其他任何东西"
+    ): f"当前发言人单独 @ 了你。{BARE_GROUP_MENTION_GUIDANCE}只输出要发到群里的回复。",
+    (
+        "Note: You are chatting with a user on social media. The user just mentioned or called your name "
+        "without typing a message yet, and will probably send their actual message next. "
+        "Greet them warmly in character and ask what they would like to talk about or need help with, "
+        "keeping it natural and not robotic. Output only your reply to the user and nothing else."
+    ): (
+        "The current speaker sent a standalone mention. Check what that same person just said in this "
+        "group, using timing, topic and addressee to judge whether the mention continues their message. "
+        "Keep each speaker's messages distinct even if others spoke in between. When the connection is "
+        "clear and you have yet to respond, answer their earlier message directly. If the connection is "
+        "unclear or there is no relevant message, ask briefly in character. Output only the group reply."
+    ),
+}
+
+
+def prefer_group_mention_continuation(event, request):
+    """Replace AstrBot's bare self-mention prompt on group requests only."""
+    message = getattr(event, "message_obj", None)
+    if not getattr(message, "group_id", None):
+        return
+    parts = getattr(message, "message", None) or ()
+    if len(parts) != 1 or component_kind(parts[0]) != "At":
+        return
+    bot_id = getattr(message, "self_id", None)
+    if not bot_id or str(getattr(parts[0], "qq", "")) != str(bot_id):
+        return
+    prompt = getattr(request, "prompt", None)
+    if not isinstance(prompt, str):
+        return
+    for original, replacement in _HOST_EMPTY_MENTION_PROMPTS.items():
+        if original in prompt:
+            request.prompt = prompt.replace(original, replacement)
+            return
 
 
 async def _resolve_session_conversation(event, native_context):
