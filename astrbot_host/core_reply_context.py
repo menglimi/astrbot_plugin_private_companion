@@ -905,11 +905,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         or ""
     )
     if context.scope.kind is ScopeKind.GROUP:
-        pin_context_key = (
-            "group:" + digest((context.scope.installation_id, context.scope.platform,
-                               context.scope.account_id, context.scope.bot_id,
-                               context.scope.native_scope_id, pin_role_subject))
-        )
+        group_route = tuple(getattr(context.scope, field, None) for field in (
+            "installation_id", "platform", "account_id", "bot_id", "native_scope_id",
+        ))
+        pin_context_key = "group:" + digest((*group_route, pin_role_subject)) if all(group_route) else ""
     else:
         pin_context_key = str(getattr(context, "key", "") or "")
     pin_day = ""

@@ -892,6 +892,7 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         (await self.controller.initialize_profile()).unwrap()
         original = deepcopy(self.controller.config)
         manifest = self.controller.authority.read(MANIFEST)
+        await self.controller.session.close()
         self.controller.runtime.close()
         self.controller.runtime = self.controller.authority = None
         self.controller.session = self.controller.last_session = None

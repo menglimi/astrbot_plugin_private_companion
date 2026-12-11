@@ -1418,7 +1418,7 @@ class AstrBotMultiController:
                 previous_session = self.session
                 restore_running = bool(previous_session is not None
                     and previous_session.application.state == "running")
-                if previous_session is not None and previous_session.application.state not in ("new", "stopped"):
+                if previous_session is not None and previous_session.application.state != "stopped":
                     self._accepting = False
                     report = await previous_session.close(grace_seconds=2.0)
                     if getattr(report, "state", None) != "stopped":

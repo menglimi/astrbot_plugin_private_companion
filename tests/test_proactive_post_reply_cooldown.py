@@ -351,16 +351,10 @@ class ProactivePostReplyCooldownTests(ContactScheduleFixture, unittest.IsolatedA
             self.settings(app, {"enable_llm_proactive_persona_judge": True}).unwrap()
             self.advance(app, 10)
 
-        # Attach an expression_review stub that rewrites the body after persona_judge approves.
-        class FakeReviewer:
-            async def review(self, _run, _req, _draft, *, protected_statements=()):
-                return rewritten_text
-
-        app.proactive.expression_review = FakeReviewer()
-
         async def compose_or_judge(envelope):
             if any(item.purpose == persona_judge.DRAFT_PURPOSE for item in envelope.original.context.materials):
-                return answered(json.dumps({"decision": "send", "score": 88, "reason": "自然贴合"}, ensure_ascii=False))
+                return answered(json.dumps({"decision": "rewrite", "score": 88, "reason": "调整措辞",
+                                            "category": "wording", "text": rewritten_text}, ensure_ascii=False))
             return answered(json.dumps({"decision": "send", "text": "刚才路过巷口闻到桂花香了。"}, ensure_ascii=False))
 
         self.model_behavior = compose_or_judge
@@ -379,7 +373,10 @@ class ProactivePostReplyCooldownTests(ContactScheduleFixture, unittest.IsolatedA
                           return_value=(SimpleNamespace(
                               owner="role.expression", purpose="expression_style_rule",
                               payload="保持口语自然", state=ContributionState.READY,
-                          ),)):
+                          ),)), \
+             patch.object(app.proactive, "recent_contact_cooldown_blocking", return_value=False), \
+             patch.object(app.proactive, "other_contact_sent_since",
+                          return_value=(scenario == "cooldown")):
             task = (await app.proactive.contact(
                 context, opp, (intent,), role_instruction=in1.instruction,
                 selection_seed=opp.opportunity_id, automatic_origin=origin,
@@ -430,6 +427,18 @@ class ProactivePostReplyCooldownTests(ContactScheduleFixture, unittest.IsolatedA
             expected_skip="duplicate",
             expected_dedup="exact_repeat",
         )
+
+    async def test_judge_cooldown_resolves_without_a_model_call(self):
+        await self._run_deferred_expression_review_case(
+            scenario="cooldown",
+            rewritten_text="今天风很舒服。",
+            expected_skip="recent_contact_cooldown",
+            expected_dedup=None,
+        )
+        self.assertFalse(any(
+            m.purpose == persona_judge.DRAFT_PURPOSE
+            for envelope in self.called for m in envelope.original.context.materials
+        ))
 
     async def _run_same_turn_review_race(self, *, during_judge):
         _host, app, context = await self._setup_native_app(

@@ -4010,7 +4010,7 @@ class ProactiveContacts:
                     )
                 if cooldown_drop:
                     return (r, doc, orig, diag_orig, jdg, b, guard_check, recs, prefs,
-                            (), (), None, None, None, None, False, None, None, None, True)
+                            (), (), None, (), None, None, False, None, None, None, {}, None, True)
                 hist, dlg, last_rep = (), (), None
                 if not doc.get("administrator_test") and any(
                         doc.get(key) is not None for key in ("history", "dialogue_history", "last_reply")):
