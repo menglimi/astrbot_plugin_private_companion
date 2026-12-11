@@ -901,10 +901,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     def _mobile_remove_persisted_state(state_path: Path | None, *, include_backup: bool = True) -> None:
         if state_path is None:
             return
-        unlink_win_safe(state_path, ignore_errors=True)
         if include_backup:
             bak_path = state_path.with_name(f'{state_path.name}.bak')
-            unlink_win_safe(bak_path, ignore_errors=True)
+            if not unlink_win_safe(bak_path, ignore_errors=True):
+                return
+        unlink_win_safe(state_path, ignore_errors=True)
 
     @staticmethod
     def _mobile_disk_state_has_mismatched_pairing(state_path: Path, current_hash: str) -> bool:
@@ -1040,37 +1041,26 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         }
 
     @staticmethod
-    def _mobile_backup_state_file(state_path: Path) -> None:
-        """Atomically save a ``.bak`` snapshot of the current persisted state file."""
-        if not state_path.is_file():
-            return
-        bak_path = state_path.with_name(f'{state_path.name}.bak')
-        tmp_bak: Path | None = None
+    def _mobile_write_state_file(path: Path, encoded: str) -> None:
+        tmp_path = path.with_name(f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
         try:
-            existing = state_path.read_bytes()
-            if not existing:
-                return
-            tmp_bak = state_path.with_name(f'{state_path.name}.bak.{os.getpid()}.{threading.get_ident()}.tmp')
-            tmp_bak.write_bytes(existing)
+            tmp_path.write_text(encoded, encoding='utf-8')
             try:
-                os.chmod(tmp_bak, 0o600)
+                os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
-            atomic_replace_win_safe(tmp_bak, bak_path)
-        except OSError as exc:
-            logger.debug('[RealityCompanion] 移动端网关状态备份跳过: %s', _clean(exc, 160))
+            atomic_replace_win_safe(tmp_path, path)
         finally:
-            if tmp_bak is not None:
-                unlink_win_safe(tmp_bak, ignore_errors=True)
+            unlink_win_safe(tmp_path, ignore_errors=True)
 
     def _mobile_save_persisted_state(self, *, explicit_empty: bool = False) -> None:
         state_path = self._mobile_state_file()
         if state_path is None:
             return
-        pairing_hash = self._mobile_pairing_scope_hash()
-        if not pairing_hash:
-            with self._mobile_state_lock:
-                disk_protected = bool(getattr(self, '_mobile_state_disk_protected', False))
+        with self._mobile_state_lock:
+            pairing_hash = self._mobile_pairing_scope_hash()
+            disk_protected = bool(getattr(self, '_mobile_state_disk_protected', False))
+            if not pairing_hash:
                 had_bound_state = any(
                     isinstance(item, dict) and bool(item.get('pairing_hash'))
                     for item in (
@@ -1083,55 +1073,38 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     getattr(self, '_mobile_refresh_tokens', {}).clear()
                     self._mobile_locations.clear()
                     getattr(self, '_mobile_pending_locations', {}).clear()
-            if (explicit_empty or had_bound_state) and not disk_protected:
-                self._mobile_remove_persisted_state(state_path, include_backup=True)
-            # Otherwise never destroy an existing disk state file simply because
-            # pairing_token is temporarily unavailable during boot/shutdown.
-            return
-        now = time.time()
-        with self._mobile_state_lock:
-            disk_protected = bool(getattr(self, '_mobile_state_disk_protected', False))
-            payload = self._mobile_serialize_state_locked(now, pairing_hash)
-        is_empty = not payload['sessions'] and not payload.get('refresh_tokens') and not payload['locations']
-        if is_empty:
-            if disk_protected:
-                logger.warning('[RealityCompanion] 移动端网关原盘状态文件处于受保护状态（版本不兼容或读取异常），拒绝空覆盖或删除')
+                    self._mobile_remove_persisted_state(state_path, include_backup=True)
+                # A temporarily unavailable pairing token provides no authority to clear disk state.
                 return
-            if explicit_empty:
-                self._mobile_remove_persisted_state(state_path, include_backup=True)
-            elif self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
-                self._mobile_remove_persisted_state(state_path, include_backup=True)
-            return
-        tmp_path: Path | None = None
-        try:
-            state_path.parent.mkdir(parents=True, exist_ok=True)
-            self._mobile_backup_state_file(state_path)
-            tmp_path = state_path.with_name(f'{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
-            encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
-            tmp_path.write_text(encoded, encoding='utf-8')
+            payload = self._mobile_serialize_state_locked(time.time(), pairing_hash)
+            if not payload['sessions'] and not payload['refresh_tokens'] and not payload['locations']:
+                if disk_protected:
+                    logger.warning('[RealityCompanion] 移动端网关原盘状态文件处于受保护状态（版本不兼容或读取异常），拒绝空覆盖或删除')
+                    return
+                if explicit_empty or self._mobile_disk_state_has_mismatched_pairing(state_path, pairing_hash):
+                    self._mobile_remove_persisted_state(state_path, include_backup=True)
+                return
             try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            atomic_replace_win_safe(tmp_path, state_path)
-            with self._mobile_state_lock:
+                state_path.parent.mkdir(parents=True, exist_ok=True)
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
+                # Publish the current fallback first so a successful revocation cannot leave
+                # an older credential or location available through backup recovery.
+                self._mobile_write_state_file(state_path.with_name(f'{state_path.name}.bak'), encoded)
+                self._mobile_write_state_file(state_path, encoded)
                 self._mobile_state_disk_protected = False
-        except OSError as exc:
-            logger.debug('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
-        finally:
-            if tmp_path is not None:
-                unlink_win_safe(tmp_path, ignore_errors=True)
+            except OSError as exc:
+                logger.warning('[RealityCompanion] 移动端网关状态写入失败: %s', _clean(exc, 160))
 
-    async def _mobile_save_persisted_state_async(self) -> None:
+    async def _mobile_save_persisted_state_async(self, *, explicit_empty: bool = False) -> None:
         """Offload mobile gateway state persistence off the asyncio event loop."""
-        await asyncio.to_thread(self._mobile_save_persisted_state)
+        await asyncio.to_thread(self._mobile_save_persisted_state, explicit_empty=explicit_empty)
 
     def _mobile_load_persisted_state(self) -> tuple[int, int]:
         """Restore unexpired hashed sessions, 30-day refresh tokens, and TTL-valid locations.
 
         Supports both schema v1 and v2, stages early-boot sessions as pending rather
         than dropping them, falls back to ``.bak`` on corrupt primary JSON, and
-        NEVER unlinks/overwrites an unreadable or higher-schema disk file.
+        preserves unrecognized state during empty cleanup.
         """
         state_path = self._mobile_state_file()
         if state_path is None:
@@ -1154,12 +1127,12 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
 
         raw: Any = None
         loaded_from_bak = False
-        for idx, candidate_path in enumerate(source_candidates):
+        for candidate_path in source_candidates:
             try:
                 parsed = json.loads(candidate_path.read_text(encoding='utf-8'))
                 if isinstance(parsed, dict):
                     raw = parsed
-                    loaded_from_bak = candidate_path == bak_path and idx > 0
+                    loaded_from_bak = candidate_path == bak_path
                     break
             except (OSError, TypeError, ValueError) as exc:
                 logger.warning(
@@ -1206,7 +1179,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         raw_locations = raw.get('locations') if isinstance(raw.get('locations'), dict) else {}
 
         with self._mobile_state_lock:
-            self._mobile_state_disk_protected = loaded_from_bak
+            self._mobile_state_disk_protected = False
             self._mobile_state_last_load_error = ''
             by_user_count: dict[str, int] = {}
             for existing in self._mobile_sessions.values():
@@ -4266,6 +4239,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         user_id = _clean(auth.get('user_id'), 120)
         with self._mobile_state_lock:
             self._mobile_locations.pop(user_id, None)
+            self._mobile_pending_locations.pop(user_id, None)
             if hasattr(self, '_mobile_travel'):
                 self._mobile_travel.pop(user_id, None)
             if hasattr(self, '_mobile_trip_plans'):
@@ -4338,7 +4312,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                             self._mobile_refresh_tokens.pop(key, None)
                             self._mobile_revoked_refresh_hashes.add(key)
             self._mobile_snapshot_owner.session_changed(user_id)
-        await self._mobile_save_persisted_state_async()
+        await self._mobile_save_persisted_state_async(explicit_empty=True)
         return ({'ok': True, 'data': {'closed': True, 'refresh_revoked': revoke_refresh}}, 200)
 
     @staticmethod

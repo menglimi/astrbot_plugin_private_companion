@@ -605,9 +605,15 @@ class MobileGatewayRestartPersistenceTests(unittest.IsolatedAsyncioTestCase):
         gw_mid = _PersistentMobileHarness(self.data_dir)
         self.assertEqual(gw_mid._mobile_load_persisted_state(), (1, 0))
 
-        # Close session -> scrubbed on disk so restart rejects old token
-        close_body, close_status = await gw1.call(raw_token, gw1.mobile_close_session)
+        state_file = self.data_dir / MOBILE_STATE_FILENAME
+        state_file.write_text('{truncated', encoding='utf-8')
+        gw_recovered = _PersistentMobileHarness(self.data_dir)
+        self.assertEqual(gw_recovered._mobile_load_persisted_state(), (1, 0))
+
+        close_body, close_status = await gw_recovered.call(raw_token, gw_recovered.mobile_close_session)
         self.assertEqual((close_status, close_body["ok"]), (200, True))
+        self.assertFalse(state_file.exists())
+        self.assertFalse(state_file.with_name(f'{state_file.name}.bak').exists())
         gw_after = _PersistentMobileHarness(self.data_dir)
         self.assertEqual(gw_after._mobile_load_persisted_state(), (0, 0))
         _body, status = await gw_after.call(raw_token, gw_after.mobile_device_status, {"app_state": "foreground"})

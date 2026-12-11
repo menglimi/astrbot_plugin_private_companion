@@ -274,10 +274,26 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         _, a_still_ok = await gw.call(gw.mobile_companion_presence, token=s_a)
         self.assertEqual(a_still_ok, 200)
 
+        state_file = self.data_dir / MOBILE_STATE_FILENAME
+        state_file.write_text('{truncated', encoding='utf-8')
+        recovered = _MobileV2Harness(self.data_dir)
+        self.assertEqual(recovered._mobile_load_persisted_state(), (1, 0))
+        _, a_recovered = await recovered.call(recovered.mobile_companion_presence, token=s_a)
+        self.assertEqual(a_recovered, 200)
+        _, b_revoked = await recovered.call(recovered.mobile_companion_presence, token=s_b)
+        self.assertEqual(b_revoked, 401)
+        _, b_refresh_revoked = await recovered.call(
+            recovered.mobile_auth_refresh, payload={'refresh_token': r_b, 'device_id': 'dev_phone_b'},
+        )
+        self.assertEqual(b_refresh_revoked, 401)
+
         # POST /auth/revoke revokes Phone A and scrubs persisted file when no devices remain.
-        rev_body, rev_st = await gw.call(gw.mobile_auth_revoke, token=s_a, payload={'device_id': 'dev_phone_a'})
+        rev_body, rev_st = await recovered.call(
+            recovered.mobile_auth_revoke, token=s_a, payload={'device_id': 'dev_phone_a'},
+        )
         self.assertEqual((rev_st, rev_body['ok'], rev_body['data']['revoked']), (200, True, True))
-        self.assertFalse((self.data_dir / MOBILE_STATE_FILENAME).exists())
+        self.assertFalse(state_file.exists())
+        self.assertFalse(state_file.with_name(f'{state_file.name}.bak').exists())
 
     async def test_refresh_token_survives_restart_even_when_short_session_expired(self):
         gw1 = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
@@ -336,7 +352,7 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
         state_file = self.data_dir / MOBILE_STATE_FILENAME
         bak_file = state_file.with_name(f'{state_file.name}.bak')
 
-        # 1. Create two valid writes so .bak holds a valid backup snapshot.
+        # 1. A successful pairing persists a recoverable copy.
         gw1 = _MobileV2Harness(self.data_dir, public_base_url='http://100.64.0.10:6322')
         p1, _ = await gw1.call(
             gw1.mobile_pair,
@@ -344,8 +360,6 @@ class MobileGatewayV2AuthAndPersistenceTests(unittest.IsolatedAsyncioTestCase):
             payload={'user_id': '200', 'device_name': 'Bak Phone 1', 'device_id': 'dev_bak_1'},
         )
         s1 = p1['data']['session_token']
-        # Second save populates .bak from the first valid primary file.
-        gw1._mobile_save_persisted_state()
         self.assertTrue(bak_file.is_file())
 
         # Corrupt the primary file; fresh instance falls back to .bak and recovers s1!
