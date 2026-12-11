@@ -936,7 +936,7 @@ window.CompanionOutputPage=(()=>{
     albumNotice=sync ? "正在同步图库副本…" : "正在打开图库目录…";
     albumError="";renderAlbum();
     try{
-      const data=await product().request("POST",albumEndpoint()+"/open-folder",{sync});
+      const data=await product().request("POST",albumEndpoint()+"/open-folder",sync ? {} : {sync:false});
       if(!live(id))return;
       const total=typeof data?.total_count==="number"&&Number.isFinite(data.total_count)&&data.total_count>=0?data.total_count:NaN;
       const synced=typeof data?.synced_count==="number"&&Number.isFinite(data.synced_count)&&data.synced_count>0?data.synced_count:0;
@@ -950,7 +950,15 @@ window.CompanionOutputPage=(()=>{
       }else{
         albumNotice=`已打开产出图库目录${summary} ${folderPath}`;
       }
-    }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"无法打开产出图库目录";albumNotice=albumError;}}
+    }catch(error){
+      if(live(id)){
+        const code=error?.code||error?.message;
+        albumError=!sync&&code==="image_material_request_invalid"
+          ? "请重载陪伴插件后使用「打开图库目录」。"
+          : ERRORS[code]||error?.message||"无法打开产出图库目录";
+        albumNotice=albumError;
+      }
+    }
     finally{if(live(id)){albumBusy="";renderAlbum();}}
   }
   function openAlbumReference(){

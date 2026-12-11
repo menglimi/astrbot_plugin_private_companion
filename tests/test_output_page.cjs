@@ -78,8 +78,8 @@ function fixture(nai = null, album = {}) {
         if (endpoint === "image-materials/album/open-folder") return {
           path: "C:\\data\\media\\generated-album\\role-a",
           opened: true,
-          synced_count: body.sync ? 1 : 0,
-          total_count: body.sync ? 1 : null,
+          synced_count: body.sync === false ? 0 : 1,
+          total_count: body.sync === false ? null : 1,
         };
         throw new Error(`unexpected request: ${method} ${endpoint}`);
       },
@@ -439,7 +439,10 @@ test("only explicit folder sync reports copy counts and both actions map folder 
           created_at: "2026-10-12T04:05:00Z", action: "image.generate"}], next_cursor: null};
       }
       if (method === "POST" && endpoint === "image-materials/album/open-folder") {
-        assert.equal(body.sync, ["already-synced", "headless"].includes(mode));
+        assert.equal(body.sync, ["already-synced", "headless"].includes(mode) ? undefined : false);
+        if (mode === "older-host") {
+          throw Object.assign(new Error("unexpected or missing fields"), {code: "image_material_request_invalid"});
+        }
         if (mode === "already-synced") {
           return {path: "C:\\data\\media\\generated-album\\role-a", opened: true, synced_count: 0, total_count: 3};
         }
@@ -493,6 +496,13 @@ test("only explicit folder sync reports copy counts and both actions map folder 
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无法打开产出图库目录，请检查运行环境权限。/);
+
+  mode = "older-host";
+  state.clickAction("album-open-folder");
+  await settleAlbum();
+  assert.match(gallery.innerHTML, /请重载陪伴插件后使用「打开图库目录」/);
+  const opens = state.requests.filter(request => request.endpoint.endsWith("/open-folder"));
+  assert.deepEqual(opens.map(request => request.body.sync), [undefined, undefined, false, false, false]);
   state.page.unmount();
 });
 
