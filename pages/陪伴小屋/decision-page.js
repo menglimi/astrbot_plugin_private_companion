@@ -141,7 +141,7 @@ window.CompanionDecisionPage = (() => {
     if (!ready(settings)) return "";
     if (settings.group_debounce_enabled === false || settings.group_debounce_preset === "off") return "off";
     const preset = settings.group_debounce_preset;
-    if (["standard", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
+    if (["standard", "smart_natural", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
     if (settings.group_burst_enabled === true) {
       return settings.group_burst_merge_scope === "group" ? "group_burst" : "speaker_burst";
     }
@@ -153,6 +153,7 @@ window.CompanionDecisionPage = (() => {
     return ({
       off: "已关闭",
       standard: "标准合并",
+      smart_natural: "智能自然 · 情景防抖",
       speaker_burst: "活跃群·按发言人",
       group_burst: "活跃群·同题合并",
       custom: "高级自定义",
@@ -163,6 +164,7 @@ window.CompanionDecisionPage = (() => {
     if (!preset) return pending();
     if (preset === "off") return "0 秒等待 · 逐条进入回复判定";
     if (preset === "standard") return "平时 0.8–1.6 秒合并连发 · 高峰合并关闭";
+    if (preset === "smart_natural") return "随群聊活跃度合并连发 · 单独发图时等待配文";
     if (preset === "speaker_burst") return "高峰 10 秒≥4 条切入 6 秒按发言人防抖";
     if (preset === "group_burst") return "共用窗口内合并同题，10 秒内满 4 条时等 6 秒";
     const minS = (Number(settings.group_debounce_min_ms ?? 800) / 1000).toFixed(1).replace(/\.0$/, "");

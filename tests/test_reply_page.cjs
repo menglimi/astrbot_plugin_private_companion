@@ -40,6 +40,7 @@ const DEFAULTS = {
   group_wakeup_image_default_guidance_enabled: true,
   group_wakeup_short_text_wait_ms: 15000, group_wakeup_log_limit: 80,
   group_air_guard_enabled: true, group_high_intensity_enabled: false,
+  group_air_guard_mode: 'prompt_hint',
   group_air_guard_window_seconds: 60,
   recall_silence_enabled: true,
   group_air_guard_max_bot_replies: 3, group_air_guard_cooldown_seconds: 150,
@@ -79,12 +80,14 @@ const DEFAULTS = {
   file_understanding_max_size_mb: 8, file_understanding_max_chars: 24000,
   file_understanding_timeout_seconds: 15, file_understanding_prompt: '',
   style_prompt: '', prompt_style_mode: 'free', content_cleanup_enabled: true, content_cleanup_mode: 'words',
+  reply_length_preference: 'balanced', strip_action_brackets_enabled: false, attention_drift_level: 'off',
   content_cleanup_scope: 'trailing', content_cleanup_rule: '[\\n]', content_cleanup_words: '["\\n"]',
   content_replacement_enabled: false, content_replacements: '[]', framework_error_guard_enabled: true,
   framework_guard_replacement: '', model_failure_notice: '',
   enable_forbidden_word_recall: false, recall_forbidden_words: '[]', recall_forbidden_scope: 'bot_and_group',
   recall_forbidden_word_case_sensitive: false, forward_message_adaptation_enabled: true,
   component_order: '[]', reply_quote_enabled: false,
+  reply_quote_policy: 'classic',
   reply_quote_group_enabled: true, reply_quote_first_part_only: true, reply_quote_skip_chars: 0,
   reply_mention_speaker_enabled: false, reply_diagnostic_limit: 80,
   voice_trigger_mode: 'always', voice_generation_mode: 'plain', voice_segment_mode: 'each',
@@ -341,17 +344,22 @@ test('the settings section reads and saves through the reply route family', asyn
   assert.doesNotMatch(harnessed.root.innerHTML, /普通聊天已使用 AstrBot 核心回复/);
   const instance = live(harnessed);
   instance.state.draft.max_segments = 6;
+  assert.ok(harnessed.page.searchEntries().some(item => item.field === 'reply_length_preference'
+    && item.section === 'style' && item.aliases.includes('回复长短')));
+  instance.state.draft.reply_length_preference = 'concise';
   const saving = instance.save(false);
   await drains();
   assert.equal(harnessed.requests[1].route, 'group/reply/configure');
   assert.deepEqual(plain(harnessed.requests[1].body), {
-    operation_key: 'save-key', edit_token: TOKEN, changes: {max_segments: 6}, reset_to_inherit: [],
+    operation_key: 'save-key', edit_token: TOKEN,
+    changes: {max_segments: 6, reply_length_preference: 'concise'}, reset_to_inherit: [],
   });
   harnessed.requests[1].resolve({result: {operation_id: 'op', replayed: false},
-    status: status({max_segments: 6}, 'b'.repeat(64))});
+    status: status({max_segments: 6, reply_length_preference: 'concise'}, 'b'.repeat(64))});
   await saving;
   await drains();
   assert.equal(instance.state.base.max_segments, 6);
+  assert.equal(instance.state.base.reply_length_preference, 'concise');
   assert.equal(harnessed.store.size, 0);
 });
 
@@ -2024,7 +2032,7 @@ test('custom model_failure_notice and framework_guard_replacement render in chec
   h.page.unmount();
 });
 
-test('group_debounce exposes progressive depends visibility, live Chinese preview, 5 presets, and window override/reset', async () => {
+test('group_debounce exposes six presets, progressive visibility, preview and window override', async () => {
   const h = harness();
   h.page.mount(h.root, {view: 'decision'});
   await drains();
@@ -2038,6 +2046,7 @@ test('group_debounce exposes progressive depends visibility, live Chinese previe
   assert.match(html, /群聊防抖预设档位/);
   assert.match(html, /关闭防抖 · 逐条响应/);
   assert.match(html, /标准合并 · 推荐（默认）/);
+  assert.match(html, /智能自然 · 情景防抖/);
   assert.match(html, /活跃群 · 按发言人防抖/);
   assert.match(html, /活跃群 · 同题合并/);
   assert.match(html, /高级自定义/);
@@ -2089,6 +2098,19 @@ test('group_debounce exposes progressive depends visibility, live Chinese previe
   assert.equal(live(h).state.draft.group_burst_merge_scope, 'group');
   assert.match(h.page.groupDebouncePreviewMeta(live(h).state.draft).text, /活跃群 · 同题合并/);
   assert.match(h.page.groupDebouncePreviewMeta(live(h).state.draft).text, /合并共用窗口内的群聊讨论/);
+
+  fakePresetSelect.value = 'smart_natural';
+  h.listeners['settings:change']({target: fakePresetSelect});
+  h.listeners['root:change']({target: fakePresetSelect});
+  const natural = live(h).state.draft;
+  assert.equal(natural.group_debounce_preset, 'smart_natural');
+  assert.equal(natural.group_debounce_min_ms, 2000);
+  assert.equal(natural.group_debounce_max_ms, 4500);
+  assert.equal(natural.group_debounce_total_ms, 10000);
+  assert.equal(natural.group_burst_enabled, true);
+  assert.equal(natural.group_burst_merge_scope, 'group');
+  assert.equal(natural.group_burst_merge_seconds, 5);
+  assert.match(h.page.groupDebouncePreviewMeta({...natural, group_debounce_preset: undefined}).text, /等 4 秒收配文/);
 
   /* Switching preset to off keeps dropdown open and previews 0s immediate pass-through. */
   fakePresetSelect.value = 'off';
