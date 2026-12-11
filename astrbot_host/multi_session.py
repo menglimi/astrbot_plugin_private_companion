@@ -791,9 +791,23 @@ class MultiHostSession:
                                 ro_ctx = await asyncio.to_thread(read_role_context_snapshot, self.application, ctx_obj, purpose="chat")
                         except Exception:
                             ro_ctx = {}
+                        scope_obj = getattr(ctx_obj, "scope", None)
+                        uid = str(
+                            getattr(scope_obj, "native_scope_id", "")
+                            or getattr(getattr(getattr(ctx_obj, "actor", None), "principal", None), "native_account_id", "")
+                            or ""
+                        ).strip()
+                        rid = str(
+                            getattr(getattr(getattr(ctx_obj, "role_binding", None), "role", None), "subject_id", "") or ""
+                        ).strip()
+                        win_key = str(getattr(ctx_obj, "key", "") or "").strip()
+                        scope_key = str(getattr(scope_obj, "key", "") or "").strip()
                         ability_signals = await bus.proactive_abilities.evaluate(
                             ro_ctx,
-                            context_key=str(getattr(ctx_obj, "key", "") or ""),
+                            context_key=win_key,
+                            user_id=uid,
+                            role_id=rid,
+                            window_ids=tuple(w for w in (win_key, scope_key) if w),
                         )
                         results.extend(ability_signals)
                 return results

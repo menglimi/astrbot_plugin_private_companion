@@ -2393,13 +2393,13 @@ class ProactiveContacts:
 
     # --- CEP v2 & Mobile Life Signals isolated helpers (merge-hygiene block) ---
     def _external_gate_skip_reason(self, job, at):
-        """Enforce CEP v2 activity-lease busy gate and mobile car-Bluetooth driving quiet shield."""
+        """Enforce CEP v2 activity-lease busy gate and mobile car-Bluetooth driving quiet shield.
+
+        External extension signals NEVER bypass these gates; internal host
+        ``administrator_test`` triggers remain unaffected.
+        """
         del at
         if job.administrator_test:
-            return None
-        origin = job.automatic_origin if isinstance(job.automatic_origin, dict) else {}
-        ext_marker = origin.get("extension_signal") if isinstance(origin.get("extension_signal"), dict) else {}
-        if str(ext_marker.get("urgency") or "").lower() == "user_explicit":
             return None
         busy_check = getattr(self.runtime, "has_external_busy_lease", None)
         if callable(busy_check):

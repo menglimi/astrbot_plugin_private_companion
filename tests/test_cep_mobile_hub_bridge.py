@@ -10,7 +10,7 @@ import unittest
 
 import aiohttp
 
-from astrbot_host.extension_bus import CompanionExtensionBus
+from astrbot_host.extension_bus import CEP_PROTOCOL_VERSION, CompanionExtensionBus
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.native_extensions.reality.mobile_gateway import (
     MOBILE_MAX_BODY_BYTES,
@@ -357,7 +357,8 @@ class CepMobileHubBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         api = UnifiedCompanionExtensionAPI(controller, claim=True)
         caps = api.capabilities()
-        self.assertEqual(caps["cep_protocol_version"], "cep.v1")
+        self.assertEqual(caps["cep_protocol_version"], CEP_PROTOCOL_VERSION)
+        self.assertIn("cep.v1", caps["supported_cep_versions"])
         for primitive in ("media_resolvers", "mobile_actions", "mobile_extension_catalog", "mobile_event_push"):
             self.assertIn(primitive, caps["cep_primitives"])
 

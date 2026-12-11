@@ -642,9 +642,19 @@ async def prefetch_image_scene_context(session):
         or extension_bus_for(getattr(session, "native_context", None))
         or extension_bus_for(app)
     )
-    if ext_bus is not None and (
-        ext_bus.context_providers.has_providers() or ext_bus.external_states.has_states()
-    ):
+    ctx_providers = getattr(ext_bus, "context_providers", None)
+    ext_states = getattr(ext_bus, "external_states", None)
+    has_ext_providers = bool(
+        ctx_providers is not None
+        and callable(getattr(ctx_providers, "has_providers", None))
+        and ctx_providers.has_providers()
+    )
+    has_ext_states = bool(
+        ext_states is not None
+        and callable(getattr(ext_states, "has_states", None))
+        and ext_states.has_states()
+    )
+    if ext_bus is not None and (has_ext_providers or has_ext_states):
         try:
             ctx = getattr(session, "context", None)
             scope_kind = getattr(getattr(ctx, "scope", None), "kind", None)
@@ -666,20 +676,31 @@ async def prefetch_image_scene_context(session):
                 "role_id": ext_role_id,
                 "user_id": ext_user_id,
             }
-            ext_brief = await ext_bus.collect_visual_brief_v2(
-                {
-                    "context": ctx,
-                    "scope": ext_scope,
-                    "scope_kind": ext_scope,
-                    "role_id": ext_role_id,
-                    "user_id": ext_user_id,
-                },
-                scope=ext_scope,
-                user_id=ext_user_id,
-                role_id=ext_role_id,
-                action=action_tags,
-                max_chars=160,
-            )
+            brief_req = {
+                "context": ctx,
+                "scope": ext_scope,
+                "scope_kind": ext_scope,
+                "role_id": ext_role_id,
+                "user_id": ext_user_id,
+            }
+            collect_v2 = getattr(ext_bus, "collect_visual_brief_v2", None)
+            if callable(collect_v2):
+                ext_brief = await collect_v2(
+                    brief_req,
+                    scope=ext_scope,
+                    user_id=ext_user_id,
+                    role_id=ext_role_id,
+                    action=action_tags,
+                    max_chars=160,
+                )
+            elif ctx_providers is not None and callable(getattr(ctx_providers, "collect_visual_brief", None)):
+                ext_brief = await ctx_providers.collect_visual_brief(
+                    brief_req,
+                    scope=ext_scope,
+                    max_chars=160,
+                )
+            else:
+                ext_brief = ""
             if ext_brief:
                 extension_visual_brief = ext_brief
                 guidance = (

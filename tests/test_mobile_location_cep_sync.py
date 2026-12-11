@@ -178,11 +178,21 @@ class MobileLocationCepSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received[-1]["user_id"], "20001")
         self.assertEqual(((received[-1]["location"].get("place") or {}).get("amap") or {}).get("city"), "南京市")
 
-        # UnifiedCompanionExtensionAPI.get_device_context pulls the exact same live device context on connect!
+        # UnifiedCompanionExtensionAPI.get_device_context requires a registered extension bound to the authorized account!
         native_ext = NS(active_service=lambda name: gw if name == "reality" else None)
         controller = NS(_terminated=False, native_extensions=native_ext, context=NS(), session=None)
         api = UnifiedCompanionExtensionAPI(controller)
-        pulled = api.get_device_context()
+        unreg = api.get_device_context(user_id="20001")
+        self.assertFalse(unreg.get("available"))
+        self.assertEqual(unreg.get("error"), "unregistered_extension")
+
+        api.register_extension(
+            "ext_location_sync",
+            capabilities=("device_context.read",),
+            authorized_accounts=("20001",),
+        )
+        pulled = api.get_device_context(user_id="20001", extension_id="ext_location_sync")
+        self.assertTrue(pulled.get("ok"))
         self.assertTrue(pulled.get("available"))
         self.assertEqual(pulled.get("user_id"), "20001")
         self.assertTrue((pulled.get("location") or {}).get("available"))

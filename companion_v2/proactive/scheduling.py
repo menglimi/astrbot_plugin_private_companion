@@ -233,9 +233,21 @@ class ContactSchedule:
             self._extension_proactive_consumed_ids = dict(sorted_ids[-128:])
 
     def enqueue_extension_proactive_signal(self, signal, *, context=None, now=None) -> bool:
-        """Record a deduplicated, TTL-bounded extension proactive candidate signal."""
+        """Record a deduplicated, TTL-bounded extension proactive candidate signal.
+
+        Fail-closed: external signals may NEVER claim ``user_explicit`` privilege.
+        """
         if not isinstance(signal, dict):
             return False
+        raw_urgency = str(signal.get("urgency") or "ambient").strip().lower()
+        raw_facts = signal.get("facts")
+        if (
+            signal.get("user_explicit") is True
+            or raw_urgency == "user_explicit"
+            or (isinstance(raw_facts, dict) and bool(raw_facts.get("user_explicit")))
+        ):
+            return False
+        clean_urgency = raw_urgency if raw_urgency in ("ambient", "timely") else "ambient"
         at = now if now is not None else self.tasks.now()
         self._prune_extension_proactive_signals(at)
         role_id = str(
@@ -251,6 +263,8 @@ class ContactSchedule:
         ttl_s = max(60, min(7200, int(signal.get("ttl_seconds") or 1800)))
         entry = {
             **signal,
+            "urgency": clean_urgency,
+            "user_explicit": False,
             "_signal_id": sig_id,
             "_role_id": role_id,
             "_context_key": getattr(context, "key", None) if context is not None else signal.get("_context_key"),
@@ -268,11 +282,13 @@ class ContactSchedule:
             return None
         role_id = str(getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "") or "").strip()
         ctx_key = getattr(context, "key", None)
-        urgency_rank = {"user_explicit": 0, "timely": 1, "ambient": 2}
+        urgency_rank = {"timely": 0, "ambient": 1}
         matches = []
         for entry in self._extension_proactive_signals:
             sig_id = entry.get("_signal_id")
             if sig_id in self._extension_proactive_consumed_ids:
+                continue
+            if entry.get("user_explicit") is True or str(entry.get("urgency") or "").strip().lower() == "user_explicit":
                 continue
             entry_role = str(entry.get("_role_id") or "").strip()
             entry_ctx = entry.get("_context_key")
@@ -283,7 +299,7 @@ class ContactSchedule:
             matches.append(entry)
         if not matches:
             return None
-        matches.sort(key=lambda item: urgency_rank.get(str(item.get("urgency") or "ambient").lower(), 2))
+        matches.sort(key=lambda item: urgency_rank.get(str(item.get("urgency") or "ambient").lower(), 1))
         return matches[0]
 
     def consume_extension_proactive_signal(self, signal_id: str, *, now=None) -> bool:

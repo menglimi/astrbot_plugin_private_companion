@@ -65,10 +65,39 @@ AFTERGLOW_MIN_TTL_SECONDS = 60
 AFTERGLOW_MAX_TTL_SECONDS = 86400
 AFTERGLOW_MAX_ENTRIES = 128
 
-ALLOWED_PROACTIVE_URGENCIES = frozenset({"ambient", "timely", "user_explicit"})
+ALLOWED_PROACTIVE_URGENCIES = frozenset({"ambient", "timely"})
+FORBIDDEN_EXTERNAL_PROACTIVE_URGENCIES = frozenset({"user_explicit"})
 PROACTIVE_ABILITY_MIN_COOLDOWN_HOURS = 0.1
 PROACTIVE_ABILITY_MAX_COOLDOWN_HOURS = 168.0
 PROACTIVE_SIGNAL_LEDGER_MAX = 512
+
+EXTENSION_CAPABILITY_ARTIFACTS_READ = "artifacts.read"
+EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ = "device_context.read"
+EXTENSION_CAPABILITY_PROACTIVE_SIGNAL = "proactive.signal"
+EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE = "external_state.write"
+EXTENSION_CAPABILITY_EXTERNAL_STATE_READ = "external_state.read"
+EXTENSION_CAPABILITY_ACTIVITY_LEASE = "activity_lease.manage"
+EXTENSION_CAPABILITY_AFTERGLOW_RECORD = "afterglow.record"
+EXTENSION_CAPABILITY_PROACTIVE_ABILITY = "proactive.ability"
+EXTENSION_CAPABILITY_ROOM_SYNC = "room_state.sync"
+EXTENSION_CAPABILITY_MEDIA_MOMENT = "media_moment.submit"
+EXTENSION_CAPABILITY_ALBUM_WRITE = "album.write"
+EXTENSION_CAPABILITY_ROLE_IDENTITY_READ = "role_identity.read"
+
+ALLOWED_EXTENSION_DATA_CAPABILITIES = frozenset({
+    EXTENSION_CAPABILITY_ARTIFACTS_READ,
+    EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
+    EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
+    EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
+    EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
+    EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+    EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
+    EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+    EXTENSION_CAPABILITY_ROOM_SYNC,
+    EXTENSION_CAPABILITY_MEDIA_MOMENT,
+    EXTENSION_CAPABILITY_ALBUM_WRITE,
+    EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
+})
 
 ALLOWED_FURNITURE_MODELS = frozenset({
     "globe",
@@ -105,6 +134,7 @@ _STATION_ID_RE = re.compile(r"^ext-[0-9a-f]{24}$")
 _STATE_NS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
 _STATE_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _ABILITY_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
+_EXTENSION_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
 
 STANDARD_EVENT_TOPICS = frozenset({
     "device.context_updated",
@@ -2433,6 +2463,314 @@ class MobileActionRegistry:
             self._entries.clear()
 
 
+def _normalize_id_set(raw: Any, *, label: str, max_items: int = 128, max_len: int = 160) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        raise ValueError(f"{label} must be a sequence or set of strings")
+    out: set[str] = set()
+    for item in items:
+        if len(out) >= max_items:
+            break
+        cleaned = _normalize_optional_id(item, label=label, max_len=max_len, required=True)
+        if cleaned == "*" or "*" in cleaned:
+            raise ValueError(f"{label} must not contain wildcard '*'")
+        out.add(cleaned)
+    return frozenset(out)
+
+
+def _normalize_capability_set(raw: Any) -> frozenset[str]:
+    if raw is None:
+        return frozenset()
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = list(raw)
+    else:
+        raise ValueError("capabilities must be a sequence or set of strings")
+    out: set[str] = set()
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError("capability must be a string")
+        cleaned = item.strip().lower()
+        if cleaned not in ALLOWED_EXTENSION_DATA_CAPABILITIES:
+            raise ValueError(f"unsupported extension capability '{cleaned}'")
+        out.add(cleaned)
+    return frozenset(out)
+
+
+@dataclass(frozen=True)
+class ExtensionRegistration:
+    extension_id: str
+    token: str
+    plugin_id: str = ""
+    capabilities: frozenset[str] = frozenset()
+    authorized_accounts: frozenset[str] = frozenset()
+    authorized_roles: frozenset[str] = frozenset()
+    authorized_windows: frozenset[str] = frozenset()
+    enabled: bool = True
+    is_active: Callable[[], Any] | None = None
+    registered_at: float = 0.0
+
+
+class ExtensionRegistry:
+    """Thread-safe registry binding CEP v2 extension identities to capabilities & authorized accounts."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+        self._lock = threading.RLock()
+        self._host_active = host_active
+        self._entries: dict[str, ExtensionRegistration] = {}
+        self._closed = False
+
+    def register(
+        self,
+        extension_id: str,
+        *,
+        capabilities: Any = (),
+        authorized_accounts: Any = (),
+        authorized_roles: Any = (),
+        authorized_windows: Any = (),
+        plugin_id: str = "",
+        enabled: bool = True,
+        is_active: Callable[[], Any] | None = None,
+    ) -> str:
+        if not isinstance(extension_id, str) or not _EXTENSION_ID_RE.fullmatch(extension_id.strip()):
+            raise ValueError("extension_id must match ^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a bool")
+        if is_active is not None and not callable(is_active):
+            raise ValueError("is_active must be callable or None")
+        clean_id = extension_id.strip()
+        clean_plugin = _normalize_optional_id(plugin_id, label="plugin_id", max_len=120) if plugin_id else ""
+        caps = _normalize_capability_set(capabilities)
+        accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
+        roles = _normalize_id_set(authorized_roles, label="authorized_roles")
+        windows = _normalize_id_set(authorized_windows, label="authorized_windows")
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("extension registry is closed")
+            token = f"ext:{clean_id}:{uuid4().hex}"
+            self._entries[clean_id] = ExtensionRegistration(
+                extension_id=clean_id,
+                token=token,
+                plugin_id=clean_plugin,
+                capabilities=caps,
+                authorized_accounts=accounts,
+                authorized_roles=roles,
+                authorized_windows=windows,
+                enabled=enabled,
+                is_active=is_active,
+                registered_at=time.time(),
+            )
+            return token
+
+    def unregister(self, token_or_id: str) -> bool:
+        if not isinstance(token_or_id, str) or not token_or_id:
+            return False
+        with self._lock:
+            if token_or_id in self._entries:
+                del self._entries[token_or_id]
+                return True
+            for ext_id, entry in tuple(self._entries.items()):
+                if entry.token == token_or_id:
+                    del self._entries[ext_id]
+                    return True
+            return False
+
+    def set_enabled(self, extension_id: str, enabled: bool) -> bool:
+        if not isinstance(extension_id, str) or not extension_id.strip() or not isinstance(enabled, bool):
+            return False
+        clean_id = extension_id.strip()
+        with self._lock:
+            existing = self._entries.get(clean_id)
+            if existing is None or self._closed:
+                return False
+            self._entries[clean_id] = ExtensionRegistration(
+                extension_id=existing.extension_id,
+                token=existing.token,
+                plugin_id=existing.plugin_id,
+                capabilities=existing.capabilities,
+                authorized_accounts=existing.authorized_accounts,
+                authorized_roles=existing.authorized_roles,
+                authorized_windows=existing.authorized_windows,
+                enabled=enabled,
+                is_active=existing.is_active,
+                registered_at=existing.registered_at,
+            )
+            return True
+
+    def bind_accounts(
+        self,
+        extension_id: str,
+        authorized_accounts: Any,
+        *,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            raise ValueError("extension_id must be a non-empty string")
+        clean_id = extension_id.strip()
+        new_accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
+        new_roles = _normalize_id_set(authorized_roles, label="authorized_roles") if authorized_roles is not None else None
+        new_windows = _normalize_id_set(authorized_windows, label="authorized_windows") if authorized_windows is not None else None
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("extension registry is closed")
+            existing = self._entries.get(clean_id)
+            if existing is None:
+                raise KeyError(f"unregistered_extension:{clean_id}")
+            merged_accounts = new_accounts if replace else (existing.authorized_accounts | new_accounts)
+            merged_roles = (
+                existing.authorized_roles
+                if new_roles is None
+                else (new_roles if replace else (existing.authorized_roles | new_roles))
+            )
+            merged_windows = (
+                existing.authorized_windows
+                if new_windows is None
+                else (new_windows if replace else (existing.authorized_windows | new_windows))
+            )
+            updated = ExtensionRegistration(
+                extension_id=existing.extension_id,
+                token=existing.token,
+                plugin_id=existing.plugin_id,
+                capabilities=existing.capabilities,
+                authorized_accounts=merged_accounts,
+                authorized_roles=merged_roles,
+                authorized_windows=merged_windows,
+                enabled=existing.enabled,
+                is_active=existing.is_active,
+                registered_at=existing.registered_at,
+            )
+            self._entries[clean_id] = updated
+        return {
+            "ok": True,
+            "extension_id": updated.extension_id,
+            "authorized_accounts": sorted(updated.authorized_accounts),
+            "authorized_roles": sorted(updated.authorized_roles),
+            "authorized_windows": sorted(updated.authorized_windows),
+        }
+
+    def get(self, extension_id: str) -> ExtensionRegistration | None:
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            return self._entries.get(extension_id.strip())
+
+    def _active_entry(self, extension_id: Any) -> tuple[ExtensionRegistration | None, str]:
+        if self._closed or not self._host_active():
+            return None, "lifecycle_stopped"
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            return None, "unregistered_extension"
+        clean_id = extension_id.strip()
+        with self._lock:
+            if self._closed or not self._host_active():
+                return None, "lifecycle_stopped"
+            entry = self._entries.get(clean_id)
+        if entry is None or not entry.enabled or not _check_is_active(entry.is_active):
+            return None, "unregistered_extension"
+        return entry, "authorized"
+
+    def validate_caller(self, extension_id: Any, *, capability: str) -> tuple[ExtensionRegistration | None, str]:
+        entry, err = self._active_entry(extension_id)
+        if entry is None:
+            return None, err
+        clean_cap = str(capability or "").strip().lower()
+        if not clean_cap or clean_cap not in entry.capabilities:
+            return None, "capability_denied"
+        return entry, "authorized"
+
+    def authorize_target(
+        self,
+        entry_or_id: ExtensionRegistration | str,
+        *,
+        account_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
+        require_account: bool = True,
+    ) -> tuple[bool, str]:
+        if isinstance(entry_or_id, ExtensionRegistration):
+            entry = entry_or_id
+            if self._closed or not self._host_active():
+                return False, "lifecycle_stopped"
+            if not entry.enabled or not _check_is_active(entry.is_active):
+                return False, "unregistered_extension"
+        else:
+            entry, err = self._active_entry(entry_or_id)
+            if entry is None:
+                return False, err
+        clean_account = str(account_id or "").strip()
+        clean_role = str(role_id or "").strip()
+        clean_windows = {str(w or "").strip() for w in window_ids if isinstance(w, str) and w.strip()}
+        if require_account:
+            if not clean_account or not entry.authorized_accounts or clean_account not in entry.authorized_accounts:
+                return False, "account_not_authorized"
+        if entry.authorized_roles:
+            if not clean_role or clean_role not in entry.authorized_roles:
+                return False, "account_not_authorized"
+        if entry.authorized_windows:
+            if not clean_windows or not entry.authorized_windows.intersection(clean_windows):
+                return False, "account_not_authorized"
+        return True, "authorized"
+
+    def authorize(
+        self,
+        extension_id: Any,
+        *,
+        capability: str,
+        account_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
+        require_account: bool = True,
+    ) -> tuple[bool, str]:
+        entry, err = self.validate_caller(extension_id, capability=capability)
+        if entry is None:
+            return False, err
+        return self.authorize_target(
+            entry,
+            account_id=account_id,
+            role_id=role_id,
+            window_ids=window_ids,
+            require_account=require_account,
+        )
+
+    def list_extensions(self) -> list[dict[str, Any]]:
+        if self._closed or not self._entries:
+            return []
+        with self._lock:
+            ordered = sorted(self._entries.values(), key=lambda e: e.extension_id)
+        return [
+            {
+                "extension_id": entry.extension_id,
+                "plugin_id": entry.plugin_id,
+                "capabilities": sorted(entry.capabilities),
+                "authorized_accounts": sorted(entry.authorized_accounts),
+                "authorized_roles": sorted(entry.authorized_roles),
+                "authorized_windows": sorted(entry.authorized_windows),
+                "enabled": entry.enabled,
+                "active": (
+                    not self._closed
+                    and self._host_active()
+                    and entry.enabled
+                    and _check_is_active(entry.is_active)
+                ),
+            }
+            for entry in ordered
+        ]
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._entries.clear()
+
+
 @dataclass(frozen=True)
 class ExternalStateEntry:
     token: str
@@ -2452,6 +2790,7 @@ class ExternalStateEntry:
     ttl_seconds: float
     updated_at: float
     expires_at: float
+    owner_extension_id: str = ""
 
 
 class ExternalStateRegistry:
@@ -2499,6 +2838,7 @@ class ExternalStateRegistry:
         ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
         priority: int = 50,
         token: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         if not isinstance(namespace, str) or not _STATE_NS_RE.fullmatch(namespace.strip()):
@@ -2520,6 +2860,7 @@ class ExternalStateRegistry:
         )
         prio = _validate_priority(priority)
         clean_token = _normalize_optional_id(token, label="token", max_len=160) if token is not None else ""
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
 
         raw_summary = _clean_text(payload.get("summary"), EXTERNAL_STATE_MAX_SUMMARY_CHARS)
         raw_facts = _sanitize_bounded_mapping(payload.get("facts"), max_keys=24, max_depth=3, max_str=160, max_bytes=2048)
@@ -2554,9 +2895,12 @@ class ExternalStateRegistry:
                     if existing.token == clean_token and (
                         existing.namespace != clean_ns
                         or (existing.user_id and clean_user and existing.user_id != clean_user)
+                        or (existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext)
                     ):
-                        raise PermissionError("external_state_token_scope_mismatch")
+                        raise PermissionError("account_not_authorized" if (existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext) else "external_state_token_scope_mismatch")
             previous = self._entries.get(key)
+            if previous is not None and previous.owner_extension_id and clean_owner_ext and previous.owner_extension_id != clean_owner_ext:
+                raise PermissionError("account_not_authorized")
             if previous is not None and clean_token and previous.token != clean_token:
                 raise PermissionError("external_state_token_owner_mismatch")
             resolved_token = clean_token or (previous.token if previous is not None else f"extstate:{clean_ns}:{uuid4().hex}")
@@ -2583,6 +2927,7 @@ class ExternalStateRegistry:
                 ttl_seconds=ttl,
                 updated_at=now_ts,
                 expires_at=now_ts + ttl,
+                owner_extension_id=clean_owner_ext or (previous.owner_extension_id if previous is not None else ""),
             )
             self._entries[key] = entry
             if len(self._entries) > EXTERNAL_STATE_MAX_SLOTS:
@@ -2628,6 +2973,8 @@ class ExternalStateRegistry:
         role_id: str = "",
         scope: str | None = None,
         token: str | None = None,
+        owner_extension_id: str = "",
+        authorized_accounts: frozenset[str] | None = None,
         now: float | None = None,
     ) -> int:
         if self._closed or not self._entries:
@@ -2641,6 +2988,7 @@ class ExternalStateRegistry:
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
         clean_scope = _normalize_scope(scope) if scope is not None else None
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         now_ts = float(now if now is not None else time.time())
         removed: list[ExternalStateEntry] = []
 
@@ -2650,9 +2998,17 @@ class ExternalStateRegistry:
                 if clean_token:
                     if entry.token != clean_token:
                         continue
+                    if clean_owner_ext and entry.owner_extension_id and entry.owner_extension_id != clean_owner_ext:
+                        raise PermissionError("account_not_authorized")
+                    if authorized_accounts is not None and entry.user_id and entry.user_id not in authorized_accounts:
+                        raise PermissionError("account_not_authorized")
                     if clean_user and entry.user_id and entry.user_id != clean_user:
                         continue
                 else:
+                    if clean_owner_ext and entry.owner_extension_id and entry.owner_extension_id != clean_owner_ext:
+                        continue
+                    if authorized_accounts is not None and entry.user_id and entry.user_id not in authorized_accounts:
+                        continue
                     if clean_ns and entry.namespace != clean_ns:
                         continue
                     if clean_slot and entry.slot != clean_slot:
@@ -2805,6 +3161,7 @@ class ActivityLeaseEntry:
     updated_at: float
     expires_at: float
     heartbeat_count: int = 0
+    owner_extension_id: str = ""
 
 
 class ActivityLeaseRegistry:
@@ -2855,6 +3212,34 @@ class ActivityLeaseRegistry:
                 "updated_at": round(now_ts, 3),
             })
 
+    def get_lease(self, lease_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        if self._closed or not isinstance(lease_id, str) or not lease_id.strip():
+            return None
+        clean_id = lease_id.strip()
+        now_ts = float(now if now is not None else time.time())
+        expired: list[ActivityLeaseEntry] = []
+        with self._lock:
+            if self._closed or not self._host_active():
+                return None
+            expired = self._prune_locked(now_ts)
+            entry = self._entries.get(clean_id)
+            snap = (
+                {
+                    "lease_id": entry.lease_id,
+                    "user_id": entry.user_id,
+                    "role_id": entry.role_id,
+                    "source_plugin": entry.source_plugin,
+                    "owner_extension_id": entry.owner_extension_id,
+                    "kind": entry.kind,
+                    "label": entry.label,
+                }
+                if entry is not None
+                else None
+            )
+        if expired:
+            self._emit_expired(expired, now_ts)
+        return snap
+
     def begin(
         self,
         lease_id: str,
@@ -2866,12 +3251,14 @@ class ActivityLeaseRegistry:
         label: str,
         ttl_seconds: float = ACTIVITY_LEASE_DEFAULT_TTL_SECONDS,
         metadata: Mapping[str, Any] | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160, required=True)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
         clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80, required=True)
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         clean_kind = _clean_text(kind, 48).lower()
         if not clean_kind:
             raise ValueError("kind must be a non-empty string")
@@ -2893,8 +3280,12 @@ class ActivityLeaseRegistry:
                 raise ValueError("activity lease registry is closed")
             expired = self._prune_locked(now_ts)
             existing = self._entries.get(clean_id)
-            if existing is not None and (existing.user_id != clean_user or existing.source_plugin != clean_plugin):
-                raise PermissionError("activity_lease_owner_mismatch")
+            if existing is not None and (
+                existing.user_id != clean_user
+                or existing.source_plugin != clean_plugin
+                or (existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext)
+            ):
+                raise PermissionError("account_not_authorized" if (existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext) else "activity_lease_owner_mismatch")
             entry = ActivityLeaseEntry(
                 lease_id=clean_id,
                 user_id=clean_user,
@@ -2908,6 +3299,7 @@ class ActivityLeaseRegistry:
                 updated_at=now_ts,
                 expires_at=now_ts + ttl,
                 heartbeat_count=existing.heartbeat_count if existing is not None else 0,
+                owner_extension_id=clean_owner_ext or (existing.owner_extension_id if existing is not None else ""),
             )
             self._entries[clean_id] = entry
             if len(self._entries) > ACTIVITY_LEASE_MAX_ENTRIES:
@@ -2941,20 +3333,24 @@ class ActivityLeaseRegistry:
         ttl_seconds: float | None = None,
         metadata: Mapping[str, Any] | None = None,
         user_id: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160) if user_id is not None else ""
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         now_ts = float(now if now is not None else time.time())
         expired: list[ActivityLeaseEntry] = []
 
         with self._lock:
             if self._closed or not self._host_active():
-                return {"ok": False, "active": False, "lease_id": clean_id, "reason": "registry_closed"}
+                return {"ok": False, "active": False, "lease_id": clean_id, "error": "registry_closed", "reason": "registry_closed"}
             expired = self._prune_locked(now_ts)
             entry = self._entries.get(clean_id)
             if entry is None:
                 found = None
+            elif clean_owner_ext and entry.owner_extension_id and entry.owner_extension_id != clean_owner_ext:
+                found = "owner_mismatch"
             elif clean_user and entry.user_id != clean_user:
                 found = "mismatch"
             else:
@@ -2993,9 +3389,11 @@ class ActivityLeaseRegistry:
 
         self._emit_expired(expired, now_ts)
         if found is None:
-            return {"ok": False, "active": False, "lease_id": clean_id, "reason": "lease_not_found_or_expired"}
+            return {"ok": False, "active": False, "lease_id": clean_id, "error": "target_not_found", "reason": "target_not_found"}
+        if found == "owner_mismatch":
+            return {"ok": False, "active": False, "lease_id": clean_id, "error": "account_not_authorized", "reason": "account_not_authorized"}
         if found == "mismatch":
-            return {"ok": False, "active": False, "lease_id": clean_id, "reason": "user_mismatch"}
+            return {"ok": False, "active": False, "lease_id": clean_id, "error": "account_not_authorized", "reason": "user_mismatch"}
         self._emit_safe({"action": "heartbeat", **{k: v for k, v in found.items() if k != "ok"}})
         return found
 
@@ -3006,10 +3404,12 @@ class ActivityLeaseRegistry:
         outcome: str = "completed",
         summary: str = "",
         user_id: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         clean_id = _normalize_optional_id(lease_id, label="lease_id", max_len=120, required=True)
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160) if user_id is not None else ""
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         clean_outcome = _clean_text(outcome, 40) or "completed"
         clean_summary = _clean_text(summary, 200)
         now_ts = float(now if now is not None else time.time())
@@ -3020,6 +3420,8 @@ class ActivityLeaseRegistry:
             entry = self._entries.get(clean_id)
             if entry is None:
                 removed = None
+            elif clean_owner_ext and entry.owner_extension_id and entry.owner_extension_id != clean_owner_ext:
+                removed = "owner_mismatch"
             elif clean_user and entry.user_id != clean_user:
                 removed = "mismatch"
             else:
@@ -3027,9 +3429,11 @@ class ActivityLeaseRegistry:
 
         self._emit_expired(expired, now_ts)
         if removed is None:
-            return {"ok": False, "ended": False, "lease_id": clean_id, "reason": "lease_not_found"}
+            return {"ok": False, "ended": False, "lease_id": clean_id, "error": "target_not_found", "reason": "target_not_found"}
+        if removed == "owner_mismatch":
+            return {"ok": False, "ended": False, "lease_id": clean_id, "error": "account_not_authorized", "reason": "account_not_authorized"}
         if removed == "mismatch":
-            return {"ok": False, "ended": False, "lease_id": clean_id, "reason": "user_mismatch"}
+            return {"ok": False, "ended": False, "lease_id": clean_id, "error": "account_not_authorized", "reason": "user_mismatch"}
         result = {
             "ok": True,
             "ended": True,
@@ -3175,6 +3579,7 @@ class ExternalAfterglowEntry:
     ttl_seconds: float
     recorded_at: float
     expires_at: float
+    owner_extension_id: str = ""
 
 
 class ExternalAfterglowRegistry:
@@ -3223,12 +3628,14 @@ class ExternalAfterglowRegistry:
         invite_interest: float | bool | None = None,
         ttl_seconds: float = AFTERGLOW_DEFAULT_TTL_SECONDS,
         metadata: Mapping[str, Any] | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         clean_id = _normalize_optional_id(event_id, label="event_id", max_len=120, required=True)
         clean_user = _normalize_optional_id(user_id, label="user_id", max_len=160, required=True)
         clean_role = _normalize_optional_id(role_id, label="role_id", max_len=160)
         clean_plugin = _normalize_optional_id(source_plugin, label="source_plugin", max_len=80, required=True)
+        clean_owner_ext = _normalize_optional_id(owner_extension_id, label="extension_id", max_len=120)
         clean_kind = _clean_text(kind, 48).lower()
         if not clean_kind:
             raise ValueError("kind must be a non-empty string")
@@ -3259,8 +3666,10 @@ class ExternalAfterglowRegistry:
             self._prune_locked(now_ts)
             existing = self._entries.get(key)
             if existing is not None:
-                if existing.user_id != clean_user:
-                    raise PermissionError("afterglow_user_scope_mismatch")
+                if existing.user_id != clean_user or (
+                    existing.owner_extension_id and clean_owner_ext and existing.owner_extension_id != clean_owner_ext
+                ):
+                    raise PermissionError("account_not_authorized")
                 return {
                     "ok": True,
                     "deduplicated": True,
@@ -3288,6 +3697,7 @@ class ExternalAfterglowRegistry:
                 ttl_seconds=ttl,
                 recorded_at=now_ts,
                 expires_at=now_ts + ttl,
+                owner_extension_id=clean_owner_ext,
             )
             self._entries[key] = entry
             if len(self._entries) > AFTERGLOW_MAX_ENTRIES:
@@ -3416,14 +3826,21 @@ class ProactiveAbilityEntry:
     build_material: Callable[..., Any]
     is_active: Callable[[], Any] | None = None
     timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS
+    extension_id: str = ""
 
 
 class ProactiveAbilityRegistry:
     """Thread-safe registry for declarative pull-based proactive abilities."""
 
-    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+    def __init__(
+        self,
+        *,
+        host_active: Callable[[], bool] = lambda: True,
+        authorize_fn: Callable[..., tuple[bool, str]] | None = None,
+    ):
         self._lock = threading.RLock()
         self._host_active = host_active
+        self._authorize_fn = authorize_fn
         self._entries: dict[str, ProactiveAbilityEntry] = {}
         self._last_triggered: dict[tuple[str, str], float] = {}
         self._closed = False
@@ -3447,6 +3864,7 @@ class ProactiveAbilityRegistry:
         build_material: Callable[..., Any],
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        extension_id: str = "",
     ) -> str:
         if not isinstance(ability_id, str) or not _ABILITY_ID_RE.fullmatch(ability_id.strip()):
             raise ValueError("ability_id must match ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
@@ -3483,6 +3901,7 @@ class ProactiveAbilityRegistry:
         ):
             raise ValueError("probability must be a finite number in [0.0, 1.0]")
         timeout = _validate_timeout(timeout_seconds)
+        clean_ext = _normalize_optional_id(extension_id, label="extension_id", max_len=120)
 
         with self._lock:
             if self._closed or not self._host_active():
@@ -3503,6 +3922,7 @@ class ProactiveAbilityRegistry:
                 build_material=build_material,
                 is_active=is_active,
                 timeout_seconds=timeout,
+                extension_id=clean_ext,
             )
             return token
 
@@ -3576,6 +3996,9 @@ class ProactiveAbilityRegistry:
         readonly_ctx: Mapping[str, Any] | None,
         *,
         context_key: str = "",
+        user_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
         now: float | None = None,
         rng_seed: str = "",
         max_candidates: int = 2,
@@ -3595,11 +4018,25 @@ class ProactiveAbilityRegistry:
         safe_ctx = deepcopy(dict(readonly_ctx)) if isinstance(readonly_ctx, Mapping) else {}
         seed = str(rng_seed or f"{int(now_ts // 60)}")
         cap = max(1, min(8, int(max_candidates)))
+        clean_user = str(user_id or "").strip()
+        clean_role = str(role_id or "").strip()
+        win_tuple = tuple(w for w in (*window_ids, str(context_key or "").strip()) if w)
         candidates: list[dict[str, Any]] = []
 
         for entry in active:
             if len(candidates) >= cap:
                 break
+            if entry.extension_id and callable(self._authorize_fn):
+                allowed, _reason = self._authorize_fn(
+                    entry.extension_id,
+                    capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+                    account_id=clean_user,
+                    role_id=clean_role,
+                    window_ids=win_tuple,
+                    require_account=True,
+                )
+                if not allowed:
+                    continue
             if not self._cooldown_ready(entry.ability_id, context_key, entry.cooldown_hours, now_ts):
                 continue
             try:
@@ -3638,10 +4075,13 @@ class ProactiveAbilityRegistry:
                 continue
             if raw_mat in (None, "", {}):
                 continue
-            if isinstance(raw_mat, str):
-                summary = _clean_text(raw_mat, 500)
-                facts: dict[str, Any] = {}
-            elif isinstance(raw_mat, Mapping):
+            if isinstance(raw_mat, Mapping):
+                if raw_mat.get("user_explicit") is True or str(raw_mat.get("urgency") or "").strip().lower() == "user_explicit":
+                    logger.warning(
+                        "[ExtensionBus] proactive ability '%s' rejected forbidden user_explicit claim",
+                        entry.ability_id,
+                    )
+                    continue
                 summary = _clean_text(
                     raw_mat.get("summary") or raw_mat.get("prompt_hint") or raw_mat.get("text") or raw_mat.get("caption"),
                     500,
@@ -3653,6 +4093,10 @@ class ProactiveAbilityRegistry:
                     max_str=160,
                     max_bytes=2048,
                 )
+                facts.pop("user_explicit", None)
+            elif isinstance(raw_mat, str):
+                summary = _clean_text(raw_mat, 500)
+                facts = {}
             else:
                 continue
             if not summary and not facts:
@@ -3661,6 +4105,7 @@ class ProactiveAbilityRegistry:
             candidates.append({
                 "signal_id": f"ability:{entry.ability_id}:{int(now_ts)}",
                 "ability_id": entry.ability_id,
+                "extension_id": entry.extension_id,
                 "source_plugin": entry.plugin_id,
                 "label": entry.label,
                 "purpose": entry.purpose,
@@ -3670,6 +4115,7 @@ class ProactiveAbilityRegistry:
                 "summary": summary or _compact_mapping_text(facts, max_chars=240),
                 "facts": facts,
                 "urgency": "ambient",
+                "user_explicit": False,
                 "ttl_seconds": 1800,
             })
         return candidates
@@ -3803,6 +4249,7 @@ class CompanionExtensionBus:
         self._host_active = host_active
         self.owner = owner
         self._closed = False
+        self.extensions = ExtensionRegistry(host_active=self.is_live)
         self.context_providers = ContextProviderRegistry(host_active=self.is_live)
         self.events = ExtensionEventBus(host_active=self.is_live)
         self.gateway_extensions = GatewayExtensionRegistry(host_active=self.is_live)
@@ -3822,7 +4269,10 @@ class CompanionExtensionBus:
             host_active=self.is_live,
             emit_event=self.emit_event_nowait,
         )
-        self.proactive_abilities = ProactiveAbilityRegistry(host_active=self.is_live)
+        self.proactive_abilities = ProactiveAbilityRegistry(
+            host_active=self.is_live,
+            authorize_fn=self.extensions.authorize,
+        )
         self.proactive_signals = ProactiveSignalLedger()
         if install and host_context is not None:
             try:
@@ -4104,6 +4554,75 @@ class CompanionExtensionBus:
             "game_providers": game_list,
         }
 
+    # CEP v2: Extension identity & authorized-account registration
+    def register_extension(
+        self,
+        extension_id: str,
+        *,
+        capabilities: Any = (),
+        authorized_accounts: Any = (),
+        authorized_roles: Any = (),
+        authorized_windows: Any = (),
+        plugin_id: str = "",
+        enabled: bool = True,
+        is_active: Callable[[], Any] | None = None,
+    ) -> str:
+        return self.extensions.register(
+            extension_id,
+            capabilities=capabilities,
+            authorized_accounts=authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            plugin_id=plugin_id,
+            enabled=enabled,
+            is_active=is_active,
+        )
+
+    def unregister_extension(self, token_or_id: str) -> bool:
+        return self.extensions.unregister(token_or_id)
+
+    def set_extension_enabled(self, extension_id: str, enabled: bool) -> bool:
+        return self.extensions.set_enabled(extension_id, enabled)
+
+    def bind_extension_accounts(
+        self,
+        extension_id: str,
+        authorized_accounts: Any,
+        *,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        return self.extensions.bind_accounts(
+            extension_id,
+            authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            replace=replace,
+        )
+
+    def list_extensions(self) -> list[dict[str, Any]]:
+        return self.extensions.list_extensions()
+
+    def authorize_extension(
+        self,
+        extension_id: Any,
+        *,
+        capability: str,
+        account_id: str = "",
+        role_id: str = "",
+        window_ids: tuple[str, ...] = (),
+        require_account: bool = True,
+    ) -> tuple[bool, str]:
+        return self.extensions.authorize(
+            extension_id,
+            capability=capability,
+            account_id=account_id,
+            role_id=role_id,
+            window_ids=window_ids,
+            require_account=require_account,
+        )
+
     # CEP v2: companion.external-state.v1
     def put_external_state(
         self,
@@ -4117,6 +4636,7 @@ class CompanionExtensionBus:
         ttl_seconds: float = EXTERNAL_STATE_DEFAULT_TTL_SECONDS,
         priority: int = 50,
         token: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.external_states.put(
@@ -4129,6 +4649,7 @@ class CompanionExtensionBus:
             ttl_seconds=ttl_seconds,
             priority=priority,
             token=token,
+            owner_extension_id=owner_extension_id,
             now=now,
         )
 
@@ -4141,6 +4662,8 @@ class CompanionExtensionBus:
         role_id: str = "",
         scope: str | None = None,
         token: str | None = None,
+        owner_extension_id: str = "",
+        authorized_accounts: frozenset[str] | None = None,
         now: float | None = None,
     ) -> int:
         return self.external_states.clear(
@@ -4150,6 +4673,8 @@ class CompanionExtensionBus:
             role_id=role_id,
             scope=scope,
             token=token,
+            owner_extension_id=owner_extension_id,
+            authorized_accounts=authorized_accounts,
             now=now,
         )
 
@@ -4185,6 +4710,7 @@ class CompanionExtensionBus:
         label: str,
         ttl_seconds: float = ACTIVITY_LEASE_DEFAULT_TTL_SECONDS,
         metadata: Mapping[str, Any] | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.activity_leases.begin(
@@ -4196,6 +4722,7 @@ class CompanionExtensionBus:
             label=label,
             ttl_seconds=ttl_seconds,
             metadata=metadata,
+            owner_extension_id=owner_extension_id,
             now=now,
         )
 
@@ -4206,6 +4733,7 @@ class CompanionExtensionBus:
         ttl_seconds: float | None = None,
         metadata: Mapping[str, Any] | None = None,
         user_id: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.activity_leases.heartbeat(
@@ -4213,6 +4741,7 @@ class CompanionExtensionBus:
             ttl_seconds=ttl_seconds,
             metadata=metadata,
             user_id=user_id,
+            owner_extension_id=owner_extension_id,
             now=now,
         )
 
@@ -4223,6 +4752,7 @@ class CompanionExtensionBus:
         outcome: str = "completed",
         summary: str = "",
         user_id: str | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.activity_leases.end(
@@ -4230,6 +4760,7 @@ class CompanionExtensionBus:
             outcome=outcome,
             summary=summary,
             user_id=user_id,
+            owner_extension_id=owner_extension_id,
             now=now,
         )
 
@@ -4265,6 +4796,7 @@ class CompanionExtensionBus:
         invite_interest: float | bool | None = None,
         ttl_seconds: float = AFTERGLOW_DEFAULT_TTL_SECONDS,
         metadata: Mapping[str, Any] | None = None,
+        owner_extension_id: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         return self.afterglows.record(
@@ -4278,6 +4810,7 @@ class CompanionExtensionBus:
             invite_interest=invite_interest,
             ttl_seconds=ttl_seconds,
             metadata=metadata,
+            owner_extension_id=owner_extension_id,
             now=now,
         )
 
@@ -4319,6 +4852,7 @@ class CompanionExtensionBus:
         build_material: Callable[..., Any],
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+        extension_id: str = "",
     ) -> str:
         return self.proactive_abilities.register(
             ability_id,
@@ -4334,6 +4868,7 @@ class CompanionExtensionBus:
             build_material=build_material,
             is_active=is_active,
             timeout_seconds=timeout_seconds,
+            extension_id=extension_id,
         )
 
     def unregister_proactive_ability(self, token_or_id: str) -> bool:
@@ -4477,6 +5012,7 @@ class CompanionExtensionBus:
 
     def close(self) -> None:
         self._closed = True
+        self.extensions.close()
         self.context_providers.close()
         self.events.close()
         self.gateway_extensions.close()
@@ -4539,6 +5075,7 @@ __all__ = [
     "AFTERGLOW_MAX_SUMMARY_CHARS",
     "AFTERGLOW_MAX_TTL_SECONDS",
     "ALLOWED_BUSY_HINTS",
+    "ALLOWED_EXTENSION_DATA_CAPABILITIES",
     "ALLOWED_FURNITURE_MODELS",
     "ALLOWED_PROACTIVE_URGENCIES",
     "ActivityLeaseEntry",
@@ -4553,16 +5090,31 @@ __all__ = [
     "DEFAULT_WORLD_GLOBE_STATION_ID",
     "EXTENSION_ARTIFACT_PROTOCOL_VERSION",
     "EXTENSION_BUS_ATTRIBUTE",
+    "EXTENSION_CAPABILITY_ACTIVITY_LEASE",
+    "EXTENSION_CAPABILITY_AFTERGLOW_RECORD",
+    "EXTENSION_CAPABILITY_ALBUM_WRITE",
+    "EXTENSION_CAPABILITY_ARTIFACTS_READ",
+    "EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ",
+    "EXTENSION_CAPABILITY_EXTERNAL_STATE_READ",
+    "EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE",
+    "EXTENSION_CAPABILITY_MEDIA_MOMENT",
+    "EXTENSION_CAPABILITY_PROACTIVE_ABILITY",
+    "EXTENSION_CAPABILITY_PROACTIVE_SIGNAL",
+    "EXTENSION_CAPABILITY_ROLE_IDENTITY_READ",
+    "EXTENSION_CAPABILITY_ROOM_SYNC",
     "EXTERNAL_PROACTIVE_PROTOCOL_VERSION",
     "EXTERNAL_STATE_DEFAULT_TTL_SECONDS",
     "EXTERNAL_STATE_MAX_SUMMARY_CHARS",
     "EXTERNAL_STATE_PROTOCOL_VERSION",
     "EventSubscription",
     "ExtensionEventBus",
+    "ExtensionRegistration",
+    "ExtensionRegistry",
     "ExternalAfterglowEntry",
     "ExternalAfterglowRegistry",
     "ExternalStateEntry",
     "ExternalStateRegistry",
+    "FORBIDDEN_EXTERNAL_PROACTIVE_URGENCIES",
     "GAME_SESSION_PROTOCOL_VERSION",
     "GROUP_PRIVATE_FIELD_NAMES",
     "GatewayExtensionEntry",
