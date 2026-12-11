@@ -56,7 +56,7 @@ input[type="range"]{accent-color:var(--t-accent-solid)}
 .empty-state{background:var(--t-surface-soft);border-color:var(--t-line-firm)}
 .empty-state>svg{color:var(--t-text-faint)}
 .brand-symbol{background:linear-gradient(145deg,var(--t-brand),var(--t-accent-solid));color:var(--t-on-solid);box-shadow:var(--t-shadow)}
-#toast{background:var(--t-surface-raised);color:var(--t-text-strong);border:1px solid var(--t-line-firm);border-radius:var(--r-md);box-shadow:var(--t-shadow-lift)}
+#toast{z-index:var(--z-toast,70);background:var(--t-surface-raised);color:var(--t-text-strong);border:1px solid var(--t-line-firm);border-radius:var(--r-md);box-shadow:var(--t-shadow-lift)}
 .icon-button:hover{background:var(--t-surface-soft)}
 kbd{color:var(--t-text-faint);background:var(--t-surface-soft);border-color:var(--t-line)}
 .search-field>svg,.search-result>svg{color:var(--t-text-faint)}
@@ -66,6 +66,11 @@ kbd{color:var(--t-text-faint);background:var(--t-surface-soft);border-color:var(
 /* 缓存命中率主读数与正向增幅走语义成功墨色，修复浅色主题下 #3FE0A6 对比度不足（1.69:1）。 */
 .maint-cache-donut strong,
 .maint-cache-rate-copy .maint-cache-period-comparison[data-direction="up"]{color:var(--t-ok-ink)}
+
+@media(max-width:760px),(pointer:coarse){
+  /* 移动端禁用 fixed 背景附着，避免每帧触发全屏重绘掉帧，保持 60fps 顺滑滚动。 */
+  #homeShell{background-attachment:scroll}
+}
 
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{scroll-behavior:auto!important}

@@ -100,7 +100,15 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
         self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
         self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
-        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 5)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 6)
+        self.assertIn("laya-control-center.js", result["index_html_search_registrants"])
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_switches_checked"], 14)
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_advanced_checked"], 12)
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_jumps_checked"], 40)
+        catalog = build_search_catalog()
+        laya_keys = {item["key"] for item in catalog.get("laya_controls", [])}
+        for key in ("judge_enabled", "judge_threshold", "private_reply_decision_enabled", "followup_confidence_threshold", "decision_fields.turn_state"):
+            self.assertIn(key, laya_keys)
 
     def test_group_debounce_schema_keys_preserved_and_searchable(self):
         schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"

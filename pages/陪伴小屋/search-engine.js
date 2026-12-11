@@ -282,7 +282,8 @@
   const SYNONYM_GROUPS = [
     ["陪伴通用模型", "共享启动模型", "插件启动模型", "全局默认模型", "全局默认", "插件任务模型 provider", "插件任务模型", "通用模型", "默认模型", "初始主 provider", "model.provider_id", "provider_id"],
     ["备用模型", "回退模型", "全局备用模型", "回复任务的回退 provider", "回退 provider", "fallback", "fallback_provider_id", "model.fallback_provider_id", "替补模型"],
-    ["免打扰", "防打扰", "安静时段", "防骚扰", "静默时段", "勿扰", "quiet"],
+    ["免打扰", "防打扰", "安静时段", "静默时段", "勿扰", "quiet"],
+    ["防骚扰", "骚扰拦截", "边界语义分诊", "骚扰分诊", "骚扰阈值", "防骚扰阈值", "防骚扰判定灵敏度", "judge_enabled", "judge_threshold", "harassment"],
     ["递话", "转告", "传话", "跨窗口递话", "跨群递话", "relay"],
     ["生图", "画图", "图像生成", "文生图", "出图", "配图", "画画", "comfyui", "sd webui"],
     ["戳一戳", "拍一拍", "回戳", "纯回戳", "poke"],
@@ -339,15 +340,15 @@
     ["普通聊天阶段表达建议", "聊天阶段建议", "周期阶段建议", "仅用角色阶段偏好", "关闭额外阶段建议", "reply_cycle_hint_mode", "phase_preference"],
     ["本轮指导", "本轮指导模式", "自定义本轮指导", "关闭内置表达引导", "round_guidance", "guidance_mode", "guidance_prompt"],
     ["日常对话防单调节奏引擎", "防单调", "防单调节奏", "节奏守卫", "防追问", "反问句连击", "防刚开头", "客服腔", "长文漂移", "laya jev", "passive_cadence", "passive_cadence_engine", "passive_cadence_enabled"],
-    ["智能触发门控", "多模态门控", "语音门控", "表情包门控", "配图门控", "主动生图门控", "multimodal_gate_engine", "laya jev"],
+    ["智能触发门控", "多模态门控", "语音门控", "语音触发门控", "表情包门控", "表情包触发门控", "配图门控", "配图触发门控", "主动生图门控", "multimodal_gate_engine", "voice_gate_engine", "sticker_gate_engine", "visual_gate_engine", "laya jev"],
     ["自然人格开口提醒", "自然提醒", "主动提醒", "人格提醒", "提醒自然开口", "reminder_persona_voice_enabled"],
     ["未回复温和追催", "提醒追催", "未回复追催", "温和追催", "reminder_followup_enabled"],
     ["追催间隔", "提醒追催间隔", "reminder_followup_interval_minutes"],
     ["最多追催次数", "追催次数", "提醒追催次数", "reminder_followup_max_count"],
     ["缓存共享主动", "复用前台缓存", "纯净角色前缀", "主动前缀缓存", "cache_sharing_proactive", "cache_sharing_history_turns"],
     ["技能", "内置技能", "部署技能", "技能成长", "自定义技能域", "skill", "skills", "agent skill", "companion-deployment"],
-    ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "决策模型", "多模态预审"],
-    ["laya", "jev", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
+    ["gemini decision", "gemini-decision-1", "gemini_decision", "laya", "jev", "决策模型", "多模态预审"],
+    ["laya", "jev", "laya jev", "决策模型", "外置决策", "决策分类模型", "控制中心", "决策中心", "决策控制中心", "统一配置", "laya 控制中心", "laya 决策控制中心", "一键预设"],
     ["世界观时代适配", "世界观适配", "古风架空", "奇幻异世", "现代日常", "worldview", "worldview_adaptation"],
     ["内心独白声线", "内心声线", "日记口吻", "梦境声线", "自省声线", "persona_inner_voice_prompt", "inner_voice"],
     ["互动情绪温度", "回复温度", "关系弧光", "关系里程碑", "情绪外溢", "affect_dynamics", "reply_temperature"],
@@ -451,10 +452,14 @@
           matched = true; matchMode = "exact"; break;
         }
         if (term.length >= 2 && item.phrase.length >= 2 && (item.phrase.includes(term) || term.includes(item.phrase))) {
-          /* Only trigger substring expansion when substantial overlap */
+          /* Only trigger substring expansion when substantial overlap, or exact
+           * whitespace-delimited token match for 3+ char acronyms (e.g. "jev" in "laya jev"). */
           const shorter = Math.min(term.length, item.phrase.length);
           const longer = Math.max(term.length, item.phrase.length);
-          if (shorter >= 2 && (shorter / longer >= 0.5 || (HAS_CJK.test(term) && term.length >= 2 && item.phrase.includes(term)))) {
+          const isWholeWordToken = term.length >= 3
+            && item.phrase.includes(" ")
+            && item.phrase.split(/\s+/).includes(term);
+          if (shorter >= 2 && (shorter / longer >= 0.5 || isWholeWordToken || (HAS_CJK.test(term) && term.length >= 2 && item.phrase.includes(term)))) {
             matched = true; matchMode = "sub"; break;
           }
         }
@@ -1741,17 +1746,17 @@
         aliases: ["联网搜索", "DeepSeek 搜索", "搜索服务", "网页搜索模型"],
         location: { next: "manage", tab: "models", modelsTab: "search", root: "#modelWorkspace" },
       },
-      {
+      ...(registrySources.has("laya.control_center") ? [] : [{
         group: "decision.laya",
         groupTitle: "决策",
         section: "laya",
         sectionTitle: "Laya 决策控制中心",
         field: "laya_control_center",
-        label: "Laya 决策控制中心（统一管理全部模块开关与一键预设）",
-        help: "一屏查看与切换全部 11 项 Laya / JEV 模块决策引擎、一键全局预设及 6 项内置联动门控。",
+        label: "Laya 决策控制中心（统一管理全部模块开关、进阶阈值与一键预设）",
+        help: "一屏查看与切换全部模块 Laya / JEV 决策引擎、一键全局预设、进阶阈值与内置联动门控。",
         aliases: [
           "Laya 控制中心", "Laya 决策控制中心", "控制中心", "决策中心", "决策控制中心",
-          "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev",
+          "统一配置", "Laya 统一配置", "JEV 控制中心", "一键预设", "laya", "jev", "决策模型",
         ],
         location: {
           next: "manage",
@@ -1770,16 +1775,16 @@
         field: "laya_health_pulse_and_sandbox",
         label: "Laya 近 24h 健康脉搏与「试测一句话」无副作用沙盒",
         help: "查看近 24 小时 P50/P95 延迟、成功率、熔断器状态与 Top 模块占比，并用真实语料零副作用试测 Laya 决策裁决。",
-        aliases: ["试测一句话", "Laya 沙盒", "决策沙盒", "健康脉搏", "24h 健康脉搏", "Laya 健康脉搏", "无副作用试测"],
+        aliases: ["试测一句话", "Laya 沙盒", "决策沙盒", "健康脉搏", "24h 健康脉搏", "Laya 健康脉搏", "无副作用试测", "laya", "jev", "决策模型"],
         location: {
           next: "manage",
           tab: "decision",
           subtab: "laya",
           decisionView: "laya",
           root: "#layaControlCenter",
-          selector: "[data-laya-hub-pulse], [data-laya-sandbox-open], #layaControlCenter",
+          selector: "[data-laya-hub-pulse], [data-laya-hub-sandbox-open], #layaControlCenter",
         },
-      },
+      }]),
       {
         group: "models.tab",
         groupTitle: "模型与连接",
@@ -1788,7 +1793,7 @@
         field: "laya_decision_model",
         label: "Laya 决策接口、本地检查点与运行日志",
         help: "配置本地或远程 Laya / Gemini Decision 决策分类模型接入方式、地址、超时与分类开关。",
-        aliases: ["Laya", "外置决策", "决策分类模型", "SystemOne", "Gemini Decision", "gemini-decision-1"],
+        aliases: ["Laya", "JEV", "外置决策", "决策模型", "决策分类模型", "SystemOne", "Gemini Decision", "gemini-decision-1"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="enabled"], #modelWorkspace' },
       },
       {
@@ -1799,7 +1804,7 @@
         field: "laya_connection_mode",
         label: "Laya 接入方式、服务端点与调用超时",
         help: "切换本地 Python 包 / 远程 HTTP / OpenAI 兼容网关 / Cloudflare Workers AI / Google Gemini Decision (gemini-decision-1) 并配置超时与代理。",
-        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "Workers AI", "Google Gemini Decision", "gemini-decision-1", "gemini_decision", "/v1beta/decisions"],
+        aliases: ["Laya 地址", "Laya 超时", "Laya 接入方式", "TypeSafe Jev", "JEV", "决策模型", "Workers AI", "Google Gemini Decision", "gemini-decision-1", "gemini_decision", "/v1beta/decisions"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"], [data-laya-field="timeout_seconds"]' },
       },
       {
@@ -1810,7 +1815,7 @@
         field: "laya_followup_threshold",
         label: "Laya 连续接话置信阈值",
         help: "约束非点名续接时 Laya 行动概率的门槛，低于此值时改为旁听。",
-        aliases: ["连续接话阈值", "Laya 置信度", "followup_confidence_threshold"],
+        aliases: ["连续接话阈值", "群聊连续接话置信阈值", "Laya 置信度", "followup_confidence_threshold", "laya", "jev", "决策模型"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="followup_confidence_threshold"]' },
       },
       {
@@ -1821,7 +1826,7 @@
         field: "laya_turn_intent_bundle_enabled",
         label: "Laya 单次意图汇总路由",
         help: "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判。",
-        aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle", "turn_intent_bundle_enabled"],
+        aliases: ["单次意图汇总", "意图路由", "TurnIntentBundle", "turn_intent_bundle_enabled", "laya", "jev", "决策模型"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="turn_intent_bundle_enabled"]' },
       },
       {
@@ -1832,7 +1837,7 @@
         field: "laya_decision_fields",
         label: "Laya 决策分类开关（是否说完 / 行为 / 意图 / 风格 / 分段）",
         help: "按分类启用或关闭 Laya 语义判断维度，关闭的分类沿用宿主配置。",
-        aliases: ["决策分类", "Laya 分类开关", "判断是否说完", "判断对话行为"],
+        aliases: ["决策分类", "Laya 分类开关", "核心分类维度", "判断是否说完", "判断对话行为", "decision_fields", "laya", "jev", "决策模型"],
         location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: "[data-laya-decision], .model-laya-decision-grid" },
       },
       {
@@ -2433,6 +2438,17 @@
       "qq_emoji_react.pacing_min_ms": ["贴表情", "连贴间隔", "连贴最小间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react"],
       "qq_emoji_react.pacing_max_ms": ["贴表情", "连贴间隔", "连贴最大间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react"],
       "qq_emoji_react.allow_private": ["贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react"],
+      "qq_pre_reply_reaction.picker_mode": [
+        "QQ 消息气泡贴回应", "QQ 贴表情", "回复前贴表情", "动态选表情", "混合选表情",
+        "向量选表情", "hybrid", "embedding", "laya_only", "laya", "jev", "决策模型",
+      ],
+      "qq_pre_reply_reaction.semantics_mode": [
+        "QQ 贴回应语义模式", "处理中提示", "情感保留", "processing_ack", "emotional_keep",
+        "laya", "jev", "决策模型",
+      ],
+      "qq_pre_reply_reaction.turn_note_enabled": [
+        "贴表情回传提示", "主模型表情感知", "turn_note_enabled", "laya", "jev",
+      ],
     };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
@@ -2552,6 +2568,35 @@
             skill.relative_path,
           ].filter(Boolean),
           location: { next: "manage", tab: "setup", root: "#setupGuideHost" },
+        });
+      }
+    }
+
+    /* 5. Backend Laya Control Center catalog (covers switches & thresholds when standalone) */
+    if (Array.isArray(catalog.laya_controls)) {
+      for (const item of catalog.laya_controls) {
+        if (!item?.key || !item?.group) continue;
+        if (item.group === "conversation.presentation" && typeof window !== "undefined" && window.CompanionReplyPage) {
+          continue;
+        }
+        const key = String(item.key);
+        const location = item.group === "conversation.presentation"
+          ? { next: "manage", tab: "decision", decisionView: "tempo", root: "#decisionReplyWorkspace", targetField: key }
+          : key === "judge_enabled"
+            ? { next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter", selector: '[data-laya-hub-row="judge_enabled"], #layaControlCenter' }
+            : key === "judge_threshold"
+              ? { next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter", selector: '[data-laya-adv-field="harassment.judge_threshold"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter' }
+              : { next: "manage", tab: "decision", subtab: "laya", decisionView: "laya", root: "#layaControlCenter", selector: `[data-laya-adv-field="${key}"], [data-laya-collapsible="advanced_thresholds"], #layaControlCenter` };
+        entries.push({
+          group: item.group,
+          groupTitle: item.group === "decision.harassment" ? "决策 · 防骚扰" : "决策 · Laya 控制中心",
+          section: item.section || "laya",
+          sectionTitle: item.group === "decision.harassment" ? "防骚扰边界语义分诊" : "Laya 决策控制中心",
+          field: key,
+          label: item.label || key,
+          help: item.hint || "",
+          aliases: Array.isArray(item.aliases) ? [...item.aliases] : [],
+          location,
         });
       }
     }

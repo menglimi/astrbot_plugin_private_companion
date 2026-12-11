@@ -1773,7 +1773,7 @@ window.CompanionWorkbench = (() => {
       notice: "", bad: false, ok: false, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
-      visibleGroupIds: null, navigationLimit,
+      visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
     };
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
@@ -2094,7 +2094,10 @@ window.CompanionWorkbench = (() => {
       control?.setAttribute?.("aria-invalid", "true");
       if (!jump) return;
       const details = row.closest?.("details");
-      if (details) details.open = true;
+      if (details) {
+        if (details.dataset?.wbGroup) openCollapsibleGroup(details.dataset.wbGroup);
+        details.open = true;
+      }
       /* 保存按钮在表单底部，出错的字段可能在顶部：不跳过去的话，
          用户按完保存看到的只是「什么都没发生」。 */
       row.scrollIntoView?.({block: "center", behavior: REDUCED() ? "auto" : "smooth"});
@@ -3667,6 +3670,7 @@ window.CompanionWorkbench = (() => {
        不重复读取，避免切换区域产生多余往返。
        endpoint 变了（换了对象或角色）才需要真正重挂。 */
     function attach() {
+      registerInstance(handle);
       bind();
       paint();
     }
@@ -3688,6 +3692,7 @@ window.CompanionWorkbench = (() => {
       state.stale = false; state.conflicts = {};
       state.visibleGroupIds = null;
       state.navigationLimit = navigationLimit;
+      state.collapsibleOpen = {};
       resets_ = [];
       emitState();
     }
@@ -3803,14 +3808,59 @@ window.CompanionWorkbench = (() => {
       }
     }
 
+    function openCollapsibleGroup(groupId) {
+      const id = String(groupId || "").trim();
+      if (!id) return false;
+      state.collapsibleOpen ||= {};
+      const ownsGroup = Boolean(
+        state.container?.groups?.some(group => String(group.id || "") === id)
+        || (Array.isArray(sections) && sections.some(group => String(group.id || "") === id))
+      );
+      const root = mountPoint();
+      const safeId = globalThis.CSS?.escape?.(id) || id.replace(/["\\]/g, "\\$&");
+      const details = root?.querySelector?.(`details[data-wb-group="${safeId}"]`) || null;
+      if (!ownsGroup && !details) return false;
+      state.collapsibleOpen[id] = true;
+      if (details) details.open = true;
+      return true;
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
     const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, stageFields, resetWindowOverrides, stop,
-      start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
+      start: schedule, selectSection, setVisibleGroups, openCollapsibleGroup, dirty, changedFields, saveBeforeLeave, discard,
+      mountPoint,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
   }
 
-  return {create, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
+  function openCollapsibleGroup(groupId, scopeNode = null) {
+    const id = String(groupId || "").trim();
+    if (!id) return false;
+    let opened = false;
+    for (const entry of LIVE) {
+      try {
+        if (scopeNode) {
+          const host = entry.mountPoint?.();
+          const matchesScope = !host
+            || host === scopeNode
+            || (typeof host.contains === "function" && host.contains(scopeNode))
+            || (typeof scopeNode.contains === "function" && scopeNode.contains(host));
+          if (!matchesScope) continue;
+        }
+        if (entry.openCollapsibleGroup?.(id)) opened = true;
+      } catch {}
+    }
+    if (!opened && scopeNode) {
+      for (const entry of LIVE) {
+        try {
+          if (entry.openCollapsibleGroup?.(id)) opened = true;
+        } catch {}
+      }
+    }
+    return opened;
+  }
+
+  return {create, openCollapsibleGroup, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
     /* 来源清单的点击裁决是纯函数，事件处理器与测试共用它，避免界面与写回值各算一套。 */
     resolveSourceToggle,
     /* 词条解析也对外：配置覆盖自检要拿它验证注册默认值读得懂，避免审计脚本

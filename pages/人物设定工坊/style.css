@@ -1,7 +1,7 @@
 @charset "UTF-8";
 /* 人物设定工坊：样式跟着既有工作区走（同一套变量名、同一套主题维度），
    这样嵌进小屋时和别的工作区看起来是同一个产品。 */
-#source-persona{max-height:min(38vh,280px);overflow-y:auto}
+#source-persona{max-height:min(38dvh,280px);overflow-y:auto}
 #reference-material{min-height:10.5em}
 :root,
 :root[data-theme="courtyard"],
@@ -883,7 +883,7 @@ footer { margin-top: calc(var(--gap) + 10px); color: var(--ink-soft); font-size:
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr));
   gap: var(--sp-2);
-  max-height: min(40vh, 300px);
+  max-height: min(40dvh, 300px);
   overflow-y: auto;
   padding: 2px;
 }
@@ -1098,7 +1098,14 @@ textarea[aria-invalid="true"] {
 }
 
 @media (max-width: 650px) {
+  main { padding: 8px 6px calc(16px + env(safe-area-inset-bottom, 0px)); }
   #review-metrics { grid-template-columns: minmax(0, 1fr); }
   .flow-line .seg { min-height: 44px; }
   .seg-foot { position: static; bottom: auto; }
+  .pw-head .head-actions .button,
+  .pw .button.small,
+  .picker-search-wrap input,
+  .questionnaire-tab,
+  .questionnaire-aside .quiet { min-height: 44px; }
+  .source-picker .icon-button { flex: 0 0 44px; width: 44px; min-height: 44px; }
 }

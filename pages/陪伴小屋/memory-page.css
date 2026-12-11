@@ -698,8 +698,12 @@
 }
 .mem-stages li.is-now{color:var(--t-text-strong);font-weight:600}
 @container (max-width:480px){
-  .mem-stages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));row-gap:var(--sp-3)}
-  .mem-stages li:nth-child(3n + 1)::after{display:none}
+  .mem-stages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--sp-3)}
+  .mem-stages li:nth-child(odd)::after{display:none}
+}
+@media (max-width:480px){
+  .mem-stages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--sp-3)}
+  .mem-stages li:nth-child(odd)::after{display:none}
 }
 
 /* 诊断信息栈 */
@@ -928,8 +932,9 @@
   .mem-block-body,.mem-detail{padding:var(--sp-3)}
   .mem-block-head,.mem-filters,.mem-workbench-bar,.mem-refl-bar{padding:var(--sp-3)}
   .mem-stages li{font-size:var(--fs-micro)}
-  .mem-btn{min-height:40px}
-  .mem-actions .mem-btn{min-height:38px}
+  .mem-btn{min-height:44px}
+  .mem-actions .mem-btn{min-height:44px}
+  .mem-refl-pager .mem-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
   .mem-actions-end{margin-left:0}
   .mem-overview-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding:var(--sp-3)}
   .mem-linkage{margin:0 var(--sp-3) var(--sp-3);padding:var(--sp-3)}

@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const page = name => fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋", name), "utf8");
 
-function harness() {
+function harness({withReplyPage = false} = {}) {
   const location = {hash: ""}, writes = [], renders = [], scrolls = [], anchors = new Map(), targets = new Map();
   const manifest = {extensions: [], providers: []};
   const history = Object.fromEntries(["pushState", "replaceState"].map(method => [method,
@@ -51,6 +51,7 @@ function harness() {
     localStorage: {getItem: () => null}});
   vm.runInContext(page("shell.js"), context);
   vm.runInContext(page("page-guards.js"), context);
+  if (withReplyPage) vm.runInContext(page("reply-page.js"), context);
   // Run the navigation and render functions without starting the live page or SDK.
   const source = page("app.js");
   vm.runInContext(source.slice(0, source.indexOf("document.addEventListener('click'")), context);
@@ -286,7 +287,7 @@ test("settings jumps render the current single-page owner route", () => {
 });
 
 test("understanding configuration search opens the host-owned forward limits", () => {
-  const h = harness();
+  const h = harness({withReplyPage: true});
   const location = h.run("configSearchLocation({group:'forward_intake'})");
   assert.equal(location.next, "manage");
   assert.equal(location.tab, "understanding");
@@ -302,7 +303,7 @@ test("understanding configuration search opens the host-owned forward limits", (
 });
 
 test("decision search locations open the tempo and safety tabs that own the field", () => {
-  const h = harness();
+  const h = harness({withReplyPage: true});
   for (const section of ["group_continuation", "group_debounce", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"]) {
     const location = h.run(`replySearchLocation({section:'${section}'})`);
     assert.equal(location.tab, "decision");

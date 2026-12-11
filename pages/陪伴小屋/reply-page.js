@@ -703,10 +703,15 @@ window.CompanionReplyPage = (() => {
         "日常对话防单调节奏引擎", "防单调引擎", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
         "JEV 姿态辅助", "聊天姿态", "任务路由辅助", "passive_cadence_engine",
       ],
-      multimodal_gate_engine: ["多模态门控", "智能触发门控"],
-      voice_gate_engine: ["语音门控", "语音引擎", "多模态门控"],
-      sticker_gate_engine: ["表情包门控", "表情触发门控", "表情包引擎", "多模态门控"],
-      visual_gate_engine: ["配图门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控"],
+      multimodal_gate_engine: ["多模态门控", "智能触发门控", "Laya", "JEV", "决策模型", "Laya 门控", "JEV 门控", "multimodal_gate_engine"],
+      voice_gate_engine: ["语音门控", "语音触发门控", "语音引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 语音门控", "voice_gate_engine"],
+      sticker_gate_engine: ["表情包门控", "表情包触发门控", "表情触发门控", "表情包引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 表情包门控", "sticker_gate_engine"],
+      visual_gate_engine: ["配图门控", "配图触发门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控", "Laya", "JEV", "决策模型", "Laya 配图门控", "visual_gate_engine"],
+      group_wakeup_semantic_review_enabled: [
+        "群聊语义复核", "群聊提问复核", "群聊提问与兴趣复核", "灰区语义复核", "群聊复核",
+        "Laya 复核", "Laya 群聊复核", "JEV 复核", "Laya", "JEV", "决策模型",
+        "group_wakeup_semantic_review_enabled",
+      ],
       group_debounce_enabled: [
         "群聊防抖", "群防抖", "群消息防抖", "群聊连发合并", "关闭群防抖", "逐条响应",
         "group_debounce", "group_debounce_enabled",
@@ -734,7 +739,7 @@ window.CompanionReplyPage = (() => {
         "连续输入防抖", "private_debounce_preset",
       ],
       private_debounce_semantic_mode: [
-        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖",
+        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖", "Laya", "JEV", "决策模型",
         "private_debounce_semantic_mode",
       ],
       private_debounce_image_enabled: [
@@ -750,17 +755,21 @@ window.CompanionReplyPage = (() => {
         "private_debounce_image_wait_ms",
       ],
       private_reply_decision_enabled: [
-        "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
+        "私聊接话判断", "私聊决定是否回复", "私聊决定等待", "接话判断", "私聊等待静默",
+        "Laya 私聊接话", "自动静默", "Laya", "JEV", "决策模型",
         "private_reply_decision", "private_reply_decision_enabled",
       ],
       private_reply_decision_min_confidence: [
-        "私聊接话置信度", "等待静默置信度", "private_reply_decision_min_confidence",
+        "私聊接话置信度", "最低把握", "等待静默置信度", "Laya", "JEV", "决策模型",
+        "private_reply_decision_min_confidence",
       ],
       private_reply_decision_wait_seconds: [
-        "私聊未说完等待", "接话等待秒数", "private_reply_decision_wait_seconds",
+        "私聊未说完等待", "等待秒数", "接话等待秒数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_wait_seconds",
       ],
       private_reply_decision_max_silent_per_hour: [
-        "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
+        "每小时静默上限", "每小时最多沉默", "私聊静默次数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_max_silent_per_hour",
       ],
       voice_asmr_enabled: [
         "ASMR", "沉浸语音", "耳语", "气声", "轻声", "贴耳", "哄睡语音", "voice_asmr_enabled",
@@ -785,19 +794,14 @@ window.CompanionReplyPage = (() => {
       ],
     },
   };
-  const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
-    "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "group_debounce", "private_debounce",
-    "private_reply_decision",
-    "silence_policy", "group_air_guard", "private_closing", "group_content_safety"]);
   const decisionViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
     tempo: ["group_continuation", "group_debounce", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
+  const decisionSectionIds = new Set(Object.values(decisionViewSections).flat());
   const decisionSectionViews = Object.fromEntries(Object.entries(decisionViewSections)
     .flatMap(([view, sections]) => sections.map(section => [section, view])));
-  const perceptionSectionIds = new Set(["media_permissions", "context_image", "native_image", "image_narration",
-    "video_narration", "file_understanding", "forwards"]);
   const perceptionModuleSections = {
     overview: ["media_permissions"],
     image: ["context_image", "native_image", "image_narration"],
@@ -805,6 +809,9 @@ window.CompanionReplyPage = (() => {
     file: ["file_understanding"],
     forwards: ["forwards"],
   };
+  const perceptionSectionIds = new Set(Object.values(perceptionModuleSections).flat());
+  const perceptionSectionModules = Object.fromEntries(Object.entries(perceptionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
   function specFor(view) {
     const sections = spec.sections.filter(section => {
       if (view === "decision") return decisionSectionIds.has(section.id);
@@ -863,6 +870,72 @@ window.CompanionReplyPage = (() => {
       "voice_primary", "voice_extra", "voice_asmr", "voice_channels"],
     "expression-platform": ["components", "checks"],
   };
+  const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
+  const fieldToSection = new Map();
+  for (const section of spec.sections) {
+    for (const field of section.fields || []) {
+      if (!fieldToSection.has(field)) fieldToSection.set(field, section.id);
+    }
+  }
+  function sectionOfField(field) {
+    return fieldToSection.get(String(field || "")) || "";
+  }
+  /* 全站搜索路由单一事实源（SSOT）：直接由 expressionModuleSections /
+     decisionViewSections / perceptionModuleSections 实时推导，新增任意分区
+     （含语音折叠子组）后搜索路由自动同步，结构上消除重复硬编码表漂移。 */
+  function sectionRouteFor(sectionId) {
+    const raw = String(sectionId || "").trim();
+    if (!raw) return null;
+    const id = raw === "timing" ? "segment" : raw;
+    const decisionView = decisionSectionViews[id];
+    if (decisionView) {
+      return Object.freeze({next: "manage", tab: "decision", decisionView, root: "#decisionReplyWorkspace"});
+    }
+    const understandingTab = perceptionSectionModules[id];
+    if (understandingTab) {
+      return Object.freeze({next: "manage", tab: "understanding", understandingTab, root: "#contextImageWorkspace"});
+    }
+    const expressionModule = expressionSectionModules[id];
+    if (expressionModule === "expression-voice") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: "voice", root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-platform") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-text") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    return null;
+  }
+  function sectionRoutes() {
+    const out = {};
+    for (const id of [
+      ...Object.keys(decisionSectionViews),
+      ...Object.keys(perceptionSectionModules),
+      ...Object.keys(expressionSectionModules),
+    ]) {
+      const route = sectionRouteFor(id);
+      if (route) out[id] = route;
+    }
+    return Object.freeze(out);
+  }
+  function moduleSections() {
+    const freezeMap = source => Object.freeze(
+      Object.fromEntries(Object.entries(source).map(([key, list]) => [key, Object.freeze([...list])]))
+    );
+    return Object.freeze({
+      expressionModuleSections: freezeMap(expressionModuleSections),
+      decisionViewSections: freezeMap(decisionViewSections),
+      perceptionModuleSections: freezeMap(perceptionModuleSections),
+    });
+  }
+  function collapsibleGroupIds() {
+    return Object.freeze(spec.sections.filter(section => section.collapsible === true).map(section => section.id));
+  }
+  function openCollapsibleGroup(groupId) {
+    return Boolean(instance?.openCollapsibleGroup?.(groupId));
+  }
   const expressionModuleDefaults = {
     "expression-text": "segment",
     "expression-voice": "voice",
@@ -2707,8 +2780,7 @@ window.CompanionReplyPage = (() => {
   function selectSection(id, {scroll = true} = {}) {
     if (!root) return false;
     if (root.dataset?.replyView === "perception") {
-      const module = {media_permissions: "overview", context_image: "image", native_image: "image",
-        image_narration: "image", video_narration: "video", file_understanding: "file", forwards: "forwards"}[id];
+      const module = perceptionSectionModules[id];
       if (module) return setPerceptionModule(module);
     }
     if (root.dataset?.replyView === "decision" && decisionSectionViews[id]) {
@@ -2993,6 +3065,8 @@ window.CompanionReplyPage = (() => {
           : (choices[depField]?.[String(expected)] || String(expected));
       return {
         field: depField,
+        group: GROUP,
+        section: sectionOfField(depField),
         label: spec.labels[depField] || depField,
         expected,
         expectedLabel,
@@ -3000,6 +3074,8 @@ window.CompanionReplyPage = (() => {
     });
     if (!conditions.length) return null;
     return {
+      group: GROUP,
+      section: sectionOfField(field),
       field,
       label: spec.labels[field] || field,
       conditions,
@@ -3026,6 +3102,7 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
+    sectionRouteFor, sectionRoutes, moduleSections, sectionOfField, collapsibleGroupIds, openCollapsibleGroup,
     dependencyOf, visibilityRules,
     searchEntries,
     groupDebouncePresetStatusMeta, groupDebouncePresetBadgeMarkup,
