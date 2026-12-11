@@ -4873,25 +4873,31 @@ window.CompanionModelsPage = (() => {
   const imageQualityHelp = item => imageEffectivePlatform(item) === "xai"
     ? "xAI 仅 grok-imagine-image-2.0 接受 quality（自动/低/中）；1.0 或其它取值不会发送。"
     : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 只接受自动/低/中/高；升级前保存的「标准/高清」会按服务端默认处理，不会发送（保存一次即修正），返回格式也不会发送。"
+    ? "GPT Image 只接受自动/低/中/高。升级前保存的「标准/高清」在请求中采用服务端默认质量。"
     : "默认不发送 quality；standard/hd 只对 dall-e 系列有效。";
-  const imageResponseFormatHelp = item => imageEffectivePlatform(item) === "xai"
-    ? "xAI 默认返回图片 URL；也可选 b64_json 内联返回。"
-    : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 不支持 response_format；升级前保存的 b64_json 会被忽略（保存一次即修正）。"
-    : "默认不发送 response_format；base64 与图片 URL 都能读取。";
-  const imageLegacyQualityNote = item => item.legacy_protocol_defaults
-    || (imageModelFamily(item.model) === "gpt-image"
-      && (["standard", "hd"].includes(item.quality) || item.response_format === "b64_json"))
-    ? '<small class="model-img-legacy-note">升级前保存的「标准/高清」或 b64_json 在 GPT Image 上不会发送；保存一次即按服务端默认清理。</small>'
+  function imageEndpointHostname(endpoint) {
+    try { return new URL(String(endpoint?.base_url || "")).hostname.toLowerCase(); }
+    catch { return ""; }
+  }
+  const imageOfficialGptEndpoint = item =>
+    imageModelFamily(item.model) === "gpt-image" && imageEndpointHostname(item) === "api.openai.com";
+  function imageResponseFormatHelp(item) {
+    if (imageEffectivePlatform(item) === "xai") return "xAI 默认返回图片 URL，也可选 b64_json 内联返回。";
+    if (imageOfficialGptEndpoint(item)) {
+      return "OpenAI 官方 GPT Image 始终采用服务端默认格式。保存时会清除已选的 b64_json。";
+    }
+    return imageModelFamily(item.model) === "gpt-image"
+      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片。"
+      : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
+  }
+  const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
+    ? '<small class="model-img-legacy-note">已按官方接口规则调整旧版参数。保存后将采用当前显示的设置。</small>'
     : "";
   function imageEffectivePlatform(endpoint) {
     if (endpoint?.platform !== "auto") return endpoint?.platform;
     const url = String(endpoint?.base_url || "").toLowerCase(), model = String(endpoint?.model || "").toLowerCase();
-    try {
-      const host = new URL(String(endpoint?.base_url || "")).hostname.toLowerCase();
-      if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
-    } catch { /* a partial address falls through to the substring rules */ }
+    const host = imageEndpointHostname(endpoint);
+    if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
     if (url.includes("minimax") || ["image-01", "image-01-live"].includes(model)) return "minimax";
     if (url.includes("openrouter.ai")) return "openrouter";
     if (url.includes("agnes-ai.com") || model.startsWith("agnes-image-")) return "agnes";
@@ -5320,7 +5326,8 @@ window.CompanionModelsPage = (() => {
       const referenceHelp = xaiProtocol
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
         : "0 = 仅文生图；GPT Image 最多 16 张，按服务商实际上限填写";
-      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${[["", "按服务端默认（推荐）"], ["b64_json", "b64_json（旧式 dall-e 兼容）"]].map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
+      const formatChoices = [["", "按服务端默认（推荐）"], ["b64_json", "b64_json（内联 Base64 图片）"]];
+      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${formatChoices.map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
       const modelFields = `${imageConfigField("模型 ID", `${base}.model`, item.model, "text", 'maxlength="240" placeholder="服务商提供的模型 ID"', "")}${imageConfigField("尺寸标签", `${base}.size_label`, item.size_label || `${item.width}x${item.height}`, "text", 'maxlength="64" placeholder="如 1024x1024、1k、2k、auto"', sizeLabelHelp)}${imageConfigField("宽度", `${base}.width`, item.width, "number", 'min="64" max="8192" step="64"', "像素")}${imageConfigField("高度", `${base}.height`, item.height, "number", 'min="64" max="8192" step="64"', "像素")}${qualityField}${imageConfigField("最多参考图", `${base}.max_reference_images`, item.max_reference_images, "number", 'min="0" max="16" step="1"', referenceHelp)}<label class="model-img-field model-img-inline"><span>启用模型</span><input type="checkbox" data-img-config-field="${base}.enabled"${item.enabled ? " checked" : ""}${disabled ? " disabled" : ""}></label>`;
       const tone = IMAGE_ROUTE_TONES[index % IMAGE_ROUTE_TONES.length];
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));

@@ -110,7 +110,7 @@ function modelsHarness() {
     crypto: {randomUUID: () => "key-" + requests.length},
   };
   vm.runInNewContext(WORKBENCH_SOURCE, {window, setTimeout: guardTimeout, clearTimeout});
-  vm.runInNewContext(MODELS_SOURCE, {window, crypto: window.crypto, AbortController, setTimeout: guardTimeout, clearTimeout});
+  vm.runInNewContext(MODELS_SOURCE, {window, crypto: window.crypto, AbortController, URL, setTimeout: guardTimeout, clearTimeout});
   return {page: window.CompanionModelsPage, requests};
 }
 
@@ -158,12 +158,36 @@ test("the model page defaults to server quality and no response format", async (
   assert.deepEqual(format.selected, [""], "no response_format is requested by default");
 });
 
-test("an explicitly saved legacy choice is shown as selected", async () => {
-  const {node} = await openImageConfiguration({quality: "standard", response_format: "b64_json"});
+test("a compatible gateway keeps an explicit Base64 request for a GPT Image alias", async () => {
+  const {node, requests} = await openImageConfiguration({
+    platform: "auto", model: "gpt-image-2.6-sunburst", base_url: "https://api.openai.com.gateway.example.test/v1",
+    quality: "standard", response_format: "b64_json",
+  });
 
   assert.deepEqual(selectOptions(node.innerHTML, "endpoints.0.quality").selected, ["standard"]);
   assert.deepEqual(selectOptions(node.innerHTML, "endpoints.0.response_format").selected, ["b64_json"]);
-  assert.match(node.innerHTML, /保存一次即按服务端默认清理/);
+  assert.match(node.innerHTML, /b64_json（内联 Base64 图片）/);
+  assert.match(node.innerHTML, /选择 b64_json 会向兼容网关请求 Base64 图片/);
+  assert.doesNotMatch(node.innerHTML, /清除已选的 b64_json|旧式 dall-e 兼容/);
+
+  node.change("[data-img-config-field]", {imgConfigField: "endpoints.0.quality", value: "medium"});
+  node.click("[data-img-config-save]");
+  const save = requests.find(request => request.method === "POST" && request.route.endsWith("/image/output/save"));
+  assert.equal(save?.values.changes.endpoints[0].response_format, "b64_json");
+});
+
+test("the GPT Image format hint follows the address when switching from the official API", async () => {
+  const {node} = await openImageConfiguration({
+    base_url: "https://api.openai.com/v1", legacy_protocol_defaults: true,
+  });
+  assert.match(node.innerHTML, /OpenAI 官方 GPT Image 始终采用服务端默认格式/);
+  assert.match(node.innerHTML, /已按官方接口规则调整旧版参数/);
+
+  node.change("[data-img-config-field]", {
+    imgConfigField: "endpoints.0.base_url", value: "https://relay.example.test/v1?origin=api.openai.com",
+  });
+  assert.match(node.innerHTML, /选择 b64_json 会向兼容网关请求 Base64 图片/);
+  assert.doesNotMatch(node.innerHTML, /清除已选的 b64_json|已按官方接口规则调整旧版参数/);
 });
 
 test("GPT Image endpoints explain that the legacy standard quality is not sent", async () => {
