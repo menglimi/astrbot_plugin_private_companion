@@ -1,7 +1,7 @@
 """One application serving private owners and independently authorized groups."""
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -257,12 +257,24 @@ class MultiPrivateBridge(NativePrivateBridge):
                 raise TaskError("host_client_mismatch", "private host account changed during persona lookup")
             self.client(scope)
             recipients = AudienceRef(scope, (actor.subject,))
-            from .core_reply_forwards import combine_text_and_forward_summary, get_parsed_forwards
+            from .core_reply_forwards import (
+                combine_text_and_forward_summary, component_kind, get_parsed_forwards,
+                top_level_forward_components,
+            )
             text = combine_text_and_forward_summary(
                 self._core_reply_non_forward_text(event), get_parsed_forwards(event))
+            media_counts = ()
+            if not text.strip():
+                counts = Counter(component_kind(part) for part in getattr(message, "message", ()))
+                counts["Forward"] = len(top_level_forward_components(event))
+                media_counts = tuple(
+                    (kind, counts[kind])
+                    for kind in ("Image", "Record", "Video", "File", "Forward")
+                    if counts[kind]
+                )
             return Outcome.success(NativeConversationInput(
                 event_id, principal, ConversationRoute(scope, user=actor.subject), recipients,
-                text, at, role, instruction,
+                text, at, role, instruction, observation_media_counts=media_counts,
             ))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))

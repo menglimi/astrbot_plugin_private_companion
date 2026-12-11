@@ -501,6 +501,7 @@ class NativeConversationInput:
     videos: tuple[CapturedVideo, ...] = ()
     merged_event_ids: tuple[str, ...] = ()
     group_message_text: str | None = None
+    observation_media_counts: tuple[tuple[str, int], ...] = ()
 
 
 NativePrivateInput = NativeConversationInput  # Preserve the private adapter's public snapshot name.
