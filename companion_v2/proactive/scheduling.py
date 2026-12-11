@@ -2468,10 +2468,11 @@ class ContactSchedule:
 
     def _note_plan_error(self, row, now, error):
         context = self._row_context(row)
-        if error.code == "contact_conversation_changed":
+        code = error.code if isinstance(error, TaskError) else "contact_candidate_planning_error"
+        if code == "contact_conversation_changed":
             return
-        self._note_window(context, row, now, "validation", "failed", error.code)
-        if error.code in ("supervisor_fenced", "supervisor_generation_conflict"):
+        self._note_window(context, row, now, "validation", "failed", code)
+        if code in ("supervisor_fenced", "supervisor_generation_conflict"):
             raise error
 
     def _prepare_activation_sync(self, row, plan, now):
@@ -2605,7 +2606,7 @@ class ContactSchedule:
                     plan = self._plan_one(row, now, preference_cache)
                 else:
                     plan = self._plan_one(row, now)
-            except TaskError as error:
+            except Exception as error:
                 self._note_plan_error(row, now, error)
                 continue
             if plan is not None:
@@ -2675,7 +2676,7 @@ class ContactSchedule:
                 self._planning = planning
                 try:
                     plan = await asyncio.shield(planning)
-                except TaskError as error:
+                except Exception as error:
                     await asyncio.to_thread(self._note_plan_error, row, now, error)
                     continue
                 finally:
