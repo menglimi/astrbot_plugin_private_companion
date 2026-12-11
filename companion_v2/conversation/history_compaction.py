@@ -574,34 +574,41 @@ def _coerce_summarizer_output(
     return summary
 
 
-async def compact_history(
+def _prepare_compaction_split(
     messages: Sequence[Mapping[str, Any]],
     config: CompactionConfig,
     *,
     previous_summary: RollingContextSummary | None = None,
-    summarizer: Callable[[str, RollingContextSummary | None, Sequence[Mapping[str, Any]]], Awaitable[Any]] | None = None,
-) -> CompactionResult:
-    """Perform KV-cache-friendly 20% step-batch compaction when threshold is reached."""
+) -> tuple[CompactionResult | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate thresholds and compute an atomic split before summarization."""
     raw_list = [dict(msg) for msg in messages]
     if not config.enabled:
-        return CompactionResult(
-            compacted=False,
-            messages=tuple(raw_list),
-            summary=previous_summary,
-            compacted_count=0,
-            retained_count=len(raw_list),
-            prefix_hash=history_prefix_digest(raw_list),
-            reason="disabled",
+        return (
+            CompactionResult(
+                compacted=False,
+                messages=tuple(raw_list),
+                summary=previous_summary,
+                compacted_count=0,
+                retained_count=len(raw_list),
+                prefix_hash=history_prefix_digest(raw_list),
+                reason="disabled",
+            ),
+            [],
+            [],
         )
     if not should_compact(raw_list, config):
-        return CompactionResult(
-            compacted=False,
-            messages=tuple(raw_list),
-            summary=previous_summary,
-            compacted_count=0,
-            retained_count=len(raw_list),
-            prefix_hash=history_prefix_digest(raw_list),
-            reason="below_threshold",
+        return (
+            CompactionResult(
+                compacted=False,
+                messages=tuple(raw_list),
+                summary=previous_summary,
+                compacted_count=0,
+                retained_count=len(raw_list),
+                prefix_hash=history_prefix_digest(raw_list),
+                reason="below_threshold",
+            ),
+            [],
+            [],
         )
 
     body = [msg for msg in raw_list if not is_compaction_summary_message(msg)]
@@ -612,18 +619,80 @@ async def compact_history(
         max_chars=config.max_chars,
     )
     if split_idx <= 0:
-        return CompactionResult(
-            compacted=False,
-            messages=tuple(raw_list),
-            summary=previous_summary,
-            compacted_count=0,
-            retained_count=len(raw_list),
-            prefix_hash=history_prefix_digest(raw_list),
-            reason="no_atomic_split",
+        return (
+            CompactionResult(
+                compacted=False,
+                messages=tuple(raw_list),
+                summary=previous_summary,
+                compacted_count=0,
+                retained_count=len(raw_list),
+                prefix_hash=history_prefix_digest(raw_list),
+                reason="no_atomic_split",
+            ),
+            [],
+            [],
         )
 
-    evicted = body[:split_idx]
-    retained = body[split_idx:]
+    return None, body[:split_idx], body[split_idx:]
+
+
+def _finalize_compaction_result(
+    summary: RollingContextSummary,
+    evicted: Sequence[Mapping[str, Any]],
+    retained: Sequence[dict[str, Any]],
+    config: CompactionConfig,
+) -> CompactionResult:
+    summary_msg = summary.to_message(role=config.summary_role, max_chars=config.max_summary_chars)
+    compacted_messages = (summary_msg, *retained)
+    return CompactionResult(
+        compacted=True,
+        messages=compacted_messages,
+        summary=summary,
+        compacted_count=len(evicted),
+        retained_count=len(retained),
+        prefix_hash=history_prefix_digest(compacted_messages),
+        reason="step_batch_compacted",
+    )
+
+
+def compact_history_sync(
+    messages: Sequence[Mapping[str, Any]],
+    config: CompactionConfig,
+    *,
+    previous_summary: RollingContextSummary | None = None,
+) -> CompactionResult:
+    """Perform deterministic synchronous 20% step-batch compaction when threshold is reached."""
+    early, evicted, retained = _prepare_compaction_split(
+        messages,
+        config,
+        previous_summary=previous_summary,
+    )
+    if early is not None:
+        return early
+    summary = _deterministic_rolling_summary(
+        previous_summary,
+        evicted,
+        max_summary_chars=config.max_summary_chars,
+    )
+    return _finalize_compaction_result(summary, evicted, retained, config)
+
+
+async def compact_history(
+    messages: Sequence[Mapping[str, Any]],
+    config: CompactionConfig,
+    *,
+    previous_summary: RollingContextSummary | None = None,
+    summarizer: Callable[[str, RollingContextSummary | None, Sequence[Mapping[str, Any]]], Awaitable[Any]] | None = None,
+) -> CompactionResult:
+    """Perform KV-cache-friendly 20% step-batch compaction when threshold is reached."""
+    early, evicted, retained = _prepare_compaction_split(
+        messages,
+        config,
+        previous_summary=previous_summary,
+    )
+    if early is not None:
+        return early
+
     prev_count = previous_summary.compacted_message_count if previous_summary else 0
     prev_ver = previous_summary.version if previous_summary else 0
 
@@ -648,17 +717,7 @@ async def compact_history(
             max_summary_chars=config.max_summary_chars,
         )
 
-    summary_msg = summary.to_message(role=config.summary_role, max_chars=config.max_summary_chars)
-    compacted_messages = (summary_msg, *retained)
-    return CompactionResult(
-        compacted=True,
-        messages=compacted_messages,
-        summary=summary,
-        compacted_count=len(evicted),
-        retained_count=len(retained),
-        prefix_hash=history_prefix_digest(compacted_messages),
-        reason="step_batch_compacted",
-    )
+    return _finalize_compaction_result(summary, evicted, retained, config)
 
 
 class StepBatchHistoryCompactor:
@@ -669,6 +728,21 @@ class StepBatchHistoryCompactor:
         self.summary: RollingContextSummary | None = None
         self.compaction_count: int = 0
         self.last_prefix_hash: str = ""
+
+    def maybe_compact_sync(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+    ) -> CompactionResult:
+        result = compact_history_sync(
+            messages,
+            self.config,
+            previous_summary=self.summary,
+        )
+        if result.compacted:
+            self.summary = result.summary
+            self.compaction_count += 1
+            self.last_prefix_hash = result.prefix_hash
+        return result
 
     async def maybe_compact(
         self,
@@ -700,6 +774,7 @@ __all__ = [
     "build_compaction_prompt",
     "choose_step_batch_split",
     "compact_history",
+    "compact_history_sync",
     "find_atomic_spans",
     "history_prefix_digest",
     "is_compaction_summary_message",

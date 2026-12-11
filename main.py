@@ -4515,15 +4515,33 @@ class PrivateCompanionV2StagingPlugin(Star):
         from .astrbot_host.core_reply_external_images import observe_external_tool_end
         observe_external_tool_end(event, tool, tool_args, tool_result)
 
+    def _wire_compaction_runtime(self):
+        runtime = getattr(self, "_core_wire_compaction_runtime", None)
+        if runtime is None:
+            from .astrbot_host.core_reply_wire_projection import WireCompactionRuntime
+            runtime = WireCompactionRuntime()
+            self._core_wire_compaction_runtime = runtime
+        return runtime
+
     # Keep tool order canonical here without mutating req.contexts in place;
-    # outbound history sanitization runs as a read-only wire projection on the
-    # active runner so AstrBot 4.30 emits zero context.rebased(origin="plugin").
+    # outbound history sanitization and opt-in completed-turn compaction run as a
+    # read-only wire projection on the active runner so AstrBot 4.30 emits zero
+    # context.rebased(origin="plugin").
     @filter.on_llm_request(priority=-1000000)
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
+        from .astrbot_host.core_reply_wire_projection import attach_core_reply_wire_compaction
+        from .astrbot_host.settings import parse_runtime_compaction_settings
+        compaction = parse_runtime_compaction_settings(getattr(self, "config", None), strict=False)
+        attach_core_reply_wire_compaction(
+            event,
+            req,
+            config=compaction,
+            runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
+        )
 
     # 外部视频插件晚于感知注入，当前视频和跨轮视频也在这里补上。优先本轮视频，
     # 避免上一条群视频的缓存占用请求，使本轮视频只剩路径占位符。最后就地改写感知
@@ -4616,9 +4634,20 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
-        trim_historical_reasoning = self.config.get("trim_historical_reasoning", True) is not False
+        from .astrbot_host.settings import parse_runtime_compaction_settings
+        raw_config = getattr(self, "config", None)
+        trim_historical_reasoning = (
+            raw_config.get("trim_historical_reasoning", True) is not False
+            if isinstance(raw_config, dict)
+            else True
+        )
+        compaction = parse_runtime_compaction_settings(raw_config, strict=False)
         if install_core_reply_wire_projection(
-            event, run_context, trim_historical_reasoning=trim_historical_reasoning,
+            event,
+            run_context,
+            trim_historical_reasoning=trim_historical_reasoning,
+            config=compaction,
+            compaction_runtime=self._wire_compaction_runtime() if compaction.any_enabled else None,
         ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history

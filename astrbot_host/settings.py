@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import timedelta
+import math
 import re
 from typing import Any
 
@@ -13,7 +14,9 @@ from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.conversation.forwards.models import (DEFAULT_MAX_NODES, MAX_DEPTH, MAX_FORWARDS, MAX_NODES,
                                                         ForwardIntakePolicy)
+from companion_v2.conversation.history_compaction import CompactionConfig
 from companion_v2.conversation.segmentation import SegmentationPolicy
+from companion_v2.conversation.tool_result_condenser import ToolCondenserConfig
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import SupervisorLimits
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
@@ -62,6 +65,114 @@ def _boolean(value: object) -> bool:
     if type(value) is not bool:
         raise HostControlError("staging_settings_invalid", "staging settings contain an invalid switch")
     return value
+
+
+def _float_in_range(value: object, *, minimum: float, maximum: float) -> float:
+    if type(value) not in (int, float) or isinstance(value, bool):
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid ratio")
+    numeric = float(value)
+    if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+        raise HostControlError("staging_settings_invalid", "staging settings contain an out-of-range ratio")
+    return numeric
+
+
+@dataclass(frozen=True)
+class RuntimeCompactionSettings:
+    """Validated opt-in runtime compaction settings (disabled by default)."""
+
+    history: CompactionConfig = CompactionConfig()
+    tool_result: ToolCondenserConfig = ToolCondenserConfig()
+
+    @property
+    def any_enabled(self) -> bool:
+        return bool(self.history.enabled or self.tool_result.enabled)
+
+
+def parse_runtime_compaction_settings(
+    config: object,
+    *,
+    strict: bool = False,
+) -> RuntimeCompactionSettings:
+    """Read opt-in KV history & tool-result compaction settings from plugin ``runtime`` config.
+
+    Defaults keep BOTH features strictly disabled (``False``) so existing users see
+    zero behavioral change unless explicitly opted in.
+    """
+    if isinstance(config, RuntimeCompactionSettings):
+        return config
+    if not hasattr(config, "get"):
+        return RuntimeCompactionSettings()
+    raw_runtime = config.get("runtime", {})
+    if not isinstance(raw_runtime, dict):
+        if strict:
+            raise HostControlError("staging_settings_invalid", "staging settings contain an invalid section: runtime")
+        return RuntimeCompactionSettings()
+
+    if strict:
+        history_cfg = CompactionConfig(
+            enabled=_boolean(raw_runtime.get("kv_history_compaction_enabled", False)),
+            max_messages=_integer(
+                raw_runtime.get("kv_history_compaction_max_messages", 40),
+                minimum=2,
+                maximum=500,
+            ),
+            max_chars=_integer(
+                raw_runtime.get("kv_history_compaction_max_chars", 24000),
+                minimum=500,
+                maximum=500_000,
+            ),
+            target_retain_ratio=_float_in_range(
+                raw_runtime.get("kv_history_compaction_step_ratio", 0.20),
+                minimum=0.05,
+                maximum=0.80,
+            ),
+        )
+        tool_cfg = ToolCondenserConfig(
+            enabled=_boolean(raw_runtime.get("tool_result_compaction_enabled", False)),
+            threshold_chars=_integer(
+                raw_runtime.get("tool_result_compaction_min_chars", 2000),
+                minimum=100,
+                maximum=100_000,
+            ),
+            max_condensed_chars=_integer(
+                raw_runtime.get("tool_result_compaction_max_chars", 600),
+                minimum=120,
+                maximum=8_000,
+            ),
+        )
+        return RuntimeCompactionSettings(history=history_cfg, tool_result=tool_cfg)
+
+    def _safe_bool(key: str, default: bool = False) -> bool:
+        val = raw_runtime.get(key, default)
+        return val if type(val) is bool else default
+
+    def _safe_int(key: str, default: int, *, minimum: int, maximum: int) -> int:
+        val = raw_runtime.get(key, default)
+        if type(val) is int and minimum <= val <= maximum:
+            return val
+        return default
+
+    def _safe_float(key: str, default: float, *, minimum: float, maximum: float) -> float:
+        val = raw_runtime.get(key, default)
+        if type(val) in (int, float) and not isinstance(val, bool):
+            numeric = float(val)
+            if math.isfinite(numeric) and minimum <= numeric <= maximum:
+                return numeric
+        return default
+
+    return RuntimeCompactionSettings(
+        history=CompactionConfig(
+            enabled=_safe_bool("kv_history_compaction_enabled", False),
+            max_messages=_safe_int("kv_history_compaction_max_messages", 40, minimum=2, maximum=500),
+            max_chars=_safe_int("kv_history_compaction_max_chars", 24000, minimum=500, maximum=500_000),
+            target_retain_ratio=_safe_float("kv_history_compaction_step_ratio", 0.20, minimum=0.05, maximum=0.80),
+        ),
+        tool_result=ToolCondenserConfig(
+            enabled=_safe_bool("tool_result_compaction_enabled", False),
+            threshold_chars=_safe_int("tool_result_compaction_min_chars", 2000, minimum=100, maximum=100_000),
+            max_condensed_chars=_safe_int("tool_result_compaction_max_chars", 600, minimum=120, maximum=8_000),
+        ),
+    )
 
 
 def _temperature(value: object) -> float | None:
@@ -194,6 +305,7 @@ class HostSettings:
     fallback_on_refusal: bool = False
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
     group_max_tool_steps: int = DEFAULT_GROUP_MAX_TOOL_STEPS
+    compaction: RuntimeCompactionSettings = RuntimeCompactionSettings()
 
     @property
     def installation_id(self) -> str:
@@ -315,6 +427,7 @@ class HostSettings:
                 minimum=0,
                 maximum=GROUP_MAX_TOOL_STEPS_MAX,
             ),
+            compaction=parse_runtime_compaction_settings(config, strict=True),
             limits=SupervisorLimits(
                 _integer(runtime.get("foreground_slots", 2), minimum=1, maximum=32),
                 resolved_background_slots,

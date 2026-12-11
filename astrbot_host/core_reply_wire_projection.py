@@ -16,16 +16,35 @@ on older hosts). ``req.contexts`` and ``run_context.messages`` stay 100% untouch
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 import logging
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
+from companion_v2.conversation.history_compaction import (
+    CompactionConfig,
+    RollingContextSummary,
+    StepBatchHistoryCompactor,
+    VALID_SUMMARY_ROLES,
+    find_atomic_spans,
+    history_prefix_digest,
+    is_compaction_summary_message,
+    validate_tool_span_integrity,
+)
 from companion_v2.conversation.history_legality import (
     MISSING_TOOL_RESULT_TEXT,
     repair_tool_call_pairing,
+    tool_call_pairing_is_legal,
+)
+from companion_v2.conversation.tool_result_condenser import (
+    ToolCondenserConfig,
+    ToolResultCondenser,
+    ToolResultHandleStore,
 )
 from companion_v2.conversation.voice_markup import (
     extract_pc_instructions,
@@ -48,10 +67,12 @@ from .core_reply_tool_guard import (
     turn_identity,
     undeclared_companion_calls,
 )
+from .settings import RuntimeCompactionSettings, parse_runtime_compaction_settings
 
 logger = logging.getLogger(__name__)
 
 CORE_WIRE_PROJECTION_EXTRA = "_companion_v2_wire_projection"
+CORE_WIRE_COMPACTION_EXTRA = "_companion_v2_wire_compaction"
 _UNSET = object()
 
 
@@ -68,6 +89,10 @@ class WireProjectionStats:
     undeclared_results_dropped: int = 0
     undeclared_emptied: int = 0
     undeclared_names: tuple[str, ...] = ()
+    tool_results_condensed: int = 0
+    tool_result_chars_saved: int = 0
+    history_compacted: int = 0
+    history_summary_active: bool = False
 
     @property
     def changed(self) -> bool:
@@ -79,7 +104,91 @@ class WireProjectionStats:
             or self.orphan_batches_removed
             or self.undeclared_calls_dropped
             or self.undeclared_results_dropped
+            or self.tool_results_condensed
+            or self.history_compacted
+            or self.history_summary_active
         )
+
+
+@dataclass
+class _SessionCompactionCursor:
+    compactor: StepBatchHistoryCompactor
+    config_signature: tuple[Any, ...]
+    compacted_through: int = 0
+    compacted_prefix_hash: str = ""
+
+
+class WireCompactionRuntime:
+    """Bounded per-session state for non-destructive outbound wire compaction.
+
+    Tracks per-session step-batch compaction cursors (so the KV prompt cache
+    prefix stays byte-locked between step thresholds even though persisted
+    AstrBot history is never mutated) and a bounded TTL/LRU handle store for
+    condensed completed tool results.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = 256,
+        ttl_seconds: float = 1800.0,
+        max_handles: int = 256,
+        clock=time.monotonic,
+    ) -> None:
+        self._max_sessions = max(1, int(max_sessions))
+        self._lock = threading.RLock()
+        self._sessions: OrderedDict[str, _SessionCompactionCursor] = OrderedDict()
+        self.handle_store = ToolResultHandleStore(
+            ttl_seconds=ttl_seconds,
+            max_handles=max_handles,
+            clock=clock,
+        )
+
+    def cursor_for(
+        self,
+        session_key: str,
+        config: CompactionConfig,
+    ) -> _SessionCompactionCursor:
+        sig = (
+            config.max_messages,
+            config.max_chars,
+            config.target_retain_ratio,
+            config.min_recent_messages,
+            config.summary_role,
+            config.max_summary_chars,
+        )
+        with self._lock:
+            cursor = self._sessions.get(session_key)
+            if cursor is None or cursor.config_signature != sig:
+                cursor = _SessionCompactionCursor(
+                    compactor=StepBatchHistoryCompactor(config),
+                    config_signature=sig,
+                )
+                self._sessions[session_key] = cursor
+            self._sessions.move_to_end(session_key)
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+            return cursor
+
+    def get_cursor(self, session_key: str) -> _SessionCompactionCursor | None:
+        with self._lock:
+            return self._sessions.get(session_key)
+
+    def read_tool_result(
+        self,
+        handle_id: str,
+        *,
+        keyword: str = "",
+        offset: int = 0,
+        limit: int = 1200,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self.handle_store.read_tool_result(
+                handle_id,
+                keyword=keyword,
+                offset=offset,
+                limit=limit,
+            )
 
 
 def _clone_message_update(message: Any, key: str, value: Any) -> Any:
@@ -248,6 +357,438 @@ def _resolve_declared_tools(req: Any, func_tool: Any) -> frozenset[str] | None:
     return declared_tool_names(req)
 
 
+def _compaction_session_key(event: Any, req: Any) -> str:
+    parts: list[str] = []
+    umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+    if isinstance(umo, str) and umo.strip():
+        parts.append(umo.strip())
+    conv = getattr(req, "conversation", None) if req is not None else None
+    cid = getattr(conv, "cid", None) if conv is not None else None
+    if isinstance(cid, str) and cid.strip():
+        parts.append(f"cid:{cid.strip()}")
+    return "::".join(parts) if parts else "__ephemeral__"
+
+
+def attach_core_reply_wire_compaction(
+    event: Any,
+    req: Any = None,
+    *,
+    config: Any = None,
+    runtime: WireCompactionRuntime | None = None,
+) -> bool:
+    """Attach opt-in wire compaction policy during ``on_llm_request`` without mutating ``req.contexts``.
+
+    Returns ``False`` (and clears any stale binding) when both compaction toggles are
+    disabled (default), guaranteeing zero CPU overhead and 100% untouched requests.
+    """
+    if event is None:
+        return False
+    setter = getattr(event, "set_extra", None)
+    settings = parse_runtime_compaction_settings(config, strict=False)
+    if not settings.any_enabled:
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_COMPACTION_EXTRA, None)
+            except Exception:
+                pass
+        return False
+    binding = {
+        "settings": settings,
+        "runtime": runtime,
+        "session_key": _compaction_session_key(event, req),
+    }
+    if callable(setter):
+        try:
+            setter(CORE_WIRE_COMPACTION_EXTRA, binding)
+        except Exception:
+            return False
+    return True
+
+
+def _resolve_compaction_binding(
+    event: Any,
+    req: Any,
+    config: Any,
+    compaction_runtime: WireCompactionRuntime | None,
+) -> tuple[RuntimeCompactionSettings, WireCompactionRuntime | None, str]:
+    attached: dict[str, Any] | None = None
+    getter = getattr(event, "get_extra", None) if event is not None else None
+    if callable(getter):
+        try:
+            raw = getter(CORE_WIRE_COMPACTION_EXTRA)
+            if isinstance(raw, dict):
+                attached = raw
+        except Exception:
+            attached = None
+
+    if config is not None:
+        settings = parse_runtime_compaction_settings(config, strict=False)
+    elif attached is not None and isinstance(attached.get("settings"), RuntimeCompactionSettings):
+        settings = attached["settings"]
+    else:
+        settings = RuntimeCompactionSettings()
+
+    if not settings.any_enabled:
+        return settings, None, ""
+
+    runtime = compaction_runtime
+    if runtime is None and attached is not None and isinstance(attached.get("runtime"), WireCompactionRuntime):
+        runtime = attached["runtime"]
+    if runtime is None:
+        runtime = WireCompactionRuntime()
+
+    session_key = (
+        str(attached.get("session_key") or "").strip()
+        if attached is not None and config is None
+        else ""
+    ) or _compaction_session_key(event, req)
+    return settings, runtime, session_key
+
+
+def _to_compaction_dict(message: Any) -> dict[str, Any]:
+    """Project a dict or AstrBot ``Message`` into a canonical dict for compaction analysis."""
+    role = str(_value(message, "role") or "")
+    raw_content = _value(message, "content")
+    if isinstance(raw_content, str) or raw_content is None:
+        content: Any = raw_content
+    elif isinstance(raw_content, Sequence) and not isinstance(raw_content, (bytes, bytearray)):
+        parts: list[Any] = []
+        for part in raw_content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                parts.append(dict(part))
+            else:
+                part_type = _value(part, "type")
+                part_dict: dict[str, Any] = {}
+                if part_type is not None:
+                    part_dict["type"] = str(part_type)
+                for attr in ("text", "think", "content", "id", "tool_use_id", "tool_call_id"):
+                    val = _value(part, attr)
+                    if val is not None:
+                        part_dict[attr] = val
+                image_url = _value(part, "image_url")
+                if image_url is not None:
+                    url_val = _value(image_url, "url")
+                    part_dict["image_url"] = {"url": str(url_val)} if url_val is not None else str(image_url)
+                parts.append(part_dict)
+        content = parts
+    else:
+        content = str(raw_content)
+
+    projected: dict[str, Any] = {"role": role, "content": content}
+    name = _value(message, "name")
+    if name is not None:
+        projected["name"] = str(name)
+    tool_call_id = _value(message, "tool_call_id")
+    if tool_call_id is not None:
+        projected["tool_call_id"] = str(tool_call_id)
+    raw_calls = _value(message, "tool_calls")
+    if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
+        calls_out: list[dict[str, Any]] = []
+        for call in raw_calls:
+            cid = _value(call, "id")
+            fn = _value(call, "function")
+            fn_name = _call_name(call)
+            fn_args = _value(fn, "arguments") if fn is not None else _value(call, "arguments")
+            call_entry: dict[str, Any] = {
+                "type": str(_value(call, "type") or "function"),
+                "function": {
+                    "name": str(fn_name or ""),
+                    "arguments": fn_args if isinstance(fn_args, str) else str(fn_args or ""),
+                },
+            }
+            if cid is not None:
+                call_entry["id"] = str(cid)
+            calls_out.append(call_entry)
+        if calls_out:
+            projected["tool_calls"] = calls_out
+    if isinstance(message, Mapping) and message.get("_pc_compaction_summary") is True:
+        projected["_pc_compaction_summary"] = True
+    return projected
+
+
+def _completed_region_bounds(
+    messages: list[Any],
+    *,
+    current_prompt: Any = None,
+) -> tuple[int, int]:
+    """Return ``(leading_system_end, completed_end)`` protecting system prompts and the active turn."""
+    total = len(messages)
+    leading_system_end = 0
+    while leading_system_end < total:
+        msg = messages[leading_system_end]
+        if _value(msg, "role") != "system":
+            break
+        if is_compaction_summary_message(_to_compaction_dict(msg)):
+            break
+        leading_system_end += 1
+
+    # Conservatively require at least one user message after leading system prompts
+    # to identify a completed prior turn boundary.
+    has_user = any(_value(msg, "role") == "user" for msg in messages[leading_system_end:])
+    if not has_user:
+        return leading_system_end, leading_system_end
+
+    raw_turn_start = _current_turn_start(messages, current_prompt)
+    completed_end = max(leading_system_end, min(total, raw_turn_start))
+    if completed_end <= leading_system_end:
+        return leading_system_end, leading_system_end
+
+    # Never split an atomic assistant(tool_calls) <-> tool(tool_call_id) span at the turn boundary.
+    rel_target = completed_end - leading_system_end
+    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_system_end:]]
+    for span_start, span_end in find_atomic_spans(canonical_tail):
+        if span_start < rel_target < span_end:
+            completed_end = leading_system_end + span_start
+            break
+
+    return leading_system_end, completed_end
+
+
+def _tool_names_by_call_id(messages: Sequence[Any]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for msg in messages:
+        if _value(msg, "role") != "assistant":
+            continue
+        for call in _value(msg, "tool_calls") or ():
+            cid = _value(call, "id")
+            name = _call_name(call)
+            if isinstance(cid, str) and cid and isinstance(name, str) and name:
+                mapping[cid] = name
+    return mapping
+
+
+def _condense_completed_tool_results(
+    completed_body: list[Any],
+    tool_cfg: ToolCondenserConfig,
+    runtime: WireCompactionRuntime,
+    *,
+    declared_tools: frozenset[str] | None,
+) -> tuple[list[Any], int, int]:
+    """Deterministically condense oversized tool outputs strictly within completed turns."""
+    if not tool_cfg.enabled or not completed_body:
+        return completed_body, 0, 0
+
+    call_names = _tool_names_by_call_id(completed_body)
+    include_lookup_hint = bool(declared_tools is not None and "read_tool_result" in declared_tools)
+    working: list[Any] | None = None
+    condensed_count = 0
+    chars_saved = 0
+
+    with runtime._lock:
+        condenser = ToolResultCondenser(tool_cfg, store=runtime.handle_store)
+        for idx, msg in enumerate(completed_body):
+            if _value(msg, "role") != "tool":
+                continue
+            call_id = _value(msg, "tool_call_id")
+            tool_name = str(_value(msg, "name") or (call_names.get(str(call_id), "") if call_id else "")).strip()
+            content = _value(msg, "content")
+
+            if isinstance(content, str):
+                if (
+                    len(content) <= tool_cfg.threshold_chars
+                    or content == MISSING_TOOL_RESULT_TEXT
+                    or content.startswith("[condensed")
+                ):
+                    continue
+                res = condenser.condense_sync(
+                    content,
+                    tool_name=tool_name,
+                    stable_handle=True,
+                    include_lookup_hint=include_lookup_hint,
+                )
+                if not res.condensed:
+                    continue
+                if working is None:
+                    working = list(completed_body)
+                working[idx] = _clone_message_update(msg, "content", res.text)
+                condensed_count += 1
+                chars_saved += max(0, res.original_chars - res.condensed_chars)
+                continue
+
+            if isinstance(content, list):
+                text_indices = [
+                    p_idx
+                    for p_idx, part in enumerate(content)
+                    if _value(part, "type") == "text" and isinstance(_value(part, "text"), str)
+                ]
+                if not text_indices:
+                    continue
+                joined = "\n".join(str(_value(content[p_idx], "text") or "") for p_idx in text_indices)
+                if (
+                    len(joined) <= tool_cfg.threshold_chars
+                    or joined == MISSING_TOOL_RESULT_TEXT
+                    or joined.startswith("[condensed")
+                ):
+                    continue
+                res = condenser.condense_sync(
+                    joined,
+                    tool_name=tool_name,
+                    stable_handle=True,
+                    include_lookup_hint=include_lookup_hint,
+                )
+                if not res.condensed:
+                    continue
+                first_text_idx = text_indices[0]
+                text_idx_set = set(text_indices)
+                rebuilt: list[Any] = []
+                for p_idx, part in enumerate(content):
+                    if p_idx == first_text_idx:
+                        rebuilt.append(_copy_with(part, "text", res.text))
+                    elif p_idx in text_idx_set:
+                        continue
+                    else:
+                        rebuilt.append(part)
+                if working is None:
+                    working = list(completed_body)
+                working[idx] = _clone_message_update(msg, "content", rebuilt)
+                condensed_count += 1
+                chars_saved += max(0, res.original_chars - res.condensed_chars)
+
+    return (working if working is not None else completed_body), condensed_count, chars_saved
+
+
+def _build_summary_wire_message(
+    summary: RollingContextSummary,
+    history_cfg: CompactionConfig,
+    sample_messages: Sequence[Any],
+) -> Any:
+    """Construct a rolling summary message matching the container's message shape."""
+    resolved_role = history_cfg.summary_role if history_cfg.summary_role in VALID_SUMMARY_ROLES else "system"
+    uses_objects = any(not isinstance(msg, Mapping) for msg in sample_messages)
+    if uses_objects:
+        from astrbot.core.agent.message import Message
+
+        msg = Message(
+            role=resolved_role,
+            content=summary.render_text(max_chars=history_cfg.max_summary_chars),
+        )
+        msg._no_save = True
+        return msg
+    return summary.to_message(role=resolved_role, max_chars=history_cfg.max_summary_chars)
+
+
+def _compact_completed_history(
+    completed_body: list[Any],
+    history_cfg: CompactionConfig,
+    runtime: WireCompactionRuntime,
+    *,
+    session_key: str,
+    sample_messages: Sequence[Any],
+) -> tuple[list[Any], int, bool]:
+    """Run KV-cache-friendly 20% step-batch compaction strictly on completed prior turns."""
+    if not history_cfg.enabled or not completed_body:
+        return completed_body, 0, False
+
+    canonical_body = [_to_compaction_dict(msg) for msg in completed_body]
+
+    with runtime._lock:
+        cursor = runtime.cursor_for(session_key, history_cfg)
+        # Validate cursor against raw completed prefix so session resets or history
+        # truncation cleanly restart compaction without stale summaries.
+        if cursor.compacted_through > 0:
+            cursor_valid = (
+                cursor.compactor.summary is not None
+                and cursor.compacted_through <= len(canonical_body)
+                and history_prefix_digest(canonical_body, up_to=cursor.compacted_through)
+                == cursor.compacted_prefix_hash
+            )
+            if not cursor_valid:
+                cursor.compactor = StepBatchHistoryCompactor(history_cfg)
+                cursor.compacted_through = 0
+                cursor.compacted_prefix_hash = ""
+
+        working_canonical = canonical_body[cursor.compacted_through:]
+        working_original = completed_body[cursor.compacted_through:]
+
+        prev_summary = cursor.compactor.summary
+        prev_count = cursor.compactor.compaction_count
+        prev_hash = cursor.compactor.last_prefix_hash
+
+        result = cursor.compactor.maybe_compact_sync(working_canonical)
+        if result.compacted and result.summary is not None:
+            split_idx = result.compacted_count
+            retained_canonical = working_canonical[split_idx:]
+            retained_original = working_original[split_idx:]
+            if (
+                split_idx <= 0
+                or not validate_tool_span_integrity(retained_canonical)
+                or not tool_call_pairing_is_legal(retained_original)
+            ):
+                cursor.compactor.summary = prev_summary
+                cursor.compactor.compaction_count = prev_count
+                cursor.compactor.last_prefix_hash = prev_hash
+                if cursor.compacted_through > 0 and prev_summary is not None:
+                    summary_msg = _build_summary_wire_message(prev_summary, history_cfg, sample_messages)
+                    return [summary_msg, *working_original], 0, True
+                return completed_body, 0, False
+
+            new_through = cursor.compacted_through + split_idx
+            cursor.compacted_through = new_through
+            cursor.compacted_prefix_hash = history_prefix_digest(canonical_body, up_to=new_through)
+            summary_msg = _build_summary_wire_message(result.summary, history_cfg, sample_messages)
+            return [summary_msg, *retained_original], result.compacted_count, True
+
+        if cursor.compacted_through > 0 and cursor.compactor.summary is not None:
+            summary_msg = _build_summary_wire_message(cursor.compactor.summary, history_cfg, sample_messages)
+            return [summary_msg, *working_original], 0, True
+
+    return completed_body, 0, False
+
+
+def _project_compact_completed_turns(
+    messages: list[Any],
+    *,
+    settings: RuntimeCompactionSettings,
+    runtime: WireCompactionRuntime,
+    session_key: str,
+    current_prompt: Any = None,
+    declared_tools: frozenset[str] | None = None,
+) -> tuple[list[Any], int, int, int, bool]:
+    """Apply opt-in tool-result and step-batch compaction strictly to completed turns."""
+    if not settings.any_enabled or not messages:
+        return messages, 0, 0, 0, False
+
+    leading_system_end, completed_end = _completed_region_bounds(
+        messages,
+        current_prompt=current_prompt,
+    )
+    if completed_end <= leading_system_end:
+        return messages, 0, 0, 0, False
+
+    leading_system = messages[:leading_system_end]
+    completed_body = messages[leading_system_end:completed_end]
+    active_turn = messages[completed_end:]
+
+    was_legal = tool_call_pairing_is_legal(messages)
+
+    projected_completed, tool_condensed, chars_saved = _condense_completed_tool_results(
+        completed_body,
+        settings.tool_result,
+        runtime,
+        declared_tools=declared_tools,
+    )
+    projected_completed, history_compacted, summary_active = _compact_completed_history(
+        projected_completed,
+        settings.history,
+        runtime,
+        session_key=session_key,
+        sample_messages=messages,
+    )
+    if not tool_condensed and not history_compacted and not summary_active:
+        return messages, 0, 0, 0, False
+
+    candidate = [*leading_system, *projected_completed, *active_turn]
+    if was_legal and not tool_call_pairing_is_legal(candidate):
+        logger.warning(
+            "[CompanionV2] 出站压缩后工具调用配对复核未通过，已回退未压缩投影 session=%s",
+            session_key,
+        )
+        return messages, 0, 0, 0, False
+    return candidate, tool_condensed, chars_saved, history_compacted, summary_active
+
+
 def project_wire_messages(
     messages: Any,
     *,
@@ -257,6 +798,8 @@ def project_wire_messages(
     include_orphan_pairing: bool = True,
     trim_historical_reasoning: bool = True,
     where: str = "wire_projection",
+    config: Any = None,
+    compaction_runtime: WireCompactionRuntime | None = None,
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
     if not isinstance(messages, list) or not messages:
@@ -344,6 +887,50 @@ def project_wire_messages(
                 reference,
             )
 
+    tool_results_condensed = 0
+    tool_result_chars_saved = 0
+    history_compacted = 0
+    history_summary_active = False
+    compaction_settings, active_runtime, session_key = _resolve_compaction_binding(
+        event, req, config, compaction_runtime,
+    )
+    if compaction_settings.any_enabled and active_runtime is not None:
+        try:
+            (
+                working,
+                tool_results_condensed,
+                tool_result_chars_saved,
+                history_compacted,
+                history_summary_active,
+            ) = _project_compact_completed_turns(
+                working,
+                settings=compaction_settings,
+                runtime=active_runtime,
+                session_key=session_key,
+                current_prompt=getattr(req, "prompt", None),
+                declared_tools=declared,
+            )
+            if tool_results_condensed or history_compacted:
+                logger.info(
+                    "[CompanionV2] 出站投影已应用已完成轮次压缩 mode=wire_projection where=%s "
+                    "tool_condensed=%s chars_saved=%s history_compacted=%s summary_active=%s event_ref=%s",
+                    where,
+                    tool_results_condensed,
+                    tool_result_chars_saved,
+                    history_compacted,
+                    history_summary_active,
+                    _event_ref(event),
+                )
+        except Exception:
+            logger.warning(
+                "[CompanionV2] 出站投影已完成轮次压缩失败，保留原样继续 where=%s event_ref=%s",
+                where, _event_ref(event), exc_info=True,
+            )
+            tool_results_condensed = 0
+            tool_result_chars_saved = 0
+            history_compacted = 0
+            history_summary_active = False
+
     stats = WireProjectionStats(
         reasoning_trimmed=reasoning_trimmed,
         pc_instr_normalized=pc_instr_normalized,
@@ -353,6 +940,10 @@ def project_wire_messages(
         undeclared_results_dropped=int(undeclared_report.get("results", 0) or 0),
         undeclared_emptied=int(undeclared_report.get("emptied", 0) or 0),
         undeclared_names=tuple(undeclared_report.get("names") or ()),
+        tool_results_condensed=tool_results_condensed,
+        tool_result_chars_saved=tool_result_chars_saved,
+        history_compacted=history_compacted,
+        history_summary_active=history_summary_active,
     )
     return working, stats
 
@@ -373,7 +964,12 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
 
 
 def install_core_reply_wire_projection(
-    event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+    event: Any,
+    run_context: Any,
+    *,
+    trim_historical_reasoning: bool = True,
+    config: Any = None,
+    compaction_runtime: WireCompactionRuntime | None = None,
 ) -> bool:
     """Install a read-only outbound wire projection wrapper on the active runner.
 
@@ -411,6 +1007,8 @@ def install_core_reply_wire_projection(
                 trim_historical_reasoning=trim_historical_reasoning,
                 func_tool=func_tool,
                 where="runner._recorded_responses",
+                config=config,
+                compaction_runtime=compaction_runtime,
             )
             _record_projection_stats(event, stats)
             async with aclosing(
@@ -450,6 +1048,8 @@ def install_core_reply_wire_projection(
                 req=getattr(runner, "req", None),
                 trim_historical_reasoning=trim_historical_reasoning,
                 where="runner._sanitize_contexts_for_provider",
+                config=config,
+                compaction_runtime=compaction_runtime,
             )
             _record_projection_stats(event, stats)
             return sanitizer(projected, *args, **kwargs)
@@ -504,5 +1104,6 @@ def restore_core_reply_wire_projection(event: Any, run_context: Any = None) -> N
     if callable(setter):
         try:
             setter(CORE_WIRE_PROJECTION_EXTRA, None)
+            setter(CORE_WIRE_COMPACTION_EXTRA, None)
         except Exception:
             pass

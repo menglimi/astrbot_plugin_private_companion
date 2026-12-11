@@ -142,6 +142,7 @@ class ToolResultHandleStore:
         *,
         tool_name: str = "",
         ttl_seconds: float | None = None,
+        stable_handle: bool = False,
     ) -> StoredToolResult:
         self.prune_expired()
         text = str(payload or "")
@@ -149,12 +150,19 @@ class ToolResultHandleStore:
             text = text[: self.max_payload_chars]
         now = float(self._clock())
         eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
+        cleaned_tool = str(tool_name or "").strip()[:64]
         digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-        self._seq += 1
-        handle_id = f"tr_{digest_hex[:10]}_{self._seq:x}"
+        if stable_handle:
+            key_digest = hashlib.sha256(
+                f"{cleaned_tool}\0{digest_hex}".encode("utf-8", errors="replace")
+            ).hexdigest()
+            handle_id = f"tr_{key_digest[:12]}"
+        else:
+            self._seq += 1
+            handle_id = f"tr_{digest_hex[:10]}_{self._seq:x}"
         entry = StoredToolResult(
             handle_id=handle_id,
-            tool_name=str(tool_name or "").strip()[:64],
+            tool_name=cleaned_tool,
             payload=text,
             char_count=len(text),
             sha256=digest_hex,
@@ -301,19 +309,26 @@ def deterministic_condense_payload(
     handle_id: str,
     tool_name: str = "",
     max_chars: int = 600,
+    footer: str | None = None,
+    include_lookup_hint: bool = True,
 ) -> str:
     """Deterministically condense ``payload`` to ``<= max_chars`` keeping head + IDs/URLs/paths."""
     budget = max(120, int(max_chars))
     label = f" tool={tool_name}" if tool_name else ""
     header = f"[condensed{label} chars={len(payload)} handle={handle_id}]"
-    footer = f'Use read_tool_result(handle_id="{handle_id}", keyword="", offset=0) for full details.'
-    if len(header) + len(footer) + 2 >= budget:
-        combined = f"{header}\n{footer}"
+    if isinstance(footer, str) and footer.strip():
+        resolved_footer = footer.strip()
+    elif include_lookup_hint:
+        resolved_footer = f'Use read_tool_result(handle_id="{handle_id}", keyword="", offset=0) for full details.'
+    else:
+        resolved_footer = f"[handle={handle_id} archived from {len(payload)} chars]"
+    if len(header) + len(resolved_footer) + 2 >= budget:
+        combined = f"{header}\n{resolved_footer}"
         return combined[:budget]
 
     anchors = _extract_structural_anchors(payload, max_refs=6)
     anchor_line = ("refs: " + " | ".join(anchors)) if anchors else ""
-    fixed_len = len(header) + len(footer) + 2
+    fixed_len = len(header) + len(resolved_footer) + 2
     if anchor_line and fixed_len + len(anchor_line) + 1 <= budget - 48:
         body_budget = budget - fixed_len - len(anchor_line) - 1
     else:
@@ -336,7 +351,7 @@ def deterministic_condense_payload(
         parts.append(anchor_line)
     if head_excerpt:
         parts.append(head_excerpt)
-    parts.append(footer)
+    parts.append(resolved_footer)
     rendered = "\n".join(parts)
     if len(rendered) <= budget:
         return rendered
@@ -344,7 +359,7 @@ def deterministic_condense_payload(
     overflow = len(rendered) - budget
     if head_excerpt and len(head_excerpt) > overflow + 3:
         head_excerpt = head_excerpt[: len(head_excerpt) - overflow - 3].rstrip() + "..."
-        parts = [p for p in (header, anchor_line, head_excerpt, footer) if p]
+        parts = [p for p in (header, anchor_line, head_excerpt, resolved_footer) if p]
         rendered = "\n".join(parts)
     return rendered[:budget]
 
@@ -371,6 +386,46 @@ class ToolResultCondenser:
             )
         )
 
+    def condense_sync(
+        self,
+        payload: Any,
+        *,
+        tool_name: str = "",
+        stable_handle: bool = False,
+        footer: str | None = None,
+        include_lookup_hint: bool = True,
+    ) -> CondensedToolResult:
+        """Deterministically condense ``payload`` synchronously when enabled and oversized."""
+        text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+        orig_len = len(text)
+        if not self.config.enabled or orig_len <= self.config.threshold_chars:
+            return CondensedToolResult(
+                condensed=False,
+                text=text,
+                handle_id=None,
+                original_chars=orig_len,
+                condensed_chars=orig_len,
+                used_summarizer=False,
+            )
+
+        stored = self.store.put(text, tool_name=tool_name, stable_handle=stable_handle)
+        condensed_text = deterministic_condense_payload(
+            text,
+            handle_id=stored.handle_id,
+            tool_name=tool_name,
+            max_chars=self.config.max_condensed_chars,
+            footer=footer,
+            include_lookup_hint=include_lookup_hint,
+        )
+        return CondensedToolResult(
+            condensed=True,
+            text=condensed_text,
+            handle_id=stored.handle_id,
+            original_chars=orig_len,
+            condensed_chars=len(condensed_text),
+            used_summarizer=False,
+        )
+
     async def condense(
         self,
         payload: Any,
@@ -379,6 +434,8 @@ class ToolResultCondenser:
         summarizer: Callable[[str, str, int], Awaitable[str | None]] | None = None,
     ) -> CondensedToolResult:
         """Condense ``payload`` when enabled and ``len(payload) > threshold_chars``."""
+        if not callable(summarizer):
+            return self.condense_sync(payload, tool_name=tool_name)
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
         if not self.config.enabled or orig_len <= self.config.threshold_chars:
@@ -397,31 +454,22 @@ class ToolResultCondenser:
 
         used_summarizer = False
         condensed_text = ""
-        if callable(summarizer):
-            try:
-                body_budget = max(80, budget - len(footer) - 1)
-                candidate = await summarizer(tool_name, text, body_budget)
-                if isinstance(candidate, str) and candidate.strip():
-                    body = candidate.strip()
-                    if stored.handle_id in body and len(body) <= budget:
-                        condensed_text = body
-                    else:
-                        if len(body) > body_budget:
-                            body = body[: max(0, body_budget - 3)].rstrip() + "..."
-                        condensed_text = f"{body}\n{footer}"
-                    used_summarizer = True
-            except Exception:
-                condensed_text = ""
+        try:
+            body_budget = max(80, budget - len(footer) - 1)
+            candidate = await summarizer(tool_name, text, body_budget)
+            if isinstance(candidate, str) and candidate.strip():
+                body = candidate.strip()
+                if stored.handle_id in body and len(body) <= budget:
+                    condensed_text = body
+                else:
+                    if len(body) > body_budget:
+                        body = body[: max(0, body_budget - 3)].rstrip() + "..."
+                    condensed_text = f"{body}\n{footer}"
+                used_summarizer = True
+        except Exception:
+            condensed_text = ""
 
-        if not condensed_text:
-            condensed_text = deterministic_condense_payload(
-                text,
-                handle_id=stored.handle_id,
-                tool_name=tool_name,
-                max_chars=budget,
-            )
-
-        if len(condensed_text) > budget:
+        if not condensed_text or len(condensed_text) > budget:
             condensed_text = deterministic_condense_payload(
                 text,
                 handle_id=stored.handle_id,
