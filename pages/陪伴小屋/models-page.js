@@ -6178,7 +6178,7 @@ window.CompanionModelsPage = (() => {
           </div>
         </div>
         ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(rule))}">${Array.from({ length: 24 }, (_, hour) =>
-          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
+          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
         <div class="model-kwc">
           <span class="model-cap">开始</span><input class="model-num" data-rule-start="${ref}" value="${esc(window.start || "")}" maxlength="5" placeholder="09:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">结束</span><input class="model-num" data-rule-end="${ref}" value="${esc(window.end || "")}" maxlength="5" placeholder="18:00" ${locked ? "disabled" : ""}>
@@ -6233,7 +6233,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-fd"><span class="model-cap">高价时段 <em>点击格子切换 · 每行一个区间 · 支持跨午夜</em></span>
           <div class="model-band" data-peak-band>${Array.from({ length: 24 }, (_, hour) => {
             const on = peakWindows(s.peak).has(hour);
-            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
+            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
           <div class="model-hrs">${Array.from({ length: 24 }, (_, hour) => `<span>${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
           <div class="model-hrl">
             <span class="lg"><i class="hi"></i>高价时段</span><span class="lg"><i class="lo"></i>默认路由</span>
