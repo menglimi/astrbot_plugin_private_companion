@@ -940,6 +940,32 @@ test("Modal UX: state-home-settings and detail-dialog-settings enforce three-tie
   }
 });
 
+test("history reasoning aliases target the existing plugin switch", () => {
+  const { context, window } = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), context, {filename: "search-engine.js"});
+  const registry = window.CompanionSearchRegistry;
+  const field = "trim_historical_reasoning";
+  const schema = JSON.parse(fs.readFileSync(path.join(PAGE_DIR, "..", "..", "_conf_schema.json"), "utf8"));
+  const setting = schema[field];
+  registry.setCatalog({
+    plugin_config: [{
+      path: field, section: field, field, label: setting.description, hint: setting.hint,
+      type: setting.type, current_value: false,
+    }],
+  });
+  const settings = registry.collectSettings();
+  const result = settings.find(entry => entry.field === field);
+  assert.ok(result);
+  assert.equal(result.currentValue, false);
+  assert.match(result.location.hostConfigHint, /裁剪历史轮次的未签名思考/);
+
+  const engine = window.CompanionSearchEngine;
+  const index = engine.prepare(settings);
+  for (const query of ["清理历史思考", "思考过程剥离", "reasoning_content", "省 Token"]) {
+    assert.ok(engine.search(index, query).slice(0, 3).some(match => match.item.field === field), query);
+  }
+});
+
 test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota non-primary fallback", async () => {
   const h = createNavAndSearchContext();
   vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});

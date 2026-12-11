@@ -402,7 +402,7 @@ def install_core_reply_wire_projection(
         had_local = "_recorded_responses" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_recorded_responses")
 
-        async def projected_recorded_responses(payload, *, contexts, streaming):
+        async def projected_recorded_responses(payload, *, contexts, streaming, **kwargs):
             func_tool = payload.get("func_tool", _UNSET) if isinstance(payload, Mapping) else _UNSET
             projected, stats = project_wire_messages(
                 contexts,
@@ -413,7 +413,9 @@ def install_core_reply_wire_projection(
                 where="runner._recorded_responses",
             )
             _record_projection_stats(event, stats)
-            async with aclosing(recorded(payload, contexts=projected, streaming=streaming)) as responses:
+            async with aclosing(
+                recorded(payload, contexts=projected, streaming=streaming, **kwargs)
+            ) as responses:
                 async for response in responses:
                     yield response
 
@@ -441,7 +443,7 @@ def install_core_reply_wire_projection(
         had_local = "_sanitize_contexts_for_provider" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_sanitize_contexts_for_provider")
 
-        def projected_sanitize(contexts):
+        def projected_sanitize(contexts, *args, **kwargs):
             projected, stats = project_wire_messages(
                 contexts,
                 event=event,
@@ -450,7 +452,7 @@ def install_core_reply_wire_projection(
                 where="runner._sanitize_contexts_for_provider",
             )
             _record_projection_stats(event, stats)
-            return sanitizer(projected)
+            return sanitizer(projected, *args, **kwargs)
 
         setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
         state = {

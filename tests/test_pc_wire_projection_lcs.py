@@ -325,6 +325,44 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         restore_core_reply_wire_projection(event, runner.run_context)
         self.assertIsNone(event.get_extra(CORE_WIRE_PROJECTION_EXTRA))
 
+    async def test_projection_forwards_native_runner_options(self):
+        messages = [Message(role="user", content="本轮")]
+        request = NS(func_tool=ToolSet(tools=[]))
+        provider = object()
+
+        class RecordingRunner(_FakeRunner430):
+            async def _recorded_responses(self, payload, *, contexts, streaming, provider):
+                self.options = (streaming, provider)
+                self.wire_snapshots.append(list(contexts))
+                yield LLMResponse(role="assistant", completion_text="ok")
+
+        class SanitizingRunner(_FakeRunner429):
+            def _sanitize_contexts_for_provider(self, contexts, model, *, provider):
+                self.options = (model, provider)
+                return super()._sanitize_contexts_for_provider(contexts)
+
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-projection-options")
+        recording = RecordingRunner(event, request, messages)
+        self.assertTrue(install_core_reply_wire_projection(event, recording.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, recording.run_context)
+        responses = [
+            response async for response in recording._recorded_responses(
+                {"func_tool": request.func_tool}, contexts=messages, streaming=True, provider=provider,
+            )
+        ]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(recording.options, (True, provider))
+        self.assertEqual(recording.wire_snapshots, [messages])
+
+        old_event = _FakeEvent()
+        mark_managed_turn(old_event, channel="private", event_ref="ev-sanitizer-options")
+        sanitizing = SanitizingRunner(old_event, request, messages)
+        self.assertTrue(install_core_reply_wire_projection(old_event, sanitizing.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, old_event, sanitizing.run_context)
+        self.assertEqual(sanitizing._sanitize_contexts_for_provider(messages, "m1", provider=provider), messages)
+        self.assertEqual(sanitizing.options, ("m1", provider))
+
     def test_telegram_clean_history_avoids_copy_or_reassignment(self):
         token = "123456:SECRET_TG_TOKEN"
         event = NS(bot=NS(token=token), platform_meta=NS(name="telegram"))

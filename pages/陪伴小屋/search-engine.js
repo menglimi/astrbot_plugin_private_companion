@@ -1082,6 +1082,13 @@
     const path = String(item.path || "");
     const section = String(item.section || "");
     const field = String(item.field || "");
+    if (path === "trim_historical_reasoning") {
+      return {
+        next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
+        selector: "#maintenanceWorkspace",
+        hostConfigHint: "可在 AstrBot 后台的插件配置中修改「裁剪历史轮次的未签名思考」。",
+      };
+    }
     if (path === "model.provider_id") {
       return { next: "manage", tab: "host", workspaceFocus: { workspace: "host", selector: "#shared-model-provider" } };
     }
@@ -2416,6 +2423,7 @@
      *    model.provider_id & model.fallback_provider_id are already registered
      *    under host.workspace with identical field keys to avoid duplicate top rows). */
     const PLUGIN_CONFIG_EXTRA_ALIASES = {
+      "trim_historical_reasoning": ["清理历史思考", "思考过程剥离", "reasoning", "reasoning_content", "省 Token"],
       "model.fallback_provider_ids": ["多备选模型链", "备选模型列表", "全局多备用模型", "fallback_provider_ids"],
       "voice_reply.fallback_provider_ids": ["多TTS故障转移", "TTS故障转移", "语音备用链", "语音失败备用", "TTS容灾", "备用语音切换"],
       "voice_reply.ja_fallback_provider_ids": ["日语TTS故障转移", "日语语音备用链", "日语多TTS容灾", "日语语音失败备用"],
