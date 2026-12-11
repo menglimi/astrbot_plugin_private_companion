@@ -31,13 +31,15 @@ mutates ``system_prompt`` or persisted conversation history.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import threading
 from typing import Any
+
+from .core_reply_extra_slimmer import format_schedule_entry
 
 # Slow-changing section titles inside details["companion_background"]["sections"].
 DELTA_ELIGIBLE_BACKGROUND_TITLES: frozenset[str] = frozenset({
@@ -662,6 +664,34 @@ def _extract_material_contents(section: Mapping[str, Any]) -> list[Any]:
     return out
 
 
+_SCENE_MAX_SCHEDULE_ITEMS = 12
+
+
+def _scene_schedule_labels(values: Any) -> Iterator[str]:
+    if isinstance(values, str):
+        values = values.replace("\n", "；").replace(";", "；").split("；", _SCENE_MAX_SCHEDULE_ITEMS)
+    elif not isinstance(values, (list, tuple)):
+        return
+    for item in values:
+        if isinstance(item, Mapping):
+            yield format_schedule_entry(item)
+        elif isinstance(item, str):
+            yield _short_text(item, 48)
+
+
+def _scene_material_schedule(content: Mapping[str, Any]) -> Iterator[str]:
+    calendar = content.get("calendar")
+    containers = (calendar, content) if isinstance(calendar, Mapping) else (content,)
+    for container in containers:
+        for key in ("items", "schedule", "schedule_items", "today_schedule", "today_remaining"):
+            yield from _scene_schedule_labels(container.get(key))
+    for container in containers:
+        summary = container.get("schedule_summary")
+        if isinstance(summary, str):
+            prefix, separator, tail = summary.partition("：")
+            yield from _scene_schedule_labels(tail if separator and prefix.startswith("其余 ") else summary)
+
+
 def render_companion_scene(
     details: Mapping[str, Any],
     *,
@@ -778,25 +808,18 @@ def render_companion_scene(
                 narrative = _short_text(content.get("narrative") or sim.get("narrative"), 64)
                 if narrative and narrative not in somatic_bits:
                     somatic_bits.append(narrative)
-            cal = content.get("calendar")
-            cal_items = (
-                cal.get("items")
-                if isinstance(cal, Mapping) and isinstance(cal.get("items"), list)
-                else (content.get("schedule") if isinstance(content.get("schedule"), list) else ())
-            )
-            for item in cal_items[:2]:
-                if isinstance(item, Mapping):
-                    st = _short_text(item.get("start") or item.get("start_at") or item.get("slot"), 16)
-                    if "T" in st and len(st) >= 16:
-                        st = st.split("T", 1)[1][:5]
-                    ti = _short_text(item.get("title") or item.get("activity"), 28)
-                    lbl = f"{st} {ti}".strip()
-                    if lbl and lbl not in sched_bits:
-                        sched_bits.append(lbl)
+            sched_bits.extend(_scene_material_schedule(content))
         elif isinstance(content, str):
             txt = _short_text(content, 80)
             if txt:
                 somatic_bits.append(txt)
+
+    for title in ("角色日程", "今日日程"):
+        for content in sections_by_title.pop(title, ()):
+            if isinstance(content, Mapping):
+                sched_bits.extend(_scene_material_schedule(content))
+            else:
+                sched_bits.extend(_scene_schedule_labels(content))
 
     loc_cues: list[str] = []
     for loc_key in ("world_location", "extension_context"):
@@ -810,14 +833,15 @@ def render_companion_scene(
             cw_txt = _short_text(cw.get("summary") or cw.get("activity") or cw.get("room"), 36)
             if cw_txt and cw_txt not in loc_cues:
                 loc_cues.append(cw_txt)
-    if sched_bits:
-        loc_cues.append("日程：" + "；".join(sched_bits[:2]))
     if somatic_bits or loc_cues:
         base_somatic = "，".join(somatic_bits[:3])
         if loc_cues:
-            suffix = "（" + "｜".join(loc_cues[:2]) + "）"
-            base_somatic = f"{base_somatic}{suffix}" if base_somatic else "｜".join(loc_cues[:2])
+            joined_cues = "｜".join(loc_cues[:3])
+            base_somatic = f"{base_somatic}（{joined_cues}）" if base_somatic else joined_cues
         lines.append("[身心体感] " + base_somatic)
+    schedule = list(dict.fromkeys(label for label in sched_bits if label))[:_SCENE_MAX_SCHEDULE_ITEMS]
+    if schedule:
+        lines.append("[今日日程] " + "；".join(schedule))
 
     # 3. [情绪底色]
     temp_clean = str(reply_temperature_hint or "").strip()

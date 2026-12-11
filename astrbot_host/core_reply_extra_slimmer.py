@@ -104,14 +104,36 @@ def _parse_iso_dt(value: str, fallback_tz=None) -> datetime | None:
     return parsed
 
 
-def _item_summary_label(item: Mapping[str, Any]) -> str:
-    when = _parse_item_time(item)
-    if "T" in when and len(when) >= 16:
-        when = when.split("T", 1)[1][:5]
-    title = str(item.get("title") or item.get("summary") or item.get("label") or item.get("activity") or "").strip()
-    if when and title:
-        return f"{when} {title[:24]}"
-    return (title or when)[:28]
+def _schedule_clock(value: str, parsed: datetime | None) -> str:
+    if parsed is not None:
+        return parsed.strftime("%H:%M")
+    if len(value) > 5 and value[2] == ":" and value[5] == ":":
+        return value[:5]
+    return value[:20]
+
+
+def format_schedule_entry(item: Mapping[str, Any]) -> str:
+    """Render a bounded display label while retaining the existing plan's time range."""
+    span = " ".join(str(item.get("time_range") or item.get("span") or item.get("window") or "").split())[:20]
+    if not span:
+        start = _parse_item_time(item) or str(item.get("slot") or "").strip()
+        end = _parse_item_end_time(item)
+        start_at, end_at = _parse_iso_dt(start), _parse_iso_dt(end)
+        start_label = _schedule_clock(start, start_at)
+        end_label = _schedule_clock(end, end_at)
+        if (start_at is not None and end_at is not None and end_at.date() > start_at.date()
+                and end_label == "00:00"):
+            end_label = "24:00"
+        if start_label and end_label and start_label != end_label and "-" not in start_label:
+            span = f"{start_label}-{end_label}"
+        else:
+            span = start_label or end_label
+    title = " ".join(str(
+        item.get("title") or item.get("summary") or item.get("label") or item.get("activity") or ""
+    ).split())[:32]
+    if span and title and not title.startswith(span + " "):
+        return f"{span} {title}"
+    return title or span
 
 
 def _schedule_item_bucket(item: Mapping[str, Any], now_iso: str, now_dt: datetime | None = None) -> str:
@@ -179,7 +201,7 @@ def _window_schedule_list(
     omitted = [item for idx, item in enumerate(items) if idx not in selected_indices]
     summary = None
     if omitted:
-        briefs = [_item_summary_label(item) for item in omitted if isinstance(item, Mapping)]
+        briefs = [format_schedule_entry(item) for item in omitted if isinstance(item, Mapping)]
         briefs = [b for b in briefs if b]
         summary = f"其余 {len(omitted)} 项日程（可用日历工具查全天）：" + "；".join(briefs[:8])
     return kept, summary

@@ -159,9 +159,9 @@ class CoreReplyRoleStateTests(unittest.IsolatedAsyncioTestCase):
                 inject_core_reply_perception_policy(event, request)
                 await inject_core_reply_perception_context(event, request)
 
-                self.assertIn("让它作为持续的人物体验自然影响", request.system_prompt)
+                self.assertIn("把当下状态融进语气", request.system_prompt)
                 self.assertIn("不要把角色的经历改写成用户的经历", request.system_prompt)
-                self.assertIn("不要仅凭角色自己的状态追问用户", request.system_prompt)
+                self.assertIn("有用户本人披露的依据时跟进", request.system_prompt)
                 self.assertEqual(len(request.extra_user_content_parts), 1)
                 self.assertTrue(request.extra_user_content_parts[0]._no_save)
                 payload_text = request.extra_user_content_parts[0].text

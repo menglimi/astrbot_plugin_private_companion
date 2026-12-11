@@ -123,7 +123,8 @@ SLIM_EMBODIED_PROSE_STATE_RULE = (
     "角色状态是你此刻自身的体感与心绪（非对方处境）：化作语气的松紧与温度，仅触及时轻带半句，不作状态汇报，跨窗保持连续体感。"
 )
 SLIM_ORCHESTRATED_SCHEDULE_RULE = (
-    "今日日程展示当前前后生活脉络：身处安排中保持对应现场感与忙碌度，不背诵时间表，无完成回执只作打算。"
+    "今日日程帮助理解当前与稍后的安排。身处其中自然带出现场感，计划只表示打算，"
+    "列表可能只显示部分安排，遇到缺项就按现有资料说明。"
 )
 SLIM_CONTINUOUS_SCHEDULE_RULE = (
     "连续日程反映角色此刻推进的生活轨迹与地点：顺着当下场景自然接话，不播报节点，未发生项只作打算。"
@@ -1804,9 +1805,18 @@ def _diagnostic_routes_requested(prepared) -> bool:
     return bool(prepared.get("diagnostic_route_enabled"))
 
 
+_ROUTE_DIAGNOSTIC_GUIDANCE = (
+    "chat_route 和 tts_route 分别描述对话模型与朗读设置。按已知配置直接回答，区分本轮陪伴语音触发与 AstrBot 原生朗读。"
+    "服务端真实型号、实际合成和投递状态以观测结果为准。"
+)
+
+
 def _use_companion_scene_wire_format(prepared, details) -> bool:
     """Return True when Zone C should render as crisp natural-Chinese ``<companion_scene>``."""
     if not isinstance(prepared, Mapping):
+        return False
+    environment = details.get("environment") if isinstance(details, Mapping) else None
+    if _diagnostic_routes_requested(prepared) and isinstance(environment, Mapping) and "chat_route" in environment:
         return False
     fmt = str(prepared.get("zone_c_format") or "").strip().lower()
     if fmt == "scene":
@@ -2390,6 +2400,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                 if model:
                     route["model"] = model
                 perception["chat_route"] = route
+                perception["route_guidance"] = _ROUTE_DIAGNOSTIC_GUIDANCE
                 if "tts_route" in prefetched and not isinstance(prefetched["tts_route"], BaseException):
                     perception["tts_route"] = prefetched["tts_route"]
                 else:
@@ -2441,6 +2452,9 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                         prepared=prepared,
                         application=application,
                         now=now,
+                        # This hook writes a temporary block each turn. User or
+                        # assistant mentions of its delimiters cannot corroborate a baseline.
+                        persisted_in_history=False,
                         pinned_zone_b_titles=pinned_titles,
                     )
                     state["_zone_c_delta_metrics"] = delta_metrics
