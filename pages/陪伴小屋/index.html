@@ -112,7 +112,7 @@
       root.dataset.roomBootGif=choices[Math.floor(Math.random()*choices.length)];
     })();
   </script>
-  <link rel="stylesheet" href="bundle.css?v=2127a90d36b7cb9c">
+  <link rel="stylesheet" href="bundle.css?v=33b8086d48f0cbb8">
 
 
 
@@ -360,12 +360,12 @@
        所以必须排在 app.js 之前。 -->
   <!-- 入场序列：只驱动体素控制器的公开接口，必须在 app.js 之前就位。 -->
   <!-- 工作区采用按需拆包；静态地址留在 inert template 中，运行时才请求。 -->
-  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=046c3e3d1040"></script></template>
-  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=30b65713bbb2"></script></template>
-  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=b5f723d4d543"></script></template>
-  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=1075735c3c8b"></script></template>
-  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=a410daa6a18f"></script></template>
-  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=7e350c46e361"></script></template>
+  <template data-workspace-bundle="host"><script src="workspace-bundles/host.js?v=0ecfe19bbe9d"></script></template>
+  <template data-workspace-bundle="life"><script src="workspace-bundles/life.js?v=cae51403f865"></script></template>
+  <template data-workspace-bundle="relationships"><script src="workspace-bundles/relationships.js?v=7dd1f6c0cdf9"></script></template>
+  <template data-workspace-bundle="identity"><script src="workspace-bundles/identity.js?v=922bdd1bad45"></script></template>
+  <template data-workspace-bundle="persona"><script src="workspace-bundles/persona.js?v=78b3d25b3411"></script></template>
+  <template data-workspace-bundle="designer"><script src="workspace-bundles/designer.js?v=518418290c36"></script></template>
   <!-- 设置与迁移工作区：依赖 product-page.js 的桥接与错误翻译。 -->
   <!-- 工作台内核必须先于使用它的编辑器加载（config-editor / expression-page
        都依赖 CompanionWorkbench）。 -->

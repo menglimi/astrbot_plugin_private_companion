@@ -1003,5 +1003,16 @@ dialog::backdrop { animation: fade .25s both; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
 :root[data-motion="low"] *, :root[data-motion="low"] *::before, :root[data-motion="low"] *::after { animation-duration: .06s !important; }
 @media (max-width: 760px), (pointer: coarse) {
-  .tabs button, .retry-form button, .actions button { min-height: 44px; }
+  body { overflow-x: clip; }
+  dialog { padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .tabs button,
+  .retry-form button,
+  .actions button,
+  .life-toolbar button,
+  .section-head button,
+  .pagination button,
+  .form-footer button,
+  dialog button,
+  .config-grid input:not([type=checkbox]),
+  .config-grid select { min-height: 44px; }
 }
