@@ -3649,13 +3649,16 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if getattr(getattr(scope, "kind", None), "value", None) not in ("private", "group"):
             return
+        has_remembered_video = bool(peek(key_from_context(context)))
+        if not has_remembered_video and not event_has_video(event, include_quoted=True):
+            return
         application = getattr(getattr(self.staging, "session", None), "application", None)
         settings = self._video_understanding_settings(application, context)
         if settings.get("video_understanding_enabled") is not True or not media_scope_enabled(
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
+        if not include_quoted and not has_remembered_video and not event_has_video(event, include_quoted=False):
             return
         native = getattr(self.staging, "context", None)
         if native is None:
