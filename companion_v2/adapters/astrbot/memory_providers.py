@@ -58,6 +58,12 @@ class _LinkedScopeLease:
     session_id: str
     purpose: str
     target_account_id: str
+    account_id: str
+    bot_id: str
+    owner_bot_id: str
+    connection_generation: int | None
+    scope_key: str
+    conversation_id: str
     linked_group_id: str
     link_revision: int
     role_id: str
@@ -324,21 +330,74 @@ class ExternalMemoryProviderRegistry:
             return None, "provider_permission_denied"
         return entry, ""
 
-    def _resolve_linked_scope_checked(self, session_id: str, *, purpose: str) -> tuple[dict | None, str]:
+    @staticmethod
+    def _callable_accepts_kwarg(fn, name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind is inspect.Parameter.VAR_KEYWORD:
+                return True
+            if param.name == name and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                return True
+        return False
+
+    def _resolve_linked_scope_checked(
+        self,
+        session_id: str,
+        *,
+        purpose: str,
+        account_id: str = "",
+        role_id: str = "",
+    ) -> tuple[dict | None, str]:
         checked_resolver = self._linked_scope_checked_resolver
         resolver = self._linked_scope_resolver
         if not callable(checked_resolver) and not callable(resolver):
             return None, "resolver_unavailable"
         try:
             if callable(checked_resolver):
-                snapshot, reason = checked_resolver(session_id, purpose=purpose)
+                kwargs = {"purpose": purpose}
+                if self._callable_accepts_kwarg(checked_resolver, "account_id"):
+                    kwargs["account_id"] = account_id
+                if self._callable_accepts_kwarg(checked_resolver, "role_id"):
+                    kwargs["role_id"] = role_id
+                snapshot, reason = checked_resolver(session_id, **kwargs)
                 return (snapshot if isinstance(snapshot, dict) else None), str(reason or "")
-            snapshot = resolver(session_id, purpose=purpose)
+            kwargs = {"purpose": purpose}
+            if self._callable_accepts_kwarg(resolver, "account_id"):
+                kwargs["account_id"] = account_id
+            if self._callable_accepts_kwarg(resolver, "role_id"):
+                kwargs["role_id"] = role_id
+            snapshot = resolver(session_id, **kwargs)
         except Exception:
             return None, "resolver_error"
         if not isinstance(snapshot, dict) or not snapshot.get("group_id"):
             return None, "link_revoked"
         return snapshot, ""
+
+    @staticmethod
+    def _build_public_scope_doc(snapshot: dict, *, lease_id: str, expires_at: float) -> dict:
+        revision = snapshot.get("revision", 0)
+        scope_doc = {
+            "schema": str(snapshot.get("schema") or "companion.linked-memory-read.v1"),
+            "revision": revision,
+            "acl_revision": snapshot.get("acl_revision", revision),
+            "group_id": snapshot["group_id"],
+            "persona_id": str(snapshot.get("persona_id") or ""),
+            "reader_user_id": str(snapshot.get("reader_user_id") or ""),
+            "members": deepcopy(list(snapshot.get("members") or ())),
+            "lease_id": lease_id,
+            "expires_at": expires_at,
+        }
+        for key in ("session_id", "account_id", "bot_id", "owner_bot_id", "role_id"):
+            val = str(snapshot.get(key) or "").strip()
+            if val:
+                scope_doc[key] = val
+        return scope_doc
 
     def _acquire_linked_memory_scope_checked(
         self,
@@ -347,6 +406,8 @@ class ExternalMemoryProviderRegistry:
         purpose: str = "recall",
         caller_provider_id: str = "",
         registration_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ) -> tuple[dict | None, str]:
         if self._closed or not self.host_active() or memory_provider_registry(self.context) is not self:
             return None, "host_stopped"
@@ -357,18 +418,43 @@ class ExternalMemoryProviderRegistry:
             return None, "invalid_request"
         if purpose not in ("recall", "summary"):
             return None, "invalid_request"
+        if not isinstance(account_id, str) or not isinstance(role_id, str):
+            return None, "invalid_request"
         sid = session_id.strip()
-        snapshot, resolve_reason = self._resolve_linked_scope_checked(sid, purpose=purpose)
+        req_account = account_id.strip()
+        req_role = role_id.strip()
+        if len(req_account) > 160 or len(req_role) > 160:
+            return None, "invalid_request"
+        snapshot, resolve_reason = self._resolve_linked_scope_checked(
+            sid, purpose=purpose, account_id=req_account, role_id=req_role,
+        )
         if not isinstance(snapshot, dict) or not snapshot.get("group_id"):
             return None, resolve_reason or "link_revoked"
+        confirmed_sid = str(snapshot.get("session_id") or sid).strip()
+        confirmed_account_id = str(snapshot.get("account_id") or "").strip()
+        confirmed_bot_id = str(snapshot.get("bot_id") or "").strip()
+        confirmed_owner_bot_id = str(snapshot.get("owner_bot_id") or confirmed_account_id).strip()
+        confirmed_role_id = str(snapshot.get("role_id") or "").strip()
+        if not confirmed_sid or not confirmed_account_id or not confirmed_bot_id or not confirmed_role_id:
+            return None, "host_session_unverified"
+        if confirmed_sid != sid:
+            return None, "session_unconfirmed"
+        if req_account and req_account not in (confirmed_account_id, confirmed_owner_bot_id):
+            return None, "account_instance_mismatch"
+        if req_role and req_role != confirmed_role_id:
+            return None, "role_mismatch"
+
         ttl_seconds = 30.0
         now_mono = monotonic()
         lease_id = uuid4().hex
         expires_at = round(time.time() + ttl_seconds, 3)
         revision = snapshot.get("revision", 0)
-        role_id = str(snapshot.get("role_id") or "")
         raw_role_rev = snapshot.get("role_binding_revision")
         role_binding_revision = raw_role_rev if type(raw_role_rev) is int else None
+        raw_conn_gen = snapshot.get("connection_generation")
+        connection_generation = raw_conn_gen if type(raw_conn_gen) is int else None
+        scope_key = str(snapshot.get("scope_key") or "").strip()
+        conversation_id = str(snapshot.get("conversation_id") or "").strip()
         persona_id = str(snapshot.get("persona_id") or "")
         raw_default_persona = snapshot.get("default_persona_id")
         default_persona_id = (
@@ -377,30 +463,24 @@ class ExternalMemoryProviderRegistry:
             else None
         )
         target_account_id = str(snapshot.get("reader_user_id") or "")
-        scope_doc = {
-            "schema": str(snapshot.get("schema") or "companion.linked-memory-read.v1"),
-            "revision": revision,
-            "acl_revision": snapshot.get("acl_revision", revision),
-            "group_id": snapshot["group_id"],
-            "persona_id": persona_id,
-            "reader_user_id": target_account_id,
-            "members": deepcopy(list(snapshot.get("members") or ())),
-            "lease_id": lease_id,
-            "expires_at": expires_at,
-        }
-        if role_id:
-            scope_doc["role_id"] = role_id
+        scope_doc = self._build_public_scope_doc(snapshot, lease_id=lease_id, expires_at=expires_at)
         self._linked_scope_leases[lease_id] = _LinkedScopeLease(
             lease_id=lease_id,
             caller_provider_id=entry.provider_id,
             registration_id=entry.registration_id,
             entry=entry,
-            session_id=sid,
+            session_id=confirmed_sid,
             purpose=purpose,
             target_account_id=target_account_id,
+            account_id=confirmed_account_id,
+            bot_id=confirmed_bot_id,
+            owner_bot_id=confirmed_owner_bot_id,
+            connection_generation=connection_generation,
+            scope_key=scope_key,
+            conversation_id=conversation_id,
             linked_group_id=str(snapshot["group_id"]),
             link_revision=int(revision) if type(revision) is int else 0,
-            role_id=role_id,
+            role_id=confirmed_role_id,
             role_binding_revision=role_binding_revision,
             persona_id=persona_id,
             default_persona_id=default_persona_id,
@@ -423,18 +503,24 @@ class ExternalMemoryProviderRegistry:
         purpose: str = "recall",
         caller_provider_id: str = "",
         registration_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ):
         """Issue a short-lived (<=30s), revocable pure-dict linked memory scope lease.
 
         Fail-closed: caller MUST identify an active registered external memory
         provider holding ``linked_memory_read=True`` along with its opaque
-        ``registration_id`` issued by ``register()``.
+        ``registration_id`` issued by ``register()``. Read permissions are
+        strictly scoped to the host-verified session, live account instance,
+        and current role.
         """
         scope_doc, reason = self._acquire_linked_memory_scope_checked(
             session_id,
             purpose=purpose,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            account_id=account_id,
+            role_id=role_id,
         )
         self._last_linked_scope_denial_reason = reason
         return scope_doc
@@ -445,10 +531,24 @@ class ExternalMemoryProviderRegistry:
         *,
         caller_provider_id: str = "",
         registration_id: str = "",
+        session_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ) -> tuple[dict | None, str]:
         if self._closed or not self.host_active() or memory_provider_registry(self.context) is not self:
             return None, "host_stopped"
         if not isinstance(lease_id, str) or not lease_id:
+            return None, "invalid_request"
+        if (
+            not isinstance(session_id, str)
+            or not isinstance(account_id, str)
+            or not isinstance(role_id, str)
+        ):
+            return None, "invalid_request"
+        req_sid = session_id.strip()
+        req_account = account_id.strip()
+        req_role = role_id.strip()
+        if len(req_sid) > 256 or len(req_account) > 160 or len(req_role) > 160:
             return None, "invalid_request"
         entry, caller_reason = self._authorize_linked_scope_caller(caller_provider_id, registration_id)
         if entry is None:
@@ -474,13 +574,24 @@ class ExternalMemoryProviderRegistry:
                 self._linked_scope_leases.pop(lease_id, None)
                 return None, "provider_revoked"
             return None, "caller_mismatch"
+        # Prevent cross-session / cross-account / cross-role lease replay by even the owning provider.
+        if req_sid and req_sid != record.session_id:
+            return None, "session_mismatch"
+        if req_account and req_account not in (record.account_id, record.owner_bot_id):
+            return None, "account_instance_mismatch"
+        if req_role and req_role != record.role_id:
+            return None, "role_mismatch"
         if monotonic() >= record.mono_expires:
             self._linked_scope_leases.pop(lease_id, None)
             return None, "lease_expired"
         if not self.active(record.entry) or not record.entry.linked_memory_read:
             self._linked_scope_leases.pop(lease_id, None)
             return None, "provider_permission_denied"
-        current, resolve_reason = self._resolve_linked_scope_checked(record.session_id, purpose=record.purpose)
+        current, resolve_reason = self._resolve_linked_scope_checked(
+            record.session_id,
+            purpose=record.purpose,
+            account_id=record.account_id,
+        )
         if not isinstance(current, dict) or not current.get("group_id"):
             self._linked_scope_leases.pop(lease_id, None)
             return None, resolve_reason or "link_revoked"
@@ -506,6 +617,32 @@ class ExternalMemoryProviderRegistry:
         ):
             self._linked_scope_leases.pop(lease_id, None)
             return None, "persona_switched"
+        current_sid = str(current.get("session_id") or record.session_id).strip()
+        current_scope_key = str(current.get("scope_key") or "").strip()
+        current_conv_id = str(current.get("conversation_id") or "").strip()
+        if (
+            current_sid != record.session_id
+            or (record.scope_key and current_scope_key != record.scope_key)
+            or (record.conversation_id and current_conv_id != record.conversation_id)
+        ):
+            self._linked_scope_leases.pop(lease_id, None)
+            return None, "session_mismatch"
+        current_account_id = str(current.get("account_id") or "").strip()
+        current_bot_id = str(current.get("bot_id") or "").strip()
+        current_owner_bot_id = str(current.get("owner_bot_id") or current_account_id).strip()
+        raw_current_conn_gen = current.get("connection_generation")
+        current_conn_gen = raw_current_conn_gen if type(raw_current_conn_gen) is int else None
+        if (
+            current_account_id != record.account_id
+            or current_bot_id != record.bot_id
+            or current_owner_bot_id != record.owner_bot_id
+            or (
+                record.connection_generation is not None
+                and current_conn_gen != record.connection_generation
+            )
+        ):
+            self._linked_scope_leases.pop(lease_id, None)
+            return None, "account_instance_changed"
         if (
             str(current.get("group_id") or "") != record.linked_group_id
             or str(current.get("reader_user_id") or "") != record.target_account_id
@@ -514,21 +651,7 @@ class ExternalMemoryProviderRegistry:
         ):
             self._linked_scope_leases.pop(lease_id, None)
             return None, "scope_changed"
-        revision = current.get("revision", 0)
-        scope_doc = {
-            "schema": str(current.get("schema") or "companion.linked-memory-read.v1"),
-            "revision": revision,
-            "acl_revision": current.get("acl_revision", revision),
-            "group_id": current["group_id"],
-            "persona_id": current_persona,
-            "reader_user_id": str(current.get("reader_user_id") or ""),
-            "members": deepcopy(list(current.get("members") or ())),
-            "lease_id": lease_id,
-            "expires_at": record.expires_at,
-        }
-        if current_role:
-            scope_doc["role_id"] = current_role
-        return scope_doc, ""
+        return self._build_public_scope_doc(current, lease_id=lease_id, expires_at=record.expires_at), ""
 
     def validate_linked_memory_scope(
         self,
@@ -536,12 +659,18 @@ class ExternalMemoryProviderRegistry:
         *,
         caller_provider_id: str = "",
         registration_id: str = "",
+        session_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ):
         """Re-verify an active linked memory lease against live caller & host authorization."""
         scope_doc, reason = self._validate_linked_memory_scope_checked(
             lease_id,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            session_id=session_id,
+            account_id=account_id,
+            role_id=role_id,
         )
         self._last_linked_scope_denial_reason = reason
         return scope_doc

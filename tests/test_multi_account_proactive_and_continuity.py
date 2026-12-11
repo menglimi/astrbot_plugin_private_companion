@@ -901,6 +901,273 @@ class PullLinkedMemoryScopeTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
             dict,
         )
 
+    async def test_host_verified_session_account_instance_and_role_scoping(self):
+        """Public leases bind strictly to host-confirmed session, live account instance, and current role."""
+        reg = memory_provider_registry(self.controller.context)
+        self._enable_linked_memory(enabled=True, op_key="link-host-verified")
+        caller_id, reg_id, _plugin, _star = self._register_memory_caller("memory_companion")
+
+        # 1) Valid acquire returns host-confirmed session, account instance, and role; matching assertions pass.
+        lease = self.api.acquire_linked_memory_scope(
+            self.session_a,
+            caller_provider_id=caller_id,
+            registration_id=reg_id,
+            account_id=self.a.scope.account_id,
+            role_id=self.a.role_binding.role.subject_id,
+        )
+        self.assertIsInstance(lease, dict)
+        self.assertEqual(lease["session_id"], self.session_a)
+        self.assertEqual(lease["account_id"], self.a.scope.account_id)
+        self.assertEqual(lease["bot_id"], self.a.scope.bot_id)
+        self.assertEqual(lease["owner_bot_id"], self.a.scope.account_id)
+        self.assertEqual(lease["role_id"], self.a.role_binding.role.subject_id)
+
+        # 2) Mismatched caller account_id or role_id on acquire fails closed (never trusts caller strings).
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a,
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                account_id="999999",
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "account_instance_mismatch")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a,
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                role_id="role-b",
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "role_mismatch")
+
+        # 3) Cross-session / cross-account / cross-role replay on validate fails closed without revoking valid lease.
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"],
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                session_id=self.session_b,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "session_mismatch")
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"],
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                account_id=self.b.scope.account_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "account_instance_mismatch")
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"],
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                role_id="role-b",
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "role_mismatch")
+        # Owner revalidating with matching host-verified tuple still passes.
+        self.assertIsInstance(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"],
+                caller_provider_id=caller_id,
+                registration_id=reg_id,
+                session_id=self.session_a,
+                account_id=self.a.scope.account_id,
+                role_id=self.a.role_binding.role.subject_id,
+            ),
+            dict,
+        )
+
+        # 4) Live account instance disconnect immediately blocks validate & acquire (0ms fail-closed).
+        platform_a = self.native.platforms["qq-main"]
+        orig_clients = dict(platform_a.client._wsr_api_clients)
+        platform_a.client._wsr_api_clients.pop("100", None)
+        self.controller.session.bridge.connections.refresh()
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "account_instance_unavailable")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "account_instance_unavailable")
+
+        # 5) Reconnect with a fresh transport -> fresh lease works; replacing transport invalidates old lease!
+        platform_a.client._wsr_api_clients["100"] = object()
+        self.controller.session.bridge.connections.refresh()
+        lease_2 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_2, dict)
+        platform_a.client._wsr_api_clients["100"] = object()
+        self.controller.session.bridge.connections.refresh()
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_2["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "account_instance_changed")
+        platform_a.client._wsr_api_clients.update(orig_clients)
+        self.controller.session.bridge.connections.refresh()
+
+        # 6) Unconfirmed session (missing host.multi.active) fails closed!
+        lease_3 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_3, dict)
+        with self.controller.runtime.transaction() as conn:
+            conn.execute("DELETE FROM runtime_metadata WHERE key = ?", ("host.multi.active:first",))
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_3["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "session_unconfirmed")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "session_unconfirmed")
+
+    async def test_default_persona_uses_conversation_effective_config_over_global_manager(self):
+        """Conversation effective config (get_config(umo=...)) takes precedence over global persona_manager."""
+        cfg = multi_config(
+            personas=[
+                dict(bot_id="bot-a", persona_id="[%None]", role_id="role-default"),
+                dict(bot_id="bot-b", persona_id="[%None]", role_id="role-default"),
+            ],
+        )
+        per_umo_cfg = {
+            "qq-main:FriendMessage:200": {
+                "agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "original"}}},
+            },
+            "qq-second:FriendMessage:200": {
+                "agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "original"}}},
+            },
+        }
+        # Deliberately set a DIFFERENT stale global persona_manager default to prove effective config wins!
+        self.native.persona_manager.selected_default_persona_v3 = {"name": "stale_global"}
+        self.native.persona_manager.default_persona = "stale_global"
+        orig_get_config = self.native.get_config
+        self.native.get_config = lambda *, umo=None: dict(per_umo_cfg.get(umo, {}))
+        self.addCleanup(setattr, self.native, "get_config", orig_get_config)
+
+        self.window_personas["qq-main:FriendMessage:200"] = None
+        self.window_personas["qq-second:FriendMessage:200"] = None
+        self.native.selections["qq-main"] = "original"
+        self.native.selections["qq-second"] = "original"
+        eff_root = self.root / "effective-config-default-host"
+        eff_root.mkdir(parents=True, exist_ok=True)
+        from astrbot_host.multi_controller import AstrBotMultiController
+
+        ctrl = AstrBotMultiController(self.native, cfg, eff_root, native_types=self.types, now=self.clock.now)
+        self.addAsyncCleanup(ctrl.terminate)
+        self.assertTrue((await ctrl.initialize_profile()).is_success)
+        self.assertTrue((await ctrl.start()).is_success)
+        await ctrl.session.account_recovery.refresh(wait=True)
+
+        ev_a = self.event("first", "eff-m1", "hi effective")
+        ev_b = self.event("second", "eff-m2", "hi effective")
+        self.window_personas[ev_a.unified_msg_origin] = None
+        self.window_personas[ev_b.unified_msg_origin] = None
+        r_a = await ctrl.prepare_core_reply(ev_a)
+        r_b = await ctrl.prepare_core_reply(ev_b)
+        self.assertTrue(r_a.is_success, r_a.failure)
+        self.assertTrue(r_b.is_success, r_b.failure)
+        obs = ctrl.session.core_reply_observations
+        while pending := obs._pending - obs._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+        ctx_a = r_a.unwrap()["context"]
+        ctx_b = r_b.unwrap()["context"]
+
+        api = UnifiedCompanionExtensionAPI(ctrl, claim=True)
+        self.addCleanup(api.close_memory_providers)
+        reg = memory_provider_registry(ctrl.context)
+        plugin, _star = self._register_plugin_star(activated=True)
+        reg_id = api.register_memory_provider(
+            "memory_companion",
+            plugin=plugin,
+            read=lambda _req: {"items": []},
+            handles_model_memory=True,
+            linked_memory_read=True,
+        )
+
+        # Effective config says "original" (overriding stale_global) -> resolves [%default:original].
+        app = ctrl.session.application
+        token_a = app.private_account_link_persona(member_for(ctx_a))
+        self.assertEqual(token_a, f"{DEFAULT_PERSONA_PREFIX}original]")
+        links = PrivateAccountLinks(ctrl.runtime)
+        links.configure(
+            ctx_a,
+            (ctx_a, ctx_b),
+            persona_id=token_a,
+            expected_revision=links.read()["revision"],
+            share_context=True,
+            operation_key="link-eff-orig",
+            operator_id="admin",
+            at=self.clock.now(),
+            memory={"enabled": True, "history": "since_enabled", "confirmation": CONFIRMATION},
+        )
+        session_a = f"{ctx_a.scope.platform}:FriendMessage:{ctx_a.scope.session_id}"
+        lease = api.acquire_linked_memory_scope(
+            session_a, caller_provider_id="memory_companion", registration_id=reg_id,
+        )
+        self.assertIsInstance(lease, dict)
+        self.assertEqual(lease["persona_id"], f"{DEFAULT_PERSONA_PREFIX}original]")
+
+        # Switching ONLY session_a's effective config (global persona_manager unchanged!) -> 0ms persona_switched!
+        per_umo_cfg[session_a] = {
+            "agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "second"}}},
+        }
+        self.assertIsNone(
+            api.validate_linked_memory_scope(
+                lease["lease_id"], caller_provider_id="memory_companion", registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+        # Per-conversation divergence (session_a="second", session_b="original") blocks acquire too!
+        self.assertIsNone(
+            api.acquire_linked_memory_scope(
+                session_a, caller_provider_id="memory_companion", registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+
+        # Explicitly disabling default persona ([%None]) in conversation effective config MUST fail closed
+        # and NEVER fall back to global persona_manager!
+        per_umo_cfg[session_a] = {
+            "agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "[%None]"}}},
+        }
+        self.assertIsNone(resolve_default_persona_id(self.native, member_for(ctx_a), umo=session_a))
+
+        # Delegating to "default" in effective config uses persona_manager.selected_default_persona_v3.
+        per_umo_cfg[session_a] = {
+            "agent": {"runtime": "astrbot", "config": {"persona": {"persona_id": "default"}}},
+        }
+        self.assertEqual(resolve_default_persona_id(self.native, member_for(ctx_a), umo=session_a), "stale_global")
+
+        # Raising get_config fails closed (never falls back to global persona_manager).
+        def _boom(*, umo=None):
+            raise RuntimeError("config unavailable")
+
+        self.assertIsNone(
+            resolve_default_persona_id(
+                NS(persona_manager=self.native.persona_manager, get_config=_boom),
+                member_for(ctx_a),
+                umo=session_a,
+            )
+        )
+
 
 class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

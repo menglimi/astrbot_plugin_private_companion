@@ -33,10 +33,16 @@ class AccountLinkWebAPI:
             raise TaskError("account_link_legacy_route_conflict", "unlink the old primary-window takeover before associating accounts")
         from .external_memory import resolve_default_persona_id
         native_context = getattr(self.controller, "context", None)
+        scope = getattr(context, "scope", None)
+        confirmed_umo = (
+            f"{scope.platform}:FriendMessage:{scope.session_id}"
+            if scope is not None and getattr(scope, "platform", None) and getattr(scope, "session_id", None)
+            else None
+        )
         persona = persona_for(
             settings,
             member,
-            resolve_default_persona=lambda m: resolve_default_persona_id(native_context, m),
+            resolve_default_persona=lambda m: resolve_default_persona_id(native_context, m, umo=confirmed_umo),
         )
         if not persona:
             raise TaskError("account_link_persona_ambiguous", "the current route must resolve one native persona")

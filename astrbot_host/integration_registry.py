@@ -444,11 +444,19 @@ class UnifiedCompanionExtensionAPI:
                 resolve_linked_memory_scope_for_session_checked,
             )
             self._memory_providers.bind_linked_scope_resolver(
-                lambda session_id, *, purpose="recall": resolve_linked_memory_scope_for_session(
-                    self.controller, session_id, purpose=purpose,
+                lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_session(
+                    self.controller,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
                 ),
-                checked_resolver=lambda session_id, *, purpose="recall": resolve_linked_memory_scope_for_session_checked(
-                    self.controller, session_id, purpose=purpose,
+                checked_resolver=lambda session_id, *, purpose="recall", account_id="", role_id="": resolve_linked_memory_scope_for_session_checked(
+                    self.controller,
+                    session_id,
+                    purpose=purpose,
+                    account_id=account_id,
+                    role_id=role_id,
                 ),
             )
         bus_host = getattr(self.controller, "context", None)
@@ -1139,6 +1147,8 @@ class UnifiedCompanionExtensionAPI:
         purpose: str = "recall",
         caller_provider_id: str = "",
         registration_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ):
         """Pull-based pure-dict revocable linked memory scope lease (<=30s TTL) for registered memory providers."""
         if getattr(self.controller, "_terminated", False):
@@ -1148,6 +1158,8 @@ class UnifiedCompanionExtensionAPI:
             purpose=purpose,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            account_id=account_id,
+            role_id=role_id,
         )
 
     def validate_linked_memory_scope(
@@ -1156,6 +1168,9 @@ class UnifiedCompanionExtensionAPI:
         *,
         caller_provider_id: str = "",
         registration_id: str = "",
+        session_id: str = "",
+        account_id: str = "",
+        role_id: str = "",
     ):
         """Re-verify an issued linked memory scope lease against live caller & host authorization."""
         if getattr(self.controller, "_terminated", False):
@@ -1164,6 +1179,9 @@ class UnifiedCompanionExtensionAPI:
             lease_id,
             caller_provider_id=caller_provider_id,
             registration_id=registration_id,
+            session_id=session_id,
+            account_id=account_id,
+            role_id=role_id,
         )
 
     def close_memory_providers(self):
