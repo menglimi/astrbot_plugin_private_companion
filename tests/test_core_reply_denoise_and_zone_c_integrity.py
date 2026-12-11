@@ -36,6 +36,7 @@ from astrbot_host.core_reply_perception import (
     SLIM_ORCHESTRATED_SCHEDULE_RULE,
     SLIM_PRIVATE_REPLY_INSTRUCTION,
     _EMOJI_EXPRESSION_INSTRUCTION,
+    _resolve_daily_pinned_zone_b_card,
     build_static_contract,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
@@ -123,6 +124,29 @@ class CoreReplyDenoiseAndZoneCIntegrityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("清点旅行用品", tomorrow)
         self.assertNotIn("整理老照片", tomorrow)
         self.assertNotIn("2026-12-11", tomorrow)
+
+    def test_scene_card_refreshes_for_a_new_outfit_or_authorization(self):
+        app = NS()
+        actor = NS(policy_revision=1)
+        context = NS(key="same-scene", scope=NS(kind=ScopeKind.PRIVATE), actor=actor)
+
+        def card(outfit, activity, timestamp):
+            prepared = {"context": context, "zone_c_format": "scene", "daily_pin_date": "2026-12-11",
+                        "perception_context": json.dumps({"today_outfit": {"name": outfit, "at": timestamp}}),
+                        "prompt_context_blocks": [{"title": "角色生活", "materials": [
+                            {"activities": [{"description": activity}]},
+                        ]}]}
+            return _resolve_daily_pinned_zone_b_card(prepared, {"application": app})[0]
+
+        before = card("深灰毛衣", "整理老照片", "08:00")
+        self.assertEqual(card("深灰毛衣", "清点旅行用品", "08:10"), before)
+        changed = card("米色外套", "清点旅行用品", "12:00")
+        self.assertIn("米色外套", changed)
+        self.assertNotIn("深灰毛衣", changed)
+        actor.policy_revision += 1
+        authorized = card("米色外套", "泡一壶红茶", "12:10")
+        self.assertIn("泡一壶红茶", authorized)
+        self.assertNotIn("清点旅行用品", authorized)
 
     def test_static_features_follow_role_projection_and_schedule_configuration(self):
         state_values = {

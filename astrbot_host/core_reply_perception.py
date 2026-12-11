@@ -815,17 +815,23 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
     app = state.get("application") if isinstance(state, Mapping) else None
     ctx = prepared.get("context")
     if app is not None and ctx is not None and getattr(ctx, "key", "") and local_day:
+        from companion_v2.execution.models import digest
         from .core_reply_context import _ensure_daily_pin_cache
 
         cache = _ensure_daily_pin_cache(app)
         scope_val = getattr(getattr(ctx, "scope", None), "kind", None)
         scope_str = getattr(scope_val, "value", str(scope_val or "private"))
         if cache is not None:
+            # Use the authorized sections and the rendered outfit. Raw outfit snapshots carry timestamps.
+            active_titles = sorted(title for title in ZONE_B_PINNABLE_TITLES if by_title.get(title))
+            policy_revision = getattr(getattr(ctx, "actor", None), "policy_revision", None)
+            outfit = render_daily_pinned_micro_card(today_outfit=outfit_val)
+            section = "daily_scene_card:" + digest((active_titles, policy_revision, outfit))
             card = cache.get_or_pin(
                 role_key=str(ctx.key),
                 scope_kind=scope_str,
                 local_day=local_day,
-                section="daily_scene_card",
+                section=section,
                 loader=loader,
             )
             return (card, ZONE_B_PINNABLE_TITLES) if card else ("", frozenset())
