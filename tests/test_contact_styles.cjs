@@ -129,7 +129,7 @@ test("开关保留真复选框、焦点环与未保存标记", () => {
     "开关要有键盘焦点环");
   assert.ok(RAW_CSS.includes(".ct-switch input:checked + .ct-switch-track"),
     "开关的开启态要由 :checked 驱动（真复选框）");
-  const dirty = rules(RAW_CSS).find(rule => rule.selector.includes(".ct-switch.is-dirty"));
+  const dirty = rules(RAW_CSS).find(rule => rule.selector.includes(".ct-switch.is-dirty::before"));
   assert.ok(dirty && dirty.body.includes("var(--t-caution)"), "未保存标记要覆盖开关");
   assert.ok(JS.includes("type=\"checkbox\" data-field="), "开关必须还是真复选框");
 });

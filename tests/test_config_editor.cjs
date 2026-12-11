@@ -167,14 +167,15 @@ const NEW_KINDS = {
     layers: ['installation', 'role', 'window'],
     editable: Object.fromEntries(['enabled', 'diary_enabled', 'diary_time', 'timezone',
       'sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes',
+      'timezone_mode',
       'reading_enabled', 'derive_enabled', 'diary_style_prompt', 'dream_theme_candidates',
       'dream_mixed_themes_enabled', 'dream_intimate_theme_enabled', 'dream_afterglow_mode',
       'enable_rest_reply_simulation', 'rest_sleep_action', 'rest_reply_mode', 'rest_reply_probability',
       'rest_reply_llm_threshold', 'rest_reply_active_windows', 'rest_reply_awake_grace_minutes',
       'enable_rest_backlog_reply', 'rest_backlog_max_messages'].map(name => [name,
-      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes'].includes(name)
+      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes', 'timezone_mode'].includes(name)
         ? ['role'] : ['window']])),
-    settings: {enabled: false, diary_enabled: true, diary_time: '23:50', timezone: 'Asia/Shanghai',
+    settings: {enabled: false, diary_enabled: true, diary_time: '23:50', timezone: 'Asia/Shanghai', timezone_mode: 'follow_user',
       sleep_enabled: false, sleep_time: '00:30', sleep_timezone: 'Asia/Shanghai', sleep_variation_minutes: 20, sleep_window_minutes: 120, sleep_minutes: 480,
       reading_enabled: false, derive_enabled: true,
       diary_style_prompt: '', dream_theme_candidates: '', dream_mixed_themes_enabled: false,
@@ -184,7 +185,7 @@ const NEW_KINDS = {
       rest_reply_awake_grace_minutes: 30, enable_rest_backlog_reply: true,
       rest_backlog_max_messages: 4},
     fields: {enabled: ['boolean'], diary_enabled: ['boolean'], diary_time: ['text'],
-      timezone: ['text'], sleep_enabled: ['boolean'], sleep_time: ['text'],
+      timezone: ['text'], timezone_mode: ['text'], sleep_enabled: ['boolean'], sleep_time: ['text'],
       sleep_timezone: ['text'], sleep_variation_minutes: ['integer', 0, 120], sleep_window_minutes: ['integer', 0, 360], sleep_minutes: ['integer', 1, 1440], reading_enabled: ['boolean'],
       derive_enabled: ['boolean'],
       diary_style_prompt: ['text'], dream_theme_candidates: ['text'],
@@ -1679,6 +1680,9 @@ test('the life section separates routines, writing, the rest gate and the backlo
   assert.match(painted, /<input type="text" data-wb-field="sleep_timezone"/);
   /* 分组不能把没提到的字段弄丢：全部已注册项都要在界面上。 */
   const container = harnessed.editors.state.instances[0].state.container;
+  assert.ok(container.groups.find(group => group.id === 'routine').fields.includes('timezone_mode'));
+  assert.equal(container.groups.find(group => group.id === 'sleep').fields.at(-1), 'sleep_timezone');
+  assert.match(painted, /<datalist id="wb-list-timezone">/);
   const rendered = plain(container.groups.flatMap(group => group.fields));
   assert.deepEqual(rendered.sort(), plain(Object.keys(NEW_KINDS.life.settings)).sort());
 });

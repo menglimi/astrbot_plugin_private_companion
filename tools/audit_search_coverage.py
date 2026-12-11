@@ -656,10 +656,6 @@ const requiredGroups = [
   "plugin_config.qq_pre_reply_reaction",
   "plugin_config.qzone_credential_watch",
   "plugin_config.private_debounce_semantic",
-  "native_ext.game",
-  "native_ext.live",
-  "native_ext.reality",
-  "native_ext.together",
 ];
 for (const group of requiredGroups) {
   if (!byGroup.has(group) || byGroup.get(group).length === 0) {
@@ -840,6 +836,16 @@ const probes = [
   { q: "刷屏大群", expectAnyField: ["group_debounce_preset", "group_burst_enabled", "group_burst_merge_scope"] },
   { q: "群聊睡眠静默", expectField: "sleep_mute_group_enabled" },
   { q: "睡着屏蔽群聊", expectField: "sleep_mute_group_enabled" },
+  { q: "角色统一时区", expectField: "planning_timezone" },
+  { q: "作息独立时区", expectField: "sleep_timezone" },
+  { q: "免打扰独立时区", expectField: "quiet_timezone" },
+  { q: "历法时区", expectField: "calendar_timezone" },
+  { q: "睡到醒再补看", expectField: "rest_sleep_action" },
+  { q: "每日日程密度", expectField: "planning_density" },
+  { q: "第一人称体感短语", expectField: "state_projection_style" },
+  { q: "防学过头", expectField: "style_review_enabled" },
+  { q: "关闭画图", expectField: "chat_image_enabled" },
+  { q: "成图质检", expectField: "inspect_generated_image" },
   /* Mobile Gateway V2 QR pairing & paired devices */
   { q: "二维码", expectField: "mobile_qr_pairing" },
   { q: "扫码", expectField: "mobile_qr_pairing" },
@@ -923,10 +929,11 @@ def run_audit() -> dict[str, Any]:
     script_order_errors, registrants = verify_index_html_search_script_order()
     errors.extend(script_order_errors)
 
-    # Gate 4 (JSON Duplicate Keys): Reject duplicate keys in _conf_schema.json & all 4 native extension schemas
+    # Check the schemas shipped by this plugin. External extensions own their own catalogs.
+    native_schemas = {path.parent.name: path for path in sorted(NATIVE_EXTENSIONS_ROOT.glob("*/settings-schema.json"))}
     errors.extend(verify_json_no_duplicate_keys(CONF_SCHEMA_PATH))
-    for ext_id in ("live", "reality", "together"):
-        errors.extend(verify_json_no_duplicate_keys(NATIVE_EXTENSIONS_ROOT / ext_id / "settings-schema.json"))
+    for schema_path in native_schemas.values():
+        errors.extend(verify_json_no_duplicate_keys(schema_path))
 
     # 1. Verify _conf_schema.json 100% visible leaf coverage & secret safety
     conf_schema = json.loads(CONF_SCHEMA_PATH.read_text(encoding="utf-8-sig"))
@@ -957,11 +964,12 @@ def run_audit() -> dict[str, Any]:
             if "current_value" in item:
                 errors.append(f"Non-boolean _conf_schema key must not expose current_value: {item['path']}")
 
-    # 2. Verify all 4 native extension schemas 100% visible leaf coverage
-    expected_exts = ("live", "reality", "together")
+    # 2. Verify all shipped native extension schemas have visible leaf coverage.
     actual_exts = {ext["id"]: ext for ext in catalog.get("native_extensions", [])}
-    for ext_id in expected_exts:
-        schema_path = NATIVE_EXTENSIONS_ROOT / ext_id / "settings-schema.json"
+    unexpected_extensions = sorted(set(actual_exts) - set(native_schemas))
+    if unexpected_extensions:
+        errors.append(f"Native extension catalogs without local schemas: {unexpected_extensions}")
+    for ext_id, schema_path in native_schemas.items():
         schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
         expected_items = _independent_walk_leaves(schema, require_type=True)
         expected_paths = {leaf["path"] for leaf in expected_items}
@@ -1014,7 +1022,7 @@ def run_audit() -> dict[str, Any]:
         "ok": len(errors) == 0,
         "conf_schema_visible_count": len(expected_conf_paths),
         "native_extension_counts": {
-            ext_id: len(actual_exts[ext_id]["items"]) for ext_id in expected_exts if ext_id in actual_exts
+            ext_id: len(actual_exts[ext_id]["items"]) for ext_id in native_schemas if ext_id in actual_exts
         },
         "models_page_task_count": len(models_page_kinds),
         "index_html_search_registrants": registrants,

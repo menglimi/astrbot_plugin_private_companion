@@ -192,7 +192,7 @@ window.CompanionNativePerceptionPage = (() => {
     environment:[],
     model:[
       ["calendar_enabled","提供当前日期信息","bool","只提供日期背景，不修改角色日程。"],
-      ["calendar_timezone","对话日期时区","text","IANA 时区名称。"],
+      ["calendar_timezone","对话日期时区","text","使用 IANA 时区名，例如 Asia/Shanghai。开启同频陪伴后，按用户时区提供日期背景。"],
       ["holiday_enabled","提供节假日与工作日","bool","识别节假日与调休；无日历库时按周末判断。"],
       ["holiday_country","节假日识别地区","select","",[["CN","中国大陆"],["WEEKEND_ONLY","仅按周末识别"]]],
       ["lunar_enabled","提供农历日期","bool","本地换算，无需联网。"],
@@ -891,6 +891,7 @@ window.CompanionNativePerceptionPage = (() => {
       return {
         group: "conversation.perception", groupTitle: "感知", field,
         label: label || field, help: help || "",
+        aliases: field === "calendar_timezone" ? ["日历时区", "历法时区", "节气时区"] : [],
         section: isCalendar ? "environment" : "models",
         sectionTitle: isCalendar ? "日期与历法" : "模型与表达",
         sectionCount: 2,

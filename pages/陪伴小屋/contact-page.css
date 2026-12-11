@@ -648,6 +648,17 @@
   box-shadow:0 0 0 3px color-mix(in srgb,var(--t-focus) 22%,transparent);
 }
 .ct-field-help{font-size:var(--fs-tiny);color:var(--t-text-faint);line-height:1.5}
+.ct-timezone-override{
+  min-width:0;border:1px solid var(--t-line);border-radius:var(--r-sm);
+  background:var(--t-surface-soft);
+}
+.ct-timezone-override summary{
+  padding:var(--sp-2) var(--sp-3);font-size:var(--fs-tiny);line-height:1.5;
+  color:var(--t-text-soft);cursor:pointer;overflow-wrap:anywhere;
+}
+.ct-timezone-override[open]>.ct-field{
+  padding:var(--sp-2) var(--sp-3) var(--sp-3);border-top:1px solid var(--t-line);
+}
 .ct-field-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-3);padding:2px 0;min-width:0}
 .ct-field-pair>*{min-width:0}
 .ct-field-pair .ct-field-help{grid-column:1 / -1}

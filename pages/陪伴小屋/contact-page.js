@@ -1197,6 +1197,7 @@ window.CompanionContactPage = (() => {
   function dialView() {
     const span = quietSpan();
     const quietOn = value("quiet_enabled") === true;
+    const timezoneOpen = root?.querySelector?.(".ct-timezone-override")?.open ?? data.touched.has("quiet_timezone");
     const greetingsOn = value("enable_daily_greetings") === true;
     const tier = TIER_BY_KEY[data.tierDraft || tierOf(value("proactive_intensity_preset"))];
     const v = verdict();
@@ -1244,7 +1245,10 @@ window.CompanionContactPage = (() => {
         ${fieldBlock("免打扰 · 外圈", [
           toggle("quiet_enabled", "启用免打扰时段", "免打扰只决定「现在不开口」，不改动已登记的日程。"),
           timeRow("quiet_start", "开始", "quiet_end", "结束", span && span.from > span.to ? "跨午夜：" + hm(span.from) + " 至次日 " + hm(span.to) : "", {muted: !quietOn}),
-          textRow("quiet_timezone", "时区", "Asia/Shanghai", "环上游标与免打扰判定都用这个时区。"),
+          `<details class="ct-timezone-override"${timezoneOpen ? " open" : ""}>
+            <summary>免打扰时区 · ${e(value("quiet_timezone") || "未设置")}</summary>
+            ${textRow("quiet_timezone", "免打扰时区", "Asia/Shanghai", "节律盘、免打扰时段和小时活跃曲线使用此时区。同频陪伴可从这里读取用户时区。")}
+          </details>`,
         ], "is-ring-quiet")}
       </div></div>
     <div class="ct-rest">
@@ -2396,7 +2400,7 @@ window.CompanionContactPage = (() => {
             srcNumber("proactive_persona_judge_threshold", "自评阈值", "", 0, 100, ""),
             srcNumber("proactive_persona_judge_cache_minutes", "自评缓存", "分钟", 0, 720, ""),
           ]},
-        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀（默认关闭）", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
+        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
           active:cacheSharingOn, fields:[
             srcNumber("cache_sharing_history_turns", "复用对话轮数", "条", 0, 24, "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。"),
           ]},

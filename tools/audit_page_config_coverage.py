@@ -98,6 +98,9 @@ DEDICATED_EDITORS = {
 # 有意不接的字段：值写明理由。**不要**为了「让自检通过」把它们加进页面，
 # 也不要为了消掉噪音把它们从这里删掉——两件事都会掩盖真实的疏漏。
 INTENTIONAL = {
+    "conversation.image_output": {
+        "translated_prompt_cache_json": "翻译提示词缓存由程序自动维护",
+    },
     "proactive.contact": {
         "important_dates": "旧版手动日期清单仅保留后端兼容；页面不再要求填写，生日与纪念日自动读取角色和当前私聊资料",
     },
@@ -118,6 +121,10 @@ INTENTIONAL = {
     },
     "role.life": {},
 }
+
+# 后端同一配置组的字段可以分别由角色和安装页维护。
+ADDITIONAL_SPECS = {"private_access": ("private_access_installation",)}
+BOOLEAN_DEFAULT_CLAIM = re.compile(r"(?:^|[（(])默认(开启|关闭)(?=$|[）)；;，,。\s])")
 
 # 在其他页面单独维护的字段。审计时确认它们仍由指定页面承接，避免把
 # 拆分后的成员编辑器误报成通用工作台缺少控件。
@@ -239,7 +246,7 @@ def main():
             problems.append(f"分区 {kind} ({group}): 承接页面里找不到任何字段名，控件可能已被删掉")
 
     for kind, module_name in MODULES.items():
-        group, short, _ = backend_fields(module_name)
+        group, short, defaults = backend_fields(module_name)
         if not short:
             problems.append(f"分区 {kind}: {module_name} 没声明字段")
             continue
@@ -259,10 +266,10 @@ def main():
                 problems.append(f"分区 {kind} ({group}): 字段 {name} 没有专用控件声明")
             continue
 
-        entry = spec[kind]
-        order = set(entry.get("order", []))
-        labels = set(entry.get("labels", {}))
-        sections = {name for section in entry.get("sections", []) for name in section["fields"]}
+        entries = [spec[kind], *(spec[name] for name in ADDITIONAL_SPECS.get(kind, ()) if name in spec)]
+        order = {name for entry in entries for name in entry.get("order", [])}
+        labels = {name for entry in entries for name in entry.get("labels", {})}
+        sections = {name for entry in entries for section in entry.get("sections", []) for name in section["fields"]}
 
         for name in sorted(short - order - excused):
             problems.append(f"{kind} ({group}): 字段 {name} 没有控件声明（order 缺）")
@@ -271,6 +278,15 @@ def main():
         if sections:
             for name in sorted(short - sections - excused):
                 problems.append(f"{kind} ({group}): 字段 {name} 没落进任何段落（sections 缺）")
+        for entry in entries:
+            for source in ("labels", "helps"):
+                for name, copy in entry.get(source, {}).items():
+                    default = defaults.get(name)
+                    if type(default) is not bool or not isinstance(copy, str):
+                        continue
+                    claim = BOOLEAN_DEFAULT_CLAIM.search(copy)
+                    if claim and (claim[1] == "开启") != default:
+                        problems.append(f"{kind} ({group}).{name}: {source} 声称默认{claim[1]}，实际默认值为 {default}")
 
     # 词条编辑器（word-list）的注册默认值必须读得懂。后端允许换行/逗号/分号
     # 分隔的旧写法，前端若只认 JSON 数组，默认值会被读成 0 个词条、valid=false，

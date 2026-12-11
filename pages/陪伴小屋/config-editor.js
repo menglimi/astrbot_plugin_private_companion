@@ -425,6 +425,7 @@ window.CompanionConfigEditors = (() => {
         enrichment_timeout_seconds:"允许 1–120 秒；还受本次生图任务剩余时限约束。",
         enrichment_max_tokens:"允许 256–4096；截断的结果会丢弃并保留原提示词。",
         allow_user_requests:"控制是否允许用户在对话中请求生图或改图（需与「非指令生图」非关闭同时生效）；关闭后只拦截对话中的用户请求，不影响主动生图。",
+        proactive_enabled:"允许角色在后台主动联系时生成图片，仍受主动生图额度和当前联系策略限制。",
         group_enabled:"关闭后群聊不再向模型提供生图与改图工具；私聊请求和主动生成不受影响。",
         request_permission:"仅核心管理员：只有安装核心管理员可以请求生图或改图；所有人：当前会话中可正常回复的成员都可以请求。群聊请求还要开启「允许群聊生图」。",
         max_calls_per_turn:"限制同一轮对话内原生生图/改图工具最多执行的次数（填 -1 表示不限，允许 1–20，默认 3），防止模型重复触发循环生图。",
@@ -448,6 +449,8 @@ window.CompanionConfigEditors = (() => {
       segmentedChoices:["trigger_mode","request_permission","image_delivery_mode","prompt_format","style","negative_mode","fixed_prompt_mode"],
       searchAliases:{
         chat_image_enabled:["关闭画图","关闭生图","对话画图","聊天生图","发图总开关"],
+        image_delivery_mode:["成图发送","出图直发","模型复核发图"],
+        inspect_generated_image:["成图质检","回看成图","生图复查"],
         pending_image_auto_fallback:[
           "私聊已生图漏发自动补发","已生图自动补发","生图漏发补发","缓存图片自动补发",
           "pending自动补发","pending_image_auto_fallback","auto fallback",
@@ -463,7 +466,7 @@ window.CompanionConfigEditors = (() => {
         "prompt_format","style","style_prompt","apply_style_prompt_to_nai","negative_mode","negative_prompt",
         "fixed_prompt_mode","apply_fixed_prompt_only_for_character",
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
-        "edit_fixed_prompt","edit_negative_prompt","scene_presets_json","translated_prompt_cache_json"],
+        "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
       sections:[{id:"triggers",title:"对话生图",fields:["chat_image_enabled","trigger_mode","allow_user_requests",
         "group_enabled","request_permission","max_calls_per_turn","image_delivery_mode",
         "inspect_generated_image","pending_image_auto_fallback"]},
@@ -791,6 +794,7 @@ window.CompanionConfigEditors = (() => {
         style_review_enabled: "回复发出前检查是否学过头、照抄或断句不自然；只做小幅修正，不改事实和承诺。",
       },
       choices: {learning_mode: {light: "轻量", balanced: "均衡", aggressive: "深入"}},
+      searchAliases: {style_review_enabled: ["表达复核", "风格复核", "防学过头"]},
       order: ["learning_mode", "private_application_enabled", "group_application_enabled",
         "sample_review_enabled", "style_review_enabled", "window_hours", "sample_limit",
         "min_samples", "group_min_samples", "sample_chars", "minimum_confidence", "scan_interval_minutes",
@@ -1071,11 +1075,11 @@ window.CompanionConfigEditors = (() => {
         enabled: "启用生活日程总开关",
         diary_enabled: "每天自动写日记",
         diary_time: "写日记的时刻（HH:MM）",
-        timezone: "生活例程时区",
-        timezone_mode: "角色时区策略",
+        timezone: "日记时区",
+        timezone_mode: "角色时区模式",
         sleep_enabled: "按角色作息自动入睡",
         sleep_time: "入睡时刻（HH:MM）",
-        sleep_timezone: "作息时区",
+        sleep_timezone: "作息时区（独立设置）",
         sleep_variation_minutes: "自然浮动上限（分钟）",
         sleep_window_minutes: "入睡窗口（分钟）",
         sleep_minutes: "睡眠时长（分钟）",
@@ -1100,12 +1104,12 @@ window.CompanionConfigEditors = (() => {
       helps: {
         enabled: "关闭后日记、自动睡眠与阅读例程都不再登记或执行。自动睡眠还需单独开启「按角色作息自动入睡」。",
         diary_enabled: "只登记一个每日写作日程；写成什么、写不写由角色按实际情况决定。",
-        diary_time: "按下面的时区解释，24 小时制，形如 23:50。",
-        timezone: "日记日程使用的 IANA 时区，如 Asia/Shanghai。",
-        timezone_mode: "决定角色作息、睡眠醒来、饭点、早安问候与状态维护遵循的时区：选「同频陪伴」将统一跟随用户本地时区，避免跨时区作息自相矛盾；选「真实异地时区」则按角色所在城市时区运行，并严格区分用户早上与角色当地深夜。",
+        diary_time: "24 小时制，形如 23:50。按当前生效的日记时区排程。",
+        timezone: "使用 IANA 时区名，例如 Asia/Shanghai。开启同频陪伴后，日记按用户时区排程。",
+        timezone_mode: "同频陪伴按用户时区计算作息、日记与问候。独立角色城市按角色设置计算，适合有异地设定的角色。",
         sleep_enabled: "角色共享的作息开关。自动入睡还需要生活日程总开关开启，并有已授权的私聊执行窗口；这与角色状态页的睡眠状态模拟是两件事。",
         sleep_time: "这是入睡时间的中心点；实际时间会在浮动上限内缓慢提前或延后，连续几天变化不会突然跳动。按作息时区解释，24 小时制。",
-        sleep_timezone: "作息可以独立于日记时区，例如角色作息按另一个城市算。",
+        sleep_timezone: "作息默认沿用日记时区。需要为异地角色单独设置作息时，再填写指定的 IANA 时区。",
         sleep_variation_minutes: "这是节律自然变化的最大范围，不是每天重新抽取一次。偏移会沿用前几天的趋势并逐步变化；同一角色、同一天在重启和窗口切换后保持一致。设为 0 即固定，最多 ±120 分钟。",
         sleep_window_minutes: "到达作息时刻后进入观察窗口；窗口内结合睡眠压力和近期负荷决定何时入睡，窗口结束仍未困倦时按计划开始。设为 0 表示到点入睡，最多 360 分钟。",
         reading_enabled: "只登记阅读角是否可用；读了什么、读到哪由角色记录。",
@@ -1125,10 +1129,18 @@ window.CompanionConfigEditors = (() => {
         enable_rest_backlog_reply: "开启后会记录休息期间收到的消息，醒来时作为补看材料；不会逐条补发。",
         rest_backlog_max_messages: "补看材料的条数上限，超出只保留最近的几条。",
       },
-      choices: {timezone_mode: {follow_user: "同频陪伴 · 跟随我的时区（推荐）", role_city: "真实异地时区 · 按角色所在城市时区"},
+      choices: {timezone_mode: {follow_user: "同频陪伴 · 跟随我的时区", role_city: "独立角色城市 · 按角色当地时区"},
                 rest_sleep_action: {defer_15m: "约 15 分钟后重试", hold_until_wake: "醒后补看并自然回应"},
                 rest_reply_mode: {probability: "概率判定", llm: "模型判定"},
                 dream_afterglow_mode: {auto: "自动", "轻": "轻", "标准": "标准", "明显": "明显"}},
+      suggestions: {timezone: ["Asia/Shanghai", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Singapore",
+        "Europe/London", "America/New_York", "America/Los_Angeles", "UTC"]},
+      searchAliases: {
+        timezone_mode: ["时区模式", "同频陪伴", "跟随用户时区", "独立角色城市", "异地时区"],
+        timezone: ["日记时区", "生活例程时区", "日记记在哪一天"],
+        sleep_timezone: ["睡眠时区", "作息独立时区", "独立睡眠时区"],
+        rest_sleep_action: ["真睡眠", "睡着不回", "睡到醒再补看", "醒后补看", "睡着后延迟回复"],
+      },
       /* 旧版曾把 llm 写成 model / 模型 / llm_judge；后端写入仍接受这些别名，
          但下拉只保留规范值。先归一草稿，才能通过 valid() 并把规范值写回。 */
       normalizeDraft: normalizeLifeDraft,
@@ -1137,8 +1149,8 @@ window.CompanionConfigEditors = (() => {
          时区也是 TEXT，但必须声明成单行——内核默认把 TEXT 画成 textarea。 */
       inputs: {diary_time: "time", sleep_time: "time", timezone: "line", sleep_timezone: "line"},
       audit: lifeAudit,
-      order: ["enabled", "diary_enabled", "diary_time", "timezone",
-              "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+      order: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time",
+              "sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes", "sleep_timezone",
               "reading_enabled", "reading_share_in_group", "derive_enabled",
               "diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
@@ -1149,10 +1161,10 @@ window.CompanionConfigEditors = (() => {
       /* 例程（日记/睡眠/阅读）与写作偏好、休息判定是三条独立的链：
          总闸关着时例程不登记；写作偏好只影响文本；休息判定只管回复时机。 */
       sections: [
-        {id: "routine", title: "生活例程", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记，下面各项都不起作用。",
-         fields: ["enabled", "diary_enabled", "diary_time", "timezone", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
-        {id: "sleep", title: "睡眠作息", help: "角色共享作息与时区策略；自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
-         fields: ["timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"]},
+        {id: "routine", title: "生活例程与时区", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记。",
+         fields: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
+        {id: "sleep", title: "睡眠作息", help: "自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
+         fields: ["sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes", "sleep_timezone"]},
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
          fields: ["diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
                   "dream_intimate_theme_enabled", "dream_afterglow_mode"]},
@@ -1384,6 +1396,7 @@ window.CompanionConfigEditors = (() => {
         sleep_mute_group_allow_wake: "睡眠静默期间允许破冰",
       },
       helps: {
+        mention_force_reply_enabled: "群聊消息通过基本权限检查后，@ 角色或命中明确的唤醒词时直接进入回复。",
         enable_group_social_context: "关闭时下面五项氛围参考都不起作用，角色只按对话本身理解群聊。",
         enable_group_topic_threads: "按群和角色记录近 90 分钟活跃话题、消息数及 Bot 是否已接话；参与人数只从本轮授权可见窗口估算，不保存成员身份。",
         group_topic_thread_max: "3 到 40 条；超出时保留最近活跃的话题。话题在 90 分钟没有新消息后过期，示例只保留短句。",
@@ -1523,7 +1536,7 @@ window.CompanionConfigEditors = (() => {
         dedup_min_shared_tokens: "短话题最少共享词数",
         dedup_min_overlap_ratio: "长话题最低重叠比例",
         dedup_policies: "启用的去重路线",
-        cache_sharing_proactive: "主动消息复用前台纯净角色前缀（默认关闭）",
+        cache_sharing_proactive: "主动消息复用前台纯净角色前缀",
         cache_sharing_history_turns: "缓存共享附带的最近真实对话轮数",
         silence_min_confidence: "开口置信度门槛（0–1）",
         silence_feedback_penalty: "沉默反馈降权（0–1）",
@@ -1671,7 +1684,7 @@ window.CompanionConfigEditors = (() => {
         dedup_min_shared_tokens: "短话题的判定门槛；共享词数不够就判为新话题。",
         dedup_min_overlap_ratio: "比较长话题时参考词面重叠比例。设为 0 时按场景和语义判断。",
         dedup_policies: "逗号分隔的路线名，只能填 semantic、content_fingerprint、life_event、event_revision、event_anchor、conversation_anchor、daily_slot；写错或重复会被拒绝。",
-        cache_sharing_proactive: "默认关闭；开启后主动起草与人格复核复用去除工具说明、通道禁令与动态时间戳后的纯净角色前缀，并携带去重且严格交替的近期多轮对话，完整保留全部上下文素材。",
+        cache_sharing_proactive: "开启后，主动起草与人格复核会复用稳定角色前缀和去重后的近期对话，并保留本轮上下文素材。",
         cache_sharing_history_turns: "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。",
         silence_min_confidence: "模型给出的把握低于这个门槛时，这次机会记为沉默而不发送；0 表示不设门槛。",
         silence_feedback_penalty: "被忽略或打断后，同类机会的权重按这个幅度下调。",
@@ -1806,6 +1819,7 @@ window.CompanionConfigEditors = (() => {
                                    rules_only: "仅本地规则"},
       },
       searchAliases: {
+        quiet_timezone: ["免打扰独立时区", "节律盘时区", "用户时区"],
         proactive_expression_style: ["真人随口", "经典完整", "短句", "随口", "主动表达风格", "casual_im", "classic_full"],
         proactive_cadence_engine: ["节奏辅助", "语义辅助", "Laya JEV", "JEV", "防单调", "去AI味", "AI味", "仅本地规则", "轻量LLM", "auto_jev", "rules_only"],
       },
@@ -2246,6 +2260,7 @@ window.CompanionConfigEditors = (() => {
       /* 枚举选项必须转交内核：注册表里这些字段是 TEXT，
          取值合法性只有内核的 valid() 知道，漏传就会被当成任意文本放过。 */
       choices: current.choices || {},
+      suggestions: current.suggestions || {},
       /* 旧枚举值在进入表单前按分区归一；只改草稿、不改 base，
          因此归一后的值仍算未保存改动，会在下一次保存时写回规范值。 */
       normalizeDraft: current.normalizeDraft || null,

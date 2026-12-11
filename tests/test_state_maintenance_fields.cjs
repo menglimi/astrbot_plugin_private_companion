@@ -270,6 +270,12 @@ test("日程设置明确提供连续 HDSI 与日程编排两种模式",()=>{
   assert.match(form,/围绕已接受的角色计划自然回应/);
   assert.match(form,/每天规划安排，每周补充长期节点/);
   assert.match(form,/编排范围/);
+  assert.doesNotMatch(form,/data-state-field="planning_timezone"/);
+  assert.match(form,/时区在「时间与日期」设置/);
+  const datetime=m.form({kind:"datetime",values:settings},String);
+  assert.match(datetime,/data-state-field="planning_timezone"[^>]*list="state-timezone-suggestions"/);
+  assert.match(datetime,/<option value="Asia\/Tokyo">/);
+  assert.equal(m.searchEntries().find(item=>item.field==="planning_timezone").section,"datetime");
   assert.match(form,/生活偏好/);
   assert.match(form,/年度日历/);
   assert.match(form,/年度日历/);
