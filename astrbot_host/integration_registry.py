@@ -38,6 +38,8 @@ from .extension_bus import (
     ALLOWED_EXTENSION_DATA_CAPABILITIES,
     ALLOWED_PROACTIVE_URGENCIES,
     CEP_PROTOCOL_VERSION,
+    CEP_V1_PROTOCOL_VERSION,
+    CEP_V2_PROTOCOL_VERSION,
     EXTENSION_ARTIFACT_PROTOCOL_VERSION,
     EXTENSION_CAPABILITY_ACTIVITY_LEASE,
     EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
@@ -55,8 +57,10 @@ from .extension_bus import (
     EXTERNAL_STATE_PROTOCOL_VERSION,
     FORBIDDEN_EXTERNAL_PROACTIVE_URGENCIES,
     GAME_SESSION_PROTOCOL_VERSION,
+    SUPPORTED_CEP_VERSIONS,
     desensitize_for_group,
     extension_bus_for,
+    negotiate_cep_capabilities,
     shared_extension_bus,
 )
 from .memory_page_api import MemoryPageAPI
@@ -431,7 +435,8 @@ class IntegrationRegistry:
 class UnifiedCompanionExtensionAPI:
     """Public extension facade; conversation/operation authority stays in the host."""
     api_version = "companion.product.v1"
-    cep_version = CEP_PROTOCOL_VERSION
+    cep_version = CEP_V2_PROTOCOL_VERSION
+    legacy_cep_version = CEP_V1_PROTOCOL_VERSION
     memory_provider_api_version = PROVIDER_API_VERSION
     readonly_context_api_version = READONLY_CONTEXT_API_VERSION
     external_state_api_version = EXTERNAL_STATE_PROTOCOL_VERSION
@@ -439,7 +444,7 @@ class UnifiedCompanionExtensionAPI:
     game_session_api_version = GAME_SESSION_PROTOCOL_VERSION
     artifact_read_api_version = EXTENSION_ARTIFACT_PROTOCOL_VERSION
 
-    def __init__(self, controller, *, claim=False):
+    def __init__(self, controller, *, claim=False, host_grant_authority=None):
         self.controller = controller
         self._memory_page = MemoryPageAPI(controller)
         from .mobile_together import MobileTogetherBridge
@@ -466,6 +471,15 @@ class UnifiedCompanionExtensionAPI:
                 read_group_roster=self._read_group_roster_bridge,
                 read_group_person_clues=self._read_group_person_clues_bridge,
             )
+        authority = host_grant_authority
+        if authority is None:
+            authority = getattr(self.controller, "_cep_v2_grant_authority", None)
+            if authority is None:
+                authority = object()
+                try:
+                    setattr(self.controller, "_cep_v2_grant_authority", authority)
+                except Exception:
+                    pass
         bus_host = getattr(self.controller, "context", None)
         if bus_host is None:
             bus_host = self.controller
@@ -474,7 +488,42 @@ class UnifiedCompanionExtensionAPI:
             host_active=lambda: not getattr(self.controller, "_terminated", False),
             owner=self.controller,
             claim=claim,
+            grant_authority=authority,
         )
+        self._sync_host_configured_extension_grants(authority)
+
+    def _sync_host_configured_extension_grants(self, authority: Any) -> None:
+        """Apply optional host-configured CEP v2 account grants owned by the controller."""
+        from collections.abc import Mapping
+
+        raw_grants = getattr(self.controller, "cep_v2_extension_grants", None)
+        if not isinstance(raw_grants, Mapping) or not raw_grants:
+            return
+        if not self._extension_bus.extensions._is_host_authorized(authority):
+            return
+        for ext_id, spec in raw_grants.items():
+            if not isinstance(ext_id, str) or not ext_id.strip():
+                continue
+            try:
+                if isinstance(spec, Mapping):
+                    self._extension_bus.grant_extension_accounts(
+                        ext_id,
+                        spec.get("authorized_accounts", ()),
+                        authorized_roles=spec.get("authorized_roles"),
+                        authorized_windows=spec.get("authorized_windows"),
+                        capabilities=spec.get("capabilities"),
+                        replace=True,
+                        grant_authority=authority,
+                    )
+                elif isinstance(spec, (list, tuple, set, frozenset)):
+                    self._extension_bus.grant_extension_accounts(
+                        ext_id,
+                        spec,
+                        replace=True,
+                        grant_authority=authority,
+                    )
+            except Exception as exc:
+                logger.warning("[CEP v2] Ignored invalid host grant entry for '%s': %s", ext_id, exc)
 
     @property
     def extension_bus(self):
@@ -685,7 +734,9 @@ class UnifiedCompanionExtensionAPI:
     def mobile_extension_catalog(self) -> dict[str, Any]:
         if getattr(self.controller, "_terminated", False):
             return {
-                "cep_version": self._extension_bus.protocol_version,
+                "cep_version": self._extension_bus.legacy_protocol_version,
+                "cep_v2_version": self._extension_bus.protocol_version,
+                "supported_cep_versions": list(self._extension_bus.supported_protocol_versions),
                 "gateway_extensions": [],
                 "actions": {},
                 "media_resolvers": [],
@@ -710,7 +761,7 @@ class UnifiedCompanionExtensionAPI:
             return 0
         return int(broadcaster(user_id, f"ext.{ns}.{ev}", dict(data)))
 
-    # CEP v2: Extension identity & authorized-account registration
+    # CEP v2: Extension identity credentials & host-granted account scopes
     def register_extension(
         self,
         extension_id: str,
@@ -722,6 +773,8 @@ class UnifiedCompanionExtensionAPI:
         plugin_id: str = "",
         enabled: bool = True,
         is_active=None,
+        extension_token: str = "",
+        host_grant_authority=None,
     ) -> str:
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -734,13 +787,79 @@ class UnifiedCompanionExtensionAPI:
             plugin_id=plugin_id,
             enabled=enabled,
             is_active=is_active,
+            extension_token=extension_token,
+            grant_authority=host_grant_authority,
         )
 
-    def unregister_extension(self, token_or_id: str) -> bool:
-        return self._extension_bus.unregister_extension(token_or_id)
+    def unregister_extension(
+        self,
+        token_or_id: str,
+        *,
+        extension_token: str = "",
+        host_grant_authority=None,
+    ) -> bool:
+        return self._extension_bus.unregister_extension(
+            token_or_id,
+            extension_token=extension_token,
+            grant_authority=host_grant_authority,
+        )
 
-    def set_extension_enabled(self, extension_id: str, enabled: bool) -> bool:
-        return self._extension_bus.set_extension_enabled(extension_id, enabled)
+    def set_extension_enabled(
+        self,
+        extension_id: str,
+        enabled: bool,
+        *,
+        extension_token: str = "",
+        host_grant_authority=None,
+    ) -> bool:
+        return self._extension_bus.set_extension_enabled(
+            extension_id,
+            enabled,
+            extension_token=extension_token,
+            grant_authority=host_grant_authority,
+        )
+
+    def grant_extension_accounts(
+        self,
+        extension_id: str,
+        authorized_accounts,
+        *,
+        authorized_roles=None,
+        authorized_windows=None,
+        capabilities=None,
+        replace: bool = False,
+        host_grant_authority=None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.grant_extension_accounts(
+            extension_id,
+            authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            capabilities=capabilities,
+            replace=replace,
+            grant_authority=host_grant_authority,
+        )
+
+    def revoke_extension_accounts(
+        self,
+        extension_id: str,
+        *,
+        authorized_accounts=None,
+        authorized_roles=None,
+        authorized_windows=None,
+        host_grant_authority=None,
+    ) -> dict[str, Any]:
+        if getattr(self.controller, "_terminated", False):
+            raise ValueError("extension host is stopped")
+        return self._extension_bus.revoke_extension_accounts(
+            extension_id,
+            authorized_accounts=authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            grant_authority=host_grant_authority,
+        )
 
     def bind_extension_accounts(
         self,
@@ -749,7 +868,9 @@ class UnifiedCompanionExtensionAPI:
         *,
         authorized_roles=None,
         authorized_windows=None,
+        capabilities=None,
         replace: bool = False,
+        host_grant_authority=None,
     ) -> dict[str, Any]:
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
@@ -758,7 +879,9 @@ class UnifiedCompanionExtensionAPI:
             authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
+            capabilities=capabilities,
             replace=replace,
+            grant_authority=host_grant_authority,
         )
 
     def list_extensions(self) -> list[dict[str, Any]]:
@@ -915,6 +1038,7 @@ class UnifiedCompanionExtensionAPI:
         self,
         *,
         extension_id: Any,
+        extension_token: Any = "",
         capability: str,
         user_id: Any = "",
         account_id: Any = "",
@@ -935,9 +1059,15 @@ class UnifiedCompanionExtensionAPI:
         if normalized_scope == "group" and not allow_group:
             return None, "group_scope_forbidden"
 
-        entry, auth_err = self._extension_bus.extensions.validate_caller(extension_id, capability=capability)
+        entry, auth_err = self._extension_bus.extensions.validate_caller(
+            extension_id,
+            capability=capability,
+            extension_token=extension_token,
+        )
         if entry is None:
             return None, auth_err
+        grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+        granted_accounts = grant.authorized_accounts if grant is not None else frozenset()
 
         req_user, ok_u = self._clean_cep_v2_id(user_id)
         req_account, ok_a = self._clean_cep_v2_id(account_id)
@@ -947,7 +1077,7 @@ class UnifiedCompanionExtensionAPI:
         if not (ok_u and ok_a and ok_r and ok_w and ok_p):
             return None, "invalid_target_id"
 
-        probe_ids = tuple(dict.fromkeys(v for v in (req_user, req_account, *sorted(entry.authorized_accounts)) if v))
+        probe_ids = tuple(dict.fromkeys(v for v in (req_user, req_account, *sorted(granted_accounts)) if v))
         resolved_session, resolved_app, resolved_runtime, candidates = self._collect_all_private_targets(
             probe_users=probe_ids,
         )
@@ -955,7 +1085,7 @@ class UnifiedCompanionExtensionAPI:
         if normalized_scope == "group":
             if req_user or req_account:
                 return None, "group_scope_forbidden"
-            if not entry.authorized_accounts:
+            if not granted_accounts:
                 return None, "account_not_authorized"
             if not candidates:
                 return None, ("role_not_found" if req_role else "target_not_found")
@@ -985,6 +1115,7 @@ class UnifiedCompanionExtensionAPI:
                 return None, "account_not_authorized"
             return {
                 "entry": entry,
+                "grant": grant,
                 "session": resolved_session,
                 "application": resolved_app,
                 "runtime": resolved_runtime,
@@ -996,8 +1127,8 @@ class UnifiedCompanionExtensionAPI:
                 "scope_key": "",
             }, None
 
-        # Private scope: extension MUST have at least one bound authorized account.
-        if not entry.authorized_accounts:
+        # Private scope: extension MUST hold a host-granted account scope.
+        if not granted_accounts:
             return None, "account_not_authorized"
 
         target_ctx = None
@@ -1035,8 +1166,8 @@ class UnifiedCompanionExtensionAPI:
         elif candidates:
             effective_user = req_user
             if not effective_user and not req_account and not req_window and not req_role:
-                if len(entry.authorized_accounts) == 1:
-                    effective_user = next(iter(entry.authorized_accounts))
+                if len(granted_accounts) == 1:
+                    effective_user = next(iter(granted_accounts))
                 else:
                     return None, "target_not_found"
             filtered = list(candidates)
@@ -1098,7 +1229,7 @@ class UnifiedCompanionExtensionAPI:
             reality = self._active_reality_service(resolved_app) or getattr(self.controller, "reality_extension", None)
             known_users = self._reality_known_mobile_users(reality)
             cand_uid = req_user or req_account or (
-                next(iter(entry.authorized_accounts)) if len(entry.authorized_accounts) == 1 else ""
+                next(iter(granted_accounts)) if len(granted_accounts) == 1 else ""
             )
             if not cand_uid or cand_uid not in known_users:
                 return None, "target_not_found"
@@ -1113,6 +1244,7 @@ class UnifiedCompanionExtensionAPI:
                 return None, auth_reason
             return {
                 "entry": entry,
+                "grant": grant,
                 "session": resolved_session,
                 "application": resolved_app,
                 "runtime": resolved_runtime,
@@ -1142,6 +1274,7 @@ class UnifiedCompanionExtensionAPI:
 
         return {
             "entry": entry,
+            "grant": grant,
             "session": resolved_session,
             "application": resolved_app,
             "runtime": resolved_runtime,
@@ -1155,7 +1288,15 @@ class UnifiedCompanionExtensionAPI:
 
     @staticmethod
     def _raise_cep_v2_error(code: str) -> None:
-        if code in ("unregistered_extension", "capability_denied", "account_not_authorized", "group_scope_forbidden"):
+        if code in (
+            "unregistered_extension",
+            "extension_credential_required",
+            "extension_credential_mismatch",
+            "host_account_grant_required",
+            "capability_denied",
+            "account_not_authorized",
+            "group_scope_forbidden",
+        ):
             raise PermissionError(code)
         if code in ("target_not_found", "role_not_found", "contact_not_found"):
             raise LookupError(code)
@@ -1169,6 +1310,7 @@ class UnifiedCompanionExtensionAPI:
         payload,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1181,6 +1323,7 @@ class UnifiedCompanionExtensionAPI:
     ) -> dict[str, Any]:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
             user_id=user_id,
             account_id=account_id,
@@ -1215,6 +1358,7 @@ class UnifiedCompanionExtensionAPI:
         slot: str | None = None,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1226,15 +1370,20 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             raise ValueError("lifecycle_stopped")
         entry, auth_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
+            extension_token=extension_token,
         )
         if entry is None:
             self._raise_cep_v2_error(auth_err)
+        grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+        granted_accounts = grant.authorized_accounts if grant is not None else frozenset()
         resolved_user = ""
         resolved_role = ""
         if any(v not in (None, "") for v in (user_id, account_id, role_id, window_id)):
             resolved, err = self._resolve_cep_v2_target(
                 extension_id=extension_id,
+                extension_token=extension_token,
                 capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_WRITE,
                 user_id=user_id,
                 account_id=account_id,
@@ -1247,7 +1396,7 @@ class UnifiedCompanionExtensionAPI:
                 self._raise_cep_v2_error(err or "target_not_found")
             resolved_user = resolved["user_id"]
             resolved_role = resolved["role_id"]
-        elif not entry.authorized_accounts:
+        elif not granted_accounts:
             self._raise_cep_v2_error("account_not_authorized")
         return self._extension_bus.clear_external_state(
             namespace,
@@ -1257,7 +1406,7 @@ class UnifiedCompanionExtensionAPI:
             scope=scope,
             token=token,
             owner_extension_id=entry.extension_id,
-            authorized_accounts=entry.authorized_accounts,
+            authorized_accounts=granted_accounts,
             now=now,
         )
 
@@ -1265,6 +1414,7 @@ class UnifiedCompanionExtensionAPI:
         self,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1277,6 +1427,7 @@ class UnifiedCompanionExtensionAPI:
     ) -> list[dict[str, Any]]:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_EXTERNAL_STATE_READ,
             user_id=user_id,
             account_id=account_id,
@@ -1302,6 +1453,7 @@ class UnifiedCompanionExtensionAPI:
         lease_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1315,6 +1467,7 @@ class UnifiedCompanionExtensionAPI:
     ) -> dict[str, Any]:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
             user_id=user_id,
             account_id=account_id,
@@ -1349,6 +1502,7 @@ class UnifiedCompanionExtensionAPI:
         lease_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         ttl_seconds: float | None = None,
         metadata=None,
         user_id: str | None = None,
@@ -1360,7 +1514,9 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": "lifecycle_stopped", "reason": "lifecycle_stopped"}
         entry, auth_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+            extension_token=extension_token,
         )
         if entry is None:
             return {"ok": False, "active": False, "lease_id": str(lease_id or ""), "error": auth_err, "reason": auth_err}
@@ -1368,6 +1524,7 @@ class UnifiedCompanionExtensionAPI:
         if any(v not in (None, "") for v in (user_id, account_id, role_id, window_id)):
             explicit_resolved, err = self._resolve_cep_v2_target(
                 extension_id=extension_id,
+                extension_token=extension_token,
                 capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
                 user_id=user_id or "",
                 account_id=account_id,
@@ -1410,6 +1567,7 @@ class UnifiedCompanionExtensionAPI:
         lease_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         outcome: str = "completed",
         summary: str = "",
         user_id: str | None = None,
@@ -1421,7 +1579,9 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": "lifecycle_stopped", "reason": "lifecycle_stopped"}
         entry, auth_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+            extension_token=extension_token,
         )
         if entry is None:
             return {"ok": False, "ended": False, "lease_id": str(lease_id or ""), "error": auth_err, "reason": auth_err}
@@ -1429,6 +1589,7 @@ class UnifiedCompanionExtensionAPI:
         if any(v not in (None, "") for v in (user_id, account_id, role_id, window_id)):
             explicit_resolved, err = self._resolve_cep_v2_target(
                 extension_id=extension_id,
+                extension_token=extension_token,
                 capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
                 user_id=user_id or "",
                 account_id=account_id,
@@ -1470,6 +1631,7 @@ class UnifiedCompanionExtensionAPI:
         self,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1481,13 +1643,16 @@ class UnifiedCompanionExtensionAPI:
     ) -> list[dict[str, Any]]:
         if str(scope or "private").strip().lower() == "group":
             entry, auth_err = self._extension_bus.extensions.validate_caller(
-                extension_id, capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+                extension_id,
+                capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
+                extension_token=extension_token,
             )
             if entry is None:
                 self._raise_cep_v2_error(auth_err)
             return []
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ACTIVITY_LEASE,
             user_id=user_id,
             account_id=account_id,
@@ -1511,6 +1676,7 @@ class UnifiedCompanionExtensionAPI:
         event_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1526,6 +1692,7 @@ class UnifiedCompanionExtensionAPI:
     ) -> dict[str, Any]:
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
             user_id=user_id,
             account_id=account_id,
@@ -1561,6 +1728,7 @@ class UnifiedCompanionExtensionAPI:
         self,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1573,13 +1741,16 @@ class UnifiedCompanionExtensionAPI:
     ) -> list[dict[str, Any]]:
         if str(scope or "private").strip().lower() == "group":
             entry, auth_err = self._extension_bus.extensions.validate_caller(
-                extension_id, capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
+                extension_id,
+                capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
+                extension_token=extension_token,
             )
             if entry is None:
                 self._raise_cep_v2_error(auth_err)
             return []
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_AFTERGLOW_RECORD,
             user_id=user_id,
             account_id=account_id,
@@ -1631,6 +1802,7 @@ class UnifiedCompanionExtensionAPI:
         artifact_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1653,6 +1825,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ARTIFACTS_READ,
             user_id=user_id,
             account_id=account_id,
@@ -1752,6 +1925,7 @@ class UnifiedCompanionExtensionAPI:
         ability_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         plugin=None,
         label: str,
         purpose: str,
@@ -1768,11 +1942,14 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             raise ValueError("extension host is stopped")
         entry, auth_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+            extension_token=extension_token,
         )
         if entry is None:
             self._raise_cep_v2_error(auth_err)
-        if not entry.authorized_accounts:
+        grant = self._extension_bus.extensions.get_grant(entry.extension_id)
+        if grant is None or not grant.authorized_accounts:
             self._raise_cep_v2_error("account_not_authorized")
         owner_plugin = plugin if plugin is not None else (entry.plugin_id or entry.extension_id)
         return self._extension_bus.register_proactive_ability(
@@ -1790,6 +1967,7 @@ class UnifiedCompanionExtensionAPI:
             is_active=is_active,
             timeout_seconds=timeout_seconds,
             extension_id=entry.extension_id,
+            extension_token=entry.token,
         )
 
     def unregister_proactive_ability(self, token_or_id: str) -> bool:
@@ -1825,6 +2003,7 @@ class UnifiedCompanionExtensionAPI:
         signal_id: str,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -1866,9 +2045,11 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             return _deny("lifecycle_stopped")
 
-        # 1. Fail-closed caller extension identity & capability verification BEFORE inspecting targets/stores.
+        # 1. Fail-closed caller extension identity, credential & capability verification BEFORE inspecting targets/stores.
         caller_entry, caller_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
+            extension_token=extension_token,
         )
         if caller_entry is None:
             return _deny(caller_err)
@@ -1913,9 +2094,10 @@ class UnifiedCompanionExtensionAPI:
             ttl_val = 1800
         idem = _clean_text(idempotency_key, 128) if isinstance(idempotency_key, str) and idempotency_key.strip() else f"{src_plugin}:{sid}"
 
-        # 3. Strict target-existence & authorized-account binding verification.
+        # 3. Strict target-existence & host-granted account binding verification.
         resolved, target_err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
             user_id=user_id,
             account_id=account_id,
@@ -2086,6 +2268,7 @@ class UnifiedCompanionExtensionAPI:
         account_id: str = "",
         *,
         extension_id: str = "",
+        extension_token: str = "",
         role_id: str = "",
         window_id: str = "",
     ) -> dict[str, Any]:
@@ -2107,6 +2290,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
             user_id=user_id,
             account_id=account_id,
@@ -2850,6 +3034,7 @@ class UnifiedCompanionExtensionAPI:
         user_id: str = "",
         *,
         extension_id: str = "",
+        extension_token: str = "",
         account_id: str = "",
         role_id: str = "",
         window_id: str = "",
@@ -2866,6 +3051,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
             user_id=user_id,
             account_id=account_id,
@@ -2915,13 +3101,15 @@ class UnifiedCompanionExtensionAPI:
             "product_id": PRODUCT_ID,
             "implemented_domains": [item["id"] for item in CORE_COMPONENTS],
             "lifecycle_state": "stopped" if getattr(self.controller, "_terminated", False) else "ready",
-            "cep_protocol_version": self._extension_bus.protocol_version,
-            "supported_cep_versions": ["cep.v1", self._extension_bus.protocol_version],
+            "cep_protocol_version": self._extension_bus.legacy_protocol_version,
+            "cep_v2_version": self._extension_bus.protocol_version,
+            "supported_cep_versions": list(self._extension_bus.supported_protocol_versions),
             "extension_data_capabilities": sorted(ALLOWED_EXTENSION_DATA_CAPABILITIES),
             **protocols,
             "protocols": dict(protocols),
             "cep_primitives": [
                 "register_extension",
+                "negotiate_cep",
                 "context_providers",
                 "event_bus",
                 "gateway_extensions",
@@ -2945,11 +3133,29 @@ class UnifiedCompanionExtensionAPI:
             ],
         }
 
+    def negotiate_cep(
+        self,
+        *,
+        client_versions=(CEP_V2_PROTOCOL_VERSION, CEP_V1_PROTOCOL_VERSION),
+        required_primitives=(),
+        required_capabilities=(),
+        expected_api_version: str = "",
+    ) -> dict[str, Any]:
+        """Negotiate CEP version and capabilities against this host's capability matrix."""
+        return negotiate_cep_capabilities(
+            self.capabilities(),
+            client_versions=client_versions,
+            required_primitives=required_primitives,
+            required_capabilities=required_capabilities,
+            expected_api_version=expected_api_version,
+        )
+
     def record_external_album_image(
         self,
         payload,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -2970,6 +3176,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ALBUM_WRITE,
             user_id=user_id or payload.get("user_id") or "",
             account_id=account_id or payload.get("account_id") or "",
@@ -3038,6 +3245,7 @@ class UnifiedCompanionExtensionAPI:
         payload,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         mode: str = "proactive",
         user_id: str = "",
         account_id: str = "",
@@ -3054,7 +3262,9 @@ class UnifiedCompanionExtensionAPI:
         if getattr(self.controller, "_terminated", False):
             return _err("lifecycle_stopped")
         caller_entry, caller_err = self._extension_bus.extensions.validate_caller(
-            extension_id, capability=EXTENSION_CAPABILITY_MEDIA_MOMENT,
+            extension_id,
+            capability=EXTENSION_CAPABILITY_MEDIA_MOMENT,
+            extension_token=extension_token,
         )
         if caller_entry is None:
             return _err(caller_err)
@@ -3072,6 +3282,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, target_err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_MEDIA_MOMENT,
             user_id=user_id or payload.get("user_id") or "",
             account_id=account_id or payload.get("account_id") or "",
@@ -3095,7 +3306,10 @@ class UnifiedCompanionExtensionAPI:
             payload.get(k) for k in ("content", "image_bytes", "image_base64", "image_path")
         ):
             album_result = self.record_external_album_image(
-                payload, extension_id=extension_id, context=target_ctx,
+                payload,
+                extension_id=extension_id,
+                extension_token=extension_token,
+                context=target_ctx,
             )
 
         now = (
@@ -3133,6 +3347,7 @@ class UnifiedCompanionExtensionAPI:
         payload,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         mode: str = "proactive",
         user_id: str = "",
         account_id: str = "",
@@ -3148,6 +3363,7 @@ class UnifiedCompanionExtensionAPI:
         prepared, error_result = self._prepare_media_moment(
             payload,
             extension_id=extension_id,
+            extension_token=extension_token,
             mode=mode,
             user_id=user_id,
             account_id=account_id,
@@ -3209,6 +3425,7 @@ class UnifiedCompanionExtensionAPI:
         payload,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         mode: str = "active_chat",
         user_id: str = "",
         account_id: str = "",
@@ -3221,6 +3438,7 @@ class UnifiedCompanionExtensionAPI:
         prepared, error_result = self._prepare_media_moment(
             payload,
             extension_id=extension_id,
+            extension_token=extension_token,
             mode=mode,
             user_id=user_id,
             account_id=account_id,
@@ -3235,6 +3453,7 @@ class UnifiedCompanionExtensionAPI:
             return self.submit_extension_media_moment(
                 payload,
                 extension_id=extension_id,
+                extension_token=extension_token,
                 mode="proactive",
                 user_id=user_id,
                 account_id=account_id,
@@ -3275,6 +3494,7 @@ class UnifiedCompanionExtensionAPI:
         payload=None,
         *,
         extension_id: str = "",
+        extension_token: str = "",
         user_id: str = "",
         account_id: str = "",
         role_id: str = "",
@@ -3294,6 +3514,7 @@ class UnifiedCompanionExtensionAPI:
 
         resolved, err = self._resolve_cep_v2_target(
             extension_id=extension_id,
+            extension_token=extension_token,
             capability=EXTENSION_CAPABILITY_ROOM_SYNC,
             user_id=user_id,
             account_id=account_id,
@@ -4013,6 +4234,7 @@ class UnifiedCompanionExtensionAPI:
         contact_id: str,
         *,
         extension_id: str | None = None,
+        extension_token: str = "",
         account_id: str = "",
         role_id: str = "",
         window_id: str = "",
@@ -4022,13 +4244,15 @@ class UnifiedCompanionExtensionAPI:
         Scoped strictly to the verified private target's ``origin_key`` so a caller
         cannot probe another window's contact IDs or read raw message bodies.
         When ``extension_id`` is provided (CEP v2), enforces extension registration,
-        ``proactive.signal`` capability, strict target existence, and account binding.
+        per-call extension credentials, ``proactive.signal`` capability, strict target
+        existence, and host-granted account scope.
         """
         import asyncio
 
         if extension_id is not None:
             resolved_v2, err = self._resolve_cep_v2_target(
                 extension_id=extension_id,
+                extension_token=extension_token,
                 capability=EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
                 user_id=user_id,
                 account_id=account_id,
@@ -4038,7 +4262,17 @@ class UnifiedCompanionExtensionAPI:
             )
             if err is not None or resolved_v2 is None or resolved_v2.get("context") is None or resolved_v2.get("application") is None:
                 code = err or "target_not_found"
-                st = "denied" if code in ("unregistered_extension", "capability_denied", "account_not_authorized") else "not_found"
+                st = (
+                    "denied"
+                    if code in (
+                        "unregistered_extension",
+                        "extension_credential_required",
+                        "extension_credential_mismatch",
+                        "capability_denied",
+                        "account_not_authorized",
+                    )
+                    else "not_found"
+                )
                 return {**unavailable_proactive_contact_status(contact_id, status=st, reason=code), "error": code}
             application = resolved_v2["application"]
             context = resolved_v2["context"]

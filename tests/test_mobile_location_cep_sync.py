@@ -6,12 +6,14 @@ Synthetic ids and generic cities only.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 
 from tests.test_mobile_location_chain import _ensure_astrbot_stubs
 
@@ -20,6 +22,7 @@ if "astrbot" not in sys.modules:
 
 from astrbot_host.extension_bus import CompanionExtensionBus
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+from astrbot_host.native_extensions.reality import mobile_gateway
 from astrbot_host.native_extensions.reality.mobile_gateway import (
     MobileGatewayMixin,
     _MobileRequestState,
@@ -178,20 +181,32 @@ class MobileLocationCepSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(received[-1]["user_id"], "20001")
         self.assertEqual(((received[-1]["location"].get("place") or {}).get("amap") or {}).get("city"), "南京市")
 
-        # UnifiedCompanionExtensionAPI.get_device_context requires a registered extension bound to the authorized account!
+        # UnifiedCompanionExtensionAPI.get_device_context requires host-granted account scope AND per-call extension_token!
         native_ext = NS(active_service=lambda name: gw if name == "reality" else None)
         controller = NS(_terminated=False, native_extensions=native_ext, context=NS(), session=None)
-        api = UnifiedCompanionExtensionAPI(controller)
+        api = UnifiedCompanionExtensionAPI(controller, claim=True)
         unreg = api.get_device_context(user_id="20001")
         self.assertFalse(unreg.get("available"))
         self.assertEqual(unreg.get("error"), "unregistered_extension")
 
-        api.register_extension(
+        ext_tok = api.register_extension(
             "ext_location_sync",
             capabilities=("device_context.read",),
-            authorized_accounts=("20001",),
         )
-        pulled = api.get_device_context(user_id="20001", extension_id="ext_location_sync")
+        api.grant_extension_accounts(
+            "ext_location_sync",
+            ("20001",),
+            host_grant_authority=controller._cep_v2_grant_authority,
+        )
+        missing_tok = api.get_device_context(user_id="20001", extension_id="ext_location_sync")
+        self.assertFalse(missing_tok.get("available"))
+        self.assertEqual(missing_tok.get("error"), "extension_credential_required")
+
+        pulled = api.get_device_context(
+            user_id="20001",
+            extension_id="ext_location_sync",
+            extension_token=ext_tok,
+        )
         self.assertTrue(pulled.get("ok"))
         self.assertTrue(pulled.get("available"))
         self.assertEqual(pulled.get("user_id"), "20001")
@@ -205,6 +220,181 @@ class MobileLocationCepSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(body.get("ok"))
         await asyncio.sleep(0.05)
         self.assertGreater(len(received), before_cnt)
+
+    async def test_async_reemitted_location_carries_realtime_trip_across_amap_heartbeat_and_restart(self) -> None:
+        bus = CompanionExtensionBus()
+        received: list[dict] = []
+        bus.events.subscribe(
+            "device.context_updated",
+            lambda payload: received.append(dict(payload)),
+            subscriber_id="test_realtime_trip",
+        )
+
+        gw = _GatewayCepHarness(self.data_dir, bus)
+        pair, pair_status = await gw.call(
+            gw.mobile_pair,
+            token=gw._cfg["mobile.pairing_token"],
+            payload={"user_id": "20001", "device_name": "TripPhone"},
+        )
+        self.assertEqual(pair_status, 200)
+        session_token = pair["data"]["session_token"]
+
+        release_amap = asyncio.Event()
+        amap_result = {
+            "province": "浙江省",
+            "city": "杭州市",
+            "district": "西湖区",
+            "area_label": "浙江省·杭州市·西湖区",
+        }
+
+        async def delayed_reverse_geocode(lat, lon, **_kwargs):
+            await release_amap.wait()
+            return dict(amap_result)
+
+        with patch.object(mobile_gateway, "reverse_geocode", side_effect=delayed_reverse_geocode):
+            resp, status = await gw.call(
+                gw.mobile_location,
+                token=session_token,
+                payload={
+                    "latitude": 30.2741,
+                    "longitude": 120.1551,
+                    "travel": {
+                        "active": True,
+                        "current_phase": "en_route",
+                        "mode": "driving",
+                        "destination": "西湖景区",
+                        "eta_minutes": 18,
+                        "eta_source": "amap_nav",
+                        "progress_pct": 45,
+                    },
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(resp["ok"])
+            await asyncio.sleep(0.03)
+            # Initial synchronous emission carries realtime trip (before AMap finishes)
+            self.assertGreaterEqual(len(received), 1)
+            self.assertTrue(received[-1]["travel"]["active"])
+            self.assertEqual(received[-1]["travel"]["destination"], "西湖景区")
+            self.assertEqual(received[-1]["travel"]["eta_minutes"], 18)
+            self.assertEqual(received[-1]["travel"]["eta_source"], "amap")
+            initial_count = len(received)
+
+            # Release delayed async AMap reverse geocode; re-emitted event MUST preserve realtime trip!
+            release_amap.set()
+            notify_task = gw._mobile_location_notify_tasks.get("20001")
+            if notify_task is not None:
+                await notify_task
+            await asyncio.sleep(0.05)
+
+        self.assertGreater(len(received), initial_count)
+        async_ev = received[-1]
+        self.assertEqual((((async_ev["location"].get("place") or {}).get("amap") or {}).get("city")), "杭州市")
+        self.assertTrue(async_ev["travel"]["active"])
+        self.assertEqual(async_ev["travel"]["mode"], "driving")
+        self.assertEqual(async_ev["travel"]["destination"], "西湖景区")
+        self.assertEqual(async_ev["travel"]["eta_minutes"], 18)
+        self.assertEqual(async_ev["travel"]["eta_source"], "amap")
+        self.assertEqual(async_ev["travel"]["progress_pct"], 45.0)
+
+        # Heartbeat re-emission also preserves the same realtime trip
+        before_hb = len(received)
+        hb_body, hb_status = await gw.call(gw.mobile_location_heartbeat, token=session_token, payload={})
+        self.assertEqual(hb_status, 200)
+        self.assertTrue(hb_body["ok"])
+        await asyncio.sleep(0.05)
+        self.assertGreater(len(received), before_hb)
+        self.assertTrue(received[-1]["travel"]["active"])
+        self.assertEqual(received[-1]["travel"]["destination"], "西湖景区")
+        self.assertEqual(received[-1]["travel"]["eta_minutes"], 18)
+
+        # Restart replay & pull snapshot also preserve BOTH persisted AMap AND persisted realtime trip!
+        bus2 = CompanionExtensionBus()
+        replayed: list[dict] = []
+        bus2.events.subscribe(
+            "device.context_updated",
+            lambda payload: replayed.append(dict(payload)),
+            subscriber_id="test_replay_trip",
+        )
+        restarted = _GatewayCepHarness(self.data_dir, bus2)
+        self.assertEqual(restarted._mobile_load_persisted_state(), (1, 1))
+        self.assertEqual(restarted._mobile_replay_restored_locations(), 1)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(replayed), 1)
+        self.assertEqual((((replayed[0]["location"].get("place") or {}).get("amap") or {}).get("city")), "杭州市")
+        self.assertTrue(replayed[0]["travel"]["active"])
+        self.assertEqual(replayed[0]["travel"]["destination"], "西湖景区")
+        self.assertEqual(replayed[0]["travel"]["eta_minutes"], 18)
+
+        pulled_snap = restarted.mobile_device_context_snapshot("20001")
+        self.assertTrue(pulled_snap["available"])
+        self.assertTrue(pulled_snap["travel"]["active"])
+        self.assertEqual(pulled_snap["travel"]["destination"], "西湖景区")
+
+        # Flat-field location report ALSO preserves realtime trip on async AMap re-emission,
+        # and a subsequent trip-less report clears stale trip data cleanly!
+        gw._mobile_amap_cache.clear()
+        release_flat = asyncio.Event()
+
+        async def flat_amap(lat, lon, **_kwargs):
+            await release_flat.wait()
+            return {"province": "上海市", "city": "上海市", "district": "闵行区", "area_label": "上海市·闵行区"}
+
+        with patch.object(mobile_gateway, "reverse_geocode", side_effect=flat_amap):
+            _, flat_status = await gw.call(
+                gw.mobile_location,
+                token=session_token,
+                payload={
+                    "latitude": 31.194,
+                    "longitude": 121.320,
+                    "travel_phase": "en_route",
+                    "travel_mode": "rail",
+                    "destination": "虹桥站",
+                    "eta_minutes": 22,
+                    "eta_source": "amap_nav",
+                },
+            )
+            self.assertEqual(flat_status, 200)
+            before_flat_async = len(received)
+            release_flat.set()
+            notify_task = gw._mobile_location_notify_tasks.get("20001")
+            if notify_task is not None:
+                await notify_task
+            await asyncio.sleep(0.05)
+
+        self.assertGreater(len(received), before_flat_async)
+        self.assertEqual((((received[-1]["location"].get("place") or {}).get("amap") or {}).get("district")), "闵行区")
+        self.assertTrue(received[-1]["travel"]["active"])
+        self.assertEqual(received[-1]["travel"]["mode"], "rail")
+        self.assertEqual(received[-1]["travel"]["destination"], "虹桥站")
+        self.assertEqual(received[-1]["travel"]["eta_minutes"], 22)
+
+        # Next location report WITHOUT trip fields MUST NOT inherit stale trip data from previous report
+        gw._mobile_amap_cache.clear()
+        release_idle = asyncio.Event()
+
+        async def idle_amap(lat, lon, **_kwargs):
+            await release_idle.wait()
+            return {"province": "江苏省", "city": "苏州市", "district": "姑苏区", "area_label": "江苏省·苏州市·姑苏区"}
+
+        with patch.object(mobile_gateway, "reverse_geocode", side_effect=idle_amap):
+            _, idle_status = await gw.call(
+                gw.mobile_location,
+                token=session_token,
+                payload={"latitude": 31.300, "longitude": 120.620},
+            )
+            self.assertEqual(idle_status, 200)
+            before_idle_async = len(received)
+            release_idle.set()
+            notify_task = gw._mobile_location_notify_tasks.get("20001")
+            if notify_task is not None:
+                await notify_task
+            await asyncio.sleep(0.05)
+
+        self.assertGreater(len(received), before_idle_async)
+        self.assertEqual((((received[-1]["location"].get("place") or {}).get("amap") or {}).get("city")), "苏州市")
+        self.assertFalse(received[-1]["travel"]["active"])
+        self.assertEqual(received[-1]["travel"]["destination"], "")
 
 
 if __name__ == "__main__":

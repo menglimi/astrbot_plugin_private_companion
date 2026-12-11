@@ -28,6 +28,8 @@ from astrbot_host.extension_bus import (
     AFTERGLOW_MAX_SUMMARY_CHARS,
     ALLOWED_EXTENSION_DATA_CAPABILITIES,
     CEP_PROTOCOL_VERSION,
+    CEP_V1_PROTOCOL_VERSION,
+    CEP_V2_PROTOCOL_VERSION,
     EXTERNAL_PROACTIVE_PROTOCOL_VERSION,
     EXTERNAL_STATE_MAX_SUMMARY_CHARS,
     EXTERNAL_STATE_PROTOCOL_VERSION,
@@ -35,6 +37,7 @@ from astrbot_host.extension_bus import (
     GAME_SESSION_PROTOCOL_VERSION,
     STANDARD_EVENT_TOPICS,
     desensitize_for_group,
+    negotiate_cep_capabilities,
 )
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.multi_session import MultiHostSession
@@ -188,9 +191,31 @@ class _TestMobileGateway(MobileGatewayMixin):
         return {"available": False}
 
 
+def _register_and_grant(
+    api: UnifiedCompanionExtensionAPI,
+    extension_id: str,
+    *,
+    capabilities,
+    accounts,
+    roles=None,
+    windows=None,
+) -> str:
+    token = api.register_extension(extension_id, capabilities=capabilities)
+    api.grant_extension_accounts(
+        extension_id,
+        accounts,
+        authorized_roles=roles,
+        authorized_windows=windows,
+        host_grant_authority=api.controller._cep_v2_grant_authority,
+    )
+    return token
+
+
 class CepV2CapabilitiesAndEmptyShortCircuitTests(unittest.IsolatedAsyncioTestCase):
     def test_capabilities_matrix_and_standard_event_topics(self):
         self.assertEqual(CEP_PROTOCOL_VERSION, "cep.v2")
+        self.assertEqual(CEP_V1_PROTOCOL_VERSION, "cep.v1")
+        self.assertEqual(CEP_V2_PROTOCOL_VERSION, "cep.v2")
         required_topics = {
             "world.presence_changed",
             "external.state.updated",
@@ -207,6 +232,9 @@ class CepV2CapabilitiesAndEmptyShortCircuitTests(unittest.IsolatedAsyncioTestCas
         caps = api.capabilities()
         self.assertEqual(caps["api_version"], "companion.product.v1")
         self.assertEqual(caps["lifecycle_state"], "ready")
+        self.assertEqual(caps["cep_protocol_version"], "cep.v1")
+        self.assertEqual(caps["cep_v2_version"], "cep.v2")
+        self.assertEqual(caps["supported_cep_versions"], ["cep.v1", "cep.v2"])
         self.assertIn("product_id", caps)
         self.assertIn("implemented_domains", caps)
         expected_matrix = {
@@ -221,19 +249,25 @@ class CepV2CapabilitiesAndEmptyShortCircuitTests(unittest.IsolatedAsyncioTestCas
         for key, version in expected_matrix.items():
             self.assertEqual(caps[key], version)
             self.assertEqual(caps["protocols"][key], version)
+        self.assertTrue(api.negotiate_cep(client_versions=("cep.v2", "cep.v1"))["ok"])
+        self.assertEqual(
+            negotiate_cep_capabilities({"cep_protocol_version": "cep.v1", "cep_primitives": ["event_bus"]}, client_versions=("cep.v2", "cep.v1"))["negotiated_version"],
+            "cep.v1",
+        )
 
     async def test_o1_empty_bus_adds_zero_scene_parts_and_preserves_system_hash(self):
         priv = _make_private_context("u-1")
         app = NS(state_maintenance=NS(bindings={priv.key: (priv, "R")}))
         _ctrl, host_ctx, api = _make_stub_api(session=NS(application=app))
-        api.register_extension(
+        tok_idle = _register_and_grant(
+            api,
             "ext_idle_probe",
             capabilities=ALLOWED_EXTENSION_DATA_CAPABILITIES,
-            authorized_accounts=("u-1",),
+            accounts=("u-1",),
         )
-        self.assertEqual(api.list_external_states(extension_id="ext_idle_probe", user_id="u-1"), [])
-        self.assertEqual(api.active_activity_leases(extension_id="ext_idle_probe", user_id="u-1"), [])
-        self.assertEqual(api.recent_external_afterglows(extension_id="ext_idle_probe", user_id="u-1"), [])
+        self.assertEqual(api.list_external_states(extension_id="ext_idle_probe", extension_token=tok_idle, user_id="u-1"), [])
+        self.assertEqual(api.active_activity_leases(extension_id="ext_idle_probe", extension_token=tok_idle, user_id="u-1"), [])
+        self.assertEqual(api.recent_external_afterglows(extension_id="ext_idle_probe", extension_token=tok_idle, user_id="u-1"), [])
         self.assertEqual(api.list_proactive_abilities(), [])
         self.assertFalse(api.extension_bus.has_external_scene_data())
         self.assertFalse(api.extension_bus.is_external_busy(user_id="u-1"))
@@ -258,10 +292,11 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         priv_b = _make_private_context("u-b", role_id="role-a")
         app = NS(state_maintenance=NS(bindings={priv_a.key: (priv_a, "A"), priv_b.key: (priv_b, "B")}))
         _ctrl, host_ctx, api = _make_stub_api(session=NS(application=app))
-        api.register_extension(
+        tok_world = _register_and_grant(
+            api,
             "ext_world",
             capabilities=("external_state.write", "external_state.read"),
-            authorized_accounts=("u-a", "u-b"),
+            accounts=("u-a", "u-b"),
         )
 
         events_seen = []
@@ -280,6 +315,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
                 "exclude_actions": ["image.edit", "cosplay"],
             },
             extension_id="ext_world",
+            extension_token=tok_world,
             user_id="u-a",
             role_id="role-a",
             scope="private",
@@ -294,21 +330,21 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(events_seen and events_seen[-1]["action"] == "put")
 
         # Private read for u-a succeeds with bounded summary <=160 chars
-        states_a = api.list_external_states(extension_id="ext_world", user_id="u-a", role_id="role-a", scope="private", now=t0 + 10)
+        states_a = api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-a", role_id="role-a", scope="private", now=t0 + 10)
         self.assertEqual(len(states_a), 1)
         self.assertLessEqual(len(states_a[0]["summary"]), EXTERNAL_STATE_MAX_SUMMARY_CHARS)
         self.assertEqual(states_a[0]["facts"]["city"], "Vienna")
 
         # Strict cross-user isolation: u-b NEVER sees u-a's private state; unknown user rejected
-        self.assertEqual(api.list_external_states(extension_id="ext_world", user_id="u-b", role_id="role-a", scope="private", now=t0 + 10), [])
-        spoof_res = api.put_external_state("world.scene", "hack", {"summary": "spoof"}, extension_id="ext_world", user_id="u-intruder", now=t0)
+        self.assertEqual(api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-b", role_id="role-a", scope="private", now=t0 + 10), [])
+        spoof_res = api.put_external_state("world.scene", "hack", {"summary": "spoof"}, extension_id="ext_world", extension_token=tok_world, user_id="u-intruder", now=t0)
         self.assertFalse(spoof_res["ok"])
         self.assertEqual(spoof_res["error"], "target_not_found")
         with self.assertRaises(LookupError):
-            api.list_external_states(extension_id="ext_world", user_id="u-intruder", now=t0)
+            api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-intruder", now=t0)
 
         # Group scope NEVER leaks private user-bound state
-        self.assertEqual(api.list_external_states(extension_id="ext_world", role_id="role-a", scope="group", now=t0 + 10), [])
+        self.assertEqual(api.list_external_states(extension_id="ext_world", extension_token=tok_world, role_id="role-a", scope="group", now=t0 + 10), [])
 
         # Group-scoped state enforces desensitize_for_group on summary & facts
         grp_put = api.put_external_state(
@@ -319,13 +355,14 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
                 "facts": {"city": "Vienna", "latitude": 48.2082, "battery": 70, "ssid": "HomeNet"},
             },
             extension_id="ext_world",
+            extension_token=tok_world,
             role_id="role-a",
             scope="group",
             ttl_seconds=300,
             now=t0,
         )
         self.assertTrue(grp_put["ok"])
-        group_states = api.list_external_states(extension_id="ext_world", role_id="role-a", scope="group", now=t0 + 10)
+        group_states = api.list_external_states(extension_id="ext_world", extension_token=tok_world, role_id="role-a", scope="group", now=t0 + 10)
         self.assertEqual(len(group_states), 1)
         self.assertNotIn("31.2304", group_states[0]["summary"])
         self.assertNotIn("70%", group_states[0]["summary"])
@@ -333,9 +370,9 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(group_states[0]["facts"], {"city": "Vienna"})
 
         # exclude_actions filtering blocks image.edit & cosplay while allowing daily_selfie / image.generate
-        self.assertEqual(api.list_external_states(extension_id="ext_world", user_id="u-a", role_id="role-a", action="image.edit", now=t0 + 10), [])
-        self.assertEqual(api.list_external_states(extension_id="ext_world", user_id="u-a", role_id="role-a", action="cosplay", now=t0 + 10), [])
-        self.assertEqual(len(api.list_external_states(extension_id="ext_world", user_id="u-a", role_id="role-a", action="image.generate", now=t0 + 10)), 1)
+        self.assertEqual(api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-a", role_id="role-a", action="image.edit", now=t0 + 10), [])
+        self.assertEqual(api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-a", role_id="role-a", action="cosplay", now=t0 + 10), [])
+        self.assertEqual(len(api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-a", role_id="role-a", action="image.generate", now=t0 + 10)), 1)
 
         brief_gen = await api.extension_bus.collect_visual_brief_v2(
             user_id="u-a", role_id="role-a", scope="private", action="image.generate", now=t0 + 10,
@@ -367,6 +404,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
             "live_place",
             {"summary": "午后咖啡馆靠窗位", "room_category": "cafe"},
             extension_id="ext_world",
+            extension_token=tok_world,
             user_id="u-a",
             role_id="role-a",
             scope="private",
@@ -380,18 +418,19 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("午后咖啡馆靠窗位", scene_parts[0])
 
         # Clear by token cleans up immediately; TTL expiry cleans up automatically
-        self.assertEqual(api.clear_external_state(extension_id="ext_world", token=live_receipt["token"]), 1)
-        self.assertEqual(api.list_external_states(extension_id="ext_world", user_id="u-a", role_id="role-a", now=t0 + 301), [])
+        self.assertEqual(api.clear_external_state(extension_id="ext_world", extension_token=tok_world, token=live_receipt["token"]), 1)
+        self.assertEqual(api.list_external_states(extension_id="ext_world", extension_token=tok_world, user_id="u-a", role_id="role-a", now=t0 + 301), [])
 
     async def test_activity_lease_clamping_heartbeat_expiry_busy_gate_and_unload(self):
         priv_1 = _make_private_context("u-1", role_id="role-1")
         priv_2 = _make_private_context("u-2", role_id="role-1")
         app = NS(state_maintenance=NS(bindings={priv_1.key: (priv_1, "R1"), priv_2.key: (priv_2, "R2")}))
         _ctrl, _ctx, api = _make_stub_api(session=NS(application=app))
-        api.register_extension(
+        tok_coop = _register_and_grant(
+            api,
             "coop_widget",
             capabilities=("activity_lease.manage",),
-            authorized_accounts=("u-1", "u-2"),
+            accounts=("u-1", "u-2"),
         )
         events = []
         api.subscribe_event("external.activity.changed", lambda p: events.append(p), subscriber_id="act-sub")
@@ -401,6 +440,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         low = api.begin_activity_lease(
             "lease-1",
             extension_id="coop_widget",
+            extension_token=tok_coop,
             user_id="u-1",
             role_id="role-1",
             source_plugin="coop_widget",
@@ -413,6 +453,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         high = api.begin_activity_lease(
             "lease-2",
             extension_id="coop_widget",
+            extension_token=tok_coop,
             user_id="u-2",
             role_id="role-1",
             source_plugin="coop_widget",
@@ -425,25 +466,25 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(api.extension_bus.is_external_busy(user_id="u-1", role_id="role-1", now=t0 + 30))
 
         # Heartbeat extends TTL; missed heartbeat auto-expires lease-1
-        hb = api.heartbeat_activity_lease("lease-1", extension_id="coop_widget", ttl_seconds=120, metadata={"round": 3}, now=t0 + 50)
+        hb = api.heartbeat_activity_lease("lease-1", extension_id="coop_widget", extension_token=tok_coop, ttl_seconds=120, metadata={"round": 3}, now=t0 + 50)
         self.assertTrue(hb["ok"])
         self.assertEqual(hb["heartbeat_count"], 1)
         self.assertTrue(api.extension_bus.is_external_busy(user_id="u-1", role_id="role-1", now=t0 + 100))
         self.assertFalse(api.extension_bus.is_external_busy(user_id="u-1", role_id="role-1", now=t0 + 200))
-        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", user_id="u-1", now=t0 + 200), [])
+        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", extension_token=tok_coop, user_id="u-1", now=t0 + 200), [])
 
         # Heartbeat after expiry returns ok=False
-        late = api.heartbeat_activity_lease("lease-1", extension_id="coop_widget", now=t0 + 205)
+        late = api.heartbeat_activity_lease("lease-1", extension_id="coop_widget", extension_token=tok_coop, now=t0 + 205)
         self.assertFalse(late["ok"])
 
         # Group scope never leaks private activity leases
-        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", scope="group", now=t0 + 10), [])
+        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", extension_token=tok_coop, scope="group", now=t0 + 10), [])
 
         # End lease cleanly
-        ended = api.end_activity_lease("lease-2", extension_id="coop_widget", outcome="completed", summary="看完了第一集", now=t0 + 210)
+        ended = api.end_activity_lease("lease-2", extension_id="coop_widget", extension_token=tok_coop, outcome="completed", summary="看完了第一集", now=t0 + 210)
         self.assertTrue(ended["ok"])
         self.assertTrue(ended["ended"])
-        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", user_id="u-2", now=t0 + 211), [])
+        self.assertEqual(api.active_activity_leases(extension_id="coop_widget", extension_token=tok_coop, user_id="u-2", now=t0 + 211), [])
         await asyncio.sleep(0.02)
         actions = [item["action"] for item in events]
         self.assertIn("started", actions)
@@ -452,7 +493,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ended", actions)
 
         # Unload cleanup
-        api.begin_activity_lease("lease-3", extension_id="coop_widget", user_id="u-1", source_plugin="coop_widget", kind="shared_game", label="对局", now=t0 + 300)
+        api.begin_activity_lease("lease-3", extension_id="coop_widget", extension_token=tok_coop, user_id="u-1", source_plugin="coop_widget", kind="shared_game", label="对局", now=t0 + 300)
         api.close_extensions()
         self.assertFalse(api.extension_bus.is_external_busy(user_id="u-1", now=t0 + 305))
 
@@ -461,10 +502,11 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         priv_2 = _make_private_context("u-2", role_id="role-1")
         app = NS(state_maintenance=NS(bindings={priv_1.key: (priv_1, "R1"), priv_2.key: (priv_2, "R2")}))
         _ctrl, _ctx, api = _make_stub_api(session=NS(application=app))
-        api.register_extension(
+        tok_coop = _register_and_grant(
+            api,
             "coop_widget",
             capabilities=("afterglow.record",),
-            authorized_accounts=("u-1", "u-2"),
+            accounts=("u-1", "u-2"),
         )
         game_events = []
         afterglow_events = []
@@ -475,6 +517,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         first = api.record_external_afterglow(
             "match-42",
             extension_id="coop_widget",
+            extension_token=tok_coop,
             user_id="u-1",
             role_id="role-1",
             source_plugin="coop_widget",
@@ -495,6 +538,7 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         dup = api.record_external_afterglow(
             "match-42",
             extension_id="coop_widget",
+            extension_token=tok_coop,
             user_id="u-1",
             role_id="role-1",
             source_plugin="coop_widget",
@@ -509,13 +553,13 @@ class CepV2ExternalStateProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(afterglow_events), 1)
 
         # Decay weight decreases over time and expires after TTL
-        early = api.recent_external_afterglows(extension_id="coop_widget", user_id="u-1", now=t0 + 1000)
-        later = api.recent_external_afterglows(extension_id="coop_widget", user_id="u-1", now=t0 + 43200)
+        early = api.recent_external_afterglows(extension_id="coop_widget", extension_token=tok_coop, user_id="u-1", now=t0 + 1000)
+        later = api.recent_external_afterglows(extension_id="coop_widget", extension_token=tok_coop, user_id="u-1", now=t0 + 43200)
         self.assertGreater(early[0]["decay_weight"], later[0]["decay_weight"])
-        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", user_id="u-1", now=t0 + 86401), [])
+        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", extension_token=tok_coop, user_id="u-1", now=t0 + 86401), [])
         # Strict user & group isolation
-        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", user_id="u-2", now=t0 + 1000), [])
-        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", scope="group", now=t0 + 1000), [])
+        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", extension_token=tok_coop, user_id="u-2", now=t0 + 1000), [])
+        self.assertEqual(api.recent_external_afterglows(extension_id="coop_widget", extension_token=tok_coop, scope="group", now=t0 + 1000), [])
 
 
 class CepV2ArtifactAndGameSessionTests(unittest.IsolatedAsyncioTestCase):
@@ -552,13 +596,14 @@ class CepV2ArtifactAndGameSessionTests(unittest.IsolatedAsyncioTestCase):
         api.mobile_target_context = lambda uid: (
             (NS(), app, priv_a) if uid == "u-a" else ((NS(), app, priv_b) if uid == "u-b" else None)
         )
-        api.register_extension(
+        tok_art = _register_and_grant(
+            api,
             "ext_art_reader",
             capabilities=("artifacts.read",),
-            authorized_accounts=("u-a", "u-b"),
+            accounts=("u-a", "u-b"),
         )
 
-        ok = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", user_id="u-a", scope="private")
+        ok = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", extension_token=tok_art, user_id="u-a", scope="private")
         self.assertTrue(ok["ok"])
         self.assertEqual(ok["schema"], EXTENSION_ARTIFACT_PROTOCOL_VERSION)
         self.assertEqual(ok["content"], fake_png)
@@ -566,17 +611,17 @@ class CepV2ArtifactAndGameSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("path", ok)
 
         # Cross-user blocked
-        cross = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", user_id="u-b", scope="private")
+        cross = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", extension_token=tok_art, user_id="u-b", scope="private")
         self.assertFalse(cross["ok"])
         self.assertEqual(cross["error"], "artifact_not_found")
 
         # Group scope forbidden
-        grp = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", user_id="u-a", scope="group")
+        grp = api.read_extension_artifact("imgart_123456", extension_id="ext_art_reader", extension_token=tok_art, user_id="u-a", scope="group")
         self.assertFalse(grp["ok"])
         self.assertEqual(grp["error"], "group_scope_forbidden")
 
         # Path traversal rejected
-        bad = api.read_extension_artifact("../native_image.sqlite3", extension_id="ext_art_reader", user_id="u-a")
+        bad = api.read_extension_artifact("../native_image.sqlite3", extension_id="ext_art_reader", extension_token=tok_art, user_id="u-a")
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["error"], "invalid_artifact_id")
 
@@ -600,14 +645,15 @@ class CepV2ArtifactAndGameSessionTests(unittest.IsolatedAsyncioTestCase):
             personas=(NS(bot_id="bot-1", role_id="role-star", persona_id="StarlightPersona"),),
         )
         _ctrl, _ctx, api = _make_stub_api(session=NS(application=app), settings=settings)
-        api.register_extension(
+        tok_ident = _register_and_grant(
+            api,
             "ext_game_ident",
             capabilities=("role_identity.read",),
-            authorized_accounts=("u-1",),
+            accounts=("u-1",),
         )
 
         ident = await api.get_role_public_identity(
-            user_id="u-1", platform_id="qq-main", account_id="acc-9", extension_id="ext_game_ident",
+            user_id="u-1", platform_id="qq-main", account_id="acc-9", extension_id="ext_game_ident", extension_token=tok_ident,
         )
         self.assertTrue(ident["available"])
         self.assertEqual(ident["role_id"], "role-star")
@@ -618,7 +664,7 @@ class CepV2ArtifactAndGameSessionTests(unittest.IsolatedAsyncioTestCase):
 
         # Wrong platform returns unavailable with structured target_not_found
         miss = await api.get_role_public_identity(
-            user_id="u-1", platform_id="other-platform", extension_id="ext_game_ident",
+            user_id="u-1", platform_id="other-platform", extension_id="ext_game_ident", extension_token=tok_ident,
         )
         self.assertFalse(miss["available"])
         self.assertEqual(miss["error"], "target_not_found")
@@ -693,81 +739,83 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         api.mobile_target_context = lambda uid: (
             (NS(), app, self.priv_a) if uid == "u-a" else ((NS(), app, self.priv_b) if uid == "u-b" else None)
         )
-        api.register_extension(
+        tok_ext1 = _register_and_grant(
+            api,
             "ext1",
             capabilities=("proactive.signal", "activity_lease.manage"),
-            authorized_accounts=("u-a",),
+            accounts=("u-a",),
         )
-        return api, enqueued, woke, buffered_car
+        return api, tok_ext1, enqueued, woke, buffered_car
 
     async def test_submit_proactive_signal_enforces_all_host_gates_and_tracks_contact_status(self):
         # 1. Invalid urgency & forbidden user_explicit claim rejected
-        api, enqueued, woke, _car = self._build_api_with_gates()
+        api, tok, enqueued, woke, _car = self._build_api_with_gates()
         bad_urg = await api.submit_proactive_signal(
-            "s-bad", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", urgency="urgent_hack",
+            "s-bad", extension_id="ext1", extension_token=tok, user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", urgency="urgent_hack",
         )
         self.assertFalse(bad_urg["accepted"])
         self.assertEqual(bad_urg["reason"], "invalid_urgency")
 
         explicit_urg = await api.submit_proactive_signal(
-            "s-exp-urg", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", urgency="user_explicit",
+            "s-exp-urg", extension_id="ext1", extension_token=tok, user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", urgency="user_explicit",
         )
         self.assertFalse(explicit_urg["accepted"])
         self.assertEqual(explicit_urg["reason"], "forbidden_privilege_claim")
 
         explicit_flag = await api.submit_proactive_signal(
-            "s-exp-flag", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", user_explicit=True,
+            "s-exp-flag", extension_id="ext1", extension_token=tok, user_id="u-a", source_plugin="ext1", purpose="chat", summary="hi", user_explicit=True,
         )
         self.assertFalse(explicit_flag["accepted"])
         self.assertEqual(explicit_flag["reason"], "forbidden_privilege_claim")
 
         # 2. Sleep gate blocks ambient & timely
-        api_sleep, enq_s, _, _ = self._build_api_with_gates(sleeping=True)
+        api_sleep, tok_s, enq_s, _, _ = self._build_api_with_gates(sleeping=True)
         res_sleep = await api_sleep.submit_proactive_signal(
-            "s-sleep", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="到达车站", urgency="timely",
+            "s-sleep", extension_id="ext1", extension_token=tok_s, user_id="u-a", source_plugin="ext1", purpose="chat", summary="到达车站", urgency="timely",
         )
         self.assertFalse(res_sleep["accepted"])
         self.assertEqual(res_sleep["reason"], "role_sleeping")
         self.assertEqual(enq_s, [])
 
         # 3. Quiet hours (DND) blocks ambient & timely
-        api_dnd, _, _, _ = self._build_api_with_gates(quiet=True)
+        api_dnd, tok_d, _, _, _ = self._build_api_with_gates(quiet=True)
         res_dnd = await api_dnd.submit_proactive_signal(
-            "s-dnd", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="打卡成功", urgency="timely",
+            "s-dnd", extension_id="ext1", extension_token=tok_d, user_id="u-a", source_plugin="ext1", purpose="chat", summary="打卡成功", urgency="timely",
         )
         self.assertFalse(res_dnd["accepted"])
         self.assertEqual(res_dnd["reason"], "quiet_hours")
 
         # 4. Daily budget exhausted blocks ambient & timely
-        api_bud, _, _, _ = self._build_api_with_gates(daily_used=5, daily_limit=5)
+        api_bud, tok_b, _, _, _ = self._build_api_with_gates(daily_used=5, daily_limit=5)
         res_bud = await api_bud.submit_proactive_signal(
-            "s-bud", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="分享见闻", urgency="timely",
+            "s-bud", extension_id="ext1", extension_token=tok_b, user_id="u-a", source_plugin="ext1", purpose="chat", summary="分享见闻", urgency="timely",
         )
         self.assertFalse(res_bud["accepted"])
         self.assertEqual(res_bud["reason"], "daily_budget_exhausted")
 
         # 5. Driving quiet shield blocks & buffers notice
-        api_car, _, _, car_buf = self._build_api_with_gates(driving_quiet=True)
+        api_car, tok_c, _, _, car_buf = self._build_api_with_gates(driving_quiet=True)
         res_car = await api_car.submit_proactive_signal(
-            "s-car", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="路况播报", urgency="timely",
+            "s-car", extension_id="ext1", extension_token=tok_c, user_id="u-a", source_plugin="ext1", purpose="chat", summary="路况播报", urgency="timely",
         )
         self.assertFalse(res_car["accepted"])
         self.assertEqual(res_car["reason"], "driving_quiet_shield")
         self.assertEqual(len(car_buf), 1)
 
         # 6. Active activity lease blocks proactive signal
-        api.begin_activity_lease("lease-play", extension_id="ext1", user_id="u-a", role_id="role-a", source_plugin="ext1", kind="shared_game", label="对局中")
+        api.begin_activity_lease("lease-play", extension_id="ext1", extension_token=tok, user_id="u-a", role_id="role-a", source_plugin="ext1", kind="shared_game", label="对局中")
         res_busy = await api.submit_proactive_signal(
-            "s-busy", extension_id="ext1", user_id="u-a", source_plugin="ext1", purpose="chat", summary="打扰消息", urgency="ambient",
+            "s-busy", extension_id="ext1", extension_token=tok, user_id="u-a", source_plugin="ext1", purpose="chat", summary="打扰消息", urgency="ambient",
         )
         self.assertFalse(res_busy["accepted"])
         self.assertEqual(res_busy["reason"], "external_activity_busy")
-        api.end_activity_lease("lease-play", extension_id="ext1")
+        api.end_activity_lease("lease-play", extension_id="ext1", extension_token=tok)
 
         # 7. Clean acceptance + idempotency + get_proactive_contact_status compatibility + cross-user isolation
         ok = await api.submit_proactive_signal(
             "s-ok",
             extension_id="ext1",
+            extension_token=tok,
             user_id="u-a",
             source_plugin="ext1",
             purpose="share",
@@ -787,6 +835,7 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         dup = await api.submit_proactive_signal(
             "s-ok-2",
             extension_id="ext1",
+            extension_token=tok,
             user_id="u-a",
             source_plugin="ext1",
             purpose="share",
@@ -799,35 +848,37 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dup["contact_id"], ok["contact_id"])
 
         # Owner sees status=pending via get_proactive_contact_status; cross-user gets not_found / account_not_authorized
-        status_a = await api.get_proactive_contact_status("u-a", ok["contact_id"], extension_id="ext1")
+        status_a = await api.get_proactive_contact_status("u-a", ok["contact_id"], extension_id="ext1", extension_token=tok)
         self.assertEqual(status_a["schema"], PROACTIVE_CONTACT_STATUS_SCHEMA)
         self.assertEqual(status_a["status"], "pending")
         self.assertFalse(status_a["delivered"])
 
         status_b = await api.get_proactive_contact_status("u-b", ok["contact_id"])
         self.assertEqual(status_b["status"], "not_found")
-        status_b_v2 = await api.get_proactive_contact_status("u-b", ok["contact_id"], extension_id="ext1")
+        status_b_v2 = await api.get_proactive_contact_status("u-b", ok["contact_id"], extension_id="ext1", extension_token=tok)
         self.assertEqual(status_b_v2["reason"], "account_not_authorized")
 
         # Nonexistent user rejected with target_not_found; unauthorized real user rejected with account_not_authorized
         spoof = await api.submit_proactive_signal(
-            "s-spoof", extension_id="ext1", user_id="u-unknown", source_plugin="ext1", purpose="chat", summary="hi",
+            "s-spoof", extension_id="ext1", extension_token=tok, user_id="u-unknown", source_plugin="ext1", purpose="chat", summary="hi",
         )
         self.assertFalse(spoof["accepted"])
         self.assertEqual(spoof["reason"], "target_not_found")
         cross_acct = await api.submit_proactive_signal(
-            "s-cross", extension_id="ext1", user_id="u-b", source_plugin="ext1", purpose="chat", summary="hi",
+            "s-cross", extension_id="ext1", extension_token=tok, user_id="u-b", source_plugin="ext1", purpose="chat", summary="hi",
         )
         self.assertFalse(cross_acct["accepted"])
         self.assertEqual(cross_acct["reason"], "account_not_authorized")
 
     async def test_proactive_ability_lifecycle_cooldown_timeout_and_exception_isolation(self):
         _ctrl, _ctx, api = _make_stub_api()
+        ext_tokens = {}
         for ext_id in ("slow_plugin", "broken_plugin", "coop_plugin"):
-            api.register_extension(
+            ext_tokens[ext_id] = _register_and_grant(
+                api,
                 ext_id,
                 capabilities=("proactive.ability",),
-                authorized_accounts=("u-a",),
+                accounts=("u-a",),
             )
 
         async def slow_avail(_ro):
@@ -840,6 +891,7 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         api.register_proactive_ability(
             "slow_ab",
             extension_id="slow_plugin",
+            extension_token=ext_tokens["slow_plugin"],
             plugin="slow_plugin",
             label="慢探针",
             purpose="chat",
@@ -853,6 +905,7 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         api.register_proactive_ability(
             "broken_ab",
             extension_id="broken_plugin",
+            extension_token=ext_tokens["broken_plugin"],
             plugin="broken_plugin",
             label="异常探针",
             purpose="chat",
@@ -865,6 +918,7 @@ class CepV2ExternalProactiveProtocolTests(unittest.IsolatedAsyncioTestCase):
         good_tok = api.register_proactive_ability(
             "good_invite",
             extension_id="coop_plugin",
+            extension_token=ext_tokens["coop_plugin"],
             plugin="coop_plugin",
             label="邀约再战",
             purpose="invitation",
@@ -946,15 +1000,16 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
             runtime=None,
         )
         api = UnifiedCompanionExtensionAPI(controller, claim=True)
-        api.register_extension(
+        tok_media = _register_and_grant(
+            api,
             "ext_media",
             capabilities=("media_moment.submit",),
-            authorized_accounts=("u-1",),
+            accounts=("u-1",),
         )
 
         # 1. Active chat with 0 subscribers MUST NOT fake ok=True!
         no_sub = api.submit_extension_media_moment(
-            {"event_id": "m-1", "caption": "海边日落"}, extension_id="ext_media", mode="active_chat", context=priv,
+            {"event_id": "m-1", "caption": "海边日落"}, extension_id="ext_media", extension_token=tok_media, mode="active_chat", context=priv,
         )
         self.assertFalse(no_sub["ok"])
         self.assertFalse(no_sub["delivered"])
@@ -963,12 +1018,12 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
 
         # 2. Proactive mode returns truthful ok == queued (True first time, False on duplicate!)
         p1 = api.submit_extension_media_moment(
-            {"event_id": "pm-1", "caption": "路过花店"}, extension_id="ext_media", mode="proactive", context=priv,
+            {"event_id": "pm-1", "caption": "路过花店"}, extension_id="ext_media", extension_token=tok_media, mode="proactive", context=priv,
         )
         self.assertTrue(p1["ok"])
         self.assertTrue(p1["queued"])
         p2 = api.submit_extension_media_moment(
-            {"event_id": "pm-1", "caption": "路过花店"}, extension_id="ext_media", mode="proactive", context=priv,
+            {"event_id": "pm-1", "caption": "路过花店"}, extension_id="ext_media", extension_token=tok_media, mode="proactive", context=priv,
         )
         self.assertFalse(p2["ok"])
         self.assertFalse(p2["queued"])
@@ -982,7 +1037,7 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
         stub_session._bind_extension_media_moment_subscriber(host_ctx)
 
         dispatched = await api.dispatch_extension_media_moment(
-            {"event_id": "m-2", "caption": "刚画好的风景插画"}, extension_id="ext_media", mode="active_chat", context=priv,
+            {"event_id": "m-2", "caption": "刚画好的风景插画"}, extension_id="ext_media", extension_token=tok_media, mode="active_chat", context=priv,
         )
         self.assertTrue(dispatched["ok"])
         self.assertTrue(dispatched["delivered"])
@@ -997,16 +1052,17 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
         priv = _make_private_context("u-1", role_id="role-home")
         app = NS(runtime=rt, tasks=NS(now=lambda: NOW), state_maintenance=NS(bindings={priv.key: (priv, "R")}))
         _ctrl, _ctx, api = _make_stub_api(session=NS(application=app))
-        api.register_extension(
+        tok_room = _register_and_grant(
+            api,
             "spatial_ext",
             capabilities=("room_state.sync",),
-            authorized_accounts=("u-1",),
+            accounts=("u-1",),
         )
 
         synced_events = []
         api.subscribe_event("room.state_synced", lambda p: synced_events.append(p), subscriber_id="room-sub")
 
-        initial = api.sync_room_state("get", extension_id="spatial_ext", context=priv)
+        initial = api.sync_room_state("get", extension_id="spatial_ext", extension_token=tok_room, context=priv)
         self.assertTrue(initial["ok"])
         self.assertEqual(initial["state"]["revision"], 0)
 
@@ -1014,6 +1070,7 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
             "apply",
             {"expected_revision": 0, "house_style": "nordic_warm", "source_plugin": "spatial_ext"},
             extension_id="spatial_ext",
+            extension_token=tok_room,
             context=priv,
         )
         self.assertTrue(applied["ok"])
@@ -1024,7 +1081,7 @@ class ProductionSubscribersAndRoomSyncTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(synced_events[0]["role_id"], "role-home")
         self.assertEqual(synced_events[0]["house_style"], "nordic_warm")
 
-        conflict = api.sync_room_state("apply", {"expected_revision": 0, "house_style": "stale"}, extension_id="spatial_ext", context=priv)
+        conflict = api.sync_room_state("apply", {"expected_revision": 0, "house_style": "stale"}, extension_id="spatial_ext", extension_token=tok_room, context=priv)
         self.assertFalse(conflict["ok"])
         self.assertEqual(conflict["error"], "revision_conflict")
 

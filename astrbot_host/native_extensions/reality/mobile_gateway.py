@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit, urlunsplit
 from uuid import uuid4
-from ...extension_bus import CEP_PROTOCOL_VERSION, extension_bus_for
+from ...extension_bus import (
+    CEP_PROTOCOL_VERSION,
+    CEP_V1_PROTOCOL_VERSION,
+    SUPPORTED_CEP_VERSIONS,
+    extension_bus_for,
+)
 from .amap_geocode import amap_cache_key, reverse_geocode
 from .mobile_gateway_auth_v2 import (
     MOBILE_API_VERSION_V2,
@@ -582,13 +587,98 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 for old_key, _value in oldest:
                     self._mobile_amap_cache.pop(old_key, None)
 
+    @staticmethod
+    def _sanitize_mobile_travel_scalar(value: Any, *, max_str: int = 160) -> Any:
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return value if math.isfinite(float(value)) else None
+        if isinstance(value, str):
+            cleaned = _clean(value, max_str)
+            return cleaned if cleaned else None
+        return None
+
+    @classmethod
+    def _sanitize_mobile_travel_mapping(cls, raw: Any, *, max_keys: int = 24) -> dict[str, Any]:
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for k, v in raw.items():
+            if len(out) >= max_keys:
+                break
+            if not isinstance(k, str):
+                continue
+            key = _clean(k, 48)
+            lowered = key.lower()
+            if not key or any(bad in lowered for bad in ('token', 'secret', 'password', 'cookie', 'authorization')):
+                continue
+            clean_val = cls._sanitize_mobile_travel_scalar(v)
+            if clean_val is not None:
+                out[key] = clean_val
+        return out
+
+    @classmethod
+    def _extract_mobile_report_travel_payload(cls, payload: Any) -> dict[str, Any]:
+        """Extract bounded, secret-free real-time trip fields from one location report."""
+        if not isinstance(payload, dict):
+            return {}
+        out: dict[str, Any] = {}
+        nested_travel = cls._sanitize_mobile_travel_mapping(payload.get('travel'), max_keys=24)
+        if nested_travel:
+            out['travel'] = nested_travel
+        nested_plan = cls._sanitize_mobile_travel_mapping(payload.get('trip_plan'), max_keys=24)
+        if nested_plan:
+            out['trip_plan'] = nested_plan
+        raw_anchor = payload.get('wifi_anchor')
+        if isinstance(raw_anchor, dict):
+            clean_anchor = cls._sanitize_mobile_travel_mapping(raw_anchor, max_keys=8)
+            if clean_anchor:
+                out['wifi_anchor'] = clean_anchor
+        elif isinstance(raw_anchor, bool):
+            out['wifi_anchor'] = raw_anchor
+        elif isinstance(raw_anchor, str) and _clean(raw_anchor, 120):
+            out['wifi_anchor'] = _clean(raw_anchor, 120)
+        for flat_key, limit in (
+            ('travel_phase', 32),
+            ('travel_mode', 32),
+            ('motion_state', 32),
+            ('geofence_event', 32),
+            ('destination', 80),
+            ('dest_city', 80),
+            ('eta_source', 40),
+        ):
+            val = _clean(payload.get(flat_key), limit)
+            if val:
+                out[flat_key] = val.lower() if flat_key in ('travel_phase', 'travel_mode', 'motion_state', 'geofence_event', 'eta_source') else val
+        raw_eta_at = payload.get('eta_at')
+        if isinstance(raw_eta_at, str) and _clean(raw_eta_at, 64):
+            out['eta_at'] = _clean(raw_eta_at, 64)
+        elif not isinstance(raw_eta_at, bool) and isinstance(raw_eta_at, (int, float)) and math.isfinite(float(raw_eta_at)):
+            out['eta_at'] = float(raw_eta_at)
+        for num_key in ('eta_minutes', 'progress_pct', 'progress_percent', 'distance_km'):
+            raw_num = payload.get(num_key)
+            if not isinstance(raw_num, bool) and isinstance(raw_num, (int, float)) and math.isfinite(float(raw_num)):
+                out[num_key] = raw_num
+        return out
+
+    @classmethod
+    def _copy_mobile_report_travel(cls, item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, dict):
+            return None
+        raw = item.get('_report_travel_payload')
+        if not isinstance(raw, dict) or not raw:
+            return None
+        copied = cls._extract_mobile_report_travel_payload(raw)
+        return copied or None
+
     def _apply_mobile_amap_result(self, key: str, result: dict[str, Any], *, user_id: str | None = None,
                                   item: dict[str, Any] | None = None, expected_seq: int | None = None) -> bool:
         """Write an AMap result only when the target snapshot and grid are still current."""
         if not key or not isinstance(result, dict):
             return False
         precision_for_key = 'street' if key.endswith(':all') else 'district'
-        notified_users: list[str] = []
+        notified_users: list[tuple[str, dict[str, Any] | None]] = []
+        matched_existing = False
         with self._mobile_state_lock:
             if user_id is not None:
                 current = self._mobile_locations.get(user_id)
@@ -600,35 +690,25 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                     return False
                 if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) != key:
                     return False
-                current['amap'] = dict(result)
-                notified_users.append(user_id)
+                if isinstance(current.get('amap'), dict) and current.get('amap') == result:
+                    matched_existing = True
+                else:
+                    current['amap'] = dict(result)
+                    notified_users.append((user_id, self._copy_mobile_report_travel(current)))
             else:
                 for uid, current in self._mobile_locations.items():
                     if not isinstance(current, dict) or current.get('amap'):
                         continue
                     if self._mobile_amap_grid_key(current.get('latitude'), current.get('longitude'), precision=precision_for_key) == key:
                         current['amap'] = dict(result)
-                        notified_users.append(uid)
-        if notified_users:
-            self._schedule_mobile_state_persist()
-            for uid in notified_users:
-                snap = self._mobile_location_snapshot(uid)
-                bc = getattr(self, '_mobile_broadcast_event', None)
-                if callable(bc):
-                    bc(uid, 'location_enriched', snap)
-                self._mobile_emit_device_context_nowait(uid, location=snap)
-        return bool(notified_users)
-
-    def _schedule_mobile_state_persist(self) -> None:
-        """Persist mobile gateway state without blocking the event loop."""
-        try:
-            loop = asyncio.get_running_loop()
-            if not loop.is_closed():
-                loop.create_task(self._mobile_save_persisted_state_async())
-                return
-        except RuntimeError:
-            pass
-        self._mobile_save_persisted_state()
+                        notified_users.append((uid, self._copy_mobile_report_travel(current)))
+        for uid, report_travel in notified_users:
+            snap = self._mobile_location_snapshot(uid)
+            bc = getattr(self, '_mobile_broadcast_event', None)
+            if callable(bc):
+                bc(uid, 'location_enriched', snap)
+            self._mobile_emit_device_context_nowait(uid, location=snap, payload=report_travel)
+        return bool(notified_users) or matched_existing
 
     def _mobile_emit_device_context_nowait(
         self,
@@ -669,15 +749,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     def _mobile_replay_restored_locations(self) -> int:
         """Push restored persisted locations to already-connected CEP subscribers after boot."""
         with self._mobile_state_lock:
-            uids = [
-                uid for uid, loc in self._mobile_locations.items()
+            entries = [
+                (uid, self._copy_mobile_report_travel(loc))
+                for uid, loc in self._mobile_locations.items()
                 if isinstance(uid, str) and uid and isinstance(loc, dict)
             ]
         emitted = 0
-        for uid in uids:
+        for uid, report_travel in entries:
             snap = self._mobile_location_snapshot(uid)
             if snap.get('available'):
-                self._mobile_emit_device_context_nowait(uid, location=snap)
+                self._mobile_emit_device_context_nowait(uid, location=snap, payload=report_travel)
                 emitted += 1
         return emitted
 
@@ -811,7 +892,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         cached = self._mobile_amap_cached(key)
         if cached is not None:
             if user_id is not None:
-                return self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=expected_seq)
+                had_amap = isinstance(item.get('amap'), dict) and bool(item.get('amap'))
+                applied = self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=expected_seq)
+                if applied and not had_amap:
+                    await self._mobile_save_persisted_state_async()
+                return applied
             item['amap'] = cached
             return True
         task = self._ensure_mobile_amap_task(
@@ -835,7 +920,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if not isinstance(result, dict):
             return False
         if user_id is not None:
-            return self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=expected_seq)
+            had_amap = isinstance(item.get('amap'), dict) and bool(item.get('amap'))
+            applied = self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=expected_seq)
+            if applied and not had_amap:
+                await self._mobile_save_persisted_state_async()
+            return applied
         item['amap'] = dict(result)
         return True
 
@@ -1163,6 +1252,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             }
             if isinstance(loc.get('amap'), dict):
                 entry['amap'] = dict(loc['amap'])
+            for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode'):
+                val = _clean(loc.get(flat_key), 32).lower()
+                if val:
+                    entry[flat_key] = val
+            report_travel = self._copy_mobile_report_travel(loc)
+            if report_travel:
+                entry['report_travel_payload'] = report_travel
             locations_out[uid] = entry
 
         return {
@@ -1486,6 +1582,13 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 }
                 if isinstance(entry.get('amap'), dict):
                     loc_item['amap'] = dict(entry['amap'])
+                for flat_key in ('motion_state', 'geofence_event', 'travel_phase', 'travel_mode'):
+                    val = _clean(entry.get(flat_key), 32).lower()
+                    if val:
+                        loc_item[flat_key] = val
+                restored_travel = self._extract_mobile_report_travel_payload(entry.get('report_travel_payload'))
+                if restored_travel:
+                    loc_item['_report_travel_payload'] = restored_travel
                 if origin_session.get('pending_host_validation'):
                     self._mobile_pending_locations[user_id] = loc_item
                 else:
@@ -1903,7 +2006,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 if key:
                     cached = self._mobile_amap_cached(key)
                     if cached is not None:
-                        self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=seq)
+                        had_amap = isinstance(item.get('amap'), dict) and bool(item.get('amap'))
+                        if self._apply_mobile_amap_result(key, cached, user_id=user_id, item=item, expected_seq=seq) and not had_amap:
+                            await self._mobile_save_persisted_state_async()
                     else:
                         amap_task = self._ensure_mobile_amap_task(
                             key, item.get('latitude'), item.get('longitude'),
@@ -1928,11 +2033,15 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                             if amap_waiter in done and not amap_waiter.cancelled() and amap_waiter.exception() is None:
                                 result = amap_waiter.result()
                                 if isinstance(result, dict):
-                                    self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=seq)
+                                    had_amap = isinstance(item.get('amap'), dict) and bool(item.get('amap'))
+                                    if self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=seq) and not had_amap:
+                                        await self._mobile_save_persisted_state_async()
                         elif amap_task is not None and amap_task.done() and not amap_task.cancelled() and amap_task.exception() is None:
                             result = amap_task.result()
                             if isinstance(result, dict):
-                                self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=seq)
+                                had_amap = isinstance(item.get('amap'), dict) and bool(item.get('amap'))
+                                if self._apply_mobile_amap_result(key, result, user_id=user_id, item=item, expected_seq=seq) and not had_amap:
+                                    await self._mobile_save_persisted_state_async()
             with self._mobile_state_lock:
                 current = self._mobile_locations.get(user_id)
                 current_seq = int(current.get('_seq') or 0) if isinstance(current, dict) else -1
@@ -3488,7 +3597,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         bus = self._mobile_extension_bus()
         if bus is None or not callable(getattr(bus, 'mobile_extension_catalog', None)):
             return ({'ok': True, 'data': {
-                'cep_version': CEP_PROTOCOL_VERSION,
+                'cep_version': CEP_V1_PROTOCOL_VERSION,
+                'cep_v2_version': CEP_PROTOCOL_VERSION,
+                'supported_cep_versions': list(SUPPORTED_CEP_VERSIONS),
                 'gateway_extensions': [],
                 'actions': {},
                 'media_resolvers': [],
@@ -3756,6 +3867,9 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 item['baro_hpa'] = round(baro, 2)
         if 'airplane_mode' in payload and isinstance(payload.get('airplane_mode'), bool):
             item['airplane_mode'] = payload['airplane_mode']
+        report_travel_payload = self._extract_mobile_report_travel_payload(payload)
+        if report_travel_payload:
+            item['_report_travel_payload'] = report_travel_payload
         with self._mobile_state_lock:
             auth = self._mobile_authorize()
             if not auth:
@@ -4231,10 +4345,11 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             if isinstance(rv1, dict):
                 expires_at = _number(origin.get('expires_at'), now + self._mobile_location_ttl())
                 rv1['retain_until'] = min(now + self._mobile_location_ttl(), expires_at)
+            report_travel = self._copy_mobile_report_travel(item)
         await self._mobile_save_persisted_state_async()
         snapshot = self._mobile_location_snapshot(user_id)
         if self._mobile_locations.get(user_id) is item and snapshot.get('available'):
-            self._mobile_emit_location_context(user_id, snapshot, now=now)
+            self._mobile_emit_location_context(user_id, snapshot, now=now, payload=report_travel)
         return ({'ok': True, 'data': snapshot}, 200)
 
     def _mobile_collect_travel_inputs(
@@ -4244,18 +4359,43 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, Any]:
         """Combine nested travel, flat Android fields, stored trip plan, and stored Wi-Fi anchor."""
         uid = _clean(user_id, 120)
-        body = payload if isinstance(payload, dict) else {}
+        explicit_payload = isinstance(payload, dict)
+        body = payload if explicit_payload else {}
+        loc_received_at = 0.0
         with self._mobile_state_lock:
             stored_travel = dict(self._mobile_travel.get(uid) or {}) if hasattr(self, '_mobile_travel') else {}
             stored_plan = dict(self._mobile_trip_plans.get(uid) or {}) if hasattr(self, '_mobile_trip_plans') and isinstance(self._mobile_trip_plans.get(uid), dict) else None
             stored_dev = self._mobile_device_status.get(uid) if isinstance(self._mobile_device_status.get(uid), dict) else {}
             stored_anchor = stored_dev.get('wifi_anchor') if isinstance(stored_dev, dict) else None
+            if not explicit_payload:
+                loc_item = self._mobile_locations.get(uid)
+                if isinstance(loc_item, dict):
+                    rec_at = _number(loc_item.get('received_at') or loc_item.get('captured_at'))
+                    if rec_at and (time.time() - rec_at) <= self._mobile_location_ttl():
+                        loc_received_at = rec_at
+                        fallback_travel = self._copy_mobile_report_travel(loc_item)
+                        if fallback_travel:
+                            body = fallback_travel
+
+        stored_travel_ts = _number(stored_travel.get('updated_at')) if stored_travel else 0.0
+        prefer_stored_over_fallback = (
+            not explicit_payload
+            and bool(stored_travel)
+            and stored_travel_ts > 0.0
+            and loc_received_at > 0.0
+            and stored_travel_ts > loc_received_at
+        )
 
         device_travel: dict[str, Any] = {}
-        if stored_travel:
+        if prefer_stored_over_fallback:
+            if isinstance(body.get('travel'), dict):
+                device_travel.update(body['travel'])
             device_travel.update(stored_travel)
-        if isinstance(body.get('travel'), dict):
-            device_travel.update(body['travel'])
+        else:
+            if stored_travel:
+                device_travel.update(stored_travel)
+            if isinstance(body.get('travel'), dict):
+                device_travel.update(body['travel'])
         flat_map = (
             ('travel_phase', 'current_phase'),
             ('travel_mode', 'mode'),

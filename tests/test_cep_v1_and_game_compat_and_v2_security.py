@@ -37,6 +37,8 @@ from astrbot_host.extension_bus import (
     ALLOWED_EXTENSION_DATA_CAPABILITIES,
     ALLOWED_PROACTIVE_URGENCIES,
     CEP_PROTOCOL_VERSION,
+    CEP_V1_PROTOCOL_VERSION,
+    CEP_V2_PROTOCOL_VERSION,
     CompanionExtensionBus,
     EXTENSION_ARTIFACT_PROTOCOL_VERSION,
     EXTENSION_CAPABILITY_ACTIVITY_LEASE,
@@ -52,6 +54,7 @@ from astrbot_host.extension_bus import (
     EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,
     EXTENSION_CAPABILITY_ROOM_SYNC,
     WORLD_GLOBE_TELEMETRY_SCHEMA,
+    negotiate_cep_capabilities,
 )
 from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from astrbot_host.mobile_game import (
@@ -202,13 +205,93 @@ class CepV1BackwardCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         _ctrl, _ctx, api = _make_api(session=NS(application=app))
         api.mobile_target_context = lambda uid: (NS(), app, priv) if uid == "u-v1" else None
 
-        # 1. capabilities() retains CEP v1 advertisement & primitives alongside v2
+        # 1. capabilities() retains legacy CEP v1 fields verbatim alongside v2
         caps = api.capabilities()
         self.assertEqual(caps["api_version"], "companion.product.v1")
-        self.assertEqual(caps["cep_protocol_version"], CEP_PROTOCOL_VERSION)
+        self.assertEqual(caps["cep_protocol_version"], CEP_V1_PROTOCOL_VERSION)
+        self.assertEqual(caps["cep"], CEP_V2_PROTOCOL_VERSION)
+        self.assertEqual(caps["cep_v2_version"], CEP_V2_PROTOCOL_VERSION)
         self.assertIn("cep.v1", caps["supported_cep_versions"])
+        self.assertIn("cep.v2", caps["supported_cep_versions"])
         for v1_prim in ("context_providers", "event_bus", "gateway_extensions", "ui_cards", "mobile_game_providers"):
             self.assertIn(v1_prim, caps["cep_primitives"])
+
+        # 1b. Client negotiation validates against BOTH legacy CEP v1 capability fields and dual-stack v2 hosts
+        legacy_v1_host_caps = {
+            "api_version": "companion.product.v1",
+            "lifecycle_state": "ready",
+            "cep_protocol_version": "cep.v1",
+            "cep_primitives": [
+                "context_providers",
+                "event_bus",
+                "gateway_extensions",
+                "ui_cards",
+                "mobile_game_providers",
+            ],
+        }
+        # Dual-stack client downgrades cleanly to cep.v1 on legacy v1-only host (never fabricates cep.v2)
+        neg_downgrade = negotiate_cep_capabilities(
+            legacy_v1_host_caps,
+            client_versions=("cep.v2", "cep.v1"),
+            required_primitives=("context_providers", "mobile_game_providers"),
+            expected_api_version="companion.product.v1",
+        )
+        self.assertTrue(neg_downgrade["ok"])
+        self.assertEqual(neg_downgrade["negotiated_version"], "cep.v1")
+        self.assertEqual(neg_downgrade["legacy_version"], "cep.v1")
+        self.assertEqual(neg_downgrade["host_versions"], ["cep.v1"])
+        self.assertTrue(neg_downgrade["using_legacy_fields"])
+
+        # Strict v2-only client fails closed against legacy v1-only host
+        neg_v2_only = negotiate_cep_capabilities(legacy_v1_host_caps, client_versions=("cep.v2",))
+        self.assertFalse(neg_v2_only["ok"])
+        self.assertEqual(neg_v2_only["error"], "cep_version_unsupported")
+        self.assertTrue(neg_v2_only["using_legacy_fields"])
+
+        # Requesting v2 primitive or v2 data capability against legacy v1-only host fails closed
+        neg_miss_prim = negotiate_cep_capabilities(
+            legacy_v1_host_caps,
+            client_versions=("cep.v1",),
+            required_primitives=("put_external_state",),
+        )
+        self.assertFalse(neg_miss_prim["ok"])
+        self.assertEqual(neg_miss_prim["error"], "missing_primitives")
+        self.assertEqual(neg_miss_prim["missing_primitives"], ["put_external_state"])
+
+        neg_miss_cap = negotiate_cep_capabilities(
+            legacy_v1_host_caps,
+            client_versions=("cep.v1",),
+            required_capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,),
+        )
+        self.assertFalse(neg_miss_cap["ok"])
+        self.assertEqual(neg_miss_cap["error"], "missing_capabilities")
+
+        # Legacy mobile catalog dict (only cep_version="cep.v1") negotiates via legacy field
+        legacy_catalog = {"cep_version": "cep.v1", "gateway_extensions": [], "actions": {}}
+        neg_cat = negotiate_cep_capabilities(legacy_catalog, client_versions=("cep.v2", "cep.v1"))
+        self.assertTrue(neg_cat["ok"])
+        self.assertEqual(neg_cat["negotiated_version"], "cep.v1")
+        self.assertTrue(neg_cat["using_legacy_fields"])
+
+        # Dual-stack v2 host negotiates cep.v1 for legacy clients and cep.v2 for v2 clients
+        neg_host_v1 = api.negotiate_cep(client_versions=("cep.v1",), required_primitives=("context_providers",))
+        self.assertTrue(neg_host_v1["ok"])
+        self.assertEqual(neg_host_v1["negotiated_version"], "cep.v1")
+        self.assertEqual(neg_host_v1["legacy_version"], "cep.v1")
+
+        neg_host_v2 = api.negotiate_cep(
+            client_versions=("cep.v2", "cep.v1"),
+            required_primitives=("register_extension", "negotiate_cep", "read_extension_artifact"),
+            required_capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ, EXTENSION_CAPABILITY_PROACTIVE_SIGNAL),
+        )
+        self.assertTrue(neg_host_v2["ok"])
+        self.assertEqual(neg_host_v2["negotiated_version"], "cep.v2")
+        self.assertFalse(neg_host_v2["using_legacy_fields"])
+
+        # Stopped host fails closed during negotiation
+        stopped_neg = negotiate_cep_capabilities({**caps, "lifecycle_state": "stopped"})
+        self.assertFalse(stopped_neg["ok"])
+        self.assertEqual(stopped_neg["error"], "lifecycle_stopped")
 
         # 2. CEP v1 context provider + visual brief + graceful fallback on broken/slow providers without v2 fields
         ctx_tok = api.register_context_provider(
@@ -380,9 +463,11 @@ class StandaloneExternalGameExtensionCompatTests(unittest.IsolatedAsyncioTestCas
         act_res = await api.extension_bus.invoke_mobile_action("game", "quick_ping", {"seq": 7}, auth_ctx={"user_id": "u-game"})
         self.assertEqual(act_res, {"pong": 7, "user_id": "u-game"})
 
-        # 3. mobile_extension_catalog & push_mobile_event namespace guard
+        # 3. mobile_extension_catalog preserves legacy cep_version="cep.v1" alongside v2 metadata & event push guard
         catalog = api.mobile_extension_catalog()
-        self.assertEqual(catalog["cep_version"], CEP_PROTOCOL_VERSION)
+        self.assertEqual(catalog["cep_version"], CEP_V1_PROTOCOL_VERSION)
+        self.assertEqual(catalog["cep_v2_version"], CEP_V2_PROTOCOL_VERSION)
+        self.assertEqual(catalog["supported_cep_versions"], ["cep.v1", "cep.v2"])
         self.assertEqual(catalog["game_providers"], [{"provider_id": "standalone_game_ext", "namespace": "game"}])
         self.assertEqual(catalog["actions"], {"game": [{"action": "quick_ping", "description": "Ping game room"}]})
         self.assertEqual(catalog["media_resolvers"][0]["provider_id"], "demo.media")
@@ -532,7 +617,7 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
                 NS(bot_id="bot-1", role_id="role-b", persona_id="PersonaB"),
             ),
         )
-        _ctrl, _ctx, api = _make_api(
+        ctrl, _ctx, api = _make_api(
             session=NS(application=app) if include_targets else None,
             settings=settings,
             native_extensions=native_ext,
@@ -545,12 +630,33 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             api.mobile_target_context = lambda _uid: None
         return api, enqueued_signals, fake_png
 
-    def test_extension_registration_rejects_wildcards_and_hides_tokens(self):
+    @staticmethod
+    def _grant_host_scope(
+        api: UnifiedCompanionExtensionAPI,
+        extension_id: str,
+        authorized_accounts,
+        *,
+        authorized_roles=None,
+        authorized_windows=None,
+        capabilities=None,
+        replace: bool = False,
+    ):
+        return api.grant_extension_accounts(
+            extension_id,
+            authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            capabilities=capabilities,
+            replace=replace,
+            host_grant_authority=api.controller._cep_v2_grant_authority,
+        )
+
+    def test_extension_registration_rejects_self_grant_wildcards_hijack_and_hides_tokens(self):
         api, _, _ = self._build_full_security_harness()
         with self.assertRaises(ValueError):
-            api.register_extension("ext_bad_cap", capabilities=("*",), authorized_accounts=("u-a",))
+            api.register_extension("ext_bad_cap", capabilities=("*",))
         with self.assertRaises(ValueError):
-            api.register_extension("ext_unknown_cap", capabilities=("unknown.cap",), authorized_accounts=("u-a",))
+            api.register_extension("ext_unknown_cap", capabilities=("unknown.cap",))
         with self.assertRaises(ValueError):
             api.register_extension("ext_wild_acct", capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,), authorized_accounts=("*",))
         with self.assertRaises(ValueError):
@@ -558,21 +664,80 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             api.register_extension("ext_wild_win", capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,), authorized_accounts=("u-a",), authorized_windows=("*",))
 
+        # Extensions MUST NOT self-declare authorized_accounts / roles / windows on register_extension or bind_extension_accounts!
+        with self.assertRaises(PermissionError) as self_reg_err:
+            api.register_extension(
+                "ext_self_grant",
+                capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,),
+                authorized_accounts=("u-a",),
+            )
+        self.assertEqual(str(self_reg_err.exception), "host_account_grant_required")
+
         tok = api.register_extension(
             "ext_safe",
             capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,),
-            authorized_accounts=("u-a",),
+        )
+        self.assertTrue(tok.startswith("ext:ext_safe:"))
+
+        # Unauthenticated bind/grant/revoke or forged authority MUST fail closed!
+        for bad_auth in (None, object(), tok, "host"):
+            with self.assertRaises(PermissionError) as bind_err:
+                api.bind_extension_accounts("ext_safe", ("u-a",), host_grant_authority=bad_auth)
+            self.assertEqual(str(bind_err.exception), "host_account_grant_required")
+            with self.assertRaises(PermissionError) as grant_err:
+                api.grant_extension_accounts("ext_safe", ("u-a",), host_grant_authority=bad_auth)
+            self.assertEqual(str(grant_err.exception), "host_account_grant_required")
+            with self.assertRaises(PermissionError) as revoke_err:
+                api.revoke_extension_accounts("ext_safe", host_grant_authority=bad_auth)
+            self.assertEqual(str(revoke_err.exception), "host_account_grant_required")
+
+        # Another caller cannot hijack an already-registered extension_id, disable it, or unregister it by public ID!
+        with self.assertRaises(PermissionError) as hijack_err:
+            api.register_extension("ext_safe", capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,))
+        self.assertEqual(str(hijack_err.exception), "extension_id_already_registered")
+        with self.assertRaises(PermissionError):
+            api.set_extension_enabled("ext_safe", False)
+        with self.assertRaises(PermissionError):
+            api.set_extension_enabled("ext_safe", False, extension_token="ext:ext_safe:wrong")
+        with self.assertRaises(PermissionError):
+            api.unregister_extension("ext_safe")
+
+        # Host grants account/role/window scope using host_grant_authority
+        self._grant_host_scope(
+            api,
+            "ext_safe",
+            ("u-a",),
             authorized_roles=("role-a1",),
             authorized_windows=(self.priv_a1.key,),
         )
-        self.assertTrue(tok.startswith("ext:ext_safe:"))
         listed = api.list_extensions()
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["extension_id"], "ext_safe")
+        self.assertTrue(listed[0]["host_granted"])
+        self.assertEqual(listed[0]["authorized_accounts"], ["u-a"])
         self.assertNotIn("token", listed[0])
         self.assertNotIn(tok, json.dumps(listed))
 
-    async def test_three_cep_v2_data_surfaces_enforce_extension_identity_capability_and_account_binding(self):
+        # Host-configured declarative controller.cep_v2_extension_grants also grants without self-assertion
+        host_ctx2 = NS(get_all_stars=lambda: ())
+        ctrl2 = NS(
+            context=host_ctx2,
+            _terminated=False,
+            now=lambda: NOW,
+            session=None,
+            last_session=None,
+            settings=None,
+            native_extensions=None,
+            runtime=None,
+            cep_v2_extension_grants={"ext_pregranted": {"authorized_accounts": ("u-a",), "authorized_roles": ("role-a1",)}},
+        )
+        api2 = UnifiedCompanionExtensionAPI(ctrl2, claim=True)
+        tok2 = api2.register_extension("ext_pregranted", capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,))
+        self.assertTrue(tok2.startswith("ext:ext_pregranted:"))
+        self.assertEqual(api2.list_extensions()[0]["authorized_accounts"], ["u-a"])
+        self.assertEqual(api2.list_extensions()[0]["authorized_roles"], ["role-a1"])
+
+    async def test_three_cep_v2_data_surfaces_enforce_extension_credential_capability_and_host_grant(self):
         api, enqueued, fake_png = self._build_full_security_harness()
 
         # 1. Unregistered extension -> DENIED (unregistered_extension) on ALL 3 surfaces
@@ -592,83 +757,138 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_pro["reason"], "unregistered_extension")
 
         # 2. Registered extension lacking required capability -> DENIED (capability_denied) on ALL 3 surfaces
-        api.register_extension(
+        tok_no_caps = api.register_extension(
             "ext_no_caps",
             capabilities=(EXTENSION_CAPABILITY_ROLE_IDENTITY_READ,),
-            authorized_accounts=("u-a",),
         )
+        self._grant_host_scope(api, "ext_no_caps", ("u-a",))
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_no_caps", user_id="u-a", role_id="role-a1")["error"],
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_no_caps", extension_token=tok_no_caps, user_id="u-a", role_id="role-a1",
+            )["error"],
             "capability_denied",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", role_id="role-a1", extension_id="ext_no_caps")["error"],
+            api.get_device_context(
+                user_id="u-a", role_id="role-a1", extension_id="ext_no_caps", extension_token=tok_no_caps,
+            )["error"],
             "capability_denied",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "sig-nocap", extension_id="ext_no_caps", user_id="u-a", role_id="role-a1", purpose="chat", summary="hello",
+                "sig-nocap", extension_id="ext_no_caps", extension_token=tok_no_caps,
+                user_id="u-a", role_id="role-a1", purpose="chat", summary="hello",
             ))["reason"],
             "capability_denied",
         )
 
-        # 3. Registered extension with 0 bound accounts -> DENIED (account_not_authorized) on ALL 3 surfaces
-        api.register_extension(
+        # 3. Registered extension with 0 host-granted accounts -> DENIED (account_not_authorized) on ALL 3 surfaces
+        tok_unbound = api.register_extension(
             "ext_unbound",
             capabilities=(
                 EXTENSION_CAPABILITY_ARTIFACTS_READ,
                 EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
                 EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
             ),
-            authorized_accounts=(),
         )
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_unbound", user_id="u-a", role_id="role-a1")["error"],
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_unbound", extension_token=tok_unbound, user_id="u-a", role_id="role-a1",
+            )["error"],
             "account_not_authorized",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", role_id="role-a1", extension_id="ext_unbound")["error"],
+            api.get_device_context(
+                user_id="u-a", role_id="role-a1", extension_id="ext_unbound", extension_token=tok_unbound,
+            )["error"],
             "account_not_authorized",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "sig-unbound", extension_id="ext_unbound", user_id="u-a", role_id="role-a1", purpose="chat", summary="hello",
+                "sig-unbound", extension_id="ext_unbound", extension_token=tok_unbound,
+                user_id="u-a", role_id="role-a1", purpose="chat", summary="hello",
             ))["reason"],
             "account_not_authorized",
         )
 
-        # 4. Authorized extension bound ONLY to (u-a, role-a1, window priv_a1.key)
-        api.register_extension(
+        # 4. Authorized extension granted ONLY (u-a, role-a1, window priv_a1.key) by the host
+        tok_a_only = api.register_extension(
             "ext_a_only",
             capabilities=(
                 EXTENSION_CAPABILITY_ARTIFACTS_READ,
                 EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
                 EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
             ),
-            authorized_accounts=("u-a",),
+        )
+        self._grant_host_scope(
+            api,
+            "ext_a_only",
+            ("u-a",),
             authorized_roles=("role-a1",),
             authorized_windows=(self.priv_a1.key,),
         )
 
-        # 4a. Legitimate authorized calls succeed on ALL 3 surfaces!
-        ok_art = api.read_extension_artifact("art-a1", extension_id="ext_a_only", user_id="u-a", role_id="role-a1")
+        # 4.0 Missing or mismatched per-call extension_token MUST fail closed on ALL 3 surfaces!
+        self.assertEqual(
+            api.read_extension_artifact("art-a1", extension_id="ext_a_only", user_id="u-a", role_id="role-a1")["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=tok_unbound, user_id="u-a", role_id="role-a1",
+            )["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertEqual(
+            api.get_device_context(user_id="u-a", role_id="role-a1", extension_id="ext_a_only")["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.get_device_context(
+                user_id="u-a", role_id="role-a1", extension_id="ext_a_only", extension_token="ext:ext_a_only:forged",
+            )["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertEqual(
+            (await api.submit_proactive_signal(
+                "sig-notok", extension_id="ext_a_only", user_id="u-a", role_id="role-a1", purpose="chat", summary="hi",
+            ))["reason"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            (await api.submit_proactive_signal(
+                "sig-badtok", extension_id="ext_a_only", extension_token=tok_no_caps,
+                user_id="u-a", role_id="role-a1", purpose="chat", summary="hi",
+            ))["reason"],
+            "extension_credential_mismatch",
+        )
+
+        # 4a. Legitimate authorized calls with valid per-call extension_token succeed on ALL 3 surfaces!
+        ok_art = api.read_extension_artifact(
+            "art-a1", extension_id="ext_a_only", extension_token=tok_a_only, user_id="u-a", role_id="role-a1",
+        )
         self.assertTrue(ok_art["ok"])
         self.assertEqual(ok_art["content"], fake_png)
 
-        ok_dev = api.get_device_context(user_id="u-a", role_id="role-a1", extension_id="ext_a_only")
+        ok_dev = api.get_device_context(
+            user_id="u-a", role_id="role-a1", extension_id="ext_a_only", extension_token=tok_a_only,
+        )
         self.assertTrue(ok_dev["ok"])
         self.assertTrue(ok_dev["available"])
         self.assertEqual(ok_dev["user_id"], "u-a")
         self.assertEqual(ok_dev["location"]["place"]["amap"]["city"], "杭州")
 
-        # Omitting user_id when sole authorized account is u-a MUST return u-a (NEVER u-b even though u-b is fresher!)
-        ok_dev_auto = api.get_device_context(extension_id="ext_a_only", role_id="role-a1")
+        # Omitting user_id when sole host-granted account is u-a MUST return u-a (NEVER u-b even though u-b is fresher!)
+        ok_dev_auto = api.get_device_context(
+            extension_id="ext_a_only", extension_token=tok_a_only, role_id="role-a1",
+        )
         self.assertTrue(ok_dev_auto["ok"])
         self.assertEqual(ok_dev_auto["user_id"], "u-a")
         self.assertEqual(ok_dev_auto["location"]["place"]["amap"]["city"], "杭州")
 
         ok_pro = await api.submit_proactive_signal(
-            "sig-ok-a1", extension_id="ext_a_only", user_id="u-a", role_id="role-a1", purpose="chat", summary="晴空万里",
+            "sig-ok-a1", extension_id="ext_a_only", extension_token=tok_a_only,
+            user_id="u-a", role_id="role-a1", purpose="chat", summary="晴空万里",
         )
         self.assertTrue(ok_pro["accepted"])
         self.assertFalse(ok_pro["user_explicit"])
@@ -676,259 +896,396 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
 
         # 4b. Cross-account probe (u-b) -> DENIED (account_not_authorized) on ALL 3 surfaces!
         self.assertEqual(
-            api.read_extension_artifact("art-b", extension_id="ext_a_only", user_id="u-b")["error"],
+            api.read_extension_artifact(
+                "art-b", extension_id="ext_a_only", extension_token=tok_a_only, user_id="u-b",
+            )["error"],
             "account_not_authorized",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-b", extension_id="ext_a_only")["error"],
+            api.get_device_context(user_id="u-b", extension_id="ext_a_only", extension_token=tok_a_only)["error"],
             "account_not_authorized",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "sig-cross-acct", extension_id="ext_a_only", user_id="u-b", purpose="chat", summary="probe",
+                "sig-cross-acct", extension_id="ext_a_only", extension_token=tok_a_only,
+                user_id="u-b", purpose="chat", summary="probe",
             ))["reason"],
             "account_not_authorized",
         )
 
         # 4c. Cross-role / cross-window probe on SAME user u-a (role-a2 / priv_a2.key) -> DENIED (account_not_authorized)!
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_a_only", user_id="u-a", role_id="role-a2")["error"],
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=tok_a_only, user_id="u-a", role_id="role-a2",
+            )["error"],
             "account_not_authorized",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", role_id="role-a2", extension_id="ext_a_only")["error"],
+            api.get_device_context(
+                user_id="u-a", role_id="role-a2", extension_id="ext_a_only", extension_token=tok_a_only,
+            )["error"],
             "account_not_authorized",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "sig-cross-role", extension_id="ext_a_only", user_id="u-a", role_id="role-a2", purpose="chat", summary="probe",
+                "sig-cross-role", extension_id="ext_a_only", extension_token=tok_a_only,
+                user_id="u-a", role_id="role-a2", purpose="chat", summary="probe",
             ))["reason"],
             "account_not_authorized",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", window_id=self.priv_a2.key, extension_id="ext_a_only")["error"],
+            api.get_device_context(
+                user_id="u-a", window_id=self.priv_a2.key, extension_id="ext_a_only", extension_token=tok_a_only,
+            )["error"],
             "account_not_authorized",
         )
 
         # 4d. Source plugin spoofing rejected
         spoof_src = await api.submit_proactive_signal(
-            "sig-spoof-src", extension_id="ext_a_only", source_plugin="other_plugin", user_id="u-a", role_id="role-a1",
+            "sig-spoof-src", extension_id="ext_a_only", extension_token=tok_a_only,
+            source_plugin="other_plugin", user_id="u-a", role_id="role-a1",
             purpose="chat", summary="spoof",
         )
         self.assertFalse(spoof_src["accepted"])
         self.assertEqual(spoof_src["reason"], "account_not_authorized")
 
-        # 5. Disabling the extension IMMEDIATELY denies all 3 surfaces with unregistered_extension!
-        self.assertTrue(api.set_extension_enabled("ext_a_only", False))
+        # 4e. Credential rotation invalidates old token immediately while new token works!
+        rotated_tok = api.register_extension(
+            "ext_a_only",
+            capabilities=(
+                EXTENSION_CAPABILITY_ARTIFACTS_READ,
+                EXTENSION_CAPABILITY_DEVICE_CONTEXT_READ,
+                EXTENSION_CAPABILITY_PROACTIVE_SIGNAL,
+            ),
+            extension_token=tok_a_only,
+        )
+        self.assertNotEqual(rotated_tok, tok_a_only)
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_a_only", user_id="u-a", role_id="role-a1")["error"],
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=tok_a_only, user_id="u-a", role_id="role-a1",
+            )["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertTrue(
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=rotated_tok, user_id="u-a", role_id="role-a1",
+            )["ok"]
+        )
+
+        # 4f. Host capability ceiling narrows allowed capabilities even if extension requested more!
+        self._grant_host_scope(
+            api,
+            "ext_a_only",
+            ("u-a",),
+            authorized_roles=("role-a1",),
+            authorized_windows=(self.priv_a1.key,),
+            capabilities=(EXTENSION_CAPABILITY_ARTIFACTS_READ,),
+            replace=True,
+        )
+        self.assertTrue(
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=rotated_tok, user_id="u-a", role_id="role-a1",
+            )["ok"]
+        )
+        self.assertEqual(
+            api.get_device_context(
+                user_id="u-a", role_id="role-a1", extension_id="ext_a_only", extension_token=rotated_tok,
+            )["error"],
+            "capability_denied",
+        )
+
+        # 4g. Host revoking account grant IMMEDIATELY denies all surfaces!
+        api.revoke_extension_accounts(
+            "ext_a_only",
+            host_grant_authority=api.controller._cep_v2_grant_authority,
+        )
+        self.assertEqual(
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=rotated_tok, user_id="u-a", role_id="role-a1",
+            )["error"],
+            "account_not_authorized",
+        )
+
+        # 5. Disabling the extension with valid credential IMMEDIATELY denies all 3 surfaces with unregistered_extension!
+        self.assertTrue(api.set_extension_enabled("ext_a_only", False, extension_token=rotated_tok))
+        self.assertEqual(
+            api.read_extension_artifact(
+                "art-a1", extension_id="ext_a_only", extension_token=rotated_tok, user_id="u-a", role_id="role-a1",
+            )["error"],
             "unregistered_extension",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", role_id="role-a1", extension_id="ext_a_only")["error"],
+            api.get_device_context(
+                user_id="u-a", role_id="role-a1", extension_id="ext_a_only", extension_token=rotated_tok,
+            )["error"],
             "unregistered_extension",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "sig-disabled", extension_id="ext_a_only", user_id="u-a", role_id="role-a1", purpose="chat", summary="hi",
+                "sig-disabled", extension_id="ext_a_only", extension_token=rotated_tok,
+                user_id="u-a", role_id="role-a1", purpose="chat", summary="hi",
             ))["reason"],
             "unregistered_extension",
         )
 
-    async def test_complete_facade_target_existence_validation_across_all_cep_v2_methods(self):
+    async def test_complete_facade_target_existence_validation_and_credentials_across_all_cep_v2_methods(self):
         api, _enq, _png = self._build_full_security_harness()
-        api.register_extension(
+        tok_full = api.register_extension(
             "ext_full",
             capabilities=ALLOWED_EXTENSION_DATA_CAPABILITIES,
-            authorized_accounts=("u-a", "u-b"),
         )
-        api.register_extension(
+        self._grant_host_scope(api, "ext_full", ("u-a", "u-b"))
+        tok_other = api.register_extension(
             "ext_other",
             capabilities=ALLOWED_EXTENSION_DATA_CAPABILITIES,
-            authorized_accounts=("u-a", "u-b"),
+        )
+        self._grant_host_scope(api, "ext_other", ("u-a", "u-b"))
+
+        # 0. Missing/wrong per-call extension_token fails closed across EVERY CEP v2 data surface!
+        self.assertEqual(
+            api.put_external_state("world.scene", "no_tok", {"summary": "x"}, extension_id="ext_full", user_id="u-a")["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.put_external_state(
+                "world.scene", "bad_tok", {"summary": "x"},
+                extension_id="ext_full", extension_token=tok_other, user_id="u-a",
+            )["error"],
+            "extension_credential_mismatch",
+        )
+        with self.assertRaises(PermissionError) as ls_err:
+            api.list_external_states(extension_id="ext_full", user_id="u-a")
+        self.assertEqual(str(ls_err.exception), "extension_credential_required")
+        with self.assertRaises(PermissionError) as clr_err:
+            api.clear_external_state(extension_id="ext_full", extension_token=tok_other, user_id="u-a")
+        self.assertEqual(str(clr_err.exception), "extension_credential_mismatch")
+        self.assertEqual(
+            api.begin_activity_lease("l-nt", extension_id="ext_full", user_id="u-a", kind="game", label="g")["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.heartbeat_activity_lease("l-nt", extension_id="ext_full", extension_token=tok_other)["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertEqual(
+            api.end_activity_lease("l-nt", extension_id="ext_full")["error"],
+            "extension_credential_required",
+        )
+        with self.assertRaises(PermissionError):
+            api.active_activity_leases(extension_id="ext_full", user_id="u-a")
+        self.assertEqual(
+            api.record_external_afterglow("ag-nt", extension_id="ext_full", user_id="u-a", kind="game", summary="s")["error"],
+            "extension_credential_required",
+        )
+        with self.assertRaises(PermissionError):
+            api.recent_external_afterglows(extension_id="ext_full", extension_token=tok_other, user_id="u-a")
+        with self.assertRaises(PermissionError):
+            api.register_proactive_ability(
+                "ab-nt", extension_id="ext_full", label="L", purpose="chat", description="D", when="W",
+                is_available=lambda _ro: True, build_material=lambda _ro: {"summary": "x"},
+            )
+        self.assertEqual(
+            (await api.get_role_public_identity(user_id="u-a", extension_id="ext_full"))["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.sync_room_state("get", extension_id="ext_full", extension_token=tok_other, user_id="u-a")["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertEqual(
+            api.record_external_album_image({"content": b"img"}, extension_id="ext_full", user_id="u-a")["error"],
+            "extension_credential_required",
+        )
+        self.assertEqual(
+            api.submit_extension_media_moment({"caption": "hi"}, extension_id="ext_full", extension_token=tok_other, user_id="u-a")["error"],
+            "extension_credential_mismatch",
+        )
+        self.assertEqual(
+            (await api.get_proactive_contact_status("u-a", "cid-1", extension_id="ext_full"))["reason"],
+            "extension_credential_required",
         )
 
         # 1. Nonexistent user_id / account_id / window_id -> target_not_found across ALL facades
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_full", user_id="ghost-u")["error"],
+            api.read_extension_artifact("art-a1", extension_id="ext_full", extension_token=tok_full, user_id="ghost-u")["error"],
             "target_not_found",
         )
         self.assertEqual(
-            api.read_extension_artifact("art-a1", extension_id="ext_full", user_id="u-a", window_id="ghost-win")["error"],
+            api.read_extension_artifact("art-a1", extension_id="ext_full", extension_token=tok_full, user_id="u-a", window_id="ghost-win")["error"],
             "target_not_found",
         )
         self.assertEqual(
-            api.read_extension_artifact("ghost-art", extension_id="ext_full", user_id="u-a", role_id="role-a1")["error"],
+            api.read_extension_artifact("ghost-art", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id="role-a1")["error"],
             "artifact_not_found",
         )
         self.assertEqual(
-            api.get_device_context(user_id="ghost-u", extension_id="ext_full")["error"],
+            api.get_device_context(user_id="ghost-u", extension_id="ext_full", extension_token=tok_full)["error"],
             "target_not_found",
         )
         self.assertEqual(
-            api.get_device_context(account_id="ghost-acc", extension_id="ext_full")["error"],
+            api.get_device_context(account_id="ghost-acc", extension_id="ext_full", extension_token=tok_full)["error"],
             "target_not_found",
         )
         self.assertEqual(
-            api.get_device_context(user_id="u-a", window_id="ghost-win", extension_id="ext_full")["error"],
+            api.get_device_context(user_id="u-a", window_id="ghost-win", extension_id="ext_full", extension_token=tok_full)["error"],
             "target_not_found",
         )
         # Multi-account extension omitting user_id MUST fail closed (never guess!)
         self.assertEqual(
-            api.get_device_context(extension_id="ext_full")["error"],
+            api.get_device_context(extension_id="ext_full", extension_token=tok_full)["error"],
             "target_not_found",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "s-gu", extension_id="ext_full", user_id="ghost-u", purpose="chat", summary="hi",
+                "s-gu", extension_id="ext_full", extension_token=tok_full, user_id="ghost-u", purpose="chat", summary="hi",
             ))["reason"],
             "target_not_found",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "s-gw", extension_id="ext_full", user_id="u-a", window_id="ghost-win", purpose="chat", summary="hi",
+                "s-gw", extension_id="ext_full", extension_token=tok_full, user_id="u-a", window_id="ghost-win", purpose="chat", summary="hi",
             ))["reason"],
             "target_not_found",
         )
         self.assertEqual(
             (await api.submit_proactive_signal(
-                "s-gc", extension_id="ext_full", user_id="u-a", role_id="role-a1", contact_id="ghost-contact",
+                "s-gc", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id="role-a1", contact_id="ghost-contact",
                 purpose="chat", summary="hi",
             ))["reason"],
             "contact_not_found",
         )
         self.assertEqual(
-            (await api.get_proactive_contact_status("u-a", "ghost-contact", extension_id="ext_full", role_id="role-a1"))["reason"],
+            (await api.get_proactive_contact_status("u-a", "ghost-contact", extension_id="ext_full", extension_token=tok_full, role_id="role-a1"))["reason"],
             "contact_not_found",
         )
         self.assertEqual(
-            (await api.get_proactive_contact_status("ghost-u", "cid-1", extension_id="ext_full"))["reason"],
+            (await api.get_proactive_contact_status("ghost-u", "cid-1", extension_id="ext_full", extension_token=tok_full))["reason"],
             "target_not_found",
         )
 
         # 2. Nonexistent role_id (both canonical 'role-ghost' and non-canonical 'ghost_alias') -> role_not_found everywhere!
         for bad_role in ("role-ghost", "ghost_alias_no_fallback"):
             self.assertEqual(
-                api.read_extension_artifact("art-a1", extension_id="ext_full", user_id="u-a", role_id=bad_role)["error"],
+                api.read_extension_artifact("art-a1", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.get_device_context(user_id="u-a", role_id=bad_role, extension_id="ext_full")["error"],
+                api.get_device_context(user_id="u-a", role_id=bad_role, extension_id="ext_full", extension_token=tok_full)["error"],
                 "role_not_found",
             )
             self.assertEqual(
                 (await api.submit_proactive_signal(
-                    f"s-gr-{bad_role}", extension_id="ext_full", user_id="u-a", role_id=bad_role, purpose="chat", summary="hi",
+                    f"s-gr-{bad_role}", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role, purpose="chat", summary="hi",
                 ))["reason"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.put_external_state("world.scene", "slot1", {"summary": "x"}, extension_id="ext_full", user_id="u-a", role_id=bad_role)["error"],
+                api.put_external_state("world.scene", "slot1", {"summary": "x"}, extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.put_external_state("world.scene", "slotg", {"summary": "x"}, extension_id="ext_full", scope="group", role_id=bad_role)["error"],
+                api.put_external_state("world.scene", "slotg", {"summary": "x"}, extension_id="ext_full", extension_token=tok_full, scope="group", role_id=bad_role)["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.begin_activity_lease("l-gr", extension_id="ext_full", user_id="u-a", role_id=bad_role, kind="game", label="g")["error"],
+                api.begin_activity_lease("l-gr", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role, kind="game", label="g")["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.record_external_afterglow("ag-gr", extension_id="ext_full", user_id="u-a", role_id=bad_role, kind="game", summary="s")["error"],
+                api.record_external_afterglow("ag-gr", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role, kind="game", summary="s")["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                (await api.get_role_public_identity(user_id="u-a", extension_id="ext_full", role_id=bad_role))["error"],
+                (await api.get_role_public_identity(user_id="u-a", extension_id="ext_full", extension_token=tok_full, role_id=bad_role))["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.sync_room_state("get", extension_id="ext_full", user_id="u-a", role_id=bad_role)["error"],
+                api.sync_room_state("get", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.record_external_album_image({"content": b"img"}, extension_id="ext_full", user_id="u-a", role_id=bad_role)["error"],
+                api.record_external_album_image({"content": b"img"}, extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)["error"],
                 "role_not_found",
             )
             self.assertEqual(
-                api.submit_extension_media_moment({"caption": "hi"}, extension_id="ext_full", user_id="u-a", role_id=bad_role)["error"],
+                api.submit_extension_media_moment({"caption": "hi"}, extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)["error"],
                 "role_not_found",
             )
             with self.assertRaises(LookupError):
-                api.list_external_states(extension_id="ext_full", user_id="u-a", role_id=bad_role)
+                api.list_external_states(extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)
             with self.assertRaises(LookupError):
-                api.active_activity_leases(extension_id="ext_full", user_id="u-a", role_id=bad_role)
+                api.active_activity_leases(extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)
             with self.assertRaises(LookupError):
-                api.recent_external_afterglows(extension_id="ext_full", user_id="u-a", role_id=bad_role)
+                api.recent_external_afterglows(extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id=bad_role)
 
         # 3. Verify ZERO dangling state/leases/afterglows were created by any rejected calls!
         self.assertFalse(api.extension_bus.has_external_scene_data())
 
         # 4. Nonexistent lease_id & cross-extension lease/state hijack protection
-        self.assertEqual(api.heartbeat_activity_lease("ghost-lease", extension_id="ext_full")["error"], "target_not_found")
-        self.assertEqual(api.end_activity_lease("ghost-lease", extension_id="ext_full")["error"], "target_not_found")
+        self.assertEqual(api.heartbeat_activity_lease("ghost-lease", extension_id="ext_full", extension_token=tok_full)["error"], "target_not_found")
+        self.assertEqual(api.end_activity_lease("ghost-lease", extension_id="ext_full", extension_token=tok_full)["error"], "target_not_found")
 
         lease_ok = api.begin_activity_lease(
-            "lease-owned", extension_id="ext_full", user_id="u-a", role_id="role-a1", kind="game", label="对弈",
+            "lease-owned", extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id="role-a1", kind="game", label="对弈",
         )
         self.assertTrue(lease_ok["ok"])
         self.assertEqual(
-            api.heartbeat_activity_lease("lease-owned", extension_id="ext_other")["error"],
+            api.heartbeat_activity_lease("lease-owned", extension_id="ext_other", extension_token=tok_other)["error"],
             "account_not_authorized",
         )
         self.assertEqual(
-            api.end_activity_lease("lease-owned", extension_id="ext_other")["error"],
+            api.end_activity_lease("lease-owned", extension_id="ext_other", extension_token=tok_other)["error"],
             "account_not_authorized",
         )
-        self.assertTrue(api.end_activity_lease("lease-owned", extension_id="ext_full")["ok"])
+        self.assertTrue(api.end_activity_lease("lease-owned", extension_id="ext_full", extension_token=tok_full)["ok"])
 
         st_ok = api.put_external_state(
-            "world.scene", "owned_slot", {"summary": "书房"}, extension_id="ext_full", user_id="u-a", role_id="role-a1",
+            "world.scene", "owned_slot", {"summary": "书房"}, extension_id="ext_full", extension_token=tok_full, user_id="u-a", role_id="role-a1",
         )
         self.assertTrue(st_ok["ok"])
         self.assertEqual(
             api.put_external_state(
-                "world.scene", "owned_slot", {"summary": "hijack"}, extension_id="ext_other", user_id="u-a", role_id="role-a1",
+                "world.scene", "owned_slot", {"summary": "hijack"}, extension_id="ext_other", extension_token=tok_other, user_id="u-a", role_id="role-a1",
             )["error"],
             "account_not_authorized",
         )
         with self.assertRaises(PermissionError):
-            api.clear_external_state(extension_id="ext_other", token=st_ok["token"])
-        self.assertEqual(api.clear_external_state(extension_id="ext_full", token=st_ok["token"]), 1)
+            api.clear_external_state(extension_id="ext_other", extension_token=tok_other, token=st_ok["token"])
+        self.assertEqual(api.clear_external_state(extension_id="ext_full", extension_token=tok_full, token=st_ok["token"]), 1)
 
         # 5. Forged context object not present in host store rejected on sync_room_state / album / media moment
         forged_ctx = _make_private_context("u-a", role_id="role-forged")
-        self.assertEqual(api.sync_room_state("get", extension_id="ext_full", context=forged_ctx)["error"], "target_not_found")
+        self.assertEqual(api.sync_room_state("get", extension_id="ext_full", extension_token=tok_full, context=forged_ctx)["error"], "target_not_found")
         self.assertEqual(
-            api.record_external_album_image({"content": b"img"}, extension_id="ext_full", context=forged_ctx)["error"],
+            api.record_external_album_image({"content": b"img"}, extension_id="ext_full", extension_token=tok_full, context=forged_ctx)["error"],
             "target_not_found",
         )
         self.assertEqual(
-            api.submit_extension_media_moment({"caption": "x"}, extension_id="ext_full", context=forged_ctx)["error"],
+            api.submit_extension_media_moment({"caption": "x"}, extension_id="ext_full", extension_token=tok_full, context=forged_ctx)["error"],
             "target_not_found",
         )
 
         # 6. Empty host store (0 configured targets) NEVER fails open!
         empty_api, _, _ = self._build_full_security_harness(include_targets=False)
-        empty_api.register_extension(
+        tok_empty = empty_api.register_extension(
             "ext_empty",
             capabilities=ALLOWED_EXTENSION_DATA_CAPABILITIES,
-            authorized_accounts=("u-ghost",),
         )
+        self._grant_host_scope(empty_api, "ext_empty", ("u-ghost",))
         self.assertEqual(
-            empty_api.put_external_state("world.scene", "s", {"summary": "x"}, extension_id="ext_empty", user_id="u-ghost")["error"],
+            empty_api.put_external_state("world.scene", "s", {"summary": "x"}, extension_id="ext_empty", extension_token=tok_empty, user_id="u-ghost")["error"],
             "target_not_found",
         )
         self.assertEqual(
-            empty_api.begin_activity_lease("l", extension_id="ext_empty", user_id="u-ghost", kind="game", label="g")["error"],
+            empty_api.begin_activity_lease("l", extension_id="ext_empty", extension_token=tok_empty, user_id="u-ghost", kind="game", label="g")["error"],
             "target_not_found",
         )
         self.assertEqual(
-            empty_api.record_external_afterglow("a", extension_id="ext_empty", user_id="u-ghost", kind="game", summary="s")["error"],
+            empty_api.record_external_afterglow("a", extension_id="ext_empty", extension_token=tok_empty, user_id="u-ghost", kind="game", summary="s")["error"],
             "target_not_found",
         )
         self.assertEqual(
-            empty_api.get_device_context(user_id="u-ghost", extension_id="ext_empty")["error"],
+            empty_api.get_device_context(user_id="u-ghost", extension_id="ext_empty", extension_token=tok_empty)["error"],
             "target_not_found",
         )
         self.assertFalse(empty_api.extension_bus.has_external_scene_data())
@@ -945,16 +1302,17 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             {"daily_used": 5, "daily_limit": 5},
         ):
             api, enqueued, _ = self._build_full_security_harness(**gate_kw)
-            api.register_extension(
+            tok_pro = api.register_extension(
                 "ext_pro",
                 capabilities=(EXTENSION_CAPABILITY_PROACTIVE_SIGNAL, EXTENSION_CAPABILITY_MEDIA_MOMENT),
-                authorized_accounts=("u-a",),
             )
+            self._grant_host_scope(api, "ext_pro", ("u-a",))
             # Attempt 1: urgency="user_explicit" (including mixed case)
             for raw_urg in ("user_explicit", "USER_EXPLICIT"):
                 res = await api.submit_proactive_signal(
                     f"sig-u-{raw_urg}",
                     extension_id="ext_pro",
+                    extension_token=tok_pro,
                     user_id="u-a",
                     role_id="role-a1",
                     purpose="chat",
@@ -970,6 +1328,7 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
                 res_flag = await api.submit_proactive_signal(
                     "sig-flag",
                     extension_id="ext_pro",
+                    extension_token=tok_pro,
                     user_id="u-a",
                     role_id="role-a1",
                     purpose="chat",
@@ -985,6 +1344,7 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             res_facts = await api.submit_proactive_signal(
                 "sig-facts",
                 extension_id="ext_pro",
+                extension_token=tok_pro,
                 user_id="u-a",
                 role_id="role-a1",
                 purpose="chat",
@@ -1000,6 +1360,7 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
             mm_res = api.submit_extension_media_moment(
                 {"caption": "尝试绕过", "user_explicit": True},
                 extension_id="ext_pro",
+                extension_token=tok_pro,
                 user_id="u-a",
                 role_id="role-a1",
             )
@@ -1021,16 +1382,17 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertIsNone(sched._select_extension_proactive_signal(self.priv_a1, NOW))
 
-        # Defense-in-depth at ProactiveAbilityRegistry level
+        # Defense-in-depth at ProactiveAbilityRegistry level (+ live grant revocation & token rotation!)
         api_ab, _, _ = self._build_full_security_harness()
-        api_ab.register_extension(
+        tok_ab = api_ab.register_extension(
             "ext_ab",
             capabilities=(EXTENSION_CAPABILITY_PROACTIVE_ABILITY,),
-            authorized_accounts=("u-a",),
         )
+        self._grant_host_scope(api_ab, "ext_ab", ("u-a",))
         api_ab.register_proactive_ability(
             "forged_ab",
             extension_id="ext_ab",
+            extension_token=tok_ab,
             label="伪造能力",
             purpose="chat",
             description="尝试返回 user_explicit",
@@ -1042,6 +1404,42 @@ class CepV2SecurityAndBoundaryMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await api_ab.extension_bus.proactive_abilities.evaluate(
                 {}, context_key=self.priv_a1.key, user_id="u-a", role_id="role-a1",
+            ),
+            [],
+        )
+        api_ab.register_proactive_ability(
+            "legit_ab",
+            extension_id="ext_ab",
+            extension_token=tok_ab,
+            label="正常能力",
+            purpose="chat",
+            description="正常邀约",
+            when="随时",
+            probability=1.0,
+            is_available=lambda _ro: True,
+            build_material=lambda _ro: {"summary": "来下一盘棋"},
+        )
+        t_eval = 1_700_000_000.0
+        self.assertEqual(
+            len(await api_ab.extension_bus.proactive_abilities.evaluate(
+                {}, context_key=self.priv_a1.key, user_id="u-a", role_id="role-a1", now=t_eval,
+            )),
+            1,
+        )
+        # Host revoking grant stops ability immediately
+        api_ab.revoke_extension_accounts("ext_ab", host_grant_authority=api_ab.controller._cep_v2_grant_authority)
+        self.assertEqual(
+            await api_ab.extension_bus.proactive_abilities.evaluate(
+                {}, context_key=self.priv_a1.key, user_id="u-a", role_id="role-a1", now=t_eval + 30000,
+            ),
+            [],
+        )
+        # Re-granting restores it, then rotating credential immediately invalidates ability bound to old token!
+        self._grant_host_scope(api_ab, "ext_ab", ("u-a",))
+        api_ab.register_extension("ext_ab", capabilities=(EXTENSION_CAPABILITY_PROACTIVE_ABILITY,), extension_token=tok_ab)
+        self.assertEqual(
+            await api_ab.extension_bus.proactive_abilities.evaluate(
+                {}, context_key=self.priv_a1.key, user_id="u-a", role_id="role-a1", now=t_eval + 60000,
             ),
             [],
         )

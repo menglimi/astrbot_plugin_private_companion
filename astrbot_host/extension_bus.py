@@ -16,11 +16,13 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 import hashlib
+import hmac
 import inspect
 import json
 import logging
 import math
 import re
+import secrets
 import threading
 import time
 from typing import Any
@@ -30,7 +32,11 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
-CEP_PROTOCOL_VERSION = "cep.v2"
+CEP_V1_PROTOCOL_VERSION = "cep.v1"
+CEP_V2_PROTOCOL_VERSION = "cep.v2"
+CEP_PROTOCOL_VERSION = CEP_V2_PROTOCOL_VERSION
+SUPPORTED_CEP_VERSIONS = (CEP_V1_PROTOCOL_VERSION, CEP_V2_PROTOCOL_VERSION)
+_CEP_VERSION_RE = re.compile(r"^cep\.v[0-9]+$")
 EXTERNAL_STATE_PROTOCOL_VERSION = "companion.external-state.v1"
 EXTERNAL_PROACTIVE_PROTOCOL_VERSION = "companion.external-proactive.v1"
 GAME_SESSION_PROTOCOL_VERSION = "companion.game-session.v1"
@@ -2509,22 +2515,40 @@ class ExtensionRegistration:
     token: str
     plugin_id: str = ""
     capabilities: frozenset[str] = frozenset()
-    authorized_accounts: frozenset[str] = frozenset()
-    authorized_roles: frozenset[str] = frozenset()
-    authorized_windows: frozenset[str] = frozenset()
     enabled: bool = True
     is_active: Callable[[], Any] | None = None
     registered_at: float = 0.0
 
 
-class ExtensionRegistry:
-    """Thread-safe registry binding CEP v2 extension identities to capabilities & authorized accounts."""
+@dataclass(frozen=True)
+class ExtensionAccountGrant:
+    """Host-issued account/role/window scope grant (never self-declared by extensions)."""
 
-    def __init__(self, *, host_active: Callable[[], bool] = lambda: True):
+    extension_id: str
+    authorized_accounts: frozenset[str] = frozenset()
+    authorized_roles: frozenset[str] = frozenset()
+    authorized_windows: frozenset[str] = frozenset()
+    granted_capabilities: frozenset[str] | None = None
+    granted_at: float = 0.0
+
+
+class ExtensionRegistry:
+    """Thread-safe registry separating extension credentials from host-granted account scopes."""
+
+    def __init__(self, *, host_active: Callable[[], bool] = lambda: True, grant_authority: Any = None):
         self._lock = threading.RLock()
         self._host_active = host_active
+        self._grant_authority = grant_authority if grant_authority is not None else object()
         self._entries: dict[str, ExtensionRegistration] = {}
+        self._host_grants: dict[str, ExtensionAccountGrant] = {}
         self._closed = False
+
+    def _is_host_authorized(self, grant_authority: Any) -> bool:
+        return grant_authority is not None and grant_authority is self._grant_authority
+
+    def _require_host_grant_authority(self, grant_authority: Any) -> None:
+        if not self._is_host_authorized(grant_authority):
+            raise PermissionError("host_account_grant_required")
 
     def register(
         self,
@@ -2537,6 +2561,8 @@ class ExtensionRegistry:
         plugin_id: str = "",
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
+        extension_token: str = "",
+        grant_authority: Any = None,
     ) -> str:
         if not isinstance(extension_id, str) or not _EXTENSION_ID_RE.fullmatch(extension_id.strip()):
             raise ValueError("extension_id must match ^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
@@ -2550,58 +2576,230 @@ class ExtensionRegistry:
         accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
         roles = _normalize_id_set(authorized_roles, label="authorized_roles")
         windows = _normalize_id_set(authorized_windows, label="authorized_windows")
+        host_auth = self._is_host_authorized(grant_authority)
+        if (accounts or roles or windows) and not host_auth:
+            raise PermissionError("host_account_grant_required")
+        caller_token = extension_token.strip() if isinstance(extension_token, str) else ""
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("extension registry is closed")
-            token = f"ext:{clean_id}:{uuid4().hex}"
+            existing = self._entries.get(clean_id)
+            if existing is not None and not host_auth:
+                if not caller_token or not hmac.compare_digest(existing.token, caller_token):
+                    raise PermissionError("extension_id_already_registered")
+            token = f"ext:{clean_id}:{secrets.token_hex(24)}"
+            now_ts = time.time()
             self._entries[clean_id] = ExtensionRegistration(
                 extension_id=clean_id,
                 token=token,
                 plugin_id=clean_plugin,
                 capabilities=caps,
-                authorized_accounts=accounts,
-                authorized_roles=roles,
-                authorized_windows=windows,
                 enabled=enabled,
                 is_active=is_active,
-                registered_at=time.time(),
+                registered_at=now_ts,
             )
+            if host_auth and (accounts or roles or windows):
+                self._host_grants[clean_id] = ExtensionAccountGrant(
+                    extension_id=clean_id,
+                    authorized_accounts=accounts,
+                    authorized_roles=roles,
+                    authorized_windows=windows,
+                    granted_capabilities=None,
+                    granted_at=now_ts,
+                )
             return token
 
-    def unregister(self, token_or_id: str) -> bool:
+    def unregister(
+        self,
+        token_or_id: str,
+        *,
+        extension_token: str = "",
+        grant_authority: Any = None,
+    ) -> bool:
         if not isinstance(token_or_id, str) or not token_or_id:
             return False
+        raw = token_or_id.strip()
+        caller_token = extension_token.strip() if isinstance(extension_token, str) else ""
+        host_auth = self._is_host_authorized(grant_authority)
         with self._lock:
-            if token_or_id in self._entries:
-                del self._entries[token_or_id]
-                return True
             for ext_id, entry in tuple(self._entries.items()):
-                if entry.token == token_or_id:
+                if hmac.compare_digest(entry.token, raw):
                     del self._entries[ext_id]
                     return True
+            existing = self._entries.get(raw)
+            if existing is not None:
+                if not host_auth:
+                    if not caller_token:
+                        raise PermissionError("extension_credential_required")
+                    if not hmac.compare_digest(existing.token, caller_token):
+                        raise PermissionError("extension_credential_mismatch")
+                del self._entries[raw]
+                return True
             return False
 
-    def set_enabled(self, extension_id: str, enabled: bool) -> bool:
+    def set_enabled(
+        self,
+        extension_id: str,
+        enabled: bool,
+        *,
+        extension_token: str = "",
+        grant_authority: Any = None,
+    ) -> bool:
         if not isinstance(extension_id, str) or not extension_id.strip() or not isinstance(enabled, bool):
             return False
         clean_id = extension_id.strip()
+        caller_token = extension_token.strip() if isinstance(extension_token, str) else ""
+        host_auth = self._is_host_authorized(grant_authority)
         with self._lock:
             existing = self._entries.get(clean_id)
             if existing is None or self._closed:
                 return False
+            if not host_auth:
+                if not caller_token:
+                    raise PermissionError("extension_credential_required")
+                if not hmac.compare_digest(existing.token, caller_token):
+                    raise PermissionError("extension_credential_mismatch")
             self._entries[clean_id] = ExtensionRegistration(
                 extension_id=existing.extension_id,
                 token=existing.token,
                 plugin_id=existing.plugin_id,
                 capabilities=existing.capabilities,
-                authorized_accounts=existing.authorized_accounts,
-                authorized_roles=existing.authorized_roles,
-                authorized_windows=existing.authorized_windows,
                 enabled=enabled,
                 is_active=existing.is_active,
                 registered_at=existing.registered_at,
             )
             return True
+
+    def grant_accounts(
+        self,
+        extension_id: str,
+        authorized_accounts: Any,
+        *,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        capabilities: Any = None,
+        replace: bool = False,
+        grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        """Host-only grant of authorized accounts/roles/windows (and optional capability ceiling)."""
+        self._require_host_grant_authority(grant_authority)
+        if not isinstance(extension_id, str) or not _EXTENSION_ID_RE.fullmatch(extension_id.strip()):
+            raise ValueError("extension_id must match ^[A-Za-z][A-Za-z0-9_.:-]{0,119}$")
+        clean_id = extension_id.strip()
+        new_accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
+        new_roles = _normalize_id_set(authorized_roles, label="authorized_roles") if authorized_roles is not None else None
+        new_windows = _normalize_id_set(authorized_windows, label="authorized_windows") if authorized_windows is not None else None
+        new_caps = _normalize_capability_set(capabilities) if capabilities is not None else None
+        with self._lock:
+            if self._closed or not self._host_active():
+                raise ValueError("extension registry is closed")
+            existing = self._host_grants.get(clean_id)
+            prev_accounts = existing.authorized_accounts if existing is not None else frozenset()
+            prev_roles = existing.authorized_roles if existing is not None else frozenset()
+            prev_windows = existing.authorized_windows if existing is not None else frozenset()
+            prev_caps = existing.granted_capabilities if existing is not None else None
+            merged_accounts = new_accounts if replace else (prev_accounts | new_accounts)
+            merged_roles = (
+                (frozenset() if replace else prev_roles)
+                if new_roles is None
+                else (new_roles if replace else (prev_roles | new_roles))
+            )
+            merged_windows = (
+                (frozenset() if replace else prev_windows)
+                if new_windows is None
+                else (new_windows if replace else (prev_windows | new_windows))
+            )
+            if new_caps is None:
+                merged_caps = None if replace else prev_caps
+            elif replace or prev_caps is None:
+                merged_caps = new_caps
+            else:
+                merged_caps = prev_caps | new_caps
+            updated = ExtensionAccountGrant(
+                extension_id=clean_id,
+                authorized_accounts=merged_accounts,
+                authorized_roles=merged_roles,
+                authorized_windows=merged_windows,
+                granted_capabilities=merged_caps,
+                granted_at=time.time(),
+            )
+            self._host_grants[clean_id] = updated
+        return {
+            "ok": True,
+            "extension_id": updated.extension_id,
+            "authorized_accounts": sorted(updated.authorized_accounts),
+            "authorized_roles": sorted(updated.authorized_roles),
+            "authorized_windows": sorted(updated.authorized_windows),
+            "granted_capabilities": sorted(updated.granted_capabilities) if updated.granted_capabilities is not None else None,
+        }
+
+    def revoke_accounts(
+        self,
+        extension_id: str,
+        *,
+        authorized_accounts: Any = None,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        """Host-only revocation of full or partial extension account/role/window grants."""
+        self._require_host_grant_authority(grant_authority)
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            raise ValueError("extension_id must be a non-empty string")
+        clean_id = extension_id.strip()
+        rem_accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts") if authorized_accounts is not None else None
+        rem_roles = _normalize_id_set(authorized_roles, label="authorized_roles") if authorized_roles is not None else None
+        rem_windows = _normalize_id_set(authorized_windows, label="authorized_windows") if authorized_windows is not None else None
+        with self._lock:
+            if self._closed:
+                return {
+                    "ok": True,
+                    "extension_id": clean_id,
+                    "authorized_accounts": [],
+                    "authorized_roles": [],
+                    "authorized_windows": [],
+                    "revoked": True,
+                }
+            if rem_accounts is None and rem_roles is None and rem_windows is None:
+                existed = self._host_grants.pop(clean_id, None) is not None
+                return {
+                    "ok": True,
+                    "extension_id": clean_id,
+                    "authorized_accounts": [],
+                    "authorized_roles": [],
+                    "authorized_windows": [],
+                    "revoked": existed,
+                }
+            existing = self._host_grants.get(clean_id)
+            if existing is None:
+                return {
+                    "ok": True,
+                    "extension_id": clean_id,
+                    "authorized_accounts": [],
+                    "authorized_roles": [],
+                    "authorized_windows": [],
+                    "revoked": False,
+                }
+            next_accounts = existing.authorized_accounts - (rem_accounts or frozenset())
+            next_roles = existing.authorized_roles - (rem_roles or frozenset())
+            next_windows = existing.authorized_windows - (rem_windows or frozenset())
+            updated = ExtensionAccountGrant(
+                extension_id=clean_id,
+                authorized_accounts=next_accounts,
+                authorized_roles=next_roles,
+                authorized_windows=next_windows,
+                granted_capabilities=existing.granted_capabilities,
+                granted_at=time.time(),
+            )
+            self._host_grants[clean_id] = updated
+        return {
+            "ok": True,
+            "extension_id": updated.extension_id,
+            "authorized_accounts": sorted(updated.authorized_accounts),
+            "authorized_roles": sorted(updated.authorized_roles),
+            "authorized_windows": sorted(updated.authorized_windows),
+            "revoked": True,
+        }
 
     def bind_accounts(
         self,
@@ -2610,51 +2808,28 @@ class ExtensionRegistry:
         *,
         authorized_roles: Any = None,
         authorized_windows: Any = None,
+        capabilities: Any = None,
         replace: bool = False,
+        grant_authority: Any = None,
     ) -> dict[str, Any]:
+        self._require_host_grant_authority(grant_authority)
         if not isinstance(extension_id, str) or not extension_id.strip():
             raise ValueError("extension_id must be a non-empty string")
         clean_id = extension_id.strip()
-        new_accounts = _normalize_id_set(authorized_accounts, label="authorized_accounts")
-        new_roles = _normalize_id_set(authorized_roles, label="authorized_roles") if authorized_roles is not None else None
-        new_windows = _normalize_id_set(authorized_windows, label="authorized_windows") if authorized_windows is not None else None
         with self._lock:
             if self._closed or not self._host_active():
                 raise ValueError("extension registry is closed")
-            existing = self._entries.get(clean_id)
-            if existing is None:
+            if clean_id not in self._entries:
                 raise KeyError(f"unregistered_extension:{clean_id}")
-            merged_accounts = new_accounts if replace else (existing.authorized_accounts | new_accounts)
-            merged_roles = (
-                existing.authorized_roles
-                if new_roles is None
-                else (new_roles if replace else (existing.authorized_roles | new_roles))
-            )
-            merged_windows = (
-                existing.authorized_windows
-                if new_windows is None
-                else (new_windows if replace else (existing.authorized_windows | new_windows))
-            )
-            updated = ExtensionRegistration(
-                extension_id=existing.extension_id,
-                token=existing.token,
-                plugin_id=existing.plugin_id,
-                capabilities=existing.capabilities,
-                authorized_accounts=merged_accounts,
-                authorized_roles=merged_roles,
-                authorized_windows=merged_windows,
-                enabled=existing.enabled,
-                is_active=existing.is_active,
-                registered_at=existing.registered_at,
-            )
-            self._entries[clean_id] = updated
-        return {
-            "ok": True,
-            "extension_id": updated.extension_id,
-            "authorized_accounts": sorted(updated.authorized_accounts),
-            "authorized_roles": sorted(updated.authorized_roles),
-            "authorized_windows": sorted(updated.authorized_windows),
-        }
+        return self.grant_accounts(
+            clean_id,
+            authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            capabilities=capabilities,
+            replace=replace,
+            grant_authority=grant_authority,
+        )
 
     def get(self, extension_id: str) -> ExtensionRegistration | None:
         if not isinstance(extension_id, str) or not extension_id.strip():
@@ -2663,6 +2838,14 @@ class ExtensionRegistry:
             if self._closed:
                 return None
             return self._entries.get(extension_id.strip())
+
+    def get_grant(self, extension_id: str) -> ExtensionAccountGrant | None:
+        if not isinstance(extension_id, str) or not extension_id.strip():
+            return None
+        with self._lock:
+            if self._closed or not self._host_active():
+                return None
+            return self._host_grants.get(extension_id.strip())
 
     def _active_entry(self, extension_id: Any) -> tuple[ExtensionRegistration | None, str]:
         if self._closed or not self._host_active():
@@ -2678,12 +2861,26 @@ class ExtensionRegistry:
             return None, "unregistered_extension"
         return entry, "authorized"
 
-    def validate_caller(self, extension_id: Any, *, capability: str) -> tuple[ExtensionRegistration | None, str]:
+    def validate_caller(
+        self,
+        extension_id: Any,
+        *,
+        capability: str,
+        extension_token: Any = "",
+    ) -> tuple[ExtensionRegistration | None, str]:
         entry, err = self._active_entry(extension_id)
         if entry is None:
             return None, err
+        if not isinstance(extension_token, str) or not extension_token.strip():
+            return None, "extension_credential_required"
+        if not hmac.compare_digest(entry.token, extension_token.strip()):
+            return None, "extension_credential_mismatch"
         clean_cap = str(capability or "").strip().lower()
         if not clean_cap or clean_cap not in entry.capabilities:
+            return None, "capability_denied"
+        with self._lock:
+            grant = self._host_grants.get(entry.extension_id)
+        if grant is not None and grant.granted_capabilities is not None and clean_cap not in grant.granted_capabilities:
             return None, "capability_denied"
         return entry, "authorized"
 
@@ -2697,26 +2894,35 @@ class ExtensionRegistry:
         require_account: bool = True,
     ) -> tuple[bool, str]:
         if isinstance(entry_or_id, ExtensionRegistration):
-            entry = entry_or_id
             if self._closed or not self._host_active():
                 return False, "lifecycle_stopped"
-            if not entry.enabled or not _check_is_active(entry.is_active):
+            with self._lock:
+                live = self._entries.get(entry_or_id.extension_id)
+                grant = self._host_grants.get(entry_or_id.extension_id)
+            if live is None or not hmac.compare_digest(live.token, entry_or_id.token):
+                return False, "unregistered_extension"
+            if not live.enabled or not _check_is_active(live.is_active):
                 return False, "unregistered_extension"
         else:
             entry, err = self._active_entry(entry_or_id)
             if entry is None:
                 return False, err
+            with self._lock:
+                grant = self._host_grants.get(entry.extension_id)
         clean_account = str(account_id or "").strip()
         clean_role = str(role_id or "").strip()
         clean_windows = {str(w or "").strip() for w in window_ids if isinstance(w, str) and w.strip()}
+        granted_accounts = grant.authorized_accounts if grant is not None else frozenset()
+        granted_roles = grant.authorized_roles if grant is not None else frozenset()
+        granted_windows = grant.authorized_windows if grant is not None else frozenset()
         if require_account:
-            if not clean_account or not entry.authorized_accounts or clean_account not in entry.authorized_accounts:
+            if not clean_account or not granted_accounts or clean_account not in granted_accounts:
                 return False, "account_not_authorized"
-        if entry.authorized_roles:
-            if not clean_role or clean_role not in entry.authorized_roles:
+        if granted_roles:
+            if not clean_role or clean_role not in granted_roles:
                 return False, "account_not_authorized"
-        if entry.authorized_windows:
-            if not clean_windows or not entry.authorized_windows.intersection(clean_windows):
+        if granted_windows:
+            if not clean_windows or not granted_windows.intersection(clean_windows):
                 return False, "account_not_authorized"
         return True, "authorized"
 
@@ -2725,12 +2931,17 @@ class ExtensionRegistry:
         extension_id: Any,
         *,
         capability: str,
+        extension_token: Any = "",
         account_id: str = "",
         role_id: str = "",
         window_ids: tuple[str, ...] = (),
         require_account: bool = True,
     ) -> tuple[bool, str]:
-        entry, err = self.validate_caller(extension_id, capability=capability)
+        entry, err = self.validate_caller(
+            extension_id,
+            capability=capability,
+            extension_token=extension_token,
+        )
         if entry is None:
             return False, err
         return self.authorize_target(
@@ -2746,14 +2957,18 @@ class ExtensionRegistry:
             return []
         with self._lock:
             ordered = sorted(self._entries.values(), key=lambda e: e.extension_id)
-        return [
-            {
+            grants = dict(self._host_grants)
+        result: list[dict[str, Any]] = []
+        for entry in ordered:
+            grant = grants.get(entry.extension_id)
+            result.append({
                 "extension_id": entry.extension_id,
                 "plugin_id": entry.plugin_id,
                 "capabilities": sorted(entry.capabilities),
-                "authorized_accounts": sorted(entry.authorized_accounts),
-                "authorized_roles": sorted(entry.authorized_roles),
-                "authorized_windows": sorted(entry.authorized_windows),
+                "authorized_accounts": sorted(grant.authorized_accounts) if grant is not None else [],
+                "authorized_roles": sorted(grant.authorized_roles) if grant is not None else [],
+                "authorized_windows": sorted(grant.authorized_windows) if grant is not None else [],
+                "host_granted": bool(grant is not None and grant.authorized_accounts),
                 "enabled": entry.enabled,
                 "active": (
                     not self._closed
@@ -2761,14 +2976,192 @@ class ExtensionRegistry:
                     and entry.enabled
                     and _check_is_active(entry.is_active)
                 ),
-            }
-            for entry in ordered
-        ]
+            })
+        return result
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._entries.clear()
+            self._host_grants.clear()
+
+
+def negotiate_cep_capabilities(
+    host_capabilities: Mapping[str, Any] | None,
+    *,
+    client_versions: Any = (CEP_V2_PROTOCOL_VERSION, CEP_V1_PROTOCOL_VERSION),
+    required_primitives: Any = (),
+    required_capabilities: Any = (),
+    expected_api_version: str = "",
+) -> dict[str, Any]:
+    """Validate CEP client negotiation against both legacy and dual-stack capability fields.
+
+    Inspects legacy fields (``cep_protocol_version``, ``cep_version``, ``cep_primitives``,
+    ``api_version``, ``lifecycle_state``) alongside dual-stack v2 fields
+    (``supported_cep_versions``, ``cep``, ``cep_v2_version``, ``protocols.cep``,
+    ``extension_data_capabilities``). Never fabricates ``cep.v2`` on a legacy v1-only host.
+    """
+    def _fail(code: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "negotiated_version": "",
+            "error": code,
+            "reason": code,
+            **extra,
+        }
+
+    if not isinstance(host_capabilities, Mapping):
+        return _fail("invalid_capabilities")
+
+    lifecycle = str(host_capabilities.get("lifecycle_state") or "").strip().lower()
+    if lifecycle == "stopped":
+        return _fail("lifecycle_stopped")
+
+    if expected_api_version:
+        host_api_ver = str(host_capabilities.get("api_version") or "").strip()
+        if host_api_ver != str(expected_api_version).strip():
+            return _fail("api_version_mismatch", host_api_version=host_api_ver)
+
+    def _clean_version(raw: Any) -> str:
+        if not isinstance(raw, str):
+            return ""
+        text = raw.strip().lower()
+        return text if _CEP_VERSION_RE.fullmatch(text) else ""
+
+    if isinstance(client_versions, str):
+        raw_client_versions = [client_versions]
+    elif isinstance(client_versions, (list, tuple)):
+        raw_client_versions = list(client_versions)
+    else:
+        return _fail("invalid_client_versions")
+    req_versions: list[str] = []
+    for item in raw_client_versions:
+        ver = _clean_version(item)
+        if not ver:
+            return _fail("invalid_client_versions")
+        if ver not in req_versions:
+            req_versions.append(ver)
+    if not req_versions:
+        return _fail("invalid_client_versions")
+
+    legacy_proto = _clean_version(host_capabilities.get("cep_protocol_version"))
+    legacy_catalog = _clean_version(host_capabilities.get("cep_version"))
+    legacy_version = legacy_proto or legacy_catalog
+
+    host_versions: list[str] = []
+
+    def _add_host_ver(val: Any) -> None:
+        v = _clean_version(val)
+        if v and v not in host_versions:
+            host_versions.append(v)
+
+    if legacy_proto:
+        _add_host_ver(legacy_proto)
+    if legacy_catalog:
+        _add_host_ver(legacy_catalog)
+
+    has_v2_version_fields = False
+    raw_supported = host_capabilities.get("supported_cep_versions")
+    if isinstance(raw_supported, (list, tuple, set, frozenset)):
+        for item in raw_supported:
+            v = _clean_version(item)
+            if v:
+                has_v2_version_fields = True
+                _add_host_ver(v)
+    for key in ("cep", "cep_v2_version"):
+        v = _clean_version(host_capabilities.get(key))
+        if v:
+            has_v2_version_fields = True
+            _add_host_ver(v)
+    protocols = host_capabilities.get("protocols")
+    if isinstance(protocols, Mapping):
+        v = _clean_version(protocols.get("cep"))
+        if v:
+            has_v2_version_fields = True
+            _add_host_ver(v)
+
+    if not host_versions:
+        return _fail("cep_version_missing", host_versions=[])
+
+    chosen = next((v for v in req_versions if v in host_versions), "")
+    if not chosen:
+        return _fail(
+            "cep_version_unsupported",
+            legacy_version=legacy_version,
+            host_versions=host_versions,
+            using_legacy_fields=bool(legacy_version and not has_v2_version_fields),
+        )
+
+    def _clean_str_list(raw: Any, label: str) -> tuple[list[str] | None, str]:
+        if raw is None or raw == ():
+            return [], ""
+        if isinstance(raw, str):
+            items = [raw]
+        elif isinstance(raw, (list, tuple, set, frozenset)):
+            items = list(raw)
+        else:
+            return None, f"invalid_{label}"
+        cleaned: list[str] = []
+        for item in items:
+            if not isinstance(item, str) or not item.strip():
+                return None, f"invalid_{label}"
+            val = item.strip()
+            if val not in cleaned:
+                cleaned.append(val)
+        return cleaned, ""
+
+    req_prims, prim_err = _clean_str_list(required_primitives, "required_primitives")
+    if prim_err or req_prims is None:
+        return _fail(prim_err or "invalid_required_primitives")
+    if req_prims:
+        raw_host_prims = host_capabilities.get("cep_primitives")
+        host_prims = (
+            {str(p).strip() for p in raw_host_prims if isinstance(p, str) and p.strip()}
+            if isinstance(raw_host_prims, (list, tuple, set, frozenset))
+            else set()
+        )
+        missing_prims = [p for p in req_prims if p not in host_prims]
+        if missing_prims:
+            return _fail(
+                "missing_primitives",
+                negotiated_candidate=chosen,
+                legacy_version=legacy_version,
+                host_versions=host_versions,
+                missing_primitives=missing_prims,
+                using_legacy_fields=bool(legacy_version and not has_v2_version_fields),
+            )
+
+    req_caps, cap_err = _clean_str_list(required_capabilities, "required_capabilities")
+    if cap_err or req_caps is None:
+        return _fail(cap_err or "invalid_required_capabilities")
+    if req_caps:
+        raw_host_caps = host_capabilities.get("extension_data_capabilities")
+        host_caps = (
+            {str(c).strip().lower() for c in raw_host_caps if isinstance(c, str) and c.strip()}
+            if isinstance(raw_host_caps, (list, tuple, set, frozenset))
+            else set()
+        )
+        missing_caps = [c for c in req_caps if c.lower() not in host_caps]
+        if missing_caps:
+            return _fail(
+                "missing_capabilities",
+                negotiated_candidate=chosen,
+                legacy_version=legacy_version,
+                host_versions=host_versions,
+                missing_capabilities=missing_caps,
+                using_legacy_fields=bool(legacy_version and not has_v2_version_fields),
+            )
+
+    return {
+        "ok": True,
+        "negotiated_version": chosen,
+        "legacy_version": legacy_version,
+        "host_versions": host_versions,
+        "using_legacy_fields": bool(legacy_version and not has_v2_version_fields),
+        "primitives_verified": req_prims,
+        "capabilities_verified": [c.lower() for c in req_caps],
+        "reason": "negotiated",
+    }
 
 
 @dataclass(frozen=True)
@@ -3827,6 +4220,7 @@ class ProactiveAbilityEntry:
     is_active: Callable[[], Any] | None = None
     timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS
     extension_id: str = ""
+    extension_token: str = ""
 
 
 class ProactiveAbilityRegistry:
@@ -3865,6 +4259,7 @@ class ProactiveAbilityRegistry:
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
         extension_id: str = "",
+        extension_token: str = "",
     ) -> str:
         if not isinstance(ability_id, str) or not _ABILITY_ID_RE.fullmatch(ability_id.strip()):
             raise ValueError("ability_id must match ^[A-Za-z][A-Za-z0-9_.-]{0,63}$")
@@ -3902,6 +4297,7 @@ class ProactiveAbilityRegistry:
             raise ValueError("probability must be a finite number in [0.0, 1.0]")
         timeout = _validate_timeout(timeout_seconds)
         clean_ext = _normalize_optional_id(extension_id, label="extension_id", max_len=120)
+        clean_ext_tok = extension_token.strip() if isinstance(extension_token, str) else ""
 
         with self._lock:
             if self._closed or not self._host_active():
@@ -3923,6 +4319,7 @@ class ProactiveAbilityRegistry:
                 is_active=is_active,
                 timeout_seconds=timeout,
                 extension_id=clean_ext,
+                extension_token=clean_ext_tok,
             )
             return token
 
@@ -4030,6 +4427,7 @@ class ProactiveAbilityRegistry:
                 allowed, _reason = self._authorize_fn(
                     entry.extension_id,
                     capability=EXTENSION_CAPABILITY_PROACTIVE_ABILITY,
+                    extension_token=entry.extension_token,
                     account_id=clean_user,
                     role_id=clean_role,
                     window_ids=win_tuple,
@@ -4236,6 +4634,8 @@ class CompanionExtensionBus:
     """Unified CEP v2 microkernel coordinating all extension registries."""
 
     protocol_version = CEP_PROTOCOL_VERSION
+    legacy_protocol_version = CEP_V1_PROTOCOL_VERSION
+    supported_protocol_versions = SUPPORTED_CEP_VERSIONS
 
     def __init__(
         self,
@@ -4244,12 +4644,13 @@ class CompanionExtensionBus:
         host_active: Callable[[], bool] = lambda: True,
         owner: Any = None,
         install: bool = True,
+        grant_authority: Any = None,
     ):
         self.host_context = host_context
         self._host_active = host_active
         self.owner = owner
         self._closed = False
-        self.extensions = ExtensionRegistry(host_active=self.is_live)
+        self.extensions = ExtensionRegistry(host_active=self.is_live, grant_authority=grant_authority)
         self.context_providers = ContextProviderRegistry(host_active=self.is_live)
         self.events = ExtensionEventBus(host_active=self.is_live)
         self.gateway_extensions = GatewayExtensionRegistry(host_active=self.is_live)
@@ -4547,14 +4948,16 @@ class CompanionExtensionBus:
             for entry in self.mobile_game_providers.active_entries()
         ]
         return {
-            "cep_version": self.protocol_version,
+            "cep_version": self.legacy_protocol_version,
+            "cep_v2_version": self.protocol_version,
+            "supported_cep_versions": list(self.supported_protocol_versions),
             "gateway_extensions": gw_list,
             "actions": actions_by_ns,
             "media_resolvers": media_list,
             "game_providers": game_list,
         }
 
-    # CEP v2: Extension identity & authorized-account registration
+    # CEP v2: Extension identity credentials & host-granted account scopes
     def register_extension(
         self,
         extension_id: str,
@@ -4566,6 +4969,8 @@ class CompanionExtensionBus:
         plugin_id: str = "",
         enabled: bool = True,
         is_active: Callable[[], Any] | None = None,
+        extension_token: str = "",
+        grant_authority: Any = None,
     ) -> str:
         return self.extensions.register(
             extension_id,
@@ -4576,13 +4981,75 @@ class CompanionExtensionBus:
             plugin_id=plugin_id,
             enabled=enabled,
             is_active=is_active,
+            extension_token=extension_token,
+            grant_authority=grant_authority,
         )
 
-    def unregister_extension(self, token_or_id: str) -> bool:
-        return self.extensions.unregister(token_or_id)
+    def unregister_extension(
+        self,
+        token_or_id: str,
+        *,
+        extension_token: str = "",
+        grant_authority: Any = None,
+    ) -> bool:
+        return self.extensions.unregister(
+            token_or_id,
+            extension_token=extension_token,
+            grant_authority=grant_authority,
+        )
 
-    def set_extension_enabled(self, extension_id: str, enabled: bool) -> bool:
-        return self.extensions.set_enabled(extension_id, enabled)
+    def set_extension_enabled(
+        self,
+        extension_id: str,
+        enabled: bool,
+        *,
+        extension_token: str = "",
+        grant_authority: Any = None,
+    ) -> bool:
+        return self.extensions.set_enabled(
+            extension_id,
+            enabled,
+            extension_token=extension_token,
+            grant_authority=grant_authority,
+        )
+
+    def grant_extension_accounts(
+        self,
+        extension_id: str,
+        authorized_accounts: Any,
+        *,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        capabilities: Any = None,
+        replace: bool = False,
+        grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        return self.extensions.grant_accounts(
+            extension_id,
+            authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            capabilities=capabilities,
+            replace=replace,
+            grant_authority=grant_authority,
+        )
+
+    def revoke_extension_accounts(
+        self,
+        extension_id: str,
+        *,
+        authorized_accounts: Any = None,
+        authorized_roles: Any = None,
+        authorized_windows: Any = None,
+        grant_authority: Any = None,
+    ) -> dict[str, Any]:
+        return self.extensions.revoke_accounts(
+            extension_id,
+            authorized_accounts=authorized_accounts,
+            authorized_roles=authorized_roles,
+            authorized_windows=authorized_windows,
+            grant_authority=grant_authority,
+        )
 
     def bind_extension_accounts(
         self,
@@ -4591,14 +5058,18 @@ class CompanionExtensionBus:
         *,
         authorized_roles: Any = None,
         authorized_windows: Any = None,
+        capabilities: Any = None,
         replace: bool = False,
+        grant_authority: Any = None,
     ) -> dict[str, Any]:
         return self.extensions.bind_accounts(
             extension_id,
             authorized_accounts,
             authorized_roles=authorized_roles,
             authorized_windows=authorized_windows,
+            capabilities=capabilities,
             replace=replace,
+            grant_authority=grant_authority,
         )
 
     def list_extensions(self) -> list[dict[str, Any]]:
@@ -4609,6 +5080,7 @@ class CompanionExtensionBus:
         extension_id: Any,
         *,
         capability: str,
+        extension_token: Any = "",
         account_id: str = "",
         role_id: str = "",
         window_ids: tuple[str, ...] = (),
@@ -4617,6 +5089,7 @@ class CompanionExtensionBus:
         return self.extensions.authorize(
             extension_id,
             capability=capability,
+            extension_token=extension_token,
             account_id=account_id,
             role_id=role_id,
             window_ids=window_ids,
@@ -4853,6 +5326,7 @@ class CompanionExtensionBus:
         is_active: Callable[[], Any] | None = None,
         timeout_seconds: float = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
         extension_id: str = "",
+        extension_token: str = "",
     ) -> str:
         return self.proactive_abilities.register(
             ability_id,
@@ -4869,6 +5343,7 @@ class CompanionExtensionBus:
             is_active=is_active,
             timeout_seconds=timeout_seconds,
             extension_id=extension_id,
+            extension_token=extension_token,
         )
 
     def unregister_proactive_ability(self, token_or_id: str) -> bool:
@@ -5048,6 +5523,7 @@ def shared_extension_bus(
     host_active: Callable[[], bool] = lambda: True,
     owner: Any = None,
     claim: bool = True,
+    grant_authority: Any = None,
 ) -> CompanionExtensionBus:
     """Return the single live CompanionExtensionBus for this host generation."""
     try:
@@ -5055,15 +5531,33 @@ def shared_extension_bus(
     except Exception:
         active = False
     if not active:
-        return CompanionExtensionBus(host_context, host_active=host_active, owner=owner, install=False)
+        return CompanionExtensionBus(
+            host_context,
+            host_active=host_active,
+            owner=owner,
+            install=False,
+            grant_authority=grant_authority,
+        )
     existing = getattr(host_context, EXTENSION_BUS_ATTRIBUTE, None) if host_context is not None else None
     existing_live = isinstance(existing, CompanionExtensionBus) and existing.is_live()
     if existing_live:
         if owner is None or existing.owner is owner:
             return existing
         if not claim:
-            return CompanionExtensionBus(host_context, host_active=host_active, owner=owner, install=False)
-    return CompanionExtensionBus(host_context, host_active=host_active, owner=owner, install=True)
+            return CompanionExtensionBus(
+                host_context,
+                host_active=host_active,
+                owner=owner,
+                install=False,
+                grant_authority=grant_authority,
+            )
+    return CompanionExtensionBus(
+        host_context,
+        host_active=host_active,
+        owner=owner,
+        install=True,
+        grant_authority=grant_authority,
+    )
 
 
 __all__ = [
@@ -5081,6 +5575,8 @@ __all__ = [
     "ActivityLeaseEntry",
     "ActivityLeaseRegistry",
     "CEP_PROTOCOL_VERSION",
+    "CEP_V1_PROTOCOL_VERSION",
+    "CEP_V2_PROTOCOL_VERSION",
     "CompanionExtensionBus",
     "ContextProviderEntry",
     "ContextProviderRegistry",
@@ -5107,6 +5603,7 @@ __all__ = [
     "EXTERNAL_STATE_MAX_SUMMARY_CHARS",
     "EXTERNAL_STATE_PROTOCOL_VERSION",
     "EventSubscription",
+    "ExtensionAccountGrant",
     "ExtensionEventBus",
     "ExtensionRegistration",
     "ExtensionRegistry",
@@ -5128,6 +5625,7 @@ __all__ = [
     "ProactiveSignalLedger",
     "RESERVED_GATEWAY_PREFIXES",
     "STANDARD_EVENT_TOPICS",
+    "SUPPORTED_CEP_VERSIONS",
     "UIExtensionCardEntry",
     "UIExtensionCardRegistry",
     "WORLD_GLOBE_CACHE_TTL_SECONDS",
@@ -5136,6 +5634,7 @@ __all__ = [
     "WORLD_GLOBE_TIMEOUT_SECONDS",
     "desensitize_for_group",
     "extension_bus_for",
+    "negotiate_cep_capabilities",
     "sanitize_world_globe_telemetry",
     "shared_extension_bus",
 ]
