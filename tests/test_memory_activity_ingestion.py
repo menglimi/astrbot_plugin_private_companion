@@ -89,6 +89,57 @@ class ActivityMemoryTests(MemoryFixture, unittest.IsolatedAsyncioTestCase):
         links = self.runtime.read_all("SELECT input_id FROM source_dependencies WHERE dependent_id = ?", (view["view_id"],))
         self.assertIn(source.source_id, [r["input_id"] for r in links])
 
+    def test_new_and_existing_video_receipts_recall_the_watch_without_the_plot(self):
+        title = "一起看了《列车纪录片》"
+        checkpoint = "作者：旅人；内容：画面中的乘客突发低血糖，旁人递了巧克力。"
+        for legacy in (True, False):
+            activity_id = "video-watch-" + ("old" if legacy else "new")
+            operation = activity_id + ":completed"
+            activity = self.reader.life.add_activity(RoleActivity(
+                activity_id, self.owner.persona_id, self.context.scope, NOW, State.ACTIVE, description=title,
+            ))
+            self.complete(activity, operation=operation, checkpoint=checkpoint)
+            if legacy:
+                original_read = self.producer.reader.read
+
+                def read_legacy(*args, **kwargs):
+                    return original_read(*args, **{**kwargs, "legacy_video_watch": True})
+
+                with patch.object(self.producer.reader, "read", side_effect=read_legacy):
+                    receipt = self.producer.record(self.context, stream="activity", operation_id=operation).unwrap()
+            else:
+                receipt = self.producer.record(self.context, stream="activity", operation_id=operation).unwrap()
+            replay = self.producer.record(self.context, stream="activity", operation_id=operation).unwrap()
+            self.assertEqual(replay, receipt)
+            row = self.runtime.read_one("SELECT document_json FROM memory_views WHERE view_id = ?", (receipt["view_id"],))
+            saved = json.loads(row["document_json"])
+            self.assertEqual(any("低血糖" in item["text"] for item in saved["statements"]), legacy)
+            self.assertEqual(self.reader.life.activity(activity_id, owner=self.owner).checkpoint, checkpoint)
+
+        result = self.query("列车纪录片")
+        self.assertEqual(len(result["items"]), 2)
+        for viewed in result["items"]:
+            self.assertEqual(viewed["perspective"], "video_watch_receipt")
+            self.assertIn(title, viewed["title"])
+            self.assertEqual(len(viewed["statements"]), 1)
+            self.assertNotIn("低血糖", viewed["statements"][0]["text"])
+            source = self.service.query.source(self.context, "activity-query",
+                                               handle=viewed["statements"][0]["sources"][0]).unwrap()
+            self.assertEqual(source["perspective"], "video_watch_receipt")
+            self.assertIn("从视频里看到", source["meaning"])
+        self.assertEqual(self.query("低血糖")["items"], [])
+
+        event = self.event("你看过列车纪录片吗？")
+        snapshot = self.service.context.capture(self.context, "watch-recall", (event.source,), self.deadline)
+        gathered = self.service.context.contributions(snapshot, self.context)
+        memory = [json.loads(item.payload) for item in gathered if item.purpose == "current_experience"]
+        self.assertTrue(memory)
+        self.assertTrue(all(item["perspective"] == "video_watch_receipt" for item in memory))
+        self.assertTrue(all("低血糖" not in item["statements"][0]["text"] for item in memory))
+        life = self.reader._activity(self.reader.life.activity("video-watch-old", owner=self.owner), self.context, NOW)
+        self.assertEqual(json.loads(life.payload)["kind"], "video_watch")
+        self.assertNotIn("低血糖", life.payload)
+
     def test_planned_active_paused_cancelled_and_elapsed_time_do_not_complete_an_experience(self):
         planned = self.activity("planned", state=State.PLANNED)
         active = self.activity("paused")

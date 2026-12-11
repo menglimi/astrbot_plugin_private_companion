@@ -10,6 +10,7 @@ from companion_v2.sources.dependencies import link
 from companion_v2.sources.privacy import redact_text
 
 from . import codec
+from .activity_receipts import project_video_watch_experience
 from .models import AtomRef, owner_key, text, timestamp
 
 
@@ -124,6 +125,7 @@ class MemoryExperiences:
                     self.writer.access.evidence(context, codec.evidence(raw))
                 for raw in statement["atoms"]:
                     require(self.writer.read(context, AtomRef(**raw)))
+            document = project_video_watch_experience(view_id, document)
             return {"view_id": view_id, "revision": row["revision"], "source": json.loads(row["source_json"]), **document}
 
     @outcome

@@ -9,6 +9,7 @@ from companion_v2.execution.models import TaskContext, TaskError, digest, encode
 from companion_v2.execution.service import outcome
 
 from . import codec
+from .activity_receipts import RECEIPT_SOURCE_OWNER, VIDEO_WATCH_GUIDANCE, VIDEO_WATCH_PERSPECTIVE
 from .models import AtomRef, Evidence, integer, owner_key, text, timestamp
 from .search import SearchIndex, index_failure
 from .fact_index import FactIndex
@@ -272,6 +273,10 @@ class MemoryQuery:
             result = {"handle": offered, "text": original.payload[offset:end], "start": offset, "end": end,
                 "next_offset": end if end < len(original.payload) else None, "total_chars": len(original.payload),
                 "source": json.loads(encode(evidence.source)), "speaker_id": span.speaker_id, "source_kind": span.source_kind}
+            if original.reference.owner == RECEIPT_SOURCE_OWNER:
+                receipt = json.loads(original.payload.split("\n", 1)[0])
+                if receipt["stream"] == "activity" and receipt["operation_id"].startswith("video-watch-"):
+                    result.update(perspective=VIDEO_WATCH_PERSPECTIVE, meaning=VIDEO_WATCH_GUIDANCE)
             return self._charge(context, session_id, result, read={"handle": offered, "start": offset, "end": end})
 
     @outcome

@@ -39,7 +39,7 @@ class RecallIndex:
     sync_items = 256
     candidate_items = 128
     vector_items = 256
-    projection_version = 3
+    projection_version = 4
 
     def __init__(self, query, objects):
         self.query, self.runtime, self.index, self.objects = query, query.runtime, query.index, objects

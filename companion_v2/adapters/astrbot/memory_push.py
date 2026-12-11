@@ -304,6 +304,8 @@ class AstrBotMemoryPush:
             "metadata": prepared["metadata"],
             "context": memory_context_document(record.context) if record.context is not None else None,
         }
+        if _is_video_watch(record):
+            payload["content"] = _content(record)
         if prepared["visibility"]:
             payload["visibility"] = prepared["visibility"]
         if prepared["subject"] is not None:
@@ -364,8 +366,14 @@ class AstrBotMemoryPush:
         return arguments
 
 
+def _is_video_watch(record: MemoryPushRecord) -> bool:
+    return "video_watch" in record.tags and dict(record.metadata).get("event_type") == "video_watch"
+
+
 def _content(record: MemoryPushRecord) -> str:
     text = record.content.strip()
+    if _is_video_watch(record):
+        text = "观看记录。以下文字描述看过的视频，情节和人物归属于视频内容。\n" + text
     return text[:CONTENT_LIMIT]
 
 

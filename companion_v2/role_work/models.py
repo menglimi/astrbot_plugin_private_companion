@@ -148,6 +148,11 @@ class RoleActivity:
             raise ReferenceValidationError("sleep receipt must belong to a sleep activity")
 
     @property
+    def is_video_watch(self) -> bool:
+        # Video Watch's W3 bridge records an untyped activity under this ID prefix.
+        return self.work is None and self.reading is None and self.activity_id.startswith("video-watch-")
+
+    @property
     def owner(self) -> RoleOwnerRef:
         if self.scope.bot_id is None:
             raise ReferenceValidationError("role activity requires a resolved bot owner")

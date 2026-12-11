@@ -11,11 +11,11 @@ from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 from companion_v2.sources.repositories import _source_from_row
 
-from .activity_receipts import RoleReceiptReader, TABLES
+from .activity_receipts import RECEIPT_SOURCE_OWNER, RoleReceiptReader, TABLES
 from .models import Evidence, owner_key
 
 
-OWNER = "memory.role_activity_receipt"
+OWNER = RECEIPT_SOURCE_OWNER
 SCHEMA = "memory.role-activity-receipt.v1"
 CURSOR_PREFIX = "memory.activity-ingestion.v2:"
 TERMINAL_UNAVAILABLE = frozenset({"source_revoked", "source_expired", "source_dependency_unavailable",
@@ -98,6 +98,16 @@ class MemoryActivityIngestion:
                 and stored.role_binding.role == context.role_binding.role
                 and stored.audience == context.audience)
 
+    def _match_existing_projection(self, record, context, stream, operation_id, experience, at):
+        if self._same_receipt_source(record, context, stream, operation_id, experience):
+            return experience
+        if experience.is_video_watch:
+            # The original bytes and evidence offsets still attest older receipts.
+            legacy = self.reader.read(context, stream, operation_id, at, legacy_video_watch=True)
+            if self._same_receipt_source(record, context, stream, operation_id, legacy):
+                return legacy
+        raise TaskError("memory_activity_context_changed", "original experience retains its captured authority")
+
     @staticmethod
     def _same_private_window_scope(left, right):
         return (left.kind is ScopeKind.PRIVATE and right.kind is ScopeKind.PRIVATE
@@ -147,12 +157,16 @@ class MemoryActivityIngestion:
             experience = self.reader.read(stored_context, value["stream"], value["operation_id"], at)
             if experience is None:
                 raise ValueError("operation is not a completed experience")
+            payload, _ = self._payload(stored_context, value["stream"], value["operation_id"], experience)
+            if record.payload != payload and experience.is_video_watch:
+                legacy = self.reader.read(stored_context, value["stream"], value["operation_id"], at,
+                                          legacy_video_watch=True)
+                payload, _ = self._payload(stored_context, value["stream"], value["operation_id"], legacy)
             for source in experience.sources:
                 # Memory-specific forgetting does not revoke the producer's
                 # original source globally. Respect it throughout this projection.
                 self.memory.writer.access.source(validated_context, source, at=at)
             reference = SourceRef(identity, OWNER, stored_context.scope, VersionRef(identity, 1), experience.occurred_at)
-            payload, _ = self._payload(stored_context, value["stream"], value["operation_id"], experience)
             if (record.reference != reference or record.audience != stored_context.audience
                     or record.payload != payload or record.content_hash != digest(payload)):
                 raise ValueError("original receipt source changed")
@@ -178,8 +192,7 @@ class MemoryActivityIngestion:
             if row is not None:
                 original = _source_from_row(row)
                 require(self.memory.writer.sources.validate_reference(original.reference, observed_at=now))
-                if not self._same_receipt_source(original, context, stream, operation_id, experience):
-                    raise TaskError("memory_activity_context_changed", "original experience retains its captured authority")
+                experience = self._match_existing_projection(original, context, stream, operation_id, experience, now)
                 payload = original.payload
                 offset = original.payload.index("\n") + 1
             else:
