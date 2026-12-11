@@ -844,11 +844,10 @@ class SetupWebAPI:
         profile_summary, preset_summary = self._profile_and_preset_summary(
             session=session, ctx=ctx, username=username,
         )
-        if not state["ready"]:
-            for profile_step, key in (("knowledge", "role_profile_saved"),
-                                      ("relationships", "relationship_profile_saved")):
-                if profile_step in completed and profile_summary.get(key) is False:
-                    completed.remove(profile_step)
+        for profile_step, key in (("knowledge", "role_profile_saved"),
+                                  ("relationships", "relationship_profile_saved")):
+            if profile_step in completed and profile_summary.get(key) is False:
+                completed.remove(profile_step)
         if not confirmed:
             step = "binding"
         elif state["ready"]:

@@ -124,6 +124,18 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(step, completed["data"]["completed"], completed)
                 self.assertNotIn(step, completed["data"]["skipped"])
 
+        # A saved first-run delivery still counts when optional profile content is later cleared.
+        ready_state = {**self.api.progress.read(), "ready": True}
+        with (patch.object(self.api.progress, "read", return_value=ready_state),
+              patch.object(self.api, "_profile_and_preset_summary", return_value=(
+                  {"role_profile_saved": False, "relationship_profile_saved": True}, {},
+              ))):
+            state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "complete")
+        self.assertTrue(state["ready"])
+        self.assertNotIn("knowledge", state["completed"])
+        self.assertIn("relationships", state["completed"])
+
     async def test_invalid_progress_diagnosis_and_confirmed_backup_reset(self):
         path = self.api.progress.path
         path.parent.mkdir(parents=True)
