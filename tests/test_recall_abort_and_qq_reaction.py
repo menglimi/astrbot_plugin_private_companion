@@ -604,9 +604,9 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
     async def asyncTearDown(self):
         await pre_reaction.cancel_all_pre_reply_reactions()
 
-    def prepare_reaction(self, event, *, quotes=(), authorize=None):
+    def prepare_reaction(self, event, *, quotes=(), authorize=None, channel="group"):
         prepare_core_reply_event(
-            event, {"channel": "private", "native_input": NS(quotes=quotes)},
+            event, {"channel": channel, "native_input": NS(quotes=quotes)},
             authorize=authorize or AsyncMock(return_value=Outcome.success(True)),
         )
         self.addCleanup(restore_core_reply_event, event)
@@ -719,18 +719,31 @@ class NegativeOneBotMessageIdAndReactionToolTests(unittest.IsolatedAsyncioTestCa
         self.assertFalse(tg_res["ok"])
         self.assertEqual(tg_res["code"], "platform_unsupported")
 
-        # OneBot platform injects cleanly (idempotent) and respects private_tool_profile="none".
+        # OneBot platform injects cleanly (idempotent) in group chats by default,
+        # hides in private chats by default (allow_private=False), and respects private_tool_profile="none" when enabled.
         ob_event = _FakeEvent(platform="aiocqhttp", message_id=-2066291913)
-        self.prepare_reaction(ob_event)
-        ob_req = NS(func_tool=None, system_prompt="base")
+        self.prepare_reaction(ob_event, channel="group")
+        ob_req = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
         self.assertTrue(inject_qq_emoji_react_tool(ob_event, ob_req))
         self.assertTrue(inject_qq_emoji_react_tool(ob_event, ob_req))
         tool_names = [t.name for t in ob_req.func_tool.tools]
         self.assertEqual(tool_names.count(QQ_EMOJI_REACT_TOOL_NAME), 1)
 
-        ob_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]["private_tool_profile"] = "none"
+        priv_event = _FakeEvent(platform="aiocqhttp", message_id=-2066291914, umo="onebot_qq:FriendMessage:20001")
+        self.prepare_reaction(priv_event, channel="private")
+        priv_default_req = NS(func_tool=None, system_prompt="base")
+        self.assertFalse(inject_qq_emoji_react_tool(priv_event, priv_default_req))
+        self.assertIsNone(priv_default_req.func_tool)
+
+        priv_optin_req = NS(func_tool=None, system_prompt="base")
+        self.assertTrue(
+            inject_qq_emoji_react_tool(priv_event, priv_optin_req, config={"qq_emoji_react": {"allow_private": True}})
+        )
+        priv_event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["prepared"]["private_tool_profile"] = "none"
         none_req = NS(func_tool=None, system_prompt="base")
-        self.assertFalse(inject_qq_emoji_react_tool(ob_event, none_req))
+        self.assertFalse(
+            inject_qq_emoji_react_tool(priv_event, none_req, config={"qq_emoji_react": {"allow_private": True}})
+        )
         self.assertIsNone(none_req.func_tool)
 
         # Adapter returns explicit failure payload -> structured feedback.

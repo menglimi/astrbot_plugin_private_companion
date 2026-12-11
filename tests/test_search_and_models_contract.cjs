@@ -973,6 +973,16 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     assert.equal(loc.root, "#expression-panel-expression-platform");
     assert.ok(loc.hostConfigHint);
   }
+  for (const field of ["max_per_turn", "max_per_message", "max_messages_per_turn", "group_rate_limit_per_min", "pacing_min_ms", "pacing_max_ms", "allow_private"]) {
+    const loc = registry.pluginConfigLocation({section: "qq_emoji_react", field, path: `qq_emoji_react.${field}`});
+    assert.equal(loc.tab, "expression");
+    assert.equal(loc.subtab, "platform");
+    assert.equal(loc.expressionModule, "expression-platform");
+    assert.equal(loc.root, "#pokePolicyWorkspace");
+    assert.equal(loc.targetField, field);
+    assert.match(loc.selector, new RegExp(`#qqEmojiReactPolicySection \\[data-wb-field="${field}"\\]`));
+    assert.ok(loc.hostConfigHint);
+  }
   for (const field of ["enabled", "notify_admin"]) {
     const loc = registry.pluginConfigLocation({section: "qzone_credential_watch", field, path: `qzone_credential_watch.${field}`});
     assert.equal(loc.tab, "action");
@@ -1378,5 +1388,50 @@ test("PR-20: room.editor search/openRoomEditor dispatch and expanded SEARCH_EXTE
     "data-output-native-field",
   ]) {
     assert.ok(selectorStr.includes(`[${attr}]`), `SEARCH_EXTENDED_FIELD_SELECTOR missing [${attr}]`);
+  }
+});
+
+test("qq_emoji_react Chinese search queries rank in top results and target #pokePolicyWorkspace", () => {
+  const h = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});
+  const engine = h.window.CompanionSearchEngine;
+  const registry = h.window.CompanionSearchRegistry;
+  registry.setCatalog({
+    plugin_config: [
+      {path: "qq_emoji_react.max_per_turn", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_per_turn", label: "单轮最多贴表情数", hint: "0 表示不限制"},
+      {path: "qq_emoji_react.max_per_message", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_per_message", label: "单条消息最多贴表情数", hint: "0 跟随 QQ 协议上限"},
+      {path: "qq_emoji_react.max_messages_per_turn", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_messages_per_turn", label: "单轮最多跨消息数", hint: "0 表示不限制"},
+      {path: "qq_emoji_react.group_rate_limit_per_min", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "group_rate_limit_per_min", label: "同群每分钟防风控上限", hint: "默认 40，0 关闭限频"},
+      {path: "qq_emoji_react.pacing_min_ms", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "pacing_min_ms", label: "连贴最小点击间隔（毫秒）", hint: "默认 220"},
+      {path: "qq_emoji_react.pacing_max_ms", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "pacing_max_ms", label: "连贴最大点击间隔（毫秒）", hint: "默认 450"},
+      {path: "qq_emoji_react.allow_private", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "allow_private", label: "允许私聊贴表情", hint: "默认关闭"},
+    ],
+  });
+  const index = engine.prepare(
+    registry.collectSettings(),
+    item => ({
+      title: item.label,
+      subtitle: `${item.sectionTitle} ${item.help}`,
+      aliases: [item.field, ...(item.aliases || [])],
+      keys: [item.field],
+    }),
+  );
+  for (const [query, expectedField] of [
+    ["贴表情", "qq_emoji_react.max_per_turn"],
+    ["表情上限", "qq_emoji_react.max_per_turn"],
+    ["qq_emoji_react", "qq_emoji_react.max_per_turn"],
+    ["私聊贴表情", "qq_emoji_react.allow_private"],
+    ["连贴间隔", "qq_emoji_react.pacing_min_ms"],
+    ["表情限频", "qq_emoji_react.group_rate_limit_per_min"],
+  ]) {
+    const hits = engine.search(index, query, {limit: 7});
+    assert.ok(hits.length > 0, `Expected hits for "${query}"`);
+    assert.ok(
+      hits.some(hit => hit.item.field === expectedField),
+      `Expected "${expectedField}" in top 7 for "${query}", got ${JSON.stringify(hits.map(hit => hit.item.field))}`,
+    );
+    const matched = hits.find(hit => hit.item.field === expectedField);
+    assert.equal(matched.item.location.root, "#pokePolicyWorkspace");
+    assert.equal(matched.item.location.expressionModule, "expression-platform");
   }
 });

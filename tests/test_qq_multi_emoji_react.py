@@ -1,27 +1,47 @@
 # -*- coding: utf-8 -*-
-"""Comprehensive tests for multi-emoji & batch QQ bubble reactions (qq_emoji_react)."""
+"""Comprehensive tests for human-like unlimited QQ emoji reactions (qq_emoji_react)."""
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host import qq_emoji_react as mod
 from astrbot_host.qq_emoji_react import (
+    ChannelUnsupportedCache,
+    DEFAULT_ALLOW_PRIVATE,
+    DEFAULT_GROUP_RATE_LIMIT_PER_MIN,
     DEFAULT_JITTER_MAX_SECONDS,
     DEFAULT_JITTER_MIN_SECONDS,
+    DEFAULT_MAX_MESSAGES_PER_TURN,
+    DEFAULT_MAX_PER_MESSAGE,
     DEFAULT_MAX_PER_TURN,
+    DEFAULT_PACING_MAX_MS,
+    DEFAULT_PACING_MIN_MS,
     GroupEmojiRateLimiter,
     QQEmojiReactTool,
     QQ_RETCODE_ALREADY_REACTED,
     QQ_RETCODE_EMOJI_LIMIT_REACHED,
+    RECENT_GROUP_EXPOSED_MAX,
     RecentGroupMessageRegistry,
     inject_qq_emoji_react_tool,
+    read_settings,
     resolve_qq_emoji,
 )
+from astrbot_host.search_catalog import build_search_catalog
 from companion_v2.foundation.outcome import Outcome
+
+
+class ActionFailed(Exception):
+    """Test double matching aiocqhttp.exceptions.ActionFailed shape."""
+
+    def __init__(self, message: str = "", *, info: dict | None = None):
+        super().__init__(message)
+        self.info = info or {}
 
 
 class _FakeBot:
@@ -52,12 +72,17 @@ class _FakeGroupEvent:
         self._platform = "aiocqhttp"
         self._stopped = False
         self._extras: dict = {}
+        self._channel = channel
         self.message_str = text
-        self.unified_msg_origin = f"onebot_qq:GroupMessage:{group_id}"
+        self.unified_msg_origin = (
+            f"onebot_qq:GroupMessage:{group_id}"
+            if channel == "group"
+            else f"onebot_qq:FriendMessage:{sender_id}"
+        )
         self.message_obj = NS(
             message_id=str(message_id),
-            group_id=group_id,
-            type="GroupMessage",
+            group_id=group_id if channel == "group" else "",
+            type="GroupMessage" if channel == "group" else "FriendMessage",
             sender=NS(user_id=sender_id, nickname=sender_name, card=""),
             raw_message={
                 "message_id": message_id,
@@ -86,7 +111,7 @@ class _FakeGroupEvent:
         return self.message_obj.group_id
 
     def is_private_chat(self):
-        return False
+        return self._channel == "private"
 
     def is_stopped(self):
         return self._stopped
@@ -104,7 +129,102 @@ class _FakeGroupEvent:
 
 
 class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
-    def test_unicode_emoji_resolution_supports_distinct_hearts_and_standard_emojis(self):
+    def test_defaults_and_config_roundtrip_and_schema_search_catalog(self):
+        # Verify locked user-approved unlimited defaults.
+        self.assertEqual(DEFAULT_MAX_PER_TURN, 0)
+        self.assertEqual(DEFAULT_MAX_PER_MESSAGE, 0)
+        self.assertEqual(DEFAULT_MAX_MESSAGES_PER_TURN, 0)
+        self.assertEqual(DEFAULT_GROUP_RATE_LIMIT_PER_MIN, 40)
+        self.assertEqual(DEFAULT_PACING_MIN_MS, 220)
+        self.assertEqual(DEFAULT_PACING_MAX_MS, 450)
+        self.assertEqual(DEFAULT_JITTER_MIN_SECONDS, 0.22)
+        self.assertEqual(DEFAULT_JITTER_MAX_SECONDS, 0.45)
+        self.assertIs(DEFAULT_ALLOW_PRIVATE, False)
+        self.assertEqual(RECENT_GROUP_EXPOSED_MAX, 12)
+
+        defaults = read_settings()
+        self.assertEqual(
+            defaults,
+            {
+                "max_per_message": 0,
+                "max_per_turn": 0,
+                "max_messages_per_turn": 0,
+                "group_rate_limit_per_min": 40,
+                "pacing_min_ms": 220,
+                "pacing_max_ms": 450,
+                "allow_private": False,
+            },
+        )
+
+        # Round-trip custom values, clamping, and min > max normalization.
+        parsed = read_settings(
+            {
+                "qq_emoji_react": {
+                    "max_per_turn": 120,
+                    "max_per_message": 25,
+                    "max_messages_per_turn": 15,
+                    "group_rate_limit_per_min": 0,
+                    "pacing_min_ms": 600,
+                    "pacing_max_ms": 300,
+                    "allow_private": True,
+                }
+            }
+        )
+        self.assertEqual(parsed["max_per_turn"], 120)
+        self.assertEqual(parsed["max_per_message"], 25)
+        self.assertEqual(parsed["max_messages_per_turn"], 15)
+        self.assertEqual(parsed["group_rate_limit_per_min"], 0)
+        self.assertEqual(parsed["pacing_min_ms"], 600)
+        self.assertEqual(parsed["pacing_max_ms"], 600)
+        self.assertIs(parsed["allow_private"], True)
+
+        # Legacy prefixed keys still work seamlessly.
+        legacy = read_settings(
+            {
+                "qq_emoji_react_max_per_turn": 9,
+                "qq_emoji_react_group_rate_limit_per_min": 0,
+                "qq_emoji_react_allow_private": True,
+            }
+        )
+        self.assertEqual(legacy["max_per_turn"], 9)
+        self.assertEqual(legacy["group_rate_limit_per_min"], 0)
+        self.assertIs(legacy["allow_private"], True)
+
+        # Verify _conf_schema.json matches approved defaults exactly.
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+        self.assertIn("qq_emoji_react", schema)
+        items = schema["qq_emoji_react"]["items"]
+        self.assertEqual(items["max_per_turn"]["default"], 0)
+        self.assertEqual(items["max_per_message"]["default"], 0)
+        self.assertEqual(items["max_messages_per_turn"]["default"], 0)
+        self.assertEqual(items["group_rate_limit_per_min"]["default"], 40)
+        self.assertEqual(items["pacing_min_ms"]["default"], 220)
+        self.assertEqual(items["pacing_max_ms"]["default"], 450)
+        self.assertIs(items["allow_private"]["default"], False)
+
+        # Verify search_catalog.py exposes all 7 qq_emoji_react keys with rich Chinese aliases.
+        catalog = build_search_catalog({"qq_emoji_react": {"allow_private": False}})
+        by_path = {item["path"]: item for item in catalog["plugin_config"]}
+        expected_fields = (
+            "max_per_turn",
+            "max_per_message",
+            "max_messages_per_turn",
+            "group_rate_limit_per_min",
+            "pacing_min_ms",
+            "pacing_max_ms",
+            "allow_private",
+        )
+        all_aliases: set[str] = set()
+        for field in expected_fields:
+            path = f"qq_emoji_react.{field}"
+            self.assertIn(path, by_path)
+            self.assertTrue(by_path[path]["label"])
+            self.assertTrue(by_path[path]["hint"])
+            all_aliases.update(by_path[path].get("aliases", ()))
+        for required_alias in ("贴表情", "表情上限", "qq_emoji_react", "私聊贴表情", "连贴间隔", "表情限频"):
+            self.assertIn(required_alias, all_aliases)
+
+    def test_unicode_emoji_resolution_and_expanded_alias_table(self):
         self.assertEqual(resolve_qq_emoji("爱心"), (66, "1"))
         self.assertEqual(resolve_qq_emoji("比心"), (319, "1"))
         self.assertEqual(resolve_qq_emoji("💖"), (ord("💖"), "2"))
@@ -114,6 +234,15 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_qq_emoji("🔥"), (ord("🔥"), "2"))
         self.assertEqual(resolve_qq_emoji("🫶"), (ord("🫶"), "2"))
         self.assertEqual(resolve_qq_emoji("🌟"), (ord("🌟"), "2"))
+        # Verify expanded QQ & Unicode aliases easily yield 25+ distinct emojis.
+        sample_25 = [
+            "赞", "爱心", "比心", "笑哭", "微笑", "思考", "ok", "打勾", "疑问", "庆祝",
+            "鼓掌", "玫瑰", "惊讶", "拥抱", "亲亲", "狗头", "崇拜", "害羞", "得意", "西瓜",
+            "喵喵", "樱花", "彩虹", "皇冠", "💖",
+        ]
+        resolved_pairs = [resolve_qq_emoji(name) for name in sample_25]
+        self.assertTrue(all(pair is not None for pair in resolved_pairs), resolved_pairs)
+        self.assertEqual(len(set(resolved_pairs)), 25)
         # Plain CJK characters must never be mistaken for Unicode emojis.
         self.assertIsNone(resolve_qq_emoji("心碎了"))
         self.assertIsNone(resolve_qq_emoji("好"))
@@ -145,20 +274,81 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
             [(p["emoji_id"], p["emoji_type"]) for _, p in bot.calls],
             [(66, "1"), (319, "1"), (ord("💖"), "2"), (ord("✨"), "2")],
         )
-        # 3 natural jitter sleeps between 4 serial platform calls, all within [0.25, 0.45]s.
+        # 3 natural jitter sleeps between 4 serial platform calls, all within [0.22, 0.45]s.
         self.assertEqual(len(sleeps), 3)
         for d in sleeps:
             self.assertGreaterEqual(d, DEFAULT_JITTER_MIN_SECONDS)
             self.assertLessEqual(d, DEFAULT_JITTER_MAX_SECONDS)
         self.assertIn("不要重复调用", payload["status_summary"])
 
-    async def test_batch_across_recent_8_verified_messages_and_whitelist_rejects_forged_ids(self):
+    async def test_25_emoji_burst_hits_mock_65001_at_21_with_compact_summary_and_adaptive_jitter(self):
+        applied_on_server = [0]
+
+        def handler(_action, _params):
+            if applied_on_server[0] >= 20:
+                return {
+                    "status": "failed",
+                    "retcode": QQ_RETCODE_EMOJI_LIMIT_REACHED,
+                    "wording": "65001 single message emoji limit reached",
+                }
+            applied_on_server[0] += 1
+            return {"status": "ok", "retcode": 0}
+
+        bot = _FakeBot(handler=handler)
+        event = _FakeGroupEvent(bot, message_id=-144743999, group_id="90088")
+        sleeps: list[float] = []
+
+        async def record_sleep(delay: float):
+            sleeps.append(delay)
+
+        tool = QQEmojiReactTool(
+            event,
+            recent_registry=RecentGroupMessageRegistry(),
+            rate_limiter=GroupEmojiRateLimiter(),
+            sleep_fn=record_sleep,
+        )
+        ctx = NS(context=NS(event=event))
+        emojis_25 = [
+            "赞", "爱心", "比心", "笑哭", "微笑", "思考", "ok", "打勾", "疑问", "庆祝",
+            "鼓掌", "玫瑰", "惊讶", "拥抱", "亲亲", "狗头", "崇拜", "害羞", "得意", "西瓜",
+            "喵喵", "樱花", "彩虹", "皇冠", "💖",
+        ]
+        raw = await tool.call(ctx, emojis=emojis_25)
+        payload = json.loads(raw)
+
+        # 20 applied, #21 hits 65001 -> early stop (#22..#25 never hit network), ok=True!
+        self.assertTrue(payload["ok"], payload)
+        self.assertTrue(payload["message_full_by_qq"])
+        self.assertEqual(payload["counts"]["applied"], 20)
+        self.assertEqual(payload["counts"]["failed"], 0)
+        self.assertEqual(payload["skipped_after_limit_count"], 5)
+        self.assertEqual(payload["counts"]["skipped_after_limit"], 5)
+        self.assertEqual(len(bot.calls), 21)
+
+        # Compact response: NO 20-error / 7KB JSON dump!
+        self.assertEqual(len(payload["results"]), 20)
+        self.assertTrue(all(item.get("ok") is True for item in payload["results"]))
+        self.assertLess(len(raw.encode("utf-8")), 3000)
+        self.assertIn("已贴上 20 个表情并达到 QQ 单条消息的表情位上限", payload["status_summary"])
+        self.assertIn("不要重复调用", payload["status_summary"])
+
+        # Jitter verification: 20 sleeps before calls #2..#21; early calls 220..450ms,
+        # long bursts (>=10) gently back off above base floor.
+        self.assertEqual(len(sleeps), 20)
+        for early in sleeps[:9]:
+            self.assertGreaterEqual(early, 0.22)
+            self.assertLessEqual(early, 0.45)
+        for burst in sleeps[9:]:
+            self.assertGreaterEqual(burst, 0.28)
+            self.assertLessEqual(burst, 0.60)
+
+    async def test_batch_across_recent_12_verified_messages_and_whitelist_rejects_forged_ids(self):
         registry = RecentGroupMessageRegistry()
         bot = _FakeBot()
         event = _FakeGroupEvent(bot, message_id=-9000, group_id="90001")
         group_key = "group:onebot:10001:90001"
-        # Record 10 historical messages; only the latest 8 are exposed/whitelisted!
-        for idx in range(1, 11):
+        # Record 15 historical messages; latest 12 are exposed/whitelisted!
+        for idx in range(1, 16):
             registry.record(
                 group_key,
                 message_id=-(9000 + idx),
@@ -175,11 +365,12 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         note_text = req.extra_user_content_parts[0].text
         self.assertTrue(getattr(req.extra_user_content_parts[0], "_no_save", False))
         self.assertIn("[近期可贴表情消息ID]", note_text)
-        self.assertIn("-9010", note_text)
-        self.assertNotIn("-9001", note_text)  # oldest evicted beyond recent 8!
-        self.assertNotIn("-9010", req.system_prompt)  # zero KV-cache pollution!
+        self.assertIn("-9015", note_text)
+        self.assertIn("-9005", note_text)  # within expanded 12-entry window!
+        self.assertNotIn("-9001", note_text)  # oldest evicted beyond recent 12!
+        self.assertNotIn("-9015", req.system_prompt)  # zero KV-cache pollution!
         # Re-injecting with different message history leaves system_prompt byte-identical.
-        registry.record(group_key, message_id=-9011, sender_id="u11", sender_name="Member11", snippet="newest")
+        registry.record(group_key, message_id=-9016, sender_id="u16", sender_name="Member16", snippet="newest")
         self.assertTrue(inject_qq_emoji_react_tool(event, req, recent_registry=registry))
         self.assertEqual(req.system_prompt, sys_after_first)
         self.assertEqual(len(req.extra_user_content_parts), 1)
@@ -195,8 +386,8 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
             ctx,
             reactions=[
                 {"message_id": "-9000", "emoji": "爱心"},
-                {"message_id": "-9011", "emoji": "赞"},
-                {"message_id": "-9010", "emoji": "💖"},
+                {"message_id": "-9016", "emoji": "赞"},
+                {"message_id": "-9006", "emoji": "💖"},
                 {"message_id": "-777777", "emoji": "赞"},  # forged / cross-group ID!
             ],
         )
@@ -210,8 +401,8 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(bot.calls), 3)
 
         # Recalling a message immediately evicts it from whitelist.
-        self.assertEqual(registry.evict_message(-9009), 1)
-        recalled_res = json.loads(await tool.call(ctx, emoji="赞", message_id="-9009"))
+        self.assertEqual(registry.evict_message(-9012), 1)
+        recalled_res = json.loads(await tool.call(ctx, emoji="赞", message_id="-9012"))
         self.assertFalse(recalled_res["ok"])
         self.assertEqual(recalled_res["code"], "message_out_of_scope")
 
@@ -259,8 +450,9 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
             ],
         ))
         self.assertTrue(res_65001["ok"])
+        self.assertTrue(res_65001["message_full_by_qq"])
         self.assertEqual(res_65001["counts"]["applied"], 1)
-        self.assertEqual(res_65001["counts"]["failed"], 2)
+        self.assertEqual(res_65001["skipped_after_limit_count"], 2)
         self.assertIn("65001", res_65001["status_summary"])
         # Verify -200's second emoji ('比心' 319) was NOT sent over the wire!
         sent_pairs = [(p["message_id"], p["emoji_id"]) for _, p in bot.calls]
@@ -268,50 +460,150 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn((-200, 319), sent_pairs)
         self.assertIn((-300, ord("✨")), sent_pairs)
 
-    async def test_configurable_max_per_turn_and_group_rate_limit(self):
-        bot = _FakeBot()
-        event = _FakeGroupEvent(bot, message_id=-500, group_id="90002")
+    async def test_group_rate_limit_default_40_unlimited_0_and_compact_user_cap(self):
         now = [100.0]
         limiter = GroupEmojiRateLimiter(clock=lambda: now[0])
 
-        # Default max per turn is 5.
+        # 1) Default group_rate_limit_per_min = 40 allows 40 calls in 60s and compresses excess cleanly.
+        bot_default = _FakeBot()
+        event_default = _FakeGroupEvent(bot_default, message_id=-500, group_id="90040")
         tool_default = QQEmojiReactTool(
-            event,
+            event_default,
+            config={"qq_emoji_react": {"pacing_min_ms": 0, "pacing_max_ms": 0}},
             recent_registry=RecentGroupMessageRegistry(),
             rate_limiter=limiter,
             sleep_fn=AsyncMock(),
         )
-        ctx = NS(context=NS(event=event))
-        res_cap = json.loads(await tool_default.call(
-            ctx,
-            emojis=["爱心", "比心", "💖", "✨", "🔥", "🎉", "赞"],
-        ))
-        self.assertEqual(DEFAULT_MAX_PER_TURN, 5)
-        self.assertEqual(res_cap["counts"]["applied"], 5)
-        self.assertEqual(res_cap["counts"]["failed"], 2)
-        self.assertIn("本轮贴表情上限", res_cap["status_summary"])
+        ctx_default = NS(context=NS(event=event_default))
+        # Generate 44 distinct numeric Unicode emojis (0x1F600..0x1F62B).
+        batch_44 = [str(0x1F600 + i) for i in range(44)]
+        res_40 = json.loads(await tool_default.call(ctx_default, emojis=batch_44))
+        self.assertTrue(res_40["ok"])
+        self.assertEqual(res_40["counts"]["applied"], 40)
+        self.assertEqual(res_40["skipped_after_limit_count"], 4)
+        self.assertEqual(len(res_40["results"]), 40)
+        self.assertIn("防风控限频", res_40["status_summary"])
 
-        # Per-group rate limit blocks excess calls within 60s and recovers after window passes.
-        bot2 = _FakeBot()
-        event2 = _FakeGroupEvent(bot2, message_id=-501, group_id="90003")
-        tool_limited = QQEmojiReactTool(
-            event2,
-            config={"qq_emoji_react": {"qq_emoji_react_max_per_turn": 8, "qq_emoji_react_group_rate_limit_per_min": 2}},
-            recent_registry=RecentGroupMessageRegistry(),
-            rate_limiter=limiter,
-            sleep_fn=AsyncMock(),
-        )
-        ctx2 = NS(context=NS(event=event2))
-        res_rl = json.loads(await tool_limited.call(ctx2, emojis=["爱心", "比心", "💖"]))
-        self.assertEqual(res_rl["counts"]["applied"], 2)
-        self.assertEqual(res_rl["counts"]["failed"], 1)
-        self.assertIn("防风控限频", res_rl["status_summary"])
-
-        # Advance 61s -> sliding window resets and allows again!
+        # Advancing 61s resets sliding window.
         now[0] = 161.0
-        res_after = json.loads(await tool_limited.call(ctx2, emoji="✨"))
+        res_after = json.loads(await tool_default.call(ctx_default, emoji="✨"))
         self.assertTrue(res_after["ok"])
         self.assertEqual(res_after["status"], "applied")
+
+        # 2) group_rate_limit_per_min = 0 disables rate limiting completely.
+        bot_unlimited = _FakeBot()
+        event_unlimited = _FakeGroupEvent(bot_unlimited, message_id=-501, group_id="90041")
+        tool_unlimited = QQEmojiReactTool(
+            event_unlimited,
+            config={"qq_emoji_react": {"group_rate_limit_per_min": 0, "pacing_min_ms": 0, "pacing_max_ms": 0}},
+            recent_registry=RecentGroupMessageRegistry(),
+            rate_limiter=limiter,
+            sleep_fn=AsyncMock(),
+        )
+        ctx_unlimited = NS(context=NS(event=event_unlimited))
+        batch_45 = [str(0x1F600 + i) for i in range(45)]
+        res_unlim = json.loads(await tool_unlimited.call(ctx_unlimited, emojis=batch_45))
+        self.assertTrue(res_unlim["ok"])
+        self.assertEqual(res_unlim["counts"]["applied"], 45)
+        self.assertEqual(res_unlim["counts"]["skipped_after_limit"], 0)
+        self.assertEqual(len(bot_unlimited.calls), 45)
+
+        # 3) Explicit user-configured non-zero cap compresses excess into skipped_after_limit_count.
+        bot_cap = _FakeBot()
+        event_cap = _FakeGroupEvent(bot_cap, message_id=-502, group_id="90042")
+        tool_cap = QQEmojiReactTool(
+            event_cap,
+            config={"qq_emoji_react": {"max_per_turn": 3, "pacing_min_ms": 0, "pacing_max_ms": 0}},
+            recent_registry=RecentGroupMessageRegistry(),
+            rate_limiter=limiter,
+            sleep_fn=AsyncMock(),
+        )
+        ctx_cap = NS(context=NS(event=event_cap))
+        res_cap = json.loads(await tool_cap.call(ctx_cap, emojis=["爱心", "比心", "💖", "✨", "🔥", "🎉", "赞"]))
+        self.assertTrue(res_cap["ok"])
+        self.assertEqual(res_cap["counts"]["applied"], 3)
+        self.assertEqual(res_cap["skipped_after_limit_count"], 4)
+        self.assertEqual(len(res_cap["results"]), 3)
+        self.assertIn("本轮贴表情上限", res_cap["status_summary"])
+
+    async def test_allow_private_false_default_and_unsupported_channel_cache_zero_warn(self):
+        cache = ChannelUnsupportedCache()
+
+        # 1) Default allow_private=False hides tool in private chat and returns unsupported_in_channel with 0 WARN.
+        bot_priv = _FakeBot()
+        priv_event = _FakeGroupEvent(bot_priv, message_id=-762566613, channel="private")
+        req_priv = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
+        with patch.object(mod.logger, "warning") as mock_warn:
+            self.assertFalse(inject_qq_emoji_react_tool(priv_event, req_priv, unsupported_cache=cache))
+            self.assertIsNone(req_priv.func_tool)
+            self.assertEqual(req_priv.system_prompt, "base")
+
+            direct_tool = QQEmojiReactTool(priv_event, unsupported_cache=cache, sleep_fn=AsyncMock())
+            res_priv = json.loads(await direct_tool.call(NS(context=NS(event=priv_event)), emoji="爱心"))
+            self.assertFalse(res_priv["ok"])
+            self.assertEqual(res_priv["code"], "unsupported_in_channel")
+            self.assertEqual(bot_priv.calls, [])
+            mock_warn.assert_not_called()
+
+        # 2) When allow_private=True and adapter raises ActionFailed("not supported on private messages"):
+        #    log INFO only (0 WARN!), cache unsupported flag, stop batch immediately, and skip future retries.
+        def reject_private(_action, _params):
+            raise ActionFailed(
+                "ActionFailed(status='failed', retcode=1200, message='set_msg_emoji_like is not supported on private messages')"
+            )
+
+        bot_reject = _FakeBot(handler=reject_private)
+        priv_event2 = _FakeGroupEvent(bot_reject, message_id=-762566614, channel="private")
+        cfg_allow = {"qq_emoji_react": {"allow_private": True}}
+        req_priv2 = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
+        self.assertTrue(inject_qq_emoji_react_tool(priv_event2, req_priv2, config=cfg_allow, unsupported_cache=cache))
+
+        tool_priv2 = QQEmojiReactTool(
+            priv_event2,
+            config=cfg_allow,
+            unsupported_cache=cache,
+            sleep_fn=AsyncMock(),
+        )
+        with patch.object(mod.logger, "warning") as mock_warn, patch.object(mod.logger, "info") as mock_info:
+            res_batch = json.loads(
+                await tool_priv2.call(NS(context=NS(event=priv_event2)), emojis=["爱心", "比心", "💖"])
+            )
+            self.assertFalse(res_batch["ok"])
+            self.assertEqual(res_batch["code"], "unsupported_in_channel")
+            self.assertEqual(res_batch["skipped_after_limit_count"], 2)
+            # Only 1 probe call was attempted; remaining 2 emojis stopped immediately.
+            self.assertEqual(len(bot_reject.calls), 1)
+            mock_warn.assert_not_called()
+            mock_info.assert_called()
+
+            # Cached capability prevents future injection AND prevents future network calls!
+            req_priv3 = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
+            self.assertFalse(inject_qq_emoji_react_tool(priv_event2, req_priv3, config=cfg_allow, unsupported_cache=cache))
+            res_cached = json.loads(await tool_priv2.call(NS(context=NS(event=priv_event2)), emoji="赞"))
+            self.assertFalse(res_cached["ok"])
+            self.assertEqual(res_cached["code"], "unsupported_in_channel")
+            self.assertEqual(len(bot_reject.calls), 1)
+            mock_warn.assert_not_called()
+
+        # 3) Group chat on the SAME bot instance remains 100% unaffected!
+        group_bot = _FakeBot(
+            handler=lambda _a, params: {"status": "ok", "retcode": 0}
+            if params["message_id"] == -888
+            else reject_private(_a, params)
+        )
+        priv_same_bot = _FakeGroupEvent(group_bot, message_id=-777, channel="private")
+        group_same_bot = _FakeGroupEvent(group_bot, message_id=-888, group_id="90099", channel="group")
+        t_priv = QQEmojiReactTool(priv_same_bot, config=cfg_allow, unsupported_cache=cache, sleep_fn=AsyncMock())
+        with patch.object(mod.logger, "warning") as mock_warn:
+            r_p = json.loads(await t_priv.call(NS(context=NS(event=priv_same_bot)), emoji="赞"))
+            self.assertEqual(r_p["code"], "unsupported_in_channel")
+            mock_warn.assert_not_called()
+
+        req_grp = NS(func_tool=None, system_prompt="base", extra_user_content_parts=[])
+        self.assertTrue(inject_qq_emoji_react_tool(group_same_bot, req_grp, config=cfg_allow, unsupported_cache=cache))
+        t_grp = QQEmojiReactTool(group_same_bot, config=cfg_allow, unsupported_cache=cache, sleep_fn=AsyncMock())
+        r_g = json.loads(await t_grp.call(NS(context=NS(event=group_same_bot)), emoji="赞"))
+        self.assertTrue(r_g["ok"], r_g)
 
 
 if __name__ == "__main__":

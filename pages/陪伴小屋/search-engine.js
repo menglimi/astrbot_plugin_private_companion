@@ -317,6 +317,7 @@
     ["性能调优", "性能档位", "关闭 3D", "关闭3D", "3D 小屋", "轻量模式", "轻量文字入口", "低配", "低配机", "低配设备", "省内存", "兼容稳妥", "机械硬盘", "hdd", "nas", "卡顿", "防卡顿", "流畅", "performance", "tuning"],
     ["分段", "拆句", "多条发送", "segmentation", "segment"],
     ["表情", "表情包", "贴纸", "reaction", "emoji"],
+    ["贴表情", "气泡贴表情", "表情回应", "表情上限", "连贴", "贴满表情", "表情限频", "连贴间隔", "私聊贴表情", "qq_emoji_react", "set_msg_emoji_like"],
     ["联网", "搜索服务", "网页搜索", "deepseek"],
     ["人设", "人格", "角色档案", "角色设定", "persona", "role_profile"],
     ["私聊工具", "工具档位", "工具组", "private_tool_profile", "private_tool_groups"],
@@ -1158,6 +1159,15 @@
         targetField: field,
         selector: `#qqReactionPolicySection [data-wb-field="${field}"], #qqReactionPolicySection, #pokePolicyWorkspace, #expression-panel-expression-platform`,
         hostConfigHint: "「QQ 回复前表情」可在「表情与平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 回复前表情」中修改。",
+      };
+    }
+    if (section === "qq_emoji_react") {
+      return {
+        next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
+        root: "#pokePolicyWorkspace",
+        targetField: field,
+        selector: `#qqEmojiReactPolicySection [data-wb-field="${field}"], #qqEmojiReactPolicySection`,
+        hostConfigHint: "「QQ 主动贴表情」可在「表达 → 平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 主动贴表情」中修改。",
       };
     }
     if (section === "mobile") {
@@ -2416,13 +2426,21 @@
       "storage.retention_count": ["备份保留份数", "保留份数", "备份数量"],
       "weather.api_key": ["和风天气 API Key", "天气 API Key", "天气密钥"],
       "weather.jwt_private_key": ["和风天气私钥", "和风 JWT 私钥", "天气私钥"],
+      "qq_emoji_react.max_per_turn": ["贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react"],
+      "qq_emoji_react.max_per_message": ["贴表情", "表情上限", "单条消息表情上限", "单消息表情数", "65001", "20个表情", "qq_emoji_react"],
+      "qq_emoji_react.max_messages_per_turn": ["贴表情", "跨消息贴表情", "批量贴表情", "近期消息贴表情", "qq_emoji_react"],
+      "qq_emoji_react.group_rate_limit_per_min": ["贴表情", "表情限频", "贴表情限频", "每分钟表情上限", "贴表情防风控", "关闭限频", "qq_emoji_react"],
+      "qq_emoji_react.pacing_min_ms": ["贴表情", "连贴间隔", "连贴最小间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react"],
+      "qq_emoji_react.pacing_max_ms": ["贴表情", "连贴间隔", "连贴最大间隔", "贴表情节奏", "点击间隔", "贴表情抖动", "qq_emoji_react"],
+      "qq_emoji_react.allow_private": ["贴表情", "私聊贴表情", "私聊气泡表情", "私聊表情开关", "ActionFailed", "qq_emoji_react"],
     };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {
         if (!item?.path) continue;
         if (item.path === "model.provider_id" || item.path === "model.fallback_provider_id") continue;
         const extraAliases = PLUGIN_CONFIG_EXTRA_ALIASES[item.path] || [];
-        const aliases = [item.path, item.field, item.description, ...extraAliases].filter(Boolean);
+        const catalogAliases = Array.isArray(item.aliases) ? item.aliases : [];
+        const aliases = [...new Set([item.path, item.field, item.description, ...extraAliases, ...catalogAliases].filter(Boolean))];
         entries.push({
           group: `plugin_config.${item.section || "global"}`,
           groupTitle: "插件全局配置",

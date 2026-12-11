@@ -20,6 +20,19 @@ from companion_v2.foundation.outcome import Outcome
 
 from .management_identity import current_request_username, require_management_operator
 from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
+from .qq_emoji_react import (
+    MAX_GROUP_RATE_LIMIT_PER_MIN as QQ_EMOJI_MAX_GROUP_RATE_LIMIT,
+    MAX_MAX_MESSAGES_PER_TURN as QQ_EMOJI_MAX_MESSAGES_PER_TURN,
+    MAX_MAX_PER_MESSAGE as QQ_EMOJI_MAX_PER_MESSAGE,
+    MAX_MAX_PER_TURN as QQ_EMOJI_MAX_PER_TURN,
+    MAX_PACING_MS as QQ_EMOJI_MAX_PACING_MS,
+    MIN_GROUP_RATE_LIMIT_PER_MIN as QQ_EMOJI_MIN_GROUP_RATE_LIMIT,
+    MIN_MAX_MESSAGES_PER_TURN as QQ_EMOJI_MIN_MESSAGES_PER_TURN,
+    MIN_MAX_PER_MESSAGE as QQ_EMOJI_MIN_PER_MESSAGE,
+    MIN_MAX_PER_TURN as QQ_EMOJI_MIN_PER_TURN,
+    MIN_PACING_MS as QQ_EMOJI_MIN_PACING_MS,
+    read_settings as read_qq_emoji_react_settings,
+)
 from .qq_pre_reply_reaction import read_settings as read_qq_pre_reply_reaction_settings
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
@@ -53,6 +66,23 @@ QQ_REACTION_SCOPES = frozenset(("all", "companion"))
 QQ_REACTION_PICKER_MODES = frozenset(("auto_jev", "static", "fixed"))
 QQ_REACTION_SEMANTICS_MODES = frozenset(("auto", "emotional_keep", "processing_ack", "keep", "ack", "indicator"))
 QQ_REACTION_CHANNEL_SCOPES = frozenset(("group_only", "all"))
+QQ_EMOJI_REACT_FIELDS = frozenset((
+    "max_per_turn",
+    "max_per_message",
+    "max_messages_per_turn",
+    "group_rate_limit_per_min",
+    "pacing_min_ms",
+    "pacing_max_ms",
+    "allow_private",
+))
+QQ_EMOJI_REACT_INT_BOUNDS = {
+    "max_per_turn": (QQ_EMOJI_MIN_PER_TURN, QQ_EMOJI_MAX_PER_TURN),
+    "max_per_message": (QQ_EMOJI_MIN_PER_MESSAGE, QQ_EMOJI_MAX_PER_MESSAGE),
+    "max_messages_per_turn": (QQ_EMOJI_MIN_MESSAGES_PER_TURN, QQ_EMOJI_MAX_MESSAGES_PER_TURN),
+    "group_rate_limit_per_min": (QQ_EMOJI_MIN_GROUP_RATE_LIMIT, QQ_EMOJI_MAX_GROUP_RATE_LIMIT),
+    "pacing_min_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
+    "pacing_max_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
+}
 
 
 def _document(raw):
@@ -87,6 +117,8 @@ class HostOptionsWebAPI:
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
                 (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
                  "Save QQ pre-reply reaction settings"),
+                (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
+                 "Save QQ emoji react tool settings"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -165,6 +197,8 @@ class HostOptionsWebAPI:
             "picker_mode": parsed_qq_reaction["picker_mode"],
             "turn_note_enabled": parsed_qq_reaction["turn_note_enabled"],
         }
+        raw_qq_emoji_react = self._config_group(config, "qq_emoji_react")
+        qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")
         balance_key = balance_config.get("api_key", "")
@@ -205,16 +239,19 @@ class HostOptionsWebAPI:
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
+                "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
                                 "poke": digest([installation_id, "poke", poke]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
                                 "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
+                                "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
                                 "qq_pre_reply_reaction": "immediate",
+                                "qq_emoji_react": "immediate",
                                 "balance": "immediate"}}
 
     def read_balance_config_cached(self, *, bypass_cache: bool = False):
@@ -282,7 +319,7 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "qq_pre_reply_reaction", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "qq_pre_reply_reaction", "qq_emoji_react", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -293,11 +330,40 @@ class HostOptionsWebAPI:
             return self._configure_balance(changes)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
-                   "qq_pre_reply_reaction": QQ_REACTION_FIELDS}[group]
+                   "qq_pre_reply_reaction": QQ_REACTION_FIELDS,
+                   "qq_emoji_react": QQ_EMOJI_REACT_FIELDS}[group]
         if set(changes) - allowed:
             raise TaskError("host_options_request_invalid", "only the listed host settings can be changed here")
 
         candidate = deepcopy(dict(self.controller.config))
+        if group == "qq_emoji_react":
+            section = candidate.setdefault("qq_emoji_react", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the QQ emoji react section has an invalid shape")
+            normalized_changes = {}
+            for key, value in changes.items():
+                if key == "allow_private":
+                    if type(value) is not bool:
+                        raise TaskError("host_options_invalid", "QQ emoji react allow_private must be boolean")
+                    normalized_changes[key] = value
+                elif key in QQ_EMOJI_REACT_INT_BOUNDS:
+                    low, high = QQ_EMOJI_REACT_INT_BOUNDS[key]
+                    if type(value) is not int or value < low or value > high:
+                        raise TaskError(
+                            "host_options_invalid",
+                            f"QQ emoji react {key} must be an integer between {low} and {high}",
+                        )
+                    normalized_changes[key] = value
+            effective_min = normalized_changes.get("pacing_min_ms", current["qq_emoji_react"]["pacing_min_ms"])
+            effective_max = normalized_changes.get("pacing_max_ms", current["qq_emoji_react"]["pacing_max_ms"])
+            if effective_min > effective_max:
+                raise TaskError("host_options_invalid", "QQ emoji react pacing_min_ms must not exceed pacing_max_ms")
+            section.update(normalized_changes)
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            return {"saved": True, "apply_mode": "immediate", **self._view()}
         if group == "qq_pre_reply_reaction":
             section = candidate.setdefault("qq_pre_reply_reaction", {})
             if type(section) is not dict:
@@ -601,6 +667,9 @@ class HostOptionsWebAPI:
 
     async def qq_pre_reply_reaction(self):
         return await self._run("qq_pre_reply_reaction")
+
+    async def qq_emoji_react(self):
+        return await self._run("qq_emoji_react")
 
     async def balance(self):
         return await self._run("balance")

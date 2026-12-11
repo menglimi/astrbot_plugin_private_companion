@@ -171,3 +171,76 @@ test("received-poke page refuses a repeat count outside its supported range", as
   assert.equal(h.calls.some(call => call.method === "POST"), false);
   assert.match(message.textContent, /连续回戳次数请输入 1 到 5/);
 });
+
+test("qq emoji react card renders inside #pokePolicyWorkspace, saves valid values, and validates pacing bounds", async () => {
+  const calls = [], handlers = {};
+  let snapshot = {
+    poke: {enabled: false, trigger_probability: 0.25, back_probability: 0, back_times: 1,
+      model_reply_enabled: false, model_reply_probability: 0.3, replies: ["我在"],
+      context_reply_enabled: false, context_delay_seconds: 0},
+    qq_pre_reply_reaction: {enabled: false, emoji_id: 212, scope: "all", clear_after_reply: true, picker_mode: "auto_jev"},
+    qq_emoji_react: {max_per_turn: 0, max_per_message: 0, max_messages_per_turn: 0,
+      group_rate_limit_per_min: 40, pacing_min_ms: 220, pacing_max_ms: 450, allow_private: false},
+    edit_tokens: {poke: "p".repeat(64), qq_pre_reply_reaction: "q".repeat(64), qq_emoji_react: "e".repeat(64)},
+    apply_modes: {poke: "immediate", qq_pre_reply_reaction: "immediate", qq_emoji_react: "immediate"},
+  };
+  const bridge = {
+    async apiGet(route) {calls.push({method: "GET", route}); return {status: "ok", data: snapshot};},
+    async apiPost(route, body) {
+      calls.push({method: "POST", route, body});
+      snapshot = {...snapshot, qq_emoji_react: {...snapshot.qq_emoji_react, ...body.changes},
+        edit_tokens: {...snapshot.edit_tokens, qq_emoji_react: "E".repeat(64)}};
+      return {status: "ok", data: {...snapshot, saved: true, apply_mode: "immediate"}};
+    },
+  };
+  const win = {CompanionProduct: {bridgeNow: () => bridge}};
+  vm.runInContext(source, vm.createContext({window: win, setTimeout, clearTimeout}));
+  const root = {id: "pokePolicyWorkspace", dataset: {}, innerHTML: "",
+    addEventListener(type, handler) {handlers[type] = handler;},
+    removeEventListener(type) {delete handlers[type];}};
+  win.CompanionHostOptionsPage.mount({pokeRoot: root});
+  await drain();
+
+  assert.match(root.innerHTML, /id="qqEmojiReactPolicySection"/);
+  assert.match(root.innerHTML, /data-host-form="qq_emoji_react"/);
+  assert.match(root.innerHTML, /name="group_rate_limit_per_min" min="0" max="240"/);
+  assert.match(root.innerHTML, /data-wb-field="allow_private"/);
+
+  // Reject pacing_min_ms > pacing_max_ms client-side before POST.
+  const badMessage = {textContent: "", hidden: true};
+  const badControls = {
+    max_per_turn: {value: "0"}, max_per_message: {value: "0"}, max_messages_per_turn: {value: "0"},
+    group_rate_limit_per_min: {value: "40"}, pacing_min_ms: {value: "600"}, pacing_max_ms: {value: "300"},
+    allow_private: {checked: false},
+  };
+  const badForm = {dataset: {hostForm: "qq_emoji_react"}, querySelector(selector) {
+    const field = selector.match(/^\[name="(.+)"\]$/)?.[1];
+    return field ? badControls[field] : badMessage;
+  }};
+  handlers.submit({target: {closest: () => badForm}, preventDefault() {}});
+  await drain();
+  assert.equal(calls.some(c => c.method === "POST"), false);
+  assert.match(badMessage.textContent, /不能大于最大点击间隔/);
+
+  // Save valid unlimited + rate_limit=0 + allow_private=true settings.
+  const okMessage = {textContent: "", hidden: true};
+  const okButton = {disabled: false, textContent: "保存主动贴表情设置"};
+  const okControls = {
+    max_per_turn: {value: "0"}, max_per_message: {value: "0"}, max_messages_per_turn: {value: "12"},
+    group_rate_limit_per_min: {value: "0"}, pacing_min_ms: {value: "200"}, pacing_max_ms: {value: "400"},
+    allow_private: {checked: true},
+  };
+  const okForm = {dataset: {hostForm: "qq_emoji_react"}, querySelector(selector) {
+    const field = selector.match(/^\[name="(.+)"\]$/)?.[1];
+    return field ? okControls[field] : selector.includes("button") ? okButton : okMessage;
+  }};
+  handlers.submit({target: {closest: () => okForm}, preventDefault() {}});
+  await drain();
+  const saved = calls.find(c => c.method === "POST");
+  assert.equal(saved.route, "host-options/qq_emoji_react");
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body.changes)), {
+    max_per_turn: 0, max_per_message: 0, max_messages_per_turn: 12,
+    group_rate_limit_per_min: 0, pacing_min_ms: 200, pacing_max_ms: 400, allow_private: true,
+  });
+  assert.match(root.innerHTML, /QQ 主动贴表情设置已立即生效/);
+});
