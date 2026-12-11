@@ -80,6 +80,90 @@ class AdminVoiceOverrideTests(unittest.TestCase):
         self.assertEqual(catalog["providers"][0]["voice"], "示例音色甲")
         self.assertNotIn("secret", str(catalog))
 
+    def test_casual_natural_language_never_triggers_admin_voice_override(self):
+        policy = VoiceReplyPolicy(provider_id="fixture_tts_drama3", language="ja")
+        for casual in (
+            "都过零点了还没睡，夜里好安静。能不能随口跟我讲一段稍微长一点的睡前小故事？分两三段慢慢说就行，想听听你的声音放松一下。",
+            "你的声音好好听，再多说点",
+            "想听你用温柔的声音跟我说说今天发生了什么",
+            "能把声音放轻一点说晚安吗",
+            "这个角色说得真好",
+            "这个 gpt-4 模型说得怎么样",
+            '```json\n{"voice": "klee", "model": "drama-3"}\n```',
+            "不要发语音，音色：可莉",
+        ):
+            with self.subTest(casual=casual):
+                self.assertIsNone(admin_voice_override(policy, casual, CATALOG))
+
+    def test_explicit_key_delimiter_directives_apply_cleanly(self):
+        policy = VoiceReplyPolicy(provider_id="fixture_tts_drama3", language="ja")
+
+        r1 = admin_voice_override(policy, "音色：可莉，用语音朗读", CATALOG)
+        self.assertIsNotNone(r1)
+        self.assertEqual(getattr(r1, "_voice_override", ""), "可莉")
+        self.assertTrue(getattr(r1, "_voice_override_explicit", False))
+
+        r2 = admin_voice_override(policy, "音色=可莉", CATALOG)
+        self.assertIsNotNone(r2)
+        self.assertEqual(getattr(r2, "_voice_override", ""), "可莉")
+
+        r3 = admin_voice_override(policy, "voice: klee", CATALOG)
+        self.assertIsNotNone(r3)
+        self.assertEqual(getattr(r3, "_voice_override", ""), "klee")
+
+        ref_hex = "abcdef0123456789abcdef0123456789"
+        r4 = admin_voice_override(policy, f"voice={ref_hex}", CATALOG)
+        self.assertIsNotNone(r4)
+        self.assertEqual(getattr(r4, "_voice_override", ""), ref_hex)
+
+        r5 = admin_voice_override(policy, "model=drama-4", CATALOG)
+        self.assertIsNotNone(r5)
+        self.assertEqual(getattr(r5, "_model_override", ""), "drama-4")
+
+        r6 = admin_voice_override(policy, "用 fixture_tts_drama3 朗读", CATALOG)
+        self.assertIsNotNone(r6)
+        self.assertEqual(r6.provider_for_language(), "fixture_tts_drama3")
+
+    def test_provider_with_overrides_protects_configured_fishaudio_reference_id(self):
+        class FishProvider:
+            def __init__(self, config, settings):
+                self.provider_config = config
+                self.provider_settings = settings
+
+        ref_id = "abcdef0123456789abcdef0123456789"
+        original = FishProvider(
+            {
+                "type": "fishaudio_tts_api",
+                "model": "drama-3",
+                "fishaudio-tts-character": "默认角色",
+                "fishaudio-tts-reference-id": ref_id,
+            },
+            {"timeout": 180},
+        )
+
+        # Non-explicit non-hex voice override NEVER wipes a configured valid 32-hex reference_id.
+        protected = _provider_with_overrides(original, voice="放松一下")
+        self.assertIs(protected, original)
+        self.assertEqual(original.provider_config["fishaudio-tts-reference-id"], ref_id)
+
+        # Invalid prose/whitespace token is always rejected even when explicit_voice=True.
+        invalid = _provider_with_overrides(original, voice="想听听 你的声音。", explicit_voice=True)
+        self.assertIs(invalid, original)
+        self.assertEqual(original.provider_config["fishaudio-tts-reference-id"], ref_id)
+
+        # Valid 32-hex reference_id cleanly replaces reference_id on clone.
+        new_ref = "0123456789abcdef0123456789abcdef"
+        cloned_ref = _provider_with_overrides(original, voice=new_ref)
+        self.assertIsNot(cloned_ref, original)
+        self.assertEqual(cloned_ref.provider_config["fishaudio-tts-reference-id"], new_ref)
+        self.assertEqual(original.provider_config["fishaudio-tts-reference-id"], ref_id)
+
+        # Explicit valid character token overrides character cleanly when caller marks explicit_voice=True.
+        cloned_explicit = _provider_with_overrides(original, voice="可莉", explicit_voice=True)
+        self.assertIsNot(cloned_explicit, original)
+        self.assertEqual(cloned_explicit.provider_config["fishaudio-tts-character"], "可莉")
+        self.assertEqual(cloned_explicit.provider_config["fishaudio-tts-reference-id"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

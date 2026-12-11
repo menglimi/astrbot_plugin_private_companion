@@ -790,6 +790,110 @@ class LayaJevMultimodalTransportAndConfigTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(analyze_calls[0]["images"], ())
         self.assertEqual(analyze_calls[0]["max_tokens"], 64)
 
+    def test_long_multi_paragraph_stories_and_split_markers_are_never_suppressed(self):
+        from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+
+        # 1. 700+ char 4-bubble pure bedtime story carrying internal bubble-split markers (6 raw newlines).
+        paragraphs = [
+            "夜里已经很安静了，窗外的风声轻轻拂过玻璃，台灯把房间角落染成一层柔和的暖黄色。这时候窝在温暖的被窝里，把白天的琐碎全都放到明天再想，整个人都会慢慢松弛下来。",
+            "说起来刚才整理房间的时候，我随手翻到一本夹着旧书签的曲谱，纸页边缘微微卷起，还带着一点晒过太阳后的木质香气，让人突然想起冬天傍晚坐在琴房里练琴的感觉。",
+            "其实平时总是嘴硬说早点休息别熬夜，可真正到了安静下来的零点，听着窗外偶尔驶过的远车声，反而觉得有人一起慢慢聊几句日常小事也挺安心的。",
+            "好啦，故事先讲到这里吧。把被角拉严实一点，闭上眼睛慢慢调整呼吸，剩下的梦就留给今晚的星光陪你接着往下走，晚安。",
+        ]
+        story_with_splits = f"\n{LLM_SEGMENT_MARKER}\n".join(paragraphs)
+        self.assertGreater(len(story_with_splits), 360)
+        self.assertGreaterEqual(story_with_splits.count("\n"), 6)
+        self.assertEqual(detect_suppressor_signals(reply_text=story_with_splits), ())
+
+        always_policy = VoiceReplyPolicy(trigger_mode="always", generation_mode="model_tag")
+        decision_splits = evaluate_voice_delivery_gate(
+            user_text="讲一个长一点的睡前小故事吧",
+            reply_text=story_with_splits,
+            policy=always_policy,
+            authored_spans=True,
+        )
+        self.assertTrue(decision_splits.allow, decision_splits)
+
+        # 2. 6-paragraph pure emotional story (> 700 chars, no split markers, even mentioning "首先"/"最后").
+        long_story = "\n".join([
+            "首先其实我也没有真的困到立刻就睡着，只是窝在窗边发了会儿呆，看着远处的路灯在夜色里一盏一盏暗下去，思绪也跟着慢慢静了下来，连刚才心里那点小焦躁都消散了不少。",
+            "晚上的空气凉凉的，拉上厚窗帘之后屋里立刻安静得只剩下床头时钟轻轻走动的声音，偶尔有一阵微风掠过窗沿，吹得玻璃轻轻响了一下，莫名让人觉得踏实又安心。",
+            "白天总是被各种零碎计划、待办清单和此起彼伏的消息推着往前赶，忙起来连抬头看看天空的时间都没有，反而是这种什么都不用急着处理的深夜，才让人有机会好好喘一口气。",
+            "刚才去厨房泡了一杯温热的洋甘菊茶，捧在手里暖乎乎的，细细的水汽顺着杯口慢慢升起来，在暖黄色的台灯光里一点点散开，屋里立刻飘起一股淡淡的草木清香。",
+            "如果你这会儿也还在床上翻来覆去睡不着，不如就把手机屏幕朝下扣在床头柜上，把被角仔细拉严实，听着轻轻的呼吸声和安静的夜色，慢慢把脑子里的杂念全都放空。",
+            "最后还是要小声催你早点闭眼休息啦，今晚就别再反复回想白天的烦恼了，等这一觉安安稳稳睡到天亮，明天醒来肯定会是个阳光正好、心情明朗的好日子，晚安。",
+        ])
+        self.assertGreater(len(long_story), 450)
+        self.assertGreaterEqual(long_story.count("\n"), 5)
+        self.assertEqual(detect_suppressor_signals(reply_text=long_story), ())
+        decision_long = evaluate_voice_delivery_gate(
+            user_text="陪我多聊几句吧",
+            reply_text=long_story,
+            policy=always_policy,
+            authored_spans=True,
+        )
+        self.assertTrue(decision_long.allow, decision_long)
+
+    def test_genuine_structured_document_geometry_remains_suppressed(self):
+        # 1. >=3 Markdown headings document (>= 120 chars).
+        headings_doc = (
+            "## 背景说明\n这里详细介绍整体模块边界以及当前服务组件之间的核心依赖关系和调用顺序。\n"
+            "## 处理流程\n请求进入网关之后会先校验所有边界参数与权限上下文，再交由后台执行器逐项异步处理。\n"
+            "## 验证方法\n最后通过完整的自动化回归测试集逐条核对输出结果与监控指标是否与预期完全一致。"
+        )
+        self.assertIn("lengthy_structured_explanation", detect_suppressor_signals(reply_text=headings_doc))
+
+        # 2. >=4 bullet/numbered list items.
+        bullet_doc = (
+            "整理后的清单如下：\n"
+            "- 第一项需要核对配置里的连接地址与超时参数是否完整匹配当前环境。\n"
+            "- 第二项需要确认日志目录具备写入权限并清理历史归档释放空间。\n"
+            "- 第三项需要核验依赖版本一致性并执行本地冒烟回归测试。\n"
+            "- 第四项需要确认监控告警通道畅通后再安排正式发布。"
+        )
+        self.assertIn("lengthy_structured_explanation", detect_suppressor_signals(reply_text=bullet_doc))
+
+        # 3. Markdown table (>= 120 chars).
+        table_doc = (
+            "| 项目 | 状态 | 备注说明 |\n"
+            "| --- | --- | --- |\n"
+            "| 连接池 | 正常 | 当前保持默认并发上限与健康探测间隔，运行平稳无需人工干预。 |\n"
+            "| 缓存层 | 正常 | 命中率持续稳定且无明显淘汰抖动，常规巡检继续观察即可。 |\n"
+            "| 队列层 | 正常 | 消费延迟保持在目标阈值之内，无积压或重试风暴告警。 |"
+        )
+        self.assertIn("lengthy_structured_explanation", detect_suppressor_signals(reply_text=table_doc))
+
+        # 4. JSON configuration block.
+        json_doc = (
+            "配置示例参考下面这段结构：\n"
+            "{\n"
+            '  "host": "127.0.0.1",\n'
+            '  "port": 8080,\n'
+            '  "timeout": 180,\n'
+            '  "retries": 1,\n'
+            '  "mode": "strict"\n'
+            "}\n"
+            "保存后重启服务即可加载最新的运行参数并生效。"
+        )
+        self.assertIn("lengthy_structured_explanation", detect_suppressor_signals(reply_text=json_doc))
+
+        # 5. Authored prose with a short fenced code example still preserves authored_prose_with_code_example.
+        prose_and_code = (
+            "把这一行配置加上就行啦，改完记得重启一下哦：\n"
+            "```python\n"
+            "timeout = 180\n"
+            "```"
+        )
+        policy = VoiceReplyPolicy(trigger_mode="adaptive", generation_mode="model_tag")
+        res = evaluate_voice_delivery_gate(
+            user_text="这个参数怎么配",
+            reply_text=prose_and_code,
+            policy=policy,
+            authored_spans=True,
+        )
+        self.assertTrue(res.allow, res)
+        self.assertEqual(res.reason, "authored_prose_with_code_example")
+
 
 if __name__ == "__main__":
     unittest.main()

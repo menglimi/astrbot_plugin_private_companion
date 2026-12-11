@@ -733,6 +733,233 @@ class NativeVoiceDecorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active.language, "ja")
         self.assertNotIn("本轮用户指定语种为中文", note)
 
+    async def test_native_voice_reply_sanitized_failure_telemetry_and_single_channel_chunk_retry(self):
+        import io
+        import json
+        from unittest.mock import patch
+        import wave
+
+        from astrbot_host import voice as voice_mod
+        from astrbot_host.core_reply_voice import _synthesize_chunks
+        from astrbot_host.voice import NativeVoiceReply
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        def _make_wav_file(path):
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(8000)
+                wf.writeframes(b"\x00\x00" * 400)
+            path.write_bytes(buf.getvalue())
+            return str(path)
+
+        import tempfile
+        from pathlib import Path
+
+        scope = ScopeRef(
+            installation_id="inst-test",
+            platform="onebot_qq",
+            bot_id="bot-test",
+            account_id="10000",
+            kind=ScopeKind.PRIVATE,
+            native_scope_id="20001",
+            conversation_id="conv-1",
+            session_id="20001",
+        )
+        task_context = NS(scope=scope)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "ok.wav"
+            _make_wav_file(wav_path)
+
+            # 1. Single-channel multi-chunk transient retry: chunk #2 fails once with TimeoutError,
+            #    retries ONCE on the exact same provider (zero fallback!), and all 3 chunks succeed in order.
+            calls_by_text: dict[str, int] = {}
+
+            class SingleFishProvider:
+                provider_config = {
+                    "id": "fixture_tts_drama3",
+                    "type": "fishaudio_tts_api",
+                    "model": "drama-3",
+                    "fishaudio-tts-reference-id": "abcdef0123456789abcdef0123456789",
+                }
+                provider_settings = {"timeout": 180}
+
+                def meta(self):
+                    return NS(id="fixture_tts_drama3", model="drama-3")
+
+                async def get_audio(self, text):
+                    calls_by_text[text] = calls_by_text.get(text, 0) + 1
+                    if text == "第二段睡前故事" and calls_by_text[text] == 1:
+                        raise TimeoutError("upstream relay timeout")
+                    return str(wav_path)
+
+            provider = SingleFishProvider()
+            fake_ctx = NS(
+                get_all_tts_providers=lambda: [provider],
+                get_using_tts_provider=lambda _umo=None: provider,
+            )
+            native_voice = NativeVoiceReply(fake_ctx)
+
+            async def _renderer(ctx, chunk, **opts):
+                opts["retry_backoff_seconds"] = 0.0
+                return await native_voice.render(ctx, chunk, **opts)
+
+            policy = VoiceReplyPolicy(
+                provider_id="fixture_tts_drama3",
+                zh_provider_id="fixture_tts_drama3",
+                language="zh",
+                trigger_mode="always",
+            )
+            report: dict = {}
+            with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tmpdir):
+                records, lang = await _synthesize_chunks(
+                    FakeEvent(),
+                    task_context,
+                    ["第一段睡前故事", "第二段睡前故事", "第三段睡前故事"],
+                    policy,
+                    kind="private",
+                    singing=False,
+                    renderer=_renderer,
+                    segment_index=0,
+                    segment_count=1,
+                    whole=True,
+                    report=report,
+                )
+            self.assertEqual(len(records), 3)
+            self.assertEqual(lang, "zh")
+            self.assertEqual(report["succeeded"], 3)
+            self.assertEqual(report["failed"], 0)
+            self.assertEqual(calls_by_text, {"第一段睡前故事": 1, "第二段睡前故事": 2, "第三段睡前故事": 1})
+
+            # 2. Non-transient JSONDecodeError is NOT retried, and failure warning logs full sanitized telemetry
+            #    with secrets and relay URLs strictly redacted.
+            non_transient_calls = [0]
+
+            class FailingFishProvider:
+                provider_config = {
+                    "id": "fixture_tts_drama3",
+                    "type": "fishaudio_tts_api",
+                    "model": "drama-3",
+                    "fishaudio-tts-reference-id": "abcdef0123456789abcdef0123456789",
+                }
+                provider_settings = {"timeout": 180}
+
+                def meta(self):
+                    return NS(id="fixture_tts_drama3", model="drama-3")
+
+                async def get_audio(self, _text):
+                    non_transient_calls[0] += 1
+                    raise json.JSONDecodeError(
+                        "Expecting value at https://relay.secret.invalid/v1?key=abc Bearer super-secret-tok api_key=sk-verysecret999999",
+                        "<html>bad</html>",
+                        0,
+                    )
+
+            failing_provider = FailingFishProvider()
+            fake_ctx_fail = NS(
+                get_all_tts_providers=lambda: [failing_provider],
+                get_using_tts_provider=lambda _umo=None: failing_provider,
+            )
+            native_fail = NativeVoiceReply(fake_ctx_fail)
+            with patch.object(voice_mod.logger, "warning") as mock_warn:
+                res = await native_fail.render(
+                    task_context,
+                    "测试日志脱敏和诊断字段",
+                    provider_id="fixture_tts_drama3",
+                    chunk_index=1,
+                    chunk_count=3,
+                    retry_backoff_seconds=0.0,
+                )
+            self.assertIsNone(res)
+            self.assertEqual(non_transient_calls[0], 1)
+            warn_messages = [
+                call.args[0] % call.args[1:] if len(call.args) > 1 else str(call.args[0])
+                for call in mock_warn.call_args_list
+            ]
+            joined_warn = "\n".join(warn_messages)
+            self.assertIn("provider_id=fixture_tts_drama3", joined_warn)
+            self.assertIn("error_type=JSONDecodeError", joined_warn)
+            self.assertIn("chars=", joined_warn)
+            self.assertIn("chunk_index=2/3", joined_warn)
+            self.assertIn("voice_override=", joined_warn)
+            self.assertIn("model_override=", joined_warn)
+            self.assertIn("asmr=False", joined_warn)
+            self.assertIn("<REDACTED>", joined_warn)
+            self.assertIn("<REDACTED_URL>", joined_warn)
+            self.assertNotIn("relay.secret.invalid", joined_warn)
+            self.assertNotIn("super-secret-tok", joined_warn)
+            self.assertNotIn("sk-verysecret999999", joined_warn)
+
+    async def test_streaming_deferred_whole_voice_strips_split_markers_for_long_story(self):
+        from astrbot_host.core_reply_segmentation import send_managed_core_stream
+        from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        scope = ScopeRef(
+            installation_id="inst-test",
+            platform="onebot_qq",
+            bot_id="bot-test",
+            account_id="10000",
+            kind=ScopeKind.PRIVATE,
+            native_scope_id="20001",
+            conversation_id="conv-story",
+            session_id="20001",
+        )
+        policy = VoiceReplyPolicy(
+            generation_mode="model_tag",
+            trigger_mode="always",
+            segment_mode="whole",
+            delivery_mode="voice_and_text",
+            language="zh",
+        )
+        event = FakeEvent()
+        event.get_platform_name = lambda: "aiocqhttp"
+        prepared = {
+            "channel": "private",
+            "event_id": "ev-story-1",
+            "event_ref": "ev-story-1",
+            "context": NS(scope=scope),
+            "native_input": NS(text="跟我讲一段睡前小故事吧"),
+            "voice_reply_policy": policy,
+            "segmentation_settings": {
+                "enabled": True,
+                "streaming_mode": "incremental",
+                "llm_controlled": True,
+                "min_gap_seconds": 0.0,
+                "max_gap_seconds": 0.0,
+            },
+            "post_delivery_sync": True,
+        }
+        prepare_core_reply_event(event, prepared, authorize=_allow)
+        prepare_core_reply_segmentation(event)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        rendered: list[str] = []
+
+        async def _fake_renderer(_ctx, text, **_opts):
+            rendered.append(text)
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        core["_voice_async_runtime"] = {"renderer": _fake_renderer, "delivery": None}
+
+        paragraphs = [
+            "<pc_tts>夜里已经很安静了，窗外的风声轻轻拂过玻璃，台灯把房间角落染成一层柔和的暖黄色，整个人都慢慢松弛下来。</pc_tts>",
+            "<pc_tts>刚才整理房间的时候随手翻到一本夹着旧书签的曲谱，纸页边缘微微卷起，还带着晒过太阳后的木质香气。</pc_tts>",
+            "<pc_tts>其实平时总是嘴硬说早点休息别熬夜，可真正到了安静下来的零点，听着远车声反而觉得慢慢聊几句也挺安心。</pc_tts>",
+            "<pc_tts>好啦，故事先讲到这里吧。把被角拉严实一点，闭上眼睛慢慢调整呼吸，晚安。</pc_tts>",
+        ]
+        stream_text = f"\n{LLM_SEGMENT_MARKER}\n".join(paragraphs)
+
+        async def _story_gen():
+            yield MessageChain(chain=[Plain(stream_text)])
+
+        await send_managed_core_stream(event, _story_gen())
+        voice_msgs = [m for m in event.sent if any(isinstance(c, Record) for c in m.chain)]
+        self.assertEqual(len(voice_msgs), 1)
+        self.assertEqual(len(rendered), 1)
+        self.assertNotIn(LLM_SEGMENT_MARKER, rendered[0])
+
 
 class FakeDelivery:
     def __init__(self):

@@ -872,6 +872,8 @@ async def _render_chunk(
     segment_index,
     segment_count,
     whole,
+    chunk_index: int | None = None,
+    chunk_count: int = 1,
 ):
     language = detected_speech_language(chunk) or policy.language
     render_options = {
@@ -887,6 +889,12 @@ async def _render_chunk(
         render_options["model_override"] = model_override
     if voice_override:
         render_options["voice_override"] = voice_override
+        if getattr(policy, "_voice_override_explicit", False) and _callable_accepts_kwarg(renderer, "explicit_voice_override"):
+            render_options["explicit_voice_override"] = True
+    if chunk_index is not None and _callable_accepts_kwarg(renderer, "chunk_index"):
+        render_options["chunk_index"] = chunk_index
+    if chunk_count > 1 and _callable_accepts_kwarg(renderer, "chunk_count"):
+        render_options["chunk_count"] = chunk_count
     if singing:
         render_options["singing"] = True
         umo = getattr(event, "unified_msg_origin", "")
@@ -943,6 +951,9 @@ async def _render_chunk_with_retry(
     whole,
     semaphore=None,
     allow_transient_retry=False,
+    chunk_index: int | None = None,
+    chunk_count: int = 1,
+    retry_backoff_seconds: float = 0.5,
 ):
     """Render one chunk, bisecting once on oversize/timeout or retrying transient multi-chunk errors."""
     async def run_once(piece):
@@ -952,11 +963,13 @@ async def _render_chunk_with_retry(
                     event, context, piece, policy,
                     kind=kind, singing=singing, renderer=renderer,
                     segment_index=segment_index, segment_count=segment_count, whole=whole,
+                    chunk_index=chunk_index, chunk_count=chunk_count,
                 )
         return await _render_chunk(
             event, context, piece, policy,
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
+            chunk_index=chunk_index, chunk_count=chunk_count,
         )
 
     try:
@@ -977,6 +990,9 @@ async def _render_chunk_with_retry(
         if (allow_transient_retry
                 and not isinstance(first_error, VoiceAudioTooLargeError)
                 and not (isinstance(first_error, ValueError) and str(first_error) == "tts_audio_unavailable")):
+            backoff = max(0.0, float(retry_backoff_seconds))
+            if backoff > 0:
+                await asyncio.sleep(backoff)
             record, language = await run_once(chunk)
             return [record], language
         raise
@@ -1006,13 +1022,14 @@ async def _synthesize_chunks(
             event, context, chunks[0], policy,
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
-            semaphore=semaphore,
+            semaphore=semaphore, chunk_index=0, chunk_count=1,
         )
         if isinstance(report, dict):
             report.update(total=1, succeeded=1, failed=0, errors=[])
         return records, language
 
     sem = semaphore if semaphore is not None else asyncio.Semaphore(_max_concurrent_tts(policy))
+    total_chunks = len(chunks)
     tasks = [
         asyncio.create_task(
             _render_chunk_with_retry(
@@ -1020,9 +1037,10 @@ async def _synthesize_chunks(
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 semaphore=sem, allow_transient_retry=True,
+                chunk_index=idx, chunk_count=total_chunks,
             )
         )
-        for chunk in chunks
+        for idx, chunk in enumerate(chunks)
     ]
     try:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)

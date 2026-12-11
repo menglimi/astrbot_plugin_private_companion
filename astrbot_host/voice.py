@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 from time import perf_counter
+from typing import Any
 import wave
 
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
@@ -396,9 +397,105 @@ _FIXED_MODEL_TTS_TYPES = frozenset({
     "vits_fast_finetune",
 })
 _MODEL_HINT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-_VOICE_OVERRIDE_ACTION_RE = re.compile(
-    r"(?:用|使用|换成|切换|指定|来|说|回复|朗读|念|use|switch|speak|read)", re.I
+_FISHAUDIO_REF_ID_RE = re.compile(r"^[a-fA-F0-9]{32}$")
+_FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
+_DIRECTIVE_BOUNDARY = r"(?:^|[\s,，。；;（(\[【])"
+_EXPLICIT_VOICE_DIRECTIVE_RE = re.compile(
+    _DIRECTIVE_BOUNDARY + r"(?:音色|voice|reference_id)\s*[:：=]\s*([^\s，,。；;！？!?）)\]】\"'`]{1,80})",
+    re.I,
 )
+_EXPLICIT_MODEL_DIRECTIVE_RE = re.compile(
+    _DIRECTIVE_BOUNDARY + r"(?:模型|model)\s*[:：=]\s*([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})",
+    re.I,
+)
+_EXPLICIT_PROVIDER_DIRECTIVE_RE = re.compile(
+    _DIRECTIVE_BOUNDARY + r"(?:tts|provider)\s*[:：=]\s*([A-Za-z0-9][A-Za-z0-9._:/-]{0,127})",
+    re.I,
+)
+_EXPLICIT_SWITCH_CMD_RE = re.compile(
+    r"(?:用|使用|换成|切换(?:到|成)?|指定|\buse\b|\bswitch\b)",
+    re.I,
+)
+_EXPLICIT_TTS_CONTEXT_RE = re.compile(r"(?:语音回复|朗读|\btts\b)", re.I)
+_ADJACENT_MODEL_DIRECTIVE_RE = re.compile(
+    r"(?:^|[\s,，。；;用使用换成切换指定])([A-Za-z0-9][A-Za-z0-9._:/-]{0,63})\s*(?:模型|model\b)",
+    re.I,
+)
+_VOICE_TOKEN_DISALLOWED_RE = re.compile(r"[\s，,。；;！？!?：:\"'`{}\[\]()（）<>]")
+_SECRET_URL_RE = re.compile(r"https?://\S+", re.I)
+_SECRET_BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{6,}", re.I)
+_SECRET_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
+_SECRET_KV_RE = re.compile(
+    r"((?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|secret)\s*[=:]\s*)[^\s,;\"'&]+",
+    re.I,
+)
+_TRANSIENT_HTTP_STATUS_RE = re.compile(r"(?:状态码|status(?:\s*code)?|http)\s*[:：=]?\s*(429|500|502|503|504)\b", re.I)
+_TRANSIENT_TRANSPORT_NAMES = frozenset({
+    "TimeoutError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ConnectError",
+    "RemoteProtocolError",
+    "ReadError",
+    "WriteError",
+    "NetworkError",
+    "ClientConnectorError",
+    "ServerDisconnectedError",
+    "ClientPayloadError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+})
+DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS = 0.5
+
+
+def _is_valid_voice_override_token(voice: Any) -> bool:
+    """Validate that a voice/character override is a clean token, never casual prose."""
+    if not isinstance(voice, str):
+        return False
+    cleaned = voice.strip()
+    if not cleaned or _VOICE_TOKEN_DISALLOWED_RE.search(cleaned):
+        return False
+    if _FISHAUDIO_REF_ID_RE.fullmatch(cleaned):
+        return True
+    if cleaned.isascii():
+        return len(cleaned) <= 64
+    return len(cleaned) <= 32
+
+
+def _sanitize_tts_error_detail(error: BaseException, *, max_len: int = 160) -> str:
+    """Produce a compact single-line redacted error description for TTS telemetry."""
+    raw = " ".join(str(error or "").split())
+    if not raw:
+        return ""
+    redacted = _SECRET_URL_RE.sub("<REDACTED_URL>", raw)
+    redacted = _SECRET_BEARER_RE.sub("Bearer <REDACTED>", redacted)
+    redacted = _SECRET_SK_RE.sub("<REDACTED>", redacted)
+    redacted = _SECRET_KV_RE.sub(r"\1<REDACTED>", redacted)
+    if len(redacted) > max_len:
+        return redacted[: max_len - 3] + "..."
+    return redacted
+
+
+def _is_transient_tts_error(error: BaseException) -> bool:
+    """Classify transient network/5xx/429 TTS errors eligible for 1x same-provider retry."""
+    if isinstance(error, (VoiceAudioTooLargeError, asyncio.CancelledError)):
+        return False
+    if isinstance(error, S3ProHTTPError):
+        return error.status_code in {429, 500, 502, 503, 504}
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return True
+    if type(error).__name__ in _TRANSIENT_TRANSPORT_NAMES:
+        return True
+    detail = str(error or "")
+    if _TRANSIENT_HTTP_STATUS_RE.search(detail):
+        return True
+    lowered = detail.casefold()
+    if any(tok in lowered for tok in ("timed out", "timeout", "connection reset", "temporarily unavailable", "bad gateway", "service unavailable", "rate limit")):
+        return True
+    return False
 
 
 def _tts_provider_allows_model_override(config, model):
@@ -423,7 +520,15 @@ def _tts_provider_allows_model_override(config, model):
     return "model" in config
 
 
-def _provider_with_overrides(provider, model="", voice="", instructions="", extra_config=None):
+def _provider_with_overrides(
+    provider,
+    model="",
+    voice="",
+    instructions="",
+    extra_config=None,
+    *,
+    explicit_voice: bool = False,
+):
     """Clone one loaded provider with per-turn model/voice/instruction/extra fields when supported.
 
     ``instructions`` is Breeze-only: the provider reads that field once at
@@ -453,6 +558,7 @@ def _provider_with_overrides(provider, model="", voice="", instructions="", extr
     breeze = bool(note) and is_breeze(candidate.get("type"))
     applied = False
     applied_model = ""
+    applied_voice = ""
     if model:
         if _tts_provider_allows_model_override(candidate, model):
             applied_model = model.strip()
@@ -467,27 +573,49 @@ def _provider_with_overrides(provider, model="", voice="", instructions="", extr
                 str(model).strip()[:64],
             )
     if voice:
-        keys = [key for key in candidate if key.endswith("-voice") or key.endswith("_voice")
-                or key in ("voice", "voice_name", "character")]
-        fish_key = "fishaudio-tts-character"
-        if fish_key in candidate or any("fishaudio" in key.lower() for key in candidate):
-            if re.fullmatch(r"[a-fA-F0-9]{32}", voice):
-                candidate["fishaudio-tts-reference-id"] = voice
-                if fish_key in candidate:
-                    candidate[fish_key] = ""
-            else:
-                candidate[fish_key] = voice
-                if "fishaudio-tts-reference-id" in candidate:
-                    candidate["fishaudio-tts-reference-id"] = ""
-            applied = True
-        elif "reference_id" in candidate:
-            candidate["reference_id"] = voice
-            applied = True
-        elif keys:
-            candidate[keys[0]] = voice
-            applied = True
-        elif not breeze and not applied and not cleaned_extra:
-            return provider
+        cleaned_voice = str(voice).strip()
+        if not _is_valid_voice_override_token(cleaned_voice):
+            logger.warning(
+                "[CompanionV2] 忽略非法语音音色覆写 token type=%s voice_override=%s",
+                type(provider).__name__,
+                cleaned_voice[:40],
+            )
+        else:
+            keys = [key for key in candidate if key.endswith("-voice") or key.endswith("_voice")
+                    or key in ("voice", "voice_name", "character")]
+            fish_key = "fishaudio-tts-character"
+            if fish_key in candidate or any("fishaudio" in key.lower() for key in candidate):
+                existing_ref = str(candidate.get("fishaudio-tts-reference-id") or "").strip()
+                has_valid_ref = bool(_FISHAUDIO_REF_ID_RE.fullmatch(existing_ref))
+                if _FISHAUDIO_REF_ID_RE.fullmatch(cleaned_voice):
+                    candidate["fishaudio-tts-reference-id"] = cleaned_voice
+                    if fish_key in candidate:
+                        candidate[fish_key] = ""
+                    applied_voice = cleaned_voice
+                    applied = True
+                elif has_valid_ref and not explicit_voice:
+                    logger.warning(
+                        "[CompanionV2] 保护已配置的 Fish Audio reference_id，忽略非显式音色覆写 "
+                        "type=%s voice_override=%s",
+                        type(provider).__name__,
+                        cleaned_voice[:40],
+                    )
+                else:
+                    candidate[fish_key] = cleaned_voice
+                    if "fishaudio-tts-reference-id" in candidate:
+                        candidate["fishaudio-tts-reference-id"] = ""
+                    applied_voice = cleaned_voice
+                    applied = True
+            elif "reference_id" in candidate:
+                candidate["reference_id"] = cleaned_voice
+                applied_voice = cleaned_voice
+                applied = True
+            elif keys:
+                candidate[keys[0]] = cleaned_voice
+                applied_voice = cleaned_voice
+                applied = True
+            elif not breeze and not applied and not cleaned_extra:
+                return provider
     if breeze:
         # The field is one string per request: this turn's <pc_instr> note is its
         # whole content (any legacy static value in the config is ignored).
@@ -503,7 +631,7 @@ def _provider_with_overrides(provider, model="", voice="", instructions="", extr
         # 覆盖值与原配置一致，无需克隆（克隆体只会白白占一个 HTTP 会话）。
         return provider
     clones = _clone_cache(provider)
-    key = (applied_model, voice, note if breeze else "", cleaned_extra)
+    key = (applied_model, applied_voice, note if breeze else "", cleaned_extra)
     cached = clones.get(key)
     if cached is not None:
         # Refresh LRU order on cache hit.
@@ -565,39 +693,51 @@ def _voice_aliases(value):
 
 
 def admin_voice_override(policy, text, catalog):
-    """Apply an explicit core-admin TTS model/voice/provider request to one turn."""
+    """Apply an explicit core-admin TTS directive to one turn without matching casual prose."""
     if not isinstance(text, str) or not isinstance(catalog, dict):
         return None
-    if not re.search(r"(?:语音|朗读|念|音色|声音|模型|tts|voice|model|speak|read)", text, re.I):
+    prose = _FENCED_CODE_BLOCK_RE.sub(" ", text).strip()
+    if not prose:
         return None
-    if re.search(r"(?:不要|别|取消|停止|不用|avoid|don't|do not).{0,18}(?:语音|朗读|音色|声音|tts|voice|speak|read)", text, re.I):
+    if re.search(r"(?:不要|别|取消|停止|不用|avoid|don't|do not).{0,18}(?:语音|朗读|音色|声音|tts|voice|speak|read)", prose, re.I):
         return None
-    compact_text = _voice_alias_compact(text)
+
+    explicit_voice_match = _EXPLICIT_VOICE_DIRECTIVE_RE.search(prose)
+    explicit_model_match = _EXPLICIT_MODEL_DIRECTIVE_RE.search(prose)
+    explicit_provider_match = _EXPLICIT_PROVIDER_DIRECTIVE_RE.search(prose)
+
+    voice_hint = explicit_voice_match.group(1).strip() if explicit_voice_match else ""
+    if voice_hint and not _is_valid_voice_override_token(voice_hint):
+        voice_hint = ""
+    model_hint = explicit_model_match.group(1).strip() if explicit_model_match else ""
+    provider_hint = explicit_provider_match.group(1).strip() if explicit_provider_match else ""
+
+    has_explicit_switch_tts = bool(
+        _EXPLICIT_SWITCH_CMD_RE.search(prose) and _EXPLICIT_TTS_CONTEXT_RE.search(prose)
+    )
+
     selected = None
     selected_length = 0
-    for item in catalog.get("providers") or []:
-        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
-            continue
-        aliases = set()
-        for value in (item.get("id"), item.get("model"), item.get("voice"),
-                      item.get("provider_type"), item.get("label")):
-            aliases.update(_voice_aliases(value))
-        for alias in aliases:
-            if len(alias) > selected_length and alias in compact_text:
-                selected, selected_length = item, len(alias)
-    model_hint = ""
-    voice_hint = ""
-    model_match = (re.search(r"(?:模型|model)\s*[:：=]?\s*([A-Za-z0-9._:-]+)", text, re.I)
-                   or re.search(r"([A-Za-z0-9._:-]+)\s*(?:模型|model)", text, re.I))
-    if model_match:
-        model_hint = model_match.group(1).strip()
-    voice_match = re.search(r"(?:音色|声音|角色|voice)\s*[:：=]?\s*([^\s，。；;]{1,80})", text, re.I)
-    if voice_match:
-        voice_hint = voice_match.group(1).strip()
+    if provider_hint or has_explicit_switch_tts:
+        search_compact = _voice_alias_compact(provider_hint or prose)
+        for item in catalog.get("providers") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            aliases = set()
+            for value in (item.get("id"), item.get("model"), item.get("voice"),
+                          item.get("provider_type"), item.get("label")):
+                aliases.update(_voice_aliases(value))
+            for alias in aliases:
+                if len(alias) > selected_length and alias in search_compact:
+                    selected, selected_length = item, len(alias)
+    if selected is None and not model_hint and has_explicit_switch_tts:
+        adj_model_match = _ADJACENT_MODEL_DIRECTIVE_RE.search(prose)
+        if adj_model_match:
+            model_hint = adj_model_match.group(1).strip()
+
     if selected is None and not model_hint and not voice_hint:
         return None
-    if not _VOICE_OVERRIDE_ACTION_RE.search(text):
-        return None
+
     base = policy if isinstance(policy, VoiceReplyPolicy) else VoiceReplyPolicy()
     if selected is None and model_hint:
         if _MODEL_HINT_PATTERN.fullmatch(model_hint) is None:
@@ -617,7 +757,7 @@ def admin_voice_override(policy, text, catalog):
                     model_hint = ""
             if not model_hint and not voice_hint:
                 return None
-    language = requested_voice_language(text)
+    language = requested_voice_language(prose)
     if not language:
         language_names = {
             "ja": r"(?:日语|日語|日文|日本语|日本語|japanese)",
@@ -625,17 +765,21 @@ def admin_voice_override(policy, text, catalog):
             "zh": r"(?:中文|汉语|漢語|普通话|国语|國語|chinese)",
         }
         for code, names in language_names.items():
-            if re.search(rf"(?:用|以|换成|切换(?:到|成)?)\s*(?:{names})", text, re.I):
+            if re.search(rf"(?:用|以|换成|切换(?:到|成)?)\s*(?:{names})", prose, re.I):
                 language = code
                 break
     forced = replace(base, language=language or base.language,
         trigger_mode="always", probability=1.0, private_probability=-1.0,
         group_probability=-1.0, cooldown_seconds=0,
         private_cooldown_seconds=-1, group_cooldown_seconds=-1)
-    return with_voice_override(forced,
+    effective_voice = voice_hint if (selected is None or explicit_voice_match is not None) else ""
+    result = with_voice_override(forced,
         provider_id=selected.get("id", "") if selected else "",
         model=model_hint if selected is None else "",
-        voice=voice_hint if selected is None else "")
+        voice=effective_voice)
+    if effective_voice and explicit_voice_match is not None:
+        object.__setattr__(result, "_voice_override_explicit", True)
+    return result
 
 
 def _finalize_streamed_wav(audio):
@@ -1037,7 +1181,9 @@ class NativeVoiceReply:
                      timeout_seconds=120, model_override="", voice_override="",
                      singing=False, singing_umo="", singing_config_umo=None,
                      instructions=None, mimo_voice_name="", mimo_style_prompt="", mimo_tool_name="",
-                     asmr_config=None):
+                     asmr_config=None, chunk_index=None, chunk_count=1,
+                     explicit_voice_override=False,
+                     retry_backoff_seconds=DEFAULT_CHUNK_RETRY_BACKOFF_SECONDS):
         scope = task_context.scope
         kind = "GroupMessage" if scope.kind is ScopeKind.GROUP else "FriendMessage"
         umo = singing_umo if singing and singing_umo else f"{scope.platform}:{kind}:{scope.session_id}"
@@ -1143,6 +1289,7 @@ class NativeVoiceReply:
                         attempt_voice_override,
                         instructions=attempt_instructions,
                         extra_config=attempt_extra_params,
+                        explicit_voice=bool(explicit_voice_override),
                     )
                 if singing:
                     render_text = strip_singing_provider_cue(base_text).strip()
@@ -1151,49 +1298,85 @@ class NativeVoiceReply:
                     render_text = SINGING_PROVIDER_CUE + render_text
                 elif not render_text.strip():
                     continue
-                started = perf_counter()
-                try:
-                    with _OverrideCloneGuard(provider, raw_provider):
-                        model = s3_pro_model(provider)
-                        if model and callable(getattr(provider, "_generate_request", None)):
-                            audio = await asyncio.wait_for(
-                                _s3_pro_audio(provider, render_text, model=model),
-                                timeout=timeout_seconds,
+                max_same_provider_attempts = 2 if (int(chunk_count or 1) > 1 and not singing) else 1
+                chunk_label = "-" if chunk_index is None else f"{int(chunk_index) + 1}/{max(1, int(chunk_count or 1))}"
+                audio = None
+                for same_attempt in range(1, max_same_provider_attempts + 1):
+                    started = perf_counter()
+                    try:
+                        with _OverrideCloneGuard(provider, raw_provider):
+                            model = s3_pro_model(provider)
+                            if model and callable(getattr(provider, "_generate_request", None)):
+                                audio = await asyncio.wait_for(
+                                    _s3_pro_audio(provider, render_text, model=model),
+                                    timeout=timeout_seconds,
+                                )
+                            else:
+                                fish_model = fish_provider_model(provider) if not singing else ""
+                                spoken = normalize_fish_emotion_cues(render_text, fish_model) if fish_model else render_text
+                                audio = await self._synthesize(
+                                    provider, spoken, timeout_seconds, extra_params=attempt_extra_params
+                                )
+                        break
+                    except VoiceAudioTooLargeError as error:
+                        logger.warning(
+                            "[CompanionV2] 语音合成结果超过体积上限，已放弃发送 provider=%s actual_bytes=%d "
+                            "max_bytes=%d format=%s duration=%s",
+                            cand_id or "default", error.actual_bytes, error.max_bytes,
+                            error.audio_format or "unknown",
+                            f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
+                        )
+                        raise
+                    except S3ProHTTPError as error:
+                        elapsed_ms = int((perf_counter() - started) * 1000)
+                        if same_attempt < max_same_provider_attempts and _is_transient_tts_error(error):
+                            backoff = max(0.0, float(retry_backoff_seconds))
+                            logger.info(
+                                "[CompanionV2] Fish Audio S3 Pro 瞬态失败，同通道重试 provider_id=%s "
+                                "chunk_index=%s retry=1/1 backoff_s=%.2f HTTP=%s elapsed_ms=%d",
+                                cand_id or "default", chunk_label, backoff, error.status_code, elapsed_ms,
                             )
-                        else:
-                            fish_model = fish_provider_model(provider) if not singing else ""
-                            spoken = normalize_fish_emotion_cues(render_text, fish_model) if fish_model else render_text
-                            audio = await self._synthesize(
-                                provider, spoken, timeout_seconds, extra_params=attempt_extra_params
+                            if backoff > 0:
+                                await asyncio.sleep(backoff)
+                            continue
+                        detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
+                        logger.warning(
+                            "[CompanionV2] Fish Audio S3 Pro 合成失败 provider_id=%s HTTP %s%s "
+                            "elapsed_ms=%d chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s detail=%s",
+                            cand_id or "default", error.status_code, detail, elapsed_ms,
+                            len(render_text), chunk_label,
+                            attempt_voice_override or "-", model_override or "-", asmr_active,
+                            _sanitize_tts_error_detail(error),
+                        )
+                        switched_from_failure = True
+                        break
+                    except Exception as error:
+                        elapsed_ms = int((perf_counter() - started) * 1000)
+                        if same_attempt < max_same_provider_attempts and _is_transient_tts_error(error):
+                            backoff = max(0.0, float(retry_backoff_seconds))
+                            logger.info(
+                                "[CompanionV2] 语音分块合成瞬态失败，同通道重试 provider_id=%s "
+                                "chunk_index=%s retry=1/1 backoff_s=%.2f error_type=%s elapsed_ms=%d",
+                                cand_id or "default", chunk_label, backoff, type(error).__name__, elapsed_ms,
                             )
-                except VoiceAudioTooLargeError as error:
-                    logger.warning(
-                        "[CompanionV2] 语音合成结果超过体积上限，已放弃发送 provider=%s actual_bytes=%d "
-                        "max_bytes=%d format=%s duration=%s",
-                        cand_id or "default", error.actual_bytes, error.max_bytes,
-                        error.audio_format or "unknown",
-                        f"{error.duration_seconds:.1f}s" if error.duration_seconds is not None else "unknown",
-                    )
-                    raise
-                except S3ProHTTPError as error:
-                    elapsed_ms = int((perf_counter() - started) * 1000)
-                    detail = "（检查 Fish Audio API 余额）" if error.status_code == 402 else ""
-                    logger.warning(
-                        "[CompanionV2] Fish Audio S3 Pro 合成失败 provider_id=%s HTTP %s%s elapsed_ms=%d",
-                        cand_id or "default", error.status_code, detail, elapsed_ms,
-                    )
-                    switched_from_failure = True
-                    continue
-                except Exception as error:
-                    elapsed_ms = int((perf_counter() - started) * 1000)
-                    logger.warning(
-                        "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d",
-                        cand_id or "default",
-                        type(error).__name__,
-                        elapsed_ms,
-                    )
-                    switched_from_failure = True
-                    continue
+                            if backoff > 0:
+                                await asyncio.sleep(backoff)
+                            continue
+                        logger.warning(
+                            "[CompanionV2] 语音合成失败 provider_id=%s error_type=%s elapsed_ms=%d "
+                            "chars=%d chunk_index=%s voice_override=%s model_override=%s asmr=%s detail=%s",
+                            cand_id or "default",
+                            type(error).__name__,
+                            elapsed_ms,
+                            len(render_text),
+                            chunk_label,
+                            attempt_voice_override or "-",
+                            model_override or "-",
+                            asmr_active,
+                            _sanitize_tts_error_detail(error),
+                        )
+                        switched_from_failure = True
+                        break
                 if audio is not None:
                     if switched_from_failure or attempt_index > 1:
                         elapsed_ms = int((perf_counter() - started) * 1000)
@@ -1204,13 +1387,14 @@ class NativeVoiceReply:
                             elapsed_ms,
                         )
                     break
-                elapsed_ms = int((perf_counter() - started) * 1000)
-                logger.warning(
-                    "[CompanionV2] 语音合成未返回有效音频，尝试下一个备选 provider_id=%s elapsed_ms=%d",
-                    cand_id or "default",
-                    elapsed_ms,
-                )
-                switched_from_failure = True
+                if not switched_from_failure:
+                    elapsed_ms = int((perf_counter() - started) * 1000)
+                    logger.warning(
+                        "[CompanionV2] 语音合成未返回有效音频，尝试下一个备选 provider_id=%s elapsed_ms=%d",
+                        cand_id or "default",
+                        elapsed_ms,
+                    )
+                    switched_from_failure = True
 
             if audio is None and not singing:
                 # V2 normally uses AstrBot's TTS provider. The V1 MiMo
