@@ -148,7 +148,7 @@ def _inspect_core_reply_scenario(
         "custom_time_style": "reply_time_style" in overrides,
         "custom_life_reference_style": "reply_life" in overrides,
     }
-    static_contract, _hoisted, _ch = build_static_contract(scope_kind, features)
+    static_contract, _hoisted, _ch = build_static_contract(scope_kind, features, material_rules=overrides)
     perception_sys = "\n".join(filter(None, (
         style_body,
         policy_body,

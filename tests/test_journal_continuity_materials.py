@@ -8,7 +8,8 @@ from unittest.mock import patch
 from companion_v2.execution.models import digest
 from companion_v2.role_work.journal.material_producer import RoleCalendarJournalMaterialProducer
 from companion_v2.role_work.journal.materials import MaterialKind
-from companion_v2.role_work.journal.prompts import LIVING_JOURNAL_DIARY_GUIDANCE
+from companion_v2.role_work.journal.prompts import DIARY
+from companion_v2.system_prompts.catalog import ENTRY_BY_KEY
 
 
 class JournalContinuityMaterialTests(unittest.TestCase):
@@ -43,8 +44,10 @@ class JournalContinuityMaterialTests(unittest.TestCase):
         self.assertFalse(any("窗口计划" in item.text for _, item in materials))
 
     def test_living_diary_guidance_is_explicit(self):
-        self.assertIn("不写成逐条盘点对方发言的聊天记录汇报", LIVING_JOURNAL_DIARY_GUIDANCE)
-        self.assertIn("生活轨迹", LIVING_JOURNAL_DIARY_GUIDANCE)
+        diary_guidance = ENTRY_BY_KEY["journal_diary"].default
+        self.assertIn(diary_guidance, DIARY)
+        self.assertIn("不写成逐条盘点对方发言的聊天记录汇报", diary_guidance)
+        self.assertIn("生活轨迹", diary_guidance)
 
 
 if __name__ == "__main__":

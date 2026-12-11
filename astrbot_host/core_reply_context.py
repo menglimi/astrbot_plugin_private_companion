@@ -155,6 +155,7 @@ LEGACY_MEMORY_INSTRUCTION = (
     "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
     "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。"
 )
+EDITABLE_STATIC_MATERIAL_RULES = frozenset({"memory", "knowledge", "relationship"})
 PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
     "这段摘要只用于理解当前发言者，不要向群内其他人复述私聊原文、称呼、关系细节或时间；"
     "不要声称这些内容是在群里说的，也不要据此推断其他人的私聊。"
@@ -181,6 +182,7 @@ class CoreReplyPrompt:
     static_contract_features: dict[str, bool] | None = None
     section_snapshots: tuple[dict, ...] = ()
     daily_pin_date: str = ""
+    static_material_rules: dict[str, str] | None = None
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -1565,6 +1567,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         static_contract_features=static_contract_features,
         section_snapshots=tuple(section_snapshots),
         daily_pin_date=pin_day,
+        static_material_rules={key: prompt_overrides[key] for key in EDITABLE_STATIC_MATERIAL_RULES
+                               if key in prompt_overrides},
     )
 
 

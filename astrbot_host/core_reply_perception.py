@@ -80,6 +80,7 @@ from .breeze_audio import is_breeze
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
+    EDITABLE_STATIC_MATERIAL_RULES,
     GROUP_INSTRUCTION,
     LEGACY_MEMORY_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
@@ -341,7 +342,7 @@ _GROUP_STATIC_CONTRACT = "\n".join(
 )
 
 
-def build_static_contract(scope_kind, features=None):
+def build_static_contract(scope_kind, features=None, *, material_rules=None):
     """Build channel static contract & hoisted strip rules gated on window/role switches.
 
     When ``features`` is ``None`` (e.g. direct unit-test stubs), returns the
@@ -349,6 +350,9 @@ def build_static_contract(scope_kind, features=None):
     When ``features`` is a window-level feature map, disabled domain blocks are
     omitted deterministically so system_prompt stays both lean and turn-invariant.
     """
+    material_rules = material_rules if isinstance(material_rules, Mapping) else {}
+    if material_rules and not isinstance(features, Mapping):
+        features = {}
     if scope_kind is ScopeKind.PRIVATE:
         if not isinstance(features, Mapping):
             return _PRIVATE_STATIC_CONTRACT, _PRIVATE_HOISTED_RULES, "private"
@@ -416,6 +420,8 @@ def build_static_contract(scope_kind, features=None):
             effective_rule = LIFE_MATERIAL_GUIDANCE
         if flag == "current_time" and features.get("custom_time_style"):
             effective_rule = CURRENT_TIME_MEANING
+        if flag in EDITABLE_STATIC_MATERIAL_RULES and flag in material_rules:
+            effective_rule = material_rules[flag]
         selected.append(effective_rule)
         if rule not in (SLIM_GROUP_PARTICIPATION_RULES, SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED):
             hoisted.append(effective_rule)
@@ -862,7 +868,7 @@ def inject_core_reply_perception_policy(event, request):
     effective_policy = "\n".join(filter(None, (policy_body, private_clause)))
     static_features = prepared.get("static_contract_features")
     static_contract, hoisted_rules, hoisted_channel = build_static_contract(
-        scope_kind, static_features)
+        scope_kind, static_features, material_rules=prepared.get("static_material_rules"))
     pinned_card, pinned_titles = _resolve_daily_pinned_zone_b_card(prepared, state)
     pinned_section = f"【今日定锚背景】\n{pinned_card}" if pinned_card else ""
     block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(

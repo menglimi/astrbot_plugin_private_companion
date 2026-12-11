@@ -95,6 +95,7 @@ class SavedPromptInspectionTests(ManagementFixture):
             "system.prompts.reply_style": DISABLED_SENTINEL,
             "system.prompts.reply_policy": "角色自定义感知规则。",
             "system.prompts.knowledge": DISABLED_SENTINEL,
+            "system.prompts.memory": "按本轮话题自然引用角色允许使用的记忆。",
             "system.prompts.contact_compose": "",
             "system.prompts.contact_plan": "角色自定义主动规划。",
             "system.prompts.contact_write": DISABLED_SENTINEL,
@@ -111,7 +112,7 @@ class SavedPromptInspectionTests(ManagementFixture):
 
         overrides = reader.overrides(context)
         state = {"prepared": {"context": context, "perception_policy": overrides["reply_policy"],
-                              "perception_style": overrides["reply_style"]}}
+                              "perception_style": overrides["reply_style"], "static_material_rules": overrides}}
         event = NS(get_extra=lambda key: state if key == CORE_REPLY_CONTEXT_EXTRA else None)
         request = NS(system_prompt="")
         inject_core_reply_perception_policy(event, request)
@@ -125,6 +126,10 @@ class SavedPromptInspectionTests(ManagementFixture):
             self.assertIn("角色自定义感知规则。", text)
             self.assertIn(SLIM_PRIVATE_REPLY_INSTRUCTION, text)
             self.assertNotIn(catalog.CORE_REPLY_STYLE[:40], text)
+        self.assertEqual(request.system_prompt.count(overrides["memory"]), 1)
+        self.assertNotIn(catalog.MEMORY_INSTRUCTION, request.system_prompt)
+        self.assertIn(overrides["memory"], state["_hoisted_static_rules"])
+        self.assertEqual(reply["chars"], len(request.system_prompt.strip().removeprefix("【陪伴感知与自然表达】\n")))
 
         one_stage = segments("proactive_single")
         two_stage = segments("proactive_staged")
