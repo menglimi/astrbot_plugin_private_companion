@@ -20,7 +20,10 @@ from astrbot_host.core_reply_perception import (
     _read_native_sync_watermark,
     _sync_native_contact_history,
     eager_append_background_delivery_to_conversation,
+    flush_pending_proactive_history_persist,
     inject_core_reply_perception_context,
+    schedule_post_turn_proactive_persist,
+    sync_proactive_history_before_turn,
 )
 from astrbot_host.core_reply_zone_c_delta import (
     ZoneCStateFingerprintTracker,
@@ -370,8 +373,10 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
                 cid=cid,
                 history=list(initial_history or []),
                 updated_at=self.clock.now().timestamp(),
+                seq=1304,
             )
         }
+        update_calls = []
 
         async def get_curr_conversation_id(u):
             return cid if u == umo else None
@@ -382,14 +387,22 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
         async def update_conversation(u, c, history=None, **kwargs):
             conv = store[(u, c)]
             if history is not None:
+                delta = max(1, len(history) - len(conv.history))
                 conv.history = list(history)
+                conv.seq += delta
             conv.updated_at = self.clock.now().timestamp()
+            update_calls.append((u, c, list(conv.history)))
+
+        async def append_history(*args, **kwargs):
+            raise AssertionError("append_history must never be invoked during on_llm_request")
 
         return NS(
             get_curr_conversation_id=get_curr_conversation_id,
             get_conversation=get_conversation,
             update_conversation=update_conversation,
+            append_history=append_history,
             _store=store,
+            _update_calls=update_calls,
         )
 
     async def test_durable_watermark_persists_beyond_turn1_and_survives_overnight_and_updated_at_bump(self):
@@ -459,8 +472,18 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
         # 1) 0% KV prefix mutation: system_prompt and earlier contexts[:-1] byte-identical!
         self.assertEqual(req1.system_prompt, base_system)
         self.assertEqual(req1.contexts[: len(prefix_before)], prefix_before)
-        # 2) Proactive opener appended to request.contexts AND persisted to conversation_manager for Turn 2+!
+        # 2) HARD INVARIANT: on_llm_request ONLY injects into in-memory req1.contexts and
+        #    NEVER calls update_conversation() while ConversationEventWriter is open!
         self.assertEqual(req1.contexts[-1], {"role": "assistant", "content": proactive_text})
+        self.assertEqual(len(conv_mgr._update_calls), 0)
+        self.assertEqual(conv_obj.seq, 1304)
+        # Post-turn fallback persists cleanly after turn.finished releases session_lock.
+        flushed = await flush_pending_proactive_history_persist(
+            ev1,
+            native_context=NS(conversation_manager=conv_mgr),
+            application=self.app,
+        )
+        self.assertTrue(flushed)
         self.assertEqual(conv_obj.history[-1], {"role": "assistant", "content": proactive_text})
         wm = _read_native_sync_watermark(self.app.runtime, umo, cid)
         self.assertEqual(len(wm["synced_keys"]), 1)
@@ -530,9 +553,21 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
             },
             "recent_proactive_messages": payload1["recent_proactive_messages"],
         }
-        tracker.slim_details(d_turn1, window_key=ctx.key, conversation_cid=cid, turn_ref="t1", host_history_len=3)
+        tracker.slim_details(
+            d_turn1,
+            window_key=ctx.key,
+            conversation_cid=cid,
+            turn_ref="t1",
+            host_history_len=3,
+            persisted_in_history=True,
+        )
         slim2, metrics2 = tracker.slim_details(
-            d_turn1, window_key=ctx.key, conversation_cid=cid, turn_ref="t2", host_history_len=5
+            d_turn1,
+            window_key=ctx.key,
+            conversation_cid=cid,
+            turn_ref="t2",
+            host_history_len=5,
+            persisted_in_history=True,
         )
         self.assertEqual(metrics2["mode"], "delta")
         self.assertEqual(slim2["recent_proactive_messages"], payload1["recent_proactive_messages"])
@@ -693,7 +728,24 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
                 )
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 self.assertLess(elapsed_ms, 500.0)
-                self.assertEqual(conv_obj.history[-1], {"role": "assistant", "content": proactive_text})
+                # Hard invariant: on_llm_request NEVER calls update_conversation/append_history,
+                # yet STILL injects proactive entry into in-memory req1.contexts!
+                self.assertEqual(req1.contexts[-1], {"role": "assistant", "content": proactive_text})
+                self.assertEqual(len(conv_mgr._update_calls), 0)
+                self.assertEqual(conv_obj.seq, 1304)
+
+                # Schedule post-turn persist while session_lock is still held (simulating on_agent_done);
+                # it must NOT block and must wait until session_lock releases after turn.finished.
+                post_task = schedule_post_turn_proactive_persist(
+                    ev1,
+                    native_context=NS(conversation_manager=conv_mgr),
+                    application=self.app,
+                    lock_timeout=2.0,
+                )
+                self.assertIsNotNone(post_task)
+                await asyncio.sleep(0.02)
+                self.assertFalse(post_task.done())
+                self.assertEqual(len(conv_mgr._update_calls), 0)
 
                 # External caller (acquire_lock=True) must also time out cleanly instead of hanging forever!
                 t1 = time.monotonic()
@@ -711,6 +763,174 @@ class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAs
                 )
                 self.assertFalse(persisted)
                 self.assertLess((time.monotonic() - t1) * 1000.0, 500.0)
+
+        # Once session_lock is released (turn.finished), post_task finishes cleanly!
+        with patch.object(core_reply_perception_mod, "_acquire_session_lock", side_effect=held_session_lock):
+            self.assertTrue(await asyncio.wait_for(post_task, timeout=1.0))
+        self.assertEqual(conv_obj.history[-1], {"role": "assistant", "content": proactive_text})
+        self.assertEqual(len(conv_mgr._update_calls), 1)
+        wm = _read_native_sync_watermark(self.app.runtime, umo, cid)
+        self.assertEqual(len(wm["synced_keys"]), 1)
+
+    async def test_pre_turn_admission_sync_eliminates_conversation_conflict_and_preserves_order(self):
+        """Regression for P1 ConversationConflictError: pre-turn admission sync persists before
+        AgentRuntime snapshots ConversationEventWriter.expected_seq, and on_llm_request never calls update_conv.
+        """
+        res0 = await self.controller.prepare_core_reply(self.event("first", "cc0", "早安呀"))
+        self.assertTrue(res0.is_success, res0.failure)
+        await self._flush()
+        ctx = res0.unwrap()["context"]
+        umo = f"{ctx.scope.platform}:FriendMessage:{ctx.scope.session_id}"
+        cid = ctx.scope.conversation_id.removeprefix("astrbot-conversation:").split(":v2-role:", 1)[0]
+
+        self.clock.advance(timedelta(minutes=25))
+        proactive_at_1 = stamp(self.clock.now())
+        proactive_text_1 = "刚才窗外起风了，记得添件外套"
+        self.clock.advance(timedelta(seconds=3))
+        proactive_at_2 = stamp(self.clock.now())
+        proactive_text_2 = "我先泡杯热茶等你回来"
+        self.clock.advance(timedelta(minutes=10))
+
+        conv_mgr = self._fake_conv_manager(
+            umo, cid, initial_history=[{"role": "user", "content": "早安呀"}, {"role": "assistant", "content": "早安"}]
+        )
+        conv_obj = conv_mgr._store[(umo, cid)]
+        native_ctx = NS(conversation_manager=conv_mgr)
+
+        ev1 = self.event("first", "cc1", "收到啦，刚到家")
+        res1 = await self.controller.prepare_core_reply(ev1)
+        self.assertTrue(res1.is_success, res1.failure)
+        await self._flush()
+        prep1 = res1.unwrap()
+        prep1.update(
+            native_contact_parts=(("sent_cc_1", 1), ("sent_cc_1", 2)),
+            prompt_instruction="主动消息",
+            prompt_context_instruction="主动消息",
+            prompt_context_blocks=({"title": "主动消息", "materials": [
+                {
+                    "kind": "confirmed_background_message",
+                    "content": {
+                        "owner": "proactive.contact",
+                        "ref": "sent_cc_1",
+                        "delivered_at": proactive_at_1,
+                        "text": proactive_text_1,
+                        "part": {"sequence": 1, "part_count": 2},
+                    },
+                },
+                {
+                    "kind": "confirmed_background_message",
+                    "content": {
+                        "owner": "proactive.contact",
+                        "ref": "sent_cc_1",
+                        "delivered_at": proactive_at_2,
+                        "text": proactive_text_2,
+                        "part": {"sequence": 2, "part_count": 2},
+                    },
+                },
+            ]},),
+        )
+        ev1.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep1})
+
+        # Step 1: Pre-turn admission sync runs BEFORE AgentRuntime snapshots expected_seq.
+        synced_pre = await sync_proactive_history_before_turn(
+            ev1, prep1, native_context=native_ctx, application=self.app,
+        )
+        self.assertTrue(synced_pre)
+        self.assertEqual(conv_obj.seq, 1306)
+        self.assertEqual(
+            [m["content"] for m in conv_obj.history[-2:]],
+            [proactive_text_1, proactive_text_2],
+        )
+        # Idempotent re-call must do 0 extra DB writes and 0 duplicates.
+        self.assertFalse(
+            await sync_proactive_history_before_turn(
+                ev1, prep1, native_context=native_ctx, application=self.app,
+            )
+        )
+        self.assertEqual(len(conv_mgr._update_calls), 1)
+
+        # Step 2: AgentRuntime snapshots expected_seq=1306 and opens ConversationEventWriter.
+        expected_seq = conv_obj.seq
+        req1 = NS(
+            system_prompt="SYS",
+            prompt="收到啦，刚到家",
+            extra_user_content_parts=[],
+            conversation=NS(cid=cid, updated_at=conv_obj.updated_at),
+            contexts=list(conv_obj.history),
+        )
+        updates_before_hook = len(conv_mgr._update_calls)
+
+        # Step 3: on_llm_request runs -> MUST NOT mutate DB or bump seq, and produces 0 duplicates.
+        await inject_core_reply_perception_context(
+            ev1, req1, native_context=native_ctx, application=self.app,
+        )
+        self.assertEqual(len(conv_mgr._update_calls), updates_before_hook)
+        self.assertEqual(conv_obj.seq, expected_seq)
+        # Simulated ConversationEventWriter.start_turn() revision assertion:
+        self.assertEqual(conv_obj.seq, expected_seq, "ConversationConflictError must never occur!")
+        self.assertEqual(
+            [m["content"] for m in req1.contexts],
+            ["早安呀", "早安", proactive_text_1, proactive_text_2],
+        )
+
+        # Step 4: Even if a brand-new proactive msg arrives mid-flight AFTER snapshot (no pre-turn sync),
+        # on_llm_request ONLY injects in-memory into req.contexts -> expected_seq STILL matches!
+        self.clock.advance(timedelta(seconds=5))
+        proactive_at_3 = stamp(self.clock.now())
+        proactive_text_3 = "顺便给你热了点心"
+        self.clock.advance(timedelta(seconds=5))
+        ev2 = self.event("first", "cc2", "太好啦")
+        res2 = await self.controller.prepare_core_reply(ev2)
+        self.assertTrue(res2.is_success, res2.failure)
+        await self._flush()
+        prep2 = res2.unwrap()
+        prep2.update(
+            native_contact_parts=(("sent_cc_mid", 1),),
+            prompt_instruction="主动消息",
+            prompt_context_instruction="主动消息",
+            prompt_context_blocks=({"title": "主动消息", "materials": [{
+                "kind": "confirmed_background_message",
+                "content": {
+                    "owner": "proactive.contact",
+                    "ref": "sent_cc_mid",
+                    "delivered_at": proactive_at_3,
+                    "text": proactive_text_3,
+                    "part": {"sequence": 1, "part_count": 1},
+                },
+            }]},),
+        )
+        ev2.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": prep2})
+        expected_seq_2 = conv_obj.seq
+        req2 = NS(
+            system_prompt="SYS",
+            prompt="太好啦",
+            extra_user_content_parts=[],
+            conversation=NS(cid=cid, updated_at=conv_obj.updated_at),
+            contexts=list(conv_obj.history),
+        )
+        await inject_core_reply_perception_context(
+            ev2, req2, native_context=native_ctx, application=self.app,
+        )
+        # In-memory req2.contexts has proactive_text_3, while DB seq stays unchanged (0 conflict!).
+        self.assertEqual(req2.contexts[-1], {"role": "assistant", "content": proactive_text_3})
+        self.assertEqual(conv_obj.seq, expected_seq_2)
+        self.assertEqual(len(conv_mgr._update_calls), updates_before_hook)
+        # Simulate AstrBot 4.30 ConversationHistoryObserver committing proactive_text_3 + turn2 at save_history:
+        conv_obj.history.extend([
+            {"role": "assistant", "content": proactive_text_3},
+            {"role": "user", "content": "太好啦"},
+            {"role": "assistant", "content": "快趁热吃吧"},
+        ])
+        # Post-turn flush sees proactive_text_3 already in history -> 0 redundant update_conv calls + updates watermark!
+        flushed_mid = await flush_pending_proactive_history_persist(
+            ev2, native_context=native_ctx, application=self.app,
+        )
+        self.assertFalse(flushed_mid)
+        self.assertEqual(len(conv_mgr._update_calls), updates_before_hook)
+        self.assertEqual(
+            sum(1 for m in conv_obj.history if m.get("content") == proactive_text_3),
+            1,
+        )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 from urllib.request import url2pathname
 
@@ -1489,6 +1490,27 @@ async def eager_append_background_delivery_to_conversation(
         return False
 
 
+_POST_TURN_PROACTIVE_PERSIST_TASKS: set[asyncio.Task] = set()
+
+
+def _extract_conversation_history_list(conv) -> list | None:
+    if hasattr(conv, "history"):
+        raw_history = getattr(conv, "history")
+    elif hasattr(conv, "content"):
+        raw_history = getattr(conv, "content")
+    else:
+        return None
+    if isinstance(raw_history, list):
+        history = list(raw_history)
+    elif isinstance(raw_history, str):
+        history = json.loads(raw_history or "[]")
+    elif raw_history is None:
+        history = []
+    else:
+        return None
+    return history if isinstance(history, list) else None
+
+
 async def _persist_synced_proactive_entries(
     native_context,
     umo: str,
@@ -1499,10 +1521,15 @@ async def _persist_synced_proactive_entries(
     acquire_lock: bool = True,
     lock_timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS,
 ) -> bool:
-    """Persist fallback-synced proactive entries to AstrBot's conversation_manager so Turn 2+ sees them.
+    """Persist unsynced proactive entries to AstrBot's conversation_manager outside on_llm_request.
 
-    Pass ``acquire_lock=False`` when called from inside ``on_llm_request`` for the active
-    session because AstrBot's pipeline already holds the non-reentrant ``session_lock(umo)``.
+    HARD INVARIANT: Never invoke this (or ``conversation_manager.update_conversation``) inside
+    ``on_llm_request``. AstrBot 4.30's ``AgentRuntime`` already holds ``session_lock(umo)`` and
+    has already snapshotted ``ConversationEventWriter.expected_seq`` / ``leaf_event_id``; mutating
+    the conversation table mid-``on_llm_request`` causes ``ConversationConflictError`` in
+    ``ConversationEventWriter.start_turn()``. Call only from pre-turn admission (before
+    ``AgentRuntime`` opens the writer) or post-turn persistence after ``turn.finished`` releases
+    ``session_lock(umo)``.
     """
     if not entries or native_context is None or not umo or not cid:
         return False
@@ -1525,21 +1552,8 @@ async def _persist_synced_proactive_entries(
             conv_user_id = getattr(conv, "user_id", None)
             if conv_user_id is not None and str(conv_user_id).strip() and str(conv_user_id).strip() != umo:
                 return False
-            if hasattr(conv, "history"):
-                raw_history = getattr(conv, "history")
-            elif hasattr(conv, "content"):
-                raw_history = getattr(conv, "content")
-            else:
-                return False
-            if isinstance(raw_history, list):
-                history = list(raw_history)
-            elif isinstance(raw_history, str):
-                history = json.loads(raw_history or "[]")
-            elif raw_history is None:
-                history = []
-            else:
-                return False
-            if not isinstance(history, list):
+            history = _extract_conversation_history_list(conv)
+            if history is None:
                 return False
             existing_keys = _extract_history_keys(history)
             existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
@@ -1579,6 +1593,286 @@ async def _persist_synced_proactive_entries(
         return False
     except Exception:
         return False
+
+
+async def sync_proactive_history_before_turn(
+    event,
+    prepared,
+    *,
+    native_context=None,
+    application=None,
+    lock_timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS,
+) -> bool:
+    """Persist unsynced proactive deliveries during pre-turn admission BEFORE AgentRuntime runs.
+
+    Running here (in ``receive_companion_message``, before AstrBot's ``InternalAgentSubStage``
+    acquires ``session_lock(umo)`` and snapshots ``ConversationEventWriter.expected_seq``) keeps
+    exact chronological order (proactive message before Turn 1 user message) with 0 revision
+    conflicts and 0 duplicates.
+    """
+    if native_context is None or application is None or not isinstance(prepared, Mapping):
+        return False
+    conv_manager = getattr(native_context, "conversation_manager", None)
+    if conv_manager is None:
+        return False
+    get_conv = getattr(conv_manager, "get_conversation", None)
+    update_conv = getattr(conv_manager, "update_conversation", None)
+    if not callable(get_conv) or not callable(update_conv):
+        return False
+    turn_ctx = prepared.get("context")
+    if turn_ctx is None:
+        return False
+    umo, canonical_cid = _canonical_umo_and_cid(turn_ctx)
+    if not umo:
+        return False
+    eligible_parts = set(prepared.get("native_contact_parts", ()))
+    contacts = tuple(
+        contact
+        for block in prepared.get("prompt_context_blocks", ())
+        for material in block.get("materials", ())
+        if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None
+    )
+    has_debounced = bool(prepared.get("debounced_inputs"))
+    if not contacts and not has_debounced:
+        return False
+    effective_cid = canonical_cid
+    if not effective_cid:
+        getter = getattr(conv_manager, "get_curr_conversation_id", None)
+        if not callable(getter):
+            return False
+        effective_cid = str(await getter(umo) or "")
+    if not effective_cid or not _scope_matches_native_conversation(
+        turn_ctx, effective_cid, allow_group=True, allow_unopened=True,
+    ):
+        return False
+    app_runtime = getattr(application, "runtime", None)
+    if app_runtime is not None and contacts and not has_debounced:
+        def _has_unsynced_candidates() -> bool:
+            reset_at = _parse_iso_moment(_read_scope_reset_at_sync(app_runtime, getattr(turn_ctx, "scope", None)))
+            wm_keys = set(_read_native_sync_watermark(app_runtime, umo, effective_cid)["synced_keys"])
+            for item in contacts:
+                delivered_at = _parse_iso_moment(item.get("delivered_at"))
+                if delivered_at is None:
+                    continue
+                if reset_at is not None and delivered_at <= reset_at:
+                    continue
+                body = _format_contact_body(item)
+                if not body:
+                    continue
+                part = item.get("part") if isinstance(item.get("part"), Mapping) else {}
+                sync_key = _delivery_sync_key(item.get("delivered_at"), part.get("sequence", 0), body)
+                if sync_key not in wm_keys:
+                    return True
+            return False
+
+        if not await asyncio.to_thread(_has_unsynced_candidates):
+            return False
+
+    original = prepared.get("native_input")
+
+    def _build_pre_turn_timeline():
+        from companion_v2.conversation.perception_settings import (
+            private_reply_context_options,
+            read_perception_values,
+        )
+        from companion_v2.conversation.private_reply_context import capture_private_reply_context
+
+        now = application.tasks.now()
+        perception_values = read_perception_values(application, turn_ctx, now)
+        merged_contacts, merged_parts = contacts, eligible_parts
+        try:
+            merged_contacts, merged_parts = _catchup_confirmed_contacts(
+                application, turn_ctx, original, prepared, contacts, perception_values, now,
+            )
+        except Exception:
+            pass
+        if not merged_contacts or not merged_parts:
+            return None
+        reply_budget = private_reply_context_options(
+            perception_values,
+            non_default_only=True,
+        )
+        private_ctx = None
+        if getattr(application, "messages", None) is not None and original is not None:
+            try:
+                private_ctx = capture_private_reply_context(
+                    application.messages,
+                    turn_ctx,
+                    original,
+                    at=now,
+                    merged_inputs=prepared.get("debounced_inputs", ()),
+                    confirmed_contacts=merged_contacts,
+                    **reply_budget,
+                )
+            except Exception:
+                private_ctx = None
+        if private_ctx is not None and reply_budget.get("before_turns") != 0 and reply_budget.get("before_chars") != 0:
+            return private_ctx
+        return _fallback_timeline_from_contacts(merged_contacts, now)
+
+    try:
+        timeline = await asyncio.to_thread(_build_pre_turn_timeline)
+        if not isinstance(timeline, Mapping):
+            return False
+        async with _bounded_session_lock(umo, timeout=lock_timeout):
+            try:
+                conv = await get_conv(umo, effective_cid, create_if_not_exists=False)
+            except TypeError:
+                conv = await get_conv(umo, effective_cid)
+            if conv is None:
+                return False
+            conv_user_id = getattr(conv, "user_id", None)
+            if conv_user_id is not None and str(conv_user_id).strip() and str(conv_user_id).strip() != umo:
+                return False
+            history = _extract_conversation_history_list(conv)
+            if history is None:
+                return False
+            proxy_req = SimpleNamespace(
+                conversation=SimpleNamespace(
+                    cid=effective_cid,
+                    updated_at=getattr(conv, "updated_at", 0),
+                ),
+                contexts=list(history),
+            )
+            appended_entries = await asyncio.to_thread(
+                _sync_native_contact_history,
+                proxy_req,
+                prepared,
+                timeline,
+                runtime=app_runtime,
+            )
+            if not appended_entries:
+                return False
+            await update_conv(umo, effective_cid, history=proxy_req.contexts)
+            if app_runtime is not None:
+                recorded_keys = [entry[0] for entry in appended_entries if entry[0]]
+                latest_iso = max((entry[1] for entry in appended_entries if entry[1]), default=None)
+                if recorded_keys:
+                    await asyncio.to_thread(
+                        _record_native_sync_watermark,
+                        app_runtime,
+                        umo,
+                        effective_cid,
+                        recorded_keys,
+                        latest_iso,
+                    )
+            return True
+    except TimeoutError:
+        logger.warning(
+            "[CompanionV2] 轮前主动消息历史预同步等待会话锁超时（已回退轮内内存注入）timeout_s=%.1f",
+            lock_timeout,
+        )
+        return False
+    except Exception:
+        return False
+
+
+def _queue_pending_proactive_history_persist(
+    state: dict,
+    umo: str,
+    cid: str,
+    entries: list[tuple[str, str, str, str]],
+) -> None:
+    if not isinstance(state, dict) or not umo or not cid or not entries:
+        return
+    existing = state.get("_pending_proactive_history_persist")
+    merged: list[tuple[str, str, str, str]] = []
+    seen_keys: set[str] = set()
+    if isinstance(existing, dict) and existing.get("umo") == umo and existing.get("cid") == cid:
+        for item in existing.get("entries") or ():
+            if item and item[0] not in seen_keys:
+                seen_keys.add(item[0])
+                merged.append(item)
+    for item in entries:
+        if item and item[0] not in seen_keys:
+            seen_keys.add(item[0])
+            merged.append(item)
+    if merged:
+        state["_pending_proactive_history_persist"] = {
+            "umo": umo,
+            "cid": cid,
+            "entries": merged,
+        }
+
+
+async def flush_pending_proactive_history_persist(
+    event,
+    *,
+    native_context=None,
+    application=None,
+    lock_timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS,
+) -> bool:
+    """Persist any mid-flight proactive entries queued during ``on_llm_request`` after the turn settles."""
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if event is not None else None
+    if not isinstance(state, dict):
+        return False
+    pending = state.pop("_pending_proactive_history_persist", None)
+    if not isinstance(pending, dict) or native_context is None:
+        return False
+    umo = str(pending.get("umo") or "")
+    cid = str(pending.get("cid") or "")
+    entries = list(pending.get("entries") or ())
+    if not umo or not cid or not entries:
+        return False
+    return await _persist_synced_proactive_entries(
+        native_context,
+        umo,
+        cid,
+        entries,
+        runtime=getattr(application, "runtime", None),
+        acquire_lock=True,
+        lock_timeout=lock_timeout,
+    )
+
+
+def schedule_post_turn_proactive_persist(
+    event,
+    *,
+    native_context=None,
+    application=None,
+    lock_timeout: float = _SESSION_LOCK_TIMEOUT_SECONDS,
+) -> asyncio.Task | None:
+    """Schedule idempotent post-turn persistence that acquires ``session_lock(umo)`` AFTER ``turn.finished``.
+
+    Safe to call from both ``on_agent_done`` and ``after_message_sent``: atomically pops the
+    pending entries so persistence executes at most once and never blocks an active turn holding
+    ``session_lock(umo)``.
+    """
+    state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if event is not None else None
+    if not isinstance(state, dict) or native_context is None:
+        return None
+    pending = state.pop("_pending_proactive_history_persist", None)
+    if not isinstance(pending, dict):
+        return None
+    umo = str(pending.get("umo") or "")
+    cid = str(pending.get("cid") or "")
+    entries = list(pending.get("entries") or ())
+    if not umo or not cid or not entries:
+        return None
+    app_runtime = getattr(application, "runtime", None)
+
+    async def _run() -> bool:
+        try:
+            return await _persist_synced_proactive_entries(
+                native_context,
+                umo,
+                cid,
+                entries,
+                runtime=app_runtime,
+                acquire_lock=True,
+                lock_timeout=lock_timeout,
+            )
+        except Exception:
+            return False
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(_run())
+    _POST_TURN_PROACTIVE_PERSIST_TASKS.add(task)
+    task.add_done_callback(_POST_TURN_PROACTIVE_PERSIST_TASKS.discard)
+    return task
 
 
 def _host_entry_matches_timeline_item(host_entry, item) -> bool:
@@ -2598,21 +2892,18 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                     "[CompanionV2] 主动消息历史补齐降级 error_type=%s",
                     type(sync_error).__name__,
                 )
-        if appended_entries and native_context is not None:
+        if appended_entries and isinstance(state, dict):
             turn_ctx = prepared.get("context")
             umo, canonical_cid = _canonical_umo_and_cid(turn_ctx)
             req_cid = str(getattr(getattr(request, "conversation", None), "cid", "") or canonical_cid or "")
             if umo and req_cid:
-                # AstrBot's pipeline already holds the non-reentrant session_lock(umo)
-                # throughout on_llm_request; re-acquiring it here would self-deadlock.
-                await _persist_synced_proactive_entries(
-                    native_context,
-                    umo,
-                    req_cid,
-                    appended_entries,
-                    runtime=app_runtime,
-                    acquire_lock=False,
-                )
+                # HARD INVARIANT: Never mutate AstrBot's persisted conversation table inside
+                # on_llm_request — AgentRuntime has already snapshotted ConversationEventWriter's
+                # expected_seq/leaf_event_id before invoking OnLLMRequestEvent, so calling
+                # update_conversation() here triggers ConversationConflictError in start_turn().
+                # Turn 1 already has the entries in in-memory request.contexts; defer any durable
+                # DB persistence/watermark catch-up until after turn.finished releases session_lock.
+                _queue_pending_proactive_history_persist(state, umo, req_cid, appended_entries)
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
     restore_bare_mention_prompt(request, prepared)
