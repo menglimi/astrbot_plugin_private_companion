@@ -320,6 +320,78 @@ ARCHIVE_AND_NATIVE_INDEX_SPECS: tuple[HotIndexSpec, ...] = (
         ),
         min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
     ),
+    HotIndexSpec(
+        table="conversation_native_observations",
+        name="idx_native_obs_kind_hash_obs_delivery",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_obs_kind_hash_obs_delivery "
+            "ON conversation_native_observations(kind, context_hash, delivery_state, observed_at)"
+        ),
+    ),
+    HotIndexSpec(
+        table="conversation_native_observations",
+        name="idx_native_obs_legacy_unhashed_input",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_native_obs_legacy_unhashed_input "
+            "ON conversation_native_observations("
+            "json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key "
+            "ELSE json_extract(context_json, '$.role_binding') END, '$.scope.installation_id'), "
+            "json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key "
+            "ELSE json_extract(context_json, '$.role_binding') END, '$.scope.bot_id'), "
+            "json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key "
+            "ELSE json_extract(context_json, '$.role_binding') END, '$.role.subject_id'), "
+            "observed_at) "
+            "WHERE kind = 'input' AND delivery_state = 'input_observed' "
+            "AND (context_hash = '' OR context_hash IS NULL)"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    HotIndexSpec(
+        table="role_activities",
+        name="idx_role_activities_owner_private_kind_updated",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_activities_owner_private_kind_updated "
+            "ON role_activities("
+            "owner_key, json_extract(record_json, '$.work.kind'), updated_at DESC, activity_id DESC) "
+            "WHERE json_extract(record_json, '$.scope.kind') = 'private'"
+        ),
+        min_sqlite_version=MIN_SQLITE_EXPRESSION_INDEX,
+        requires_json1=True,
+    ),
+    HotIndexSpec(
+        table="model_call_accounts",
+        name="idx_model_call_accounts_account_call",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_model_call_accounts_account_call "
+            "ON model_call_accounts(account_key, call_id)"
+        ),
+    ),
+    HotIndexSpec(
+        table="model_calls",
+        name="idx_model_calls_task_call",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_model_calls_task_call "
+            "ON model_calls(task_id, call_id)"
+        ),
+    ),
+    HotIndexSpec(
+        table="role_journals",
+        name="idx_role_journals_owner_active_local_date",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_role_journals_owner_active_local_date "
+            "ON role_journals(owner_key, local_date DESC, kind) WHERE state = 'active'"
+        ),
+        min_sqlite_version=MIN_SQLITE_PARTIAL_INDEX,
+    ),
+    HotIndexSpec(
+        table="astrbot_core_reply_observations",
+        name="idx_core_reply_obs_received_at",
+        statement=(
+            "CREATE INDEX IF NOT EXISTS idx_core_reply_obs_received_at "
+            "ON astrbot_core_reply_observations(received_at)"
+        ),
+    ),
 )
 
 

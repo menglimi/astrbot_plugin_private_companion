@@ -90,6 +90,75 @@ class SqliteIndexQueryPlanTests(unittest.TestCase):
         )
         self.assertIn("idx_runtime_metadata_core_tool_task", plan)
 
+    def test_private_workload_uses_native_and_activity_indexes_on_fresh_store(self):
+        hashed = _explain(
+            self.runtime.database_path,
+            """SELECT COUNT(*) FROM conversation_native_observations
+               WHERE kind = 'input' AND context_hash IN (?, ?)
+                 AND observed_at BETWEEN ? AND ? AND delivery_state = 'input_observed'""",
+            ("hash-a", "hash-b", "2026-12-01", "2026-12-02"),
+        )
+        self.assertIn("USING COVERING INDEX idx_native_obs_kind_hash_obs_delivery", hashed)
+
+        inline = _explain(
+            self.runtime.database_path,
+            """SELECT COUNT(*) FROM conversation_native_observations
+               WHERE kind = 'input' AND context_hash = ''
+                 AND observed_at BETWEEN ? AND ? AND delivery_state = 'input_observed'
+                 AND (scope_kind = 'private' OR (scope_kind = ''
+                      AND json_extract(context_json, '$.role_binding.scope.kind') = 'private'))
+                 AND json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key
+                      ELSE json_extract(context_json, '$.role_binding') END, '$.scope.installation_id') = ?
+                 AND json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key
+                      ELSE json_extract(context_json, '$.role_binding') END, '$.scope.bot_id') = ?
+                 AND json_extract(CASE WHEN role_binding_key <> '' THEN role_binding_key
+                      ELSE json_extract(context_json, '$.role_binding') END, '$.role.subject_id') = ?""",
+            ("2026-12-01", "2026-12-02", "inst-1", "bot-a", "role-a"),
+        )
+        self.assertIn("idx_native_obs_legacy_unhashed_input", inline)
+
+        activity = _explain(
+            self.runtime.database_path,
+            """SELECT record_json FROM role_activities
+               WHERE owner_key = ? AND json_extract(record_json, '$.scope.kind') = 'private'
+                 AND json_extract(record_json, '$.work.kind') = ?
+               ORDER BY updated_at DESC, activity_id DESC LIMIT 20""",
+            ("owner-a", "sleep"),
+        )
+        self.assertIn("idx_role_activities_owner_private_kind_updated", activity)
+        self.assertNotIn("USE TEMP B-TREE", activity)
+
+    def test_model_accounting_journals_and_expired_telemetry_seek_indexes(self):
+        accounting = _explain(
+            self.runtime.database_path,
+            """WITH matched AS (
+                 SELECT call_id FROM model_call_accounts WHERE account_key IN (?)
+                 UNION SELECT c.call_id FROM execution_tasks t JOIN model_calls c ON c.task_id = t.task_id
+                 WHERE t.kind = ? AND t.origin_key = ?
+               ) SELECT call_id FROM matched""",
+            ("account-a", "conversation.reply", "origin-a"),
+        )
+        self.assertIn("USING COVERING INDEX idx_model_call_accounts_account_call", accounting)
+        self.assertIn("USING COVERING INDEX idx_model_calls_task_call", accounting)
+
+        journals = _explain(
+            self.runtime.database_path,
+            """SELECT * FROM role_journals WHERE owner_key = ? AND state = 'active'
+                 AND local_date <= ? ORDER BY local_date DESC, kind LIMIT 7""",
+            ("owner-a", "2026-12-02"),
+        )
+        self.assertIn("idx_role_journals_owner_active_local_date", journals)
+        self.assertNotIn("USE TEMP B-TREE", journals)
+
+        telemetry = _explain(
+            self.runtime.database_path,
+            f"""SELECT rowid, record_json FROM {CORE_OBS_TABLE} WHERE received_at < ?
+                ORDER BY received_at ASC, rowid ASC LIMIT 100""",
+            ("2026-12-02",),
+        )
+        self.assertIn("idx_core_reply_obs_received_at", telemetry)
+        self.assertNotIn("USE TEMP B-TREE", telemetry)
+
 
 class AsyncOffloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_storage_runtime_async_readers_run_off_event_loop_thread(self):
