@@ -88,7 +88,7 @@ class ToolCondenserConfig:
 
 @dataclass(frozen=True)
 class StoredToolResult:
-    """One stored full tool payload tracked by handle ID and expiration timestamp."""
+    """One stored full tool payload tracked by handle ID, session scope, and expiration."""
 
     handle_id: str
     tool_name: str
@@ -97,6 +97,7 @@ class StoredToolResult:
     sha256: str
     created_at: float
     expires_at: float
+    scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,13 +128,13 @@ class ToolResultHandleStore:
         self.max_payload_chars = max(1000, int(max_payload_chars))
         self._clock = clock
         self._seq = 0
-        self._entries: OrderedDict[str, StoredToolResult] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str], StoredToolResult] = OrderedDict()
 
     def prune_expired(self) -> int:
         now = float(self._clock())
-        expired = [hid for hid, entry in self._entries.items() if now >= entry.expires_at]
-        for hid in expired:
-            self._entries.pop(hid, None)
+        expired = [entry_key for entry_key, entry in self._entries.items() if now >= entry.expires_at]
+        for entry_key in expired:
+            self._entries.pop(entry_key, None)
         return len(expired)
 
     def put(
@@ -143,6 +144,7 @@ class ToolResultHandleStore:
         tool_name: str = "",
         ttl_seconds: float | None = None,
         stable_handle: bool = False,
+        scope: str = "",
     ) -> StoredToolResult:
         self.prune_expired()
         text = str(payload or "")
@@ -151,10 +153,11 @@ class ToolResultHandleStore:
         now = float(self._clock())
         eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.01, float(ttl_seconds))
         cleaned_tool = str(tool_name or "").strip()[:64]
+        cleaned_scope = str(scope or "").strip()
         digest_hex = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
         if stable_handle:
             key_digest = hashlib.sha256(
-                f"{cleaned_tool}\0{digest_hex}".encode("utf-8", errors="replace")
+                f"{cleaned_scope}\0{cleaned_tool}\0{digest_hex}".encode("utf-8", errors="replace")
             ).hexdigest()
             handle_id = f"tr_{key_digest[:12]}"
         else:
@@ -168,25 +171,27 @@ class ToolResultHandleStore:
             sha256=digest_hex,
             created_at=now,
             expires_at=now + eff_ttl,
+            scope=cleaned_scope,
         )
-        self._entries[handle_id] = entry
-        self._entries.move_to_end(handle_id)
+        entry_key = (cleaned_scope, handle_id)
+        self._entries[entry_key] = entry
+        self._entries.move_to_end(entry_key)
         while len(self._entries) > self.max_handles:
             self._entries.popitem(last=False)
         return entry
 
-    def get(self, handle_id: str) -> StoredToolResult | None:
+    def get(self, handle_id: str, *, scope: str = "") -> StoredToolResult | None:
         if not isinstance(handle_id, str) or not handle_id.strip():
             return None
-        key = handle_id.strip()
-        entry = self._entries.get(key)
+        entry_key = (str(scope or "").strip(), handle_id.strip())
+        entry = self._entries.get(entry_key)
         if entry is None:
             return None
         now = float(self._clock())
         if now >= entry.expires_at:
-            self._entries.pop(key, None)
+            self._entries.pop(entry_key, None)
             return None
-        self._entries.move_to_end(key)
+        self._entries.move_to_end(entry_key)
         return entry
 
     def __len__(self) -> int:
@@ -197,12 +202,13 @@ class ToolResultHandleStore:
         self,
         handle_id: str,
         *,
+        scope: str = "",
         keyword: str = "",
         offset: int = 0,
         limit: int = 1200,
     ) -> dict[str, Any]:
         """Retrieve paginated slice or literal keyword snippets from a stored handle."""
-        entry = self.get(handle_id)
+        entry = self.get(handle_id, scope=scope)
         if entry is None:
             return {
                 "ok": False,
@@ -311,15 +317,17 @@ def deterministic_condense_payload(
     max_chars: int = 600,
     footer: str | None = None,
     include_lookup_hint: bool = True,
+    lookup_tool_name: str = "read_tool_result",
 ) -> str:
     """Deterministically condense ``payload`` to ``<= max_chars`` keeping head + IDs/URLs/paths."""
     budget = max(120, int(max_chars))
     label = f" tool={tool_name}" if tool_name else ""
     header = f"[condensed{label} chars={len(payload)} handle={handle_id}]"
+    resolved_tool = str(lookup_tool_name or "read_tool_result").strip() or "read_tool_result"
     if isinstance(footer, str) and footer.strip():
         resolved_footer = footer.strip()
     elif include_lookup_hint:
-        resolved_footer = f'Use read_tool_result(handle_id="{handle_id}", keyword="", offset=0) for full details.'
+        resolved_footer = f'Use {resolved_tool}(handle_id="{handle_id}", keyword="", offset=0) for full details.'
     else:
         resolved_footer = f"[handle={handle_id} archived from {len(payload)} chars]"
     if len(header) + len(resolved_footer) + 2 >= budget:
@@ -392,8 +400,10 @@ class ToolResultCondenser:
         *,
         tool_name: str = "",
         stable_handle: bool = False,
+        scope: str = "",
         footer: str | None = None,
         include_lookup_hint: bool = True,
+        lookup_tool_name: str = "read_tool_result",
     ) -> CondensedToolResult:
         """Deterministically condense ``payload`` synchronously when enabled and oversized."""
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
@@ -408,7 +418,13 @@ class ToolResultCondenser:
                 used_summarizer=False,
             )
 
-        stored = self.store.put(text, tool_name=tool_name, stable_handle=stable_handle)
+        stored = self.store.put(
+            text,
+            tool_name=tool_name,
+            ttl_seconds=self.config.ttl_seconds,
+            stable_handle=stable_handle,
+            scope=scope,
+        )
         condensed_text = deterministic_condense_payload(
             text,
             handle_id=stored.handle_id,
@@ -416,6 +432,7 @@ class ToolResultCondenser:
             max_chars=self.config.max_condensed_chars,
             footer=footer,
             include_lookup_hint=include_lookup_hint,
+            lookup_tool_name=lookup_tool_name,
         )
         return CondensedToolResult(
             condensed=True,
@@ -431,11 +448,18 @@ class ToolResultCondenser:
         payload: Any,
         *,
         tool_name: str = "",
+        scope: str = "",
+        lookup_tool_name: str = "read_tool_result",
         summarizer: Callable[[str, str, int], Awaitable[str | None]] | None = None,
     ) -> CondensedToolResult:
         """Condense ``payload`` when enabled and ``len(payload) > threshold_chars``."""
         if not callable(summarizer):
-            return self.condense_sync(payload, tool_name=tool_name)
+            return self.condense_sync(
+                payload,
+                tool_name=tool_name,
+                scope=scope,
+                lookup_tool_name=lookup_tool_name,
+            )
         text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         orig_len = len(text)
         if not self.config.enabled or orig_len <= self.config.threshold_chars:
@@ -448,9 +472,15 @@ class ToolResultCondenser:
                 used_summarizer=False,
             )
 
-        stored = self.store.put(text, tool_name=tool_name)
+        stored = self.store.put(
+            text,
+            tool_name=tool_name,
+            ttl_seconds=self.config.ttl_seconds,
+            scope=scope,
+        )
         budget = self.config.max_condensed_chars
-        footer = f'[handle={stored.handle_id} chars={orig_len} | read_tool_result(handle_id="{stored.handle_id}")]'
+        resolved_tool = str(lookup_tool_name or "read_tool_result").strip() or "read_tool_result"
+        footer = f'[handle={stored.handle_id} chars={orig_len} | {resolved_tool}(handle_id="{stored.handle_id}")]'
 
         used_summarizer = False
         condensed_text = ""
@@ -475,6 +505,7 @@ class ToolResultCondenser:
                 handle_id=stored.handle_id,
                 tool_name=tool_name,
                 max_chars=budget,
+                lookup_tool_name=resolved_tool,
             )
 
         return CondensedToolResult(
@@ -490,12 +521,14 @@ class ToolResultCondenser:
         self,
         handle_id: str,
         *,
+        scope: str = "",
         keyword: str = "",
         offset: int = 0,
         limit: int = 1200,
     ) -> dict[str, Any]:
         return self.store.read_tool_result(
             handle_id,
+            scope=scope,
             keyword=keyword,
             offset=offset,
             limit=limit,
@@ -506,6 +539,7 @@ def read_tool_result(
     store: ToolResultHandleStore | ToolResultCondenser,
     handle_id: str,
     *,
+    scope: str = "",
     keyword: str = "",
     offset: int = 0,
     limit: int = 1200,
@@ -513,6 +547,7 @@ def read_tool_result(
     """Read paginated slices or keyword matches from a condensed tool-result handle."""
     return store.read_tool_result(
         handle_id,
+        scope=scope,
         keyword=keyword,
         offset=offset,
         limit=limit,

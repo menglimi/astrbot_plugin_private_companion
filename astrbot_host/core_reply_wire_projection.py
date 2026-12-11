@@ -19,21 +19,37 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from contextlib import aclosing
+from copy import copy as shallow_copy
 from dataclasses import dataclass
+import json
 import logging
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 
+try:
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+except Exception:  # pragma: no cover - pure-Python offline fallback
+    class FunctionTool:  # type: ignore[no-redef]
+        def __init__(self, *, name: str, description: str, parameters: dict[str, Any]):
+            self.name = name
+            self.description = description
+            self.parameters = parameters
+
+    class ToolSet:  # type: ignore[no-redef]
+        def __init__(self, *, tools: list[Any]):
+            self.tools = list(tools)
+
 from companion_v2.conversation.history_compaction import (
     CompactionConfig,
     RollingContextSummary,
     StepBatchHistoryCompactor,
     VALID_SUMMARY_ROLES,
-    find_atomic_spans,
+    find_complete_turn_spans,
     history_prefix_digest,
     is_compaction_summary_message,
+    is_turn_continuation_message,
     validate_tool_span_integrity,
 )
 from companion_v2.conversation.history_legality import (
@@ -73,7 +89,46 @@ logger = logging.getLogger(__name__)
 
 CORE_WIRE_PROJECTION_EXTRA = "_companion_v2_wire_projection"
 CORE_WIRE_COMPACTION_EXTRA = "_companion_v2_wire_compaction"
+READ_TOOL_RESULT_TOOL_NAME = "companion_v2_read_tool_result"
+READ_TOOL_RESULT_TOOL_DESCRIPTION = (
+    "按句柄回查已被折叠的较早工具完整结果。支持按 keyword 检索匹配片段，或按 offset/limit 分段读取原文。"
+    "仅在需要核对被折叠工具结果的完整细节时调用。"
+)
+READ_TOOL_RESULT_TOOL_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "handle_id": {
+            "type": "string",
+            "description": "被折叠工具结果中的句柄编号（例如 tr_xxxxxxxxxxxx）。",
+        },
+        "keyword": {
+            "type": "string",
+            "description": "可选：按字面关键词检索匹配行或上下文片段；留空则按 offset/limit 分段读取。",
+        },
+        "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "可选：字符起始偏移量（默认 0）。",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16000,
+            "description": "可选：本次最多返回的字符数（默认 1200，上限 16000）。",
+        },
+    },
+    "required": ["handle_id"],
+    "additionalProperties": False,
+}
 _UNSET = object()
+
+
+def _clone_schema(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _clone_schema(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_schema(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -178,6 +233,7 @@ class WireCompactionRuntime:
         self,
         handle_id: str,
         *,
+        scope: str = "",
         keyword: str = "",
         offset: int = 0,
         limit: int = 1200,
@@ -185,10 +241,174 @@ class WireCompactionRuntime:
         with self._lock:
             return self.handle_store.read_tool_result(
                 handle_id,
+                scope=scope,
                 keyword=keyword,
                 offset=offset,
                 limit=limit,
             )
+
+
+class CompanionReadToolResultTool(FunctionTool):
+    """Event- and session-scoped production tool for reading condensed tool outputs."""
+
+    def __init__(
+        self,
+        event: Any,
+        *,
+        runtime: WireCompactionRuntime,
+        session_key: str,
+    ) -> None:
+        super().__init__(
+            name=READ_TOOL_RESULT_TOOL_NAME,
+            description=READ_TOOL_RESULT_TOOL_DESCRIPTION,
+            parameters=_clone_schema(READ_TOOL_RESULT_TOOL_PARAMETERS),
+        )
+        self._event = event
+        self._runtime = runtime
+        self._session_key = str(session_key or "")
+
+    async def call(self, context: Any, **kwargs: Any) -> str:
+        native_event = getattr(getattr(context, "context", None), "event", None)
+        if native_event is not self._event:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "event_mismatch",
+                    "error": "tool does not belong to the active turn event",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_handle = kwargs.get("handle_id")
+        if not isinstance(raw_handle, str) or not raw_handle.strip():
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_handle_id",
+                    "error": "handle_id must be a non-empty string",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_keyword = kwargs.get("keyword", "")
+        if raw_keyword is None:
+            raw_keyword = ""
+        if not isinstance(raw_keyword, str):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_keyword",
+                    "error": "keyword must be a string",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_offset = kwargs.get("offset", 0)
+        if raw_offset is None:
+            raw_offset = 0
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_offset",
+                    "error": "offset must be a non-negative integer",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_limit = kwargs.get("limit", 1200)
+        if raw_limit is None:
+            raw_limit = 1200
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_limit",
+                    "error": "limit must be a positive integer",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        result = self._runtime.read_tool_result(
+            raw_handle.strip(),
+            scope=self._session_key,
+            keyword=raw_keyword,
+            offset=raw_offset,
+            limit=min(16000, raw_limit),
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+
+def _replace_request_toolset(req: Any, tools: list[Any]) -> None:
+    ordered = sorted(
+        tools,
+        key=lambda tool: (
+            str(getattr(tool, "name", "") or ""),
+            str(getattr(tool, "description", "") or ""),
+        ),
+    )
+    tool_set = getattr(req, "func_tool", None)
+    if isinstance(tool_set, ToolSet) and all(isinstance(item, FunctionTool) for item in ordered):
+        rebuilt = object.__new__(ToolSet)
+        object.__setattr__(rebuilt, "tools", ordered)
+        req.func_tool = rebuilt
+        return
+    if isinstance(tool_set, ToolSet):
+        req.func_tool = ToolSet(tools=ordered)
+        return
+    scoped = shallow_copy(tool_set)
+    scoped.tools = ordered
+    req.func_tool = scoped
+
+
+def _strip_read_tool_result_tool(req: Any) -> bool:
+    tool_set = getattr(req, "func_tool", None)
+    tools = getattr(tool_set, "tools", None)
+    if not isinstance(tools, (list, tuple)):
+        return False
+    kept = [
+        tool
+        for tool in tools
+        if not isinstance(tool, CompanionReadToolResultTool)
+        and getattr(tool, "name", None) != READ_TOOL_RESULT_TOOL_NAME
+    ]
+    if len(kept) == len(tools):
+        return False
+    _replace_request_toolset(req, kept)
+    return True
+
+
+def inject_read_tool_result_tool(
+    event: Any,
+    req: Any,
+    *,
+    runtime: WireCompactionRuntime | None,
+    session_key: str,
+) -> bool:
+    """Register ``companion_v2_read_tool_result`` onto ``req.func_tool`` for managed turns."""
+    if event is None or req is None or runtime is None or not _is_companion_turn(event):
+        return False
+    tool_set = getattr(req, "func_tool", None)
+    if tool_set is None:
+        return False
+    raw_tools = getattr(tool_set, "tools", None)
+    if not isinstance(raw_tools, (list, tuple)):
+        return False
+    kept = [
+        tool
+        for tool in raw_tools
+        if not isinstance(tool, CompanionReadToolResultTool)
+        and getattr(tool, "name", None) != READ_TOOL_RESULT_TOOL_NAME
+    ]
+    kept.append(
+        CompanionReadToolResultTool(
+            event,
+            runtime=runtime,
+            session_key=session_key,
+        )
+    )
+    _replace_request_toolset(req, kept)
+    return True
 
 
 def _clone_message_update(message: Any, key: str, value: Any) -> Any:
@@ -366,7 +586,7 @@ def _compaction_session_key(event: Any, req: Any) -> str:
     cid = getattr(conv, "cid", None) if conv is not None else None
     if isinstance(cid, str) and cid.strip():
         parts.append(f"cid:{cid.strip()}")
-    return "::".join(parts) if parts else "__ephemeral__"
+    return "::".join(parts) if parts else f"__ephemeral__:{id(event)}"
 
 
 def attach_core_reply_wire_compaction(
@@ -378,6 +598,11 @@ def attach_core_reply_wire_compaction(
 ) -> bool:
     """Attach opt-in wire compaction policy during ``on_llm_request`` without mutating ``req.contexts``.
 
+    When ``tool_result_compaction_enabled`` is active on a managed turn with tools
+    declared, also registers the session-scoped ``companion_v2_read_tool_result``
+    production tool onto ``req.func_tool`` so condensed payloads can be retrieved
+    end-to-end on demand.
+
     Returns ``False`` (and clears any stale binding) when both compaction toggles are
     disabled (default), guaranteeing zero CPU overhead and 100% untouched requests.
     """
@@ -386,22 +611,35 @@ def attach_core_reply_wire_compaction(
     setter = getattr(event, "set_extra", None)
     settings = parse_runtime_compaction_settings(config, strict=False)
     if not settings.any_enabled:
+        if req is not None:
+            _strip_read_tool_result_tool(req)
         if callable(setter):
             try:
                 setter(CORE_WIRE_COMPACTION_EXTRA, None)
             except Exception:
                 pass
         return False
+    session_key = _compaction_session_key(event, req)
     binding = {
         "settings": settings,
         "runtime": runtime,
-        "session_key": _compaction_session_key(event, req),
+        "session_key": session_key,
     }
     if callable(setter):
         try:
             setter(CORE_WIRE_COMPACTION_EXTRA, binding)
         except Exception:
             return False
+    if req is not None:
+        if settings.tool_result.enabled and runtime is not None:
+            inject_read_tool_result_tool(
+                event,
+                req,
+                runtime=runtime,
+                session_key=session_key,
+            )
+        else:
+            _strip_read_tool_result_tool(req)
     return True
 
 
@@ -470,7 +708,14 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
                 image_url = _value(part, "image_url")
                 if image_url is not None:
                     url_val = _value(image_url, "url")
-                    part_dict["image_url"] = {"url": str(url_val)} if url_val is not None else str(image_url)
+                    if url_val is not None:
+                        img_entry: dict[str, Any] = {"url": str(url_val)}
+                        tool_res_idx = _value(image_url, "tool_result_index")
+                        if tool_res_idx is not None:
+                            img_entry["tool_result_index"] = tool_res_idx
+                        part_dict["image_url"] = img_entry
+                    else:
+                        part_dict["image_url"] = str(image_url)
                 parts.append(part_dict)
         content = parts
     else:
@@ -521,6 +766,8 @@ def _to_compaction_dict(message: Any) -> dict[str, Any]:
             calls_out.append(call_entry)
         if calls_out:
             projected["tool_calls"] = calls_out
+    if _value(message, "_turn_continuation", False):
+        projected["_turn_continuation"] = True
     if isinstance(message, Mapping) and message.get("_pc_compaction_summary") is True:
         projected["_pc_compaction_summary"] = True
     return projected
@@ -542,9 +789,15 @@ def _completed_region_bounds(
             break
         leading_system_end += 1
 
-    # Conservatively require at least one user message after leading system prompts
-    # to identify a completed prior turn boundary.
-    has_user = any(_value(msg, "role") == "user" for msg in messages[leading_system_end:])
+    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_system_end:]]
+    # Conservatively require at least one real user turn start (excluding
+    # _turn_continuation tool images / steers / reminders) after leading system prompts.
+    has_user = any(
+        str(item.get("role") or "").strip().lower() == "user"
+        and not is_compaction_summary_message(item)
+        and not is_turn_continuation_message(item)
+        for item in canonical_tail
+    )
     if not has_user:
         return leading_system_end, leading_system_end
 
@@ -553,10 +806,9 @@ def _completed_region_bounds(
     if completed_end <= leading_system_end:
         return leading_system_end, leading_system_end
 
-    # Never split an atomic assistant(tool_calls) <-> tool(tool_call_id) span at the turn boundary.
+    # Never split a complete conversation turn or an atomic tool-call span at the turn boundary.
     rel_target = completed_end - leading_system_end
-    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_system_end:]]
-    for span_start, span_end in find_atomic_spans(canonical_tail):
+    for span_start, span_end in find_complete_turn_spans(canonical_tail):
         if span_start < rel_target < span_end:
             completed_end = leading_system_end + span_start
             break
@@ -582,6 +834,7 @@ def _condense_completed_tool_results(
     tool_cfg: ToolCondenserConfig,
     runtime: WireCompactionRuntime,
     *,
+    session_key: str,
     declared_tools: frozenset[str] | None,
 ) -> tuple[list[Any], int, int]:
     """Deterministically condense oversized tool outputs strictly within completed turns."""
@@ -589,7 +842,14 @@ def _condense_completed_tool_results(
         return completed_body, 0, 0
 
     call_names = _tool_names_by_call_id(completed_body)
-    include_lookup_hint = bool(declared_tools is not None and "read_tool_result" in declared_tools)
+    lookup_tool_name = ""
+    if declared_tools is not None:
+        if READ_TOOL_RESULT_TOOL_NAME in declared_tools:
+            lookup_tool_name = READ_TOOL_RESULT_TOOL_NAME
+        elif "read_tool_result" in declared_tools:
+            lookup_tool_name = "read_tool_result"
+    include_lookup_hint = bool(lookup_tool_name)
+    resolved_tool_name = lookup_tool_name or READ_TOOL_RESULT_TOOL_NAME
     working: list[Any] | None = None
     condensed_count = 0
     chars_saved = 0
@@ -614,7 +874,9 @@ def _condense_completed_tool_results(
                     content,
                     tool_name=tool_name,
                     stable_handle=True,
+                    scope=session_key,
                     include_lookup_hint=include_lookup_hint,
+                    lookup_tool_name=resolved_tool_name,
                 )
                 if not res.condensed:
                     continue
@@ -644,7 +906,9 @@ def _condense_completed_tool_results(
                     joined,
                     tool_name=tool_name,
                     stable_handle=True,
+                    scope=session_key,
                     include_lookup_hint=include_lookup_hint,
+                    lookup_tool_name=resolved_tool_name,
                 )
                 if not res.condensed:
                     continue
@@ -672,8 +936,8 @@ def _build_summary_wire_message(
     history_cfg: CompactionConfig,
     sample_messages: Sequence[Any],
 ) -> Any:
-    """Construct a rolling summary message matching the container's message shape."""
-    resolved_role = history_cfg.summary_role if history_cfg.summary_role in VALID_SUMMARY_ROLES else "system"
+    """Construct a dialogue-material message matching the container's message shape (never role='system')."""
+    resolved_role = history_cfg.summary_role if history_cfg.summary_role in VALID_SUMMARY_ROLES else "user"
     uses_objects = any(not isinstance(msg, Mapping) for msg in sample_messages)
     if uses_objects:
         from astrbot.core.agent.message import Message
@@ -698,7 +962,7 @@ def _compact_completed_history(
     session_key: str,
     sample_messages: Sequence[Any],
 ) -> tuple[list[Any], int, bool]:
-    """Run KV-cache-friendly 20% step-batch compaction strictly on completed prior turns."""
+    """Run KV-cache-friendly 20% step-batch compaction strictly on complete completed turns."""
     if not history_cfg.enabled or not completed_body:
         return completed_body, 0, False
 
@@ -732,8 +996,16 @@ def _compact_completed_history(
             split_idx = result.compacted_count
             retained_canonical = working_canonical[split_idx:]
             retained_original = working_original[split_idx:]
+            valid_turn_start = (
+                not retained_canonical
+                or (
+                    str(retained_canonical[0].get("role") or "").strip().lower() == "user"
+                    and not is_turn_continuation_message(retained_canonical[0])
+                )
+            )
             if (
                 split_idx <= 0
+                or not valid_turn_start
                 or not validate_tool_span_integrity(retained_canonical)
                 or not tool_call_pairing_is_legal(retained_original)
             ):
@@ -788,6 +1060,7 @@ def _project_compact_completed_turns(
         completed_body,
         settings.tool_result,
         runtime,
+        session_key=session_key,
         declared_tools=declared_tools,
     )
     projected_completed, history_compacted, summary_active = _compact_completed_history(
