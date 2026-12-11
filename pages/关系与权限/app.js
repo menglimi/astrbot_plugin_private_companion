@@ -249,7 +249,7 @@
       if (!matchesSearch(person)) return false;
       if (filter === "stable" && !isPrivateUser(person)) return false;
       if (filter === "temporary" && !person.group_member) return false;
-      if (filter === "discovered" && knownPerson(person)) return false;
+      if (filter === "discovered") return isIdleOrdinaryUser(person);
       if (isIdleOrdinaryUser(person)) return false;
       return true;
     });
@@ -555,14 +555,15 @@
     const visibilitySummary = $("people-visibility-summary");
     if (visibilitySummary) {
       visibilitySummary.textContent = filter === "discovered"
-        ? "仅在 AstrBot 中发现、且已有会话或配置的用户"
+        ? "AstrBot 已发现、尚无往来或人工配置的用户"
         : "无往来用户不会显示";
     }
     if (!people.length) {
       const empty = node("div", undefined, "empty-state");
       const title = data ? searchTerm ? "没有符合的往来用户" : "这里还没有符合的用户"
         : "正在读取用户目录…";
-      empty.append(node("strong", title), node("p", "无往来的普通用户不会出现在这里。"));
+      empty.append(node("strong", title));
+      if (filter !== "discovered") empty.append(node("p", "无往来的普通用户不会出现在这里。"));
       grid.append(empty);
       return;
     }

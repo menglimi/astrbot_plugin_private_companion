@@ -1254,7 +1254,7 @@ test("熟人卡只管理互动记忆，人工关系资料独立呈现", async ()
   assert.deepEqual(JSON.parse(JSON.stringify(reset.body.sections.person.reset_to_inherit)), ["acquaintance_enabled"]);
 });
 
-test("核心用户的人工关系资料只读，普通成员在独立页签编辑", async () => {
+test("核心用户与普通成员均可在人工关系资料页签编辑并保存", async () => {
   const fields = Object.fromEntries(["default_nickname", "user_gender", "user_birthday", "user_occupation",
     "role_relation", "interaction", "extra"].map(name => [name, {kind: "text", maximum_chars: 900}]));
   const profile = {edit_token: "profile-edit-1", fields, settings: {default_nickname: "小屋主人",
@@ -1263,13 +1263,22 @@ test("核心用户的人工关系资料只读，普通成员在独立页签编�
   const memberSettings = {"subject-1": {sections: {profile}}};
   const core = {...status("subject-1", []), identity_tier: "core"};
   const h = harness({persons: [person("subject-1", "阿澈", {identity_tier: "core"})], memberSettings,
-    authorizations: {"subject-1": core}});
+    authorizations: {"subject-1": core},
+    post: request => ({sections: {profile: {...profile,
+      edit_token: "profile-edit-1b", settings: {...profile.settings, ...request.body.sections.profile.changes}}}})});
   let detail = await open(h, "阿澈", "人工关系资料");
-  assert.doesNotMatch(flat(detail), /核心用户的关系资料在自我页编辑/);
   assert.equal(findControl(detail, "熟人卡"), null);
-  assert.match(flat(detail), /已经确认的相处方式/);
-  assert.equal(findInput(detail, "对用户的称呼"), null);
-  assert.doesNotMatch(flat(detail), /保存资料/);
+  assert.match(flat(detail), /此处与陪伴小屋「与我的关系」共享资料/);
+  const coreNickname = findInput(detail, "对用户的称呼");
+  assert.equal(coreNickname.value, "小屋主人");
+  coreNickname.value = "阿澈大人";
+  coreNickname.handlers.input();
+  findControl(detail, "保存资料").handlers.click();
+  await h.send(request => request.method === "POST");
+  const coreSaved = h.requests.find(request => request.method === "POST");
+  assert.equal(coreSaved.route, "acquaintance/settings");
+  assert.equal(coreSaved.body.sections.profile.edit_token, "profile-edit-1");
+  assert.deepEqual(JSON.parse(JSON.stringify(coreSaved.body.sections.profile.changes)), {default_nickname: "阿澈大人"});
 
   const regular = {...person("subject-2", "阿澈的朋友"), subject_id: "subject-2", native_account_id: "subject-2"};
   const regularProfile = {...profile, edit_token: "profile-edit-2"};
@@ -1279,6 +1288,7 @@ test("核心用户的人工关系资料只读，普通成员在独立页签编�
     post: request => ({sections: {profile: {...regularProfile,
       edit_token: "profile-edit-3", settings: {...regularProfile.settings, ...request.body.sections.profile.changes}}}})});
   detail = await open(other, "阿澈的朋友", "人工关系资料");
+  assert.doesNotMatch(flat(detail), /此处与陪伴小屋「与我的关系」共享资料/);
   const nickname = findInput(detail, "对用户的称呼");
   assert.ok(nickname);
   nickname.value = "阿澈的小伙伴";
@@ -1288,6 +1298,20 @@ test("核心用户的人工关系资料只读，普通成员在独立页签编�
   const saved = other.requests.find(request => request.method === "POST");
   assert.equal(saved.route, "acquaintance/settings");
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body.sections.profile.changes)), {default_nickname: "阿澈的小伙伴"});
+});
+
+test("其他会话列出已发现的无往来用户", async () => {
+  const h = harness({persons: [person("known", "已往来用户"), person("seen", "已发现用户", {
+    private_chat: false, private_target: false, settings_available: false,
+    private: {msg_count: 0}, total: {msg_count: 0},
+  })]});
+  await h.send();
+  assert.ok(h.card("已往来用户"));
+  assert.equal(h.card("已发现用户"), null);
+  const filter = h.document.querySelectorAll(".chip").find(chip => chip.dataset.filter === "discovered");
+  filter.handlers.click();
+  assert.ok(h.card("已发现用户"));
+  assert.equal(h.card("已往来用户"), null);
 });
 
 test("切换发出的就是这一项、这个人、这一次读到的 revision", async () => {
@@ -1471,10 +1495,12 @@ test("关系网和私聊、群聊视图按 V2 记录互相跳转", async () => {
    而不是落在"整棵树里出现过这个词"——后者读不出是哪一张卡。 */
 function findAll(node, className) {
   const found = [];
+  const wanted = className.split(/\s+/).filter(Boolean);
   const stack = [node];
   while (stack.length) {
     const item = stack.shift();
-    if (item.className === className) found.push(item);
+    const classes = String(item.className || "").split(/\s+/);
+    if (wanted.every(token => classes.includes(token))) found.push(item);
     stack.push(...(item.children || []));
   }
   return found;
