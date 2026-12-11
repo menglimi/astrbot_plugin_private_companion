@@ -68,31 +68,8 @@ window.CompanionHomeSidebar = (() => {
     });
   }
 
-  function closeVitalTooltips(except = null) {
-    if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
-    for (const node of document.querySelectorAll('.home-state-point[data-tooltip-open="true"], .home-vital[data-tooltip-open="true"]')) {
-      if (node === except) continue;
-      delete node.dataset.tooltipOpen;
-      node.setAttribute?.("aria-expanded", "false");
-    }
-  }
-
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("click", event => {
-      const vitalNode = event.target?.closest?.(".home-state-point, .home-vital");
-      if (vitalNode && vitalNode.querySelector?.(".home-state-tooltip, .home-vital-tooltip")) {
-        const wasOpen = vitalNode.dataset?.tooltipOpen === "true";
-        closeVitalTooltips(vitalNode);
-        if (wasOpen) {
-          delete vitalNode.dataset.tooltipOpen;
-          vitalNode.setAttribute?.("aria-expanded", "false");
-        } else {
-          vitalNode.dataset.tooltipOpen = "true";
-          vitalNode.setAttribute?.("aria-expanded", "true");
-        }
-        return;
-      }
-      closeVitalTooltips();
       const past = event.target?.closest?.("details[data-home-agenda-past] > summary");
       if (past) {
         schedulePastExpanded = !past.parentElement.open;
@@ -113,9 +90,6 @@ window.CompanionHomeSidebar = (() => {
       toggle.textContent = expanded ? "收起详情" : "展开全文";
       const scroller = toggle.closest?.(".home-agenda-scroll");
       if (scroller) updateScrollFade(scroller);
-    });
-    document.addEventListener("keydown", event => {
-      if (event.key === "Escape") closeVitalTooltips();
     });
     document.addEventListener("toggle", event => {
       const details = event.target;
@@ -441,7 +415,7 @@ window.CompanionHomeSidebar = (() => {
   function renderVital(kind, label, raw, options) {
     const item = vital(kind, raw, options), detail = item.visual === "disabled" ? "该项维护未启用"
       : kind === "energy" && typeof raw === "number" ? `${raw} / 100` : raw || item.label;
-    return `<span class="home-state-point" tabindex="0" aria-expanded="false" data-state-kind="${kind}" data-visual="${item.visual}" data-tone="${item.tone}"
+    return `<span class="home-state-point" data-state-kind="${kind}" data-visual="${item.visual}" data-tone="${item.tone}"
       ${kind === "energy" && typeof raw === "number" ? `style="--home-state-level:${raw}%"` : ""}
       title="${e(label+" · "+detail)}"><span class="home-state-glyph" aria-hidden="true"><i data-lucide="${item.icon}"></i></span>
       <span class="home-state-label">${label}</span><strong>${e(item.label)}</strong>
