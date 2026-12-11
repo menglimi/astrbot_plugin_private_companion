@@ -322,6 +322,69 @@ class GroupParticipation:
             cooldown_seconds=air["group_air_guard_cooldown_seconds"],
         )
 
+    def evaluate_air_guard(
+        self,
+        context,
+        instruction,
+        *,
+        at,
+        settings,
+        reason: str,
+        addressed: bool,
+        event_id: str = "",
+        closeout=None,
+    ):
+        """Evaluate ``group_air_guard_mode`` via ``group_high_intensity`` reusing ``GroupSpeechLedger``."""
+        air = group_air_settings(settings)
+        mode = air.get("group_air_guard_mode", group_high_intensity.DEFAULT_GROUP_AIR_GUARD_MODE)
+        active_closeout = (
+            closeout
+            if closeout is not None
+            else self.high_intensity_state(context, instruction, at=at, settings=settings)
+        )
+        if mode == "prompt_hint":
+            return group_high_intensity.evaluate_group_air_guard(
+                mode,
+                group_high_intensity.GroupAirGuardInput(
+                    reason=reason,
+                    addressed=addressed,
+                    at=at,
+                    closeout=active_closeout,
+                    window_seconds=air["group_air_guard_window_seconds"],
+                    max_bot_replies=air["group_air_guard_max_bot_replies"],
+                    owner_key=owner_key(context),
+                    event_id=str(event_id or ""),
+                ),
+            )
+        items, turns = self.admission.native_participation_history(context, instruction, at=at)
+        bot_rounds = tuple(
+            when for turn in turns
+            if (when := parse_moment(turn.get("returned_at"))) is not None
+        )
+        member_timestamps = tuple(
+            when for item in items
+            if item.get("kind") == "member"
+            and (when := parse_moment(item.get("received_at"))) is not None
+        )
+        owner = owner_key(context)
+        ledger_record = self.speech.load(owner)
+        return group_high_intensity.evaluate_group_air_guard(
+            mode,
+            group_high_intensity.GroupAirGuardInput(
+                reason=reason,
+                addressed=addressed,
+                at=at,
+                closeout=active_closeout,
+                bot_rounds=bot_rounds,
+                recent_member_timestamps=member_timestamps,
+                ledger_record=ledger_record,
+                window_seconds=air["group_air_guard_window_seconds"],
+                max_bot_replies=air["group_air_guard_max_bot_replies"],
+                owner_key=owner,
+                event_id=str(event_id or ""),
+            ),
+        )
+
     def _build_turn(self, context, request, settings):
         """Derive every participation reference for one group turn, without writing.
 

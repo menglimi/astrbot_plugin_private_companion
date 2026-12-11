@@ -20,6 +20,7 @@ from companion_v2.agenda.planning_config import (
 )
 from companion_v2.agenda.planning_output import (
     DAILY_DENSITY_INSTRUCTIONS,
+    DAILY_HISTORY_INSTRUCTION,
     MODE_INSTRUCTIONS,
     mode_instruction,
 )
@@ -43,17 +44,17 @@ from tests.test_role_tool_loop import answered
 
 class ScheduleDensityContractTests(unittest.TestCase):
     def test_defaults_and_role_state_registration_preserve_backwards_compatibility(self):
-        self.assertEqual(PLANNING_DEFAULTS["planning_density"], PLANNING_DENSITY_SPARSE)
-        self.assertEqual(STATE_DEFAULTS["planning_density"], PLANNING_DENSITY_SPARSE)
+        self.assertEqual(PLANNING_DEFAULTS["planning_density"], PLANNING_DENSITY_BALANCED)
+        self.assertEqual(STATE_DEFAULTS["planning_density"], PLANNING_DENSITY_BALANCED)
         self.assertIn("planning_density", ROLE_ONLY_FIELDS)
         fields = {field.field_id: field for field in configuration_fields()}
         self.assertIn("role.state.planning_density", fields)
-        self.assertEqual(fields["role.state.planning_density"].default, PLANNING_DENSITY_SPARSE)
+        self.assertEqual(fields["role.state.planning_density"].default, PLANNING_DENSITY_BALANCED)
 
-        # Legacy snapshots omitting planning_density resolve cleanly to sparse.
+        # Snapshots omitting planning_density resolve cleanly to balanced default.
         legacy = {k: v for k, v in PLANNING_DEFAULTS.items() if k != "planning_density"}
         legacy["calendar_enabled"] = True
-        self.assertEqual(planning_values(legacy)["planning_density"], PLANNING_DENSITY_SPARSE)
+        self.assertEqual(planning_values(legacy)["planning_density"], PLANNING_DENSITY_BALANCED)
 
     def test_validate_settings_accepts_three_densities_and_rejects_invalid(self):
         for density in PLANNING_DENSITIES:
@@ -67,16 +68,16 @@ class ScheduleDensityContractTests(unittest.TestCase):
     def test_mode_instruction_selects_density_for_daily_and_keeps_sparse_identical(self):
         self.assertEqual(
             mode_instruction("daily", density=PLANNING_DENSITY_SPARSE),
-            MODE_INSTRUCTIONS["daily"],
+            MODE_INSTRUCTIONS["daily"] + "\n" + DAILY_HISTORY_INSTRUCTION,
         )
         self.assertEqual(
             mode_instruction("daily", density="unknown-density"),
-            MODE_INSTRUCTIONS["daily"],
+            MODE_INSTRUCTIONS["daily"] + "\n" + DAILY_HISTORY_INSTRUCTION,
         )
         balanced = mode_instruction("daily", density=PLANNING_DENSITY_BALANCED)
         full_day = mode_instruction("daily", density=PLANNING_DENSITY_FULL_DAY)
-        self.assertEqual(balanced, DAILY_DENSITY_INSTRUCTIONS[PLANNING_DENSITY_BALANCED])
-        self.assertEqual(full_day, DAILY_DENSITY_INSTRUCTIONS[PLANNING_DENSITY_FULL_DAY])
+        self.assertEqual(balanced, DAILY_DENSITY_INSTRUCTIONS[PLANNING_DENSITY_BALANCED] + "\n" + DAILY_HISTORY_INSTRUCTION)
+        self.assertEqual(full_day, DAILY_DENSITY_INSTRUCTIONS[PLANNING_DENSITY_FULL_DAY] + "\n" + DAILY_HISTORY_INSTRUCTION)
         self.assertIn("4–6", balanced)
         self.assertIn("6–10", full_day)
         self.assertIn("sleep_schedule", full_day)
@@ -100,7 +101,7 @@ class ScheduleDensityContractTests(unittest.TestCase):
                 role = SubjectRef("inst-density", SubjectKind.BOT, "role-alpha")
                 role_target = ConfigTarget("inst-density", ConfigLayer.ROLE, role, bot_id="bot-1")
                 snap = owner.read(role_target, fields)
-                self.assertEqual(snap.fields[f"{GROUP}.planning_density"].value, PLANNING_DENSITY_SPARSE)
+                self.assertEqual(snap.fields[f"{GROUP}.planning_density"].value, PLANNING_DENSITY_BALANCED)
 
                 saved = owner.write(
                     role_target,
@@ -165,14 +166,17 @@ class ScheduleDensityPromptWiringTests(StateFixture, unittest.IsolatedAsyncioTes
         self.model_behavior = empty_plan
 
         # Changing planning_density must rotate planning_settings_token & daily slot.
+        balanced_settings, _ = app.role_state.settings(context)
+        balanced_slot = app.calendar_planning.opportunity(context, balanced_settings, NOW)[1]
+        self.assertEqual(app.calendar_planning.status(context)["planning_density"], PLANNING_DENSITY_BALANCED)
+
+        self.configure(manager, planning_density=PLANNING_DENSITY_SPARSE)
         sparse_settings, _ = app.role_state.settings(context)
         sparse_slot = app.calendar_planning.opportunity(context, sparse_settings, NOW)[1]
+        self.assertNotEqual(balanced_slot, sparse_slot)
         self.assertEqual(app.calendar_planning.status(context)["planning_density"], PLANNING_DENSITY_SPARSE)
 
         self.configure(manager, planning_density=PLANNING_DENSITY_BALANCED)
-        balanced_settings, _ = app.role_state.settings(context)
-        balanced_slot = app.calendar_planning.opportunity(context, balanced_settings, NOW)[1]
-        self.assertNotEqual(balanced_slot, sparse_slot)
         self.assertEqual(app.calendar_planning.status(context)["planning_density"], PLANNING_DENSITY_BALANCED)
 
         res_balanced = await app.calendar_planning.run(
@@ -180,8 +184,8 @@ class ScheduleDensityPromptWiringTests(StateFixture, unittest.IsolatedAsyncioTes
         )
         self.assertEqual(res_balanced["state"], "succeeded", res_balanced)
         balanced_req = self.called[-1].original
-        self.assertIn("均衡日常", balanced_req.instruction)
-        self.assertIn("4–6", balanced_req.instruction)
+        self.assertIn("均衡日常", balanced_req.user_instruction)
+        self.assertIn("4–6", balanced_req.user_instruction)
         balanced_material = json.loads(balanced_req.context.materials[0].payload)
         self.assertEqual(balanced_material["planning_density"], PLANNING_DENSITY_BALANCED)
 
@@ -213,8 +217,8 @@ class ScheduleDensityPromptWiringTests(StateFixture, unittest.IsolatedAsyncioTes
         )
         self.assertEqual(res_full["state"], "succeeded", res_full)
         full_req = self.called[-1].original
-        self.assertIn("充实全天", full_req.instruction)
-        self.assertIn("6–10", full_req.instruction)
+        self.assertIn("充实全天", full_req.user_instruction)
+        self.assertIn("6–10", full_req.user_instruction)
         full_material = json.loads(full_req.context.materials[0].payload)
         self.assertEqual(full_material["planning_density"], PLANNING_DENSITY_FULL_DAY)
 

@@ -13,7 +13,7 @@ from companion_v2.references.service import owner_key as role_owner_key
 from companion_v2.role_work.shared_activity_seed import project_diary_seed_materials
 from companion_v2.sources.repositories import SourceRepository
 
-from .material_producer import JournalMaterialPage
+from .material_producer import JournalMaterialPage, RoleCalendarJournalMaterialProducer
 from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, validate_materials
 from .models import JournalContext
 from .selection import needs_selection, prefilter_materials, raw_needs_selection
@@ -58,13 +58,18 @@ class JournalDayMaterials:
 
 class JournalMaterialCollector:
     def __init__(self, tasks, role_life, *, activities, artifacts, readings, conversations,
-                 screens=None, require_running=None):
+                 screens=None, calendar_plans=None, require_running=None):
         if tasks.runtime is not role_life.runtime:
             raise ValueError("journal collection must share the original V2 runtime")
         self.tasks, self.life, self.runtime = tasks, role_life, tasks.runtime
         self.activities, self.artifacts = activities, artifacts
         self.readings, self.conversations = readings, conversations
         self.screens = screens
+        self.calendar_plans = (
+            RoleCalendarJournalMaterialProducer(self.runtime)
+            if calendar_plans is None
+            else (calendar_plans or None)
+        )
         self.require_running = require_running
         self.sources = SourceRepository(self.runtime)
 
@@ -82,13 +87,21 @@ class JournalMaterialCollector:
         with self.runtime.read_snapshot():
             at = self.tasks.now()
             require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=at))
-            readers = [
+            readers = []
+            if self.calendar_plans is not None:
+                readers.append((
+                    "role_plans",
+                    lambda cursor: self.calendar_plans.for_day(
+                        context, target, at=at, limit=page_size, after_id=cursor
+                    ),
+                ))
+            readers.extend((
                 ("activities", lambda cursor: self.activities.for_day(target, limit=page_size, after_id=cursor)),
                 ("artifact_catalog", lambda cursor: self.artifacts.for_day(target, limit=page_size, after_id=cursor)),
                 ("artifact_contents", lambda cursor: self.artifacts.contents_for_day(context, target, limit=page_size, after_id=cursor)),
                 ("reading_contents", lambda cursor: self.readings.for_day(context, target, limit=page_size, after_id=cursor)),
                 ("conversation", lambda cursor: self.conversations.for_day(context, target, limit=page_size, after_id=cursor)),
-            ]
+            ))
             if self.screens is not None:
                 readers.append(("screen", lambda cursor: self.screens.for_day(context, target,
                     limit=page_size, after_id=cursor)))

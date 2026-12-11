@@ -4,6 +4,9 @@ from datetime import datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
+from companion_v2.agenda.models import AgendaError
+from companion_v2.agenda.weekly_sync import sync_daily_weekly_schedule
+from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
@@ -18,6 +21,15 @@ from .configuration import (DEFAULTS, GROUP, OWNER, PERMISSIONS, role_target_for
     sync_window_grants, target_for)
 from .settings_scope import role_preference
 from .watchdog import combined_health_stats
+
+
+_WEEKLY_SYNC_TRIGGER_FIELDS = frozenset({
+    "calendar_enabled",
+    "planning_weekly_schedule",
+    "planning_timezone",
+    "planning_annual_calendars",
+    "schedule_simulation_mode",
+})
 
 
 class StateManagement:
@@ -98,8 +110,15 @@ class StateManagement:
             state = {"state": "unavailable", "revision": original["revision"] if original else 0, "code": error.code}
         state["view_token"] = self.token(operator, access, "current", state["revision"])
         state["maintain_token"] = self.maintain_token(operator, state["revision"])
-        calendar = self.app.calendar.inventory(self.context, after_id=after_id, limit=limit,
-                                               operator=operator)
+        calendar = self.app.calendar.inventory(
+            self.context,
+            after_id=after_id,
+            limit=limit,
+            operator=operator,
+            active_since=now - timedelta(days=1),
+            include_cancelled=False,
+            order_by="schedule",
+        )
         for item in calendar["items"]:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
         schedule = self.app.runtime.read_one("SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",
@@ -345,5 +364,14 @@ class StateManagement:
                     require(OperationRepository(self.app.runtime).transition(calendar_request.operation.operation_id,
                         expected_state=OperationState.ACCEPTED, next_state=OperationState.COMPLETED,
                         observed_at=self.app.now()))
+        if (action in ("configure", "configure_role", "configure_window")
+                and isinstance(result, dict) and not result.get("replayed")
+                and getattr(self.app, "state", None) == "running"
+                and (set(data.get("changes") or ()) & _WEEKLY_SYNC_TRIGGER_FIELDS)):
+            try:
+                sync_daily_weekly_schedule(self.app, self.context, at=self.app.now())
+            except (TaskError, AgendaError, ConfigurationError, ValueError) as error:
+                if getattr(error, "code", None) in ("supervisor_fenced", "supervisor_generation_conflict"):
+                    raise
         self.app.notify()
         return result

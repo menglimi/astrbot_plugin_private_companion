@@ -503,19 +503,12 @@ class WeChatNativeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(left.route.scope.conversation_id, right.route.scope.conversation_id)
         self.assertEqual(self.submissions, [])
 
-    async def test_game_context_matches_exact_native_room_and_poke_is_not_offered(self):
-        from astrbot_host.native_extensions.game.native_context import _room_route, _scope_matches
+    async def test_poke_is_not_offered_on_wechat_native_platform(self):
         from astrbot_host.core_reply_tools import CoreReplyToolSession
         adapter = await self.adapter()
         event = self.event(adapter)
         controller = await self.controller(adapter, observe=event)
         context, _ = await controller.session.synchronize(controller.settings.target("wx"))
-        room = NS(source="private", creator_qq="real-user", platform="wx-main", session_id=event.unified_msg_origin)
-        route = _room_route(room, controller.session_topology)
-        self.assertEqual(route, ("wx-main", "private", "real-user"))
-        self.assertTrue(_scope_matches(context.scope, room, route))
-        room.session_id = "wx-main:FriendMessage:other-session"
-        self.assertFalse(_scope_matches(context.scope, room, route))
         tool_session = CoreReplyToolSession.__new__(CoreReplyToolSession)
         tool_session.event, tool_session.context = event, context
         tool_session.application = NS(tools=NS(catalog=()), tasks=NS(), require_running=lambda: None)

@@ -20,7 +20,7 @@
 })();
 window.CompanionProduct = (() => {
   const HOST = "astrbot_plugin_private_companion", PREFIX = "/" + HOST + "/";
-  const bundledExtensions = {content:"content", reality:"reality", together:"together", game:"game", live:"live", image:"image", screen:"companion.screen.native"};
+  const bundledExtensions = {content:"content", reality:"reality", together:"together", live:"live", image:"image", screen:"companion.screen.native"};
   const e = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const labels = {connected:"已连接", installed:"已安装 · 未上报状态", missing:"未安装", disabled:"已停用",
     waiting:"已安装 · 尚未就绪", degraded:"状态读取失败 · 可重新检查", conflict:"重复安装", stopped:"插件已停止", unknown:"状态未知",
@@ -1466,7 +1466,7 @@ window.CompanionProduct = (() => {
     const ready = Number.isInteger(summary.extension_ready_count) ? summary.extension_ready_count : 0;
     const unassembled = Number.isInteger(summary.unassembled_extension_count) ? summary.unassembled_extension_count : 0;
     return rows([
-      row("原生拓展运行中", "七项能力由 V2 本体装配和管理。",
+      row("原生拓展运行中", "六项内置能力由 V2 本体装配和管理。",
         `<span class="home-row-value"><b>${ready}</b><small>项</small></span>`),
       row("待装配", "数据会保留，装配后即可继续使用。",
         `<span class="home-row-value"><b>${unassembled}</b><small>项</small></span>`),
@@ -2199,7 +2199,7 @@ window.CompanionProduct = (() => {
   }
   function providerLinks(item) {
     if(item.capability_id === "content") return `<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="creation">创作与作品</button></div>`;
-    if(["reality","together","game","live"].includes(item.capability_id)) return `<div class="dialog-actions"><button type="button" class="button small" data-product-provider="${e(item.capability_id)}">设置与运行</button></div>`;
+    if(["reality","together","live"].includes(item.capability_id)) return `<div class="dialog-actions"><button type="button" class="button small" data-product-provider="${e(item.capability_id)}">设置与运行</button></div>`;
     const bundled = item.owner === "companion_v2" || Boolean(bundledExtensions[item.capability_id]);
     if(!bundled && !item.installed)return "";
     const pages=Array.isArray(item.pages)?item.pages.filter(page=>typeof page==="string"&&page.trim()):[];

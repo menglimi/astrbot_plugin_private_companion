@@ -413,6 +413,17 @@ class AgendaService:
         except AgendaError as error:
             return Outcome.failed(error.code, str(error))
 
+    def reminder_dispatch_status(self, reminder: Reminder) -> dict | None:
+        """Read-only latest dispatch/retry/delivery status for ``reminder``."""
+        from .recovery import last_dispatch_summary
+        return last_dispatch_summary(self.runtime, reminder.reminder_id, reminder.revision)
+
+    def present_reminder(self, reminder: Reminder) -> dict:
+        """Serialize a reminder together with its read-only latest dispatch status."""
+        document = json.loads(encode(reminder))
+        document["last_dispatch"] = self.reminder_dispatch_status(reminder)
+        return document
+
     def read_reminder(
         self, actor: ResolvedIdentity, *, target: AgendaTarget, reminder_id: str, observed_at: datetime,
     ) -> Outcome[Reminder]:
@@ -499,7 +510,13 @@ class AgendaService:
         if binding is None or binding.role != reminder.target.role:
             raise AgendaError("role_binding_changed", "original reminder role is no longer bound")
         if binding_revision != reminder.role_binding_revision:
-            raise AgendaError("role_binding_changed", "original reminder role binding is no longer current")
+            if not self.identity.is_continuous_same_role(
+                reminder.target.scope,
+                reminder.target.role,
+                since_revision=reminder.role_binding_revision,
+                observed_at=now,
+            ):
+                raise AgendaError("role_binding_changed", "original reminder role binding is no longer current")
         memo = self._memo(reminder.memo_id, reminder.target) if reminder.memo_id else None
         if memo is not None:
             self._authorize(reminder.requester, reminder.target, "memo.reminder.set", now,

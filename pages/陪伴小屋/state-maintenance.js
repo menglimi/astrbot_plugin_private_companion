@@ -7,6 +7,7 @@ window.CompanionStateMaintenance = (() => {
   const modes={basic:"基础三阶段",six_phase:"六阶段"};
   const scheduleModes={continuous:"连续日程（HDSI）",orchestrated:"日程编排"};
   const stateInjectionModes={full:"完整状态（含数值与时间线 · 默认）",feeling_only:"仅带当前感受（省略数值与数值说明）"};
+  const stateProjectionStyles={structured:"结构化状态（默认）",embodied_prose:"自然体感描写"};
   const replyCycleHintModes={default:"保留默认（角色阶段偏好 + 内置阶段建议）",phase_preference:"仅用角色阶段偏好（省略内置阶段建议）",off:"关闭额外阶段建议（仅保留当前感受）"};
   const planningDensities={sparse:"简约留白（1–3 项）",balanced:"均衡日常（4–6 项）",full_day:"充实全天（6–10 项）"};
   const backgroundGateEngines={auto_jev:"自动优先 Laya JEV",llm:"轻量 LLM 辅助",rules_only:"仅本地规则"};
@@ -37,6 +38,8 @@ window.CompanionStateMaintenance = (() => {
       help:"后台状态刷新带入的对话总字数上限；安全上限 20000 字，0 表示跳过对话背景。"},
     reply_state_injection_mode:{label:"普通私聊状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制普通私聊读取角色状态的方式：完整状态含数值与时间线；仅带当前感受只注入清醒/休息状态、主观心情、体感与有效症状，自动省略情绪与睡眠数值及说明，不影响阅读记录与日记。"},
+    state_projection_style:{label:"普通私聊状态表达方式",type:"select",choices:stateProjectionStyles,
+      help:"结构化状态保留各项状态数据；自然体感描写会将可表达状态压缩成角色自己的简短身体感受与心绪，不公开原始数值。"},
     proactive_state_injection_mode:{label:"主动联系状态注入模式",type:"select",choices:stateInjectionModes,
       help:"控制主动联系读取角色状态的方式：仅带当前感受自动省略精力、四轴情绪数值与睡眠压力数值，后台状态维护仍使用完整数值。"},
     calendar_enabled:{label:"启用角色日程",type:"boolean"},
@@ -120,7 +123,7 @@ window.CompanionStateMaintenance = (() => {
      前六项是开关与模式，接着六项是阶段天数。新字段一律追加在第十二位之后，
      否则「阶段时长」那一块会串到别的字段上。 */
   const groups={home:["enabled","maintenance_grant_scope","background_gate_engine","maintenance_minutes",
-      "reply_state_injection_mode","proactive_state_injection_mode",
+      "reply_state_injection_mode","state_projection_style","proactive_state_injection_mode",
       "maintenance_dialogue_lookback_days","maintenance_dialogue_limit","maintenance_dialogue_max_chars",
       ...Object.keys(homeFeatures).flatMap(name=>[
       name+"_enabled","home_show_"+name,...(homeFeatures[name].special?["home_only_special_"+name]:[])])],
@@ -395,7 +398,8 @@ window.CompanionStateMaintenance = (() => {
       if((name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&value===undefined)value="full";
       if(name==="reply_cycle_hint_mode"&&value===undefined)value="default";
       if(name==="background_gate_engine"&&(value===undefined||value===""))value="auto_jev";
-      if(name==="planning_density"&&value===undefined)value="sparse";
+      if(name==="planning_density"&&value===undefined)value="balanced";
+      if(name==="state_projection_style"&&value===undefined)value="structured";
       if(name==="maintenance_dialogue_lookback_days"&&value===undefined)value=3;
       if(name==="maintenance_dialogue_limit"&&value===undefined)value=16;
       if(name==="maintenance_dialogue_max_chars"&&value===undefined)value=4000;
@@ -462,7 +466,8 @@ window.CompanionStateMaintenance = (() => {
   function configField(name,values,e,{help="",title=null,tile=false,slider=false,stepper=false,ariaLabel=""}={}) {
     const spec=definitions[name],id="state-config-"+name;
     const rawVal=values[name];
-    const value=name==="planning_density"&&(rawVal===undefined||rawVal==="")?"sparse"
+    const value=name==="planning_density"&&(rawVal===undefined||rawVal==="")?"balanced"
+      :name==="state_projection_style"&&(rawVal===undefined||rawVal==="")?"structured"
       :(name==="reply_state_injection_mode"||name==="proactive_state_injection_mode")&&(rawVal===undefined||rawVal==="")?"full"
       :name==="reply_cycle_hint_mode"&&(rawVal===undefined||rawVal==="")?"default"
       :name==="background_gate_engine"&&(rawVal===undefined||rawVal==="")?"auto_jev"
@@ -580,7 +585,7 @@ window.CompanionStateMaintenance = (() => {
         +configField("background_gate_engine",values,e,{title:"后台状态与日记智能预筛引擎",help:"自动优先 Laya JEV（未配置时自动静默回退本地规则）；轻量 LLM 辅助复用任务模型路由；仅本地规则仅走 0ms 本地过滤。"})
         +configField("maintenance_minutes",values,e,{title:"更新间隔（分钟）",help:"1–1440 分钟；保存后用于后续维护安排。"}))
         +configGroup(2,"前台状态注入模式","后台状态维护仍始终保留完整数值与时间线；这里分别控制普通私聊与主动联系带入提示词的方式，阅读记录与日记由生活设置独立控制。",
-          `<div class="state-config-grid">${configField("reply_state_injection_mode",values,e,{tile:true,help:"普通私聊：仅带当前感受会省略四轴情绪、睡眠压力与周期时间线数值及对应说明。"})}${configField("proactive_state_injection_mode",values,e,{tile:true,help:"主动联系：仅带当前感受会省略精力、情绪四轴与睡眠压力数值，只保留主观感受。"})}</div>`)
+          `<div class="state-config-grid">${configField("reply_state_injection_mode",values,e,{tile:true,help:"普通私聊：仅带当前感受会省略四轴情绪、睡眠压力与周期时间线数值及对应说明。"})}${configField("state_projection_style",values,e,{tile:true})}${configField("proactive_state_injection_mode",values,e,{tile:true,help:"主动联系：仅带当前感受会省略精力、情绪四轴与睡眠压力数值，只保留主观感受。"})}</div>`)
         +configGroup(3,"状态模拟与首页展示","状态模拟开关控制后台是否更新这一项；首页展示只控制小屋首页是否显示，状态详情仍可查看。睡眠状态模拟与按角色作息自动入睡是两个独立开关。",
           `<div class="state-home-display-summary"><span data-state-home-count>${Object.keys(homeFeatures).filter(name=>values[name+"_enabled"]&&values["home_show_"+name]).length} 项允许展示</span><small>特殊状态依据已有记录判断</small></div><div class="state-home-feature-list">${Object.entries(homeFeatures).map(([name,spec])=>{
             const special="home_only_special_"+name,id="state-config-"+special;
@@ -703,7 +708,7 @@ window.CompanionStateMaintenance = (() => {
     return heading+`<div class="state-planning-statusbar"><div><span class="state-planning-status-dot ${calendar&&continuous?"is-continuous":enabled&&calendar?"is-active":"is-paused"}"></span><div><small>当前运行</small><strong>${e(state)}</strong></div></div>
       <div class="state-planning-mode-label"><small>所选模式</small><strong>${e(scheduleModes[scheduleMode]||"暂不可用")}</strong></div></div>
       <dl class="state-maintenance-summary"><div><dt>角色日程</dt><dd>${calendar?"全局已启用 · 私聊安排彼此隔离":"全局关闭"}</dd></div>
-      <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排（"+e(planningDensities[settings.planning_density||"sparse"]||planningDensities.sparse)+"）· 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
+      <div><dt>安排节奏</dt><dd>${continuous?"结合已接受的计划回应；自动编排暂停":"每天安排（"+e(planningDensities[settings.planning_density||"balanced"]||planningDensities.balanced)+"）· 每周补充长期节点 · 提前 "+e(settings.planning_refine_minutes)+" 分钟细化"}</dd></div>
       <div><dt>规划范围</dt><dd>${e(settings.planning_horizon_days)} 天 · 每次最多 ${e(settings.planning_max_items)} 项 · ${e(tzLabel)}</dd></div>
       <div><dt>固定课表与排班</dt><dd>${e(window.CompanionWeeklySchedule?.summary(settings.planning_weekly_schedule)||"未配置")}</dd></div>
       <div><dt>天气参考</dt><dd>${settings.planning_weather_enabled?"已开启 · "+e(weatherLocationParts(settings.planning_weather_location).name||"地点待配置")+" · 沿用 "+e(settings.planning_weather_max_age_minutes)+" 分钟":"已关闭"}</dd></div>
@@ -809,6 +814,7 @@ window.CompanionStateMaintenance = (() => {
     planning_timezone:["规划时区","日程时区","小屋时区"],
     planning_weekly_schedule:["课表","课程表","固定排班","节次模板","单双周","逐日覆盖","临时停课","换班"],
     reply_state_injection_mode:["私聊状态注入","仅带当前感受","feeling_only","状态仅感受","省略情绪数值"],
+    state_projection_style:["状态表达方式","体感状态描写","自然体感","embodied_prose"],
     proactive_state_injection_mode:["主动状态注入","主动联系仅带当前感受","主动仅带当前感受","proactive feeling_only"],
     reply_cycle_hint_mode:["普通聊天阶段表达建议","聊天阶段建议","周期阶段建议","仅用角色阶段偏好","关闭额外阶段建议","phase_preference"],
     background_gate_engine:["后台预筛","智能预筛","状态预筛","日记选材预筛","预筛引擎","Laya JEV","寒暄过滤","治理与维护"],

@@ -44,6 +44,10 @@ from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
 from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION as SENT_MESSAGE_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.agenda.planning_config import (
+    SCHEDULE_MODE_CONTINUOUS,
+    SCHEDULE_MODE_ORCHESTRATED,
+)
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.sources.dependencies import validation_batch
@@ -260,10 +264,23 @@ def _window_static_contract_features(application, context, settings, at) -> dict
                     and state_values.get("cycle_enabled", False)
                     and cycle_hint_mode != "off"
                 )
-                features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
+                calendar_schedule_on = bool(state_on and state_values.get("calendar_enabled", True))
+                schedule_mode = state_values.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
+                features["schedule"] = calendar_schedule_on
+                features["schedule_orchestrated"] = bool(
+                    calendar_schedule_on and schedule_mode == SCHEDULE_MODE_ORCHESTRATED
+                )
+                features["schedule_continuous"] = bool(
+                    calendar_schedule_on and schedule_mode == SCHEDULE_MODE_CONTINUOUS
+                )
+                features["state_projection_embodied_prose"] = bool(
+                    state_on and state_values.get("state_projection_style", "structured") == "embodied_prose"
+                )
             except Exception:
                 features.update(role_state=True, role_state_feeling_only=False, state_band=True,
-                                mood=True, cycle=True, schedule=True)
+                                mood=True, cycle=True, schedule=True,
+                                schedule_orchestrated=True, schedule_continuous=False,
+                                state_projection_embodied_prose=False)
         else:
             features.update(role_state=True, role_state_feeling_only=False, state_band=True,
                             mood=True, cycle=True, schedule=True)
@@ -334,6 +351,25 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     else:
         features["group_core"] = True
         features["private_group_context"] = True
+        behavior = getattr(
+            getattr(getattr(application, "tools", None), "group_participation", None),
+            "behavior",
+            None,
+        )
+        features["group_behavior_tools"] = False
+        if behavior is not None:
+            try:
+                behavior_settings = behavior.settings(context)
+                features["group_behavior_tools"] = any(
+                    behavior_settings.get(name) is True
+                    for name in (
+                        "enable_group_behavior_learning",
+                        "enable_group_behavior_imitation",
+                        "enable_group_behavior_feedback",
+                    )
+                )
+            except Exception:
+                features["group_behavior_tools"] = False
         from .core_reply_decision import group_admission_pre_gate_active
         features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
 
@@ -810,7 +846,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
         settings = {name: snapshot.values[GROUP + "." + name]
                     for name in ("style_prompt", "prompt_style_mode", "enable_humanized_expression",
-                                 "humanized_expression_prompt")}
+                                 "humanized_expression_prompt", "reply_length_preference",
+                                 "attention_drift_level")
+                    if (GROUP + "." + name) in snapshot.values}
         instruction = text_policy(settings).instruction
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
 
@@ -1343,6 +1381,28 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                  getattr(messages, "open_items_context", None),
                  options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
 
+        def reminder_dispatch_notices():
+            agenda = getattr(application, "agenda", None)
+            if agenda is None:
+                return ""
+            from companion_v2.agenda.recovery import REMINDER_NOTICE_INSTRUCTION, build_notice_prompt_items
+            items = build_notice_prompt_items(agenda, context, now=at, consume=True)
+            if not items:
+                return ""
+            materials = tuple(
+                ContextContribution(
+                    "reminder-notice:" + item["occurrence_id"],
+                    "agenda.reminder",
+                    "reminder_dispatch_notice",
+                    ContributionState.READY,
+                    encode(item),
+                )
+                for item in items
+            )
+            return _material_section("近期未按时送达的提醒提示", REMINDER_NOTICE_INSTRUCTION, materials)
+
+        optional("reminder_dispatch_notices", reminder_dispatch_notices)
+
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
         def group_participation():
@@ -1473,6 +1533,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 application, context, perception_settings(), at)
         except Exception:
             static_contract_features = None
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     if "reply_life" in prompt_overrides and not is_group_scope:
         static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
     if "reply_time_style" in prompt_overrides:

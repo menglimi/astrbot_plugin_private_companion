@@ -68,6 +68,11 @@ from .astrbot_host.core_reply_tools import (
     inject_core_turn_notes,
     prepare_group_turn_notes,
 )
+from .astrbot_host.core_reply_prefetch import (
+    prefetch_core_reply_hotpath_io,
+    resolve_perception_prefetch,
+    unwrap_prefetch,
+)
 from .astrbot_host.core_reply_preparation import measure_core_preparation
 from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
 from .astrbot_host.core_reply_decision import prepare_core_reply_decision
@@ -146,7 +151,9 @@ from .astrbot_host.private_reply_decision import PrivateReplyDecision, log_decis
 from .astrbot_host.group_debounce import (
     GroupDebounce,
     GroupHighIntensityQueueConfig,
+    apply_group_debounced_merge,
     attach_group_burst_context,
+    group_bare_image_attachments,
     group_debounce_text,
     replace_group_plain_text,
 )
@@ -334,6 +341,15 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
     if getter("provider_request") is not None:
         return True
     return _has_populated_event_result(event)
+
+
+def _is_host_wakeup_event(event: Any) -> bool:
+    """True for AstrBot native ``AgentWakeupEvent`` (cron / background_task) turns (#1243).
+
+    Host wakeups run AstrBot's own scheduled prompt and deliver via
+    ``send_message_to_user``; companion hooks must pass them through transparently.
+    """
+    return getattr(event, "event_kind", None) == "agent_wakeup"
 
 
 @register(
@@ -1815,6 +1831,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=240000)
     async def observe_companion_recall(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         result = await self.staging.receive_notice(event)
         if result is not None and result.failure is not None:
             logger.warning("[CompanionV2] 原生通知未受理: %s", result.failure.code)
@@ -1830,7 +1848,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         failure cannot prevent the group route from being established for the
         same event; this hook never sends or invokes a model.
         """
-        if is_notice_event(event):
+        if _is_host_wakeup_event(event) or is_notice_event(event):
             return
         # AstrBot has already resolved command filters before invoking adapter
         # handlers.  Let another plugin's explicit group command continue down
@@ -1870,7 +1888,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         operator reads the outcome on the「开始使用」page instead. That ordering is
         what keeps this role's first real message the draft they reviewed.
         """
-        if not self.staging.handles_binding(event):
+        if _is_host_wakeup_event(event) or not self.staging.handles_binding(event):
             return
         event.stop_event()
         result = await self.staging.receive_binding(event)
@@ -1884,6 +1902,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=234000)
     async def receive_companion_dsh_command(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.dsh.commands import handle_command
         await handle_command(self, event)
 
@@ -2164,7 +2184,7 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE,
                                priority=COMPANION_INTAKE_PRIORITY)
     async def receive_companion_message(self, event: AstrMessageEvent):
-        if is_notice_event(event):
+        if _is_host_wakeup_event(event) or is_notice_event(event):
             return
         competing = competing_command_handler(event, own_module=__name__)
         if competing is not None:
@@ -2517,23 +2537,59 @@ class PrivateCompanionV2StagingPlugin(Star):
                             high_intensity = replace_dataclass(high_intensity, merge_scope="speaker")
                         else:
                             account_id = group_route.account_id
-                    group_input = group_debounce_text(event, account_id=account_id) if group_sender else None
+                    group_route_account_id = group_route.account_id if group_route is not None else None
+                    bare_image_wait_enabled = False
+                    if resolved_group_policy.settings is not None:
+                        bare_plan = group_debounce_manager.plan_situational_wait(
+                            resolved_group_policy.settings,
+                            is_bare_image_without_text=True,
+                        )
+                        bare_image_wait_enabled = (
+                            bare_plan.reason == "bare_image_wait_caption" and bare_plan.wait_seconds > 0
+                        )
+                    mention_account_id = account_id
+                    if (
+                        mention_account_id is None
+                        and bare_image_wait_enabled
+                        and group_sender
+                        and group_route_account_id is not None
+                        and group_debounce_manager.has_pending_bare_image(
+                            group_target, group_sender, high_intensity=high_intensity
+                        )
+                    ):
+                        mention_account_id = group_route_account_id
+                    group_input = group_debounce_text(event, account_id=mention_account_id) if group_sender else None
+                    group_bare_image_input = None
+                    if group_input is None and bare_image_wait_enabled and group_sender:
+                        group_bare_image_input = group_bare_image_attachments(
+                            event,
+                            account_id=mention_account_id or group_route_account_id,
+                        )
+                    group_eligible = (group_input is not None) or (group_bare_image_input is not None)
                     group_debounce_manager.observe(
                         group_target,
                         group_sender,
-                        eligible=group_input is not None,
+                        eligible=group_eligible,
                         event_id=event_ref,
                         policy=resolved_group_policy.policy,
                         high_intensity=high_intensity,
                     )
-                    if group_input is not None:
-                        group_text, group_addressed = group_input
+                    if group_input is not None or group_bare_image_input is not None:
+                        if group_input is not None:
+                            group_text, group_addressed = group_input
+                            group_attachments = ()
+                            is_bare_image_turn = False
+                        else:
+                            group_attachments, group_addressed = group_bare_image_input
+                            group_text = ""
+                            is_bare_image_turn = True
                         priority = int(group_addressed)
-                        if group_addressed and account_id is not None:
+                        urgency_account_id = mention_account_id or group_route_account_id
+                        if group_addressed and urgency_account_id is not None and group_text:
                             from .astrbot_host.group_admission import group_trigger_facts
                             from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
                             from companion_v2.role_work.life.rest_gate import group_sleep_wake_urgency
-                            if group_trigger_facts(event, account_id)["mentioned"]:
+                            if group_trigger_facts(event, urgency_account_id)["mentioned"]:
                                 urgency, _reason = group_sleep_wake_urgency(
                                     group_text, turn_intent_bundle=get_event_turn_intent_bundle(event),
                                 )
@@ -2548,6 +2604,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                             priority=priority,
                             policy=resolved_group_policy.policy,
                             high_intensity=high_intensity,
+                            attachments=group_attachments,
+                            is_bare_image=is_bare_image_turn,
+                            settings=resolved_group_policy.settings,
                         )
             if group_pending is not None:
                 try:
@@ -2567,8 +2626,15 @@ class PrivateCompanionV2StagingPlugin(Star):
                     suppress_default_reply(event)
                     return
                 if group_debounced_entries:
+                    merge_account_id = (
+                        mention_account_id
+                        or (group_route.account_id if group_route is not None else None)
+                    )
                     partition = group_debounce_manager.partition_entries_by_owner(
-                        group_debounced_entries, event, preserve_native_address=group_addressed,
+                        group_debounced_entries,
+                        event,
+                        preserve_native_address=group_addressed,
+                        account_id=merge_account_id,
                     )
                     group_owner_entries = partition.owner_entries
                     group_burst_context = partition.peer_context_records
@@ -2577,7 +2643,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                         logger.info("[CompanionV2] 群聊集中回复候选 event_ref=%s count=%d addressed=%s",
                                     event_ref, len(group_debounced_entries), group_addressed)
                     if len(group_owner_entries) > 1:
-                        if not replace_group_plain_text(event, partition.owner_text):
+                        if not apply_group_debounced_merge(event, partition, account_id=merge_account_id):
                             suppress_default_reply(event)
                             logger.warning("[CompanionV2] 群聊连续输入合并失败 target=%s", group_target)
                             return
@@ -2594,7 +2660,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         and (message_id := str(getattr(getattr(item[0], "message_obj", None),
                                                      "message_id", "") or "")))
                 if group_owner_entries is not None and len(group_owner_entries) > 1:
-                    candidate_kwargs["latest_native_text"] = group_owner_entries[-1][1]
+                    latest_text = next(
+                        (item[1] for item in reversed(group_owner_entries) if str(item[1] or "").strip()),
+                        "",
+                    )
+                    if latest_text:
+                        candidate_kwargs["latest_native_text"] = latest_text
                 candidate = await self.staging.group_reply_candidate(event, **candidate_kwargs)
                 if candidate.failure is not None:
                     if (candidate.failure.code in GROUP_INPUT_PASSTHROUGH_FAILURES
@@ -3439,6 +3510,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_waiting_llm_request(priority=-1000000)
     async def observe_companion_core_waiting_llm_request(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.qq_pre_reply_reaction import apply_pre_reply_reaction
 
         observe_core_waiting_llm_request(event, now=self.staging.now)
@@ -3456,6 +3529,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_request(priority=250000)
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         # Never mutate req.contexts in place here: AstrBot 4.30's
         # ConversationHistoryObserver treats any in-place history rewrite as
         # context.rebased(origin="plugin"), which rewrites persisted history and
@@ -3517,9 +3592,29 @@ class PrivateCompanionV2StagingPlugin(Star):
                 inject_core_reply_prompt(event, req)
             mark_core_reply_inflight(event)
             application = getattr(getattr(self.staging, "session", None), "application", None)
+            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
+            if not internal_report:
+                self._observe_core_phase(prepared, "running")
+                classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
+            # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
+            # no 300ms tool skip timeout, no detached orphan tasks).
+            prefetched = await prefetch_core_reply_hotpath_io(
+                event,
+                req,
+                prepared,
+                application=application,
+                native_context=getattr(self.staging, "context", None),
+                now=self.staging.now,
+                cache=state,
+                internal_report=internal_report,
+            )
+            # Stage 2: Strictly serial, deterministic Apply preserving original block order
+            # and KV-cache prefix byte identity across turns.
             try:
                 await attach_v2_relationship_authority_async(
-                    event, req, prepared, application=application, now=self.staging.now, cache=state)
+                    event, req, prepared, application=application, now=self.staging.now, cache=state,
+                    prefetched_profile=unwrap_prefetch(prefetched.relationship),
+                )
             except Exception as error:
                 logger.warning("[CompanionV2] 关系权威桥接暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
@@ -3528,17 +3623,19 @@ class PrivateCompanionV2StagingPlugin(Star):
                 try:
                     await inject_core_reply_perception_context(
                         event, req, native_context=getattr(self.staging, "context", None),
-                        application=application)
+                        application=application,
+                        prefetched=resolve_perception_prefetch(prefetched, prepared=prepared, req=req),
+                    )
                 except Exception as error:
                     logger.warning("[CompanionV2] DSH 汇报背景暂不可用 error_type=%s", type(error).__name__)
                 return
-            observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
-            self._observe_core_phase(prepared, "running")
-            classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
             if application is not None:
                 try:
                     with measure_core_preparation(event, "tool_injection", now=self.staging.now):
-                        await inject_core_reply_tools_async(event, req, application=application)
+                        await inject_core_reply_tools_async(
+                            event, req, application=application,
+                            prefetched=unwrap_prefetch(prefetched.tools),
+                        )
                 except Exception as error:
                     logger.warning("[CompanionV2] V2 工具暂不可用，保留 AstrBot 核心工具 error_type=%s",
                                    type(error).__name__)
@@ -3546,14 +3643,19 @@ class PrivateCompanionV2StagingPlugin(Star):
             try:
                 with measure_core_preparation(event, "passive_cadence", now=self.staging.now):
                     await prepare_core_reply_passive_cadence(
-                        event, req, application=application, now=self.staging.now)
+                        event, req, application=application, now=self.staging.now,
+                        prefetched=unwrap_prefetch(prefetched.passive_cadence),
+                    )
             except Exception as error:
                 logger.warning("[CompanionV2] 日常防单调节奏检测暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
             if prepared.get("channel") == "group":
                 try:
                     with measure_core_preparation(event, "group_turn_notes", now=self.staging.now):
-                        await prepare_group_turn_notes(event, prepared, application=application, now=self.staging.now)
+                        await prepare_group_turn_notes(
+                            event, prepared, application=application, now=self.staging.now,
+                            prefetched=unwrap_prefetch(prefetched.group_turn_notes),
+                        )
                 except Exception as error:
                     logger.warning("[CompanionV2] 群聊轮次语境提醒暂不可用 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
@@ -3569,7 +3671,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 with measure_core_preparation(event, "perception_injection", now=self.staging.now):
                     await inject_core_reply_perception_context(
                         event, req, native_context=getattr(self.staging, "context", None),
-                        application=application)
+                        application=application,
+                        prefetched=resolve_perception_prefetch(prefetched, prepared=prepared, req=req),
+                    )
             except Exception as error:
                 logger.warning("[CompanionV2] 核心回复感知信息暂不可用，继续回复 error_type=%s",
                                type(error).__name__)
@@ -3979,6 +4083,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_begin(priority=250000)
     async def attach_companion_desktop_live_capture(self, event: AstrMessageEvent, run_context):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_perception import attach_desktop_live_capture_on_agent_begin
         from .astrbot_host.dsh.provenance import is_internal
 
@@ -3998,6 +4104,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
@@ -4027,6 +4135,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_done()
     async def observe_companion_core_agent_done(self, event: AstrMessageEvent, run_context, response):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
@@ -4112,6 +4222,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_using_llm_tool()
     async def observe_companion_core_tool_begin(self, event: AstrMessageEvent, tool, tool_args):
+        if _is_host_wakeup_event(event):
+            return
         lifecycle = getattr(self, "_private_turn_lifecycle_tracker", None)
         if lifecycle is not None:
             lifecycle.mark_tool_started(event)
@@ -4121,6 +4233,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_tool_respond()
     async def observe_companion_core_tool_done(self, event: AstrMessageEvent, tool, tool_args, tool_result):
+        if _is_host_wakeup_event(event):
+            return
         observe_core_tool_finished(event, tool)
         from .astrbot_host.core_reply_external_images import observe_external_tool_end
         observe_external_tool_end(event, tool, tool_args, tool_result)
@@ -4130,6 +4244,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     # active runner so AstrBot 4.30 emits zero context.rebased(origin="plugin").
     @filter.on_llm_request(priority=-1000000)
     async def repair_companion_core_request_history(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
         canonicalize_request_tools(req)
 
@@ -4139,6 +4255,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     # 改写失败只记一行告警：一句感知标注不值得让整轮回复失败。
     @filter.on_llm_request(priority=-1000000)
     async def restate_companion_core_video_state(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_perception import rewrite_core_reply_video_state
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         prepared = state.get("prepared") if isinstance(state, dict) else None
@@ -4160,6 +4278,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     # Runs after every other request hook, so history and late additions are covered too.
     @filter.on_llm_request(priority=-1000001)
     async def protect_companion_telegram_request(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.telegram_request import protect_telegram_request
         protect_telegram_request(event, req)
 
@@ -4176,6 +4296,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     # Deterministic tool order prevents KV-cache prefix busts on AstrBot <= v4.29.4.
     @filter.on_llm_request(priority=-1000002)
     async def stabilize_companion_request_tool_order(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_history_guard import canonicalize_request_tools
 
         canonicalize_request_tools(req)
@@ -4192,6 +4314,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     # hooks and canonical tool sorting). Never mutates req and never touches SQLite.
     @filter.on_llm_request(priority=-1000003)
     async def observe_companion_kv_prefix_drift(self, event: AstrMessageEvent, req):
+        if _is_host_wakeup_event(event):
+            return
         try:
             from .astrbot_host.dsh.provenance import is_internal
             if is_internal(event):
@@ -4206,11 +4330,15 @@ class PrivateCompanionV2StagingPlugin(Star):
     # AstrBot rebuilds image notices after the request hooks; the assembled messages get the same pass.
     @filter.on_agent_begin(priority=-1000001)
     async def protect_companion_telegram_messages(self, event: AstrMessageEvent, run_context):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.telegram_request import protect_telegram_messages
         protect_telegram_messages(event, run_context)
 
     @filter.on_agent_begin(priority=-1000000)
     async def repair_companion_core_runner_history(self, event: AstrMessageEvent, run_context):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
         if install_core_reply_wire_projection(event, run_context):
             return
@@ -4219,6 +4347,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.core_reply_image_delivery import remember_returned_generated_images
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
         from .astrbot_host.qq_pre_reply_reaction import clear_pre_reply_reaction
@@ -4273,6 +4403,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_decorating_result(priority=-1000000)
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         if is_soft_barge_in_aborted(event):
             getter = getattr(event, "get_result", None)
             result = getter() if callable(getter) else None
@@ -4319,6 +4451,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.on_decorating_result(priority=-1000001)
     async def suppress_companion_native_tool_repeat(self, event: AstrMessageEvent):
         """Check the complete final result before AstrBot splits or speaks it."""
+        if _is_host_wakeup_event(event):
+            return
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         result = event.get_result()
         if (not isinstance(state, dict) or not state.get("delivery_guard_active")
@@ -4458,6 +4592,8 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_llm_response()
     async def observe_companion_model_session(self, event: AstrMessageEvent, response):
+        if _is_host_wakeup_event(event):
+            return
         from .astrbot_host.dsh.provenance import is_internal
         if is_internal(event):
             return
@@ -4615,10 +4751,14 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_decorating_result(priority=-999999)
     async def observe_companion_native_presentation(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         observe_native_host_result(self.staging, event)
 
     @filter.on_decorating_result(priority=100000)
     async def observe_companion_context_reset(self, event: AstrMessageEvent):
+        if _is_host_wakeup_event(event):
+            return
         result = await self.staging.observe_context_reset(event)
         if result.failure is not None:
             logger.warning("[CompanionV2] 窗口临时上下文清理失败 code=%s", result.failure.code)

@@ -502,6 +502,7 @@ class LocalRoleTools:
             external, filtered = self.external.catalog_with_diagnostics(context)
             if external_filter_reasons is not None:
                 external_filter_reasons.update({item["action"]: item["reason"] for item in filtered})
+            external = self._filter_disabled_qzone_external(context, external, external_filter_reasons)
         else:
             external = ()
         authoring = (self.authoring.catalog_for(context, {tool.action for tool in external})
@@ -516,6 +517,31 @@ class LocalRoleTools:
                 + self.web.catalog_for(context)
                 + (self.relationships.catalog_for(context) if self.relationships else ())
                 + external + authoring)
+
+    def _filter_disabled_qzone_external(self, context, external, external_filter_reasons=None):
+        """Hide Qzone actions disabled by static role settings so prompt and catalog stay aligned."""
+        if not external or self.configuration is None:
+            return external
+        from companion_v2.qzone.configuration import GROUP as QZONE_GROUP, QzoneSettings
+        from companion_v2.qzone.provisioning import QZONE_ACTIONS, is_qzone_action_enabled
+        if not any(tool.action in QZONE_ACTIONS for tool in external):
+            return external
+        if QZONE_GROUP not in getattr(getattr(self.configuration, "registry", None), "groups", ()):
+            return external
+        try:
+            settings = QzoneSettings(self.configuration).read(context, self.messages.tasks.now())
+        except Exception:
+            return tuple(tool for tool in external if tool.action not in QZONE_ACTIONS)
+        kept = []
+        for tool in external:
+            if tool.action in QZONE_ACTIONS and not is_qzone_action_enabled(tool.action, settings):
+                if external_filter_reasons is not None:
+                    external_filter_reasons[tool.action] = (
+                        "qzone_disabled" if not settings.get("enabled") else "qzone_action_disabled"
+                    )
+                continue
+            kept.append(tool)
+        return tuple(kept)
 
     def refresh_history(self, batch, context, request, history, at):
         if context.scope.kind is ScopeKind.GROUP:
@@ -811,8 +837,7 @@ class LocalRoleTools:
         # 与工具目录同一道门：只有这一轮真的能发空间时，主题与场景目录才进提示词。
         # 目录本身是固定的判断依据（如何判断、何时发布、如何处理来源），分类由模型
         # 依据它完成；这里不解读任何具体词句。
-        if self.external is not None and any(
-                tool.action == QZONE_PUBLISH_ACTION for tool in self.external.catalog_for(context)):
+        if self.external is not None and QZONE_PUBLISH_ACTION in offered_actions:
             instructions += "\n" + qzone_conversation_guidance_for_runtime(self.runtime, context)
             # Open questions from earlier public help posts: the answer belongs back
             # in the agenda, so the character has to know the question is still open.

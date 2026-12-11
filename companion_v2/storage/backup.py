@@ -67,6 +67,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -101,6 +102,60 @@ MAX_PATH_LENGTH = 512
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024 * 1024
 STAGING_MARGIN_BYTES = 16 * 1024 * 1024
 STALE_TEMPORARY_SECONDS = 3600.0
+WIN_MAX_PATH = 260
+WIN_LONG_PATH_WARNING_THRESHOLD = 240
+SCRATCH_TEMP_PREFIX = ".bk-"
+
+
+def normalize_windows_long_path(path: Path | str, *, force_windows: bool | None = None) -> Path:
+    """Apply Windows ``\\\\?\\`` extended-length prefix so >260-char backup paths succeed (#1283)."""
+    is_win = (os.name == "nt") if force_windows is None else bool(force_windows)
+    target = Path(path)
+    if not is_win:
+        return target
+    raw = str(target)
+    if raw.startswith("\\\\?\\") or raw.startswith("\\\\.\\"):
+        return target
+    resolved = os.path.abspath(raw)
+    if resolved.startswith("\\\\?\\"):
+        return Path(resolved)
+    if resolved.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + resolved[2:])
+    if len(resolved) >= 2 and resolved[1] == ":":
+        return Path("\\\\?\\" + resolved)
+    return Path(resolved)
+
+
+def _io_path(path: Path | str) -> Path:
+    target = Path(path)
+    if os.name == "nt":
+        resolved = os.path.abspath(str(target))
+        if len(resolved) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+            return normalize_windows_long_path(resolved)
+    return target
+
+
+def _is_path_too_long_error(error: OSError, *, path: Path | str | None = None) -> bool:
+    winerror = getattr(error, "winerror", None)
+    if winerror == 206:  # ERROR_FILENAME_EXCED_RANGE
+        return True
+    if error.errno in (errno.ENAMETOOLONG,):
+        return True
+    candidate = str(path or getattr(error, "filename", "") or "")
+    if winerror == 3 and len(candidate) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+        return True
+    return False
+
+
+def _format_backup_os_error(error: OSError, *, path: Path | str | None = None) -> str:
+    candidate = str(path or getattr(error, "filename", "") or "")
+    if _is_path_too_long_error(error, path=candidate):
+        length = len(candidate)
+        return (
+            f"backup path exceeds Windows MAX_PATH ({WIN_MAX_PATH} chars, path_len={length}): "
+            f"{candidate}; enable Windows LongPathsEnabled or configure a shorter backup directory"
+        )
+    return str(error)
 
 # A manifest belongs to one policy revision. Restore only prunes the roots the
 # snapshot itself declared, so a snapshot taken before a new top-level store was
@@ -280,7 +335,7 @@ def _remove_tree(path: Path) -> None:
     link. Best effort: a read-only entry is retried once, a failure is not fatal for
     scratch cleanup.
     """
-    target = Path(path)
+    target = _io_path(path)
     if _is_link(target) or target.is_file():
         for _attempt in range(2):
             try:
@@ -314,9 +369,9 @@ def _remove_tree(path: Path) -> None:
 
 def _write_json_atomic(path: Path, document: dict) -> None:
     """Publish a JSON document with one atomic replace, never half-written."""
-    target = Path(path)
+    target = _io_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name("." + target.name + "." + uuid4().hex + ".tmp")
+    temporary = target.with_name("." + target.name + "." + uuid4().hex[:12] + ".tmp")
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
             json.dump(document, handle, ensure_ascii=False, sort_keys=True, indent=2)
@@ -331,7 +386,7 @@ def _write_json_atomic(path: Path, document: dict) -> None:
 def _copy_verified(source: Path, destination: Path, *, expected_bytes: int | None = None,
                    expected_hash: str | None = None) -> int:
     """Copy one file and prove the copy matches before anybody trusts it."""
-    source, destination = Path(source), Path(destination)
+    source, destination = _io_path(source), _io_path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     digest_value = hashlib.sha256()
     written = 0
@@ -1001,8 +1056,13 @@ def _open_source_database(source: Path) -> sqlite3.Connection:
 def _snapshot_database(source: Path, target: Path, *,
                        connection: sqlite3.Connection | None = None) -> None:
     """Write one self-contained SQLite snapshot through the online backup API."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.unlink(missing_ok=True)
+    source = _io_path(source)
+    target = _io_path(target)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+    except OSError as error:
+        raise BackupError("backup_write_failed", _format_backup_os_error(error, path=target)) from error
     handle = None
     try:
         if connection is not None:
@@ -1025,7 +1085,10 @@ def _snapshot_database(source: Path, target: Path, *,
     except sqlite3.Error as error:
         if "not a database" in str(error).casefold():
             raise _NotSQLiteDatabase(str(error)) from error
-        raise BackupError("backup_write_failed", f"{source.name} could not be snapshotted") from error
+        detail = f"{source.name} could not be snapshotted ({error})"
+        if os.name == "nt" and len(str(target)) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+            detail += f" [path_len={len(str(target))}, exceeds Windows MAX_PATH={WIN_MAX_PATH}]"
+        raise BackupError("backup_write_failed", detail) from error
     finally:
         if handle is not None:
             handle.close()
@@ -1188,7 +1251,8 @@ def _sweep_stale_scratch(directory: Path) -> None:
         return
     for entry in entries:
         name = entry.name
-        if not (name.startswith(".companion-v2-") or name.startswith("companion-v2-")):
+        if not (name.startswith(".companion-v2-") or name.startswith("companion-v2-")
+                or name.startswith(SCRATCH_TEMP_PREFIX)):
             continue
         if ".tmp" not in name and ".old-" not in name:
             continue
@@ -1262,7 +1326,9 @@ class InstallationBackup:
             return Outcome.failed(error.code, str(error))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
-        except (OSError, sqlite3.Error) as error:
+        except OSError as error:
+            return Outcome.failed("backup_write_failed", _format_backup_os_error(error))
+        except sqlite3.Error as error:
             return Outcome.failed("backup_write_failed", str(error))
 
     def _create(self, *, note: str) -> dict:
@@ -1279,7 +1345,7 @@ class InstallationBackup:
             existing = self._existing_snapshot(sidecar, fingerprint=fingerprint)
             if existing is not None:
                 return existing
-        temporary = self.directory / f".companion-v2-{snapshot_id}.{uuid4().hex[:12]}.tmp"
+        temporary = _io_path(self.directory / f"{SCRATCH_TEMP_PREFIX}{uuid4().hex[:12]}.tmp")
         temporary.mkdir(parents=True)
         try:
             document = self._write_bundle(temporary / PAYLOAD_DIRECTORY, scratch=temporary / "databases",
@@ -1291,12 +1357,13 @@ class InstallationBackup:
                             installation_id=self.runtime.installation_id,
                             schema_version=document["schema_version"])
             displaced = None
-            if bundle.exists():
+            io_bundle = _io_path(bundle)
+            if io_bundle.exists():
                 # The dot prefix keeps the temporary name inside the "managed" set
                 # (`_unmanaged_roots`) and inside the stale-scratch sweep.
-                displaced = bundle.with_name("." + bundle.name + ".old-" + uuid4().hex[:8])
-                os.replace(bundle, displaced)
-            os.replace(temporary, bundle)
+                displaced = _io_path(bundle.with_name("." + bundle.name + ".old-" + uuid4().hex[:8]))
+                os.replace(io_bundle, displaced)
+            os.replace(temporary, io_bundle)
             # The sidecar is written last: its presence marks the snapshot complete.
             _write_json_atomic(sidecar, document)
             if displaced is not None:
@@ -1369,15 +1436,15 @@ class InstallationBackup:
             _seal_snapshot(staged_main)
         # Phase 2: no runtime lock from here on.
         for index, source in enumerate(sources):
-            target = payload.joinpath(*_parts(source.relative))
+            target = _io_path(payload.joinpath(*_parts(source.relative)))
             kind = source.kind
             removed = 0
             if source.relative == MAIN_DATABASE:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged_main, target)
+                os.replace(_io_path(staged_main), target)
                 kind = main_kind
             elif kind == "sqlite":
-                staged = scratch / f"{index:05d}.sqlite3"
+                staged = _io_path(scratch / f"{index:05d}.sqlite3")
                 try:
                     try:
                         _snapshot_database(source.path, staged)
@@ -1391,7 +1458,7 @@ class InstallationBackup:
                     _drop_sidecars(staged)
                     staged.unlink(missing_ok=True)
             elif _is_json_document(source.relative) and not _is_verbatim(source.relative):
-                removed = _redact_json(source.path, target, relative=source.relative)
+                removed = _redact_json(_io_path(source.path), target, relative=source.relative)
             else:
                 _copy_verified(source.path, target)
             if not target.is_file():

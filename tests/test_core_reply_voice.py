@@ -690,6 +690,49 @@ class NativeVoiceDecorationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(result.chain[0], quote)
         self.assertEqual(result.chain[1].text, "晚安，睡吧")
 
+    def test_explicit_lang_attribute_skips_wrong_language_repair_and_unmarked_cued_chinese_still_caught(self):
+        from astrbot_host.core_reply_voice import voice_turn_note
+        from companion_v2.conversation.voice_reply import voice_policy_for_turn
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+
+        policy = VoiceReplyPolicy(
+            trigger_mode="always",
+            generation_mode="model_tag",
+            language="ja",
+            foreign_text_mode="translation",
+        )
+        # 1. Explicit <pc_tts lang="zh"> authored by the main LLM must NOT be rewritten back to Japanese.
+        explicit_zh = LLMResponse(
+            role="assistant",
+            completion_text='<pc_tts lang="zh">[落ち着いた声で]好呀，这次用中文跟你说。</pc_tts>',
+        )
+        self.assertFalse(_should_repair({"prepared": {"voice_reply_policy": policy}}, explicit_zh))
+
+        # 2. Unmarked Chinese speech wrapped in Japanese performance cues is detected as "zh" (not "ja") and caught by repair.
+        unmarked_zh = LLMResponse(
+            role="assistant",
+            completion_text="<pc_tts>[落ち着いた声で]早啊，才刚醒没多久呢</pc_tts>",
+        )
+        self.assertTrue(_should_repair({"prepared": {"voice_reply_policy": policy}}, unmarked_zh))
+
+        # 3. Laya voice_lang="zh" misfire in model_tag mode produces NO language override directive in voice_turn_note.
+        misfire = TurnIntentBundle(
+            source="laya_bundle",
+            evaluated_heads=("turn_posture", "media_request", "voice_lang"),
+            media_request="none",
+            voice_lang="zh",
+        )
+        active = voice_policy_for_turn(policy, "从音源库放一首你的钢琴", turn_intent_bundle=misfire)
+        note = voice_turn_note({
+            "configured_voice_reply_policy": policy,
+            "voice_reply_policy": active,
+            "text": "从音源库放一首你的钢琴",
+            "laya_turn_bundle": misfire,
+            "channel": "private",
+        })
+        self.assertEqual(active.language, "ja")
+        self.assertNotIn("本轮用户指定语种为中文", note)
+
 
 class FakeDelivery:
     def __init__(self):

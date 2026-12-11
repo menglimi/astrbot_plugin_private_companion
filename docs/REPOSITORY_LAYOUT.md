@@ -5,7 +5,7 @@
 | 路径 | 职责 |
 | --- | --- |
 | `main.py` | 唯一 Star 注册、启动、事件转发与退出。 |
-| `astrbot_host/` | AstrBot SDK、Dashboard、OneBot 和七项内置能力的宿主适配。 |
+| `astrbot_host/` | AstrBot SDK、Dashboard、OneBot 和六项内置能力的宿主适配。 |
 | `companion_v2/` | 不反向依赖宿主包的领域逻辑、配置、迁移与存储；目录名是内部实现名称。 |
 | `pages/陪伴小屋/` | 唯一公开 Dashboard 页面；其他工作区以 `workspace.html` 为源并嵌入小屋。 |
 | `tests/`、`fixtures/` | 自动测试与合成数据，不保存用户资料。 |
@@ -14,7 +14,7 @@
 
 依赖方向是 `main.py → astrbot_host → companion_v2`。核心包不得导入 `astrbot_host` 或 AstrBot SDK。跨领域操作须经所属领域服务及权限边界，不能直接读写别的领域的持久表。
 
-七项能力 Content、Image、Screen、Reality、Together、Game、Live 随同一本体交付，内部按各领域实现和启停，不额外注册 Star。插件身份、目录名、`metadata.name`、`PLUGIN_NAME` 和注册装饰器必须一致；领域产品 ID 仍为 `private_companion.v2`。页面规范源只在 `pages/陪伴小屋/`，同步使用 `tools/sync_framework_page.py`。
+Content、Image、Screen、Reality、Together、Live 六项能力随同一本体交付，内部按各领域实现和启停，不额外注册 Star。游戏由独立插件提供，并通过 CEP 移动游戏 Provider 接入。插件身份、目录名、`metadata.name`、`PLUGIN_NAME` 和注册装饰器必须一致；领域产品 ID 仍为 `private_companion.v2`。页面规范源只在 `pages/陪伴小屋/`，同步使用 `tools/sync_framework_page.py`。
 
 源码统一在该仓库维护。发布与安装都从同一份已验证源码生成；内嵌工作区和页面清单由源文件生成，不手工修改生成副本。设计稿、历史发布暂存、测试输出及备份放在仓库和 AstrBot 一级插件扫描目录之外，不作为后续修改的来源。
 

@@ -99,6 +99,7 @@ class OutboundDelivery:
         self.owners = MappingProxyType({o.name: o for o in owners})
         self.on_delivered = None
         self.on_receipt = None
+        self.on_terminal_failure = None
         self.private_account_router = None
         self.tasks = None
         self._connection_available = None
@@ -107,7 +108,8 @@ class OutboundDelivery:
         self.operations = OperationRepository(runtime)
         self.registrations = tuple(TaskRegistration(TaskDefinition(o.kind, "delivery", o.action,
             Lane.BACKGROUND, side_effect=SideEffect.MESSAGE_DELIVERY, binding=sender.binding,
-            timeout_seconds=60, max_attempts=3 if o.name == "proactive.contact" else 1, concurrency=concurrency), self.validate) for o in owners)
+            timeout_seconds=60, max_attempts=3 if o.name in ("proactive.contact", "agenda.reminder") else 1,
+            concurrency=concurrency), self.validate) for o in owners)
 
     def attach(self, tasks):
         if self.tasks is not None or tasks.runtime is not self.runtime:
@@ -415,20 +417,41 @@ class OutboundDelivery:
             return max(next_at, self.tasks.now() + timedelta(seconds=1))
         return next_at
 
+    def _notify_terminal_failure(self, request_json, reason):
+        callback = self.on_terminal_failure
+        if callback is None or not request_json:
+            return
+        try:
+            request = DeliveryRequest.restore(request_json)
+            callback(request, reason)
+        except Exception as error:
+            logger.warning(
+                "V2 outbound terminal-failure callback degraded reason=%s error_type=%s",
+                reason, type(error).__name__,
+            )
+
     def cancel_unstarted(self, task_id, *, reason):
         with self.runtime.transaction() as connection:
             # Keep the coordinator's actual cause in the task ledger instead of a
             # generic shutdown label; the row is only queued, never running.
             task = require(self.tasks.discard_queued(task_id, reason="owner_unavailable", code=reason))
             if task.state == "cancelled":
-                connection.execute("UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE task_id = ? AND state = 'pending'",
-                    (reason, task_id))
+                row = connection.execute(
+                    "SELECT request_json FROM background_deliveries WHERE task_id = ? AND state = 'pending'",
+                    (task_id,),
+                ).fetchone()
+                changed = connection.execute(
+                    "UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE task_id = ? AND state = 'pending'",
+                    (reason, task_id),
+                )
+                if changed.rowcount and row is not None:
+                    self._notify_terminal_failure(row["request_json"], reason)
 
     def settle(self, *, limit=32):
         self._limit(limit)
         with self.runtime.transaction() as connection:
             require(self.tasks.check_generation())
-            rows = connection.execute("""SELECT d.delivery_id, t.record_json FROM background_deliveries d
+            rows = connection.execute("""SELECT d.delivery_id, d.request_json, t.record_json FROM background_deliveries d
                 LEFT JOIN execution_tasks t ON t.task_id = d.task_id WHERE d.state = 'pending'
                 AND (t.task_id IS NULL
                      OR t.state IN ('succeeded', 'failed', 'uncertain', 'cancelled', 'expired', 'dead_letter'))
@@ -437,6 +460,7 @@ class OutboundDelivery:
                 reason = json.loads(row["record_json"])["reason"] if row["record_json"] else "task_pruned"
                 connection.execute("UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE delivery_id = ?",
                     (reason, row["delivery_id"]))
+                self._notify_terminal_failure(row["request_json"], reason)
             return len(rows)
 
     @staticmethod

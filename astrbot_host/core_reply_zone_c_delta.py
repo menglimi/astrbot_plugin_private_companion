@@ -105,23 +105,47 @@ _LIVE_ANCHOR_SECTIONS: frozenset[str] = frozenset({
 })
 
 
-def _extract_compact_facts(value: Any, *, max_items: int = 4, max_val_chars: int = 24) -> dict[str, Any]:
-    """Extract a tiny scalar key-fact anchor so P-frame turns retain direct scalar cues."""
+def _extract_compact_facts(value: Any, *, max_items: int = 6, max_val_chars: int = 96) -> dict[str, Any]:
+    """Extract compact scalar/somatic cues without truncating or dropping embodied_prose."""
     facts: dict[str, Any] = {}
+    embodied_cap = max(int(max_val_chars), 160)
+
+    def _fit_text(raw: Any, limit: int) -> Any | None:
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            return None
+        if isinstance(raw, (int, float)):
+            return raw
+        text = " ".join(raw.split()).strip()
+        if not text:
+            return None
+        if len(text) <= limit:
+            return raw.strip()
+        return text[: max(1, limit - 1)].rstrip("，,、；; ") + "…"
 
     def _visit(node: Any, prefix: str = "") -> None:
         if len(facts) >= max_items:
             return
         if isinstance(node, Mapping):
-            # Prefer well-known compact state containers first.
-            for preferred in ("values", "state", "current", "room", "location", "activity", "mood", "energy"):
+            # Prefer embodied_prose and simulation containers first so somatic prose is never lost.
+            for preferred in (
+                "embodied_prose",
+                "simulation",
+                "values",
+                "state",
+                "current",
+                "room",
+                "location",
+                "activity",
+                "mood",
+                "energy",
+            ):
                 if preferred in node and len(facts) < max_items:
                     child = node[preferred]
-                    key = f"{prefix}.{preferred}" if prefix else preferred
-                    if isinstance(child, (str, int, float, bool)) and not isinstance(child, bool):
-                        text = str(child).strip()
-                        if text and len(text) <= max_val_chars:
-                            facts[preferred] = child
+                    cap = embodied_cap if preferred == "embodied_prose" else max_val_chars
+                    fitted = _fit_text(child, cap)
+                    if fitted is not None:
+                        if preferred not in facts or preferred == "embodied_prose":
+                            facts[preferred] = fitted
                     elif isinstance(child, Mapping):
                         _visit(child, preferred)
             for key, child in node.items():
@@ -130,11 +154,12 @@ def _extract_compact_facts(value: Any, *, max_items: int = 4, max_val_chars: int
                 key_str = str(key)
                 if key_str in _VOLATILE_FINGERPRINT_KEYS or key_str in ("instruction", "title", "kind", "ref"):
                     continue
-                if isinstance(child, (str, int, float)) and not isinstance(child, bool):
-                    text = str(child).strip()
-                    if text and len(text) <= max_val_chars and key_str not in facts:
-                        facts[key_str] = child
-                elif isinstance(child, Mapping) and key_str in ("content", "values", "state"):
+                cap = embodied_cap if key_str == "embodied_prose" else max_val_chars
+                fitted = _fit_text(child, cap)
+                if fitted is not None:
+                    if key_str not in facts:
+                        facts[key_str] = fitted
+                elif isinstance(child, Mapping) and key_str in ("content", "simulation", "values", "state"):
                     _visit(child, key_str)
                 elif isinstance(child, list) and key_str in ("materials", "items"):
                     _visit(child, key_str)
@@ -301,16 +326,27 @@ class ZoneCStateFingerprintTracker:
         turn_ref: str,
         host_history_len: int,
         now: datetime | None = None,
+        persisted_in_history: bool = False,
+        pinned_zone_b_titles: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Apply lossless I-frame / P-frame state-fingerprint delta slimming to *details*.
-
-        Returns ``(projected_details, metrics)``. Never mutates the input *details* in place
-        when returning a slimmed copy.
-        """
+        """Slim details only when a prior Zone C frame is actually persisted in history."""
         if not window_key or not isinstance(details, dict) or not details:
             return details, {"mode": "bypass", "saved_chars": 0}
 
         current_now = now if isinstance(now, datetime) else datetime.now(timezone.utc)
+        original_chars = len(canonical_json(details))
+        if pinned_zone_b_titles:
+            details = strip_pinned_zone_b_sections(details, pinned_titles=pinned_zone_b_titles)
+        if not persisted_in_history:
+            slimmed_chars = len(canonical_json(details))
+            saved_chars = max(0, original_chars - slimmed_chars)
+            return details, {
+                "mode": "ephemeral_full",
+                "original_chars": original_chars,
+                "slimmed_chars": slimmed_chars,
+                "saved_chars": saved_chars,
+                "ghost_hashes_emitted": 0,
+            }
         hhmm, local_day = self._local_hhmm_and_day(details, current_now)
         bg_now, top_now = self._extract_slow_snapshot(details)
         if not bg_now and not top_now:
@@ -501,6 +537,482 @@ def invalidate_zone_c_delta_tracker(application: Any, window_key: str | None = N
     return tracker.invalidate(window_key)
 
 
+COMPANION_SCENE_PREFIX = "<companion_scene>\n"
+COMPANION_SCENE_SUFFIX = "\n</companion_scene>"
+
+# lexicon-guard: allow(A_PROTOCOL, reason="Exact internal Zone B pinned section title keys")
+ZONE_B_PINNABLE_TITLES: frozenset[str] = frozenset({
+    "角色生活",
+    "角色近期阅读书目",
+    "相处背景",
+    "群公共记忆",
+})
+
+# lexicon-guard: allow(A_PROTOCOL, reason="Exact internal Zone C memory and group section title keys")
+_SCENE_MEMORY_SECTION_TITLES: tuple[str, ...] = (
+    "当前私聊记忆",
+    "迁入的历史资料",
+    "角色知识资料",
+    "本窗口成员资料",
+    "当前相识资料",
+)
+# lexicon-guard: allow(A_PROTOCOL, reason="Exact internal Zone C group section title keys")
+_SCENE_GROUP_SECTION_TITLES: tuple[str, ...] = (
+    "当前群聊发言者",
+    "群聊参与参考",
+    "群成员与近期互动",
+    "群公共记忆",
+    "当前发言者的私聊上下文摘要",
+)
+
+
+def history_contains_zone_c_frame(contexts: Any) -> bool:
+    """Return True only when ``request.contexts`` actually persisted a prior Zone C frame."""
+    if not isinstance(contexts, (list, tuple)) or not contexts:
+        return False
+    for msg in contexts:
+        content = msg.get("content") if isinstance(msg, Mapping) else getattr(msg, "content", None)
+        if isinstance(content, str):
+            if "<companion_v2_context>" in content or "<companion_scene>" in content:
+                return True
+        elif isinstance(content, (list, tuple)):
+            for part in content:
+                text = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
+                if isinstance(text, str) and (
+                    "<companion_v2_context>" in text or "<companion_scene>" in text
+                ):
+                    return True
+    return False
+
+
+def strip_pinned_zone_b_sections(
+    details: Mapping[str, Any],
+    *,
+    pinned_titles: frozenset[str] = ZONE_B_PINNABLE_TITLES,
+) -> dict[str, Any]:
+    """Omit slow background sections from Zone C once they are pinned in Zone B ``system_prompt``."""
+    if not isinstance(details, Mapping) or not pinned_titles:
+        return dict(details) if isinstance(details, Mapping) else details  # type: ignore[return-value]
+    out = dict(details)
+    bg = out.get("companion_background")
+    if isinstance(bg, Mapping) and isinstance(bg.get("sections"), list):
+        kept = [
+            sec for sec in bg["sections"]
+            if not (isinstance(sec, Mapping) and sec.get("title") in pinned_titles)
+        ]
+        if len(kept) != len(bg["sections"]):
+            new_bg = dict(bg)
+            if kept:
+                new_bg["sections"] = kept
+            else:
+                new_bg.pop("sections", None)
+            if new_bg:
+                out["companion_background"] = new_bg
+            else:
+                out.pop("companion_background", None)
+    conv = out.get("conversation")
+    if isinstance(conv, Mapping) and "today_outfit" in conv and "角色生活" in pinned_titles:
+        new_conv = {k: v for k, v in conv.items() if k != "today_outfit"}
+        if new_conv:
+            out["conversation"] = new_conv
+        else:
+            out.pop("conversation", None)
+    return out
+
+
+def _short_text(value: Any, limit: int = 80) -> str:
+    text = " ".join(str(value or "").split()).strip()
+    if not text:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)].rstrip("，,、；; ") + "…"
+
+
+def _format_gap_phrase(gap: Any) -> str:
+    if not isinstance(gap, Mapping):
+        return ""
+    days = gap.get("days_apart")
+    mins = gap.get("elapsed_minutes")
+    if isinstance(days, int) and days >= 1:
+        return f"隔了 {days} 天"
+    if isinstance(mins, (int, float)):
+        mins_int = int(mins)
+        if mins_int <= 0:
+            return "刚刚"
+        if mins_int < 60:
+            return f"距上轮 {mins_int} 分钟"
+        hours = mins_int // 60
+        rem = mins_int % 60
+        return f"距上轮 {hours} 小时" + (f" {rem} 分钟" if rem else "")
+    return ""
+
+
+def _extract_material_contents(section: Mapping[str, Any]) -> list[Any]:
+    out: list[Any] = []
+    mats = section.get("materials")
+    if isinstance(mats, (list, tuple)):
+        for mat in mats:
+            if isinstance(mat, Mapping) and "content" in mat:
+                out.append(mat["content"])
+            else:
+                out.append(mat)
+    elif isinstance(section.get("text"), str) and section["text"].strip():
+        out.append(section["text"].strip())
+    return out
+
+
+def render_companion_scene(
+    details: Mapping[str, Any],
+    *,
+    reply_temperature_hint: str = "",
+    turn_notes: Mapping[str, str] | None = None,
+) -> str:
+    """Render per-turn dynamic Zone C facts as a crisp natural-Chinese ``<companion_scene>`` sketch."""
+    if not isinstance(details, Mapping):
+        return ""
+
+    lines: list[str] = []
+
+    # 1. [此刻时空]
+    conv = details.get("conversation") if isinstance(details.get("conversation"), Mapping) else {}
+    clock = conv.get("local_calendar_context") or conv.get("current_local_time")
+    time_bits: list[str] = []
+    if isinstance(clock, Mapping):
+        date_str = _short_text(clock.get("local_date") or clock.get("date"), 16)
+        weekday = _short_text(clock.get("weekday"), 10)
+        hm = _short_text(clock.get("local_time") or clock.get("time"), 10)
+        if not (date_str and hm) and isinstance(clock.get("iso"), str):
+            iso_raw = clock["iso"].strip()
+            if "T" in iso_raw:
+                date_str = date_str or iso_raw.split("T", 1)[0]
+                hm = hm or iso_raw.split("T", 1)[1][:5]
+        period = _short_text(clock.get("period"), 10)
+        head = " ".join(part for part in (date_str, weekday, hm, period) if part)
+        if head:
+            time_bits.append(head)
+        extras: list[str] = []
+        tz_name = _short_text(clock.get("timezone"), 32)
+        if tz_name:
+            extras.append(tz_name)
+        for cal_key in ("holiday_name", "fixed_gregorian_holiday", "solar_term", "lunar_date"):
+            cal_val = clock.get(cal_key)
+            if isinstance(cal_val, str) and cal_val.strip():
+                extras.append(_short_text(cal_val, 20))
+            elif isinstance(cal_val, Mapping):
+                label = _short_text(cal_val.get("name") or cal_val.get("label") or cal_val.get("display"), 20)
+                if label:
+                    extras.append(label)
+        gap_str = _format_gap_phrase(conv.get("interaction_gap"))
+        if gap_str:
+            extras.append(gap_str)
+        if extras:
+            time_bits.append("（" + "｜".join(extras) + "）")
+    personal_dates = conv.get("personal_date_context")
+    if isinstance(personal_dates, Mapping):
+        p_entries = personal_dates.get("entries") or ()
+        anniv = personal_dates.get("auto_anniversaries") or ()
+        date_notes: list[str] = []
+        for item in (*p_entries[:2], *anniv[:2]):
+            if isinstance(item, Mapping):
+                lbl = _short_text(item.get("label") or item.get("title") or item.get("kind"), 28)
+                if lbl:
+                    date_notes.append(lbl)
+        if date_notes:
+            time_bits.append("｜纪念日：" + "、".join(date_notes))
+    if time_bits:
+        lines.append("[此刻时空] " + "".join(time_bits))
+
+    # Index companion_background sections cleanly.
+    sections_by_title: dict[str, list[Any]] = {}
+    other_bg_bits: list[str] = []
+    bg = details.get("companion_background")
+    if isinstance(bg, Mapping):
+        raw_sections = bg.get("sections")
+        if isinstance(raw_sections, (list, tuple)):
+            for sec in raw_sections:
+                if not isinstance(sec, Mapping):
+                    continue
+                title = str(sec.get("title") or "").strip()
+                contents = _extract_material_contents(sec)
+                if title:
+                    sections_by_title.setdefault(title, []).extend(contents)
+                else:
+                    for item in contents:
+                        snippet = _short_text(item, 80)
+                        if snippet:
+                            other_bg_bits.append(snippet)
+        additional = _short_text(bg.get("additional_guidance"), 90)
+        if additional:
+            other_bg_bits.append(additional)
+    elif isinstance(bg, str) and bg.strip():
+        other_bg_bits.append(_short_text(bg, 120))
+
+    # 2. [身心体感]
+    somatic_bits: list[str] = []
+    sched_bits: list[str] = []
+    for content in sections_by_title.pop("角色当前状态", ()):
+        if isinstance(content, Mapping):
+            sim = content.get("simulation") if isinstance(content.get("simulation"), Mapping) else content
+            prose = _short_text(sim.get("embodied_prose") or content.get("embodied_prose"), 120)
+            if prose:
+                somatic_bits.append(prose)
+            else:
+                vals = sim.get("values") if isinstance(sim.get("values"), Mapping) else sim
+                if isinstance(vals, Mapping):
+                    mood_v = vals.get("mood")
+                    mood_txt = (
+                        _short_text(mood_v.get("description"), 48)
+                        if isinstance(mood_v, Mapping)
+                        else _short_text(mood_v, 48)
+                    )
+                    if mood_txt:
+                        somatic_bits.append(mood_txt)
+                    for v_key in ("sleep", "busy", "hunger", "health", "cycle"):
+                        v_txt = _short_text(vals.get(v_key), 40)
+                        if v_txt and v_txt not in somatic_bits:
+                            somatic_bits.append(v_txt)
+                    energy = vals.get("energy")
+                    if isinstance(energy, (int, float)) and not isinstance(energy, bool) and not somatic_bits:
+                        somatic_bits.append(f"精力 {int(energy)}")
+                narrative = _short_text(content.get("narrative") or sim.get("narrative"), 64)
+                if narrative and narrative not in somatic_bits:
+                    somatic_bits.append(narrative)
+            cal = content.get("calendar")
+            cal_items = (
+                cal.get("items")
+                if isinstance(cal, Mapping) and isinstance(cal.get("items"), list)
+                else (content.get("schedule") if isinstance(content.get("schedule"), list) else ())
+            )
+            for item in cal_items[:2]:
+                if isinstance(item, Mapping):
+                    st = _short_text(item.get("start") or item.get("start_at") or item.get("slot"), 16)
+                    if "T" in st and len(st) >= 16:
+                        st = st.split("T", 1)[1][:5]
+                    ti = _short_text(item.get("title") or item.get("activity"), 28)
+                    lbl = f"{st} {ti}".strip()
+                    if lbl and lbl not in sched_bits:
+                        sched_bits.append(lbl)
+        elif isinstance(content, str):
+            txt = _short_text(content, 80)
+            if txt:
+                somatic_bits.append(txt)
+
+    loc_cues: list[str] = []
+    for loc_key in ("world_location", "extension_context"):
+        loc_obj = details.get(loc_key)
+        if isinstance(loc_obj, Mapping):
+            room = _short_text(loc_obj.get("room") or loc_obj.get("location") or loc_obj.get("summary"), 36)
+            if room and room not in loc_cues:
+                loc_cues.append(room)
+    for cw in sections_by_title.pop("跨窗口在场", ()):
+        if isinstance(cw, Mapping):
+            cw_txt = _short_text(cw.get("summary") or cw.get("activity") or cw.get("room"), 36)
+            if cw_txt and cw_txt not in loc_cues:
+                loc_cues.append(cw_txt)
+    if sched_bits:
+        loc_cues.append("日程：" + "；".join(sched_bits[:2]))
+    if somatic_bits or loc_cues:
+        base_somatic = "，".join(somatic_bits[:3])
+        if loc_cues:
+            suffix = "（" + "｜".join(loc_cues[:2]) + "）"
+            base_somatic = f"{base_somatic}{suffix}" if base_somatic else "｜".join(loc_cues[:2])
+        lines.append("[身心体感] " + base_somatic)
+
+    # 3. [情绪底色]
+    temp_clean = str(reply_temperature_hint or "").strip()
+    if temp_clean:
+        for prefix in ("【本轮情绪底色】", "[情绪底色]"):
+            if temp_clean.startswith(prefix):
+                temp_clean = temp_clean[len(prefix):].strip()
+        if temp_clean:
+            lines.append("[情绪底色] " + temp_clean)
+
+    # 4. Fallback slow background only if NOT already pinned in Zone B.
+    slow_fallback: list[str] = []
+    if isinstance(conv.get("today_outfit"), (Mapping, str)):
+        o_val = conv["today_outfit"]
+        o_txt = _short_text(o_val.get("name") or o_val.get("summary") if isinstance(o_val, Mapping) else o_val, 36)
+        if o_txt:
+            slow_fallback.append(f"穿搭：{o_txt}")
+    for slow_title in ("角色生活", "角色近期阅读书目", "相处背景"):
+        for content in sections_by_title.pop(slow_title, ()):
+            if isinstance(content, Mapping):
+                piece = _short_text(
+                    content.get("summary") or content.get("title") or content.get("description") or content.get("text"),
+                    48,
+                )
+                if not piece and isinstance(content.get("activities"), list):
+                    for act in content["activities"][:2]:
+                        if isinstance(act, Mapping):
+                            sub = _short_text(act.get("title") or act.get("description") or act.get("reflection"), 36)
+                            if sub:
+                                slow_fallback.append(sub)
+                elif piece:
+                    slow_fallback.append(piece)
+            elif isinstance(content, str):
+                piece = _short_text(content, 48)
+                if piece:
+                    slow_fallback.append(piece)
+    if slow_fallback:
+        lines.append("[生活背景] " + "；".join(slow_fallback[:3]))
+
+    # 5. [相关记忆] / [群聊现场]
+    mem_bits: list[str] = []
+    for mem_title in _SCENE_MEMORY_SECTION_TITLES:
+        for content in sections_by_title.pop(mem_title, ()):
+            if isinstance(content, Mapping):
+                for m_key in ("summary", "text", "content", "fact", "display_name", "address_name"):
+                    m_txt = _short_text(content.get(m_key), 56)
+                    if m_txt and m_txt not in mem_bits:
+                        mem_bits.append(m_txt)
+                        break
+                items = content.get("items") or content.get("memories")
+                if isinstance(items, list):
+                    for it in items[:2]:
+                        if isinstance(it, Mapping):
+                            sub = _short_text(it.get("summary") or it.get("text") or it.get("content"), 52)
+                            if sub and sub not in mem_bits:
+                                mem_bits.append(sub)
+            elif isinstance(content, str):
+                sub = _short_text(content, 56)
+                if sub and sub not in mem_bits:
+                    mem_bits.append(sub)
+
+    prc = details.get("private_reply_context")
+    if isinstance(prc, Mapping):
+        for bucket in ("before_input", "after_input"):
+            entries = prc.get(bucket)
+            if isinstance(entries, list):
+                for entry in entries[-2:]:
+                    if isinstance(entry, Mapping) and not entry.get("text_in_host_history"):
+                        t_txt = _short_text(entry.get("text"), 48)
+                        if t_txt:
+                            mem_bits.append(t_txt)
+
+    for cont_title in ("本窗口已发送的主动消息与提醒", "当前未完成事项", "本窗口主动灵感清单"):
+        for content in sections_by_title.pop(cont_title, ()):
+            if isinstance(content, Mapping) and not content.get("text_in_private_reply_context"):
+                c_txt = _short_text(content.get("text") or content.get("summary") or content.get("title"), 48)
+                if c_txt and c_txt not in mem_bits:
+                    mem_bits.append(c_txt)
+
+    for live_key in ("location_context", "phone_context", "health_context", "desktop_presence", "screen_context"):
+        live_val = conv.get(live_key)
+        if isinstance(live_val, Mapping):
+            l_txt = _short_text(
+                live_val.get("summary") or live_val.get("scene") or live_val.get("label") or live_val.get("app_name"),
+                48,
+            )
+            if l_txt:
+                mem_bits.append(l_txt)
+
+    group_bits: list[str] = []
+    gp_hint = details.get("group_participation_hint")
+    if isinstance(gp_hint, Mapping):
+        r_lbl = _short_text(gp_hint.get("reason_label") or gp_hint.get("reason"), 32)
+        if r_lbl:
+            group_bits.append(r_lbl)
+    elif isinstance(gp_hint, str) and gp_hint.strip():
+        group_bits.append(_short_text(gp_hint, 64))
+    for g_title in _SCENE_GROUP_SECTION_TITLES:
+        for content in sections_by_title.pop(g_title, ()):
+            if isinstance(content, Mapping):
+                spk = content.get("speaker_id")
+                if spk:
+                    group_bits.append(f"发言者 id={spk}")
+                else:
+                    g_txt = _short_text(
+                        content.get("summary") or content.get("text") or content.get("reason"),
+                        48,
+                    )
+                    if g_txt and g_txt not in group_bits:
+                        group_bits.append(g_txt)
+            elif isinstance(content, str):
+                g_txt = _short_text(content, 56)
+                if g_txt and g_txt not in group_bits:
+                    group_bits.append(g_txt)
+
+    if group_bits:
+        lines.append("[群聊现场] " + "｜".join(group_bits[:4]))
+    if mem_bits:
+        lines.append("[相关记忆] " + "；".join(mem_bits[:4]))
+
+    # Remaining custom sections (if any).
+    for rem_title, rem_contents in sections_by_title.items():
+        if rem_title == "表达习惯参考":
+            continue
+        for item in rem_contents[:1]:
+            snippet = _short_text(
+                item.get("summary") or item.get("text") if isinstance(item, Mapping) else item,
+                56,
+            )
+            if snippet:
+                other_bg_bits.append(f"{rem_title}：{snippet}")
+
+    # 6. [表现提示]
+    cue_bits: list[str] = []
+    orig_msg = details.get("original_current_message")
+    if isinstance(orig_msg, Mapping) and orig_msg.get("text"):
+        cue_bits.append("完整原句：" + _short_text(orig_msg["text"], 64))
+    if details.get("emoji_expression"):
+        cue_bits.append("对方发来表情包传递情绪")
+    recall_q = details.get("recall_query")
+    if isinstance(recall_q, Mapping):
+        r_inst = _short_text(recall_q.get("instruction"), 64)
+        if r_inst:
+            cue_bits.append(r_inst)
+        for ent in (recall_q.get("entries") or ())[:3]:
+            if isinstance(ent, Mapping):
+                cue_bits.append(f"{ent.get('author', '')}撤回：{_short_text(ent.get('text'), 40)}")
+    for expr_c in sections_by_title.get("表达习惯参考", ())[:2]:
+        if isinstance(expr_c, Mapping):
+            rule_txt = _short_text(expr_c.get("rule") or expr_c.get("expression") or expr_c.get("text"), 44)
+            if rule_txt:
+                cue_bits.append(f"口吻默契：{rule_txt}")
+    for g_key in ("expression_guidance", "reply_format_guidance"):
+        g_val = details.get(g_key)
+        if isinstance(g_val, str) and g_val.strip():
+            cue_bits.append(_short_text(g_val, 80))
+    img_mat = details.get("image_reference_material")
+    if isinstance(img_mat, Mapping):
+        ref_ids = [
+            str(r.get("id"))
+            for r in (img_mat.get("references") or ())
+            if isinstance(r, Mapping) and r.get("id")
+        ]
+        outfit = img_mat.get("daily_outfit")
+        o_name = _short_text(outfit.get("name") if isinstance(outfit, Mapping) else outfit, 28)
+        img_parts: list[str] = []
+        if ref_ids:
+            img_parts.append("参考ID=" + ",".join(ref_ids[:4]))
+        if o_name:
+            img_parts.append("穿搭=" + o_name)
+        if img_parts:
+            cue_bits.append("生图参考(" + "｜".join(img_parts) + ")")
+    anim = details.get("astrbot_animated_image_understanding")
+    if isinstance(anim, Mapping) and anim.get("state"):
+        cue_bits.append("含动图多帧画面")
+    if isinstance(turn_notes, Mapping):
+        for note_val in turn_notes.values():
+            if isinstance(note_val, str) and note_val.strip():
+                cue_bits.append(_short_text(note_val, 90))
+    cue_bits.extend(other_bg_bits[:2])
+    if cue_bits:
+        lines.append("[表现提示] " + "；".join(cue_bits[:4]))
+
+    env = details.get("environment")
+    if isinstance(env, Mapping):
+        req_c = env.get("request_contents")
+        video_st = req_c.get("video") if isinstance(req_c, Mapping) else None
+        if isinstance(video_st, str) and video_st and video_st != "absent":
+            lines.append(f"[媒体输入] 视频状态：{video_st}")
+
+    if not lines:
+        return ""
+    return COMPANION_SCENE_PREFIX + "\n".join(lines) + COMPANION_SCENE_SUFFIX
+
+
 def apply_zone_c_state_delta(
     details: dict[str, Any],
     *,
@@ -509,8 +1021,10 @@ def apply_zone_c_state_delta(
     prepared: Mapping[str, Any] | None,
     application: Any,
     now: datetime | None = None,
+    persisted_in_history: bool | None = None,
+    pinned_zone_b_titles: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Hook-friendly wrapper that slims *details* via the application's delta tracker."""
+    """Hook-friendly wrapper that slims *details* without ghost hashes on ephemeral turns."""
     if application is None or not isinstance(prepared, Mapping) or not isinstance(details, dict):
         return details, {"mode": "bypass", "saved_chars": 0}
     context = prepared.get("context")
@@ -530,6 +1044,11 @@ def apply_zone_c_state_delta(
     turn_ref = str(prepared.get("turn_id") or prepared.get("event_ref") or f"req:{id(request)}")
     contexts = getattr(request, "contexts", None)
     host_len = len(contexts) if isinstance(contexts, (list, tuple)) else 0
+    effective_persisted = (
+        bool(persisted_in_history)
+        if persisted_in_history is not None
+        else history_contains_zone_c_frame(contexts)
+    )
     return tracker.slim_details(
         details,
         window_key=window_key,
@@ -537,4 +1056,6 @@ def apply_zone_c_state_delta(
         turn_ref=turn_ref,
         host_history_len=host_len,
         now=now,
+        persisted_in_history=effective_persisted,
+        pinned_zone_b_titles=pinned_zone_b_titles,
     )

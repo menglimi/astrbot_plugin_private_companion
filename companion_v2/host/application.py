@@ -128,9 +128,12 @@ from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.references.service import ReferenceAssetService
 from companion_v2.references.wardrobe import (WardrobeConfigurationOwner, WardrobeSettings,
     configuration_fields as wardrobe_configuration_fields)
-from companion_v2.qzone.configuration import (QzoneConfigurationOwner, QzoneSettings,
+from companion_v2.qzone.capability import EXTENSION as QZONE_EXTENSION
+from companion_v2.qzone.configuration import (GROUP as QZONE_GROUP, QzoneConfigurationOwner, QzoneSettings,
     configuration_fields as qzone_configuration_fields)
+from companion_v2.qzone.diagnostics import qzone_capability_probe
 from companion_v2.qzone.life_images import QzoneLifeImageGenerator
+from companion_v2.conversation.content.cover_generator import WorkCoverGenerator
 from companion_v2.device.configuration import (PhoneConfigurationOwner, PhoneSettingsReader,
     configuration_fields as phone_configuration_fields)
 from companion_v2.qzone.service import QzoneService
@@ -408,6 +411,7 @@ class CompanionApplication:
         self.calendar_planning = CalendarPlanning(runtime, weather_port=weather_port)
         self.daily_outfit = DailyOutfitPhotos(runtime, weather_port)
         self.qzone_life_images = QzoneLifeImageGenerator(runtime)
+        self.work_covers = WorkCoverGenerator(runtime)
         self.growth_progress = GrowthProgressService(runtime)
         self.self_review = SelfReviewService(runtime)
         self.expression_style = ExpressionStyleService(runtime)
@@ -425,6 +429,7 @@ class CompanionApplication:
         ), concurrency=limits.background_slots)
         self.outbound.on_delivered = self._mark_contact_sent
         self.outbound.on_receipt = self._record_contact_delivery_receipt
+        self.outbound.on_terminal_failure = self._record_delivery_terminal_failure
         # The review executor only needs the runtime until its app is attached; the
         # conversation owner binds the real review instance once messages exist.
         self.image_review_service = GroupImageReviewService(runtime, notify=self.notify)
@@ -445,7 +450,12 @@ class CompanionApplication:
                 side_effect=SideEffect.MESSAGE_DELIVERY, binding=sender.binding, timeout_seconds=30,
                 max_attempts=1, concurrency=self.worker_limit), lambda spec, at: self.delivery.validate(spec, at)),
         ) + self.poke_reply_model.registrations + self.journal_writer.registrations + self.memory_reflection.registrations + self.role_reader.registrations + self.state_maintenance.registrations + self.calendar_planning.registrations + self.growth_progress.registrations + self.self_review.registrations + self.expression_style.registrations + self.proactive.registrations + self.outbound.registrations + self.image_review_service.registrations + self.context_image_caption.registrations + self.image_narration.registrations + self.video_narration.registrations + self.screen_interpretation.registrations + self.screen_peek.registrations + self.phone_actions.registrations + self.authoring.registrations + (external.registrations + external.core_tool_registrations if external is not None else ())
-        registrations += self.expression_draft_review.registrations + self.daily_outfit.registrations + self.qzone_life_images.registrations
+        registrations += (
+            self.expression_draft_review.registrations
+            + self.daily_outfit.registrations
+            + self.qzone_life_images.registrations
+            + self.work_covers.registrations
+        )
         self.tasks = TaskSupervisor(runtime, registrations, limits=limits, now=self.now)
         # Reference material shares this runtime and the supervisor that owns it, so
         # it is constructed here rather than with the other settings readers above.
@@ -576,6 +586,7 @@ class CompanionApplication:
         self.calendar_planning.attach(self)
         self.daily_outfit.attach(self)
         self.qzone_life_images.attach(self)
+        self.work_covers.attach(self)
         self.growth_progress.attach(self)
         self.self_review.attach(self)
         self.expression_style.attach(self)
@@ -620,6 +631,7 @@ class CompanionApplication:
             on_pending=_on_reminder_voice_pending,
         )
         self.agenda_background.reminder_voice = self.reminder_events
+        self.agenda_background.proactive_preferences = self.proactive.preferences
         self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
@@ -631,6 +643,7 @@ class CompanionApplication:
         self.journal_schedule.invoke = self.life_runtime.scheduled_diary
         self.diagnostics = DiagnosticService(self.configuration, now=self.now, tasks=self.tasks,
                                              models=self.gateway, messages=self.messages)
+        self.diagnostics.register_capability_probe(QZONE_EXTENSION, qzone_capability_probe(self))
         if external is not None:
             external.attach(self.messages)
             if {"game.tictactoe.move", "game.gomoku.move", "game.pig_dice.roll",
@@ -785,16 +798,22 @@ class CompanionApplication:
                 generation = require(self.tasks.start(expected_generation=expected_task_generation))
                 model_generation = self.router.start(expected_generation=expected_model_generation)
                 self.proactive.start()
+                if self.qzone is not None:
+                    self.qzone_settings.start()
         except (TaskError, ConfigurationError) as error:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed(error.code, str(error))
         except Exception:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed("host_startup_failed", "startup transaction failed; intake remains closed")
         try:
@@ -1265,18 +1284,30 @@ class CompanionApplication:
         self.proactive.delivery_confirmed(delivery_id)
         reaction_ok = self._record_reaction_sent(delivery_id)
         if not live_delivery:
+            self.agenda_background.release_queue_pressure(at=self.now())
             return reaction_ok
         if self._spawn_post_delivery_task(
             self._run_live_delivery_post_hooks(delivery_id),
             label="live_delivery_post_hooks",
         ) is None:
             self._run_live_delivery_post_hooks_sync(delivery_id)
+        self.agenda_background.release_queue_pressure(at=self.now())
         self.notify()
         return reaction_ok
 
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
+        elif request.owner == AGENDA_OWNER and receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
+            self.agenda_background.on_delivery_terminal_failure(
+                request, reason=receipt.failure_code or receipt.status, at=self.now(),
+            )
+
+    def _record_delivery_terminal_failure(self, request, reason):
+        if request.owner == AGENDA_OWNER:
+            self.agenda_background.on_delivery_terminal_failure(request, reason=reason, at=self.now())
+        elif request.owner == CONTACT_GROUP:
+            self.proactive.record_delivery_terminal_failure(request, reason=reason)
 
     def _checkpoint_wal_stores(self):
         """Checkpoint main runtime WAL and any attached split configuration store."""
@@ -2012,6 +2043,7 @@ class CompanionApplication:
         self.calendar_planning.cancel_running()
         self.daily_outfit.cancel_running()
         self.qzone_life_images.cancel_running()
+        self.work_covers.cancel_running()
         self.growth_progress.cancel_running()
         self.self_review.cancel_running()
         self.expression_style.cancel_running()
@@ -2035,6 +2067,7 @@ class CompanionApplication:
                 + self.role_reader.active_handles + self.life_runtime.active_handles
                 + self.state_maintenance.active_handles + self.calendar_planning.active_handles + self.daily_outfit.active_handles
                 + self.qzone_life_images.active_handles
+                + self.work_covers.active_handles
                 + self.growth_progress.active_handles
                 + self.self_review.active_handles
                 + self.expression_style.active_handles
@@ -2099,6 +2132,7 @@ class CompanionApplication:
             await self.calendar_planning.close()
             await self.daily_outfit.close()
             await self.qzone_life_images.close()
+            await self.work_covers.close()
             await self.growth_progress.close()
             await self.self_review.close()
             await self.expression_style.close()

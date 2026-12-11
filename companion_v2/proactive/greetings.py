@@ -286,24 +286,25 @@ class GreetingContactEvents:
             purpose = INSOMNIA_PURPOSE
         else:
             why, topic = ANCHOR_MEANING[marker["anchor"]]
-            state_hint = self._state_hint(context, at)
             user_sleep = self._user_sleep_hint(context, at) if marker["anchor"] == "morning_greeting" else ""
             tz_policy = resolve_role_timezone_policy(
-                self.runtime, context, user_timezone=preferences.values["quiet_timezone"])
+                self.runtime, context, user_timezone=preferences.values["quiet_timezone"],
+            )
             cross_tz_hint = ""
             if tz_policy.is_cross_timezone:
                 role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
                 role_period = period_label(role_local.hour)
                 cross_tz_hint = (
-                    f"（当前为异地时区：这是对方时区 {tz_policy.user_timezone} 的「{topic}」问候窗口，"
-                    f"而角色自身当前当地时间为 {role_local.strftime('%H:%M')}（{role_period}，{tz_policy.effective_role_timezone}）；"
-                    "问候对方时须贴合角色自己此刻的真实作息，切勿因对方是早上就写成角色刚醒或刚起床。）"
+                    f"（对方时区 {tz_policy.user_timezone} 的问候窗口；角色自身当前当地时间为 "
+                    f"{role_local.strftime('%H:%M')}（{role_period}，{tz_policy.effective_role_timezone}），"
+                    "不要因为对方的时段而写成角色刚醒或刚起床。）"
                 )
-            summary = (f"按已配置时区，现在的本地日期是{marker['local_date']}，这是「{topic}」的问候窗口：{why}。"
-                       "窗口只提供一个可以自然碰面的时机，不代表对方刚醒、刚吃完饭或已经空闲；没有合适的具体话头就跳过。"
-                       + cross_tz_hint
-                       + ("（角色当前自身状态参考：" + state_hint + "）" if state_hint else "")
-                       + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else ""))
+            summary = (
+                f"现在是本地日期 {marker['local_date']} 的「{topic}」时段：{why}。"
+                "结合角色此刻真实的身心状态、手边日常或昨晚余温顺口搭一句即可，没有自然切口再留白。"
+                + cross_tz_hint
+                + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else "")
+            )
             purpose = ANCHOR_PURPOSE
         thought = Thought("greeting-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
                           summary, EvidenceSnapshot(context.scope, at), 1.0)

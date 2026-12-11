@@ -29,7 +29,7 @@ from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from companion_v2.adapters.astrbot.tools import CompositeAstrBotToolPort
 from companion_v2.configuration.registry import FieldRegistry
-from companion_v2.conversation.content.authoring_tasks import authoring_profiles
+from companion_v2.conversation.content.authoring_tasks import authoring_output_budget, authoring_profiles
 from companion_v2.conversation.delivery import DeliveryReceipt, LocalSender
 from companion_v2.conversation.messages import REPLY_KIND
 from companion_v2.conversation.multimodal_gate import MULTIMODAL_GATE_DEFAULTS, resolve_gate_engine
@@ -638,7 +638,7 @@ class MultiHostSession:
                     phone_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
                     reality_text_profile(common.provider_id),
                     image_prompt_authoring_profile(common.provider_id, max_output_tokens=min(4096, common.max_output_tokens)),
-                    *authoring_profiles(common.provider_id, draft_tokens=common.max_output_tokens),
+                    *authoring_profiles(common.provider_id, draft_tokens=authoring_output_budget(common.max_output_tokens, self.models)),
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
                     *((image_narration_profile(image_provider),) if image_provider is not None else ()),
                     *((video_narration_profile(video_provider),) if video_provider is not None else ()))
@@ -1657,8 +1657,24 @@ class MultiHostSession:
                     # Issue #836: mention/wakeup candidates are direct addresses;
                     # the high-intensity closeout cooldown must not swallow them.
                     addressed = facts["mentioned"] or facts["native_wakeup"] or reason == "direct_word"
-                    if reason and not addressed and not group_high_intensity.allows(reason, closeout):
-                        reason = ""
+                    if reason and not addressed:
+                        air_decision = participation.evaluate_air_guard(
+                            context,
+                            captured.instruction,
+                            at=captured.at,
+                            settings=settings,
+                            reason=reason,
+                            addressed=addressed,
+                            event_id=captured.event_id,
+                            closeout=closeout,
+                        )
+                        if not air_decision.allowed:
+                            logger.info(
+                                "[CompanionV2] 群聊空气护栏跳过自主插话 reason=%s guard=%s debt=%s turns_since=%s prob=%s",
+                                reason, air_decision.reason, air_decision.debt_turns,
+                                air_decision.turns_since_bot_reply, air_decision.inspect_probability,
+                            )
+                            reason = ""
                     if reason:
                         gate_air = participation.air_settings(settings)
                         # Issue #836: an explicit mention or host wakeup is the
@@ -1907,6 +1923,30 @@ class MultiHostSession:
                 if self._is_recall_silenced(context, captured.event_id, captured.principal.native_account_id):
                     raise TaskError("message_withdrawn", "the trigger message was withdrawn before admission")
                 if context.scope.kind is ScopeKind.PRIVATE:
+                    from companion_v2.role_work.life.rest_actions import (
+                        PRIVATE_SLEEP_HOLD_REASON,
+                        private_sleep_hold_decision,
+                    )
+                    from .turn_intent_router import get_event_turn_intent_bundle
+                    sleep_hold = await asyncio.to_thread(
+                        private_sleep_hold_decision,
+                        self.runtime,
+                        context,
+                        now=self.now(),
+                        text=captured.text,
+                        event_id=captured.event_id,
+                        turn_intent_bundle=get_event_turn_intent_bundle(event),
+                    )
+                    if sleep_hold["held"]:
+                        logger.info(
+                            "[CompanionV2] 角色真睡眠静默挂起私聊 target=%s event_id=%s sleep=%s wake_at=%s",
+                            target.target_id, captured.event_id,
+                            sleep_hold.get("sleep"), sleep_hold.get("wake_at"),
+                        )
+                        return Outcome.failed(
+                            PRIVATE_SLEEP_HOLD_REASON,
+                            "role is actively sleeping and holding private messages until wake",
+                        )
                     await self._prepare_telegram_media(event, context)
                     self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])

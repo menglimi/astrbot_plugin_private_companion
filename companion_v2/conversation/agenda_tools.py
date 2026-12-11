@@ -172,7 +172,14 @@ class AgendaRoleSession:
                 "reminder.read": self.service.read_reminder, "reminder.list": self.service.list_reminders,
                 "operation.lookup": self.service.receipt,
             }
-            reader = lambda: require(readers[action](self.actor, target=self.target, observed_at=self.now(), **parameters))
+            def _read_value(act=action, params=parameters):
+                raw = require(readers[act](self.actor, target=self.target, observed_at=self.now(), **params))
+                if act == "reminder.read":
+                    return self.service.present_reminder(raw)
+                if act == "reminder.list":
+                    return tuple(self.service.present_reminder(item) for item in raw)
+                return raw
+            reader = _read_value
             value = reader()
         elif action == "memo.create":
             if "schedule" in parameters:
@@ -277,7 +284,8 @@ class AgendaRoleSession:
         identifier = document[domain + "_id"]
         reader = self.service.read_memo if domain == "memo" else self.service.read_reminder
         current = require(reader(self.actor, target=self.target, observed_at=self.now(), **{domain + "_id": identifier}))
-        if encode(current) == encode(document):
+        presented = self.service.present_reminder(current) if domain == "reminder" else current
+        if encode(presented) == encode(document):
             return
         revision = document["revision"]
         for result, arguments in later_results:

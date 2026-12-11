@@ -1,174 +1,412 @@
-"""Paired phones create games through the current V2 private capability."""
+"""Paired phones create and rematch games via an active CEP mobile game provider."""
 
 from __future__ import annotations
 
-import contextvars
-import json
-from urllib.parse import quote
+from collections import OrderedDict
+import inspect
+import re
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
-_MOBILE_GATEWAY_GAME_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "companion_mobile_gateway_game_ctx", default=False
-)
-
-
-def is_mobile_gateway_game_context() -> bool:
-    return bool(_MOBILE_GATEWAY_GAME_CTX.get())
-
-from companion_v2.execution.models import TaskError, encode
+from companion_v2.execution.models import TaskError
 from .mobile_together import MobileTogetherBridge, REQUEST_ID
 
-GAME_KINDS = ("tictactoe", "gomoku", "pig_dice", "blackjack", "xiangqi", "turtle_soup", "draw_guess")
+_GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_GAMES = 128
+_MAX_BLOCKERS = 4
+_MAX_IDEMPOTENCY_ENTRIES = 64
+
+
+def _clean_text(value: Any, limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split()).strip()[:limit]
+
+
+def discover_mobile_game_provider(context: Any) -> tuple[str, Any] | None:
+    """Return the highest-priority active mobile game provider registered through CEP."""
+    try:
+        from .extension_bus import extension_bus_for
+
+        bus = extension_bus_for(context)
+        providers = bus.mobile_game_providers.active_providers() if bus is not None else ()
+    except Exception:
+        return None
+    return providers[0] if providers else None
+
+
+def _supported_kwargs(callback: Any, values: dict[str, Any]) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return values
+    accepts_kwargs = any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+                         for parameter in parameters.values())
+    return {key: value for key, value in values.items()
+            if accepts_kwargs or key in parameters}
+
+
+def _call_mobile_status(callback: Any, user_id: str) -> Any:
+    try:
+        parameters = inspect.signature(callback).parameters
+    except (TypeError, ValueError):
+        return callback(user_id, via_mobile_gateway=True)
+
+    user_parameter = parameters.get("user_id")
+    if user_parameter is not None and user_parameter.kind is inspect.Parameter.POSITIONAL_ONLY:
+        args, kwargs = [user_id], {}
+    elif user_parameter is not None:
+        args, kwargs = [], {"user_id": user_id}
+    else:
+        positional = [parameter for parameter in parameters.values()
+                      if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                             inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                      and parameter.name != "via_mobile_gateway"]
+        args, kwargs = ([user_id], {}) if positional else ([], {})
+    kwargs.update(_supported_kwargs(callback, {"via_mobile_gateway": True}))
+    return callback(*args, **kwargs)
+
+
+def _validated_loopback_base(raw_url: Any) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > 256:
+        return ""
+    try:
+        parsed = urlsplit(raw_url.strip())
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if (
+        parsed.scheme not in {"http", "https"}
+        or host not in _LOOPBACK_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or port is None
+        or port < 1024
+    ):
+        return ""
+    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    return urlunsplit((parsed.scheme, netloc, "", "", ""))
+
+
+def external_game_local_base_url(context: Any) -> str:
+    """Return the loopback origin exposed by the active CEP mobile game provider."""
+    discovered = discover_mobile_game_provider(context)
+    provider = discovered[1] if discovered is not None else None
+    getter = getattr(provider, "local_base_url", None) if provider is not None else None
+    if not callable(getter):
+        return ""
+    try:
+        raw = getter()
+    except Exception:
+        return ""
+    return _validated_loopback_base(raw)
+
+
+def _validated_room_url(raw_url: Any, *, require_loopback: bool) -> str:
+    if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > 1024:
+        return ""
+    cleaned = raw_url.strip()
+    try:
+        parsed = urlsplit(cleaned)
+        _ = parsed.port
+    except ValueError:
+        return ""
+    host = (parsed.hostname or "").strip().lower()
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or not parsed.path.startswith("/room/")
+        or len(parsed.path) <= len("/room/")
+        or ".." in parsed.path
+    ):
+        return ""
+    if require_loopback and host not in _LOOPBACK_HOSTS:
+        return ""
+    return cleaned
+
+
+def _sanitize_game_items(raw_games: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_games, list):
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in raw_games:
+        if not isinstance(entry, dict) or entry.get("enabled") is not True:
+            continue
+        game_type = str(entry.get("game_type") or "").strip()
+        if not _GAME_TYPE_RE.fullmatch(game_type) or game_type in seen:
+            continue
+        seen.add(game_type)
+        label = _clean_text(entry.get("label"), 40) or game_type
+        description = _clean_text(entry.get("description"), 120) or "星光游戏伴侣房间"
+        raw_min_players = entry.get("min_players", 2)
+        raw_max_players = entry.get("max_players", 2)
+        min_players = max(1, min(32, raw_min_players)) if type(raw_min_players) is int else 2
+        max_players = max(1, min(32, raw_max_players)) if type(raw_max_players) is int else 2
+        tags = entry.get("tags")
+        clean_tags = [
+            cleaned
+            for value in tags[:12]
+            if (cleaned := _clean_text(value, 32))
+        ] if isinstance(tags, list) else []
+        item = {
+            "game_type": game_type,
+            "label": label,
+            "title": _clean_text(entry.get("title"), 40) or label,
+            "description": description,
+            "enabled": True,
+            "mode": _clean_text(entry.get("mode"), 48) or "external_plugin",
+            "engine": _clean_text(entry.get("engine"), 48) or "external_plugin",
+            "source": _clean_text(entry.get("source"), 48) or "plugin",
+            "category": _clean_text(entry.get("category"), 48) or "other",
+            "icon": _clean_text(entry.get("icon"), 48) or "gamepad-2",
+            "tags": clean_tags,
+            "min_players": min_players,
+            "max_players": max(min_players, max_players),
+            "supports_lite_ui": entry.get("supports_lite_ui") is True,
+        }
+        items.append(item)
+        if len(items) >= _MAX_GAMES:
+            break
+    return items
 
 
 class MobileGameBridge(MobileTogetherBridge):
-    @staticmethod
-    def _native_error(registry, operation_id):
-        if not operation_id:
-            return ""
-        try:
-            getter = getattr(registry, "active_service", None)
-            service = getter("game") if callable(getter) else None
-            store = getattr(getattr(service, "_native_provider", None), "store", None)
-            operations = getattr(store, "data", {}).get("operations", {})
-            found = next(
-                (item for item in operations.values()
-                 if isinstance(item, dict) and item.get("id") == operation_id),
-                None,
-            )
-        except Exception:
-            return ""
-        error = found.get("error") if isinstance(found, dict) else None
-        return error[:100] if isinstance(error, str) and error else ""
-    def status(self, session_token):
-        user_id = self._mobile_user(session_token)
-        resolved = self._target_context(user_id)
-        if resolved is None:
-            return {"matched": False, "ready": False, "games": []}
-        _, application, context = resolved
-        registry = self.controller.native_extensions
-        service = registry.active_service("game")
-        if registry.application is not application or service is None:
-            return {"matched": True, "available": False, "ready": False, "games": [],
-                    "reason": "mobile_game_unavailable"}
-        enabled = bool(service.server_enabled)
-        games = [kind for kind in GAME_KINDS if getattr(service, "native_v2_" + kind + "_enabled", False)
-                 and enabled and self._admitted(registry, application, context, "game." + kind + ".create") is not None]
-        return {"matched": True, "available": True, "enabled": enabled,
-                "running": bool(service.room_server.running), "ready": bool(games), "games": games,
-                "reason": None if games else "mobile_game_not_authorized" if enabled else "mobile_game_disabled"}
+    """Delegate authenticated paired-phone game calls to the active CEP provider."""
 
-    async def create(self, session_token, request_id, kind, *, via_mobile_gateway=False):
+    def __init__(self, controller: Any) -> None:
+        super().__init__(controller)
+        self._create_receipts: OrderedDict[tuple[str, str, str], tuple[str, Any, dict[str, Any]]] = OrderedDict()
+
+    def _external_provider(self) -> tuple[str, Any] | None:
+        if getattr(self.controller, "_terminated", False):
+            return None
+        return discover_mobile_game_provider(getattr(self.controller, "context", None))
+
+    def available(self) -> bool:
+        return self._external_provider() is not None
+
+    def _recheck_external_target(self, session_token: str, user_id: str, session: Any,
+                                 application: Any, context: Any,
+                                 provider_ref: tuple[str, Any]) -> None:
+        if self._mobile_user(session_token) != user_id:
+            raise TaskError("mobile_v2_context_changed", "手机会话绑定已变更")
+        current = self._target_context(user_id)
+        if current is None or current[0] is not session or current[1] is not application or current[2] != context:
+            raise TaskError("mobile_v2_context_changed", "当前私聊目标或角色已变更")
+        current_provider_ref = self._external_provider()
+        if (current_provider_ref is None or current_provider_ref[0] != provider_ref[0]
+                or current_provider_ref[1] is not provider_ref[1]):
+            raise TaskError("mobile_v2_provider_changed", "外部游戏插件已重载或停用")
+
+    def status(self, session_token: str) -> dict[str, Any]:
+        user_id = self._mobile_user(session_token)
+        if self._target_context(user_id) is None:
+            return {"matched": False, "ready": False, "games": [], "engine": "external_game_companion"}
+        provider_ref = self._external_provider()
+        provider = provider_ref[1] if provider_ref is not None else None
+        status_fn = getattr(provider, "mobile_status", None) if provider is not None else None
+        if not callable(status_fn):
+            return {
+                "matched": True,
+                "available": False,
+                "enabled": False,
+                "running": False,
+                "ready": False,
+                "games": [],
+                "game_items": [],
+                "blockers": ["请先安装并启用外部游戏插件 星光游戏伴侣"],
+                "engine": "external_game_companion",
+                "reason": "external_game_plugin_missing",
+            }
+        try:
+            raw = _call_mobile_status(status_fn, user_id)
+        except Exception:
+            return {
+                "matched": True,
+                "available": False,
+                "enabled": False,
+                "running": False,
+                "ready": False,
+                "games": [],
+                "game_items": [],
+                "blockers": ["外部游戏插件状态暂时不可读取"],
+                "engine": "external_game_companion",
+                "reason": "mobile_game_unavailable",
+            }
+        if type(raw) is not dict:
+            return {
+                "matched": True,
+                "available": False,
+                "enabled": False,
+                "running": False,
+                "ready": False,
+                "games": [],
+                "game_items": [],
+                "blockers": ["外部游戏插件返回了无效状态"],
+                "engine": "external_game_companion",
+                "reason": "mobile_game_unavailable",
+            }
+        game_items = _sanitize_game_items(raw.get("games"))
+        enabled = raw.get("enabled") is True
+        ready = raw.get("ready") is True and bool(game_items)
+        raw_blockers = raw.get("blockers") if isinstance(raw.get("blockers"), list) else []
+        blockers = [text for entry in raw_blockers[:_MAX_BLOCKERS] if (text := _clean_text(entry, 120))]
+        if not ready and not blockers:
+            blockers = ["外部游戏房间服务未启用" if not enabled else "外部游戏插件暂无可用游戏"]
+        return {
+            "matched": True,
+            "available": raw.get("available", True) is True,
+            "enabled": enabled,
+            "running": raw.get("running") is True,
+            "ready": ready,
+            "games": [item["game_type"] for item in game_items],
+            "game_items": game_items,
+            "blockers": blockers,
+            "engine": "external_game_companion",
+            "provider_id": provider_ref[0],
+            "reason": None if ready else ("mobile_game_disabled" if not enabled else "mobile_game_unavailable"),
+        }
+
+    async def create(self, session_token: str, request_id: str, kind: str,
+                     *, via_mobile_gateway: bool = False) -> dict[str, Any]:
         if type(request_id) is not str or not REQUEST_ID.fullmatch(request_id):
             raise TaskError("mobile_request_id_required", "创建游戏需要保持不变的 request_id")
-        kind = str(kind or "").removeprefix("native_v2:")
-        if kind not in GAME_KINDS:
+        normalized_kind = str(kind or "").strip().removeprefix("native_v2:")
+        if not _GAME_TYPE_RE.fullmatch(normalized_kind):
             raise TaskError("mobile_game_invalid", "游戏类型不可用")
         user_id = self._mobile_user(session_token)
         resolved = self._target_context(user_id)
         if resolved is None:
             raise TaskError("mobile_v2_context_unavailable", "请先将手机用户绑定到 V2 私聊目标")
         session, application, context = resolved
-        registry = self.controller.native_extensions
-        service = registry.active_service("game")
-        if registry.application is not application or service is None or not service.server_enabled:
-            raise TaskError("mobile_game_unavailable", "V2 游戏房间服务未启用")
-        declaration = self._admitted(registry, application, context, "game." + kind + ".create")
-        if declaration is None:
-            raise TaskError("mobile_game_not_authorized", "当前 V2 私聊目标尚未授权此游戏")
-        arguments = {} if kind == "turtle_soup" else {"difficulty": "normal"}
-        if kind == "xiangqi":
-            arguments["human_side"] = "red"
-        ctx_token = _MOBILE_GATEWAY_GAME_CTX.set(bool(via_mobile_gateway))
+        provider_ref = self._external_provider()
+        provider = provider_ref[1] if provider_ref is not None else None
+        creator = getattr(provider, "mobile_create_room", None) if provider is not None else None
+        if not callable(creator):
+            raise TaskError(
+                "external_game_plugin_missing",
+                "请先安装并启用外部游戏插件 星光游戏伴侣",
+            )
+        receipt_key = (str(getattr(context, "key", "") or ""), user_id, request_id)
+        cached = self._create_receipts.get(receipt_key)
+        if cached is not None:
+            cached_kind, cached_provider_ref, cached_response = cached
+            same_provider = (
+                cached_provider_ref[0] == provider_ref[0]
+                and cached_provider_ref[1] is provider_ref[1]
+            )
+            if same_provider and cached_kind == normalized_kind:
+                self._create_receipts.move_to_end(receipt_key)
+                return {**cached_response, "result": dict(cached_response["result"])}
+            if same_provider and cached_kind != normalized_kind:
+                raise TaskError("mobile_request_id_conflict", "相同的 request_id 不能用于不同游戏类型")
         try:
-            response = await self._invoke_native(session_token, user_id, session, application, context,
-                registry, declaration, request_id, arguments)
-        finally:
-            _MOBILE_GATEWAY_GAME_CTX.reset(ctx_token)
-        if response.get("state") != "succeeded":
-            return response
-        game = response.get("result", {}).get("game")
-        if type(game) is not dict or not game.get("game_id"):
-            raise TaskError("mobile_game_result_invalid", "V2 游戏回执没有可用房间")
-        if via_mobile_gateway:
-            if not service.room_server.running:
-                await service.room_server.start()
-            base = service.room_server.local_base_url
-        else:
-            base = await service._ensure_mobile_room_access()
-        self._recheck(session_token, user_id, context, application, registry, declaration)
-        if registry.active_service("game") is not service:
-            raise TaskError("mobile_v2_provider_changed", "游戏模块已重新配置")
-        binder = getattr(service._native_provider, "bind_game_context", None)
-        if callable(binder):
-            binder(game["game_id"], context)
-        ticket = service._native_provider.issue_web_ticket(game["game_id"])
-        return {**response, "result": {"url": base.rstrip("/") + "/native/" + quote(ticket, safe=""),
-            "room_id": game["game_id"], "game_type": kind, "engine": "native_v2"}}
+            kwargs = _supported_kwargs(creator, {
+                "via_mobile_gateway": bool(via_mobile_gateway),
+                "request_id": request_id,
+            })
+            raw = creator(user_id, normalized_kind, **kwargs)
+            if inspect.isawaitable(raw):
+                raw = await raw
+        except TaskError:
+            raise
+        except PermissionError as exc:
+            raise TaskError("mobile_game_not_authorized", _clean_text(str(exc), 120) or "当前未开放此游戏") from exc
+        except ValueError as exc:
+            raise TaskError("mobile_game_invalid", _clean_text(str(exc), 120) or "游戏类型不可用") from exc
+        except (RuntimeError, OSError) as exc:
+            raise TaskError("mobile_game_unavailable", _clean_text(str(exc), 120) or "外部游戏房间服务不可用") from exc
+        self._recheck_external_target(
+            session_token, user_id, session, application, context, provider_ref
+        )
+        if type(raw) is not dict:
+            raise TaskError("mobile_game_result_invalid", "外部游戏插件回执格式无效")
+        room_id = _clean_text(raw.get("room_id"), 128)
+        url = _validated_room_url(raw.get("url"), require_loopback=bool(via_mobile_gateway))
+        returned_kind = str(raw.get("game_type") or normalized_kind).strip()
+        if not room_id or not url or not _GAME_TYPE_RE.fullmatch(returned_kind):
+            raise TaskError("mobile_game_result_invalid", "外部游戏插件没有返回有效房间链接")
+        response = {
+            "matched": True,
+            "state": "succeeded",
+            "result": {
+                "url": url,
+                "room_id": room_id,
+                "game_type": returned_kind,
+                "engine": "external_game_companion",
+                "reused_room": raw.get("reused_room") is True,
+                "switched_game": raw.get("switched_game") is True,
+            },
+        }
+        self._create_receipts[receipt_key] = (normalized_kind, provider_ref, response)
+        self._create_receipts.move_to_end(receipt_key)
+        while len(self._create_receipts) > _MAX_IDEMPOTENCY_ENTRIES:
+            self._create_receipts.popitem(last=False)
+        return {**response, "result": dict(response["result"])}
 
-    async def rematch(self, session_token, room_id, *, force=False, via_mobile_gateway=False):
+    async def rematch(self, session_token: str, room_id: str, *, force: bool = False,
+                      via_mobile_gateway: bool = False) -> dict[str, Any]:
         if type(room_id) is not str or not room_id.strip() or len(room_id.strip()) > 128:
             raise TaskError("mobile_game_room_invalid", "游戏房间编号无效")
+        cleaned_room_id = room_id.strip()
         user_id = self._mobile_user(session_token)
         resolved = self._target_context(user_id)
         if resolved is None:
             raise TaskError("mobile_v2_context_unavailable", "请先将手机用户绑定到 V2 私聊目标")
-        _session, application, context = resolved
-        registry = self.controller.native_extensions
-        service = registry.active_service("game")
-        if registry.application is not application or service is None or not service.server_enabled:
-            raise TaskError("mobile_game_unavailable", "V2 游戏房间服务未启用")
-        provider = getattr(service, "_native_provider", None)
-        if provider is None or not callable(getattr(provider, "rematch_by_game_id", None)):
-            raise TaskError("mobile_game_unavailable", "V2 原生游戏执行端不可用")
-        from companion_v2.games.native.provider import NativeGameError, _context as _game_ctx, _hash as _game_hash
-        expected_scope = _game_hash(_game_ctx(json.loads(encode(context))))
-        with provider.store.lock:
-            existing = provider.store.data["scopes"].get(expected_scope, {}).get(room_id.strip())
-        if existing is None:
-            raise TaskError("game_not_found_in_scope", "找不到当前会话对应的游戏房间")
-        kind = str(existing.get("game_type") or "tictactoe")
-        if kind not in GAME_KINDS:
-            raise TaskError("mobile_game_invalid", "游戏类型不可用")
-        declaration = self._admitted(registry, application, context, "game." + kind + ".create")
-        if declaration is None:
-            raise TaskError("mobile_game_not_authorized", "当前 V2 私聊目标尚未授权此游戏")
-
-        def verify_current():
-            self._recheck(session_token, user_id, context, application, registry, declaration)
-            if registry.active_service("game") is not service:
-                raise TaskError("mobile_v2_provider_changed", "游戏模块已重新配置")
-
-        if via_mobile_gateway:
-            if not service.room_server.running:
-                await service.room_server.start()
-            base = service.room_server.local_base_url
-        else:
-            base = await service._ensure_mobile_room_access()
-        try:
-            rematched = await provider.rematch_by_game_id(
-                room_id.strip(),
-                {"force": bool(force)},
-                expected_scope=expected_scope,
-                before_dispatch=verify_current,
+        session, application, context = resolved
+        provider_ref = self._external_provider()
+        provider = provider_ref[1] if provider_ref is not None else None
+        rematcher = getattr(provider, "mobile_rematch_room", None) if provider is not None else None
+        if not callable(rematcher):
+            raise TaskError(
+                "external_game_plugin_missing",
+                "请先安装并启用支持再来一局的外部游戏插件 星光游戏伴侣",
             )
-        except NativeGameError as exc:
-            raise TaskError(exc.code, str(exc)) from exc
-        verify_current()
-        new_game = rematched["game"]
-        ticket = rematched["ticket"]
-        binder = getattr(provider, "bind_game_context", None)
-        if callable(binder):
-            binder(new_game["game_id"], context, scope=expected_scope)
+        try:
+            kwargs = _supported_kwargs(rematcher, {
+                "force": bool(force),
+                "via_mobile_gateway": bool(via_mobile_gateway),
+            })
+            raw = rematcher(user_id, cleaned_room_id, **kwargs)
+            if inspect.isawaitable(raw):
+                raw = await raw
+        except TaskError:
+            raise
+        except LookupError as exc:
+            raise TaskError("game_not_found_in_scope", _clean_text(str(exc), 120) or "找不到当前会话对应的游戏房间") from exc
+        except PermissionError as exc:
+            raise TaskError("mobile_game_not_authorized", _clean_text(str(exc), 120) or "当前未开放此游戏") from exc
+        except ValueError as exc:
+            raise TaskError("mobile_game_invalid", _clean_text(str(exc), 120) or "当前无法重新开始对局") from exc
+        except (RuntimeError, OSError) as exc:
+            raise TaskError("mobile_game_unavailable", _clean_text(str(exc), 120) or "外部游戏房间服务不可用") from exc
+        self._recheck_external_target(
+            session_token, user_id, session, application, context, provider_ref
+        )
+        if type(raw) is not dict:
+            raise TaskError("mobile_game_result_invalid", "外部游戏插件回执格式无效")
+        new_room_id = _clean_text(raw.get("room_id"), 128)
+        url = _validated_room_url(raw.get("url"), require_loopback=bool(via_mobile_gateway))
+        returned_kind = str(raw.get("game_type") or "").strip()
+        if not new_room_id or not url or not _GAME_TYPE_RE.fullmatch(returned_kind):
+            raise TaskError("mobile_game_result_invalid", "外部游戏插件没有返回有效的新一局链接")
         return {
             "matched": True,
             "state": "succeeded",
             "result": {
                 "rematched": True,
-                "previous_room_id": room_id.strip(),
-                "url": base.rstrip("/") + "/native/" + quote(ticket, safe=""),
-                "room_id": new_game["game_id"],
-                "game_type": new_game["game_type"],
-                "engine": "native_v2",
-                "game": new_game,
+                "previous_room_id": cleaned_room_id,
+                "url": url,
+                "room_id": new_room_id,
+                "game_type": returned_kind,
+                "engine": "external_game_companion",
             },
         }

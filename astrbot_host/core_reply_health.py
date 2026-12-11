@@ -11,6 +11,7 @@ import logging
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.conversation.health_context import project_health_context
+from companion_v2.conversation.unified_health import project_daily_health_context
 from companion_v2.execution.models import require
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.storage.codec import scope_values
@@ -116,13 +117,42 @@ def authorized_mobile_snapshot(application, context, *, precise_location=False):
         return None
 
 
+def _captured_epoch(projected):
+    if not isinstance(projected, dict):
+        return -1.0
+    raw = projected.get("captured_at")
+    if not isinstance(raw, str) or not raw:
+        return 0.0
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def health_perception_snapshot(application, context, at):
-    """Return a bounded health projection only for an authorized private window."""
+    """Return a bounded health projection only for an authorized private window.
+
+    Evaluates both legacy short-lived mobile telemetry and platform-agnostic
+    daily health snapshots (Apple HealthKit / Health Connect / Mi Fitness / etc.)
+    and picks the single freshest reading without stacking sources.
+    """
     snapshot = authorized_mobile_snapshot(application, context)
     if snapshot is None:
         return None
     try:
-        return project_health_context(snapshot, observed_at=at)
+        telemetry_proj = project_health_context(snapshot, observed_at=at)
+        daily_records = snapshot.get("health_daily") if isinstance(snapshot, dict) else None
+        daily_proj = (
+            project_daily_health_context(daily_records, observed_at=at)
+            if isinstance(daily_records, list) and daily_records
+            else None
+        )
+        if telemetry_proj is None:
+            return daily_proj
+        if daily_proj is None:
+            return telemetry_proj
+        return daily_proj if _captured_epoch(daily_proj) >= _captured_epoch(telemetry_proj) else telemetry_proj
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复健康感知降级 error_type=%s", type(error).__name__)
         return None

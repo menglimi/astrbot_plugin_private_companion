@@ -7,7 +7,11 @@ from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, normalize_utc
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.storage.codec import scope_from_row
-from companion_v2.storage.versioned_records import VersionedRecords, owner_key as conversation_owner_key
+from companion_v2.storage.versioned_records import (
+    VersionedRecords,
+    decode_schedule_cursor,
+    owner_key as conversation_owner_key,
+)
 
 
 def calendar_role_owner(context):
@@ -22,6 +26,19 @@ def _active_since(record, lower_bound):
         or any(datetime.fromisoformat(value) >= lower_bound
                for value in (schedule["anchor"], *record["exceptions"].values()) if value)
     )
+
+
+def _active_until(record, upper_bound):
+    schedule = record["schedule"]
+    return (
+        schedule["frequency"] != "once"
+        or any(datetime.fromisoformat(value) < upper_bound
+               for value in (schedule["anchor"], *record["exceptions"].values()) if value)
+    )
+
+
+def _schedule_sort_key(record):
+    return (str(((record.get("schedule") or {}).get("anchor")) or ""), record["id"])
 
 
 class CalendarRecords(VersionedRecords):
@@ -111,28 +128,52 @@ class CalendarRecords(VersionedRecords):
                        if item["record"]["id"] == identifier), None)
         return legacy or super().get(context, identifier, storage_key=self.conversation_key(context))
 
-    def list(self, context, *, after_id="", limit=100, kinds=None, active_since=None):
+    def list(self, context, *, after_id="", limit=100, kinds=None, active_since=None,
+             active_until=None, include_cancelled=False, order_by="id"):
         if type(limit) is not int or not 1 <= limit <= 100 or type(after_id) is not str:
             raise TaskError("record_page_invalid", "invalid record page")
+        if order_by not in ("id", "schedule"):
+            raise TaskError("record_page_invalid", "invalid record ordering")
         if kinds is not None:
             kinds = tuple(kinds)
             if not kinds or any(type(kind) is not str or not kind for kind in kinds):
                 raise TaskError("record_page_invalid", "invalid record kind filter")
         role_key, local_key = self.role_key(context), self.conversation_key(context)
         shared = super().list(context, after_id=after_id, limit=limit, storage_key=role_key, kinds=kinds,
-                              active_since=active_since)
+                              active_since=active_since, active_until=active_until,
+                              include_cancelled=include_cancelled, order_by=order_by)
         local = super().list(context, after_id=after_id, limit=limit, storage_key=local_key, kinds=kinds,
-                             active_since=active_since)
+                             active_since=active_since, active_until=active_until,
+                             include_cancelled=include_cancelled, order_by=order_by)
         kind_set = set(kinds) if kinds is not None else None
+        schedule_cursor = None
+        if order_by == "schedule" and after_id:
+            schedule_cursor = decode_schedule_cursor(after_id)
+            if schedule_cursor is None:
+                found = self.get(context, after_id)
+                cursor_anchor = str(((found.get("schedule") or {}).get("anchor")) or "") if found else ""
+                schedule_cursor = (cursor_anchor, after_id)
         records = {item["id"]: item for item in shared}
         for item in self._legacy_role_plans(context):
             record = item["record"]
+            if not include_cancelled and record.get("state") == "cancelled":
+                continue
             if active_since is not None and not _active_since(record, active_since):
                 continue
-            if record["id"] > after_id and (kind_set is None or record.get("kind") in kind_set):
-                records.setdefault(record["id"], record)
+            if active_until is not None and not _active_until(record, active_until):
+                continue
+            if kind_set is not None and record.get("kind") not in kind_set:
+                continue
+            if order_by == "schedule":
+                if schedule_cursor is not None and _schedule_sort_key(record) <= schedule_cursor:
+                    continue
+            elif record["id"] <= after_id:
+                continue
+            records.setdefault(record["id"], record)
         for record in local:
             records.setdefault(record["id"], record)
+        if order_by == "schedule":
+            return tuple(sorted(records.values(), key=_schedule_sort_key)[:limit])
         return tuple(records[key] for key in sorted(records)[:limit])
 
     def shared_role_plans(self, context, *, limit=100, active_since=None):
@@ -206,6 +247,8 @@ class CalendarRecords(VersionedRecords):
         return tuple(
             record for _, record in sorted(records.items())
             if record["state"] == "accepted" and (record.get("planning") or {}).get("mode") == "daily"
+            and (record.get("planning") or {}).get("fixed") is not True
+            and (record.get("planning") or {}).get("source") != "weekly_schedule"
             and record["schedule"]["frequency"] == "once" and not record["exceptions"]
             and not record.get("reminder_id") and (record.get("changed_by") or {}).get("kind") != "human"
             and start <= datetime.fromisoformat(record["schedule"]["anchor"]) < end

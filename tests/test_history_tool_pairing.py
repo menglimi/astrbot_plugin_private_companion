@@ -212,41 +212,104 @@ class HistoryLegalityTests(unittest.TestCase):
 
 
 class CoreReplyHistoryGuardTests(unittest.TestCase):
-    def test_completed_reply_retains_real_reasoning_and_answer_before_replayed_turns(self):
-        replay = "<system_reminder>未来时间</system_reminder>th用户说「虚构话题」。\nend虚构回答。"
-        original = "先回应本轮用户。\n" + replay + "\n" + replay
+    def test_completed_reply_drops_unsigned_reasoning_and_keeps_answer(self):
+        original = "非常长的内部思考，不应在后续轮次重放。"
         answer = TextPart(text="这一条是真正发出去的回复。")
         message = Message(role="assistant", content=[ThinkPart(think=original), answer])
 
         req = NS(contexts=[message.model_dump()])
         repair_request_history(_Event(), req)
-        self.assertEqual(req.contexts[0]["content"][0]["think"], "先回应本轮用户。")
-        self.assertEqual(req.contexts[0]["content"][1]["text"], answer.text)
+        self.assertEqual(req.contexts[0]["content"], [{"type": "text", "text": answer.text}])
 
         context = NS(messages=[message])
         repair_run_context_history(_Event(), context)
-        self.assertEqual(context.messages[0].content[0].think, "先回应本轮用户。")
-        self.assertEqual(context.messages[0].content[1], answer)
+        self.assertEqual(context.messages[0].content, [answer])
         self.assertEqual(message.content[0].think, original)
 
-    def test_clean_or_signed_reasoning_and_tool_turns_are_preserved(self):
-        replay = "<system_reminder>时间</system_reminder>th用户说。\nend回答。"
-        repeated = replay + "\n" + replay
+    def test_tool_turn_thought_is_trimmed_but_signed_and_current_turn_thoughts_stay(self):
+        old_thought = "旧工具调用轮次的大段推理。"
+        current_thought = "当前工具循环仍需要的推理。"
         text_part = TextPart(text="正文")
-        pending_call = tool_call("call_1", name="lookup")
+        old_call = tool_call("call_old", name="lookup")
+        current_call = tool_call("call_current", name="lookup")
         messages = [
-            Message(role="assistant", content=[ThinkPart(think=replay), text_part]),
-            Message(role="assistant", content=[ThinkPart(think="这是代码。\n```\n" + repeated + "\n```"), text_part]),
-            Message(role="assistant", content=[ThinkPart(think=repeated, encrypted="signature"), text_part]),
-            Message(role="assistant", content=[ThinkPart(think=repeated), text_part], tool_calls=[pending_call]),
-            Message(role="tool", content="结果", tool_call_id="call_1"),
-            Message(role="assistant", content=[ThinkPart(think=repeated)]),
-            Message(role="user", content=repeated),
+            Message(role="assistant", content=[ThinkPart(think=old_thought), text_part]),
+            Message(role="assistant", content=[ThinkPart(think="有签名的思考内容", encrypted="signed"), text_part]),
+            Message(role="assistant", content=[ThinkPart(think="加密推理", encrypted="ciphertext"), text_part]),
+            Message(role="assistant", content=[ThinkPart(think=old_thought), text_part], tool_calls=[old_call]),
+            Message(role="tool", content="结果", tool_call_id="call_old"),
+            Message(role="user", content="当前请求"),
+            Message(role="assistant", content=[ThinkPart(think=current_thought), text_part], tool_calls=[current_call]),
+            Message(role="tool", content="当前工具结果", tool_call_id="call_current"),
         ]
-        before = deepcopy(messages)
         context = NS(messages=messages)
         repair_run_context_history(_Event(), context)
-        self.assertEqual(context.messages, before)
+
+        self.assertEqual(context.messages[0].content, [text_part])
+        self.assertEqual(context.messages[1].content[0].think, "有签名的思考内容")
+        self.assertEqual(context.messages[2].content[0].think, "加密推理")
+        self.assertEqual(context.messages[3].content, [text_part])
+        self.assertEqual(context.messages[3].tool_calls[0].id, "call_old")
+        self.assertEqual(context.messages[3].tool_calls[0].function.name, "lookup")
+        self.assertEqual(context.messages[4].tool_call_id, "call_old")
+        self.assertEqual(context.messages[5].content, "当前请求")
+        self.assertEqual(context.messages[6].content[0].think, current_thought)
+        self.assertEqual(context.messages[6].tool_calls[0].id, "call_current")
+        self.assertEqual(context.messages[6].tool_calls[0].function.name, "lookup")
+        self.assertEqual(context.messages[7].content, "当前工具结果")
+
+    def test_request_trims_completed_tool_thought_before_matching_current_user(self):
+        long_thought = "旧工具推理" * 100
+        messages = [
+            user("之前的问题"),
+            Message(
+                role="assistant",
+                content=[ThinkPart(think=long_thought), TextPart(text="旧答案")],
+                tool_calls=[tool_call("call_done", name="lookup")],
+            ).model_dump(),
+            Message(role="tool", tool_call_id="call_done", content="查到结果").model_dump(),
+            {"role": "user", "content": "现在呢？"},
+        ]
+        req = NS(contexts=messages, prompt="现在呢？")
+
+        repair_request_history(_Event(), req)
+
+        self.assertEqual(req.contexts[1]["content"], [{"type": "text", "text": "旧答案"}])
+        self.assertEqual(req.contexts[1]["tool_calls"][0]["id"], "call_done")
+        self.assertEqual(req.contexts[2]["content"], "查到结果")
+        self.assertEqual(req.contexts[3], {"role": "user", "content": "现在呢？"})
+        self.assertTrue(tool_call_pairing_is_legal(req.contexts))
+
+    def test_user_and_signature_bearing_message_reasoning_remain_intact(self):
+        signed_part = {
+            "role": "assistant",
+            "content": [
+                {"type": "think", "think": "签名绑定的推理", "signature": "opaque-signature"},
+                {"type": "text", "text": "答复"},
+            ],
+        }
+        signed_message = {
+            "role": "assistant",
+            "content": [{"type": "think", "think": "有消息级签名的推理"}],
+            "reasoning_signature": "opaque-message-signature",
+        }
+        messages = [
+            Message(role="user", content=[ThinkPart(think="用户内容不动")]),
+            signed_part,
+            signed_message,
+        ]
+        before = deepcopy(messages)
+        request = NS(
+            contexts=[message.model_dump() if isinstance(message, Message) else deepcopy(message)
+                      for message in messages],
+            prompt="新请求",
+        )
+
+        repair_request_history(_Event(), request)
+
+        self.assertEqual(request.contexts[0]["content"], before[0].model_dump()["content"])
+        self.assertEqual(request.contexts[1], signed_part)
+        self.assertEqual(request.contexts[2], signed_message)
 
     def test_request_hook_repairs_the_contexts_the_sdk_will_convert(self):
         event = _Event(event_ref="f0214b76bd5a4f60872ca89e16cc587f")

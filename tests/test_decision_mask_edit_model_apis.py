@@ -1062,7 +1062,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                 ),
             )
 
-        # 6. extensions configs (together nested, reality flat, game nested)
+        # 6. extension configs (together nested, reality flat)
         ext_root = tmp / "extensions"
         (ext_root / "together").mkdir(parents=True, exist_ok=True)
         (ext_root / "together" / "config.json").write_text(
@@ -1077,11 +1077,6 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
         (ext_root / "reality").mkdir(parents=True, exist_ok=True)
         (ext_root / "reality" / "config.json").write_text(
             json.dumps({"vision_provider_id": "old-gpt"}),
-            encoding="utf-8",
-        )
-        (ext_root / "game").mkdir(parents=True, exist_ok=True)
-        (ext_root / "game" / "config.json").write_text(
-            json.dumps({"draw_guess": {"vision_provider_id": "old-gpt"}}),
             encoding="utf-8",
         )
 
@@ -1127,11 +1122,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
             config={"vision_provider_id": "old-gpt"},
             plugin_vision_provider_id="old-gpt",
         )
-        game_svc = SimpleNamespace(
-            config={"draw_guess": {"vision_provider_id": "old-gpt"}},
-            draw_guess_vision_provider_id="old-gpt",
-        )
-        services = {"together": together_svc, "reality": reality_svc, "game": game_svc}
+        services = {"together": together_svc, "reality": reality_svc}
         native_extensions = SimpleNamespace(service=lambda name: services.get(name))
 
         # 5. Global defaults & 7. AstrBot main config
@@ -1190,7 +1181,7 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
         )
         return runtime, controller, get_by_id_calls, astrbot_main_cfg, services, (t_inst, t_role, t_win)
 
-    def test_stale_scanner_and_atomic_replacer_cover_all_seven_locations(self):
+    def test_stale_scanner_and_atomic_replacer_cover_all_active_locations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runtime, controller, get_by_id_calls, astrbot_main_cfg, services, targets = self._make_stale_fixture(root)
@@ -1212,7 +1203,6 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                         "global_defaults",
                         "together",
                         "reality",
-                        "game",
                     },
                 )
                 # Read-only AstrBot advisories detected
@@ -1300,7 +1290,6 @@ class ModelCenterBadgesAndStaleProviderTests(unittest.TestCase):
                 self.assertEqual(services["together"].rooms["r-1"].native_v2.model_provider_id, "live-a")
                 self.assertEqual(services["together"].detached_rooms["tok-2"].native_v2.model_provider_id, "live-a")
                 self.assertEqual(services["reality"].plugin_vision_provider_id, "live-a")
-                self.assertEqual(services["game"].draw_guess_vision_provider_id, "live-a")
 
                 # Verify AstrBot main config was NEVER mutated
                 self.assertEqual(astrbot_main_cfg["provider_settings"]["default_image_caption_provider_id"], "old-gpt")

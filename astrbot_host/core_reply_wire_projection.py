@@ -6,7 +6,7 @@ rewrites ``req.contexts`` or ``run_context.messages`` in place triggers
 ``context.rebased(origin="plugin")``, which rewrites persisted conversation history
 and invalidates KV-cache prefixes across subsequent turns.
 
-This module moves all history legality repairs (reasoning replay trim, Breeze
+This module moves all history legality repairs (historical assistant reasoning cleanup, Breeze
 ``<pc_instr>`` normalization, tool-call pairing repair, orphan batch cleanup, and
 undeclared ``companion_v2_*`` tool-call omission) into a pure copy-on-write
 outbound wire projection installed on the active runner's provider boundary
@@ -33,10 +33,11 @@ from companion_v2.conversation.voice_markup import (
 )
 from .core_reply_history_guard import (
     _copy_with,
+    _current_turn_start,
     _event_ref,
     _factory_for,
     _is_companion_turn,
-    _trim_replayed_reasoning,
+    _trim_assistant_reasoning,
 )
 from .core_reply_tool_guard import (
     _call_name,
@@ -111,39 +112,16 @@ def _clone_message_drop(message: Any, key: str) -> Any:
     return message
 
 
-def _project_trim_reasoning(messages: list[Any]) -> tuple[list[Any], int]:
-    from astrbot.core.agent.message import Message, ThinkPart
-
+def _project_trim_reasoning(messages: list[Any], *, current_prompt=None) -> tuple[list[Any], int]:
     working: list[Any] | None = None
     trimmed = 0
-    for index, message in enumerate(messages):
-        if not isinstance(message, (Mapping, Message)) or _value(message, "role") != "assistant":
-            continue
-        if _value(message, "tool_calls") or _value(message, "reasoning_signature"):
-            continue
-        content = _value(message, "content")
-        if not isinstance(content, list) or not any(
-            _value(part, "type") == "text" and str(_value(part, "text", "") or "").strip()
-            for part in content
-        ):
-            continue
-        think_parts = [part for part in content if _value(part, "type") == "think"]
-        if not think_parts or any(_value(part, "encrypted") or _value(part, "signature") for part in think_parts):
-            continue
-        updated = []
-        msg_changed = False
-        for part in content:
-            if isinstance(part, (Mapping, ThinkPart)) and _value(part, "type") == "think":
-                original = _value(part, "think")
-                text = _trim_replayed_reasoning(original)
-                if text != original:
-                    part = _copy_with(part, "think", text)
-                    msg_changed = True
-            updated.append(part)
-        if msg_changed:
+    current_turn_start = _current_turn_start(messages, current_prompt)
+    for index, message in enumerate(messages[:current_turn_start]):
+        updated, _removed_chars, changed = _trim_assistant_reasoning(message)
+        if changed:
             if working is None:
                 working = list(messages)
-            working[index] = _clone_message_update(message, "content", updated)
+            working[index] = updated
             trimmed += 1
     return (working if working is not None else messages), trimmed
 
@@ -296,10 +274,12 @@ def project_wire_messages(
         return projected, WireProjectionStats(orphan_batches_removed=removed)
 
     working: list[Any] = messages
-    working, reasoning_trimmed = _project_trim_reasoning(working)
+    working, reasoning_trimmed = _project_trim_reasoning(
+        working, current_prompt=getattr(req, "prompt", None),
+    )
     if reasoning_trimmed:
         logger.info(
-            "[CompanionV2] 出站投影已清理历史推理重演 mode=wire_projection where=%s messages=%s event_ref=%s",
+            "[CompanionV2] 出站投影已清理历史助手思考 mode=wire_projection where=%s messages=%s event_ref=%s",
             where, reasoning_trimmed, _event_ref(event),
         )
 

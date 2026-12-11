@@ -64,7 +64,8 @@ class DailyPlanRetrySettlementTests(StateFixture, unittest.IsolatedAsyncioTestCa
             NOW + timedelta(minutes=5),
         )
 
-        # +5 min: :retry:5 fires and SUCCEEDS with 2 daily plans.
+        # +5 min: :retry:5 fires. The balanced-density quality gate may use its
+        # one bounded feedback retry before committing the same 2 daily plans.
         self.clock.advance(timedelta(minutes=5))
         mode, retry5_slot, _ = planner.opportunity(context, settings, self.clock.now())
         self.assertEqual(retry5_slot, base_slot + ":retry:5")
@@ -96,7 +97,7 @@ class DailyPlanRetrySettlementTests(StateFixture, unittest.IsolatedAsyncioTestCa
 
         accepted = [item for item in app.calendar.inventory(context)["items"] if item["state"] == "accepted"]
         self.assertEqual(len(accepted), 2)
-        self.assertEqual(len(self.called), 2)
+        self.assertEqual(len(self.called), 3)
 
     async def test_retry_5_failure_advances_to_retry_15_and_stops_before_retry_30_once_succeeded(self):
         app, context, _ = await self._ready()

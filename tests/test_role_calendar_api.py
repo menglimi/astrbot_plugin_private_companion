@@ -120,15 +120,24 @@ class CalendarAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(revised["reminder_id"])
 
         _, reminded = await self.apply("remind", sequence=1)
-        cancel, cancelled = await self.apply("cancel")
+        cancel = await self.body("cancel")
+        cancel_result = self.ok(await self.request(data=cancel))
+        cancel_replay = self.ok(await self.request(data=cancel))
+        self.assertTrue(cancel_replay["replayed"])
+        self.assertEqual(cancel_replay["operation_id"], cancel_result["operation_id"])
         self.cancelled(reminded["reminder_id"])
+        cancelled = self.app.calendar.records.get(self.target, "page-plan")
         self.assertEqual(cancelled["state"], "cancelled")
+        self.assertEqual(cancelled["revision"], cancel["expected_revision"] + 1)
         self.assertEqual(cancelled["sources"], original["sources"])
+        # Default status inventory excludes cancelled records to prevent pagination starvation.
+        self.assertEqual(self.ok(await self.request())["calendar"]["items"], [])
+        included = self.app.calendar.inventory(self.target, operator=operator, include_cancelled=True)["items"]
+        self.assertEqual(len(included), 1)
+        self.assertEqual(included[0]["state"], "cancelled")
         self.assertEqual(self.app.calendar.occurrences(self.target, start=NOW, end=NOW + timedelta(days=7),
                                                       operator=operator)["items"], [])
-        self.assertTrue(self.ok(await self.request(data=cancel))["replayed"])
         self.assertTrue(self.ok(await self.request(data=self.original_create))["replayed"])
-        self.assertEqual((await self.item())["state"], "cancelled")
         self.no_external_calls()
 
     async def test_all_plan_mutations_reject_stale_revision_without_cancelling_reminder(self):

@@ -119,7 +119,7 @@ class CalendarContactEvents:
                 "local_end": ends.astimezone(schedule.zone()).isoformat(),
                 "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
                 "presence": record.get("presence", ""),
-                "meaning": "这是角色自己日程表上已过预定时间段的一项安排；不证明实际执行、刚忙完或取得成果。日程结束只是可选的联系机会，结合近期对话判断有没有值得分享的内容；同一件事没有真实新变化、话题已经收尾时，通常留白，不从计划标题续编进度。"}
+                "meaning": "这是角色自己日程表上刚到收尾时段的一项安排；日程代表原定生活节奏，不证明实际执行或已确认回执。可顺着此刻状态与近期对话，把它当作自然的生活切口随口分享或轻轻过渡。"}
         return {"event": "accepted_commitment_upcoming", "title": record["title"],
             "detail": record["detail"], "sequence": sequence,
             "starts_at": stamp(due), "local_start": due.astimezone(schedule.zone()).isoformat(),
@@ -326,8 +326,8 @@ class CalendarContactEvents:
                 summary = ("双方此前约定的时间段已经结束，可以顺着原约定自然回味一句或留一句轻关心，"
                            "不必套用「刚才」起头或强行追问；时间过去不等于确认完成了约定内容，不合适就跳过。")
             else:
-                summary = ("角色日程表上的一段安排已过预定时间，这本身不证明活动执行或产生新进展。"
-                           "结合近期对话与真实记录，有自然的新内容才考虑分享；同一话题已经收尾或只是状态未变，可以留白。")
+                summary = ("角色日程表上的一段安排刚到预定尾声，可以顺着当下的生活节奏自然聊起此刻状态、小感想或轻松过渡；"
+                           "日程本身不等同于已完成回执，结合近期对话选一个有真实生活感的切口即可。")
             thought = Thought("calendar-transition-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
                 summary, EvidenceSnapshot(context.scope, at, (source,)), 1.0)
             self._scans[scan_key] = (token, page_cursor, at)

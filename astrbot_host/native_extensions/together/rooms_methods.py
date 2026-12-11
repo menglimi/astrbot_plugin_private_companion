@@ -258,24 +258,34 @@ class TogetherRoomsMethods:
         return list(seen.values())
 
     async def _evict_detached_room_if_at_quota(self, user_id: str) -> None:
-        """Close oldest detached (disconnected) room for user when hitting quota so switching Call->Watch/Read/Work never blocks for 180s."""
+        """Close the oldest detached room when this user needs a new room slot."""
         max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
         if max_per_user <= 0:
             return
-        detached_map = getattr(self, 'detached_rooms', None) or {}
+        detached_rooms = getattr(self, 'detached_rooms', None) or {}
         while True:
-            active = self._active_unique_rooms()
-            user_rooms = [item for item in active if item.user_id == user_id]
+            user_rooms = [room for room in self._active_unique_rooms() if room.user_id == user_id]
             if len(user_rooms) < max_per_user:
                 return
             detached_candidates = [
-                item for item in user_rooms
-                if item.resume_token and item.resume_token in detached_map
+                room for room in user_rooms
+                if room.resume_token and detached_rooms.get(room.resume_token) is room
+                and not any(
+                    getattr(member, 'websocket', None) is not None
+                    and not bool(getattr(member.websocket, 'closed', False))
+                    for member in (getattr(room, 'members', None) or {}).values()
+                )
             ]
             if not detached_candidates:
                 return
-            victim = min(detached_candidates, key=lambda r: float(getattr(r, 'created_at', 0.0) or 0.0))
-            logger.info('[TogetherCompanion] 释放已挂起旧房间以腾出新房间配额: room=%s mode=%s user=%s', victim.room_id[:10], victim.mode, user_id or '未指定')
+            victim = min(
+                detached_candidates,
+                key=lambda room: float(getattr(room, 'created_at', 0.0) or 0.0),
+            )
+            logger.info(
+                '[TogetherCompanion] 释放已挂起旧房间以腾出新房间配额: room=%s mode=%s user=%s',
+                victim.room_id[:10], victim.mode, user_id or '未指定',
+            )
             await self.close_room(victim)
 
     def _enforce_room_quota(self, user_id: str) -> None:

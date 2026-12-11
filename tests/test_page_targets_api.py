@@ -77,7 +77,6 @@ class SinglePageTests(PageRequests, unittest.IsolatedAsyncioTestCase):
             "screen_access_api": PREFIX + "/screen-access",
             # QQ 空间拓展与 Reality/Screen 同层：按角色安装与授权，所以地址跟角色走。
             "qzone_extension_api": PREFIX + "/qzone-extension",
-            "game_access_api": PREFIX + "/game-access",
             "image_material_api": PREFIX + "/image-materials"}])
         self.assertNotIn("provider", json.dumps(listed))
         operator = dashboard_operator(self.controller.runtime, "admin", at=support.NOW)

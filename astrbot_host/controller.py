@@ -472,7 +472,13 @@ class AstrBotStagingController:
 
     def _qzone_transport(self):
         if self._qzone_client is None:
-            self._qzone_client = build_qzone_transport(self.context, data_root=getattr(self, "data_root", None))
+            platform_id = str(getattr(getattr(self, "settings", None), "platform_id", "") or "").strip()
+            platform_ids = (platform_id,) if platform_id else ()
+            self._qzone_client = build_qzone_transport(
+                self.context,
+                data_root=getattr(self, "data_root", None),
+                platform_ids=platform_ids,
+            )
         return self._qzone_client
 
     async def _load_session(self, *, review_only=False) -> object:

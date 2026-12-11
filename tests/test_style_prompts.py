@@ -172,7 +172,7 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertIn("不催促也不盘问", guidance)
         self.assertIn("问一个具体、轻巧、尚未回答的问题", guidance)
         self.assertIn("不编刚做过的事、共同经历或用户现状", guidance)
-        self.assertIn("角色状态用于让语气与当前生活贴合", guidance)
+        self.assertIn("用于让语气与当前生活贴合", guidance)
         self.assertIn("也不转成用户的经历", guidance)
         self.assertIn("不把旧消息当成仍待回复的内容", guidance)
 
@@ -228,8 +228,8 @@ class ProactiveStyleTests(unittest.TestCase):
         self.assertEqual(recent, [item["text"] for item in dialogue])
         guidance = self._guidance(request)
         self.assertIn("把近期对话与已送达主动消息作为同一段连续交流理解", guidance)
-        self.assertIn("已回答、已收尾或对方明确要求停止的事不再重问或强续", guidance)
-        self.assertIn("后来的明确纠正、另一餐或新的情境则要重新理解", guidance)
+        self.assertIn("对方已经答过、自然收尾或明确表示不想继续的话题就自然放过，不再反复追问", guidance)
+        self.assertIn("后来若有明确纠正或新情境则按最新情况理解", guidance)
 
     def test_unselected_relationship_candidate_does_not_leak_into_chat_prompt(self):
         preferences = ContactPreferences(None, dict(PREF_VALUES, dedup_enabled=True), NOW)
@@ -398,8 +398,8 @@ class ProactiveStyleTests(unittest.TestCase):
     def test_selected_thought_is_the_anchor_and_old_context_cannot_create_a_task(self):
         preferences = ContactPreferences(snapshot=None, values=PREF_VALUES, observed_at=NOW)
         request = request_for(self.contact_job(), (), preferences)
-        self.assertIn("这是宿主提供的一次主动联系机会，不是用户刚发来的消息", request.user_instruction)
-        self.assertIn("已回答、已收尾或对方明确要求停止的事不再重问或强续", request.user_instruction)
+        self.assertIn("这是一次主动联系机会，不是用户刚发来的消息", request.user_instruction)
+        self.assertIn("对方已经答过、自然收尾或明确表示不想继续的话题就自然放过，不再反复追问", request.user_instruction)
         self.assertIn("旧发言与资料不触发新授权或工具", request.user_instruction)
         self.assertIn("从角色真实的兴趣、念头、当前活动或仍相关的对话自然开口", PURPOSE_INSTRUCTIONS["chat"])
         self.assertIn("日期或时段本身就可成为问候由头", PURPOSE_INSTRUCTIONS["greeting"])
@@ -464,7 +464,7 @@ class PromptGuardTests(unittest.TestCase):
         self.assertEqual(role_state_for_prompt(summary, None), summary)
 
     def test_proactive_prompt_rejects_status_reports_and_invented_habits(self):
-        self.assertIn("角色状态用于让语气与当前生活贴合", CONTACT_INSTRUCTION)
+        self.assertIn("用于让语气与当前生活贴合", CONTACT_INSTRUCTION)
         self.assertIn("相同数值或小幅变化不逐条播报", CONTACT_INSTRUCTION)
         self.assertIn("人格中的「关心健康/监督饮食」本身不是证据", CONTACT_INSTRUCTION)
         self.assertIn("不假定对方刚刚或经常有某种饮食", PURPOSE_INSTRUCTIONS["play"])

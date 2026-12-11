@@ -1,6 +1,6 @@
 """Public catalog for V2 native extensions and external providers.
 
-The seven capability modules are shipped by the single V2 plugin. They are
+The six capability modules are shipped by the single V2 plugin. They are
 extensions of that plugin, not AstrBot plugins discovered through Star.
 """
 
@@ -23,6 +23,13 @@ EXTERNAL_PROVIDERS: tuple[dict[str, Any], ...] = (
         "label": "基米看得见视频",
         "description": "可选的外部视频扩展；普通聊天的视频理解已由本插件原生提供，不需要安装它。",
         "furniture": {"id": "video-vision", "name": "观影机", "panel_id": "video-vision"},
+    },
+    {
+        "plugin_id": "astrbot_plugin_game_companion",
+        "capability_id": "game_companion",
+        "label": "星光游戏伴侣",
+        "description": "独立游戏扩展，通过 CEP 移动游戏 Provider 接入共同游玩。",
+        "furniture": {"id": "game-companion", "name": "游戏棋桌", "panel_id": "game-companion"},
     },
 )
 
@@ -51,11 +58,6 @@ BUNDLED_EXTENSIONS: tuple[dict[str, Any], ...] = (
         "extension_id": "together", "capability_id": "together", "label": "共处与实时活动",
         "description": "V2 本体内置的共读、观影、通话和实时房间拓展。",
         "furniture": {"id": "together", "name": "共处电话", "panel_id": "together"},
-    },
-    {
-        "extension_id": "game", "capability_id": "game", "label": "共同游玩",
-        "description": "V2 本体内置的棋类、派对和多人游戏房间拓展。",
-        "furniture": {"id": "game", "name": "游戏棋桌", "panel_id": "game"},
     },
     {
         "extension_id": "live", "capability_id": "live", "label": "直播与表演",

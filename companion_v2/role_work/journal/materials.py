@@ -50,7 +50,12 @@ class JournalMaterial:
             raise ReferenceValidationError("writing material source must retain its reference")
         if self.activity is not None and not isinstance(self.activity, VersionRef):
             raise ReferenceValidationError("writing material activity must retain its revision")
-        if self.kind is not MaterialKind.REFLECTION and self.source is None and self.activity is None:
+        if (
+            self.kind is not MaterialKind.REFLECTION
+            and not (self.kind is MaterialKind.PLAN and self.origin.startswith("role-calendar-plan-"))
+            and self.source is None
+            and self.activity is None
+        ):
             raise ReferenceValidationError("non-subjective material requires a source or activity")
 
 

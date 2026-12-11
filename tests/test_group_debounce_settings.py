@@ -66,7 +66,7 @@ class GroupDebounceDomainContractTests(unittest.TestCase):
     def test_five_presets_parse_and_infer_bidirectionally(self):
         self.assertEqual(
             PRESET_MODES,
-            frozenset({"off", "standard", "speaker_burst", "group_burst", "custom"}),
+            frozenset({"off", "standard", "speaker_burst", "group_burst", "smart_natural", "custom"}),
         )
 
         off = GroupDebounceSettings.from_preset("off")

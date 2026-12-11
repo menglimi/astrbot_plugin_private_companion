@@ -12,13 +12,9 @@ from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from astrbot_host.native_extensions.host_events import (
     observe_native_host_response, observe_native_host_result, prepare_native_host_request,
 )
-from astrbot_host.native_extensions.game.model_methods import GameModelMethods
-from astrbot_host.native_extensions.game.rooms_methods import GameRoomsMethods
 from astrbot_host.native_extensions.live.l2d_mixin import Live2DMixin
 from astrbot_host.native_extensions.live.soullink_mixin import SoullinkMixin
 from astrbot_host.native_extensions.live.subtitle_mixin import SubtitleMixin
-from companion_v2.games.models import GameRoom
-from companion_v2.games.turtle_soup import TurtleSoupGame
 
 
 class HostEvent:
@@ -97,29 +93,6 @@ class LocalLive(Live2DMixin, SoullinkMixin, SubtitleMixin):
         return text
 
 
-class LocalGame(GameModelMethods, GameRoomsMethods):
-    private_qq_game_context_enabled = True
-
-    @staticmethod
-    def _game_label(game_type):
-        return "海龟汤"
-
-    def __init__(self, rooms):
-        self.manager = NS(for_session=lambda session: [room for room in rooms if room.session_id == session])
-        self._recent_private_game_results = {}
-
-
-def game_room(**changes):
-    fields = dict(room_id="room-a", access_token="private-room-token", source="private", session_id="bot:private:200",
-                  platform="aiocqhttp", group_id="", creator_qq="200", creator_name="玩家", admin_room=False,
-                  game_type="turtle_soup", difficulty="normal", status="active")
-    fields.update(changes)
-    room = GameRoom(**fields)
-    room.game = TurtleSoupGame("normal", 3, "normal", puzzle=NS(solution="隐藏汤底不得进入核心对话"), question_count=3)
-    room.messages = [{"content": "网页私聊不进入核心上下文"}]
-    return room
-
-
 async def drain(runtime):
     tasks = set().union(runtime._l2d_tasks, runtime._mouth_sync_tasks, runtime._soullink_tasks)
     if tasks:
@@ -154,8 +127,8 @@ class NativeHostEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime._l2d_tasks)
 
     async def test_optional_domain_failure_preserves_other_domain_and_core_request(self):
-        game = NS(_host_event_owner=NS(request=Mock(side_effect=RuntimeError("fixture failure"))))
-        host, _ = controller(game=game, live=LocalLive())
+        reality = NS(_host_event_owner=NS(request=Mock(side_effect=RuntimeError("fixture failure"))))
+        host, _ = controller(reality=reality, live=LocalLive())
         req = ProviderRequest(system_prompt="AstrBot 基础人格")
         with self.assertLogs("astrbot_host.native_extensions.host_events", level="WARNING"):
             prepare_native_host_request(host, HostEvent(), req)
@@ -228,47 +201,6 @@ class NativeHostEventTests(unittest.IsolatedAsyncioTestCase):
                 await drain(runtime)
                 runtime._start_mouth_sync_for_result.assert_awaited_once()
                 runtime._push_subtitle.assert_not_awaited()
-
-    async def test_game_reads_matching_single_player_state_without_hidden_answers(self):
-        own = game_room()
-        other = game_room(room_id="room-other", creator_qq="300")
-        wrong_session = game_room(room_id="room-elsewhere", session_id="bot:private:other")
-        runtime = LocalGame([own, other, wrong_session])
-        host, _ = controller(game=runtime)
-        req = ProviderRequest(system_prompt="AstrBot 基础人格")
-        prepare_native_host_request(host, HostEvent(), req)
-        self.assertEqual(req.system_prompt, "AstrBot 基础人格")
-        self.assertIn("提问 3 次", context_text(req))
-        self.assertNotIn(own.game.puzzle.solution, context_text(req))
-        self.assertNotIn(own.messages[0]["content"], context_text(req))
-        self.assertEqual(context_text(req).count("当前私聊房间"), 1)
-        prepared = context_text(req)
-        prepare_native_host_request(host, HostEvent(), req)
-        self.assertEqual(context_text(req), prepared)
-        own.game.question_count = 4
-        prepare_native_host_request(host, HostEvent(), req)
-        self.assertIn("提问 4 次", context_text(req))
-        self.assertNotIn("提问 3 次", context_text(req))
-        self.assertEqual(req.system_prompt, "AstrBot 基础人格")
-        for event in (HostEvent(sender="999"), HostEvent(private=False)):
-            req = ProviderRequest(system_prompt="原提示")
-            prepare_native_host_request(host, event, req)
-            self.assertEqual(req.system_prompt, "原提示")
-            self.assertFalse(req.extra_user_content_parts)
-
-    async def test_game_recent_result_expires_and_does_not_cross_users(self):
-        runtime = LocalGame([])
-        host, _ = controller(game=runtime)
-        runtime._recent_private_game_results["bot:private:200"] = NS(user_qq="200", expires_at=1, summary="过期结果")
-        req = ProviderRequest(system_prompt="原提示")
-        prepare_native_host_request(host, HostEvent(), req)
-        self.assertEqual(req.system_prompt, "原提示")
-        self.assertFalse(req.extra_user_content_parts)
-        self.assertFalse(runtime._recent_private_game_results)
-        runtime._recent_private_game_results["bot:private:200"] = NS(user_qq="300", expires_at=0, summary="其他玩家结果")
-        prepare_native_host_request(host, HostEvent(), req)
-        self.assertEqual(req.system_prompt, "原提示")
-        self.assertFalse(req.extra_user_content_parts)
 
     async def test_reality_guidance_requires_a_current_private_request_and_a_real_v2_tool(self):
         runtime = NS(_safe_event_is_private=lambda event: event.is_private_chat(),
