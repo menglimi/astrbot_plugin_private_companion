@@ -272,23 +272,27 @@ test("角色切换后旧请求不能覆盖新角色", async () => {
   fixture.page.mount(fixture.node);
   selected = "b";
   fixture.page.refresh();
-  assert.equal(pending.length, 6);
-  pending[3].resolve(ok(inventory({label: "新角色"})));
-  pending[4].resolve(ok({items: [image("img-new")], next_cursor: null}));
-  pending[5].resolve(ok({...emptyOutfit, state: "succeeded", photo: {
+  assert.equal(pending.length, 8);
+  pending[4].resolve(ok(inventory({label: "新角色"})));
+  pending[5].resolve(ok({items: [image("img-new")], next_cursor: null}));
+  pending[6].resolve(ok({...emptyOutfit, state: "succeeded", photo: {
     thumbnail: "data:image/jpeg;base64,bmV3", activities: ["新角色的行程"],
   }}));
+  pending[7].resolve(ok({retention_days: 30, retention_max_count: 200}));
   await tick();
   pending[0].resolve(ok(inventory({label: "旧角色"})));
   pending[1].resolve(ok({items: [image("img-old")], next_cursor: null}));
   pending[2].resolve(ok({...emptyOutfit, state: "succeeded", photo: {
     thumbnail: "data:image/jpeg;base64,b2xk", activities: ["旧角色的行程"],
   }}));
+  pending[3].resolve(ok({retention_days: 999, retention_max_count: 9999}));
   await tick();
   assert.match(fixture.node.innerHTML, /新角色/);
   assert.match(fixture.node.innerHTML, /新角色的行程/);
+  assert.match(fixture.node.innerHTML, /保留 30 天 · 最多 200 张/);
   assert.doesNotMatch(fixture.node.innerHTML, /旧角色/);
   assert.doesNotMatch(fixture.node.innerHTML, /img-old/);
+  assert.doesNotMatch(fixture.node.innerHTML, /999 天/);
 });
 
 test("空衣柜可以生成穿搭图并预览当天的行程和天气", async () => {

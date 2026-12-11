@@ -116,3 +116,99 @@ test("output album UI exposes purge and 2-phase orphan scan->cleanup actions", a
   assert.ok(state.confirms.some(c => /6\.00 MB/.test(c.message)));
   state.page.unmount();
 });
+
+test("image-materials-page renders album retention policy card, saves/applies via API, and registers search entries", async () => {
+  const imSource = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/image-materials-page.js"), "utf8");
+  const requests = [];
+  const registered = [];
+  const handlers = new Map();
+  const saveBtn = {disabled: true};
+  const bridge = {
+    apiGet(pathname) {
+      requests.push({method: "GET", pathname});
+      if (pathname.endsWith("/album/retention")) return Promise.resolve({status: "ok", data: {retention_days: 30, retention_max_count: 500}});
+      if (pathname.endsWith("/album")) return Promise.resolve({status: "ok", data: {items: [], next_cursor: null}});
+      if (pathname.endsWith("/daily-outfit/photo")) return Promise.resolve({status: "ok", data: {local_date: "2026-12-11", state: "empty"}});
+      return Promise.resolve({status: "ok", data: {settings: {references: {enabled: true}, wardrobe: {enabled: true}}, references: [], wardrobe: []}});
+    },
+    apiPost(pathname, body) {
+      requests.push({method: "POST", pathname, body});
+      if (pathname.endsWith("/album/retention/save")) return Promise.resolve({status: "ok", data: body});
+      if (pathname.endsWith("/album/retention/apply")) return Promise.resolve({status: "ok", data: {enabled: true, dry_run: false, purged: 4, skipped_protected: 1, freed_bytes: 4 * 1024 * 1024, freed_mb: 4.0}});
+      return Promise.resolve({status: "ok", data: {}});
+    },
+  };
+  const node = {
+    isConnected: true,
+    innerHTML: "",
+    addEventListener(type, fn) { handlers.set(type, fn); },
+    removeEventListener() {},
+    contains() { return true; },
+    querySelector(sel) { return sel === "[data-im-retention-save]" ? saveBtn : null; },
+    querySelectorAll() { return []; },
+  };
+  const win = {
+    CompanionProduct: {
+      scopeKey: () => "scope-1326",
+      role: () => ({image_material_api: "image-materials"}),
+      relative: p => p,
+      bridgeNow: () => bridge,
+    },
+    CompanionSearchRegistry: {
+      register(id, fn) { registered.push({id, entries: fn()}); },
+    },
+    crypto: {randomUUID: () => "uuid-1326"},
+  };
+  vm.runInNewContext(imSource, {
+    window: win, console, AbortController, setTimeout, clearTimeout, Promise, Math, Date, Error,
+    Object, String, Array, Set, Number, JSON,
+  }, {filename: "image-materials-page.js"});
+
+  // Search registry exposes both retention_days & retention_max_count with Chinese/English aliases
+  const allEntries = registered.flatMap(r => r.entries);
+  const daysEntry = allEntries.find(e => e.field === "image.album.retention_days");
+  const maxEntry = allEntries.find(e => e.field === "image.album.retention_max_count");
+  assert.ok(daysEntry && daysEntry.aliases.includes("相册保留") && daysEntry.aliases.includes("album retention"));
+  assert.equal(daysEntry.location.outputTab, "materials");
+  assert.equal(daysEntry.location.root, "#imageMaterialsWorkspace");
+  assert.ok(maxEntry && maxEntry.aliases.includes("相册最大张数") && maxEntry.aliases.includes("retention_max_count"));
+
+  // Mount loads retention policy & renders card
+  win.CompanionImageMaterialsPage.mount(node);
+  await new Promise(r => setTimeout(r, 25));
+  assert.match(node.innerHTML, /产出相册自动保留与清理策略/);
+  assert.match(node.innerHTML, /保留 30 天 · 最多 500 张/);
+  assert.match(node.innerHTML, /data-im-retention-field="retention_days"[^>]*value="30"/);
+  assert.match(node.innerHTML, /data-im-retention-field="retention_max_count"[^>]*value="500"/);
+
+  // Edit retention_days -> save -> apply
+  handlers.get("input")({
+    target: {
+      matches: s => s === "[data-im-retention-field]",
+      dataset: {imRetentionField: "retention_days"},
+      value: "90",
+    },
+  });
+  assert.equal(saveBtn.disabled, false);
+  handlers.get("click")({
+    target: {
+      closest: () => ({matches: s => s === "[data-im-retention-save]", disabled: false}),
+    },
+  });
+  await new Promise(r => setTimeout(r, 25));
+  const saveReq = requests.find(r => r.pathname === "image-materials/album/retention/save");
+  assert.deepEqual({ ...saveReq.body }, {retention_days: 90, retention_max_count: 500});
+  assert.match(node.innerHTML, /相册保留策略已保存/);
+
+  handlers.get("click")({
+    target: {
+      closest: () => ({matches: s => s === "[data-im-retention-apply]", disabled: false}),
+    },
+  });
+  await new Promise(r => setTimeout(r, 25));
+  const applyReq = requests.find(r => r.pathname === "image-materials/album/retention/apply");
+  assert.deepEqual({ ...applyReq.body }, {dry_run: false});
+  assert.match(node.innerHTML, /已按策略清理 4 张过期\/超量产出图/);
+  assert.match(node.innerHTML, /跳过 1 张受保护图片/);
+  win.CompanionImageMaterialsPage.unmount();
+});

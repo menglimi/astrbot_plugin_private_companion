@@ -26,6 +26,7 @@ window.CompanionImageMaterialsPage = (() => {
     generated_album_cursor_invalid: "相册分页已经失效，请刷新相册。",
     generated_image_missing: "请先从当前角色的产出相册选择一张图片。",
     generated_album_thumbnail_invalid: "这张产出图暂时无法预览，请刷新相册。",
+    generated_album_retention_invalid: "相册保留策略参数超出范围（保留天数 0–3650，最大保留张数 0–50000；0 表示不限制）。",
     photo_reference_disabled: "参考图功能当前关闭，请先在上方配置中开启。",
     daily_outfit_disabled: "每日穿搭当前关闭，请先在参考素材配置中开启。",
     daily_outfit_image_unavailable: "当前角色没有可用的 Image 生图路线。",
@@ -71,6 +72,8 @@ window.CompanionImageMaterialsPage = (() => {
     wardrobeName: "", wardrobeDescription: "", wardrobeTags: "", wardrobeAssetId: "", wardrobeKey: "",
     action: "", notice: "", noticeError: false,
     uploadOpen: false, wardrobeOpen: false, showWithdrawnWardrobe: false,
+    retentionDays: "0", retentionMaxCount: "0", retentionBaseDays: 0, retentionBaseMaxCount: 0,
+    retentionLoaded: false, retentionLoading: false,
   };
 
   const esc = value => String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -555,6 +558,29 @@ window.CompanionImageMaterialsPage = (() => {
     }
   }
 
+  function renderAlbumRetention() {
+    const daysNum = Number.parseInt(String(state.retentionDays || "0"), 10);
+    const maxNum = Number.parseInt(String(state.retentionMaxCount || "0"), 10);
+    const active = (Number.isInteger(daysNum) && daysNum > 0) || (Number.isInteger(maxNum) && maxNum > 0);
+    const dirty = daysNum !== state.retentionBaseDays || maxNum !== state.retentionBaseMaxCount;
+    const busy = Boolean(state.action) || state.retentionLoading;
+    const statusText = active
+      ? [daysNum > 0 ? `保留 ${daysNum} 天` : "", maxNum > 0 ? `最多 ${maxNum} 张` : ""].filter(Boolean).join(" · ")
+      : "不限制（默认关闭）";
+    return `<section class="image-materials-section image-materials-retention-section" id="albumRetentionSection" data-im-retention-section>
+      <header class="image-materials-section-head"><h4>产出相册自动保留与清理策略</h4><span class="image-materials-count">${esc(statusText)}</span></header>
+      <p class="image-materials-help">设为 0 表示不限制。执行清理时自动跳过角色头像、活跃参考图、未撤销空间动态与活跃作品封面。</p>
+      <div class="image-materials-form-grid">
+        <label class="image-materials-field"><span>保留天数（0–3650，0 表示不限）</span><input type="number" min="0" max="3650" step="1" inputmode="numeric" data-im-retention-field="retention_days" data-field="image.album.retention_days" value="${esc(state.retentionDays)}" ${busy ? "disabled" : ""}></label>
+        <label class="image-materials-field"><span>最大保留张数（0–50000，0 表示不限）</span><input type="number" min="0" max="50000" step="1" inputmode="numeric" data-im-retention-field="retention_max_count" data-field="image.album.retention_max_count" value="${esc(state.retentionMaxCount)}" ${busy ? "disabled" : ""}></label>
+      </div>
+      <div class="image-materials-gallery-actions">
+        <button type="button" class="button small primary" data-im-retention-save ${busy || !dirty ? "disabled" : ""}>${state.action === "save-retention" ? "正在保存…" : "保存保留策略"}</button>
+        <button type="button" class="button small" data-im-retention-apply ${busy || !active ? "disabled" : ""}>${state.action === "apply-retention" ? "正在清理…" : "立即按策略清理"}</button>
+      </div>
+    </section>`;
+  }
+
   function render() {
     const root = state.root;
     if (!root?.isConnected) return;
@@ -569,6 +595,7 @@ window.CompanionImageMaterialsPage = (() => {
       ${error ? statusCard("素材状态暂不可读", error, "error") : ""}
       <section class="image-materials-outfit" data-im-outfit-photo aria-label="每日穿搭图">${renderOutfitPhoto()}</section>
       <section class="image-materials-library"><header class="image-materials-section-head"><h4>参考图库</h4><span class="image-materials-count">${activeReferences().length} / 24 张生效</span><div class="image-materials-section-tools"><button type="button" class="button small primary" data-im-toggle-upload aria-expanded="${state.uploadOpen}" aria-controls="image-materials-upload">${state.uploadOpen ? "收起上传" : "添加参考图"}</button><button type="button" class="button small" data-im-refresh ${state.inventoryLoading || state.albumLoading || state.action ? "disabled" : ""}>刷新状态</button><button type="button" class="button small" data-im-save-gallery ${!galleryOrderDirty() || state.action || state.inventoryLoading ? "disabled" : ""}>${state.action === "save-gallery" ? "正在保存…" : "保存图库"}</button></div></header>${renderUploadForm()}${renderReferenceList()}</section>
+      ${renderAlbumRetention()}
       <div class="image-materials-columns">${renderAlbum()}<section class="image-materials-section image-materials-wardrobe-section"><header class="image-materials-section-head"><h4>衣柜</h4><span class="image-materials-count">${activeWardrobe().length} / 24 件生效</span></header><div class="image-materials-wardrobe-tools"><button type="button" class="button small image-materials-add-wardrobe" data-im-toggle-wardrobe aria-expanded="${state.wardrobeOpen}" aria-controls="image-materials-wardrobe-add">${state.wardrobeOpen ? "收起新增" : "新增衣物"}</button>${withdrawnWardrobeCount() > 0 ? `<button type="button" class="button small" data-im-toggle-withdrawn-wardrobe aria-pressed="${state.showWithdrawnWardrobe}">${state.showWithdrawnWardrobe ? "隐藏已撤回" : `显示已撤回 (${withdrawnWardrobeCount()})`}</button>` : ""}</div>${renderWardrobeForm()}${renderWardrobeList()}</section></div>
     </section>`;
     syncAlbumAutoLoader();
@@ -628,6 +655,86 @@ window.CompanionImageMaterialsPage = (() => {
     }
   }
 
+  async function loadRetention(ticket) {
+    if (!live(ticket)) return;
+    state.retentionLoading = true;
+    try {
+      const value = await request("GET", apiPath("/album/retention"));
+      if (!live(ticket)) return;
+      const days = Number(value?.retention_days);
+      const maxCount = Number(value?.retention_max_count);
+      if (Number.isInteger(days) && days >= 0 && Number.isInteger(maxCount) && maxCount >= 0) {
+        state.retentionBaseDays = days;
+        state.retentionBaseMaxCount = maxCount;
+        state.retentionDays = String(days);
+        state.retentionMaxCount = String(maxCount);
+        state.retentionLoaded = true;
+      }
+    } catch (_) {
+      /* Older runtimes without retention endpoint stay cleanly at 0/0 defaults. */
+    } finally {
+      if (live(ticket)) { state.retentionLoading = false; render(); }
+    }
+  }
+
+  async function saveRetention() {
+    if (state.action) return;
+    const days = Number.parseInt(String(state.retentionDays || "0").trim(), 10);
+    const maxCount = Number.parseInt(String(state.retentionMaxCount || "0").trim(), 10);
+    if (!Number.isInteger(days) || days < 0 || days > 3650 || !Number.isInteger(maxCount) || maxCount < 0 || maxCount > 50000) {
+      setNotice(ERRORS.generated_album_retention_invalid, true);
+      render();
+      return;
+    }
+    const ticket = state.ticket;
+    state.action = "save-retention";
+    render();
+    try {
+      const value = await request("POST", apiPath("/album/retention/save"), {
+        retention_days: days,
+        retention_max_count: maxCount,
+      });
+      if (!live(ticket)) return;
+      const savedDays = Number.isInteger(Number(value?.retention_days)) ? Number(value.retention_days) : days;
+      const savedMax = Number.isInteger(Number(value?.retention_max_count)) ? Number(value.retention_max_count) : maxCount;
+      state.retentionBaseDays = savedDays;
+      state.retentionBaseMaxCount = savedMax;
+      state.retentionDays = String(savedDays);
+      state.retentionMaxCount = String(savedMax);
+      state.retentionLoaded = true;
+      setNotice("相册保留策略已保存。");
+    } catch (error) {
+      if (live(ticket)) setNotice(errorText(error, "相册保留策略未保存，请核对后重试。"), true);
+    } finally {
+      if (live(ticket)) { state.action = ""; render(); }
+    }
+  }
+
+  async function applyRetention() {
+    if (state.action) return;
+    const ticket = state.ticket;
+    state.action = "apply-retention";
+    render();
+    try {
+      const result = await request("POST", apiPath("/album/retention/apply"), {dry_run: false});
+      if (!live(ticket)) return;
+      const purged = Number(result?.purged) || 0;
+      const skipped = Number(result?.skipped_protected) || 0;
+      const freedMb = Number(result?.freed_mb) || 0;
+      const summary = purged > 0
+        ? `已按策略清理 ${purged} 张过期/超量产出图，释放约 ${freedMb.toFixed(2)} MB${skipped > 0 ? `（跳过 ${skipped} 张受保护图片）` : ""}。`
+        : skipped > 0
+          ? `未删除图片（${skipped} 张处于受保护引用状态，已自动跳过）。`
+          : "当前相册均符合保留策略，无需清理。";
+      setNotice(summary);
+      if (purged > 0) await loadAlbum(ticket, false);
+    } catch (error) {
+      if (live(ticket)) setNotice(errorText(error, "相册清理执行失败，请稍后重试。"), true);
+    } finally {
+      if (live(ticket)) { state.action = ""; render(); }
+    }
+  }
+
   async function refresh() {
     const current = product();
     const nextScope = current?.scopeKey?.() || "";
@@ -658,7 +765,7 @@ window.CompanionImageMaterialsPage = (() => {
     }
     render();
     if (!nextScope || !role()?.image_material_api) return;
-    await Promise.allSettled([loadInventory(ticket), loadAlbum(ticket), loadOutfitPhoto(ticket)]);
+    await Promise.allSettled([loadInventory(ticket), loadAlbum(ticket), loadOutfitPhoto(ticket), loadRetention(ticket)]);
   }
 
   async function registerReference() {
@@ -896,6 +1003,17 @@ window.CompanionImageMaterialsPage = (() => {
     }
     if (target.matches("[data-im-wardrobe-description]")) state.wardrobeDescription = target.value;
     if (target.matches("[data-im-wardrobe-tags]")) state.wardrobeTags = target.value;
+    if (target.matches("[data-im-retention-field]")) {
+      const field = target.dataset.imRetentionField;
+      if (field === "retention_days") state.retentionDays = target.value;
+      if (field === "retention_max_count") state.retentionMaxCount = target.value;
+      const saveBtn = state.root?.querySelector?.("[data-im-retention-save]");
+      if (saveBtn) {
+        const d = Number.parseInt(String(state.retentionDays || "0"), 10);
+        const m = Number.parseInt(String(state.retentionMaxCount || "0"), 10);
+        saveBtn.disabled = Boolean(state.action) || state.retentionLoading || (d === state.retentionBaseDays && m === state.retentionBaseMaxCount);
+      }
+    }
   }
   function change(event) {
     const target = event.target;
@@ -929,11 +1047,13 @@ window.CompanionImageMaterialsPage = (() => {
     if (target.matches("[data-im-wardrobe-asset]")) { state.wardrobeAssetId = target.value; render(); }
   }
   function click(event) {
-    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit]");
+    const target = event.target.closest("[data-im-open-ref],[data-im-open-outfit],[data-im-refresh],[data-im-load-more],[data-im-select],[data-im-register],[data-im-upload],[data-im-save-gallery],[data-im-move-ref],[data-im-edit-ref],[data-im-quick-roles],[data-im-save-ref],[data-im-cancel-edit],[data-im-withdraw-ref],[data-im-wardrobe-submit],[data-im-withdraw-wardrobe],[data-im-daily],[data-im-toggle-upload],[data-im-toggle-wardrobe],[data-im-toggle-withdrawn-wardrobe],[data-im-generate-outfit],[data-im-retention-save],[data-im-retention-apply]");
     if (!target || !state.root?.contains(target) || target.disabled) return;
     if (target.matches("[data-im-open-ref]")) { openReferenceLightbox(target.dataset.imOpenRef); return; }
     if (target.matches("[data-im-open-outfit]")) { openOutfitLightbox(); return; }
     if (state.action) return;
+    if (target.matches("[data-im-retention-save]")) { void saveRetention(); return; }
+    if (target.matches("[data-im-retention-apply]")) { void applyRetention(); return; }
     if (target.matches("[data-im-toggle-upload]")) { state.uploadOpen = !state.uploadOpen; render(); return; }
     if (target.matches("[data-im-toggle-wardrobe]")) { state.wardrobeOpen = !state.wardrobeOpen; render(); return; }
     if (target.matches("[data-im-toggle-withdrawn-wardrobe]")) { state.showWithdrawnWardrobe = !state.showWithdrawnWardrobe; render(); return; }
@@ -973,13 +1093,15 @@ window.CompanionImageMaterialsPage = (() => {
     state.wardrobeName = ""; state.wardrobeDescription = ""; state.wardrobeTags = ""; state.wardrobeAssetId = ""; state.wardrobeKey = operationKey("wardrobe");
     state.action = ""; setNotice("");
     state.uploadOpen = false; state.wardrobeOpen = false; state.showWithdrawnWardrobe = false;
+    state.retentionDays = "0"; state.retentionMaxCount = "0"; state.retentionBaseDays = 0; state.retentionBaseMaxCount = 0;
+    state.retentionLoaded = false; state.retentionLoading = false;
     if (!state.root) return;
     state.abort = new AbortController();
     state.root.addEventListener("click", click, {signal: state.abort.signal});
     state.root.addEventListener("input", input, {signal: state.abort.signal});
     state.root.addEventListener("change", change, {signal: state.abort.signal});
     render();
-    if (state.scope && role()?.image_material_api) { const ticket = state.ticket; Promise.allSettled([loadInventory(ticket), loadAlbum(ticket), loadOutfitPhoto(ticket)]); }
+    if (state.scope && role()?.image_material_api) { const ticket = state.ticket; Promise.allSettled([loadInventory(ticket), loadAlbum(ticket), loadOutfitPhoto(ticket), loadRetention(ticket)]); }
   }
 
   function unmount() {
@@ -1026,6 +1148,28 @@ window.CompanionImageMaterialsPage = (() => {
       help: "指定角色画图时的基础身份立绘参考，并维护日常衣柜装扮条目。",
       aliases: ["基础身份参考", "基础参考图", "衣柜条目", "衣柜条目管理"],
       location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: "#imageMaterialsWorkspace" },
+    },
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "album_retention",
+      sectionTitle: "产出相册保留策略",
+      field: "image.album.retention_days",
+      label: "产出相册自动保留天数（超期清理）",
+      help: "按天数自动清理过期的非受保护产出相册图片；设为 0 表示不限制。",
+      aliases: ["相册保留", "相册保留天数", "产出相册清理", "相册自动清理", "album retention", "album", "retention_days", "image.album.retention_days"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_days"], #imageMaterialsWorkspace' },
+    },
+    {
+      group: "materials.surface",
+      groupTitle: "产出 · 参考素材与衣柜",
+      section: "album_retention",
+      sectionTitle: "产出相册保留策略",
+      field: "image.album.retention_max_count",
+      label: "产出相册最大保留张数（超量清理）",
+      help: "限制产出相册保留的最大图片数量，超出后清理最旧的非受保护图片；设为 0 表示不限制。",
+      aliases: ["相册保留", "相册最大张数", "相册保留数量", "产出相册清理", "相册张数上限", "album retention", "album", "retention_max_count", "image.album.retention_max_count"],
+      location: { next: "manage", tab: "output", outputTab: "materials", root: "#imageMaterialsWorkspace", selector: '[data-im-retention-field="retention_max_count"], #imageMaterialsWorkspace' },
     },
   ]);
 
