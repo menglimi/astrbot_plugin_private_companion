@@ -19,12 +19,18 @@ Key invariants:
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
 import math
+from pathlib import Path
+import sqlite3
+import struct
+import threading
+import time
 from time import perf_counter
 from typing import Any
 
@@ -35,7 +41,11 @@ except Exception:  # pragma: no cover - stdlib fallback when numpy is absent
 
 
 DEFAULT_PROTOTYPE_THRESHOLD: float = 0.62
+DEFAULT_EMBED_BATCH_SIZE: int = 32
+_MAX_EMBED_BATCH_SIZE: int = 64
 _DEFAULT_CACHE_SIZE: int = 32
+_CENTROID_BLOB_MAGIC: bytes = b"F32C\x01"
+_CENTROID_TABLE_NAME: str = "prototype_router_centroids"
 
 
 @dataclass(frozen=True)
@@ -122,6 +132,215 @@ def _routes_digest(routes: Sequence[PrototypeRoute]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
 
+def _encode_centroids_blob(centroids: Mapping[str, Sequence[float]]) -> tuple[int, bytes] | None:
+    """Pack route centroids into a compact little-endian float32 binary envelope."""
+    route_names: list[str] = []
+    rows: list[list[float]] = []
+    dims: int | None = None
+    for name in sorted(centroids):
+        vec = _extract_embedding_vector(centroids[name])
+        if vec is None:
+            continue
+        if dims is None:
+            dims = len(vec)
+        elif len(vec) != dims:
+            return None
+        route_names.append(str(name))
+        rows.append(vec)
+    if not rows or not dims:
+        return None
+    header = json.dumps(
+        {"routes": route_names, "dims": dims},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if _np is not None:
+        matrix_bytes = _np.asarray(rows, dtype="<f4").tobytes()
+    else:
+        flat: list[float] = []
+        for row in rows:
+            flat.extend(row)
+        matrix_bytes = struct.pack("<" + "f" * len(flat), *flat)
+    blob = _CENTROID_BLOB_MAGIC + struct.pack("<I", len(header)) + header + matrix_bytes
+    return dims, blob
+
+
+def _decode_centroids_blob(blob: Any) -> dict[str, list[float]] | None:
+    """Decode a compact float32 binary centroid blob with strict validation."""
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        return None
+    mv = memoryview(blob)
+    magic_len = len(_CENTROID_BLOB_MAGIC)
+    if len(mv) < magic_len + 4 or mv[:magic_len].tobytes() != _CENTROID_BLOB_MAGIC:
+        return None
+    header_len = struct.unpack("<I", mv[magic_len : magic_len + 4])[0]
+    body_start = magic_len + 4 + header_len
+    if header_len == 0 or body_start > len(mv):
+        return None
+    try:
+        meta = json.loads(bytes(mv[magic_len + 4 : body_start]).decode("utf-8"))
+    except (TypeError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    routes = meta.get("routes")
+    dims = meta.get("dims")
+    if (
+        not isinstance(routes, list)
+        or not routes
+        or not all(isinstance(r, str) and r for r in routes)
+        or type(dims) is not int
+        or dims <= 0
+    ):
+        return None
+    expected_bytes = len(routes) * dims * 4
+    payload = mv[body_start:]
+    if len(payload) != expected_bytes:
+        return None
+    if _np is not None:
+        arr = _np.frombuffer(payload, dtype="<f4").reshape(len(routes), dims)
+        if not bool(_np.all(_np.isfinite(arr))):
+            return None
+        return {name: arr[idx].tolist() for idx, name in enumerate(routes)}
+    values = struct.unpack("<" + "f" * (len(routes) * dims), payload)
+    if any(not math.isfinite(v) for v in values):
+        return None
+    out: dict[str, list[float]] = {}
+    for idx, name in enumerate(routes):
+        offset = idx * dims
+        out[name] = list(values[offset : offset + dims])
+    return out
+
+
+class SQLitePrototypeCentroidStore:
+    """Lightweight atomic SQLite persistence for precomputed prototype centroids.
+
+    Keyed by ``(router_namespace, model_fingerprint, prototype_schema_hash)`` so
+    restarts never recompute 132+ anchor embeddings while automatically invalidating
+    whenever the embedding model or prototype route schema changes.
+    """
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        table_name: str = _CENTROID_TABLE_NAME,
+        timeout_seconds: float = 5.0,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.table_name = str(table_name or _CENTROID_TABLE_NAME)
+        if not self.table_name.replace("_", "").isalnum():
+            raise ValueError("invalid SQLite centroid table name")
+        self.timeout_seconds = max(0.5, float(timeout_seconds))
+        self._lock = threading.Lock()
+        self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=self.timeout_seconds)
+        conn.execute("PRAGMA busy_timeout = 5000")
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    def _ensure_table(self, conn: sqlite3.Connection) -> None:
+        if self._initialized:
+            return
+        conn.execute(
+            f"""CREATE TABLE IF NOT EXISTS {self.table_name} (
+                router_namespace TEXT NOT NULL,
+                model_fingerprint TEXT NOT NULL,
+                prototype_schema_hash TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                payload BLOB NOT NULL,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (router_namespace, model_fingerprint, prototype_schema_hash)
+            )"""
+        )
+        self._initialized = True
+
+    def load(
+        self,
+        *,
+        router_namespace: str,
+        model_fingerprint: str,
+        schema_hash: str,
+        expected_routes: Sequence[str] | None = None,
+    ) -> dict[str, list[float]] | None:
+        ns = str(router_namespace or "default").strip()
+        fp = str(model_fingerprint or "").strip()
+        sh = str(schema_hash or "").strip()
+        if not ns or not fp or not sh:
+            return None
+        try:
+            with self._lock:
+                if not self.db_path.exists():
+                    return None
+                conn = self._connect()
+                try:
+                    with conn:
+                        self._ensure_table(conn)
+                        row = conn.execute(
+                            f"SELECT dims, payload FROM {self.table_name} "
+                            "WHERE router_namespace = ? AND model_fingerprint = ? AND prototype_schema_hash = ?",
+                            (ns, fp, sh),
+                        ).fetchone()
+                finally:
+                    conn.close()
+            if row is None:
+                return None
+            stored_dims, payload = row
+            decoded = _decode_centroids_blob(payload)
+            if not decoded:
+                return None
+            if any(len(vec) != int(stored_dims) for vec in decoded.values()):
+                return None
+            if expected_routes is not None:
+                expected_set = {str(r) for r in expected_routes}
+                if not expected_set.issubset(decoded.keys()):
+                    return None
+            return decoded
+        except Exception:
+            return None
+
+    def save(
+        self,
+        *,
+        router_namespace: str,
+        model_fingerprint: str,
+        schema_hash: str,
+        centroids: Mapping[str, Sequence[float]],
+    ) -> bool:
+        ns = str(router_namespace or "default").strip()
+        fp = str(model_fingerprint or "").strip()
+        sh = str(schema_hash or "").strip()
+        if not ns or not fp or not sh or not centroids:
+            return False
+        packed = _encode_centroids_blob(centroids)
+        if packed is None:
+            return False
+        dims, blob = packed
+        try:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    with conn:
+                        self._ensure_table(conn)
+                        conn.execute(
+                            f"""INSERT OR REPLACE INTO {self.table_name}
+                                (router_namespace, model_fingerprint, prototype_schema_hash, dims, payload, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?)""",
+                            (ns, fp, sh, dims, sqlite3.Binary(blob), time.time()),
+                        )
+                finally:
+                    conn.close()
+            return True
+        except Exception:
+            return False
+
+
 class SemanticPrototypeRouter:
     """Normalized centroid router with strict Fail-Open safety threshold ``tau``."""
 
@@ -181,6 +400,19 @@ class SemanticPrototypeRouter:
     @property
     def route_names(self) -> tuple[str, ...]:
         return tuple(self._route_names)
+
+    @property
+    def abstain_route_names(self) -> frozenset[str]:
+        return frozenset(
+            name for name, is_abstain in zip(self._route_names, self._abstain_flags) if is_abstain
+        )
+
+    def export_centroids(self) -> dict[str, list[float]]:
+        """Export unit-normalized route centroids as plain float lists."""
+        return {
+            name: list(row)
+            for name, row in zip(self._route_names, self._centroids_py)
+        }
 
     @classmethod
     def from_anchor_vectors(
@@ -242,8 +474,9 @@ class SemanticPrototypeRouter:
         threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
         model_id: str = "",
         min_margin: float = 0.0,
+        batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
     ) -> "SemanticPrototypeRouter":
-        """Embed all route anchors in a single batched call and compute centroids."""
+        """Embed all route anchors in bounded chunks (``<=32`` default) and compute centroids."""
         texts: list[str] = []
         slices: list[tuple[str, int, int]] = []
         for spec in routes:
@@ -252,9 +485,14 @@ class SemanticPrototypeRouter:
             slices.append((spec.name, start, len(texts)))
         if not texts:
             return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
-        raw_vectors = await embed_fn(texts)
-        if not isinstance(raw_vectors, Sequence) or len(raw_vectors) != len(texts):
-            return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
+        chunk_size = max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size or DEFAULT_EMBED_BATCH_SIZE)))
+        raw_vectors: list[Any] = []
+        for offset in range(0, len(texts), chunk_size):
+            chunk = texts[offset : offset + chunk_size]
+            chunk_vectors = await embed_fn(chunk)
+            if not isinstance(chunk_vectors, Sequence) or len(chunk_vectors) != len(chunk):
+                return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
+            raw_vectors.extend(chunk_vectors)
         grouped: dict[str, list[Any]] = {}
         for name, start, end in slices:
             grouped[name] = list(raw_vectors[start:end])
@@ -370,11 +608,74 @@ class SemanticPrototypeRouter:
 
 
 class PrototypeRouterCache:
-    """Bounded LRU cache for built ``SemanticPrototypeRouter`` instances per embedding model."""
+    """Bounded LRU cache with optional SQLite centroid persistence per embedding model."""
 
-    def __init__(self, *, max_entries: int = _DEFAULT_CACHE_SIZE) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = _DEFAULT_CACHE_SIZE,
+        db_path: str | Path | None = None,
+        router_namespace: str = "default",
+        batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
+    ) -> None:
         self._max_entries = max(4, int(max_entries))
-        self._entries: OrderedDict[tuple[str, str], SemanticPrototypeRouter] = OrderedDict()
+        self._entries: OrderedDict[tuple[str, str, str], SemanticPrototypeRouter] = OrderedDict()
+        self._db_path: Path | None = Path(db_path) if db_path else None
+        self._router_namespace: str = str(router_namespace or "default").strip() or "default"
+        self._batch_size: int = max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size or DEFAULT_EMBED_BATCH_SIZE)))
+        self._stores: dict[str, SQLitePrototypeCentroidStore] = {}
+        self._inflight: dict[tuple[int, str, str, str], asyncio.Future] = {}
+
+    def configure_persistence(
+        self,
+        db_path: str | Path | None,
+        *,
+        router_namespace: str | None = None,
+    ) -> None:
+        """Configure or clear optional SQLite centroid persistence path."""
+        self._db_path = Path(db_path) if db_path else None
+        if router_namespace is not None:
+            self._router_namespace = str(router_namespace or "default").strip() or "default"
+
+    def _store_for(self, db_path: str | Path | None) -> SQLitePrototypeCentroidStore | None:
+        resolved = Path(db_path) if db_path else self._db_path
+        if resolved is None:
+            return None
+        key = str(resolved)
+        store = self._stores.get(key)
+        if store is None:
+            store = SQLitePrototypeCentroidStore(resolved)
+            self._stores[key] = store
+        return store
+
+    @staticmethod
+    def _with_thresholds(
+        router: SemanticPrototypeRouter,
+        *,
+        routes: Sequence[PrototypeRoute],
+        threshold: float,
+        min_margin: float,
+    ) -> SemanticPrototypeRouter:
+        if (
+            abs(router.threshold - float(threshold)) <= 1e-9
+            and abs(router.min_margin - max(0.0, float(min_margin))) <= 1e-9
+        ):
+            return router
+        return SemanticPrototypeRouter(
+            routes=routes,
+            centroids=router.export_centroids(),
+            threshold=threshold,
+            model_id=router.model_id,
+            min_margin=min_margin,
+        )
+
+    def _remember(self, key: tuple[str, str, str], router: SemanticPrototypeRouter) -> None:
+        if not router.is_ready:
+            return
+        self._entries[key] = router
+        self._entries.move_to_end(key)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
 
     async def get_or_build(
         self,
@@ -384,24 +685,81 @@ class PrototypeRouterCache:
         embed_fn: Callable[[list[str]], Awaitable[Sequence[Any]]],
         threshold: float = DEFAULT_PROTOTYPE_THRESHOLD,
         min_margin: float = 0.0,
+        db_path: str | Path | None = None,
+        router_namespace: str | None = None,
+        batch_size: int | None = None,
     ) -> SemanticPrototypeRouter:
-        key = (str(model_id or ""), _routes_digest(routes))
+        ns = str(router_namespace or self._router_namespace or "default").strip() or "default"
+        model_fp = str(model_id or "").strip()
+        schema_hash = _routes_digest(routes)
+        key = (ns, model_fp, schema_hash)
+
         cached = self._entries.get(key)
         if cached is not None:
             self._entries.move_to_end(key)
-            return cached
-        router = await SemanticPrototypeRouter.build_from_embedder(
-            routes,
-            embed_fn,
-            threshold=threshold,
-            model_id=model_id,
-            min_margin=min_margin,
-        )
-        if router.is_ready:
-            self._entries[key] = router
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-        return router
+            return self._with_thresholds(cached, routes=routes, threshold=threshold, min_margin=min_margin)
+
+        store = self._store_for(db_path)
+        if store is not None and model_fp:
+            persisted = store.load(
+                router_namespace=ns,
+                model_fingerprint=model_fp,
+                schema_hash=schema_hash,
+                expected_routes=[r.name for r in routes],
+            )
+            if persisted is not None:
+                loaded_router = SemanticPrototypeRouter(
+                    routes=routes,
+                    centroids=persisted,
+                    threshold=threshold,
+                    model_id=model_fp,
+                    min_margin=min_margin,
+                )
+                if loaded_router.is_ready:
+                    self._remember(key, loaded_router)
+                    return loaded_router
+
+        loop = asyncio.get_running_loop()
+        inflight_key = (id(loop), ns, model_fp, schema_hash)
+        existing_future = self._inflight.get(inflight_key)
+        if existing_future is not None:
+            shared_router = await asyncio.shield(existing_future)
+            return self._with_thresholds(shared_router, routes=routes, threshold=threshold, min_margin=min_margin)
+
+        future: asyncio.Future = loop.create_future()
+        self._inflight[inflight_key] = future
+        eff_batch = self._batch_size if batch_size is None else max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size)))
+        try:
+            router = await SemanticPrototypeRouter.build_from_embedder(
+                routes,
+                embed_fn,
+                threshold=threshold,
+                model_id=model_fp,
+                min_margin=min_margin,
+                batch_size=eff_batch,
+            )
+            if router.is_ready:
+                self._remember(key, router)
+                if store is not None and model_fp:
+                    store.save(
+                        router_namespace=ns,
+                        model_fingerprint=model_fp,
+                        schema_hash=schema_hash,
+                        centroids=router.export_centroids(),
+                    )
+            if not future.done():
+                future.set_result(router)
+            return router
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+                # Mark exception retrieved in case no concurrent waiter awaits this future.
+                if not future.cancelled():
+                    future.exception()
+            raise
+        finally:
+            if self._inflight.get(inflight_key) is future:
+                self._inflight.pop(inflight_key, None)
 
     def clear(self) -> None:
         self._entries.clear()
@@ -755,14 +1113,17 @@ OFFLINE_DEBOUNCE_HOLD_ROUTES: tuple[PrototypeRoute, ...] = (
 
 
 from .qq_emoji_prototypes import (  # noqa: E402
+    QQ_BUBBLE_EMOJI_ABSTAIN_ROUTE_NAMES,
     QQ_BUBBLE_EMOJI_MIN_MARGIN,
     QQ_BUBBLE_EMOJI_ROUTES,
     QQ_BUBBLE_EMOJI_SPECS,
     QQ_BUBBLE_EMOJI_THRESHOLD,
+    QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
 )
 
 
 __all__ = [
+    "DEFAULT_EMBED_BATCH_SIZE",
     "DEFAULT_PROTOTYPE_THRESHOLD",
     "OFFLINE_AFFECT_CUE_ROUTES",
     "OFFLINE_DEBOUNCE_HOLD_ROUTES",
@@ -773,10 +1134,13 @@ __all__ = [
     "PrototypeMatch",
     "PrototypeRoute",
     "PrototypeRouterCache",
+    "QQ_BUBBLE_EMOJI_ABSTAIN_ROUTE_NAMES",
     "QQ_BUBBLE_EMOJI_MIN_MARGIN",
     "QQ_BUBBLE_EMOJI_ROUTES",
     "QQ_BUBBLE_EMOJI_SPECS",
     "QQ_BUBBLE_EMOJI_THRESHOLD",
+    "QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES",
     "REACTION_EMOTION_ROUTES",
+    "SQLitePrototypeCentroidStore",
     "SemanticPrototypeRouter",
 ]
