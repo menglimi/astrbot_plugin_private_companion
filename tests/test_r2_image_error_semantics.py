@@ -249,6 +249,69 @@ class EndpointClassificationTests(FakeHttpCase):
             self.assertEqual(download["kwargs"].get("proxy"), proxy)
             self.assertNotIn("headers", download["kwargs"])
 
+    async def test_compatible_gateway_accepts_image_result_aliases(self):
+        image_url = "https://cdn.example.test/image.png"
+        image_b64 = base64.b64encode(PNG_BYTES).decode("ascii").rstrip("=")
+        image_data_url = "data:image/png;base64," + image_b64
+        self.http.reply(image_url, FakeResponse(PNG_BYTES))
+        for payload in (
+            {"data": [{"b64": image_b64}]},
+            {"data": [{"image_base64": image_b64}]},
+            {"data": [{"base64": image_b64}]},
+            {"data": [{"url": image_data_url}]},
+            {"data": [{"image_url": {"url": image_url}}]},
+            {"data": {"image_urls": [image_url]}},
+            {"results": {"images": [image_data_url]}},
+            {"output": [{"type": "image_generation_call", "result": image_b64}]},
+        ):
+            with self.subTest(shape=tuple(payload)):
+                self.http.reply(generate_url(), FakeResponse(json.dumps(payload).encode("utf-8")))
+                result = await self.run_online(endpoint())
+                self.assertEqual(result.images, (PNG_BYTES,))
+
+    async def test_compatible_gateway_sse_preserves_complete_image_before_metadata(self):
+        image_b64 = base64.b64encode(PNG_BYTES).decode("ascii").rstrip("=")
+        stream = (
+            'event: image_generation.partial_image\r\ndata: {"b64_json":"YWJj"}\r\n\r\n'
+            'event: image_generation.completed\r\ndata: {"data":[\r\n'
+            f'data: {{"b64_json":"{image_b64}"}}]}}\r\n\r\n'
+            'data: {"usage":{"output_tokens":10}}\r\n\r\n'
+            'data: [DONE]\r\n'
+        )
+        self.http.reply(generate_url(), FakeResponse(
+            stream.encode("utf-8"), headers={"Content-Type": "text/event-stream"},
+        ))
+
+        result = await self.run_online(endpoint())
+        self.assertEqual(result.images, (PNG_BYTES,))
+        self.assertEqual(len(self.http.posts()), 1)
+
+    async def test_preview_error_and_non_image_metadata_do_not_trigger_download(self):
+        link = "https://cdn.example.test/metadata.json"
+        stream = (
+            'event: image_generation.completed\ndata: {"b64_json":"YWJj"}\n\n'
+            'event: error\ndata: {"message":"upstream returned an error"}\n'
+        )
+        for body in (
+            {"status": "processing", "data": [{"url": link}]},
+            {"error": {"message": "upstream returned an error"}, "data": [{"url": link}]},
+            {"url": link},
+            {"results": [{"url": link}]},
+            {"output": [{"type": "input_image", "image_url": link}]},
+            {"data": [{"type": "input_image", "url": link}]},
+            {"data": [{"type": "image_generation.partial_image", "b64_json": "YWJj"}]},
+            'event: image_generation.partial_image\ndata: {"b64_json":"YWJj"}\n',
+            stream,
+        ):
+            with self.subTest(shape=tuple(body) if isinstance(body, dict) else "sse"):
+                self.http.calls.clear()
+                raw = (json.dumps(body) if isinstance(body, dict) else body).encode("utf-8")
+                self.http.reply(generate_url(), FakeResponse(raw))
+                with self.assertRaises(NativeImageError) as caught:
+                    await self.run_online(endpoint())
+                self.assertEqual(caught.exception.diagnostics[0]["reason"], "image_entries_missing")
+                self.assertEqual([call["method"] for call in self.http.calls], ["POST"])
+
     async def test_successful_http_unparsable_body_keeps_only_redacted_shape_diagnostics(self):
         config = endpoint()
         response_body = b"data: [private prompt and base64 must not be recorded]"
