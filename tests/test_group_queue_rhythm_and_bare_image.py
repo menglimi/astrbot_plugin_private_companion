@@ -645,7 +645,7 @@ class EventLoopStallWatchdogTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_grace_window_suppresses_cold_boot_warnings_and_alerts_after_warmup(self):
         default_wd = EventLoopStallWatchdog(name="default-grace")
-        self.assertEqual(default_wd.snapshot()["startup_grace_ms"], 15000)
+        self.assertEqual(default_wd.snapshot()["startup_grace_ms"], 20000)
         with self.assertRaises(ValueError):
             EventLoopStallWatchdog(startup_grace_seconds=-1.0)
 
