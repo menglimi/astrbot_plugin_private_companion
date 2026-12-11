@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_CHECK_INTERVAL_SECONDS = 0.5
 DEFAULT_STALL_THRESHOLD_SECONDS = 0.5
 DEFAULT_MIN_LOG_INTERVAL_SECONDS = 2.0
+DEFAULT_STARTUP_GRACE_SECONDS = 15.0
 DEFAULT_MAX_RECORDS = 64
 _MAX_TASK_SAMPLE = 6
 
@@ -54,6 +55,7 @@ class EventLoopStallWatchdog:
         check_interval_seconds: float = DEFAULT_CHECK_INTERVAL_SECONDS,
         stall_threshold_seconds: float = DEFAULT_STALL_THRESHOLD_SECONDS,
         min_log_interval_seconds: float = DEFAULT_MIN_LOG_INTERVAL_SECONDS,
+        startup_grace_seconds: float = DEFAULT_STARTUP_GRACE_SECONDS,
         max_records: int = DEFAULT_MAX_RECORDS,
         on_stall: Callable[[EventLoopStallRecord], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -64,16 +66,21 @@ class EventLoopStallWatchdog:
             raise ValueError("stall_threshold_seconds must be positive")
         if min_log_interval_seconds < 0:
             raise ValueError("min_log_interval_seconds must be non-negative")
+        if startup_grace_seconds < 0:
+            raise ValueError("startup_grace_seconds must be non-negative")
         self._name = str(name or "companion").strip() or "companion"
         self._interval = float(check_interval_seconds)
         self._threshold = float(stall_threshold_seconds)
         self._min_log_interval = float(min_log_interval_seconds)
+        self._startup_grace = float(startup_grace_seconds)
         self._on_stall = on_stall
         self._clock = clock
         self._records: deque[EventLoopStallRecord] = deque(maxlen=max(1, int(max_records)))
         self._task: asyncio.Task[Any] | None = None
         self._stopping = False
+        self._started_at: float | None = None
         self._stall_count = 0
+        self._startup_grace_stalls = 0
         self._max_lag_seconds = 0.0
         self._last_log_at = -1e9
         self._ticks = 0
@@ -93,11 +100,19 @@ class EventLoopStallWatchdog:
             except RuntimeError:
                 return False
         self._stopping = False
+        self._started_at = self._clock()
         self._task = target_loop.create_task(
             self._run(),
             name=f"companion-event-loop-watchdog:{self._name}",
         )
         return True
+
+    def in_startup_grace(self, now: float | None = None) -> bool:
+        """Whether the watchdog is still inside its cold-boot warmup grace window."""
+        if self._startup_grace <= 0.0 or self._started_at is None:
+            return False
+        current = self._clock() if now is None else float(now)
+        return (current - self._started_at) < self._startup_grace
 
     async def stop(self) -> None:
         """Stop monitoring cleanly and await task cancellation."""
@@ -179,6 +194,19 @@ class EventLoopStallWatchdog:
             self._ticks += 1
             lag = max(0.0, now - expected_at)
             if lag >= self._threshold:
+                if self.in_startup_grace(now):
+                    self._startup_grace_stalls += 1
+                    remaining_ms = round(
+                        max(0.0, self._startup_grace - (now - float(self._started_at or now))) * 1000
+                    )
+                    logger.debug(
+                        "[CompanionV2] 启动预热期内跳过事件循环卡顿告警 watchdog=%s lag_ms=%d "
+                        "grace_remaining_ms=%d",
+                        self._name,
+                        round(lag * 1000),
+                        remaining_ms,
+                    )
+                    continue
                 self._record_stall(lag, now)
 
     def snapshot(self) -> dict[str, Any]:
@@ -188,8 +216,10 @@ class EventLoopStallWatchdog:
             "running": self.running,
             "check_interval_ms": round(self._interval * 1000),
             "stall_threshold_ms": round(self._threshold * 1000),
+            "startup_grace_ms": round(self._startup_grace * 1000),
             "ticks": self._ticks,
             "stall_count": self._stall_count,
+            "startup_grace_stalls": self._startup_grace_stalls,
             "max_lag_ms": round(self._max_lag_seconds * 1000),
             "recent_stalls": [
                 {

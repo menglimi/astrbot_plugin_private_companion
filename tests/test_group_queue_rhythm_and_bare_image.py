@@ -496,6 +496,7 @@ class EventLoopStallWatchdogTests(unittest.IsolatedAsyncioTestCase):
             check_interval_seconds=0.02,
             stall_threshold_seconds=0.05,
             min_log_interval_seconds=0.0,
+            startup_grace_seconds=0.0,
             on_stall=stalls.append,
         )
         self.assertTrue(watchdog.start())
@@ -510,6 +511,51 @@ class EventLoopStallWatchdogTests(unittest.IsolatedAsyncioTestCase):
         snap = watchdog.snapshot()
         self.assertGreaterEqual(snap["stall_count"], 1)
         self.assertGreaterEqual(snap["max_lag_ms"], 50)
+
+    async def test_startup_grace_window_suppresses_cold_boot_warnings_and_alerts_after_warmup(self):
+        default_wd = EventLoopStallWatchdog(name="default-grace")
+        self.assertEqual(default_wd.snapshot()["startup_grace_ms"], 15000)
+        with self.assertRaises(ValueError):
+            EventLoopStallWatchdog(startup_grace_seconds=-1.0)
+
+        stalls = []
+        now = [100.0]
+        watchdog = EventLoopStallWatchdog(
+            name="grace-loop",
+            check_interval_seconds=0.01,
+            stall_threshold_seconds=0.05,
+            min_log_interval_seconds=0.0,
+            startup_grace_seconds=15.0,
+            on_stall=stalls.append,
+            clock=lambda: now[0],
+        )
+        # Simulate ticks inside the 15s cold-boot grace window: zero WARNING, counted as startup_grace_stalls.
+        real_sleep = asyncio.sleep
+        step = [0]
+
+        async def _fake_sleep(_interval):
+            step[0] += 1
+            if step[0] == 1:
+                now[0] += 0.25  # +0.24s lag while elapsed=0.25s < 15.0s -> suppressed
+            elif step[0] == 2:
+                now[0] = 116.0  # advance past 15s warmup grace with large lag -> warns!
+            else:
+                watchdog._stopping = True
+            await real_sleep(0)
+
+        with patch("astrbot_host.event_loop_watchdog.asyncio.sleep", side_effect=_fake_sleep):
+            with self.assertLogs("astrbot_host.event_loop_watchdog", level="WARNING") as captured:
+                self.assertTrue(watchdog.start())
+                while watchdog.running:
+                    await real_sleep(0.005)
+                await watchdog.stop()
+
+        self.assertEqual(len(captured.records), 1)
+        self.assertIn("事件循环卡顿告警", captured.records[0].getMessage())
+        self.assertEqual(len(stalls), 1)
+        snap = watchdog.snapshot()
+        self.assertEqual(snap["startup_grace_stalls"], 1)
+        self.assertEqual(snap["stall_count"], 1)
 
 
 if __name__ == "__main__":
