@@ -131,6 +131,27 @@ class CEPGameProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(missing["ready"])
         self.assertEqual(missing["reason"], "external_game_plugin_missing")
 
+    async def test_registered_provider_accepts_older_catalog_fields_and_async_status(self):
+        long_game_id = "long_game_" + "a" * 55
+        self.ext_api.mobile_status = AsyncMock(return_value={
+            "ready": True,
+            "games": [{"id": long_game_id, "name": "合作游戏"}, {"type": "disabled", "enabled": False}],
+        })
+        status = await self.bridge.status(TOKEN)
+        self.assertTrue(status["ready"])
+        self.assertEqual(status["games"], [long_game_id])
+        self.assertEqual(status["game_items"][0]["label"], "合作游戏")
+
+        self.ext_api.local_base_url = None
+        self.ext_api.room_server = SimpleNamespace(local_base_url=self.local_url)
+        self.assertEqual(external_game_local_base_url(self.controller.context), self.local_url)
+
+        self.ext_api.mobile_create_room.return_value = {
+            "game_id": "old-room-id", "url": self.local_url + "/room/tok", "game_type": long_game_id,
+        }
+        receipt = await self.bridge.create(TOKEN, "req-game-long", long_game_id, via_mobile_gateway=True)
+        self.assertEqual(receipt["result"]["room_id"], "old-room-id")
+
     async def test_create_supports_idempotency_conflict_and_legacy_prefix(self):
         first = await self.bridge.create(TOKEN, "req-game-1", "native_v2:gomoku", via_mobile_gateway=True)
         second = await self.bridge.create(TOKEN, "req-game-1", "gomoku", via_mobile_gateway=True)

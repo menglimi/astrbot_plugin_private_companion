@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections import OrderedDict
 import inspect
 import re
-from typing import Any
+from typing import Any, Awaitable
 from urllib.parse import urlsplit, urlunsplit
 
 from companion_v2.execution.models import TaskError
 from .mobile_together import MobileTogetherBridge, REQUEST_ID
 
-_GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_GAME_TYPE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_GAMES = 128
 _MAX_BLOCKERS = 4
@@ -97,10 +97,10 @@ def external_game_local_base_url(context: Any) -> str:
     discovered = discover_mobile_game_provider(context)
     provider = discovered[1] if discovered is not None else None
     getter = getattr(provider, "local_base_url", None) if provider is not None else None
-    if not callable(getter):
-        return ""
     try:
-        raw = getter()
+        raw = getter() if callable(getter) else None
+        if not raw and provider is not None:
+            raw = getattr(getattr(provider, "room_server", None), "local_base_url", None)
     except Exception:
         return ""
     return _validated_loopback_base(raw)
@@ -138,13 +138,13 @@ def _sanitize_game_items(raw_games: Any) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in raw_games:
-        if not isinstance(entry, dict) or entry.get("enabled") is not True:
+        if not isinstance(entry, dict) or entry.get("enabled", True) is not True:
             continue
-        game_type = str(entry.get("game_type") or "").strip()
+        game_type = str(entry.get("game_type") or entry.get("id") or entry.get("type") or "").strip()
         if not _GAME_TYPE_RE.fullmatch(game_type) or game_type in seen:
             continue
         seen.add(game_type)
-        label = _clean_text(entry.get("label"), 40) or game_type
+        label = _clean_text(entry.get("label") or entry.get("title") or entry.get("name"), 80) or game_type
         description = _clean_text(entry.get("description"), 120) or "星光游戏伴侣房间"
         raw_min_players = entry.get("min_players", 2)
         raw_max_players = entry.get("max_players", 2)
@@ -178,6 +178,48 @@ def _sanitize_game_items(raw_games: Any) -> list[dict[str, Any]]:
     return items
 
 
+
+def _unavailable_game_status(message: str, *, reason: str = "mobile_game_unavailable") -> dict[str, Any]:
+    return {
+        "matched": True,
+        "available": False,
+        "enabled": False,
+        "running": False,
+        "ready": False,
+        "games": [],
+        "game_items": [],
+        "blockers": [message],
+        "engine": "external_game_companion",
+        "reason": reason,
+    }
+
+
+def _format_game_status(provider_id: str, raw: Any) -> dict[str, Any]:
+    if type(raw) is not dict:
+        return _unavailable_game_status("外部游戏插件返回了无效状态")
+    game_items = _sanitize_game_items(raw.get("games"))
+    enabled = raw.get("enabled", True) is True
+    ready = enabled and raw.get("ready") is True and bool(game_items)
+    raw_blockers = raw.get("blockers") if isinstance(raw.get("blockers"), list) else []
+    blockers = [text for entry in raw_blockers[:_MAX_BLOCKERS] if (text := _clean_text(entry, 120))]
+    if not ready and not blockers:
+        blockers = ["外部游戏房间服务未启用" if not enabled else "外部游戏插件暂无可用游戏"]
+    return {
+        "matched": True,
+        "available": raw.get("available", True) is True,
+        "enabled": enabled,
+        "running": raw.get("running") is True,
+        "ready": ready,
+        "games": [item["game_type"] for item in game_items],
+        "game_items": game_items,
+        "blockers": [] if ready else blockers,
+        "engine": "external_game_companion",
+        "provider_id": provider_id,
+        "reason": None if ready else ("mobile_game_disabled" if not enabled else "mobile_game_unavailable"),
+    }
+
+
+
 class MobileGameBridge(MobileTogetherBridge):
     """Delegate authenticated paired-phone game calls to the active CEP provider."""
 
@@ -206,74 +248,36 @@ class MobileGameBridge(MobileTogetherBridge):
                 or current_provider_ref[1] is not provider_ref[1]):
             raise TaskError("mobile_v2_provider_changed", "外部游戏插件已重载或停用")
 
-    def status(self, session_token: str) -> dict[str, Any]:
+    def status(self, session_token: str) -> dict[str, Any] | Awaitable[dict[str, Any]]:
         user_id = self._mobile_user(session_token)
-        if self._target_context(user_id) is None:
+        target = self._target_context(user_id)
+        if target is None:
             return {"matched": False, "ready": False, "games": [], "engine": "external_game_companion"}
         provider_ref = self._external_provider()
-        provider = provider_ref[1] if provider_ref is not None else None
-        status_fn = getattr(provider, "mobile_status", None) if provider is not None else None
+        status_fn = getattr(provider_ref[1], "mobile_status", None) if provider_ref is not None else None
         if not callable(status_fn):
-            return {
-                "matched": True,
-                "available": False,
-                "enabled": False,
-                "running": False,
-                "ready": False,
-                "games": [],
-                "game_items": [],
-                "blockers": ["请先安装并启用外部游戏插件 星光游戏伴侣"],
-                "engine": "external_game_companion",
-                "reason": "external_game_plugin_missing",
-            }
+            return _unavailable_game_status(
+                "请先安装并启用外部游戏插件 星光游戏伴侣", reason="external_game_plugin_missing"
+            )
         try:
             raw = _call_mobile_status(status_fn, user_id)
         except Exception:
-            return {
-                "matched": True,
-                "available": False,
-                "enabled": False,
-                "running": False,
-                "ready": False,
-                "games": [],
-                "game_items": [],
-                "blockers": ["外部游戏插件状态暂时不可读取"],
-                "engine": "external_game_companion",
-                "reason": "mobile_game_unavailable",
-            }
-        if type(raw) is not dict:
-            return {
-                "matched": True,
-                "available": False,
-                "enabled": False,
-                "running": False,
-                "ready": False,
-                "games": [],
-                "game_items": [],
-                "blockers": ["外部游戏插件返回了无效状态"],
-                "engine": "external_game_companion",
-                "reason": "mobile_game_unavailable",
-            }
-        game_items = _sanitize_game_items(raw.get("games"))
-        enabled = raw.get("enabled") is True
-        ready = raw.get("ready") is True and bool(game_items)
-        raw_blockers = raw.get("blockers") if isinstance(raw.get("blockers"), list) else []
-        blockers = [text for entry in raw_blockers[:_MAX_BLOCKERS] if (text := _clean_text(entry, 120))]
-        if not ready and not blockers:
-            blockers = ["外部游戏房间服务未启用" if not enabled else "外部游戏插件暂无可用游戏"]
-        return {
-            "matched": True,
-            "available": raw.get("available", True) is True,
-            "enabled": enabled,
-            "running": raw.get("running") is True,
-            "ready": ready,
-            "games": [item["game_type"] for item in game_items],
-            "game_items": game_items,
-            "blockers": blockers,
-            "engine": "external_game_companion",
-            "provider_id": provider_ref[0],
-            "reason": None if ready else ("mobile_game_disabled" if not enabled else "mobile_game_unavailable"),
-        }
+            return _unavailable_game_status("外部游戏插件状态暂时不可读取")
+        if not inspect.isawaitable(raw):
+            return _format_game_status(provider_ref[0], raw)
+
+        async def resolve_status():
+            session, application, context = target
+            try:
+                value = await raw
+                self._recheck_external_target(
+                    session_token, user_id, session, application, context, provider_ref
+                )
+            except Exception:
+                return _unavailable_game_status("外部游戏插件状态暂时不可读取")
+            return _format_game_status(provider_ref[0], value)
+
+        return resolve_status()
 
     async def create(self, session_token: str, request_id: str, kind: str,
                      *, via_mobile_gateway: bool = False) -> dict[str, Any]:
@@ -329,7 +333,7 @@ class MobileGameBridge(MobileTogetherBridge):
         )
         if type(raw) is not dict:
             raise TaskError("mobile_game_result_invalid", "外部游戏插件回执格式无效")
-        room_id = _clean_text(raw.get("room_id"), 128)
+        room_id = _clean_text(raw.get("room_id") or raw.get("game_id"), 128)
         url = _validated_room_url(raw.get("url"), require_loopback=bool(via_mobile_gateway))
         returned_kind = str(raw.get("game_type") or normalized_kind).strip()
         if not room_id or not url or not _GAME_TYPE_RE.fullmatch(returned_kind):
@@ -393,7 +397,7 @@ class MobileGameBridge(MobileTogetherBridge):
         )
         if type(raw) is not dict:
             raise TaskError("mobile_game_result_invalid", "外部游戏插件回执格式无效")
-        new_room_id = _clean_text(raw.get("room_id"), 128)
+        new_room_id = _clean_text(raw.get("room_id") or raw.get("game_id"), 128)
         url = _validated_room_url(raw.get("url"), require_loopback=bool(via_mobile_gateway))
         returned_kind = str(raw.get("game_type") or "").strip()
         if not new_room_id or not url or not _GAME_TYPE_RE.fullmatch(returned_kind):
