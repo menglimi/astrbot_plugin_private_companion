@@ -1225,6 +1225,45 @@ class CoreReplyToolSession:
         return {"state": "succeeded", "effect": "committed",
                 "payload": {"action": action, "target": user_id, "display": display}}
 
+    def _resolve_multitarget_member(self, hint: str, *, candidates: list[str] | None = None):
+        """Fallback member resolution using active non-recalled ``GROUP_MULTITARGET_EXTRA`` slots."""
+        getter = getattr(self.event, "get_extra", None)
+        if not callable(getter):
+            return None
+        try:
+            from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            bundle = getter(GROUP_MULTITARGET_EXTRA)
+        except Exception:
+            return None
+        if not isinstance(bundle, Mapping):
+            return None
+        active_rows: list[tuple[str, str]] = []
+        for slot in bundle.get("slots") or ():
+            if not isinstance(slot, Mapping) or slot.get("recalled"):
+                continue
+            sid = str(slot.get("sender_id") or "").strip()
+            if not sid.isdigit():
+                continue
+            name = str(slot.get("display_name") or "").strip()
+            active_rows.append((sid, name))
+        if not active_rows:
+            return None
+        if candidates:
+            cand_set = set(candidates)
+            narrowed = [(sid, name) for sid, name in active_rows if sid in cand_set]
+            unique = dict(narrowed)
+            if len(unique) == 1:
+                only_sid, only_name = next(iter(unique.items()))
+                return only_sid, only_name or hint
+            return None
+        exact = [(sid, name) for sid, name in active_rows if hint in (sid, name)]
+        matched = exact or [(sid, name) for sid, name in active_rows if hint and name and hint in name]
+        unique = dict(matched)
+        if len(unique) == 1:
+            only_sid, only_name = next(iter(unique.items()))
+            return only_sid, only_name or hint
+        return None
+
     async def _resolve_group_member(self, call, hint):
         """Resolve one group member by QQ, nickname, card or relationship alias via shared GroupRosterService."""
         scope = self.context.scope
@@ -1233,22 +1272,30 @@ class CoreReplyToolSession:
             return hint, hint
         from .group_roster import group_roster_service, sanitize_roster_text
         roster = group_roster_service(self.application)
-        snapshot = await roster.get_snapshot(
-            self.event,
-            call_action=call,
-            platform_id=scope.platform,
-            bot_self_id=scope.account_id,
-            group_id=group_id,
-            include_group_info=False,
-            pass_self_id=False,
-        )
-        if not snapshot.platform_roster_supported and not snapshot.members:
-            raise TaskError("interaction_member_unavailable", "读不到群成员列表，请直接给 QQ 号。")
-        rows = [
-            (member.user_id, member.nickname, member.card)
-            for member in snapshot.members
-            if member.user_id
-        ]
+        roster_error = False
+        rows = []
+        try:
+            snapshot = await roster.get_snapshot(
+                self.event,
+                call_action=call,
+                platform_id=scope.platform,
+                bot_self_id=scope.account_id,
+                group_id=group_id,
+                include_group_info=False,
+                pass_self_id=False,
+            )
+        except Exception:  # noqa: BLE001 - 读不到成员列表时尝试本轮多目标槽位回退，否则要求给 QQ
+            snapshot = None
+            roster_error = True
+        if snapshot is not None:
+            if not snapshot.platform_roster_supported and not snapshot.members:
+                roster_error = True
+            else:
+                rows = [
+                    (member.user_id, member.nickname, member.card)
+                    for member in snapshot.members
+                    if member.user_id
+                ]
         sanitized_hint = sanitize_roster_text(hint)
         match_hints = tuple(dict.fromkeys(h for h in (hint, sanitized_hint) if h))
         exact = [
@@ -1264,6 +1311,11 @@ class CoreReplyToolSession:
             hits = [user_id for user_id, values in aliases.items() if hint in values]
         if len(hits) == 1:
             return hits[0], hint
+        mt_hit = self._resolve_multitarget_member(hint, candidates=hits if len(hits) > 1 else None)
+        if mt_hit is not None:
+            return mt_hit
+        if roster_error:
+            raise TaskError("interaction_member_unavailable", "读不到群成员列表，请直接给 QQ 号。") from None
         if len(hits) > 1:
             raise TaskError("interaction_target_ambiguous", "匹配到多个人，请补充 QQ 号。")
         raise TaskError("interaction_target_not_found", "没有找到这个人，请补充 QQ 号。")
@@ -2238,9 +2290,11 @@ async def prefetch_group_turn_notes_io(event, prepared, *, application, now) -> 
     multitarget_bundle = event.get_extra(GROUP_MULTITARGET_EXTRA)
     raw_slots = tuple(multitarget_bundle.get("slots") or ()) if isinstance(multitarget_bundle, Mapping) else ()
     multitarget_note = ""
+    recalled_slot_ids: list[str] = []
     if raw_slots:
         def _filter_multitarget_slots():
             kept = []
+            recalled_ids = []
             for item in raw_slots:
                 if not isinstance(item, Mapping) or item.get("recalled"):
                     continue
@@ -2251,16 +2305,20 @@ async def prefetch_group_turn_notes_io(event, prepared, *, application, now) -> 
                 sender_id = str(slot.get("sender_id") or "")
                 if (recalls is not None and message_ids and sender_id
                         and all(recalls.recalled(scope, message_id, sender_id) for message_id in message_ids)):
+                    slot_id = str(slot.get("slot") or "").strip()
+                    if slot_id:
+                        recalled_ids.append(slot_id)
                     continue
                 kept.append(slot)
-            return kept
+            return kept, recalled_ids
 
-        surviving_slots = await asyncio.to_thread(_filter_multitarget_slots)
+        surviving_slots, recalled_slot_ids = await asyncio.to_thread(_filter_multitarget_slots)
         multitarget_note = format_group_multitarget_turn_note(surviving_slots)
     return {
         "group_burst_context": burst_text,
         "group_joke_boundary": boundary_text,
         "group_multitarget": multitarget_note,
+        "recalled_multitarget_slots": tuple(recalled_slot_ids),
     }
 
 
@@ -2289,6 +2347,14 @@ async def prepare_group_turn_notes(
     if not isinstance(loaded, Mapping):
         loaded = await prefetch_group_turn_notes_io(event, prepared, application=application, now=now)
     if isinstance(loaded, Mapping):
+        recalled_ids = set(loaded.get("recalled_multitarget_slots") or ())
+        if recalled_ids:
+            from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+            mt_bundle = event.get_extra(GROUP_MULTITARGET_EXTRA)
+            if isinstance(mt_bundle, Mapping):
+                for slot in mt_bundle.get("slots") or ():
+                    if isinstance(slot, dict) and str(slot.get("slot") or "").strip() in recalled_ids:
+                        slot["recalled"] = True
         notes["group_burst_context"] = str(loaded.get("group_burst_context") or "")
         notes["group_joke_boundary"] = str(loaded.get("group_joke_boundary") or "")
         notes["group_multitarget"] = str(loaded.get("group_multitarget") or "")

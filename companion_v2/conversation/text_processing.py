@@ -1086,6 +1086,11 @@ class InternalExpressionProtocolFilter:
         return "".join(self._visible_chunks)
 
     @property
+    def active_reply_target(self):
+        """Currently open ``<pc_reply ...>`` attributes, if any."""
+        return self._reply_target_open
+
+    @property
     def voice_singing(self):
         """Whether any parsed voice wrapper requested singing style."""
         return bool(self._voice_singing or (self._voice_open and self._voice_open.get("singing")))
@@ -1169,17 +1174,21 @@ class InternalExpressionProtocolFilter:
                 continue
 
             if kind == "reply_target":
-                if self._preserve_reply_target_tags:
-                    self._emit_visible(visible, raw_tag, events)
-                elif is_close:
+                if is_close:
                     self._reply_target_open = None
-                    if events is not None:
+                    if self._preserve_reply_target_tags:
+                        self._emit_visible(visible, raw_tag, events)
+                    elif events is not None:
                         events.append(("target_close", None))
                 elif not is_self:
                     parsed_attrs = parse_reply_target_attrs(attrs)
                     self._reply_target_open = parsed_attrs
-                    if events is not None:
+                    if self._preserve_reply_target_tags:
+                        self._emit_visible(visible, raw_tag, events)
+                    elif events is not None:
                         events.append(("target_open", parsed_attrs))
+                elif self._preserve_reply_target_tags:
+                    self._emit_visible(visible, raw_tag, events)
                 continue
 
             if kind == "closing":

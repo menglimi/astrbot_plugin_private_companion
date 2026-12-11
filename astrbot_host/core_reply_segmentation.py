@@ -1442,6 +1442,10 @@ class _StreamingVoiceProtocolFilter:
         return self._code_fence is not None
 
     @property
+    def active_reply_target(self):
+        return self._inner.active_reply_target or self._reply_target_open
+
+    @property
     def visible_text(self) -> str:
         return "".join(self._visible_chunks)
 
@@ -1988,7 +1992,11 @@ async def send_managed_core_stream(event, generator):
 
         def _on_control_block(canonical, _attrs, _body, raw):
             if canonical == "pc_reaction_expression":
-                capture_core_reaction_intent(event, raw)
+                capture_core_reaction_intent(
+                    event,
+                    raw,
+                    target_slot=getattr(protocol, "active_reply_target", None),
+                )
             elif canonical == "pc_instr":
                 remember_core_voice_instructions(event, raw)
 
@@ -2183,7 +2191,20 @@ async def send_managed_core_stream(event, generator):
                             repair_fn = _run_deferred_voice_repair
                         slot_specs = ()
                         built_specs = []
-                        if len(slot_delivery_order) >= 2 or (recalled_any_slot and len(slot_delivery_order) == 1):
+                        slot_meta_map = (
+                            multitarget_bundle.get("slot_map")
+                            if isinstance(multitarget_bundle, Mapping)
+                            and isinstance(multitarget_bundle.get("slot_map"), Mapping)
+                            else {}
+                        )
+                        is_multitarget_turn = bool(
+                            isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots")
+                        )
+                        if (
+                            len(slot_delivery_order) >= 2
+                            or (recalled_any_slot and len(slot_delivery_order) == 1)
+                            or (is_multitarget_turn and len(slot_delivery_order) == 1)
+                        ):
                             for sid in slot_delivery_order:
                                 info = slot_deliveries[sid]
                                 slot_ranges = [
@@ -2202,17 +2223,33 @@ async def send_managed_core_stream(event, generator):
                                 ))
                                 slot_vis = "\n".join(info["chunks"]).strip()
                                 if slot_vis or slot_spans:
-                                    built_specs.append({
+                                    slot_meta = slot_meta_map.get(sid) if isinstance(slot_meta_map, Mapping) else None
+                                    spec_entry = {
                                         "slot": sid,
                                         "sender_id": info["sender_id"],
                                         "quote_msg_id": info["quote_msg_id"],
                                         "visible_text": slot_vis,
                                         "spans": slot_spans,
                                         "singing": slot_singing,
-                                    })
+                                    }
+                                    if isinstance(slot_meta, Mapping):
+                                        spec_entry["slot_user_text"] = str(slot_meta.get("text") or "")
+                                        spec_entry["slot_laya_turn_bundle"] = slot_meta.get("laya_turn_bundle")
+                                        spec_entry["slot_laya_decision"] = slot_meta.get("laya_decision")
+                                        if "voice_allowed" in slot_meta:
+                                            spec_entry["slot_voice_allowed"] = bool(slot_meta.get("voice_allowed"))
+                                        if "voice_gate" in slot_meta:
+                                            spec_entry["slot_voice_gate"] = slot_meta.get("voice_gate")
+                                        if slot_meta.get("voice_explicit_request"):
+                                            spec_entry["slot_voice_explicit_request"] = True
+                                        if slot_meta.get("voice_primary_mention"):
+                                            spec_entry["slot_voice_primary_mention"] = True
+                                        if slot_meta.get("recalled"):
+                                            spec_entry["recalled"] = True
+                                    built_specs.append(spec_entry)
                         if recalled_any_slot and not built_specs:
                             voice_spec = None
-                        elif recalled_any_slot and len(built_specs) == 1:
+                        elif len(built_specs) == 1:
                             only_spec = built_specs[0]
                             only_spans = only_spec["spans"]
                             only_repair_fn = None
@@ -2226,6 +2263,7 @@ async def send_managed_core_stream(event, generator):
                                 "spans": only_spans,
                                 "singing": only_spec["singing"],
                                 "quote_msg_id": only_spec["quote_msg_id"],
+                                "slot_context": only_spec,
                                 "renderer": renderer,
                                 "delivery": delivery,
                                 "slot_specs": (),
@@ -2248,7 +2286,44 @@ async def send_managed_core_stream(event, generator):
                     reaction = core.get("_reaction_reply")
                     if (isinstance(reaction, dict) and reaction.get("enabled")
                             and not reaction.get("attempted")):
-                        if not reaction.get("intent") and reaction.get("reason") != "model_declined":
+                        is_mt = bool(isinstance(multitarget_bundle, Mapping) and multitarget_bundle.get("slots"))
+                        mt_slot_map = (
+                            multitarget_bundle.get("slot_map")
+                            if is_mt and isinstance(multitarget_bundle.get("slot_map"), Mapping)
+                            else {}
+                        )
+                        if is_mt and slot_delivery_order:
+                            target_slot = reaction.get("target_slot")
+                            if not isinstance(target_slot, dict):
+                                eligible_sids = [
+                                    sid for sid in slot_delivery_order
+                                    if isinstance(mt_slot_map.get(sid), dict)
+                                    and not mt_slot_map[sid].get("recalled")
+                                    and mt_slot_map[sid].get("reaction_allowed") is not False
+                                ]
+                                if eligible_sids:
+                                    chosen_sid = eligible_sids[-1]
+                                    target_slot = mt_slot_map[chosen_sid]
+                                    reaction["target_slot"] = target_slot
+                                    reaction["quote_msg_id"] = str(target_slot.get("quote_msg_id") or "")
+                                    reaction["user_text"] = str(target_slot.get("text") or "")
+                            if isinstance(target_slot, dict):
+                                tsid = str(target_slot.get("slot") or "")
+                                if tsid in slot_deliveries:
+                                    reaction["reply_text"] = "\n".join(slot_deliveries[tsid]["chunks"]).strip()
+                                if target_slot.get("recalled") or target_slot.get("reaction_allowed") is False:
+                                    reaction["intent"] = ""
+                                    reaction["reason"] = "multimodal_gate:slot_suppressed"
+                                elif not reaction.get("intent") and reaction.get("reason") != "model_declined":
+                                    capture_core_reaction_intent(
+                                        event,
+                                        reaction.get("reply_text") or protocol.visible_text,
+                                        target_slot={"slot": tsid},
+                                    )
+                            else:
+                                reaction["intent"] = ""
+                                reaction["reason"] = "multimodal_gate:all_slots_suppressed"
+                        elif not reaction.get("intent") and reaction.get("reason") != "model_declined":
                             capture_core_reaction_intent(event, protocol.visible_text)
                         if reaction.get("intent"):
                             reaction["deferred_after_text"] = True

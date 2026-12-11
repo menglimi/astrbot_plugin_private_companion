@@ -391,9 +391,10 @@ async def attach_recent_bare_images_to_request(event, request, *, source_recalle
     return 1
 
 
-def frozen_image_locators(event, *, include_recent=False):
+def frozen_image_locators(event, *, include_recent=False, include_multitarget=True):
     """Freeze current attachments and quotes, in AstrBot's attachment order."""
     images, quotes = [], []
+    seen_quote_ids: set[str] = set()
     for position, part in enumerate(getattr(getattr(event, "message_obj", None), "message", ())):
         if type(part) is Image:
             images.append(image_locator(position, part.file, part.url))
@@ -420,6 +421,31 @@ def frozen_image_locators(event, *, include_recent=False):
             quotes.append(_QuotedImages(position, identifier, sender,
                 part.time if client is not None and type(part.time) is int and part.time > 0 else None,
                 embedded, event, client))
+            seen_quote_ids.add(identifier)
+    if include_multitarget:
+        getter = getattr(event, "get_extra", None)
+        if callable(getter):
+            try:
+                from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+                mt_bundle = getter(GROUP_MULTITARGET_EXTRA)
+            except Exception:
+                mt_bundle = None
+            if isinstance(mt_bundle, dict) or hasattr(mt_bundle, "get"):
+                next_pos = max(
+                    (getattr(item, "position", -1) for item in (*images, *quotes)),
+                    default=-1,
+                ) + 1
+                for slot in (mt_bundle.get("slots") or ()):
+                    if not hasattr(slot, "get") or slot.get("recalled"):
+                        continue
+                    for loc in (slot.get("image_locators") or ()):
+                        if not isinstance(loc, _QuotedImages):
+                            continue
+                        if loc.message_id in seen_quote_ids:
+                            continue
+                        seen_quote_ids.add(loc.message_id)
+                        quotes.append(replace(loc, position=next_pos))
+                        next_pos += 1
     if images or quotes:
         return (*images, *quotes)
     # When this message carries neither direct images nor replies, expose any

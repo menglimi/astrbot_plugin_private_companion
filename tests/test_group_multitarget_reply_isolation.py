@@ -1130,6 +1130,251 @@ class GroupMultiTargetReplyIsolationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             restore_core_reply_event(ev)
 
+    async def test_multitarget_batch_captures_quoted_ids_and_preserves_slot_reply_image_locators(self):
+        guard = CoreReplyFollowUpGuard(active_runners_getter=lambda: {}, host_serializes_media=False)
+        umo = "onebot_qq:GroupMessage:88015"
+        ev_running = _make_group_event(umo=umo, sender_id="51001", message_id="99600", text="先跑一轮")
+        ev_slot1 = _make_group_event(umo=umo, sender_id="51002", sender_name="成员甲", message_id="99601", text="普通问题")
+        ev_slot2 = _make_group_event(
+            umo=umo,
+            sender_id="51003",
+            sender_name="成员乙",
+            message_id="99602",
+            text="赞同这条",
+            components=[Reply(id="95100", sender_id="51009", chain=[Plain("原文字消息")]), Plain("赞同这条")],
+        )
+        ev_slot3 = _make_group_event(
+            umo=umo,
+            sender_id="51004",
+            sender_name="成员丙",
+            message_id="99603",
+            text="这张猫猫太可爱了",
+            components=[
+                Reply(id="95200", sender_id="51008", chain=[Image(file="https://example.invalid/cat.png")]),
+                Plain("这张猫猫太可爱了"),
+            ],
+        )
+
+        ready = asyncio.Event()
+        release = asyncio.Event()
+
+        async def run_first():
+            await guard.enter(ev_running, event_ref="ef0", channel="group")
+            ready.set()
+            await release.wait()
+
+        t0 = asyncio.create_task(run_first())
+        await ready.wait()
+
+        t1 = asyncio.create_task(guard.enter(ev_slot1, event_ref="ef1", channel="group"))
+        await asyncio.sleep(0.01)
+        t2 = asyncio.create_task(guard.enter(ev_slot2, event_ref="ef2", channel="group"))
+        await asyncio.sleep(0.01)
+        t3 = asyncio.create_task(guard.enter(ev_slot3, event_ref="ef3", channel="group"))
+        await asyncio.sleep(0.02)
+
+        release.set()
+        await t0
+
+        out1 = await asyncio.wait_for(t1, timeout=1.0)
+        out2 = await asyncio.wait_for(t2, timeout=1.0)
+        out3 = await asyncio.wait_for(t3, timeout=1.0)
+        self.assertEqual(out1["reason"], "multitarget_batch")
+        self.assertEqual(out2["reason"], "multitarget_batched")
+        self.assertEqual(out3["reason"], "multitarget_batched")
+
+        slots = out1["multitarget_slots"]
+        self.assertEqual(slots[1]["quoted_message_ids"], ("95100",))
+        self.assertEqual(slots[2]["quoted_message_ids"], ("95200",))
+
+        locators = frozen_image_locators(ev_slot1)
+        self.assertEqual(len(locators), 1)
+        self.assertIsInstance(locators[0], _QuotedImages)
+        self.assertEqual(locators[0].message_id, "95200")
+
+        # Recalling Slot 3 excludes its quoted image locator cleanly.
+        slots[2]["recalled"] = True
+        self.assertEqual(frozen_image_locators(ev_slot1), ())
+        guard.finish_turn(ev_slot1)
+
+    async def test_multitarget_per_slot_voice_and_sticker_gate_isolation(self):
+        from astrbot_host.core_reply_reaction_delivery import (
+            inject_core_reaction_instruction,
+            prepare_deferred_core_reaction_image,
+        )
+        from astrbot_host.core_reply_voice import prepare_core_reply_voice, voice_turn_note
+        from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
+
+        distressed_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            scope_kind="group",
+            turn_posture="distressed",
+            media_request="none",
+            evaluated_heads=("turn_posture", "media_request"),
+        )
+        casual_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            scope_kind="group",
+            turn_posture="casual",
+            media_request="none",
+            evaluated_heads=("turn_posture", "media_request"),
+        )
+        sticker_bundle = TurnIntentBundle(
+            source="laya_bundle",
+            scope_kind="group",
+            turn_posture="casual",
+            media_request="sticker",
+            evaluated_heads=("turn_posture", "media_request"),
+        )
+
+        configured_voice = VoiceReplyPolicy(
+            generation_mode="model_tag",
+            trigger_mode="always",
+            segment_mode="whole",
+            delivery_mode="voice_and_text",
+            language="zh",
+        )
+        ev = _make_group_event(sender_id="52001", sender_name="成员A", message_id="99701", text="有点失望")
+        prepared = _make_prepared(
+            event_id="99701",
+            sender_id="52001",
+            reply_quote_enabled=True,
+            voice_policy=None,
+        )
+        # Slot 1 was suppressed by its own distressed posture, leaving configured policy intact.
+        prepared["configured_voice_reply_policy"] = configured_voice
+        prepared["voice_reply_policy"] = None
+        prepared["laya_turn_bundle"] = distressed_bundle
+
+        slots = (
+            {
+                "slot": "1",
+                "sender_id": "52001",
+                "display_name": "成员A",
+                "quote_msg_id": "99701",
+                "message_ids": ("99701",),
+                "text": "有点失望",
+                "laya_turn_bundle": distressed_bundle,
+                "reaction_reply_enabled": False,
+                "recalled": False,
+            },
+            {
+                "slot": "2",
+                "sender_id": "52002",
+                "display_name": "成员B",
+                "quote_msg_id": "99702",
+                "message_ids": ("99702",),
+                "text": "今晚练什么曲子呀",
+                "laya_turn_bundle": casual_bundle,
+                "voice_reply_policy": configured_voice,
+                "reaction_reply_enabled": True,
+                "recalled": False,
+            },
+            {
+                "slot": "3",
+                "sender_id": "52003",
+                "display_name": "成员C",
+                "quote_msg_id": "99703",
+                "message_ids": ("99703",),
+                "text": "发个可爱表情包看看",
+                "laya_turn_bundle": sticker_bundle,
+                "voice_reply_policy": configured_voice,
+                "reaction_reply_enabled": True,
+                "recalled": False,
+            },
+        )
+        ev.set_extra(
+            GROUP_MULTITARGET_EXTRA,
+            {"slots": slots, "slot_map": {s["slot"]: s for s in slots}, "speaker_count": 3},
+        )
+
+        async def _prep_send(current, message, _authorize, segment_index, _segment_count):
+            return prepare_core_reply_outbound_message(ev, current, message, segment_index=segment_index)
+
+        prepare_core_reply_event(
+            ev,
+            prepared,
+            authorize=AsyncMock(return_value=Outcome.success(True)),
+            prepare_send=_prep_send,
+        )
+        # 1. Voice gate isolation: Slot 1 stays suppressed while Slot 2 & 3 stay allowed and restore turn voice policy.
+        v_note = voice_turn_note(prepared, event=ev)
+        prepare_core_reply_voice(ev)
+        self.assertIsNotNone(prepared["voice_reply_policy"])
+        self.assertFalse(slots[0]["voice_allowed"])
+        self.assertTrue(slots[1]["voice_allowed"])
+        self.assertTrue(slots[2]["voice_allowed"])
+        self.assertIn("slot1", v_note)
+        self.assertIn("slot2", v_note)
+        self.assertIn("slot3", v_note)
+
+        # 2. Sticker gate isolation: Slot 1 distressed does NOT disable Slot 2/3 reaction stickers.
+        fake_img_bytes = b"\x89PNG\r\n\x1a\nfake-sticker"
+        search_calls: list[str] = []
+
+        async def _fake_search_native(_ctx, _tid, _slot, intent, **_kw):
+            search_calls.append(intent)
+            return {"items": [{"review": {"state": "passed", "code": "ok"}}]}
+
+        fake_semantic = NS(
+            app=NS(runtime=None, now=lambda: datetime.now(timezone.utc)),
+            store=NS(settings=lambda: {"reactions_delivery_mode": "separate_after", "reactions_image_format": "png", "vision_review": False}),
+            reaction_capable=lambda _ctx: True,
+            reaction_available=lambda _ctx, _tid: False,
+            reaction_preferences=NS(allowed=lambda _ctx, _tid: True),
+            reactions=NS(
+                search_native=_fake_search_native,
+                native_images=lambda _ctx, _tid, _slot, _payload: [
+                    NS(content=fake_img_bytes, descriptor=NS(content_hash="abc123"))
+                ],
+                mark_reply_returned=lambda *a, **kw: None,
+            ),
+        )
+        req = NS(system_prompt="base-sys")
+        inject_core_reaction_instruction(ev, req, fake_semantic, "turn-mt-gate")
+        core = ev.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        self.assertTrue(core["_reaction_reply"]["enabled"])
+        self.assertFalse(slots[0]["reaction_allowed"])
+        self.assertTrue(slots[1]["reaction_allowed"])
+        self.assertTrue(slots[2]["reaction_allowed"])
+        self.assertIn("slot1", core["_turn_notes"]["reactions"])
+        self.assertIn("slot3", core["_turn_notes"]["reactions"])
+
+        # 3. Streaming delivery: real voice delivery gate blocks Slot 1 only, synthesizes Slot 2 & 3 with per-slot quotes,
+        #    and delivers Slot 3's sticker quoting Slot 3's message ID (ignoring any reaction tag in Slot 1).
+        prepare_core_reply_segmentation(ev)
+        rendered_texts: list[str] = []
+
+        async def _fake_renderer(_ctx, text, **_opts):
+            rendered_texts.append(text)
+            return {"type": "record", "data": {"file": "base64://YQ=="}}
+
+        core["_voice_async_runtime"] = {"renderer": _fake_renderer, "delivery": None}
+
+        stream_payload = (
+            '<pc_reply slot="1"><pc_tts>我明白你的心情</pc_tts>'
+            '<pc_reaction_expression>{"intent":"不该发给冲突槽位"}</pc_reaction_expression></pc_reply>'
+            '<pc_reply slot="2"><pc_tts>今晚练肖邦夜曲</pc_tts></pc_reply>'
+            '<pc_reply slot="3"><pc_tts>好呀给你发一张</pc_tts>'
+            '<pc_reaction_expression>{"intent":"开心俏皮比心"}</pc_reaction_expression></pc_reply>'
+        )
+
+        async def _gen():
+            yield MessageChain(chain=[Plain(stream_payload)])
+
+        await send_managed_core_stream(ev, _gen())
+
+        voice_msgs = [m for m in ev.sent if any(isinstance(c, Record) for c in m.chain)]
+        img_msgs = [m for m in ev.sent if any(isinstance(c, Image) for c in m.chain)]
+        self.assertEqual(rendered_texts, ["今晚练肖邦夜曲", "好呀给你发一张"])
+        self.assertEqual(len(voice_msgs), 2)
+        self.assertEqual([str(c.id) for c in voice_msgs[0].chain if isinstance(c, Reply)], ["99702"])
+        self.assertEqual([str(c.id) for c in voice_msgs[1].chain if isinstance(c, Reply)], ["99703"])
+        self.assertEqual(search_calls, ["开心俏皮比心"])
+        self.assertEqual(len(img_msgs), 1)
+        self.assertEqual([str(c.id) for c in img_msgs[0].chain if isinstance(c, Reply)], ["99703"])
+        restore_core_reply_event(ev)
+
 
 if __name__ == "__main__":
     unittest.main()

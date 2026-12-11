@@ -5,6 +5,7 @@ import inspect
 import re
 import asyncio
 from collections.abc import Mapping
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.core.message.components import At, AtAll, Plain, Record, Reply
@@ -191,9 +192,108 @@ def apply_multimodal_voice_gate(prepared):
     return prepared["voice_multimodal_gate"]
 
 
-def voice_turn_note(prepared):
+def _active_multitarget_slots_for_voice(event) -> tuple[dict, ...]:
+    if event is None:
+        return ()
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return ()
+    try:
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        bundle = getter(GROUP_MULTITARGET_EXTRA)
+    except Exception:
+        return ()
+    if not isinstance(bundle, Mapping):
+        return ()
+    raw_slots = bundle.get("slots")
+    if not isinstance(raw_slots, (list, tuple)):
+        return ()
+    return tuple(slot for slot in raw_slots if isinstance(slot, dict) and not slot.get("recalled"))
+
+
+def reconcile_multitarget_voice_policy(event, prepared):
+    """Evaluate per-slot voice turn gates so one slot's conflict never silences peer slots."""
+    if event is None or not isinstance(prepared, dict):
+        return ()
+    active_slots = _active_multitarget_slots_for_voice(event)
+    if len(active_slots) < 2:
+        return ()
+    static_policy = static_voice_reply_policy(prepared)
+    active_policy = prepared.get("voice_reply_policy")
+    base_policy = (
+        static_policy
+        if isinstance(static_policy, VoiceReplyPolicy)
+        else (active_policy if isinstance(active_policy, VoiceReplyPolicy) else None)
+    )
+    if not isinstance(base_policy, VoiceReplyPolicy):
+        return ()
+    engine = resolve_gate_engine(prepared=prepared, field="voice_gate_engine")
+    channel = str(prepared.get("channel") or "group").strip().lower()
+    if channel not in {"private", "group"}:
+        channel = "group"
+    random_flip = bool(prepared.get("voice_random_flip"))
+    allowed_policies: list[VoiceReplyPolicy] = []
+    for idx, slot in enumerate(active_slots):
+        slot_text = str(slot.get("text") or "").strip()
+        slot_bundle = slot.get("laya_turn_bundle")
+        slot_laya = slot.get("laya_decision")
+        if idx == 0:
+            if not slot_text:
+                slot_text = _prepared_user_text(prepared)
+            if slot_bundle is None:
+                slot_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+            if slot_laya is None:
+                slot_laya = prepared.get("laya_decision")
+        slot_explicit = bool(slot.get("voice_explicit_request")) or (
+            idx == 0 and bool(prepared.get("voice_explicit_request"))
+        )
+        slot_primary = bool(slot.get("voice_primary_mention")) or (
+            idx == 0 and bool(prepared.get("voice_primary_mention"))
+        )
+        slot_policy = slot.get("voice_reply_policy")
+        policy_for_slot = slot_policy if isinstance(slot_policy, VoiceReplyPolicy) else base_policy
+        gate = evaluate_voice_turn_gate(
+            user_text=slot_text,
+            policy=policy_for_slot,
+            primary_mention=slot_primary or slot_explicit,
+            laya_decision=slot_laya if isinstance(slot_laya, Mapping) else None,
+            turn_intent_bundle=slot_bundle,
+            engine=engine,
+            random_flip=random_flip,
+            channel=channel,
+        )
+        slot_eligible = bool(gate.allow)
+        if slot_eligible and not isinstance(slot_policy, VoiceReplyPolicy):
+            if policy_for_slot.trigger_mode == "request":
+                slot_eligible = gate.tier == "explicit_override"
+            elif policy_for_slot.chance(channel) <= 0 and gate.tier != "explicit_override":
+                slot_eligible = False
+        slot["voice_gate"] = gate.to_dict()
+        slot["voice_allowed"] = slot_eligible
+        if slot_eligible:
+            allowed_policies.append(policy_for_slot)
+
+    if allowed_policies:
+        if not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
+            if "configured_voice_reply_policy" not in prepared:
+                prepared["configured_voice_reply_policy"] = base_policy
+            prepared["voice_reply_policy"] = allowed_policies[0]
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=voice state=multitarget_isolated allowed_slots=%s",
+                prepared.get("event_ref", "unknown"),
+                ",".join(str(s.get("slot") or "") for s in active_slots if s.get("voice_allowed")),
+            )
+    elif isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
+        if "configured_voice_reply_policy" not in prepared:
+            prepared["configured_voice_reply_policy"] = base_policy
+        prepared["voice_reply_policy"] = None
+    return active_slots
+
+
+def voice_turn_note(prepared, *, event=None):
     """Per-turn voice eligibility and overrides carried in the uncached user tail."""
     apply_multimodal_voice_gate(prepared)
+    active_mt_slots = reconcile_multitarget_voice_policy(event, prepared) if event is not None else ()
     static_policy = static_voice_reply_policy(prepared)
     if not isinstance(static_policy, VoiceReplyPolicy):
         return ""
@@ -209,6 +309,14 @@ def voice_turn_note(prepared):
             notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
             notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+    if len(active_mt_slots) >= 2:
+        allowed_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if s.get("voice_allowed")]
+        blocked_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if not s.get("voice_allowed")]
+        if allowed_ids and blocked_ids:
+            notes.append(
+                f"多目标槽位语音隔离：{'、'.join(blocked_ids)} 仅用文字回复不要输出语音标签；"
+                f"{'、'.join(allowed_ids)} 可按语音规则正常使用语音标签。"
+            )
     if active_policy.language != static_policy.language:
         label = _LANGUAGE_LABELS.get(active_policy.language, active_policy.language)
         detail = f"本轮用户指定语种为{label}：语音标签内请改用自然{label}表达。"
@@ -1220,10 +1328,39 @@ def _evaluate_core_voice_gate(
     authored_spans: bool | None = None,
     user_text: str | None = None,
     engine: str | None = None,
+    slot_context: Mapping[str, Any] | None = None,
 ):
     """Single entry point for voice delivery gating so every path forwards turn_intent_bundle."""
     mapping = prepared if isinstance(prepared, Mapping) else {}
-    resolved_user_text = _prepared_user_text(prepared) if user_text is None else user_text
+    if isinstance(slot_context, Mapping):
+        resolved_user_text = (
+            str(slot_context.get("slot_user_text") or slot_context.get("text") or "")
+            if user_text is None
+            else user_text
+        )
+        resolved_primary = bool(
+            slot_context.get("slot_voice_primary_mention")
+            or slot_context.get("slot_voice_explicit_request")
+            or slot_context.get("voice_primary_mention")
+            or slot_context.get("voice_explicit_request")
+        )
+        resolved_laya = (
+            slot_context.get("slot_laya_decision")
+            if "slot_laya_decision" in slot_context
+            else slot_context.get("laya_decision")
+        )
+        resolved_bundle = (
+            slot_context.get("slot_laya_turn_bundle")
+            if "slot_laya_turn_bundle" in slot_context
+            else slot_context.get("laya_turn_bundle")
+        )
+    else:
+        resolved_user_text = _prepared_user_text(prepared) if user_text is None else user_text
+        resolved_primary = bool(
+            mapping.get("voice_primary_mention") or mapping.get("voice_explicit_request")
+        )
+        resolved_laya = mapping.get("laya_decision")
+        resolved_bundle = _prepared_turn_intent_bundle(prepared)
     resolved_engine = (
         resolve_gate_engine(prepared=mapping, field="voice_gate_engine")
         if engine is None
@@ -1238,12 +1375,10 @@ def _evaluate_core_voice_gate(
         user_text=resolved_user_text,
         reply_text=reply_text,
         policy=policy,
-        primary_mention=bool(
-            mapping.get("voice_primary_mention") or mapping.get("voice_explicit_request")
-        ),
+        primary_mention=resolved_primary,
         singing=singing,
-        laya_decision=mapping.get("laya_decision"),
-        turn_intent_bundle=_prepared_turn_intent_bundle(prepared),
+        laya_decision=resolved_laya,
+        turn_intent_bundle=resolved_bundle,
         engine=resolved_engine,
         authored_spans=resolved_authored,
     )
@@ -1612,6 +1747,7 @@ def prepare_core_reply_voice(event):
     prepared = core.get("prepared") if isinstance(core, dict) else None
     if isinstance(prepared, dict):
         apply_multimodal_voice_gate(prepared)
+        reconcile_multitarget_voice_policy(event, prepared)
     if not isinstance(prepared, dict) or not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
         return
 
@@ -1655,6 +1791,7 @@ def _evaluate_prepared_voice_delivery_gate(
     policy,
     singing: bool,
     authored_spans: bool,
+    slot_context: Mapping[str, Any] | None = None,
 ):
     """Evaluate delivery-time voice gate with full ``turn_intent_bundle`` forwarding."""
     return _evaluate_core_voice_gate(
@@ -1663,6 +1800,7 @@ def _evaluate_prepared_voice_delivery_gate(
         policy=policy,
         singing=singing,
         authored_spans=authored_spans,
+        slot_context=slot_context,
     )
 
 
@@ -1715,6 +1853,7 @@ async def synthesize_deferred_whole_voice(
     authorize,
     skip_cooldown_claim: bool = False,
     repair_fn=None,
+    slot_context: Mapping[str, Any] | None = None,
 ):
     """Synthesize one whole-reply voice clip for post-text background delivery.
 
@@ -1730,7 +1869,26 @@ async def synthesize_deferred_whole_voice(
     diagnostics = core.setdefault("_voice_reply_diagnostics", []) if isinstance(core, dict) else []
     singsing = bool(prepared.get("voice_singsing_enabled"))
     note = {"segment": 1, "language": policy.language, "state": "not_started", "deferred_whole": True}
+    if isinstance(slot_context, Mapping) and slot_context.get("slot"):
+        note["slot"] = str(slot_context.get("slot"))
     diagnostics.append(note)
+
+    if isinstance(slot_context, Mapping):
+        if slot_context.get("recalled"):
+            note["state"] = "slot_recalled"
+            return None
+        if slot_context.get("slot_voice_allowed") is False or slot_context.get("voice_allowed") is False:
+            slot_gate = slot_context.get("slot_voice_gate") or slot_context.get("voice_gate") or {}
+            note["state"] = "multimodal_gate_suppressed"
+            note["gate_reason"] = str(slot_gate.get("reason") or "slot_voice_suppressed")
+            note["gate_tier"] = str(slot_gate.get("tier") or "tier1_rule")
+            logger.info(
+                "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+                "reason=%s tier=%s slot=%s segment=1/1",
+                prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+                note["gate_reason"], note["gate_tier"], slot_context.get("slot", "-"),
+            )
+            return None
 
     if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
         try:
@@ -1761,6 +1919,7 @@ async def synthesize_deferred_whole_voice(
         policy=policy,
         singing=effective_singing,
         authored_spans=bool(spans),
+        slot_context=slot_context,
     )
     if not delivery_gate.allow:
         note["state"] = "multimodal_gate_suppressed"
