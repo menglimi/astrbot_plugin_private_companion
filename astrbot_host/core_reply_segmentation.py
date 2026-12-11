@@ -813,27 +813,31 @@ def _session_has_tools_attached(event, core, prepared) -> bool:
             manager = None
         if manager is not None:
             manager_inspected = True
-            full_set_fn = getattr(manager, "get_full_tool_set", None)
-            if callable(full_set_fn):
-                try:
-                    tool_set = full_set_fn()
-                    empty_fn = getattr(tool_set, "empty", None)
-                    if callable(empty_fn):
-                        if not bool(empty_fn()):
-                            return True
-                    elif getattr(tool_set, "tools", None):
-                        return True
-                except Exception:
-                    return True
+            inspected_fast_collection = False
             func_list = getattr(manager, "func_list", None)
             if isinstance(func_list, (list, tuple, set)):
+                inspected_fast_collection = True
                 if any(getattr(tool, "active", True) for tool in func_list):
                     return True
             tools_attr = getattr(manager, "tools", None)
             if isinstance(tools_attr, (list, tuple, set, dict)):
+                inspected_fast_collection = True
                 items = tools_attr.values() if isinstance(tools_attr, dict) else tools_attr
                 if any(getattr(tool, "active", True) for tool in items):
                     return True
+            if not inspected_fast_collection:
+                full_set_fn = getattr(manager, "get_full_tool_set", None)
+                if callable(full_set_fn):
+                    try:
+                        tool_set = full_set_fn()
+                        empty_fn = getattr(tool_set, "empty", None)
+                        if callable(empty_fn):
+                            if not bool(empty_fn()):
+                                return True
+                        elif getattr(tool_set, "tools", None):
+                            return True
+                    except Exception:
+                        return True
     if isinstance(prepared, Mapping):
         channel = prepared.get("channel")
         if channel == "private":

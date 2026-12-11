@@ -2076,12 +2076,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         def note_core_send_denied(current, error):
             reason = getattr(error, "code", type(error).__name__)
             self._finish_private_followup_event(event, reason=reason or "send_denied")
+            is_silent_withdrawal = reason in SILENT_SEND_DENIAL_CODES
             self._record_no_reply(event, "core_reply_send_denied", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="delivery",
-                                  turn=event_ref, code=reason)
+                                  turn=event_ref, code=reason, expected=not is_silent_withdrawal)
             hint = CORE_REPLY_SEND_DENIAL_HINTS.get(
                 reason, "发送前复核未通过，这条已生成的回复没有发出")
-            if reason in SILENT_SEND_DENIAL_CODES:
+            if is_silent_withdrawal:
                 logger.info("[CompanionV2] 核心回复按撤回静默跳过发送 event_ref=%s code=%s 说明=%s",
                             event_ref, reason, hint)
             else:
@@ -3204,6 +3205,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 # Only this failed preparation owns the refused context; never
                 # let a concurrent event's notice or cooldown stand in for it.
                 await self.staging.refuse_core_reply(event, getattr(admission, "refusal", None))
+            if failure.code == "message_withdrawn":
+                self._record_no_reply(event, failure.code, origin_key=origin_key,
+                                      channel=channel, event_ref=event_ref, stage="admission",
+                                      turn=event_ref, code=failure.code, expected=False)
+                logger.info("[CompanionV2] 触发消息已撤回，跳过核心回复 event_ref=%s code=%s",
+                            event_ref, failure.code)
+                return
             self._record_no_reply(event, failure.code, origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, stage="admission",
                                   turn=event_ref, code=failure.code)
@@ -3463,6 +3471,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                     event, "message_withdrawn", origin_key=origin_key,
                     channel=channel, event_ref=event_ref, stage="admission",
                     turn=prepared.get("turn_id") or event_ref, code="message_withdrawn",
+                    expected=False,
                 )
                 restore_core_reply_event(event)
                 logger.info("[CompanionV2] 交接前检测到撤回，跳过核心管线与后续合并窗口 event_ref=%s", event_ref)
@@ -3537,13 +3546,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if getattr(getattr(scope, "kind", None), "value", None) not in ("private", "group"):
             return
+        # Short-circuit before reading the ~150-field reply_settings snapshot on
+        # ordinary non-video turns; include_quoted=True is a superset of False.
+        has_remembered_video = bool(peek(key_from_context(context)))
+        if not has_remembered_video and not event_has_video(event, include_quoted=True):
+            return
         application = getattr(getattr(self.staging, "session", None), "application", None)
-        settings = self._video_understanding_settings(application, context)
+        settings = await asyncio.to_thread(self._video_understanding_settings, application, context)
         if settings.get("video_understanding_enabled") is not True or not media_scope_enabled(
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
+        if not include_quoted and not has_remembered_video and not event_has_video(event, include_quoted=False):
             return
         native = getattr(self.staging, "context", None)
         if native is None:
@@ -3581,6 +3595,51 @@ class PrivateCompanionV2StagingPlugin(Star):
         logger.warning("[CompanionV2] 本轮视频没有可用的图片输入模型 event_ref=%s",
                        prepared.get("event_ref"))
 
+    _PEAK_ROUTE_CONFIG_TABLES = frozenset({
+        "configuration_targets",
+        "configuration_values",
+        "configuration_changes",
+    })
+    _PEAK_ROUTE_RUNTIME_TABLES = frozenset({
+        "role_bindings",
+        "persona_routes",
+        "identity_bindings",
+        "policy_grants",
+        "policy_principals",
+        "policy_rules",
+        "account_links",
+    })
+    _PEAK_ROUTE_CACHE_TTL_SECONDS = 15.0
+    _PEAK_ROUTE_CACHE_MAX_ENTRIES = 256
+
+    def _peak_route_cache_key(self, application, context, target):
+        config_svc = getattr(application, "configuration", None)
+        store = getattr(config_svc, "store", None)
+        store_epoch_fn = getattr(store, "table_write_epoch_snapshot", None)
+        if not callable(store_epoch_fn):
+            return None
+        try:
+            store_epoch = store_epoch_fn((self._PEAK_ROUTE_CONFIG_TABLES,))
+        except Exception:
+            return None
+        runtime = getattr(config_svc, "runtime", None) or getattr(application, "runtime", None)
+        runtime_epoch_fn = getattr(runtime, "table_write_epoch_snapshot", None)
+        runtime_epoch = None
+        if callable(runtime_epoch_fn):
+            try:
+                runtime_epoch = runtime_epoch_fn((self._PEAK_ROUTE_RUNTIME_TABLES,))
+            except Exception:
+                return None
+        actor = getattr(context, "actor", None)
+        return (
+            id(config_svc),
+            target.key,
+            getattr(actor, "binding_id", None),
+            getattr(actor, "binding_revision", None),
+            store_epoch,
+            runtime_epoch,
+        )
+
     async def _route_core_peak_provider(self, event):
         """Apply a saved time-window replacement to this core reply only.
 
@@ -3606,18 +3665,50 @@ class PrivateCompanionV2StagingPlugin(Star):
         at = application.tasks.now()
         target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
                               context.role_binding.role, context.scope)
-        snapshot = application.configuration.read(context.actor, target=target,
-            group_id="model.conversation.reply", observed_at=at)
-        if not snapshot.is_success:
-            return
-        snapshot = snapshot.unwrap()
-        values = {name.rsplit(".", 1)[1]: item.value for name, item in snapshot.fields.items()}
-        if not replacement_applies_to_task(values.get("replacement_scope", "all"), "conversation.reply"):
-            return
-        try:
-            rules = checked_rules(values.get("replacement_rules", "[]"))
-        except ValueError:
-            return
+        cache_key = self._peak_route_cache_key(application, context, target)
+        cached_rules = None
+        cache_hit = False
+        now_mono = time.monotonic()
+        if cache_key is not None:
+            cache = getattr(self, "_peak_route_rules_cache", None)
+            if isinstance(cache, dict):
+                entry = cache.get(cache_key)
+                if entry is not None and (now_mono - entry[0]) < self._PEAK_ROUTE_CACHE_TTL_SECONDS:
+                    cached_rules = entry[1]
+                    cache_hit = True
+        if cache_hit:
+            rules = cached_rules
+            if not rules:
+                return
+        else:
+            snapshot = await asyncio.to_thread(
+                application.configuration.read,
+                context.actor,
+                target=target,
+                group_id="model.conversation.reply",
+                observed_at=at,
+            )
+            if not snapshot.is_success:
+                return
+            snapshot = snapshot.unwrap()
+            values = {name.rsplit(".", 1)[1]: item.value for name, item in snapshot.fields.items()}
+            if not replacement_applies_to_task(values.get("replacement_scope", "all"), "conversation.reply"):
+                rules = ()
+            else:
+                try:
+                    rules = tuple(checked_rules(values.get("replacement_rules", "[]")))
+                except ValueError:
+                    rules = ()
+            if cache_key is not None:
+                cache = getattr(self, "_peak_route_rules_cache", None)
+                if not isinstance(cache, dict):
+                    cache = {}
+                    self._peak_route_rules_cache = cache
+                if len(cache) >= self._PEAK_ROUTE_CACHE_MAX_ENTRIES:
+                    cache.clear()
+                cache[cache_key] = (now_mono, rules)
+            if not rules:
+                return
         match = match_route(rules, str(prepared.get("text") or ""), at)
         if match is None or not match.provider_id:
             return

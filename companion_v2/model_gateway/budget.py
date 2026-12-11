@@ -456,11 +456,30 @@ class BudgetLedger:
         """
         if reason not in (RELEASE_WITHOUT_USAGE, RELEASE_EXPIRED):
             raise ValueError("a reservation release needs a fixed reason")
+        failure_code: str | None = None
         with self.runtime.transaction() as connection:
             released = self._release_locked(connection, call_id, reason, observed_at)
+            if released.tokens or released.cost_microusd:
+                failure_row = connection.execute(
+                    "SELECT code FROM model_call_failures WHERE call_id = ?",
+                    (call_id,),
+                ).fetchone()
+                if failure_row is not None and failure_row["code"]:
+                    failure_code = str(failure_row["code"])
         if released.tokens or released.cost_microusd:
-            logger.warning("[CompanionV2] 模型预留已释放 call=%s reason=%s tokens=%d cost_microusd=%d",
-                           call_id, reason, released.tokens, released.cost_microusd)
+            is_expected_no_usage = (
+                reason == RELEASE_WITHOUT_USAGE
+                and (
+                    failure_code is None
+                    or failure_code in (ModelFailure.INTERRUPTED.value, ModelFailure.RECOVERY.value)
+                )
+            )
+            if is_expected_no_usage:
+                logger.info("[CompanionV2] 模型预留已释放 call=%s reason=%s tokens=%d cost_microusd=%d",
+                            call_id, reason, released.tokens, released.cost_microusd)
+            else:
+                logger.warning("[CompanionV2] 模型预留已释放 call=%s reason=%s failure=%s tokens=%d cost_microusd=%d",
+                               call_id, reason, failure_code or "none", released.tokens, released.cost_microusd)
         return released
 
     def _release_locked(self, connection, call_id: str, reason: str, observed_at: datetime) -> Amount:

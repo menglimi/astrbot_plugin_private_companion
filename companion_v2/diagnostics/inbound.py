@@ -32,6 +32,9 @@ _LINE = "[CompanionV2][reply] stage=%s turn=%s expected=true reason=%s"
 UNMET = "unmet"
 SUPPRESSED = "suppressed"
 LEVELS = ("info", "warning")
+# Normal user withdrawals during debounce are expected outcomes: retain the
+# bounded ledger row for diagnostics, but emit INFO instead of WARN.
+INFO_ONLY_CODES = frozenset({"message_withdrawn"})
 # Distinguishes "this turn was already reported" from "this window is full".
 _ALREADY_REPORTED = object()
 
@@ -110,8 +113,6 @@ class InboundNoReplyLedger:
                                 origin_key=origin_key, event_ref=event_ref, code=code)
         if expectation is SUPPRESSED:
             # Preserve the bounded dashboard record without logging intentional silence.
-            self.record(reason_code=reason_code, observed_at=observed_at, channel=channel,
-                        origin_key=origin_key, event_ref=event_ref, code=code)
             return None
         if parts is _ALREADY_REPORTED:
             # Do not create another ledger row when the same turn is resolved again.
@@ -119,8 +120,13 @@ class InboundNoReplyLedger:
         if parts is None:
             # Silent in the log, but the ledger still counted this one.
             return None
+        effective_level = level
+        if effective_level == "warning" and (
+            code in INFO_ONLY_CODES or reason_code in INFO_ONLY_CODES
+        ):
+            effective_level = "info"
         self._log(stage=stage, turn=turn, reason_code=reason_code, parts=parts, part=part,
-                  code=code, level=level, started_at=started_at, observed_at=observed_at, ms=ms)
+                  code=code, level=effective_level, started_at=started_at, observed_at=observed_at, ms=ms)
         return reference
 
     def _rate_limited(self, reason_code: str, key: str, observed_at: datetime) -> dict | None:

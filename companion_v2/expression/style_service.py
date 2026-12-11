@@ -1314,28 +1314,8 @@ class ExpressionStyleService:
             raise TaskError("expression_sample_changed", "selected learning members changed")
         return True
 
-    async def run(self, context, instruction, *, prepared=None):
-        """Learn one material batch, retrying a cut-off round once.
-
-        ``prepared`` is set by that bounded retry: the exact batch this window
-        already prepared is reused, so the retry re-collects no evidence, reserves
-        no second group batch and differs only in the candidate count it asks for.
-        """
-        if self.closed:
-            raise TaskError("expression_closed", "style worker is stopped")
-        if KIND not in self.gateway.router.profiles:
-            raise TaskError("model_task_unregistered", "style learning needs its background profile")
-        if prepared is None:
-            await self.guard(context, instruction)
-            job = self.prepare(context, instruction, self.tasks.now())
-        else:
-            job = prepared
-        if job is None:
-            return self._get_result(self._work_key(context), {"state": "insufficient_samples"})
-        work_key = self._work_key(context)
-        request_key = digest([work_key, job["material_hash"], job["policy"].learning_mode])
-        at = self.tasks.now()
-        epoch = 0
+    def _claim_and_submit_sync(self, context, work_key, request_key, job, at):
+        """Run atomic lease claim, operation reservation, and task submit off the event loop."""
         with self.runtime.transaction():
             # The epoch read, the receipt decision and the reservation share one
             # write transaction: two workers can never both open the same epoch's
@@ -1353,7 +1333,7 @@ class ExpressionStyleService:
                 # leaving an unhandled task exception with no result at all.
                 logger.warning("[CompanionV2] 表达学习租约记录无法读取，跳过本轮 material=%s request=%s code=%s reason=%s",
                                str(job.get("material_hash") or "")[:12], request_key[:12], error.code, error)
-                return self._set_result(work_key, {"state": "blocked", "code": error.code})
+                return "done", self._set_result(work_key, {"state": "blocked", "code": error.code})
             if skipped is not None:
                 self._set_result(work_key, skipped)
                 if skipped.get("state") == "retry_exhausted" or skipped.get("retry") == "no":
@@ -1364,13 +1344,13 @@ class ExpressionStyleService:
                     with self._lock():
                         self.next_checks[context.key] = at + timedelta(
                             minutes=self._scan_interval_minutes(job["policy"], context))
-                return skipped
+                return "done", skipped
             reservation = require(self.operations.reserve(OperationRef(identifier, OWNER, context.scope,
                 VersionRef(identifier, 1), identifier),
                 parameter_hash=digest([work_key, request_key, epoch]), observed_at=at))
             if reservation.replayed:
                 self._note_skipped(identifier, job, reservation.value, epoch=epoch, at=at)
-                return self._set_result(work_key, {"state": "already_attempted", "task_id": identifier})
+                return "done", self._set_result(work_key, {"state": "already_attempted", "task_id": identifier})
             # A truncation retry reuses the material batch this window already
             # reserved: the first attempt advanced the group checkpoint and spent
             # one daily batch for exactly these samples. Reserving again would
@@ -1384,15 +1364,46 @@ class ExpressionStyleService:
             claimed = context.scope.kind is ScopeKind.GROUP and job.get("truncation_retry") is None
             if claimed:
                 self._reserve_group_batch(context, job["policy"], at, job["latest_sequence"], identifier)
-            self.pending[identifier] = {**job, "request_key": request_key, "attempted_at": at,
-                                        "group_claim": context.scope.kind is ScopeKind.GROUP,
-                                        "group_claim_operation": job.get("group_claim_operation") or identifier}
+            with self._lock():
+                self.pending[identifier] = {**job, "request_key": request_key, "attempted_at": at,
+                                            "group_claim": context.scope.kind is ScopeKind.GROUP,
+                                            "group_claim_operation": job.get("group_claim_operation") or identifier}
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, request_key, identifier,
                     at, at + timedelta(seconds=LEARN_BUDGET_SECONDS))))
             except BaseException:
-                self.pending.pop(identifier, None)
+                with self._lock():
+                    self.pending.pop(identifier, None)
                 raise
+        return "submitted", (epoch, identifier)
+
+    async def run(self, context, instruction, *, prepared=None):
+        """Learn one material batch, retrying a cut-off round once.
+
+        ``prepared`` is set by that bounded retry: the exact batch this window
+        already prepared is reused, so the retry re-collects no evidence, reserves
+        no second group batch and differs only in the candidate count it asks for.
+        """
+        if self.closed:
+            raise TaskError("expression_closed", "style worker is stopped")
+        if KIND not in self.gateway.router.profiles:
+            raise TaskError("model_task_unregistered", "style learning needs its background profile")
+        if prepared is None:
+            await self.guard(context, instruction)
+            job = await asyncio.to_thread(self.prepare, context, instruction, self.tasks.now())
+        else:
+            job = prepared
+        if job is None:
+            return self._get_result(self._work_key(context), {"state": "insufficient_samples"})
+        work_key = self._work_key(context)
+        request_key = digest([work_key, job["material_hash"], job["policy"].learning_mode])
+        at = self.tasks.now()
+        status, payload = await asyncio.to_thread(
+            self._claim_and_submit_sync, context, work_key, request_key, job, at
+        )
+        if status == "done":
+            return payload
+        epoch, identifier = payload
         degraded = None
         stopped = None
         try:
@@ -1402,7 +1413,8 @@ class ExpressionStyleService:
             # the difference between "the window held 80 rules" and "the model was
             # sent 8 of them" is invisible after the task succeeds. It is read
             # before the cleanup below, which drops this attempt's pending job.
-            observation = self.pending.get(identifier) or {}
+            with self._lock():
+                observation = self.pending.get(identifier) or {}
             degraded = self._degraded_ask(identifier, job, result, observation)
             # A failure the next attempt cannot change is not retried: retrying it
             # only idled the batch for 210, 420 and finally 840 seconds before the
@@ -1418,7 +1430,7 @@ class ExpressionStyleService:
                 # to say: the material batch is not retried after it.
                 report["code"] = result.failure_code
             if stopped:
-                self._write_stop(request_key, stopped)
+                await asyncio.to_thread(self._write_stop, request_key, stopped)
             if observation.get("trimmed_rules"):
                 report["trimmed_rules"] = observation["trimmed_rules"]
                 report["trim_reason"] = observation.get("trim_reason")
@@ -1426,8 +1438,11 @@ class ExpressionStyleService:
             if job.get("truncation_retry"):
                 report["truncation_retry"] = job["truncation_retry"]
         finally:
-            entry = self.pending.pop(identifier, None) or {}
-            if identifier not in self.committed:
+            with self._lock():
+                entry = self.pending.pop(identifier, None) or {}
+                was_committed = identifier in self.committed
+                self.committed.discard(identifier)
+            if not was_committed:
                 # Nothing committed, so neither the daily batch nor the checkpoint
                 # was written. Return the provisional group claim and keep the
                 # scheduler off this window for exactly the wait this epoch
@@ -1437,7 +1452,11 @@ class ExpressionStyleService:
                 # that retries immediately keeps its claim: the retry reuses the
                 # slot the first attempt took instead of charging a second one.
                 if entry.get("group_claim") and degraded is None:
-                    self._release_group_batch(context, entry.get("group_claim_operation") or identifier)
+                    claim_op = entry.get("group_claim_operation") or identifier
+                    try:
+                        await asyncio.shield(asyncio.to_thread(self._release_group_batch, context, claim_op))
+                    except BaseException:
+                        self._release_group_batch(context, claim_op)
                 since = entry.get("attempted_at") or self.tasks.now()
                 if stopped:
                     # A refusal a retry cannot change is not scheduled as a retry
@@ -1450,7 +1469,6 @@ class ExpressionStyleService:
                 else:
                     with self._lock():
                         self.next_checks[context.key] = since + timedelta(seconds=retry_wait_seconds(epoch))
-            self.committed.discard(identifier)
         if degraded is not None:
             # A cut-off round is a known outcome: the gateway refused the body and
             # discarded the call, and nothing was committed, so the batch may spend
@@ -1462,9 +1480,9 @@ class ExpressionStyleService:
             job["truncation_retry"] = {"limit": asked, "retry_limit": degraded}
             job["group_claim_operation"] = observation.get("group_claim_operation") or identifier
             self._note_truncated_retry(identifier, job, epoch, asked, degraded)
-            self._write_lease(request_key, epoch + 1, self.tasks.now())
+            await asyncio.to_thread(self._write_lease, request_key, epoch + 1, self.tasks.now())
             return await self.run(context, instruction, prepared=job)
-        self._record_outcome(context, report, self.tasks.now())
+        await asyncio.to_thread(self._record_outcome, context, report, self.tasks.now())
         return self._set_result(work_key, report)
 
     def _request(self, job, rules, limit, *, pattern_index=_UNSET):
@@ -1609,20 +1627,233 @@ class ExpressionStyleService:
             return "unavailable"
         return "present" if closed_at is not None else "absent"
 
-    def _note_committed(self, task_id, job, run_id, *, usage_known, inserted, timings, started):
+    def _note_committed(self, task_id, job, run_id, *, usage_known, inserted, timings, started,
+                        checkpoint_state=None):
         """The commit decision and the four measured phases of this round."""
+        resolved_checkpoint = (
+            checkpoint_state if checkpoint_state is not None else self._checkpoint_state(job["context"])
+        )
         logger.info("[CompanionV2] 表达学习提交 task=%s run=%s material=%s mode=%s committed=yes "
                     "checkpoint=%s quota=%s inserted=%d elapsed_assemble_ms=%d elapsed_wait_ms=%d "
                     "elapsed_parse_ms=%d elapsed_commit_ms=%d elapsed_total_ms=%d",
                     task_id, run_id, str(job.get("material_hash") or "")[:12],
-                    job["policy"].learning_mode, self._checkpoint_state(job["context"]),
+                    job["policy"].learning_mode, resolved_checkpoint,
                     "accounted" if usage_known else "unconfirmed", inserted,
                     timings.get("assemble_ms", 0), timings.get("wait_ms", 0),
                     timings.get("parse_ms", 0), timings.get("commit_ms", 0),
                     _milliseconds(started))
 
+    def _assemble_request_sync(self, run, job):
+        """Validate inputs, size the prompt ceiling, and trim rules off the event loop."""
+        run.validate()
+        mode = job["policy"].learning_mode
+        rules = job["existing_rules"]
+        # 本轮实际执行的路由上限（#456 的降载重试会把更小的 ask 预先放进 job）。
+        limit = job.get("learn_limit")
+        if limit is None:
+            limit = learning.signal_limit(mode, self._ask_ceiling(run, job, rules))
+        job["learn_limit"] = limit
+        rules = job["existing_rules"]
+        # Size the ask from the ceiling this run really executes under, not from
+        # the registered profile default, so a thinking model keeps the rest of
+        # *that* number for its own reasoning and a smaller route is never
+        # over-asked.
+        pattern_index = job.get("existing_pattern_index")
+        request = self._request(job, rules, limit, pattern_index=pattern_index)
+        # The material is fixed before the first request, but whether it fits is
+        # only known from the route. Drop the auxiliary pattern index first if
+        # needed, then trim the reference rules instead of letting the
+        # reservation fail the whole batch. The samples are never trimmed.
+        if pattern_index:
+            fits, ceiling = self._request_fits(run, request)
+            if not fits:
+                pattern_index = None
+                request = self._request(job, rules, limit, pattern_index=None)
+        ceiling = None
+        for attempt in range(MAX_TRIM_ROUNDS + 1):
+            fits, ceiling = self._request_fits(run, request)
+            if fits:
+                break
+            if attempt == MAX_TRIM_ROUNDS or len(rules) <= MIN_EXISTING_RULES:
+                logger.warning("[CompanionV2] 表达学习材料超出模型档案 task=%s rules=%d ceiling=%s",
+                               run.task.task_id, len(rules), ceiling)
+                raise TaskError("expression_model_profile_exceeded",
+                                "the expression learning prompt exceeds the selected model input or output profile")
+            rules = trim_reference_rules(rules)
+            job["trimmed_rules"] = len(job["existing_rules"]) - len(rules)
+            job["trim_reason"] = "model_input_budget"
+            job["input_ceiling"] = ceiling
+            request = self._request(job, rules, limit, pattern_index=None)
+        if job.get("trimmed_rules"):
+            logger.info("[CompanionV2] 表达学习材料超出模型档案，已按预算裁剪参考规则 "
+                        "task=%s rules=%d trimmed=%d ceiling=%s",
+                        run.task.task_id, len(rules), job["trimmed_rules"], job["input_ceiling"])
+        material = next((item.payload for item in request.context.materials
+                         if item.purpose == "role_expression_samples"), "")
+        input_estimate = input_estimate_tokens(request.role_instruction, request.instruction, material)
+        return request, rules, limit, ceiling, input_estimate
+
+    def _commit_signals_sync(self, run, job, output):
+        """Deduplicate and atomically persist extracted expression signals off the event loop."""
+        context = job["context"]
+        counters = {"invalid": len(output.rejected_signals), "signature": 0, "form": 0,
+                    "capacity": 0, "support": 0, "confidence": 0}
+        with self.runtime.transaction() as connection:
+            run.validate()
+            run.begin_effect()
+            owner_key = digest(self.samples.role_owner(context))
+            policy = self._policy(context, self.tasks.now())
+            confidence_floor = policy.minimum_confidence
+            # The budget and the deduplication priors belong to the family the
+            # rules are read and counted under, not to this one window: a rotated
+            # conversation would otherwise repeat a rule its owner already holds
+            # and spend the remaining family budget on it.
+            family_keys = tuple(job.get("family_keys") or self._family_keys(context))
+            placeholders = ",".join("?" for _ in family_keys)
+            active_count = active_rule_count(self.runtime, context, owner_key, family_keys,
+                                             samples=self.samples, at=self.tasks.now(),
+                                             connection=connection)
+            remaining = max(0, policy.active_signal_limit - active_count)
+            now_commit = self.tasks.now()
+            current_scope_key = digest(context.scope)
+            raw_existing_rows = connection.execute(f"""SELECT s.signal_id, s.dimension,
+                    s.observation, s.proposal, s.applicability_json, s.evidence_json, s.state,
+                    s.scope_key, r.sample_json
+                FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
+                WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
+                ORDER BY CASE s.state WHEN 'adopted' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                         s.created_at DESC, s.signal_id DESC""",
+                (owner_key, *family_keys)).fetchall()
+            existing_forms_by_id = rule_details.read_many(
+                self.runtime, [row["signal_id"] for row in raw_existing_rows])
+            existing_rows = []
+            for row in raw_existing_rows:
+                if row["state"] in ("pending", "adopted"):
+                    if row_usable(context, row, samples=self.samples, at=now_commit,
+                                  family_keys=family_keys):
+                        existing_rows.append(row)
+                else:
+                    # Keep rejected/retired rules as suppression priors even if their
+                    # original conversation text expired so rejected rules do not resurrect.
+                    existing_rows.append(row)
+            signatures = set()
+            forms = {}
+            dedupe_entries = []
+            for row in existing_rows:
+                detail = existing_forms_by_id.get(row["signal_id"])
+                stored_form = detail["form"] if isinstance(detail, Mapping) else None
+                try:
+                    applicability = learning.normalize_applicability(json.loads(row["applicability_json"]))
+                    signatures.add(learning.candidate_signature(
+                        row["dimension"], row["observation"], row["proposal"], applicability, stored_form))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    stored_handles = json.loads(row["evidence_json"])
+                    if type(stored_handles) is not list:
+                        stored_handles = []
+                except (TypeError, ValueError):
+                    stored_handles = []
+                identity = learning.form_identity(stored_form)
+                if identity is not None and (identity not in forms or row["state"] in ("pending", "adopted")):
+                    forms[identity] = row
+                if stored_form is not None:
+                    dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
+            accepted_signals = []
+            for item in output.signals:
+                if item.confidence < confidence_floor:
+                    # A one-off form the model itself barely believes is not a
+                    # habit worth reviewing; keep the pool to reusable rules.
+                    counters["confidence"] += 1
+                    continue
+                signature = learning.candidate_signature(item.dimension, item.observation, item.proposal,
+                                                         item.applicability, item.expression)
+                identity = learning.form_identity(item.expression)
+                matched_duplicate = False
+                matched_prior = None
+                if identity is not None and identity in forms:
+                    matched_duplicate = True
+                    matched_prior = forms[identity]
+                elif item.expression is not None:
+                    for prior_row, prior_form, prior_handles, prior_scope in dedupe_entries:
+                        if learning.forms_match_duplicate(
+                            item.expression,
+                            prior_form,
+                            left_handles=item.evidence_handles,
+                            right_handles=prior_handles,
+                            same_scope=(prior_scope == current_scope_key),
+                        ):
+                            matched_duplicate = True
+                            matched_prior = prior_row
+                            break
+                if matched_duplicate:
+                    if (matched_prior is not None
+                            and matched_prior["state"] in ("pending", "adopted")
+                            and job["sample_document"].get("source_kind") == INPUT_SAMPLE_SOURCE
+                            and json.loads(matched_prior["sample_json"]).get("source_kind") == INPUT_SAMPLE_SOURCE):
+                        rule_support.record(self.runtime, matched_prior["signal_id"],
+                            window={**job["sample_document"], "context_key": job["sample_context_key"]},
+                            handles=item.evidence_handles,
+                            original_handles=json.loads(matched_prior["evidence_json"]),
+                            connection=connection)
+                        counters["support"] += 1
+                    counters["form"] += 1
+                    continue
+                if signature in signatures:
+                    counters["signature"] += 1
+                    continue
+                signatures.add(signature)
+                if identity is not None:
+                    forms[identity] = None
+                if item.expression is not None:
+                    dedupe_entries.append((None, item.expression, tuple(item.evidence_handles), current_scope_key))
+                if len(accepted_signals) < remaining:
+                    accepted_signals.append(item)
+                else:
+                    counters["capacity"] += 1
+            counters["inserted"] = len(accepted_signals)
+            run_id = "expression-run:" + digest([context.key, job["request_key"]])
+            now = self.tasks.now()
+            at = stamp(now)
+            snapshot = sample_snapshot(job["samples"], {
+                handle for item in accepted_signals for handle in item.evidence_handles})
+            run_document = {**job["sample_document"],
+                            "context_key": job["sample_context_key"]}
+            if snapshot:
+                run_document["texts"] = snapshot
+            connection.execute("""INSERT INTO expression_style_runs VALUES
+                (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
+                (run_id, owner_key, digest(context.scope), encode(run_document),
+                 job["material_hash"], output.summary, at))
+            for ordinal, item in enumerate(accepted_signals):
+                connection.execute("""INSERT INTO expression_style_signals
+                    (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
+                     applicability_json, confidence, evidence_json, state, created_at, decided_at,
+                     decided_by, decision_key, ordinal)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
+                    (run_id + ":signal:" + str(ordinal), run_id, owner_key, digest(context.scope),
+                     item.dimension, item.observation, item.proposal, encode(item.applicability),
+                     item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
+                if item.expression is not None:
+                    rule_details.write(self.runtime, run_id + ":signal:" + str(ordinal), item.expression,
+                        at=self.tasks.now(), actor="learning_model", operation_key=run_id)
+            # The batch slot and the new-message checkpoint are part of the
+            # same commit as the candidates. A run that raised above never
+            # reaches this block, so neither one can be consumed by it.
+            if context.scope.kind is ScopeKind.GROUP:
+                self._commit_group_batch(connection, context, now, job["latest_sequence"])
+            self._advance_cursor(self._cursor_key(context), now, connection=connection)
+            require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
+                next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
+            with self._lock():
+                self.committed.add(run.task.task_id)
+            run.record_operation(run.task.task_id)
+        checkpoint_state = self._checkpoint_state(context)
+        return run_id, len(accepted_signals), counters, checkpoint_state
+
     async def generate(self, run):
-        job = self.pending[run.task.task_id]
+        with self._lock():
+            job = self.pending[run.task.task_id]
         # One word for everything before the model round: ``run``'s own early
         # failures and this attempt's guard/validate/assembly all report
         # ``stage=assemble``, so the same failure is not spelled two ways. The
@@ -1634,48 +1865,9 @@ class ExpressionStyleService:
         context = job["context"]
         try:
             await self.guard(context, job["instruction"])
-            run.validate()
-            mode = job["policy"].learning_mode
-            rules = job["existing_rules"]
-            # 本轮实际执行的路由上限（#456 的降载重试会把更小的 ask 预先放进 job）。
-            limit = job.get("learn_limit")
-            if limit is None:
-                limit = learning.signal_limit(mode, self._ask_ceiling(run, job, rules))
-            job["learn_limit"] = limit
-            rules = job["existing_rules"]
-            # Size the ask from the ceiling this run really executes under, not from
-            # the registered profile default, so a thinking model keeps the rest of
-            # *that* number for its own reasoning and a smaller route is never
-            # over-asked.
-            pattern_index = job.get("existing_pattern_index")
-            request = self._request(job, rules, limit, pattern_index=pattern_index)
-            # The material is fixed before the first request, but whether it fits is
-            # only known from the route. Drop the auxiliary pattern index first if
-            # needed, then trim the reference rules instead of letting the
-            # reservation fail the whole batch. The samples are never trimmed.
-            if pattern_index:
-                fits, ceiling = self._request_fits(run, request)
-                if not fits:
-                    pattern_index = None
-                    request = self._request(job, rules, limit, pattern_index=None)
-            for attempt in range(MAX_TRIM_ROUNDS + 1):
-                fits, ceiling = self._request_fits(run, request)
-                if fits:
-                    break
-                if attempt == MAX_TRIM_ROUNDS or len(rules) <= MIN_EXISTING_RULES:
-                    logger.warning("[CompanionV2] 表达学习材料超出模型档案 task=%s rules=%d ceiling=%s",
-                                   run.task.task_id, len(rules), ceiling)
-                    raise TaskError("expression_model_profile_exceeded",
-                                    "the expression learning prompt exceeds the selected model input or output profile")
-                rules = trim_reference_rules(rules)
-                job["trimmed_rules"] = len(job["existing_rules"]) - len(rules)
-                job["trim_reason"] = "model_input_budget"
-                job["input_ceiling"] = ceiling
-                request = self._request(job, rules, limit, pattern_index=None)
-            if job.get("trimmed_rules"):
-                logger.info("[CompanionV2] 表达学习材料超出模型档案，已按预算裁剪参考规则 "
-                            "task=%s rules=%d trimmed=%d ceiling=%s",
-                            run.task.task_id, len(rules), job["trimmed_rules"], job["input_ceiling"])
+            request, rules, limit, ceiling, input_estimate = await asyncio.to_thread(
+                self._assemble_request_sync, run, job
+            )
         except BaseException as error:
             # The refusal carries its own phase when it is a configuration
             # comparison rather than a prompt that grew too long; either way the
@@ -1684,11 +1876,8 @@ class ExpressionStyleService:
             leave_open_stages(job)
             raise
         leave_stage(job, "assemble")
-        material = next((item.payload for item in request.context.materials
-                         if item.purpose == "role_expression_samples"), "")
         self._note_prepared(run.task.task_id, job, rules=rules, limit=limit,
-                            input_estimate=input_estimate_tokens(
-                                request.role_instruction, request.instruction, material),
+                            input_estimate=input_estimate,
                             input_ceiling=ceiling)
         enter_stage(job, "model")
         try:
@@ -1710,10 +1899,14 @@ class ExpressionStyleService:
             if completion.draft is None:
                 raise TaskError("expression_output_invalid", "style learning needs a complete response",
                                 details={"parse_error": "missing_draft", "field_path": "$"})
-            output = parse_output(completion.draft.text,
+            output = await asyncio.to_thread(
+                parse_output,
+                completion.draft.text,
                 allowed_evidence=sample_handles(job["samples"]),
-                default_channels=(context.scope.kind.value,), limit=limit,
-                tolerate_invalid_signals=True)
+                default_channels=(context.scope.kind.value,),
+                limit=limit,
+                tolerate_invalid_signals=True,
+            )
             if output.rejected_signals:
                 rejected_summary = ",".join(
                     f"{entry.reason}@{entry.field_path}" for entry in output.rejected_signals[:6]
@@ -1725,163 +1918,14 @@ class ExpressionStyleService:
             leave_stage(job, "parse")
             await self.guard(context, job["instruction"])
             enter_stage(job, "commit")
-            # Counters exist only for the parse log line; the accepted list and
-            # every write keep exactly the order and conditions they had.
-            counters = {"invalid": len(output.rejected_signals), "signature": 0, "form": 0,
-                        "capacity": 0, "support": 0, "confidence": 0}
-            with self.runtime.transaction() as connection:
-                run.validate()
-                run.begin_effect()
-                owner_key = digest(self.samples.role_owner(context))
-                policy = self._policy(context, self.tasks.now())
-                confidence_floor = policy.minimum_confidence
-                # The budget and the deduplication priors belong to the family the
-                # rules are read and counted under, not to this one window: a rotated
-                # conversation would otherwise repeat a rule its owner already holds
-                # and spend the remaining family budget on it.
-                family_keys = tuple(job.get("family_keys") or self._family_keys(context))
-                placeholders = ",".join("?" for _ in family_keys)
-                active_count = active_rule_count(self.runtime, context, owner_key, family_keys,
-                                                 samples=self.samples, at=self.tasks.now(),
-                                                 connection=connection)
-                remaining = max(0, policy.active_signal_limit - active_count)
-                now_commit = self.tasks.now()
-                current_scope_key = digest(context.scope)
-                raw_existing_rows = connection.execute(f"""SELECT s.signal_id, s.dimension,
-                        s.observation, s.proposal, s.applicability_json, s.evidence_json, s.state,
-                        s.scope_key, r.sample_json
-                    FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
-                    WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
-                    ORDER BY CASE s.state WHEN 'adopted' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-                             s.created_at DESC, s.signal_id DESC""",
-                    (owner_key, *family_keys)).fetchall()
-                existing_forms_by_id = rule_details.read_many(
-                    self.runtime, [row["signal_id"] for row in raw_existing_rows])
-                existing_rows = []
-                for row in raw_existing_rows:
-                    if row["state"] in ("pending", "adopted"):
-                        if row_usable(context, row, samples=self.samples, at=now_commit,
-                                      family_keys=family_keys):
-                            existing_rows.append(row)
-                    else:
-                        # Keep rejected/retired rules as suppression priors even if their
-                        # original conversation text expired so rejected rules do not resurrect.
-                        existing_rows.append(row)
-                signatures = set()
-                forms = {}
-                dedupe_entries = []
-                for row in existing_rows:
-                    detail = existing_forms_by_id.get(row["signal_id"])
-                    stored_form = detail["form"] if isinstance(detail, Mapping) else None
-                    try:
-                        applicability = learning.normalize_applicability(json.loads(row["applicability_json"]))
-                        signatures.add(learning.candidate_signature(
-                            row["dimension"], row["observation"], row["proposal"], applicability, stored_form))
-                    except (TypeError, ValueError):
-                        pass
-                    try:
-                        stored_handles = json.loads(row["evidence_json"])
-                        if type(stored_handles) is not list:
-                            stored_handles = []
-                    except (TypeError, ValueError):
-                        stored_handles = []
-                    identity = learning.form_identity(stored_form)
-                    if identity is not None and (identity not in forms or row["state"] in ("pending", "adopted")):
-                        forms[identity] = row
-                    if stored_form is not None:
-                        dedupe_entries.append((row, stored_form, tuple(stored_handles), row["scope_key"]))
-                accepted_signals = []
-                for item in output.signals:
-                    if item.confidence < confidence_floor:
-                        # A one-off form the model itself barely believes is not a
-                        # habit worth reviewing; keep the pool to reusable rules.
-                        counters["confidence"] += 1
-                        continue
-                    signature = learning.candidate_signature(item.dimension, item.observation, item.proposal,
-                                                             item.applicability, item.expression)
-                    identity = learning.form_identity(item.expression)
-                    matched_duplicate = False
-                    matched_prior = None
-                    if identity is not None and identity in forms:
-                        matched_duplicate = True
-                        matched_prior = forms[identity]
-                    elif item.expression is not None:
-                        for prior_row, prior_form, prior_handles, prior_scope in dedupe_entries:
-                            if learning.forms_match_duplicate(
-                                item.expression,
-                                prior_form,
-                                left_handles=item.evidence_handles,
-                                right_handles=prior_handles,
-                                same_scope=(prior_scope == current_scope_key),
-                            ):
-                                matched_duplicate = True
-                                matched_prior = prior_row
-                                break
-                    if matched_duplicate:
-                        if (matched_prior is not None
-                                and matched_prior["state"] in ("pending", "adopted")
-                                and job["sample_document"].get("source_kind") == INPUT_SAMPLE_SOURCE
-                                and json.loads(matched_prior["sample_json"]).get("source_kind") == INPUT_SAMPLE_SOURCE):
-                            rule_support.record(self.runtime, matched_prior["signal_id"],
-                                window={**job["sample_document"], "context_key": job["sample_context_key"]},
-                                handles=item.evidence_handles,
-                                original_handles=json.loads(matched_prior["evidence_json"]),
-                                connection=connection)
-                            counters["support"] += 1
-                        counters["form"] += 1
-                        continue
-                    if signature in signatures:
-                        counters["signature"] += 1
-                        continue
-                    signatures.add(signature)
-                    if identity is not None:
-                        forms[identity] = None
-                    if item.expression is not None:
-                        dedupe_entries.append((None, item.expression, tuple(item.evidence_handles), current_scope_key))
-                    if len(accepted_signals) < remaining:
-                        accepted_signals.append(item)
-                    else:
-                        counters["capacity"] += 1
-                counters["inserted"] = len(accepted_signals)
-                run_id = "expression-run:" + digest([context.key, job["request_key"]])
-                now = self.tasks.now()
-                at = stamp(now)
-                snapshot = sample_snapshot(job["samples"], {
-                    handle for item in accepted_signals for handle in item.evidence_handles})
-                run_document = {**job["sample_document"],
-                                "context_key": job["sample_context_key"]}
-                if snapshot:
-                    run_document["texts"] = snapshot
-                connection.execute("""INSERT INTO expression_style_runs VALUES
-                    (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)""",
-                    (run_id, owner_key, digest(context.scope), encode(run_document),
-                     job["material_hash"], output.summary, at))
-                for ordinal, item in enumerate(accepted_signals):
-                    connection.execute("""INSERT INTO expression_style_signals
-                        (signal_id, run_id, owner_key, scope_key, dimension, observation, proposal,
-                         applicability_json, confidence, evidence_json, state, created_at, decided_at,
-                         decided_by, decision_key, ordinal)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL, NULL, NULL, ?)""",
-                        (run_id + ":signal:" + str(ordinal), run_id, owner_key, digest(context.scope),
-                         item.dimension, item.observation, item.proposal, encode(item.applicability),
-                         item.confidence, encode(sorted(item.evidence_handles)), at, ordinal))
-                    if item.expression is not None:
-                        rule_details.write(self.runtime, run_id + ":signal:" + str(ordinal), item.expression,
-                            at=self.tasks.now(), actor="learning_model", operation_key=run_id)
-                # The batch slot and the new-message checkpoint are part of the
-                # same commit as the candidates. A run that raised above never
-                # reaches this block, so neither one can be consumed by it.
-                if context.scope.kind is ScopeKind.GROUP:
-                    self._commit_group_batch(connection, context, now, job["latest_sequence"])
-                self._advance_cursor(self._cursor_key(context), now, connection=connection)
-                require(self.operations.transition(run.task.task_id, expected_state=OperationState.ACCEPTED,
-                    next_state=OperationState.COMPLETED, observed_at=self.tasks.now()))
-                self.committed.add(run.task.task_id)
-                run.record_operation(run.task.task_id)
+            run_id, inserted_count, counters, checkpoint_state = await asyncio.to_thread(
+                self._commit_signals_sync, run, job, output
+            )
             leave_stage(job, "commit")
             self._note_parsed(run.task.task_id, job, len(output.signals), counters)
             self._note_committed(run.task.task_id, job, run_id, usage_known=completion.usage_known,
-                                 inserted=len(accepted_signals), timings=timings, started=started)
+                                 inserted=inserted_count, timings=timings, started=started,
+                                 checkpoint_state=checkpoint_state)
             self.app.notify()
             return TaskResult("succeeded", effect="committed", result_ref=run_id,
                 receipt_ref=run.task.task_id, operation_id=run.task.task_id)
@@ -1894,8 +1938,13 @@ class ExpressionStyleService:
             job["truncated"] = job.get("truncated") or getattr(error, "code", None) == "model_output_truncated"
             note_diagnosis(job, error)
             leave_open_stages(job)
-            if run.task.task_id not in self.committed:
-                self.gateway.ledger.discard(completion.call_id)
+            with self._lock():
+                is_committed = run.task.task_id in self.committed
+            if not is_committed:
+                try:
+                    await asyncio.shield(asyncio.to_thread(self.gateway.ledger.discard, completion.call_id))
+                except BaseException:
+                    self.gateway.ledger.discard(completion.call_id)
             raise
 
     def _cursor_key(self, context):
