@@ -537,7 +537,7 @@ const decisionViewAllowedRoots = {
   overview: new Set(["decisionReplyWorkspace", "groupParticipationConfigWorkspace", "groupInterjectionConfigWorkspace", "decisionGateWorkspace"]),
   laya: new Set(["layaControlCenter", "decisionWorkspace"]),
   response: new Set(["decisionReplyWorkspace"]),
-  tempo: new Set(["decisionReplyWorkspace"]),
+  tempo: new Set(["decisionReplyWorkspace", "groupToolBudgetWorkspace"]),
   safety: new Set(["decisionReplyWorkspace", "groupParticipationConfigWorkspace"]),
   guard: new Set(["decisionHarassmentWorkspace", "decisionWorkspace"]),
   group: new Set(["groupParticipationConfigWorkspace", "groupInterjectionConfigWorkspace"]),

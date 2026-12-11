@@ -39,6 +39,7 @@ from .qq_pre_reply_reaction import (
     normalize_picker_mode,
     read_settings as read_qq_pre_reply_reaction_settings,
 )
+from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -57,6 +58,7 @@ POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_prob
                          "super_poke_enabled", "super_poke_probability",
                          "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
+GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps",))
 QQ_REACTION_FIELDS = frozenset((
     "enabled",
     "semantics_mode",
@@ -119,6 +121,7 @@ class HostOptionsWebAPI:
                 (PREFIX + "/voice", self.voice, ["POST"], "Save host voice defaults"),
                 (PREFIX + "/poke", self.poke, ["POST"], "Save received-poke replies"),
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
+                (PREFIX + "/group_tool_budget", self.group_tool_budget, ["POST"], "Save group tool step cap"),
                 (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
                  "Save QQ pre-reply reaction settings"),
                 (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
@@ -170,6 +173,10 @@ class HostOptionsWebAPI:
                 max_depth=runtime_config.get("forward_max_depth", defaults.max_depth),
                 parse_nested=runtime_config.get("forward_parse_nested", defaults.parse_nested),
             )
+            raw_group_steps = runtime_config.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
+            if type(raw_group_steps) is not int or not 0 <= raw_group_steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                raise ValueError("group_max_tool_steps must be an integer within supported range")
+            group_tool_budget = {"group_max_tool_steps": raw_group_steps}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
 
@@ -243,18 +250,22 @@ class HostOptionsWebAPI:
                    "has_advanced_proxy_url": bool(balance_config.get("advanced_proxy_url")),
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
+                "group_tool_budget": group_tool_budget,
                 "qq_pre_reply_reaction": qq_pre_reply_reaction,
                 "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
+                "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
                                 "poke": digest([installation_id, "poke", poke]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
+                                "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget]),
                                 "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
                                 "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
                                 "forward_intake": "immediate_next_input",
+                                "group_tool_budget": "immediate_next_input",
                                 "qq_pre_reply_reaction": "immediate",
                                 "qq_emoji_react": "immediate",
                                 "balance": "immediate"}}
@@ -324,7 +335,7 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "qq_pre_reply_reaction", "qq_emoji_react", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -335,6 +346,7 @@ class HostOptionsWebAPI:
             return self._configure_balance(changes)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
                    "forward_intake": FORWARD_FIELDS,
+                   "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
                    "qq_pre_reply_reaction": QQ_REACTION_FIELDS,
                    "qq_emoji_react": QQ_EMOJI_REACT_FIELDS}[group]
         if set(changes) - allowed:
@@ -369,6 +381,29 @@ class HostOptionsWebAPI:
                 raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
             save(candidate)
             return {"saved": True, "apply_mode": "immediate", **self._view()}
+        if group == "group_tool_budget":
+            section = candidate.setdefault("runtime", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
+            steps = changes.get("group_max_tool_steps")
+            if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
+            section["group_max_tool_steps"] = steps
+            try:
+                self._validate_host_settings(candidate)
+            except (TaskError, TypeError, ValueError) as error:
+                raise TaskError("host_options_invalid", "group tool step limit cannot be applied with the current host settings") from error
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            refresh = getattr(self.controller, "refresh_settings", None)
+            if callable(refresh):
+                refresh()
+            settings_error = getattr(self.controller, "settings_error", None)
+            if settings_error is not None:
+                raise TaskError(settings_error.code, str(settings_error))
+            return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
         if group == "qq_pre_reply_reaction":
             section = candidate.setdefault("qq_pre_reply_reaction", {})
             if type(section) is not dict:
@@ -669,6 +704,9 @@ class HostOptionsWebAPI:
 
     async def forward_intake(self):
         return await self._run("forward_intake")
+
+    async def group_tool_budget(self):
+        return await self._run("group_tool_budget")
 
     async def qq_pre_reply_reaction(self):
         return await self._run("qq_pre_reply_reaction")

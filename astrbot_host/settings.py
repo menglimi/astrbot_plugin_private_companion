@@ -141,6 +141,25 @@ def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
     return repaired
 
 
+DEFAULT_GROUP_MAX_TOOL_STEPS = 0
+GROUP_MAX_TOOL_STEPS_MAX = 256
+
+
+def read_group_max_tool_steps(config: object) -> int:
+    """Read optional group-only soft tool-step cap (0 = follow AstrBot global limit)."""
+    if not isinstance(config, dict):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    runtime = config.get("runtime")
+    if not isinstance(runtime, dict):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    raw = runtime.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
+    if type(raw) is not int or isinstance(raw, bool):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    if raw <= 0:
+        return 0
+    return min(raw, GROUP_MAX_TOOL_STEPS_MAX)
+
+
 @dataclass(frozen=True)
 class HostSettings:
     enabled: bool
@@ -174,6 +193,7 @@ class HostSettings:
     replacement_rules: str = "[]"
     fallback_on_refusal: bool = False
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
+    group_max_tool_steps: int = DEFAULT_GROUP_MAX_TOOL_STEPS
 
     @property
     def installation_id(self) -> str:
@@ -289,6 +309,11 @@ class HostSettings:
                 _integer(runtime.get("forward_max_nodes", DEFAULT_MAX_NODES), minimum=1, maximum=MAX_NODES),
                 _integer(runtime.get("forward_max_depth", MAX_DEPTH), minimum=1, maximum=MAX_DEPTH),
                 _boolean(runtime.get("forward_parse_nested", True)),
+            ),
+            group_max_tool_steps=_integer(
+                runtime.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS),
+                minimum=0,
+                maximum=GROUP_MAX_TOOL_STEPS_MAX,
             ),
             limits=SupervisorLimits(
                 _integer(runtime.get("foreground_slots", 2), minimum=1, maximum=32),

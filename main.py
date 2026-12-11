@@ -2731,6 +2731,17 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception:
                 group_route = None
             group_sender = group_route.sender_id if group_route is not None else ""
+            if not event_has_forward and not event_requires_media_serialization(event):
+                followup_guard = getattr(self, "_core_followup_guard", None)
+                if followup_guard is not None:
+                    folded = followup_guard.fold_same_speaker_group_followup(
+                        event,
+                        event_ref=event_ref,
+                        bot_account_id=(group_route.account_id if group_route is not None else None),
+                    )
+                    if folded is not None:
+                        suppress_default_reply(event)
+                        return
             group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
             if group_debounce_cfg is not None and not group_debounce_cfg.active:
                 existing_group_debounce = getattr(self, "_group_debounce", None)
@@ -3413,6 +3424,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                     self._observe_core_phase(prepared, "completed")
                 return
 
+            if channel == "group" and isinstance(prepared, dict):
+                from .astrbot_host.settings import read_group_max_tool_steps
+                plugin_config = getattr(self, "config", None)
+                if not isinstance(plugin_config, dict):
+                    plugin_config = getattr(getattr(self, "staging", None), "config", None)
+                prepared["group_max_tool_steps"] = read_group_max_tool_steps(plugin_config)
             delivery_callbacks = self._core_reply_delivery_callbacks(event, prepared, target=target)
             prepare_core_reply_event(
                 event, prepared, owner=self._core_reply_owner_token(),
@@ -3532,8 +3549,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
             guard_reason = guard_outcome.get("reason")
-            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref"}:
-                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref"}:
+            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
+                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref", "folded_into_queued_waiter"}:
                     suppress_default_reply(event)
                 if guard_reason == "recalled":
                     suppress_recalled_turn_history(event)

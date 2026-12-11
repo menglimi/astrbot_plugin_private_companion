@@ -21,7 +21,14 @@ except ModuleNotFoundError as error:
     from astrbot.core.tools.message_tools import SendMessageToUserTool
 
 from companion_v2.execution.models import TaskError, digest
-from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection, sent_core_text
+from .core_reply import (
+    CORE_REPLY_CONTEXT_EXTRA,
+    assert_core_reply_connection,
+    is_definite_platform_rejection,
+    sent_core_text,
+)
+
+_is_definite_platform_rejection = is_definite_platform_rejection
 from .core_reply_image_delivery import observe_generated_image_send
 from .core_reply_presentation import present_core_reply_message
 from .core_reply_media_delivery import native_reply_messages, native_wire_message
@@ -138,7 +145,16 @@ class _CurrentReplyContext:
             observe_core_behavior_delivery(tool._event, part, "started")
             try:
                 result = await self._original.send_message(session, wire)
-            except BaseException:
+            except BaseException as error:
+                if _is_definite_platform_rejection(error):
+                    release_pending_voice_claim(tool._event)
+                    attempts[key] = "partial_returned" if returned else "failed"
+                    state["send_failed"] += 1
+                    tool.observe("failed")
+                    observe_generated_image_send(image_delivery, part, "failed")
+                    observe_core_behavior_delivery(tool._event, part, "failed")
+                    tool.observe("finished")
+                    raise
                 attempts[key] = "unknown"
                 state["send_unknown"] += 1
                 tool.observe("unknown")

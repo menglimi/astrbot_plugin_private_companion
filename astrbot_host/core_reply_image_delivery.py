@@ -506,6 +506,20 @@ async def _try_auto_fallback_pending_images(event, core, delivery, *, event_ref:
     try:
         send_result = await send_fn(outbound)
     except Exception as error:
+        from .core_reply import is_definite_platform_rejection
+        if is_definite_platform_rejection(error):
+            if "send_failed" in core:
+                core["send_failed"] += 1
+            observe_generated_image_send(delivery, outbound, "failed")
+            for locators, _path, _artifact in selected:
+                if delivery["cached"].get(locators) != "returned":
+                    delivery["cached"][locators] = "failed"
+            logger.warning(
+                "[CompanionV2][image] stage=delivery_fallback event_ref=%s outcome=failed error_type=%s",
+                event_ref,
+                type(error).__name__,
+            )
+            return "failed", f"send_rejected:{type(error).__name__}"
         if "send_unknown" in core:
             core["send_unknown"] += 1
         observe_generated_image_send(delivery, outbound, "unknown")

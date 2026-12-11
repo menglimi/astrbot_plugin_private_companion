@@ -338,24 +338,42 @@ def observe_core_voice_response(event, response, *, final=True):
         spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
     repaired = core.pop("_voice_repaired_response", None)
+    deferred_repair = core.get("_voice_deferred_repair")
+    is_deferred_repair = isinstance(deferred_repair, dict) and deferred_repair.get("response") is response
     existing_authored = core.get("_voice_authored")
-    if isinstance(existing_authored, dict) and existing_authored.get("_incremental_stream"):
+    if repaired is not None and repaired["response"] is response:
+        plan = dict(repaired["plan"])
+        if isinstance(existing_authored, dict) and existing_authored.get("singing"):
+            plan["singing"] = True
+        elif final and singsing and authored_singing(text):
+            plan["singing"] = True
+        core["_voice_authored"] = plan
+        spans = plan["spans"]
+    elif isinstance(existing_authored, dict) and existing_authored.get("_incremental_stream"):
         # Incremental stream delivery already tracks live cursor offsets against
         # emitted bubbles; keep its cursor/used state while recording singing.
         if final and singsing and authored_singing(text):
             existing_authored["singing"] = True
-    elif repaired is not None and repaired["response"] is response:
-        core["_voice_authored"] = repaired["plan"]
-        spans = repaired["plan"]["spans"]
     elif spans:
         core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set(),
             "singing": bool(final and singsing and authored_singing(text))}
-    else:
+    elif not is_deferred_repair:
         core.pop("_voice_authored", None)
     if isinstance(policy, VoiceReplyPolicy):
-        core["_voice_response_diagnostics"] = {"mode": policy.trigger_mode, "spoken_spans": len(spans),
-            "reason": "authored" if spans else "plain_generation" if policy.generation_mode == "plain"
-            and policy.trigger_mode != "adaptive" else "no_authored_speech"}
+        reason = (
+            "authored"
+            if spans
+            else "deferred_authoring"
+            if is_deferred_repair
+            else "plain_generation"
+            if policy.generation_mode == "plain" and policy.trigger_mode != "adaptive"
+            else "no_authored_speech"
+        )
+        core["_voice_response_diagnostics"] = {
+            "mode": policy.trigger_mode,
+            "spoken_spans": len(spans),
+            "reason": reason,
+        }
         logger.info("[CompanionV2][media] stage=response event_ref=%s media=voice mode=%s spans=%s reason=%s",
                     prepared.get("event_ref", "unknown"), policy.trigger_mode, len(spans),
                     core["_voice_response_diagnostics"]["reason"])
@@ -1671,6 +1689,20 @@ def _join_deferred_whole_speech(visible_text, spans, policy, *, singsing=False):
     return strip_singing_provider_cue(first) if singsing else first
 
 
+def _spans_have_wrong_language(spans, policy) -> bool:
+    if not isinstance(policy, VoiceReplyPolicy) or policy.language == "zh" or not spans:
+        return False
+    for item in spans:
+        speech = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if not isinstance(speech, str) or not speech.strip():
+            continue
+        if not getattr(speech, "lang", ""):
+            detected = detected_speech_language(speech)
+            if detected and detected != policy.language:
+                return True
+    return False
+
+
 async def synthesize_deferred_whole_voice(
     event,
     prepared,
@@ -1682,6 +1714,7 @@ async def synthesize_deferred_whole_voice(
     delivery,
     authorize,
     skip_cooldown_claim: bool = False,
+    repair_fn=None,
 ):
     """Synthesize one whole-reply voice clip for post-text background delivery.
 
@@ -1698,6 +1731,22 @@ async def synthesize_deferred_whole_voice(
     singsing = bool(prepared.get("voice_singsing_enabled"))
     note = {"segment": 1, "language": policy.language, "state": "not_started", "deferred_whole": True}
     diagnostics.append(note)
+
+    if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
+        try:
+            await authorize()
+            repaired_spans = await repair_fn()
+            if repaired_spans:
+                spans = tuple(repaired_spans)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            note["repair_error_type"] = type(error).__name__
+            logger.warning(
+                "[CompanionV2] 核心回复异步整轮语音补全失败 event_ref=%s error_type=%s",
+                prepared.get("event_ref", "unknown"),
+                type(error).__name__,
+            )
 
     speech = _join_deferred_whole_speech(visible_text, spans, policy, singsing=singsing)
     if not speech:

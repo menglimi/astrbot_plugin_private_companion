@@ -244,3 +244,57 @@ test("qq emoji react card renders inside #pokePolicyWorkspace, saves valid value
   });
   assert.match(root.innerHTML, /QQ 主动贴表情设置已立即生效/);
 });
+
+test("group tool budget card renders inside #groupToolBudgetWorkspace, validates bounds, and saves", async () => {
+  const calls = [], handlers = {};
+  let snapshot = {
+    group_tool_budget: {group_max_tool_steps: 0},
+    group_tool_budget_bounds: {max_steps: 256},
+    edit_tokens: {group_tool_budget: "g".repeat(64)},
+    apply_modes: {group_tool_budget: "immediate_next_input"},
+  };
+  const bridge = {
+    async apiGet(route) {calls.push({method: "GET", route}); return {status: "ok", data: snapshot};},
+    async apiPost(route, body) {
+      calls.push({method: "POST", route, body});
+      snapshot = {...snapshot, group_tool_budget: {...snapshot.group_tool_budget, ...body.changes},
+        edit_tokens: {...snapshot.edit_tokens, group_tool_budget: "G".repeat(64)}};
+      return {status: "ok", data: {...snapshot, saved: true, apply_mode: "immediate_next_input"}};
+    },
+  };
+  const win = {CompanionProduct: {bridgeNow: () => bridge}};
+  vm.runInContext(source, vm.createContext({window: win, setTimeout, clearTimeout}));
+  const root = {id: "groupToolBudgetWorkspace", dataset: {}, innerHTML: "",
+    addEventListener(type, handler) {handlers[type] = handler;},
+    removeEventListener(type) {delete handlers[type];}};
+  win.CompanionHostOptionsPage.mount({groupToolBudgetRoot: root});
+  await drain();
+
+  assert.match(root.innerHTML, /id="groupToolBudgetSection"/);
+  assert.match(root.innerHTML, /data-host-form="group_tool_budget"/);
+  assert.match(root.innerHTML, /name="group_max_tool_steps" min="0" max="256"/);
+
+  // Reject out-of-range value client-side before POST.
+  const badMessage = {textContent: "", hidden: true};
+  const badForm = {dataset: {hostForm: "group_tool_budget"}, querySelector(selector) {
+    return selector === '[name="group_max_tool_steps"]' ? {value: "300"} : badMessage;
+  }};
+  handlers.submit({target: {closest: () => badForm}, preventDefault() {}});
+  await drain();
+  assert.equal(calls.some(c => c.method === "POST"), false);
+  assert.match(badMessage.textContent, /0 到 256/);
+
+  // Save valid soft cap.
+  const okMessage = {textContent: "", hidden: true};
+  const okButton = {disabled: false, textContent: "保存群聊步数上限"};
+  const okForm = {dataset: {hostForm: "group_tool_budget"}, querySelector(selector) {
+    if (selector === '[name="group_max_tool_steps"]') return {value: "8"};
+    return selector.includes("button") ? okButton : okMessage;
+  }};
+  handlers.submit({target: {closest: () => okForm}, preventDefault() {}});
+  await drain();
+  const saved = calls.find(c => c.method === "POST");
+  assert.equal(saved.route, "host-options/group_tool_budget");
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body.changes)), {group_max_tool_steps: 8});
+  assert.match(root.innerHTML, /下一条群消息生效/);
+});

@@ -896,6 +896,78 @@ def observe_core_llm_response(event, response):
 
 
 @_passive
+def observe_core_stateless_request(
+    event,
+    provider,
+    *,
+    messages=(),
+    response=None,
+    started_at=None,
+    latency_ms=None,
+    ttft_ms=None,
+    error=None,
+    media=None,
+):
+    """Record a stateless side-call (such as voice authoring repair) on the active turn."""
+    state = _state(event)
+    if state is None:
+        return
+    record = state["record"]
+    config = _value(provider, "provider_config", {})
+    provider_id = _value(config, "id", "")
+    provider_id = provider_id if type(provider_id) is str else ""
+    model = ""
+    get_model = getattr(provider, "get_model", None)
+    if callable(get_model):
+        try:
+            candidate = get_model()
+            if isinstance(candidate, str):
+                model = candidate
+        except Exception:
+            model = ""
+    raw_messages = []
+    for message in messages or ():
+        dump = getattr(message, "model_dump", None)
+        raw_messages.append(dump() if callable(dump) else message)
+    try:
+        signature = _signature(model, raw_messages, None)
+        signature_scope = "runner_pre_provider"
+    except Exception:
+        signature = None
+        signature_scope = "unavailable"
+    finished_at = _at(state)
+    if error is not None:
+        req_state = "unknown"
+    elif response is None or getattr(response, "role", None) == "err":
+        req_state = "failed"
+    else:
+        req_state = "returned"
+    entry = {
+        "position": len(record["requests"]) + 1,
+        "state": req_state,
+        "started_at": started_at or finished_at,
+        "finished_at": finished_at,
+        "latency_ms": latency_ms,
+        "ttft_ms": ttft_ms,
+        "provider": provider_id,
+        "usage": _usage(response),
+        "signature": signature,
+        "signature_scope": signature_scope,
+        "measurement_basis": "provider_response",
+    }
+    if error is not None:
+        entry["failure_code"] = type(error).__name__
+    if media is not None:
+        entry["media"] = media
+    record["requests"].append(entry)
+    record["request_observation_available"] = True
+    if response is not None:
+        state["response_ids"].add(id(response))
+    if record.get("generation_finished_at") is not None:
+        _snapshot(state)
+
+
+@_passive
 def observe_core_tool_started(event, tool):
     state = _state(event)
     if state is None:

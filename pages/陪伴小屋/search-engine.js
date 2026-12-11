@@ -1248,6 +1248,14 @@
       if (field.startsWith("forward_")) {
         return { next: "manage", tab: "understanding", understandingTab: "forwards", root: "#forwardIntakeWorkspace", targetField: field.slice("forward_".length) };
       }
+      if (field === "group_max_tool_steps") {
+        return {
+          next: "manage", tab: "decision", decisionView: "tempo",
+          root: "#groupToolBudgetWorkspace",
+          targetField: "group_max_tool_steps",
+          selector: '[data-wb-field="group_max_tool_steps"], #groupToolBudgetWorkspace',
+        };
+      }
       return {
         next: "manage", tab: "maintenance", root: "#maintenanceWorkspace",
         selector: "#maintenanceWorkspace",
@@ -2457,6 +2465,7 @@
       "qq_pre_reply_reaction.turn_note_enabled": [
         "贴表情回传提示", "主模型表情感知", "turn_note_enabled", "laya", "jev",
       ],
+      "runtime.group_max_tool_steps": ["群聊工具步数上限", "群聊单轮工具步数", "群聊步数上限", "工具步数限制", "群聊工具上限", "group_max_tool_steps"],
     };
     if (Array.isArray(catalog.plugin_config)) {
       for (const item of catalog.plugin_config) {

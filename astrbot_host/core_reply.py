@@ -66,6 +66,93 @@ _IN_MANAGED_CORE_DELIVERY: ContextVar[Any] = ContextVar(
 _SESSION_POST_DELIVERY_CHAINS: dict[str, asyncio.Task[Any]] = {}
 
 
+_DEFINITE_REJECTION_CLASS_NAMES = frozenset({
+    "ActionFailed",
+    "BadRequest",
+    "Forbidden",
+    "Unauthorized",
+    "PermissionDenied",
+    "NotFound",
+    "InvalidRequestError",
+})
+_DEFINITE_REJECTION_TASK_CODES = frozenset({
+    "core_reply_platform_unavailable",
+    "core_reply_tool_target_changed",
+    "core_reply_text_removed",
+    "group_participation_skipped",
+    "group_image_review_blocked",
+})
+_INDETERMINATE_ERROR_CLASS_NAMES = frozenset({
+    "NetworkError",
+    "TimingError",
+    "TimeoutError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ServerDisconnectedError",
+    "ClientConnectionError",
+    "RemoteProtocolError",
+})
+
+
+def is_definite_platform_rejection(error: BaseException) -> bool:
+    """Return True only when the platform synchronously confirmed the send was NOT delivered.
+
+    Indeterminate transport or lifecycle errors (``TimeoutError``, ``ConnectionError``,
+    ``NetworkError``, ``CancelledError``, HTTP 408/5xx, or generic runtime errors)
+    always return False so delivery remains classified as ``send_unknown``.
+    """
+    if not isinstance(error, Exception):
+        return False
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return False
+    mro_names = {cls.__name__ for cls in type(error).__mro__}
+    if mro_names & _INDETERMINATE_ERROR_CLASS_NAMES:
+        return False
+    if "ActionFailed" in mro_names:
+        result = getattr(error, "result", None)
+        if isinstance(result, Mapping):
+            status = str(result.get("status", "") or "").strip().lower()
+            if status == "failed":
+                return True
+            if not status and result.get("retcode") not in (None, 0):
+                return True
+        else:
+            return True
+    result_payload = getattr(error, "result", None)
+    if isinstance(result_payload, Mapping):
+        status = str(result_payload.get("status", "") or "").strip().lower()
+        if status == "failed" and result_payload.get("retcode") not in (None, 0):
+            return True
+    for attr in ("status_code", "status"):
+        code = getattr(error, attr, None)
+        if type(code) is int:
+            if 400 <= code < 500 and code != 408:
+                return True
+            if code >= 500 or code == 408:
+                return False
+    response_obj = getattr(error, "response", None)
+    if response_obj is not None:
+        for attr in ("status_code", "status"):
+            code = getattr(response_obj, attr, None)
+            if type(code) is int:
+                if 400 <= code < 500 and code != 408:
+                    return True
+                if code >= 500 or code == 408:
+                    return False
+    if isinstance(error, PermissionError):
+        return True
+    if mro_names & _DEFINITE_REJECTION_CLASS_NAMES:
+        return True
+    if isinstance(error, TaskError) and error.code in _DEFINITE_REJECTION_TASK_CODES:
+        return True
+    return False
+
+
+_is_definite_platform_rejection = is_definite_platform_rejection
+
+
 def _post_delivery_session_key(event: Any, state: Mapping[str, Any] | None = None) -> str:
     origin = getattr(event, "unified_msg_origin", None)
     if isinstance(origin, str) and origin.strip():
@@ -1290,7 +1377,13 @@ def prepare_core_reply_event(
             observe_core_behavior_delivery(event, part, "started")
             try:
                 send_result = await state["_original_send"](wire, *args, **kwargs)
-            except BaseException:
+            except BaseException as error:
+                if is_definite_platform_rejection(error):
+                    release_pending_voice_claim(event)
+                    state["send_failed"] += 1
+                    notify_delivery("failed")
+                    observe_core_behavior_delivery(event, part, "failed")
+                    raise
                 state["send_unknown"] += 1
                 notify_delivery("unknown")
                 observe_core_behavior_delivery(event, part, "unknown")
@@ -1392,7 +1485,14 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire)
-                except BaseException:
+                except BaseException as error:
+                    if is_definite_platform_rejection(error):
+                        if is_voice and not delivered_any:
+                            release_pending_voice_claim(event)
+                        state["send_failed"] += 1
+                        notify_delivery("failed")
+                        observe_core_behavior_delivery(event, part, "failed")
+                        raise
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_core_behavior_delivery(event, part, "unknown")
@@ -1463,6 +1563,7 @@ def prepare_core_reply_event(
                         renderer=voice_spec["renderer"],
                         delivery=voice_spec.get("delivery"),
                         authorize=authorize_delivery,
+                        repair_fn=voice_spec.get("repair_fn"),
                     )
                 )
             else:
@@ -1479,6 +1580,11 @@ def prepare_core_reply_event(
                     for slot_index, slot_item in enumerate(slot_specs):
                         if state.get("silent_suppressed") or state.get("recall_aborted"):
                             break
+                        slot_repair_fn = None
+                        base_repair_fn = voice_spec.get("repair_fn")
+                        if callable(base_repair_fn):
+                            slot_vis = slot_item.get("visible_text", "")
+                            slot_repair_fn = lambda _v=slot_vis, _fn=base_repair_fn: _fn(_v)
                         try:
                             slot_chain = await synthesize_deferred_whole_voice(
                                 event,
@@ -1490,6 +1596,7 @@ def prepare_core_reply_event(
                                 delivery=voice_spec.get("delivery"),
                                 authorize=authorize_delivery,
                                 skip_cooldown_claim=(slot_index > 0),
+                                repair_fn=slot_repair_fn,
                             )
                         except asyncio.CancelledError:
                             raise
@@ -1749,7 +1856,14 @@ def prepare_core_reply_event(
                 observe_core_behavior_delivery(event, part, "started")
                 try:
                     send_result = await state["_original_send"](wire, *args, **kwargs)
-                except BaseException:
+                except BaseException as error:
+                    if is_definite_platform_rejection(error):
+                        release_pending_voice_claim(event)
+                        state["send_failed"] += 1
+                        notify_delivery("failed")
+                        observe_generated_image_send(image_delivery, part, "failed")
+                        observe_core_behavior_delivery(event, part, "failed")
+                        raise
                     state["send_unknown"] += 1
                     notify_delivery("unknown")
                     observe_generated_image_send(image_delivery, part, "unknown")
@@ -1897,11 +2011,27 @@ def prepare_core_reply_event(
             attempts_before = state["send_attempts"]
             returned_before = state["send_returns"]
             unknown_before = state["send_unknown"]
+            failed_before = state["send_failed"]
             chunks = []
             stream_started = False
             original_args = list(args)
             original_kwargs = dict(kwargs)
             stream = original_args[0] if original_args else original_kwargs.get("generator")
+            if state["send_unknown"]:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
+                logger.warning(
+                    "[CompanionV2] 前序平台发送结果未知，跳过后续流式输出避免重复发送 event_ref=%s",
+                    state.get("prepared", {}).get("event_ref", "unknown"),
+                )
+                notify_delivery("finished")
+                state["_presence_stream_active"] = False
+                restore_core_reply_event(event)
+                return None
             from .core_reply_segmentation import send_managed_core_stream, uses_managed_core_stream
             from .core_reply_presentation import (
                 core_reply_presentation, present_core_reply_stream, presented_stream,
@@ -1992,11 +2122,33 @@ def prepare_core_reply_event(
                     else:
                         with presented_stream(prepared_stream):
                             result = await state["_original_send_streaming"](*original_args, **original_kwargs)
-                except BaseException:
+                except TaskError as error:
+                    if error.code == "core_reply_delivery_unknown":
+                        logger.warning(
+                            "[CompanionV2] 前序平台发送结果未知，中止流式重放避免管线异常 event_ref=%s",
+                            state.get("prepared", {}).get("event_ref", "unknown"),
+                        )
+                        return None
                     if (stream_started and state["send_unknown"] == unknown_before
                             and not state.get("denial_notified")):
-                        state["send_unknown"] += 1
-                        notify_delivery("unknown")
+                        if is_definite_platform_rejection(error):
+                            if state["send_failed"] == failed_before:
+                                state["send_failed"] += 1
+                                notify_delivery("failed")
+                        else:
+                            state["send_unknown"] += 1
+                            notify_delivery("unknown")
+                    raise
+                except BaseException as error:
+                    if (stream_started and state["send_unknown"] == unknown_before
+                            and not state.get("denial_notified")):
+                        if is_definite_platform_rejection(error):
+                            if state["send_failed"] == failed_before:
+                                state["send_failed"] += 1
+                                notify_delivery("failed")
+                        else:
+                            state["send_unknown"] += 1
+                            notify_delivery("unknown")
                     raise
                 if stream_started and state["send_returns"] == returned_before:
                     state["send_returns"] += 1

@@ -26,9 +26,90 @@ class TextSegmentStream:
     ):
         self.policy, self.source, self.consumed, self.published = policy, "", 0, 0
         self._after_marker = False
+        self._saw_explicit_marker = False
         self._max_inline_holdback_chars = max(0, int(max_inline_holdback_chars))
         self._max_table_holdback_chars = max(0, int(max_table_holdback_chars))
         self._max_fence_holdback_chars = max(0, int(max_fence_holdback_chars))
+
+    @staticmethod
+    def _paragraph_boundaries(text):
+        """Return double-newline paragraph boundaries outside protected Markdown constructs."""
+        from .segmentation import (
+            _coalesce_punctuation_boundaries,
+            _merge_ranges,
+            _structured_card_ranges,
+            literal_ranges,
+        )
+
+        protected = _merge_ranges((
+            *literal_ranges(text),
+            *_structured_card_ranges(text),
+        ))
+        try:
+            raw = [
+                (match.start(), match.end())
+                for match in regex.finditer(r"(?:\r?\n[ \t]*){2,}", text, timeout=0.05)
+                if match.end() > 0
+            ]
+        except TimeoutError:
+            return ()
+        ends = tuple(
+            end
+            for _start, end in raw
+            if not any(a < end <= b for a, b in protected)
+        )
+        return _coalesce_punctuation_boundaries(text, ends)
+
+    def _long_paragraph_min_chars(self) -> int:
+        return max(self.policy.min_segment_chars, min(max(self.policy.threshold // 2, 60), 140))
+
+    def _split_long_paragraphs(self, body: str, limit: int) -> tuple[str, ...]:
+        """Split structured multi-paragraph long replies cleanly on ``\\n\\n`` up to ``limit``."""
+        from .segmentation import _balanced_groups
+
+        if limit <= 1:
+            return (body,)
+        bounds = self._paragraph_boundaries(body)
+        if not bounds:
+            return (body,)
+        min_chars = self._long_paragraph_min_chars()
+        start, parts = 0, []
+        for end in bounds:
+            if end <= start:
+                continue
+            chunk = body[start:end]
+            if not chunk.strip():
+                start = end
+                continue
+            parts.append(chunk)
+            start = end
+        tail = body[start:]
+        if tail and tail.strip():
+            parts.append(tail)
+        elif tail and parts:
+            parts[-1] += tail
+        if len(parts) <= 1:
+            return (body,)
+        # Merge undersized lead-in / heading paragraphs with their neighbor so we
+        # never emit tiny 1-line heading shards.
+        merged = []
+        idx = 0
+        while idx < len(parts):
+            current = parts[idx]
+            while (
+                idx + 1 < len(parts)
+                and sum(not ch.isspace() for ch in current) < min_chars
+            ):
+                current += parts[idx + 1]
+                idx += 1
+            if merged and sum(not ch.isspace() for ch in current) < min_chars:
+                merged[-1] += current
+            else:
+                merged.append(current)
+            idx += 1
+        if len(merged) <= 1:
+            return (body,)
+        return tuple(_balanced_groups(merged, limit))
 
     def _holdback_degraded_boundaries(self, text):
         """Fallback boundaries used ONLY when malformed unclosed Markdown exceeds holdback cap."""
@@ -68,6 +149,7 @@ class TextSegmentStream:
             body = "".join(parts)
             self.consumed += end
             if explicit:
+                self._saw_explicit_marker = True
                 body = body.rstrip(" \t\r\n")
                 if self.source.startswith("\r\n", self.consumed):
                     self.consumed += 2
@@ -91,8 +173,18 @@ class TextSegmentStream:
         # input. Already published stream parts can never be retracted.
         if len(body) > 65536:
             return ("".join(parts),)
-        policy = replace(self.policy, max_segments=max(1, self.policy.max_segments - self.published))
+        remaining_budget = max(1, self.policy.max_segments - self.published)
+        policy = replace(self.policy, max_segments=remaining_budget)
         if len(self.source) > policy.threshold:
+            if policy.enabled and remaining_budget > 1 and len(body) > policy.threshold:
+                explicit_parts, explicit_used = controlled_parts(
+                    body, split_inline=policy.enabled and policy.llm_controlled
+                )
+                if explicit_used and len(explicit_parts) > 1:
+                    return replace(policy, threshold=1).parts(body)
+                para_parts = self._split_long_paragraphs("".join(parts), remaining_budget)
+                if len(para_parts) > 1:
+                    return para_parts
             policy = replace(policy, threshold=1)
         return policy.parts(body)
 
@@ -118,21 +210,44 @@ class TextSegmentStream:
                         first_marker_start = tok_start
                         candidates.append((tok_end, True))
         if len(self.source) <= policy.threshold:
-            rule_ends = policy.rule_boundaries(text)
-            if not rule_ends and holdback_exceeded(
-                text,
-                max_inline_holdback=self._max_inline_holdback_chars,
-                max_table_holdback=self._max_table_holdback_chars,
-                max_fence_holdback=self._max_fence_holdback_chars,
-            ):
-                rule_ends = self._holdback_degraded_boundaries(text)
-            for end in rule_ends:
-                if sum(not char.isspace() for char in text[:end]) < policy.min_segment_chars:
+            if policy.llm_controlled and self._saw_explicit_marker:
+                # Once the model has already used an explicit split marker, avoid
+                # dicing opening headings/sentences into tiny shards mid-stream;
+                # only flush at substantive paragraph breaks (or explicit markers).
+                min_para = self._long_paragraph_min_chars()
+                for end in self._paragraph_boundaries(text):
+                    if sum(not char.isspace() for char in text[:end]) < min_para:
+                        continue
+                    if first_marker_start is not None and end <= first_marker_start and not text[end:first_marker_start].strip():
+                        continue
+                    candidates.append((end, False))
+            else:
+                rule_ends = policy.rule_boundaries(text)
+                if not rule_ends and holdback_exceeded(
+                    text,
+                    max_inline_holdback=self._max_inline_holdback_chars,
+                    max_table_holdback=self._max_table_holdback_chars,
+                    max_fence_holdback=self._max_fence_holdback_chars,
+                ):
+                    rule_ends = self._holdback_degraded_boundaries(text)
+                for end in rule_ends:
+                    if sum(not char.isspace() for char in text[:end]) < policy.min_segment_chars:
+                        continue
+                    # If an explicit LLM split marker sits right after this punctuation
+                    # boundary (only whitespace in between), let the marker consume
+                    # both the boundary and its delimiter cleanly instead of leaving a
+                    # stray marker + leading newline for the next bubble.
+                    if first_marker_start is not None and end <= first_marker_start and not text[end:first_marker_start].strip():
+                        continue
+                    candidates.append((end, False))
+        else:
+            # Structured long replies (> threshold): smoothly split at safe
+            # paragraph boundaries (\n\n) up to max_segments instead of dumping
+            # the entire remainder into one giant monolith bubble.
+            min_para = self._long_paragraph_min_chars()
+            for end in self._paragraph_boundaries(text):
+                if sum(not char.isspace() for char in text[:end]) < min_para:
                     continue
-                # If an explicit LLM split marker sits right after this punctuation
-                # boundary (only whitespace in between), let the marker consume
-                # both the boundary and its delimiter cleanly instead of leaving a
-                # stray marker + leading newline for the next bubble.
                 if first_marker_start is not None and end <= first_marker_start and not text[end:first_marker_start].strip():
                     continue
                 candidates.append((end, False))
@@ -149,7 +264,7 @@ class TextSegmentStream:
                 max_fence_holdback=self._max_fence_holdback_chars,
             ):
                 continue
-            if not explicit and policy.rule_mode == "words":
+            if not explicit and policy.rule_mode == "words" and len(self.source) <= policy.threshold:
                 words = json.loads(policy.split_words)
                 if any(text[start:] and len(text[start:]) < len(word) and word.startswith(text[start:])
                        for word in words for start in range(max(0, end - len(word)), end)):
