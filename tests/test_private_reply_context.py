@@ -195,7 +195,7 @@ class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             }
             return {"role": "assistant", "content": text}
 
-        await self.prepare("开始聊天", "first-contact-user")
+        _, first = await self.prepare("开始聊天", "first-contact-user")
         synced = sent_contact("sent_1", "前面分享的旧话题。")
         cross_window = sent_contact("sent_2", "另一窗口里的分享。")
         voice = sent_contact("sent_3", "旧语音的文字。", voice_speech="只存在于投递材料里的语音。")
@@ -228,6 +228,10 @@ class PrivateReplyContextTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         payload = json.loads(request.extra_user_content_parts[-1].text.split("\n", 1)[1]
                              .removesuffix("\n</companion_v2_context>"))
         timeline = payload["private_reply_context"]
+        self.assertEqual(timeline["earlier_host_history"], [
+            f"turn_1@{stamp(first['native_input'].at)}(user)",
+        ])
+        self.assertIn("recipient_read_unknown", timeline["delivery_evidence"])
         entry = next(item for item in timeline["before_input"] if item.get("sent_ref") == "sent_1")
         self.assertTrue(entry["text_in_host_history"])
         self.assertEqual(entry["at"], contacts["sent_1"]["delivered_at"])

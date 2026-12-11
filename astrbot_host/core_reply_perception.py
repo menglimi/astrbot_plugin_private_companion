@@ -94,6 +94,7 @@ from .core_reply_mobile import (
 logger = logging.getLogger(__name__)
 SLIM_PRIVATE_REPLY_INSTRUCTION = (
     "private_reply_context 记录本轮到达前后消息先后顺序（含 repeat_suppressed 与未落盘主动触达），按序承接最近未完话头。"
+    "earlier_host_history 按序标记较早消息的轮次、时间和发言人，正文见主历史。"
 )
 _POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
@@ -1489,7 +1490,9 @@ def _timeline_keys_match(native_key, host_key) -> bool:
     return bool(norm_n and norm_n == norm_h)
 
 
-def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tuple[Any, str]]) -> set[int]:
+def _align_private_context_to_host(
+    native: list[tuple[Any, str]], host: list[tuple[Any, str]],
+) -> dict[int, bool]:
     """Reverse-suffix dual-boundary LCS alignment between native timeline and host history.
 
     Aligns *native* (the recent ``before_input`` tail) against the relevant suffix of *host*
@@ -1502,10 +1505,13 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
        matched *native* indices guarantees every matched item is 1-to-1 unambiguous, while
        preserving text on genuinely ambiguous many-to-fewer truncations (e.g. two identical
        turns in *native* when *host* retained only one).
+
+    Each matched native index is marked true when both passes agree on a host index
+    and the corresponding text also matches before protocol normalization.
     """
     n_len = len(native)
     if n_len == 0 or not host:
-        return set()
+        return {}
 
     max_host_window = max(n_len * 8, 256)
     host_tail = host[-max_host_window:] if len(host) > max_host_window else host
@@ -1541,7 +1547,7 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
                 row[j] = up if up >= left else left
 
     if dp[n_len][m_len] == 0:
-        return set()
+        return {}
 
     # Pass 1: Rightmost backtrack from (n_len, m_len) to anchor on latest host suffix.
     right_map: dict[int, int] = {}
@@ -1557,7 +1563,7 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
             i -= 1
 
     if not right_map:
-        return set()
+        return {}
 
     first_j = min(right_map.values())
     m2 = m_len - first_j
@@ -1575,11 +1581,13 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
                 right = row[j2 + 1]
                 row[j2] = down if down >= right else right
 
-    left_matched: set[int] = set()
+    matches: dict[int, bool] = {}
     i, j2 = 0, 0
     while i < n_len and j2 < m2:
-        if _cell_match(i, first_j + j2) and dp_suf[i][j2] == dp_suf[i + 1][j2 + 1] + 1:
-            left_matched.add(i)
+        host_index = first_j + j2
+        if _cell_match(i, host_index) and dp_suf[i][j2] == dp_suf[i + 1][j2 + 1] + 1:
+            if i in right_map:
+                matches[i] = right_map[i] == host_index and n_exact[i] == h_exact[host_index]
             i += 1
             j2 += 1
         elif dp_suf[i][j2] == dp_suf[i][j2 + 1]:
@@ -1587,22 +1595,26 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
         else:
             i += 1
 
-    return set(right_map.keys()) & left_matched
+    return matches
 
 
-def format_compact_host_timeline_anchors(context: Mapping[str, Any]) -> list[str]:
-    """Build a compact lossless anchor summary ``tN@HH:MM:SS(u|a)`` for matched history turns."""
-    anchors: list[str] = []
-    for item in context.get("before_input", ()) or ():
-        if not isinstance(item, Mapping) or not item.get("text_in_host_history"):
-            continue
-        turn_id = str(item.get("turn_id") or "")
-        short_turn = turn_id.replace("turn_", "t") if turn_id.startswith("turn_") else turn_id
-        speaker = "u" if item.get("speaker") == "user" else "a"
-        stamp_raw = str(item.get("at") or "")
-        hhmmss = stamp_raw[11:19] if len(stamp_raw) >= 19 and "T" in stamp_raw else stamp_raw
-        anchors.append(f"{short_turn}@{hhmmss}({speaker})" if hhmmss else f"{short_turn}({speaker})")
-    return anchors
+def format_compact_host_timeline_anchors(entries: list[dict[str, Any]]) -> list[str]:
+    """Keep the complete timestamps and turn references for matched history."""
+    return [f"{item['turn_id']}@{item['at']}({item['speaker']})" for item in entries]
+
+
+def _older_matched_history_length(before, matched, last_reply):
+    """Find the leading plain-text history rows safe to render as timing references."""
+    latest = {item["speaker"]: index for index, item in enumerate(before)
+              if isinstance(item, Mapping) and item.get("speaker") in ("user", "assistant")}
+    cutoff = min(latest.get("user", 0), latest.get("assistant", 0))
+    for index, item in enumerate(before[:cutoff]):
+        if (not matched.get(index) or not isinstance(item, dict)
+                or item.keys() != {"speaker", "text", "at", "turn_id"}
+                or not isinstance(item["turn_id"], str) or not item["turn_id"]
+                or item["turn_id"] == last_reply or _parse_iso_moment(item["at"]) is None):
+            return index
+    return cutoff
 
 
 def _compact_private_reply_context(context, request):
@@ -1652,6 +1664,10 @@ def _compact_private_reply_context(context, request):
         current["text_in_current_prompt"] = True
         result["current_inputs"] = [current]
     result["last_sent_reply_turn_id"] = turn_ref(context.get("last_sent_reply_turn_id"))
+    older = _older_matched_history_length(before, matched, context.get("last_sent_reply_turn_id"))
+    if older:
+        result["earlier_host_history"] = format_compact_host_timeline_anchors(result["before_input"][:older])
+        result["before_input"] = result["before_input"][older:]
     return result
 
 
