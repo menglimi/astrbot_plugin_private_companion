@@ -515,12 +515,13 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_qq_pre_reply_reaction_picker_mode_read_save_and_validation(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
         picker_schema = schema["qq_pre_reply_reaction"]["items"]["picker_mode"]
-        self.assertEqual(picker_schema["options"], ["auto_jev", "static"])
+        self.assertEqual(picker_schema["options"], ["auto_jev", "hybrid", "embedding", "static"])
         self.assertEqual(picker_schema["default"], "auto_jev")
         self.assertIn("表情", picker_schema["description"])
 
         current = await self.snapshot()
         self.assertEqual(current["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertEqual(current["qq_pre_reply_reaction"]["supported_picker_modes"], picker_schema["options"])
         self.assertEqual(current["apply_modes"]["qq_pre_reply_reaction"], "immediate")
 
         saved_static = await self.call("qq_pre_reply_reaction", {
@@ -590,6 +591,16 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
                 "changes": invalid_changes,
             })
             self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
+
+        latest = saved_plan_b
+        for requested, normalized in (("hybrid", "hybrid"), ("embedding", "embedding"), ("laya_only", "auto_jev")):
+            latest = await self.call("qq_pre_reply_reaction", {
+                "edit_token": latest["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+                "changes": {"picker_mode": requested},
+            })
+            self.assertEqual(latest["status"], "ok", latest)
+            self.assertEqual(latest["data"]["qq_pre_reply_reaction"]["picker_mode"], normalized)
+            self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], normalized)
 
     async def test_qq_emoji_react_read_save_and_validation(self):
         schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8-sig"))

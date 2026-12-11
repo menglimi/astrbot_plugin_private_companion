@@ -120,10 +120,12 @@
       },
       "picker_mode": {
         "description": "回复前表情挑选模式",
-        "hint": "auto_jev：优先 0ms 复用本轮 Laya 意图包（或可选回退单次 Laya 分类）按入站消息语气从安全表情池动态挑选，严肃/难过/明确点名贴表情语境自动跳过；static：始终使用固定配置的 QQ 表情编号。",
+        "hint": "auto_jev（默认）：优先复用本轮 Laya 意图，再尝试 Laya 分类。hybrid：用向量匹配，向量服务不可用时回退到 Laya。embedding：只用向量匹配，无法确定时跳过。向量模式使用语义服务配置的向量模型。static：使用固定表情编号。",
         "type": "string",
         "options": [
           "auto_jev",
+          "hybrid",
+          "embedding",
           "static"
         ],
         "default": "auto_jev"

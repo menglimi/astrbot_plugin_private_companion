@@ -27,9 +27,9 @@ window.CompanionLayaControlCenter = (() => {
   ]);
 
   const PICKER_OPTIONS_HYBRID = Object.freeze([
-    { value: "hybrid", label: "向量+Laya 混合", title: "优先毫秒级向量原型匹配，灰区交由 Laya 精判，兼顾速度与准确度" },
-    { value: "embedding", label: "仅向量匹配", title: "仅使用向量原型匹配挑选表情，零 Laya 调用" },
-    { value: "laya_only", label: "仅 Laya 判", title: "每次动态贴表情均交由 Laya 语义分类决定" },
+    { value: "hybrid", label: "向量+Laya 混合", title: "向量匹配不确定时跳过，向量服务不可用时回退到 Laya" },
+    { value: "embedding", label: "仅向量匹配", title: "使用向量挑选表情，无法确定时跳过" },
+    { value: "laya_only", label: "优先 Laya 选", title: "优先复用本轮 Laya 意图，可回退到单次 Laya 分类" },
     { value: "static", label: "固定表情", title: "始终使用固定配置的 QQ 表情编号" },
   ]);
 
@@ -935,8 +935,8 @@ window.CompanionLayaControlCenter = (() => {
     if (spec.id === "qq_pre_reply_reaction.picker_mode") {
       if (options.hybridQqPicker) {
         if (text === "static" || text === "fixed") return "static";
-        if (text === "embedding" || text === "laya_only" || text === "hybrid") return text;
-        return "hybrid";
+        if (text === "embedding" || text === "hybrid") return text;
+        return "laya_only";
       }
       return text === "static" || text === "fixed" ? "static" : "auto_jev";
     }

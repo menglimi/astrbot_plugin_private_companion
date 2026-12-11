@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 from astrbot_host import qq_pre_reply_reaction as reaction
 
@@ -264,6 +266,159 @@ class _CountingLayaService:
 class QQEmojiReactionSemanticsAndFixesTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await reaction.cancel_all_pre_reply_reactions()
+
+    async def test_embedding_reaction_reuses_authorized_context_and_never_calls_laya(self):
+        event = _GroupEvent(_FakeBot())
+        context = SimpleNamespace(key="authorized-qq-window")
+        event.get_extra(reaction.CORE_REPLY_CONTEXT_EXTRA_DEFAULT)["prepared"]["context"] = context
+        semantics = SimpleNamespace(
+            check=Mock(),
+            route_qq_pre_reply_reaction=AsyncMock(return_value=(0, "surprised")),
+        )
+        laya = _CountingLayaService()
+        config = _config(picker_mode="embedding")
+
+        self.assertTrue(await reaction.apply_pre_reply_reaction(
+            event, config=config, semantic_service=semantics, laya_service=laya))
+        self.assertFalse(await reaction.apply_pre_reply_reaction(
+            event, config=config, semantic_service=semantics, laya_service=laya))
+        entry = event.get_extra(reaction.STATE_EXTRA)
+        self.assertTrue(await entry["apply_task"])
+
+        semantics.route_qq_pre_reply_reaction.assert_awaited_once_with(
+            context, event.message_str, strict=True)
+        self.assertEqual(laya.calls, [])
+        self.assertEqual(event.bot.calls[0][1]["emoji_id"], 0)
+        self.assertEqual(entry["effective_track"], "emotional_keep")
+        self.assertIn("惊讶", reaction.build_kept_reaction_turn_note(event))
+        self.assertFalse(await reaction.clear_pre_reply_reaction(event))
+        self.assertFalse(await reaction.apply_pre_reply_reaction(
+            event, config=config, semantic_service=semantics, laya_service=laya))
+        self.assertEqual(len(event.bot.calls), 1)
+
+    async def test_hybrid_abstention_does_not_fall_back_and_requires_authorization(self):
+        event = _GroupEvent(_FakeBot())
+        laya = _CountingLayaService(choice="smile")
+        semantic_route = AsyncMock(return_value=None)
+        semantics = SimpleNamespace(check=Mock(), route_qq_pre_reply_reaction=semantic_route)
+        settings = reaction.read_settings(_config(picker_mode="hybrid"))
+
+        self.assertEqual(await reaction.pick_pre_reply_emoji(
+            event, settings, semantic_service=semantics, laya_service=laya), (None, "hybrid:unavailable"))
+        semantic_route.assert_not_called()
+        context = SimpleNamespace(key="authorized-qq-window")
+        event.get_extra(reaction.CORE_REPLY_CONTEXT_EXTRA_DEFAULT)["prepared"]["context"] = context
+
+        self.assertEqual(await reaction.pick_pre_reply_emoji(
+            event, settings, semantic_service=semantics, laya_service=laya), (None, "hybrid:abstain"))
+        self.assertEqual(laya.calls, [])
+        semantic_route.assert_awaited_once_with(context, event.message_str, strict=False)
+
+        semantic_route.side_effect = RuntimeError("embedding offline")
+        self.assertEqual(await reaction.pick_pre_reply_emoji(
+            event, settings, semantic_service=semantics, laya_service=laya), (21, "laya:smile"))
+        self.assertEqual(len(laya.calls), 1)
+
+        event.set_extra(reaction.TURN_INTENT_BUNDLE_EXTRA, {
+            "source": "laya_bundle", "media_request": "qq_bubble_react",
+        })
+        self.assertEqual(await reaction.pick_pre_reply_emoji(
+            event, settings, semantic_service=semantics, laya_service=laya), (None, "bundle:skip_explicit_react"))
+        self.assertEqual(semantic_route.await_count, 2)
+
+    async def test_embedding_picker_checks_revocation_and_cancels_on_reply_completion(self):
+        for finish_reason in ("revoked", "reply_sent"):
+            with self.subTest(finish_reason=finish_reason):
+                event = _GroupEvent(_FakeBot())
+                context = SimpleNamespace(key="authorized-qq-window")
+                event.get_extra(reaction.CORE_REPLY_CONTEXT_EXTRA_DEFAULT)["prepared"]["context"] = context
+                started, ready = asyncio.Event(), asyncio.Event()
+
+                async def delayed_pick(context, text, *, strict):
+                    started.set()
+                    await ready.wait()
+                    return 76, "thumbs_up"
+
+                semantics = SimpleNamespace(check=Mock(), route_qq_pre_reply_reaction=delayed_pick)
+                self.assertTrue(await reaction.apply_pre_reply_reaction(
+                    event, config=_config(picker_mode="embedding"), semantic_service=semantics))
+                task = event.get_extra(reaction.STATE_EXTRA)["apply_task"]
+                await asyncio.wait_for(started.wait(), 1)
+                if finish_reason == "revoked":
+                    semantics.check.side_effect = RuntimeError("authorization revoked")
+                    ready.set()
+                    self.assertFalse(await task)
+                else:
+                    self.assertFalse(await reaction.clear_pre_reply_reaction(event))
+                    self.assertTrue(task.cancelled())
+                self.assertEqual(event.bot.calls, [])
+
+    async def test_embedding_prototypes_build_once_and_cache_user_text_per_window(self):
+        from companion_v2.decision.prototype_router import PrototypeRouterCache
+        from companion_v2.decision.qq_emoji_prototypes import QQ_REACTION_ROUTES
+        from companion_v2.expression.semantic_service import SemanticService
+        from companion_v2.model_gateway.embedding import EmbeddingGateway
+
+        anchors = {
+            text: index
+            for index, route in enumerate(QQ_REACTION_ROUTES)
+            for text in route.anchors
+        }
+        first_route = QQ_REACTION_ROUTES[0]
+        decline_index = next(i for i, route in enumerate(QQ_REACTION_ROUTES) if route.abstain_route)
+
+        class Port:
+            def __init__(self):
+                self.batches = []
+                self.started, self.ready = asyncio.Event(), asyncio.Event()
+
+            def binding(self, provider_id, kind):
+                return "test-embedding-model"
+
+            async def embed(self, provider_id, texts):
+                self.batches.append(tuple(texts))
+                self.started.set()
+                await self.ready.wait()
+                vectors = []
+                for text in texts:
+                    index = anchors.get(text, decline_index if text == "普通问答" else 0)
+                    vector = [0.0] * len(QQ_REACTION_ROUTES)
+                    vector[index] = 1.0
+                    vectors.append(vector)
+                return vectors
+
+        port = Port()
+        cache = PrototypeRouterCache()
+        service = SimpleNamespace(
+            check=Mock(),
+            store=SimpleNamespace(settings=lambda: {"enabled": True, "embedding_provider": "test", "batch_size": 64}),
+            gateway=EmbeddingGateway(port),
+            _qq_reaction_routers=cache,
+        )
+        context_a = SimpleNamespace(key="window-a")
+        context_b = SimpleNamespace(key="window-b")
+
+        async def pick(context, text):
+            return await SemanticService.route_qq_pre_reply_reaction(service, context, text, strict=True)
+
+        waiter = asyncio.create_task(pick(context_a, "今天搞定了"))
+        try:
+            await asyncio.wait_for(port.started.wait(), 1)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            port.ready.set()
+            self.assertEqual(await pick(context_a, "今天搞定了"), (76, first_route.name))
+            self.assertEqual(await pick(context_b, "今天搞定了"), (76, first_route.name))
+            self.assertEqual(await pick(context_a, "今天搞定了"), (76, first_route.name))
+            self.assertIsNone(await pick(context_a, "普通问答"))
+
+            anchor_batches = [batch for batch in port.batches if batch[0] in anchors]
+            self.assertLessEqual(max(map(len, anchor_batches)), 32)
+            self.assertCountEqual([text for batch in anchor_batches for text in batch], anchors.keys())
+            self.assertEqual(port.batches.count(("今天搞定了",)), 2)
+        finally:
+            await cache.cancel_pending()
 
     # --- 1. Dual-track semantics: processing_ack vs emotional_keep + auto compat ---
 

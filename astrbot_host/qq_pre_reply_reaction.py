@@ -41,6 +41,17 @@ CONFIG_KEY = "qq_pre_reply_reaction"
 
 SEMANTICS_MODES = frozenset({"auto", "emotional_keep", "processing_ack"})
 CHANNEL_SCOPES = frozenset({"group_only", "all"})
+PICKER_MODES = ("auto_jev", "hybrid", "embedding", "static")
+PICKER_MODE_ALIASES = MappingProxyType({
+    "auto": "auto_jev",
+    "laya": "auto_jev",
+    "laya_only": "auto_jev",
+    "jev_only": "auto_jev",
+    "semantic": "embedding",
+    "embed": "embedding",
+    "fixed": "static",
+})
+_EMBEDDING_PICKER_MODES = frozenset({"hybrid", "embedding"})
 
 # 中性无歧义处理态推荐图标（QQ 系统表情 <1000 走 emoji_type="1"；Unicode >=1000 自动走 "2"）
 NEUTRAL_ACK_EMOJIS: Mapping[int, str] = MappingProxyType({
@@ -94,10 +105,13 @@ EMOJI_DISPLAY_LABELS: Mapping[int, str] = MappingProxyType({
     9203: "⏳",
     9989: "✅",
     128064: "👀",
+    128175: "💯",
     128293: "🔥",
+    128591: "🙏",
 })
 
 _PICKER_TIMEOUT_SECONDS = 1.5
+_EMBEDDING_TIMEOUT_SECONDS = 2.5
 _MAX_EMOJI_CODEPOINT = 0x10FFFF
 
 
@@ -143,6 +157,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "clear_after_reply": True,
     "timeout_seconds": 180,
     # auto_jev: 优先 0ms 复用本轮 TurnIntentBundle，再可选回退 Laya 按语气挑表情；
+    # hybrid: 向量匹配，服务故障时可回退到 Laya。
+    # embedding: 只用向量匹配，无法确定时跳过。
     # static: 始终使用固定配置的 emoji_id。
     "picker_mode": "auto_jev",
     # 仅在确实贴上保留型情感预回应表情时，向本轮非缓存用户尾注附极短状态提示。
@@ -189,6 +205,11 @@ def format_emoji_label(emoji_id: int, emoji_type: str = "1") -> str:
     return f"编号{numeric_id}"
 
 
+def normalize_picker_mode(raw: Any) -> str:
+    mode = str(raw or "").strip().lower()
+    return mode if mode in PICKER_MODES else PICKER_MODE_ALIASES.get(mode, "auto_jev")
+
+
 def read_settings(config: Any) -> dict[str, Any]:
     """从插件配置里读本功能的一段，缺省值兜底 + 归一化。"""
     raw: Any = {}
@@ -214,8 +235,7 @@ def read_settings(config: Any) -> dict[str, Any]:
     settings["turn_note_enabled"] = bool(settings["turn_note_enabled"])
     settings["emoji_type"] = str(settings["emoji_type"] or "").strip()
     settings["scope"] = "all" if str(settings["scope"]).strip() == "all" else "companion"
-    raw_picker = str(settings.get("picker_mode") or "auto_jev").strip().lower()
-    settings["picker_mode"] = "static" if raw_picker in {"static", "fixed"} else "auto_jev"
+    settings["picker_mode"] = normalize_picker_mode(settings.get("picker_mode"))
     raw_semantics = str(settings.get("semantics_mode") or "auto").strip().lower()
     if raw_semantics in {"emotional_keep", "keep"}:
         settings["semantics_mode"] = "emotional_keep"
@@ -240,16 +260,14 @@ def resolve_track_policy(settings: Mapping[str, Any], *, picker_source: str = "s
         return REACTION_TRACK_REGISTRY["processing_ack"]
     if mode == "emotional_keep":
         return REACTION_TRACK_REGISTRY["emotional_keep"]
-    # Auto backward-compatible mode:
-    # - static picker -> neutral processing_ack (auto-clear on reply)
-    # - auto_jev with a real Laya/Bundle mood pick -> emotional_keep (keep permanently)
-    # - auto_jev degraded to static/fallback neutral emoji -> processing_ack
-    if settings.get("picker_mode") != "auto_jev":
-        return REACTION_TRACK_REGISTRY["processing_ack"]
+    picker_mode = normalize_picker_mode(settings.get("picker_mode"))
     source = str(picker_source or "static").strip()
+    if picker_mode in _EMBEDDING_PICKER_MODES and source.endswith(":thinking"):
+        return REACTION_TRACK_REGISTRY["processing_ack"]
     if (
-        source.startswith(("bundle:", "laya:"))
-        and source not in {"bundle:skip", "bundle:skip_explicit_react", "laya:skip"}
+        picker_mode != "static"
+        and source.startswith(("bundle:", "laya:", "embedding:", "hybrid:"))
+        and not source.split(":", 1)[1].startswith(("skip", "abstain", "unavailable"))
     ):
         return REACTION_TRACK_REGISTRY["emotional_keep"]
     return REACTION_TRACK_REGISTRY["processing_ack"]
@@ -259,7 +277,7 @@ def _should_use_mood_picker(settings: Mapping[str, Any]) -> bool:
     mode = str(settings.get("semantics_mode") or "auto").strip().lower()
     if mode == "processing_ack":
         return False
-    return settings.get("picker_mode") == "auto_jev"
+    return normalize_picker_mode(settings.get("picker_mode")) != "static"
 
 
 def _is_hit(event: Any, *, core_extra_key: str, scope: str) -> bool:
@@ -273,13 +291,13 @@ def _is_hit(event: Any, *, core_extra_key: str, scope: str) -> bool:
             pass
     if not bool(getattr(event, "is_wake", False)):
         return False
-    if scope == "companion":
-        # 只要求陪伴小屋在准入阶段挂过上下文；不要求 prepared 已经就绪——
-        # OnWaitingLLMRequestEvent 早于 on_llm_request，部分分支此时还没写 prepared。
-        state = event.get_extra(core_extra_key)
-        if not isinstance(state, Mapping):
-            return False
-    return True
+    state = event.get_extra(core_extra_key)
+    if isinstance(state, Mapping) and any(
+        state.get(flag) for flag in ("recall_aborted", "silent_suppressed", "soft_barge_in_aborted")
+    ):
+        return False
+    # 旧模式在陪伴小屋准入后可安排动作，prepared 仍可能由之后的钩子填充。
+    return scope != "companion" or isinstance(state, Mapping)
 
 
 def _detect_event_channel(event: Any, *, core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT) -> str:
@@ -509,26 +527,77 @@ def _emoji_from_turn_intent_bundle(bundle: Any) -> tuple[int | None, str]:
     return MOOD_EMOJI_MAP["thinking"], "bundle:thinking"
 
 
+def _authorized_semantic_context(event: Any, semantic_service: Any, *, core_extra_key: str) -> Any | None:
+    state = event.get_extra(core_extra_key)
+    prepared = state.get("prepared") if isinstance(state, Mapping) else None
+    context = prepared.get("context") if isinstance(prepared, Mapping) else None
+    if semantic_service is None or not getattr(context, "key", None):
+        return None
+    try:
+        semantic_service.check(context)
+    except Exception as error:
+        logger.debug("[CompanionV2] QQ 预回应语义窗口不可用 error_type=%s", type(error).__name__)
+        return None
+    return context
+
+
 async def pick_pre_reply_emoji(
     event: Any,
     settings: Mapping[str, Any],
     *,
     laya_service: Any = None,
+    semantic_service: Any = None,
     timeout_seconds: float = _PICKER_TIMEOUT_SECONDS,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
 ) -> tuple[int | None, str]:
-    """Choose a mood-appropriate QQ reaction emoji (or skip) via TurnIntentBundle or optional Laya service.
-
-    In ``processing_ack`` or ``static`` mode, always returns the configured neutral
-    ``emoji_id`` without invoking Laya. Otherwise reuses an existing ``TurnIntentBundle``
-    (0 extra RTT) when attached to the event, and silently falls back to
-    ``settings["emoji_id"]`` whenever Laya is disabled, unavailable, times out,
-    or returns an invalid answer.
-    """
+    """Choose a QQ reaction using the configured picker and the current turn."""
     default_emoji = int(settings["emoji_id"])
     if not _should_use_mood_picker(settings):
         return default_emoji, "static"
     bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
+    picker_mode = normalize_picker_mode(settings.get("picker_mode"))
+    if picker_mode in _EMBEDDING_PICKER_MODES:
+        if not _is_hit(event, core_extra_key=core_extra_key, scope=settings["scope"]):
+            return None, f"{picker_mode}:skip"
+        context = _authorized_semantic_context(event, semantic_service, core_extra_key=core_extra_key)
+        if context is None:
+            return None, f"{picker_mode}:unavailable"
+        user_text = _event_user_text(event)
+        if not user_text:
+            return None, f"{picker_mode}:skip_empty"
+        from companion_v2.decision.turn_intent_bundle import has_hard_crisis_signal
+
+        if has_hard_crisis_signal(user_text):
+            return None, f"{picker_mode}:skip_crisis"
+        if bundle is not None:
+            emoji, source = _emoji_from_turn_intent_bundle(bundle)
+            if emoji is None:
+                return None, source
+            if _bundle_field(bundle, "media_request") == "text_only":
+                return None, "bundle:skip_text_only"
+
+        try:
+            match = await asyncio.wait_for(
+                semantic_service.route_qq_pre_reply_reaction(
+                    context, user_text, strict=picker_mode == "embedding",
+                ),
+                timeout=_EMBEDDING_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] QQ 预回应向量选表情不可用 error_type=%s", type(error).__name__)
+            if picker_mode == "embedding" or not _is_hit(event, core_extra_key=core_extra_key, scope=settings["scope"]):
+                return None, f"{picker_mode}:unavailable"
+            current = _authorized_semantic_context(event, semantic_service, core_extra_key=core_extra_key)
+            if current is None or current.key != context.key:
+                return None, f"{picker_mode}:unavailable"
+        else:
+            if match is None:
+                return None, f"{picker_mode}:abstain"
+            emoji, route = match
+            return emoji, f"{picker_mode}:{route}"
+
     if bundle is not None:
         return _emoji_from_turn_intent_bundle(bundle)
     if laya_service is None:
@@ -699,18 +768,29 @@ async def _pick_and_send_reaction(
     entry: dict[str, Any],
     *,
     laya_service: Any,
+    semantic_service: Any,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
 ) -> bool:
     settings = entry["settings"]
+    context_key = entry.get("semantic_context_key")
+    if context_key:
+        current = _authorized_semantic_context(event, semantic_service, core_extra_key=core_extra_key)
+        if current is None or current.key != context_key:
+            return False
     emoji_id, source = await pick_pre_reply_emoji(
-        event, settings, laya_service=laya_service, core_extra_key=core_extra_key,
+        event, settings, laya_service=laya_service, semantic_service=semantic_service, core_extra_key=core_extra_key,
     )
     entry["picker_source"] = source
-    policy = resolve_track_policy(settings, picker_source=source)
-    entry["effective_track"] = policy.track
-    if entry.get("cleared") or entry.get("superseded_by_tool"):
-        entry["applied_emoji_id"] = None
+    entry["effective_track"] = resolve_track_policy(settings, picker_source=source).track
+    if (
+        entry.get("cleared") or entry.get("superseded_by_tool")
+        or not _is_hit(event, core_extra_key=core_extra_key, scope=settings["scope"])
+    ):
         return False
+    if context_key and emoji_id is not None:
+        current = _authorized_semantic_context(event, semantic_service, core_extra_key=core_extra_key)
+        if current is None or current.key != context_key:
+            return False
     if emoji_id is None:
         entry["applied_emoji_id"] = None
         logger.info(
@@ -721,29 +801,7 @@ async def _pick_and_send_reaction(
         return False
     entry["applied_emoji_id"] = int(emoji_id)
     entry["applied_emoji_type"] = _resolve_emoji_type(int(emoji_id), str(settings.get("emoji_type") or ""))
-    entry["send_started"] = True
-    params = _params(
-        entry["message_id"],
-        settings,
-        value=True,
-        emoji_id=entry["applied_emoji_id"],
-        emoji_type=entry["applied_emoji_type"],
-    )
-    ok = await _send_action(bot, params)
-    if ok:
-        entry["applied"] = True
-        logger.info(
-            "[CompanionV2] QQ 表情预回应已贴 event_message_id=%s emoji_id=%s source=%s track=%s",
-            entry["message_id"],
-            entry["applied_emoji_id"],
-            source,
-            policy.track,
-        )
-        if entry.get("superseded_by_tool") and not _is_preserved_by_tool(entry):
-            await _compensate_remove(bot, entry, reason="replaced_by_tool", force=True)
-        elif entry.get("clear_finished") and not entry.get("removed"):
-            await _compensate_remove(bot, entry, reason="late_clear")
-    return ok
+    return await _send_resolved_reaction(bot, entry)
 
 
 async def apply_pre_reply_reaction(
@@ -752,6 +810,7 @@ async def apply_pre_reply_reaction(
     config: Any,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
     laya_service: Any = None,
+    semantic_service: Any = None,
 ) -> bool:
     """命中回复时贴「处理中指示灯」或「拟人情感表情」。返回是否安排了贴表情动作。
 
@@ -765,7 +824,7 @@ async def apply_pre_reply_reaction(
             return False
         if not _is_hit(event, core_extra_key=core_extra_key, scope=settings["scope"]):
             return False
-        if isinstance(event.get_extra(STATE_EXTRA), Mapping):
+        if event.get_extra(STATE_EXTRA) is not None:
             return False  # 同一事件只贴一次（分段/多钩子）
         if not _channel_allowed(
             event,
@@ -781,7 +840,13 @@ async def apply_pre_reply_reaction(
             return False
 
         want_picker = _should_use_mood_picker(settings)
-        bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key) if want_picker else None
+        use_embedding = want_picker and settings["picker_mode"] in _EMBEDDING_PICKER_MODES
+        context = None
+        if use_embedding:
+            context = _authorized_semantic_context(event, semantic_service, core_extra_key=core_extra_key)
+            if context is None:
+                return False
+        bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key) if want_picker and not use_embedding else None
 
         initial_emoji_id: int | None = settings["emoji_id"]
         initial_source = "static"
@@ -796,7 +861,7 @@ async def apply_pre_reply_reaction(
                     initial_source,
                 )
                 return False
-        elif want_picker and laya_service is not None:
+        elif use_embedding or (want_picker and laya_service is not None):
             use_async_picker = True
             initial_emoji_id = None
             initial_source = "pending"
@@ -817,6 +882,7 @@ async def apply_pre_reply_reaction(
             "picker_source": initial_source,
             "effective_track": policy.track,
             "use_picker": use_async_picker,
+            "semantic_context_key": context.key if context is not None else None,
             "preserved_emojis": set(),
             "superseded_by_tool": False,
             "send_started": False,
@@ -832,7 +898,8 @@ async def apply_pre_reply_reaction(
         if use_async_picker:
             entry["apply_task"] = loop.create_task(
                 _pick_and_send_reaction(
-                    bot, event, entry, laya_service=laya_service, core_extra_key=core_extra_key,
+                    bot, event, entry, laya_service=laya_service, semantic_service=semantic_service,
+                    core_extra_key=core_extra_key,
                 )
             )
         else:
@@ -1004,7 +1071,7 @@ async def clear_pre_reply_reaction(event: Any, *, reason: str = "reply_sent") ->
         entry = event.get_extra(STATE_EXTRA)
         if not isinstance(entry, dict):
             return False
-        event.set_extra(STATE_EXTRA, None)
+        event.set_extra(STATE_EXTRA, True)
         _PENDING.pop(id(event), None)
 
         timeout_task = entry.get("timeout_task")
