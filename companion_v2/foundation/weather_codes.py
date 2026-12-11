@@ -143,4 +143,3 @@ def normalize_weather_metadata(payload: Mapping[str, Any] | None) -> dict[str, A
         result.setdefault("condition_group", group)
         result.setdefault("code", group)
     return result
-
