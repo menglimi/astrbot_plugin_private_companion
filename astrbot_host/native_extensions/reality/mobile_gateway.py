@@ -3094,6 +3094,16 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if isinstance(exc, (ConnectionResetError, BrokenPipeError)):
+                transport = getattr(aio_request, 'transport', None)
+                disconnected = (transport.is_closing() if transport is not None
+                                else isinstance(aio_request, web.Request))
+                if disconnected:
+                    logger.debug(
+                        '[RealityCompanion] 房间代理客户端提前断开: service=%s path=%s',
+                        service, _clean(raw_path_only, 120),
+                    )
+                    return stream if prepared else web.Response(status=499)
             logger.warning(
                 '[RealityCompanion] 房间代理转发失败: service=%s path=%s prepared=%s error=%s',
                 service,

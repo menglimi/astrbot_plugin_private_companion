@@ -1573,7 +1573,9 @@ class MobileGatewayAuthV2Mixin:
 
         async def _send(ws: Any) -> None:
             try:
-                if not getattr(ws, 'closed', True):
+                with self._mobile_state_lock:
+                    registered = ws in self._mobile_event_ws_clients.get(uid, ())
+                if registered and not getattr(ws, 'closed', True):
                     await ws.send_str(payload)
             except Exception:
                 _forget(ws)
@@ -1601,9 +1603,13 @@ class MobileGatewayAuthV2Mixin:
                 _forget(ws)
                 continue
             if ws_loop is not None and ws_loop is not current_loop:
+                if not ws_loop.is_running():
+                    _forget(ws)
+                    continue
                 try:
                     ws_loop.call_soon_threadsafe(_schedule, ws)
                 except RuntimeError:
+                    _forget(ws)
                     continue
                 scheduled += 1
             elif current_loop is not None and _schedule(ws):
