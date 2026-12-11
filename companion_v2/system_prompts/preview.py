@@ -18,6 +18,7 @@ from companion_v2.role_work.state.cycle_prompts import MAINTENANCE as CYCLE_FORM
 
 from . import background_rules as rules
 from .catalog import ENTRY_BY_KEY, FIELD_DEFAULTS
+from .context import PROMPT_STATE_CUSTOM, PROMPT_STATE_DISABLED, resolve_prompt_state
 
 
 INJECTION_SLOT_LABELS = {
@@ -884,22 +885,11 @@ def build_role_preview(
                 )
             elif "key" in block:
                 key = block["key"]
-                entry = ENTRY_BY_KEY[key]
-                default_text = entry.default.strip()
-                raw_value = values.get(key)
-                if isinstance(raw_value, str):
-                    stripped = raw_value.strip()
-                    if stripped:
-                        text = stripped
-                    elif entry.can_disable:
-                        text = ""
-                    else:
-                        text = default_text
-                else:
-                    text = default_text
-                if entry.can_disable and not text:
+                prompt_state, text = resolve_prompt_state(key, values.get(key))
+                text = text.strip()
+                if prompt_state == PROMPT_STATE_DISABLED:
                     state = "disabled"
-                elif text != default_text:
+                elif prompt_state == PROMPT_STATE_CUSTOM:
                     state = "custom"
                 else:
                     state = "default"

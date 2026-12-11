@@ -6,12 +6,18 @@ from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 import unittest
 
+from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
+from astrbot_host.core_reply_perception import SLIM_PRIVATE_REPLY_INSTRUCTION, inject_core_reply_perception_policy
 from companion_v2.conversation.request_assembly_inspector import (
     SCENARIOS,
     VALID_SLOTS,
     inspect_request_assembly,
 )
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.system_prompts import background_rules, catalog, configuration
+from companion_v2.system_prompts.context import DISABLED_SENTINEL, SystemPromptContext
+from companion_v2.system_prompts.preview import build_role_preview
+from tests.test_management_access import ManagementFixture, NOW, ROLE, SCOPE
 
 
 class RequestAssemblyInspectorTests(unittest.TestCase):
@@ -75,6 +81,69 @@ class RequestAssemblyInspectorTests(unittest.TestCase):
     def test_invalid_scenario_raises_value_error(self):
         with self.assertRaises(ValueError):
             inspect_request_assembly(None, None, scenario="invalid_mode")
+
+
+class SavedPromptInspectionTests(ManagementFixture):
+    def test_saved_overrides_match_preview_and_assembly_contracts(self):
+        context = NS(scope=SCOPE, role_binding=NS(role=ROLE))
+        app = NS(runtime=self.runtime)
+        owner = configuration.RoleSystemPromptConfigurationOwner(self.runtime)
+        target = configuration.target_for(context)
+        fields = configuration.configuration_fields()
+        before = owner.read(target, fields)
+        owner.write(target, fields, changes={
+            "system.prompts.reply_style": DISABLED_SENTINEL,
+            "system.prompts.reply_policy": "角色自定义感知规则。",
+            "system.prompts.knowledge": DISABLED_SENTINEL,
+            "system.prompts.contact_compose": "",
+            "system.prompts.contact_plan": "角色自定义主动规划。",
+            "system.prompts.contact_write": DISABLED_SENTINEL,
+            "system.prompts.state_maintenance": "",
+        }, reset=(), expected_revision=before.revision, observed_at=NOW)
+
+        reader = SystemPromptContext(self.runtime)
+        role_preview = build_role_preview(reader.read(context))
+        reply_blocks = {block.get("key"): block for block in role_preview[0]["blocks"]}
+        self.assertEqual(reply_blocks["reply_style"]["state"], "disabled")
+        self.assertEqual(reply_blocks["reply_style"]["text"], "")
+        self.assertEqual(reply_blocks["reply_policy"]["text"], "角色自定义感知规则。")
+        self.assertEqual(reply_blocks["knowledge"]["state"], "default")
+
+        overrides = reader.overrides(context)
+        state = {"prepared": {"context": context, "perception_policy": overrides["reply_policy"],
+                              "perception_style": overrides["reply_style"]}}
+        event = NS(get_extra=lambda key: state if key == CORE_REPLY_CONTEXT_EXTRA else None)
+        request = NS(system_prompt="")
+        inject_core_reply_perception_policy(event, request)
+
+        def segments(scenario):
+            inspection = inspect_request_assembly(app, context, scenario=scenario, now=NOW)
+            return {segment["editable_key"]: segment for segment in inspection["segments"]}
+
+        reply = segments("private")["system.prompts.reply_policy"]
+        for text in (reply["preview"], request.system_prompt):
+            self.assertIn("角色自定义感知规则。", text)
+            self.assertIn(SLIM_PRIVATE_REPLY_INSTRUCTION, text)
+            self.assertNotIn(catalog.CORE_REPLY_STYLE[:40], text)
+
+        one_stage = segments("proactive_single")
+        two_stage = segments("proactive_staged")
+        state_maintenance = segments("state_maintenance")
+        for segment, evidence, protocol in (
+            (one_stage["system.prompts.contact_compose"], background_rules.CONTACT_EVIDENCE,
+             background_rules.CONTACT_FORMAT),
+            (two_stage["system.prompts.contact_write"], background_rules.CONTACT_EVIDENCE,
+             background_rules.CONTACT_WRITE_FORMAT),
+            (state_maintenance["system.prompts.state_maintenance"], background_rules.STATE_EVIDENCE,
+             background_rules.STATE_MAINTENANCE_FORMAT),
+        ):
+            self.assertTrue(segment["preview"].startswith(evidence[:50]))
+            self.assertEqual(segment["chars"], len(evidence + "\n" + protocol.strip()))
+        plan = two_stage["system.prompts.contact_plan"]
+        self.assertTrue(plan["preview"].startswith("角色自定义主动规划。"))
+        self.assertEqual(plan["chars"], len("\n".join((
+            "角色自定义主动规划。", background_rules.CONTACT_EVIDENCE, background_rules.CONTACT_PLAN_FORMAT.strip(),
+        ))))
 
 
 if __name__ == "__main__":

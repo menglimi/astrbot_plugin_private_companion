@@ -29,6 +29,7 @@ from typing import Any
 from companion_v2.execution.models import stamp
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
+from companion_v2.system_prompts.context import SystemPromptContext
 
 SCENARIOS: tuple[str, ...] = (
     "private",
@@ -85,30 +86,15 @@ def _make_segment(
 
 
 def _safe_read_prompt_overrides(application: Any, context: Any) -> dict[str, str]:
-    try:
-        from companion_v2.conversation.system_prompts import SystemPromptManagement
-        if application is not None and context is not None:
-            mgmt = SystemPromptManagement(application, context)
-            read_effective = getattr(mgmt, "effective_texts", None)
-            if callable(read_effective):
-                data = read_effective()
-                if isinstance(data, Mapping):
-                    return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
-    except Exception:
-        pass
-    return {}
+    runtime = getattr(application, "runtime", None)
+    if context is None or getattr(runtime, "configuration_store", None) is None:
+        return {}
+    return SystemPromptContext(runtime).overrides(context)
 
 
 def _safe_read_perception_settings(application: Any, context: Any, at: datetime) -> dict[str, Any]:
-    try:
-        from companion_v2.conversation.perception_settings import PERCEPTION_DEFAULTS, read_perception_values
-        if application is not None and context is not None:
-            values = read_perception_values(application, context, at)
-            if isinstance(values, Mapping):
-                return dict(values)
-        return dict(PERCEPTION_DEFAULTS)
-    except Exception:
-        return {}
+    from companion_v2.conversation.perception_settings import read_perception_values
+    return read_perception_values(application, context, at)
 
 
 def _safe_role_persona_text(application: Any, context: Any) -> str:
@@ -137,7 +123,7 @@ def _inspect_core_reply_scenario(
     from astrbot_host.core_reply_perception import (
         CORE_REPLY_POLICY,
         CORE_REPLY_STYLE,
-        PRIVATE_REPLY_INSTRUCTION,
+        SLIM_PRIVATE_REPLY_INSTRUCTION,
         build_static_contract,
     )
 
@@ -155,20 +141,25 @@ def _inspect_core_reply_scenario(
         text=persona,
     ))
 
-    policy_body = overrides.get("perception_policy") or CORE_REPLY_POLICY
-    style_body = overrides.get("perception_style") or CORE_REPLY_STYLE
-    static_contract, _hoisted, _ch = build_static_contract(scope_kind, None)
+    policy_body = overrides.get("reply_policy", CORE_REPLY_POLICY)
+    style_body = overrides.get("reply_style", CORE_REPLY_STYLE)
+    features = {
+        "current_time": perception.get("current_time_enabled", True),
+        "custom_time_style": "reply_time_style" in overrides,
+        "custom_life_reference_style": "reply_life" in overrides,
+    }
+    static_contract, _hoisted, _ch = build_static_contract(scope_kind, features)
     perception_sys = "\n".join(filter(None, (
         style_body,
         policy_body,
-        "" if is_group else PRIVATE_REPLY_INSTRUCTION,
+        "" if is_group else SLIM_PRIVATE_REPLY_INSTRUCTION,
         static_contract,
     )))
     segments.append(_make_segment(
         name="陪伴感知与自然表达静态契约",
         slot="system",
         source_module="astrbot_host.core_reply_perception",
-        editable_key="prompt.perception_policy",
+        editable_key="system.prompts.reply_policy",
         trigger_reason="私聊/群聊固定静态表达与工具规则（Zone A 静态前缀锁定）",
         text=perception_sys,
     ))
@@ -247,7 +238,15 @@ def _inspect_proactive_scenario(
     now: datetime,
     overrides: Mapping[str, str],
 ) -> list[dict[str, Any]]:
-    from companion_v2.proactive.prompts import INSTRUCTION as CONTACT_INSTRUCTION, RHYTHM_INSTRUCTION
+    from companion_v2.system_prompts.background_rules import (
+        CONTACT_EVIDENCE,
+        CONTACT_FORMAT,
+        CONTACT_GUIDANCE,
+        CONTACT_PLAN_FORMAT,
+        CONTACT_PLAN_GUIDANCE,
+        CONTACT_WRITE_FORMAT,
+        CONTACT_WRITE_GUIDANCE,
+    )
 
     segments: list[dict[str, Any]] = []
     cache_sharing_on = True
@@ -278,10 +277,13 @@ def _inspect_proactive_scenario(
         segments.append(_make_segment(
             name="阶段 1：主动时机与主题规划指令（proactive.plan）",
             slot="context_block",
-            source_module="companion_v2.proactive.prompts",
-            editable_key="proactive.plan_instruction",
+            source_module="companion_v2.proactive.staged_prompts",
+            editable_key="system.prompts.contact_plan",
             trigger_reason="多阶段主动联系先筛选机会、决定意图与切入角度",
-            text=overrides.get("proactive_plan") or RHYTHM_INSTRUCTION,
+            text="\n".join(filter(None, (
+                overrides.get("contact_plan", CONTACT_PLAN_GUIDANCE).strip(),
+                CONTACT_EVIDENCE, CONTACT_PLAN_FORMAT.strip(),
+            ))),
         ))
 
     segments.append(_make_segment(
@@ -298,13 +300,17 @@ def _inspect_proactive_scenario(
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
     ))
 
+    prompt_key, guidance, protocol = (
+        ("contact_write", CONTACT_WRITE_GUIDANCE, CONTACT_WRITE_FORMAT) if staged
+        else ("contact_compose", CONTACT_GUIDANCE, CONTACT_FORMAT)
+    )
     segments.append(_make_segment(
         name="主动撰写与输出契约引导（proactive.contact）",
         slot="round_guidance",
-        source_module="companion_v2.proactive.prompts",
-        editable_key="proactive.contact_instruction",
+        source_module="companion_v2.proactive.staged_prompts" if staged else "companion_v2.proactive.prompts",
+        editable_key=f"system.prompts.{prompt_key}",
         trigger_reason="约束 JSON 决策格式（send/skip）、口语自然度、分段与防重复规则",
-        text=overrides.get("proactive_contact") or CONTACT_INSTRUCTION,
+        text="\n".join(filter(None, (overrides.get(prompt_key, guidance).strip(), CONTACT_EVIDENCE, protocol.strip()))),
     ))
     return segments
 
@@ -316,7 +322,7 @@ def _inspect_state_maintenance_scenario(
     now: datetime,
     overrides: Mapping[str, str],
 ) -> list[dict[str, Any]]:
-    from companion_v2.role_work.state.maintenance import PROMPT as STATE_MAINTENANCE_PROMPT
+    from companion_v2.system_prompts.background_rules import STATE_EVIDENCE, STATE_MAINTENANCE_FORMAT, STATE_MAINTENANCE_GUIDANCE
 
     segments: list[dict[str, Any]] = []
     segments.append(_make_segment(
@@ -343,9 +349,12 @@ def _inspect_state_maintenance_scenario(
         name="状态维护推理指导与 JSON Schema 约束",
         slot="round_guidance",
         source_module="companion_v2.role_work.state.maintenance",
-        editable_key="role_state.maintenance_prompt",
+        editable_key="system.prompts.state_maintenance",
         trigger_reason="约束状态维度更新边界、真实性原则与输出格式",
-        text=overrides.get("state_maintenance") or STATE_MAINTENANCE_PROMPT,
+        text="\n".join(filter(None, (
+            overrides.get("state_maintenance", STATE_MAINTENANCE_GUIDANCE).strip(),
+            STATE_EVIDENCE, STATE_MAINTENANCE_FORMAT.strip(),
+        ))),
     ))
     return segments
 
