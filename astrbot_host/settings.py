@@ -18,7 +18,11 @@ from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import SupervisorLimits
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
 from companion_v2.model_gateway.models import Amount, BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS
-from .model_settings import parse_routing
+from .model_settings import (
+    DEFAULT_BACKGROUND_REASONING_POLICY,
+    normalize_background_reasoning_policy,
+    parse_routing,
+)
 
 
 PROFILE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -184,6 +188,7 @@ class HostSettings:
     streaming: bool = False
     conversation_temperature: float | None = None
     background_temperature_locked: bool = False
+    background_reasoning_policy: str = DEFAULT_BACKGROUND_REASONING_POLICY
     segmentation: SegmentationPolicy = SegmentationPolicy()
     voice_reply_enabled: bool = False
     voice_singsing_enabled: bool = False
@@ -236,6 +241,13 @@ class HostSettings:
         output_parameter = _text(model.get("output_parameter", "max_tokens"), required=True)
         if output_parameter not in ("max_tokens", "max_completion_tokens"):
             raise HostControlError("staging_settings_invalid", "select a supported output token parameter")
+        try:
+            background_reasoning_policy = normalize_background_reasoning_policy(
+                model.get("background_reasoning_policy", DEFAULT_BACKGROUND_REASONING_POLICY),
+                strict=True,
+            )
+        except ValueError as error:
+            raise HostControlError("staging_settings_invalid", str(error)) from error
 
         budget_tokens = _integer(runtime.get("budget_tokens", 1_000_000), minimum=1, maximum=10**12)
         budget_cost = _integer(runtime.get("budget_cost_microusd", 100_000_000), minimum=0, maximum=10**15)
@@ -286,6 +298,7 @@ class HostSettings:
             streaming=_boolean(model.get("streaming", False)),
             conversation_temperature=_temperature(model.get("conversation_temperature", None)),
             background_temperature_locked=_boolean(model.get("background_temperature_locked", False)),
+            background_reasoning_policy=background_reasoning_policy,
             segmentation=segmentation,
             voice_reply_enabled=_boolean(voice_section.get("enabled", False)),
             voice_singsing_enabled=_boolean(voice_section.get("singsing_enabled", False)),

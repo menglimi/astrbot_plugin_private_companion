@@ -558,6 +558,18 @@
         "type": "bool",
         "default": false
       },
+      "background_reasoning_policy": {
+        "description": "后台任务思考强度",
+        "hint": "控制角色状态、日程规划、主动判定、事实整理等后台结构化任务的思考强度（主对话与日记/梦境等创作型任务始终沿用原配置）。inherit（默认，推荐）：完全跟随 AstrBot 模型提供商页面配置，不修改思考参数也不重排思考模型优先级；smart（智能省流）：仅当后台任务自动复用主对话模型且提供商页未显式手配思考键时才轻度降思考，凡单独指定后台模型或手配思考参数的 100% 尊重；low（低思考省流）：后台结构化任务统一低思考（Gemini LOW / OpenAI low）；off（尽量关闭思考）：后台结构化任务尽量关闭或降至最低思考以节省 Token 与延迟。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "smart",
+          "low",
+          "off"
+        ],
+        "default": "inherit"
+      },
       "maximum_input_estimate": {
         "description": "最大输入估算 Token",
         "type": "int",

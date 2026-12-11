@@ -424,7 +424,8 @@ async def _invoke_native_text_chat(native: Any, *, user_prompt: str, model: str 
 
 
 async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_prompt: str,
-                                 model: str, at: datetime, application: Any = None) -> str:
+                                 model: str, at: datetime, application: Any = None,
+                                 reasoning_policy: str = "inherit") -> str:
     from companion_v2.model_gateway.aux_dispatch import build_live_aux_fence
 
     trigger = BackgroundPromptTrigger(
@@ -457,6 +458,7 @@ async def _invoke_local_provider(provider: Any, context: TaskContext, *, user_pr
         model_override=model,
         provider_capabilities=getattr(provider, "capabilities", ("text",)),
         before_dispatch=live_fence,
+        reasoning_policy=reasoning_policy,
     )
     response = await provider.generate(envelope)
     draft = getattr(response, "draft", None)
@@ -496,8 +498,23 @@ async def _classify_posture_via_routed_llm(
     from companion_v2.model_gateway.aux_dispatch import (
         adapt_aux_llm_timeout,
         prefer_fast_non_thinking_providers,
+        resolve_aux_reasoning_policy,
     )
-    ordered = prefer_fast_non_thinking_providers(providers, primary_model=primary_model)
+    router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
+    primary_binding = getattr(providers[0], "binding", None)
+    primary_provider_id = str(getattr(primary_binding, "provider", "") or getattr(providers[0], "provider_id", "") or "")
+    effective_reasoning_policy = resolve_aux_reasoning_policy(
+        router,
+        context,
+        kind,
+        selected_provider_id=primary_provider_id,
+        at=at,
+    )
+    ordered = prefer_fast_non_thinking_providers(
+        providers,
+        primary_model=primary_model,
+        reasoning_policy=effective_reasoning_policy,
+    )
     first_provider, first_model = ordered[0]
     effective_budget = adapt_aux_llm_timeout(
         timeout_seconds,
@@ -521,7 +538,8 @@ async def _classify_posture_via_routed_llm(
             elif callable(getattr(local_provider, "generate", None)):
                 raw = await asyncio.wait_for(
                     _invoke_local_provider(local_provider, context, user_prompt=user_prompt,
-                                           model=cand_model, at=at, application=application),
+                                           model=cand_model, at=at, application=application,
+                                           reasoning_policy=effective_reasoning_policy),
                     timeout=remaining,
                 )
             else:

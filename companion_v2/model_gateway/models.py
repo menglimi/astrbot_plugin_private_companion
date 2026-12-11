@@ -20,7 +20,9 @@ from .response_diagnostics import ResponseDiagnostics
 
 MAX_TOOL_CATALOG = 64
 MAX_MODEL_OUTPUT_TOKENS = 65_536
-REASONING_POLICIES = ("inherit", "minimal", "off")
+DEFAULT_BACKGROUND_REASONING_POLICY = "inherit"
+BACKGROUND_REASONING_POLICIES = ("inherit", "smart", "low", "off")
+REASONING_POLICIES = ("inherit", "smart", "low", "minimal", "off")
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES = b"0123456789abcdef"
 _STR_TYPE_SET = {str}
@@ -181,7 +183,7 @@ class ModelTaskProfile:
         if self.replacement_scope not in ("all", "plugin", "conversation"):
             raise ValueError("replacement scope must name a supported task class")
         if self.reasoning_policy not in REASONING_POLICIES:
-            raise ValueError("reasoning policy must be inherit, minimal, or off")
+            raise ValueError("reasoning policy must be inherit, smart, low, minimal, or off")
         if (any(not isinstance(section, PromptSection) for section in self.prompt_sections)
                 or len({section.key for section in self.prompt_sections}) != len(self.prompt_sections)
                 or any(section.key == "task_prompt" for section in self.prompt_sections)):

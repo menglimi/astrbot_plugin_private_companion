@@ -3383,7 +3383,8 @@ test('global defaults card edits, validates collision, tracks dirty state, and s
     const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
     assert.ok(post, 'should POST to model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: 'secondary',
-      conversation_temperature: '', background_temperature_locked: false});
+      conversation_temperature: '', background_temperature_locked: false,
+      background_reasoning_policy: 'inherit'});
     assert.equal(h.page.isBusy(), true);
     post.resolve({
       saved: true,
@@ -3455,7 +3456,8 @@ test('the temperature card is its own panel, defaults off, and only saves what t
     const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
     assert.ok(post, '温度卡自己的保存按钮应 POST 到 model/defaults');
     assert.deepEqual({...post.values}, {provider_id: 'primary', fallback_provider_id: '',
-      conversation_temperature: '', background_temperature_locked: true});
+      conversation_temperature: '', background_temperature_locked: true,
+      background_reasoning_policy: 'inherit'});
     post.resolve({saved: true, restart_required: false, fallback_cleared_duplicate: false,
       global_defaults: {...data.global_defaults, background_temperature_locked: true}});
     await flush();
@@ -3537,6 +3539,90 @@ test('the conversation temperature slider writes the same value as the number bo
     await flush();
     h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(status());
     await flush();
+    assert.equal(h.page.isDirty(), false);
+  } finally {
+    h.page.unmount();
+  }
+});
+
+test('background reasoning policy card defaults to inherit, tracks dirty independently, resets, and saves all 4 modes', async () => {
+  const h = harness(), node = h.root(), data = status();
+  data.global_defaults = {
+    provider_id: 'primary',
+    fallback_provider_id: '',
+    effective_provider_id: 'primary',
+    effective_fallback_provider_id: '',
+    conversation_temperature: null,
+    background_temperature_locked: false,
+    background_reasoning_policy: 'inherit',
+    editable: true,
+  };
+  h.page.mount(node);
+  try {
+    h.requests[0].resolve(data);
+    await flush();
+    assert.match(node.innerHTML, /data-reasoning-policy-card/);
+    assert.match(node.innerHTML, /<h3>后台任务思考强度<\/h3>/);
+    assert.match(node.innerHTML, /跟随模型提供商设置/);
+    assert.match(node.innerHTML, /智能省流/);
+    assert.match(node.innerHTML, /低思考省流/);
+    assert.match(node.innerHTML, /尽量关闭思考/);
+    assert.match(node.innerHTML, /class="model-reasoning-opt is-selected" data-reasoning-opt="inherit"/);
+    assert.match(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+    assert.equal(h.page.isDirty(), false);
+
+    // Selecting "smart" only marks reasoning policy dirty, not global defaults or temperature.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_reasoning_policy', value: 'smart'});
+    assert.equal(h.page.isDirty(), true);
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 后台任务思考强度']);
+    assert.doesNotMatch(node.innerHTML, /data-reasoning-save[^>]*disabled/);
+    assert.match(node.innerHTML, /data-global-default-save[^>]*disabled/);
+    assert.match(node.innerHTML, /data-temp-save[^>]*disabled/);
+
+    // Resetting restores inherit without disturbing unsaved edits in other cards.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_temperature_locked', checked: true});
+    node.click('[data-reasoning-reset]');
+    assert.deepEqual([...h.page.changedFields()], ['陪伴通用模型 · 后台任务温度锁 0']);
+    assert.match(node.innerHTML, /class="model-reasoning-opt is-selected" data-reasoning-opt="inherit"/);
+
+    // Switch to "low" and save via data-reasoning-save.
+    node.click('[data-temp-reset]');
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_reasoning_policy', value: 'low'});
+    node.click('[data-reasoning-save]');
+    const post = h.requests.find(r => r.method === 'POST' && r.route === 'model/defaults');
+    assert.ok(post, 'reasoning policy save button should POST to model/defaults');
+    assert.equal(post.values.background_reasoning_policy, 'low');
+    post.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_reasoning_policy: 'low'},
+    });
+    await flush();
+    const refreshed = status();
+    refreshed.global_defaults = {...data.global_defaults, background_reasoning_policy: 'low'};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshed);
+    await flush();
+    assert.equal(h.page.isDirty(), false);
+    assert.match(node.innerHTML, /class="model-reasoning-opt is-selected" data-reasoning-opt="low"/);
+
+    // Switching to "off" and triggering saveBeforeLeave persists cleanly.
+    node.change('[data-global-default-field]', {globalDefaultField: 'background_reasoning_policy', value: 'off'});
+    assert.equal(h.page.isDirty(), true);
+    const leavePromise = h.page.saveBeforeLeave();
+    const postOff = h.requests.filter(r => r.method === 'POST' && r.route === 'model/defaults').at(-1);
+    assert.equal(postOff.values.background_reasoning_policy, 'off');
+    postOff.resolve({
+      saved: true,
+      restart_required: false,
+      fallback_cleared_duplicate: false,
+      global_defaults: {...data.global_defaults, background_reasoning_policy: 'off'},
+    });
+    await flush();
+    const refreshedOff = status();
+    refreshedOff.global_defaults = {...data.global_defaults, background_reasoning_policy: 'off'};
+    h.requests.filter(r => r.method === 'GET' && r.route === 'model').at(-1)?.resolve(refreshedOff);
+    assert.equal(await leavePromise, true);
     assert.equal(h.page.isDirty(), false);
   } finally {
     h.page.unmount();

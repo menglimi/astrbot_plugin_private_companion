@@ -141,6 +141,11 @@ WEBUI_EXPOSED_SECTIONS: frozenset[str] = frozenset({
 
 # Extra Chinese/English search aliases attached directly to `_conf_schema.json` leaves.
 PLUGIN_CONFIG_ALIASES: dict[str, tuple[str, ...]] = {
+    "model.background_reasoning_policy": (
+        "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
+        "reasoning", "reasoning_policy", "background_reasoning_policy",
+        "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+    ),
     "qq_emoji_react.max_per_turn": (
         "贴表情", "表情上限", "单轮表情上限", "每轮贴表情", "无限贴表情", "不限制贴表情", "贴满表情", "qq_emoji_react",
     ),

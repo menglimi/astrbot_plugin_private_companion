@@ -8,7 +8,13 @@ from companion_v2.execution.models import encode
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.fallbacks import fallback_ids
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, REASONING_POLICIES, provider_supports_task
+from companion_v2.model_gateway.models import (
+    BACKGROUND_REASONING_POLICIES,
+    DEFAULT_BACKGROUND_REASONING_POLICY,
+    MAX_MODEL_OUTPUT_TOKENS,
+    REASONING_POLICIES,
+    provider_supports_task,
+)
 from companion_v2.model_gateway.replacement_rules import checked_rules
 
 
@@ -200,24 +206,68 @@ def host_fallback_provider_resolver(native_context, *, config_reader=None):
     return resolve
 
 
+def normalize_background_reasoning_policy(
+    value,
+    *,
+    default: str = DEFAULT_BACKGROUND_REASONING_POLICY,
+    strict: bool = False,
+) -> str:
+    """Normalize plugin-level ``background_reasoning_policy`` to the 4 canonical modes.
+
+    Accepts ``inherit`` (default), ``smart``, ``low``, ``off`` and maps legacy
+    ``minimal`` to ``low``. Raises ``ValueError`` when ``strict=True`` and the
+    input is unrecognized.
+    """
+    if value is None:
+        return default
+    if type(value) is not str:
+        if strict:
+            raise ValueError("background reasoning policy must be a string")
+        return default
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return default
+    if cleaned == "minimal":
+        return "low"
+    if cleaned in BACKGROUND_REASONING_POLICIES:
+        return cleaned
+    if strict:
+        raise ValueError("background reasoning policy must be inherit, smart, low, or off")
+    return default
+
+
 def background_reasoning_policy_resolver(config_reader):
-    """Resolve optional plugin-level background reasoning policy overrides."""
+    """Resolve plugin-level background reasoning policy (defaults to ``inherit``).
+
+    - Foreground tasks always return ``None`` (never altered).
+    - Explicit per-task overrides in ``model.reasoning_policies[kind]`` win.
+    - Global ``model.background_reasoning_policy`` defaults to ``"inherit"``,
+      strictly respecting AstrBot Model Provider page settings.
+    - Creative/narrative background tasks whose profile defaults to ``"inherit"``
+      remain ``"inherit"`` under global ``smart`` / ``low`` / ``off`` unless
+      explicitly overridden per task.
+    """
     def resolve(_context, profile):
         if getattr(profile, "lane", None) is None or profile.lane.value != "background":
             return None
         config = config_reader() if callable(config_reader) else config_reader
         model_cfg = config.get("model", {}) if isinstance(config, Mapping) else {}
-        if not isinstance(model_cfg, Mapping):
-            return None
-        per_task = model_cfg.get("reasoning_policies")
-        if isinstance(per_task, Mapping):
-            task_value = per_task.get(profile.kind)
-            if isinstance(task_value, str) and task_value.strip() in REASONING_POLICIES:
-                return task_value.strip()
-        global_value = model_cfg.get("background_reasoning_policy")
-        if isinstance(global_value, str) and global_value.strip() in REASONING_POLICIES:
-            return global_value.strip()
-        return None
+        if isinstance(model_cfg, Mapping):
+            per_task = model_cfg.get("reasoning_policies")
+            if isinstance(per_task, Mapping):
+                task_value = per_task.get(profile.kind)
+                if isinstance(task_value, str):
+                    cleaned_task = task_value.strip().lower()
+                    if cleaned_task in REASONING_POLICIES:
+                        return cleaned_task
+            global_value = model_cfg.get("background_reasoning_policy")
+            if isinstance(global_value, str):
+                cleaned = global_value.strip().lower()
+                if cleaned in REASONING_POLICIES:
+                    if cleaned != "inherit" and getattr(profile, "reasoning_policy", "inherit") == "inherit":
+                        return "inherit"
+                    return cleaned
+        return DEFAULT_BACKGROUND_REASONING_POLICY
     return resolve
 
 

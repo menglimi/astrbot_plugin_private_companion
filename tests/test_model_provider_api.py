@@ -943,6 +943,27 @@ class ProviderRouteTests(unittest.IsolatedAsyncioTestCase):
              "background_temperature_locked": "yes"}).encode("utf-8"))
         self.assertEqual(rejected["data"]["code"], "model_defaults_invalid")
 
+        # 后台任务思考强度：默认 inherit，支持 4 档策略并拒绝非法值。
+        self.assertEqual(defaults["background_reasoning_policy"], "inherit")
+        for mode in ("smart", "low", "off", "inherit"):
+            res = await self.call(PREFIX + "/defaults", payload=json.dumps(
+                {"provider_id": "native-model", "fallback_provider_id": "",
+                 "background_reasoning_policy": mode}).encode("utf-8"))
+            self.assertEqual(res["status"], "ok", (mode, res))
+            self.assertEqual(res["data"]["global_defaults"]["background_reasoning_policy"], mode)
+            self.assertEqual(saved_configs[-1]["model"]["background_reasoning_policy"], mode)
+        legacy_min = await self.call(PREFIX + "/defaults", payload=json.dumps(
+            {"provider_id": "native-model", "fallback_provider_id": "",
+             "background_reasoning_policy": "minimal"}).encode("utf-8"))
+        self.assertEqual(legacy_min["status"], "ok", legacy_min)
+        self.assertEqual(legacy_min["data"]["global_defaults"]["background_reasoning_policy"], "low")
+        for bad_mode in ("turbo", "high", 123, True):
+            bad_res = await self.call(PREFIX + "/defaults", payload=json.dumps(
+                {"provider_id": "native-model", "fallback_provider_id": "",
+                 "background_reasoning_policy": bad_mode}).encode("utf-8"))
+            self.assertEqual(bad_res["status"], "error", bad_mode)
+            self.assertEqual(bad_res["data"]["code"], "model_defaults_invalid")
+
 
 class MultiCoreReplyConfigurationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     call = ProviderRouteTests.call

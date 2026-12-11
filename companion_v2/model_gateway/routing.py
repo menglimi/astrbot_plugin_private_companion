@@ -317,7 +317,67 @@ class ModelRouter:
             return blank_is_stale
         return not any(self.provider_for(pid) is not None for pid in ids)
 
-    def _effective_reasoning_policy(self, context, profile) -> str:
+    def _conversation_primary_provider_id(self, context) -> str:
+        """Best-effort lookup of the foreground conversation provider for ``smart`` reuse checks."""
+        conv_profile = self.profiles.get("conversation.reply")
+        if conv_profile is None:
+            return ""
+        if self.default_provider_resolver is not None:
+            try:
+                resolved = self.default_provider_resolver(context, conv_profile)
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            except Exception:
+                pass
+        return str(getattr(conv_profile, "default_provider", "") or "").strip()
+
+    def _is_dedicated_background_provider(
+        self,
+        context,
+        profile,
+        routed_snapshot,
+        selected_primary_id: str,
+        *,
+        provider_id=None,
+        match=None,
+    ) -> bool:
+        """Whether this background task uses a user-dedicated provider instead of reusing main chat."""
+        if getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return False
+        if provider_id is not None or match is not None:
+            return True
+        if routed_snapshot is not None:
+            provider_field = routed_snapshot.fields.get(profile.group + ".provider")
+            if provider_field is not None and provider_field.source is not None:
+                return True
+        conv_primary = self._conversation_primary_provider_id(context)
+        if conv_primary and selected_primary_id and selected_primary_id != conv_primary:
+            return True
+        return False
+
+    def is_dedicated_background_route(self, context, kind: str, *, selected_provider_id: str = "", at=None) -> bool:
+        """Public check used by auxiliary background callers to honor dedicated background providers."""
+        profile = self.profiles.get(kind)
+        if profile is None or getattr(profile, "lane", None) is None or profile.lane.value != "background":
+            return False
+        routed_snapshot = None
+        if at is not None and context is not None:
+            try:
+                target = ConfigTarget(context.scope.installation_id, ConfigLayer.WINDOW,
+                                      context.role_binding.role, context.scope)
+                snap = self.configuration.read(context.actor, target=target, group_id=profile.group, observed_at=at)
+                if snap.is_success:
+                    routed_snapshot = snap.unwrap()
+            except Exception:
+                routed_snapshot = None
+        return self._is_dedicated_background_provider(
+            context,
+            profile,
+            routed_snapshot,
+            str(selected_provider_id or "").strip(),
+        )
+
+    def _effective_reasoning_policy(self, context, profile, *, dedicated_background_provider: bool = False) -> str:
         policy = profile.reasoning_policy
         if self.reasoning_policy_resolver is not None:
             try:
@@ -326,6 +386,8 @@ class ModelRouter:
                 resolved = None
             if isinstance(resolved, str) and resolved in REASONING_POLICIES:
                 policy = resolved
+        if policy == "smart" and dedicated_background_provider:
+            return "inherit"
         return policy
 
     @staticmethod
@@ -713,7 +775,20 @@ class ModelRouter:
                                          "adopted_basis": basis,
                                          "provider_id": provider.binding.provider,
                                          "provider_max_output_tokens": provider.maximum_output_tokens})
-        effective_reasoning_policy = self._effective_reasoning_policy(context, profile)
+        selected_primary_id = selected[0].binding.provider if selected else ""
+        dedicated_bg = self._is_dedicated_background_provider(
+            context,
+            profile,
+            routed_snapshot,
+            selected_primary_id,
+            provider_id=provider_id,
+            match=match,
+        )
+        effective_reasoning_policy = self._effective_reasoning_policy(
+            context,
+            profile,
+            dedicated_background_provider=dedicated_bg,
+        )
         raw_prompt = values.get("prompt")
         effective_prompt = (
             raw_prompt if isinstance(raw_prompt, str) and raw_prompt.strip()

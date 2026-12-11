@@ -686,13 +686,19 @@ class ProviderKeepaliveReasoningAndHttpxTimeoutTests(ModelFixture, unittest.Isol
         self.assertNotIn("reasoning_effort", second_call)
         self.assertNotIn("reasoning_effort", second_call.get("extra_body", {}))
 
-        # 3. Explicit provider custom_extra_body is respected and never overwritten!
+        # 3. Explicit provider custom_extra_body is 100% respected under inherit and smart,
+        #    while explicit "off" overrides per-call without mutating self.config!
         glm_custom, _glm_native, glm_state = self._make_openai_adapter(
             model="glm-5.3-flash", custom_extra_body={"thinking": {"type": "enabled"}}, streaming=False,
         )
         glm_state.behavior = lambda _kwargs: asyncio.sleep(0, result=_completion(model="glm-5.3-flash"))
-        await glm_custom.generate(env)
+        await glm_custom.generate(replace(env, reasoning_policy="inherit"))
         self.assertEqual(glm_state.calls[-1].get("extra_body", {}).get("thinking"), {"type": "enabled"})
+        await glm_custom.generate(replace(env, reasoning_policy="smart"))
+        self.assertEqual(glm_state.calls[-1].get("extra_body", {}).get("thinking"), {"type": "enabled"})
+        await glm_custom.generate(replace(env, reasoning_policy="off"))
+        self.assertEqual(glm_state.calls[-1].get("extra_body", {}).get("thinking"), {"type": "disabled"})
+        self.assertEqual(glm_custom.config["custom_extra_body"]["thinking"], {"type": "enabled"})
 
     def test_background_reasoning_policy_resolver_and_not_sent_contract(self):
         resolver = background_reasoning_policy_resolver(lambda: {

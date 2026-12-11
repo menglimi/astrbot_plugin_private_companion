@@ -851,8 +851,14 @@ class AstrBotTextProvider:
         return extract_error_status_code(error) in (400, 404, 422)
 
     _REASONING_CUSTOM_KEYS = frozenset({
-        "thinking", "enable_thinking", "thinking_budget", "reasoning_effort", "reasoning",
+        "thinking", "enable_thinking", "thinking_budget", "thinking_config",
+        "reasoning_effort", "reasoning",
     })
+    _GEMINI_MODEL_ID_RE = re.compile(r"(?<![a-z0-9])gemini-\d.*")
+    _GEMINI_25_THINKING_RE = re.compile(
+        r"gemini-2\.5-(?:flash-lite|flash|pro)(?:[-._a-z0-9]*)$"
+    )
+    _GEMINI_25_NON_THINKING_TOKENS = ("image", "tts", "audio", "computer-use")
 
     def _can_stream_native(self, native):
         """Whether ``native`` actually exposes a streaming method for this transport."""
@@ -880,26 +886,161 @@ class AstrBotTextProvider:
             raise ValueError("client retry layer could not be disabled")
         return client
 
-    def _reasoning_overrides(self, model_name, policy):
-        """Map background ``reasoning_policy`` to safe protocol/model-family parameters."""
-        if policy not in ("minimal", "off") or self.kind not in ("openai", "openai_responses") or self.is_anthropic:
-            return {}
+    @classmethod
+    def _normalize_gemini_model(cls, model_name):
+        raw = str(model_name or "").strip().casefold()
+        tail = raw.rsplit("/", 1)[-1]
+        match = cls._GEMINI_MODEL_ID_RE.search(tail)
+        return match.group(0) if match else tail
+
+    def _has_explicit_provider_thinking_config(self):
+        """Whether the AstrBot Model Provider page explicitly configured thinking/reasoning."""
+        effort = str(self.config.get("reasoning_effort") or "").strip()
+        if effort:
+            return True
+        if self.config.get("ollama_disable_thinking") is True:
+            return True
         custom_extra = self.config.get("custom_extra_body")
-        if isinstance(custom_extra, dict) and (self._REASONING_CUSTOM_KEYS & custom_extra.keys()):
+        if isinstance(custom_extra, dict):
+            for key in self._REASONING_CUSTOM_KEYS:
+                if key in custom_extra and custom_extra[key] not in (None, ""):
+                    return True
+        gm_thinking = self.config.get("gm_thinking_config")
+        if isinstance(gm_thinking, dict) and any(v not in (None, "") for v in gm_thinking.values()):
+            return True
+        anth_thinking = self.config.get("anth_thinking_config")
+        if isinstance(anth_thinking, dict) and any(v not in (None, "") for v in anth_thinking.values()):
+            return True
+        return False
+
+    def _gemini_reasoning_override(self, model_name, effective_policy, *, allow_custom_fallback=True):
+        gemini_id = self._normalize_gemini_model(model_name or self.model)
+        if gemini_id.startswith("gemini-2.5"):
+            if (any(tok in gemini_id for tok in self._GEMINI_25_NON_THINKING_TOKENS)
+                    or not self._GEMINI_25_THINKING_RE.fullmatch(gemini_id)):
+                return {}
+            if effective_policy == "off":
+                budget = 128 if "gemini-2.5-pro" in gemini_id else 0
+            else:
+                budget = 256
+            return {"thinking_budget": budget}
+        if gemini_id.startswith("gemini-4"):
+            return {"reasoning_effort": "LOW"}
+        if gemini_id.startswith("gemini-3"):
+            supports_minimal = (
+                "flash" in gemini_id
+                and not gemini_id.startswith("gemini-3.8-flash")
+            )
+            level = "MINIMAL" if (effective_policy == "off" and supports_minimal) else "LOW"
+            return {"reasoning_effort": level}
+        if allow_custom_fallback and self._has_explicit_provider_thinking_config():
+            return {"reasoning_effort": "LOW"}
+        return {}
+
+    def _reasoning_overrides(self, model_name, policy, *, max_output_tokens=None):
+        """Map background ``reasoning_policy`` to safe protocol/model-family parameters.
+
+        - ``inherit`` (default): returns ``{}`` and NEVER modifies provider-page settings.
+        - ``smart``: returns ``{}`` whenever the provider page explicitly configured
+          any thinking/reasoning parameter; otherwise applies a light ``low`` override.
+        - ``low`` (and legacy ``minimal``): unified low thinking across protocols.
+        - ``off``: minimizes or disables thinking for structured background tasks.
+        """
+        normalized = policy.strip().lower() if isinstance(policy, str) else "inherit"
+        if normalized == "inherit" or normalized not in ("smart", "low", "minimal", "off"):
+            return {}
+        if normalized == "smart":
+            if self._has_explicit_provider_thinking_config():
+                return {}
+            effective_policy = "low"
+            allow_custom_fallback = False
+        else:
+            effective_policy = "off" if normalized == "off" else "low"
+            allow_custom_fallback = True
+        if self.kind == "gemini":
+            return self._gemini_reasoning_override(
+                model_name,
+                effective_policy,
+                allow_custom_fallback=allow_custom_fallback,
+            )
+        if self.is_anthropic:
+            if effective_policy == "low" and (max_output_tokens is None or max_output_tokens > 1536):
+                return {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+            return {"thinking": {"type": "disabled"}}
+        if self.kind not in ("openai", "openai_responses"):
             return {}
         raw_name = str(model_name or self.model or "").strip().casefold()
         base_name = raw_name.rsplit("/", 1)[-1]
+        gemini_id = self._normalize_gemini_model(base_name)
         api_base = str(self.config.get("api_base") or "").casefold()
         if (base_name.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "glm-z"))
                 or (base_name.startswith("glm") and any(host in api_base for host in ("bigmodel.cn", "z.ai", "zhipu")))):
             return {"thinking": {"type": "disabled"}}
         if base_name.startswith(("qwen3", "qwq")) or (base_name.startswith("qwen") and "dashscope" in api_base):
             return {"enable_thinking": False}
+        if gemini_id.startswith(("gemini-3", "gemini-4", "gemini-2.5")):
+            supports_minimal = (
+                gemini_id.startswith("gemini-3")
+                and "flash" in gemini_id
+                and not gemini_id.startswith("gemini-3.8-flash")
+            )
+            effort = "minimal" if (effective_policy == "off" and supports_minimal) else "low"
+            if self.kind == "openai_responses":
+                return {"reasoning": {"effort": effort}}
+            return {"reasoning_effort": effort}
         if base_name.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
             if self.kind == "openai_responses":
                 return {"reasoning": {"effort": "low"}}
             return {"reasoning_effort": "low"}
+        if allow_custom_fallback:
+            custom_extra = self.config.get("custom_extra_body")
+            if isinstance(custom_extra, dict):
+                if "reasoning_effort" in custom_extra:
+                    if self.kind == "openai_responses":
+                        return {"reasoning": {"effort": "low"}}
+                    return {"reasoning_effort": "low"}
+                if "enable_thinking" in custom_extra:
+                    return {"enable_thinking": False}
+                if "thinking" in custom_extra:
+                    return {"thinking": {"type": "disabled"}}
         return {}
+
+    def _apply_native_reasoning_config(self, native, reasoning_overrides):
+        """Apply explicit background reasoning overrides strictly on the per-call copied ``native``."""
+        if not reasoning_overrides or not isinstance(getattr(native, "provider_config", None), dict):
+            return
+        cfg = native.provider_config
+        raw_extra = cfg.get("custom_extra_body")
+        custom_extra = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+        for key in self._REASONING_CUSTOM_KEYS:
+            custom_extra.pop(key, None)
+        if self.kind == "gemini":
+            if "reasoning_effort" in reasoning_overrides:
+                custom_extra["reasoning_effort"] = reasoning_overrides["reasoning_effort"]
+                cfg["custom_extra_body"] = custom_extra
+                cfg.pop("gm_thinking_config", None)
+                return
+            if "thinking_budget" in reasoning_overrides:
+                cfg["gm_thinking_config"] = {"budget": int(reasoning_overrides["thinking_budget"])}
+                if custom_extra:
+                    cfg["custom_extra_body"] = custom_extra
+                else:
+                    cfg.pop("custom_extra_body", None)
+                return
+        if self.is_anthropic and "thinking" in reasoning_overrides:
+            thinking_val = reasoning_overrides["thinking"]
+            if isinstance(thinking_val, dict) and thinking_val.get("type") == "disabled":
+                cfg.pop("anth_thinking_config", None)
+                if hasattr(native, "thinking_config"):
+                    native.thinking_config = {}
+            elif isinstance(thinking_val, dict):
+                cfg["anth_thinking_config"] = dict(thinking_val)
+                if hasattr(native, "thinking_config"):
+                    native.thinking_config = dict(thinking_val)
+        if custom_extra:
+            cfg["custom_extra_body"] = custom_extra
+        else:
+            cfg.pop("custom_extra_body", None)
 
     @staticmethod
     def _reasoning_param_unsupported(error, keys):
@@ -909,6 +1050,7 @@ class AstrBotTextProvider:
         message = str(error).casefold()
         tokens = tuple(key.casefold() for key in keys) + (
             "thinking", "enable_thinking", "reasoning_effort", "reasoning",
+            "thinking_config", "thinking_level", "thinking_budget", "budget_tokens",
             "extra_body", "unknown parameter", "unrecognized request argument",
             "additional properties", "unexpected keyword", "unexpected argument",
         )
@@ -952,6 +1094,8 @@ class AstrBotTextProvider:
             self._current()
             native = copy(self.native)
             native.provider_config = deepcopy(self.config)
+            has_orig_anth_thinking = self.is_anthropic and hasattr(native, "thinking_config")
+            orig_anth_thinking = deepcopy(getattr(native, "thinking_config", None)) if has_orig_anth_thinking else None
             streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
             if not streaming and envelope.original.streaming is None and envelope.keepalive_streaming is True:
                 if self._can_stream_native(native):
@@ -1183,14 +1327,56 @@ class AstrBotTextProvider:
             reasoning_overrides = self._reasoning_overrides(
                 payload.get("model", envelope.model_override or self.model),
                 envelope.reasoning_policy,
+                max_output_tokens=envelope.max_output_tokens,
             )
+            reasoning_state = {"active": False}
             if reasoning_overrides:
+                self._apply_native_reasoning_config(native, reasoning_overrides)
                 injected = []
                 for key, value in reasoning_overrides.items():
                     if key not in payload:
                         payload[key] = value
                         injected.append(key)
                 reasoning_keys = tuple(injected)
+                reasoning_state["active"] = True
+                if self.kind == "gemini":
+                    prepare_config = getattr(native, "_prepare_query_config", None)
+                    if callable(prepare_config):
+                        async def _prepare_query_config_with_reasoning(
+                            *args,
+                            _orig=prepare_config,
+                            _overrides=dict(reasoning_overrides),
+                            _state=reasoning_state,
+                            **kwargs,
+                        ):
+                            config = _orig(*args, **kwargs)
+                            if isawaitable(config):
+                                config = await config
+                            if not _state["active"] or config is None or not hasattr(config, "thinking_config"):
+                                return config
+                            try:
+                                from google.genai import types as genai_types
+                            except Exception:
+                                genai_types = None
+                            if "reasoning_effort" in _overrides:
+                                level = str(_overrides["reasoning_effort"]).strip().upper()
+                                if genai_types is not None and hasattr(genai_types, "ThinkingConfig"):
+                                    lvl_val = (
+                                        genai_types.ThinkingLevel(level)
+                                        if hasattr(genai_types, "ThinkingLevel")
+                                        else level
+                                    )
+                                    config.thinking_config = genai_types.ThinkingConfig(thinking_level=lvl_val)
+                                else:
+                                    config.thinking_config = {"thinking_level": level}
+                            elif "thinking_budget" in _overrides:
+                                budget = int(_overrides["thinking_budget"])
+                                if genai_types is not None and hasattr(genai_types, "ThinkingConfig"):
+                                    config.thinking_config = genai_types.ThinkingConfig(thinking_budget=budget)
+                                else:
+                                    config.thinking_config = {"thinking_budget": budget}
+                            return config
+                        native._prepare_query_config = _prepare_query_config_with_reasoning
             logger.debug("[CompanionV2][开发者追踪] 实际模型请求 provider=%s model=%s payload=%s",
                          self.provider_id, payload.get("model", self.model), _developer_payload(payload))
             self._current()
@@ -1297,6 +1483,10 @@ class AstrBotTextProvider:
                         for key in reasoning_keys:
                             payload.pop(key, None)
                         reasoning_keys = ()
+                        reasoning_state["active"] = False
+                        native.provider_config = deepcopy(self.config)
+                        if has_orig_anth_thinking:
+                            native.thinking_config = deepcopy(orig_anth_thinking)
                         reasoning_downgraded = True
                         if transcript is not None and transcript.stream is None:
                             transcript = StreamTranscript(transcript.client, transcript.on_content)

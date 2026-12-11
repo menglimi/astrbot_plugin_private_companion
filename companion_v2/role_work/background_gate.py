@@ -570,10 +570,22 @@ async def _run_routed_llm_state_delta_gate(
         adapt_aux_llm_timeout,
         build_live_aux_fence,
         prefer_fast_non_thinking_providers,
+        resolve_aux_reasoning_policy,
     )
     if not providers:
         return BackgroundGateDecision(True, BACKGROUND_GATE_ENGINE_LLM, "tier1_fallback", "llm_no_provider")
-    ordered = prefer_fast_non_thinking_providers(providers, primary_model=model_override)
+    effective_reasoning_policy = resolve_aux_reasoning_policy(
+        router,
+        context,
+        task_kind,
+        selected_provider_id=_provider_id,
+        at=at,
+    )
+    ordered = prefer_fast_non_thinking_providers(
+        providers,
+        primary_model=model_override,
+        reasoning_policy=effective_reasoning_policy,
+    )
     provider, cand_model = ordered[0]
     max_output = min(
         LLM_STATE_DELTA_MAX_OUTPUT_TOKENS,
@@ -591,6 +603,7 @@ async def _run_routed_llm_state_delta_gate(
         model_override=cand_model if cand_model != getattr(provider, "model", "") else "",
         provider_capabilities=getattr(provider, "capabilities", ()),
         before_dispatch=live_fence,
+        reasoning_policy=effective_reasoning_policy,
     )
     effective_timeout = adapt_aux_llm_timeout(
         timeout_seconds,
