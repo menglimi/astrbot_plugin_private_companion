@@ -809,7 +809,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
-        from .core_reply_extra_slimmer import window_role_state_schedule
+        from .core_reply_extra_slimmer import slim_private_role_state, window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -838,11 +838,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             else ConversationStateContext.base_instruction(materials)
         )
         guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
+        projection = (slim_private_role_state if context.scope.kind is ScopeKind.PRIVATE
+                      else window_role_state_schedule)
         return _material_section(
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
             materials,
-            transform=lambda p: window_role_state_schedule(p, now=at),
+            transform=lambda p: projection(p, now=at),
         )
 
     def expression_preferences():
