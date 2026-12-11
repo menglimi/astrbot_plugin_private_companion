@@ -323,6 +323,8 @@ class LocalModelGateway:
         # open_session may replace the captured persona with the task role
         # reference. Continue with the exact request frozen into the plan so
         # ModelSession's first-round context check compares like with like.
+        if allow_ceiling_retry is None:
+            return await session.generate(session.plan.envelope.original)
         return await session.generate(session.plan.envelope.original,
                                       allow_ceiling_retry=allow_ceiling_retry)
 
@@ -502,14 +504,15 @@ class LocalModelGateway:
             raise
 
     def _task_role_request(self, run: TaskRun, request: PromptRequest) -> PromptRequest:
-        """Use the self page as the task role, with the captured persona as fallback."""
+        """Apply the self page to the task role while preserving the host persona guard."""
         if run.task.spec.kind not in TASK_ROLE_REFERENCE_KINDS:
             return request
-        reference = self.role_reference.instruction(run.task.spec.context, self.tasks.now())
-        if not reference:
+        reference = self.role_reference.instruction(
+            run.task.spec.context, self.tasks.now(), captured_persona=request.role_instruction,
+        )
+        if not reference or reference == request.role_instruction:
             return request
-        # The model role layer becomes the self page, but the native role guard
-        # must keep checking the captured AstrBot persona behind the window.
+        # Check the captured AstrBot persona even when the model sees the self page.
         guard = request.role_guard_instruction if request.role_guard_instruction is not None else request.role_instruction
         return replace(request, role_instruction=reference, role_guard_instruction=guard)
 

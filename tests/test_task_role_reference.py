@@ -7,6 +7,7 @@ import unittest
 
 from companion_v2.conversation.foreground import PromptRequest
 from companion_v2.model_gateway.service import LocalModelGateway, TASK_ROLE_REFERENCE_KINDS
+from companion_v2.role_profile.task_reference import TaskRoleReference
 
 
 class TaskRoleReferenceTests(unittest.TestCase):
@@ -25,7 +26,7 @@ class TaskRoleReferenceTests(unittest.TestCase):
 
     def gateway(self, reference):
         gateway = object.__new__(LocalModelGateway)
-        gateway.role_reference = SimpleNamespace(instruction=lambda context, at: reference)
+        gateway.role_reference = SimpleNamespace(instruction=lambda context, at, **options: reference)
         gateway.tasks = SimpleNamespace(now=lambda: 0)
         return gateway
 
@@ -39,6 +40,26 @@ class TaskRoleReferenceTests(unittest.TestCase):
         self.assertNotIn("AstrBot 人格原文", request.role_instruction)
         self.assertEqual(request.role_guard_instruction, "AstrBot 人格原文")
         self.assertEqual(request.host_role_instruction, "AstrBot 人格原文")
+
+    def test_sparse_self_page_supplements_captured_persona_and_preserves_guard(self):
+        gateway = self.gateway("")
+        page = object.__new__(TaskRoleReference)
+        fields = {"name": "沈知夏"}
+        page._context = SimpleNamespace(
+            capture=lambda context, at: {"fields": fields},
+            instruction=lambda snapshot, context: "\n\n【角色稳定档案】\n- 姓名：沈知夏",
+        )
+        gateway.role_reference = page
+        run = self.make_run("role.journal.diary")
+        request = gateway._task_role_request(run, self.request())
+        self.assertEqual(request.role_instruction, "AstrBot 人格原文\n\n【角色稳定档案】\n- 姓名：沈知夏")
+        self.assertEqual(request.host_role_instruction, "AstrBot 人格原文")
+        self.assertEqual(gateway._task_role_request(run, request), request)
+
+        fields["personality"] = "性" * 400
+        complete = gateway._task_role_request(run, self.request())
+        self.assertEqual(complete.role_instruction, "\n\n【角色稳定档案】\n- 姓名：沈知夏")
+        self.assertEqual(complete.host_role_instruction, "AstrBot 人格原文")
 
     def test_empty_self_page_falls_back_to_captured_persona(self):
         gateway = self.gateway("")
