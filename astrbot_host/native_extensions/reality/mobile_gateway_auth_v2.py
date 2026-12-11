@@ -1284,6 +1284,10 @@ class MobileGatewayAuthV2Mixin:
         code = _clean_text(payload.get('code'), 128)
         if not qr_id and not code:
             return self._mobile_json_error_v2('缺少 qr_id 或 code 参数', 400, code='qr_id_required')
+        return ({'ok': True, 'data': self._mobile_qr_status(qr_id=qr_id, code=code)}, 200)
+
+    def _mobile_qr_status(self, *, qr_id: str, code: str = '') -> dict[str, Any]:
+        """Return status for a QR issued by this gateway after caller authorization."""
         now = time.time()
         current_pairing_hash = self._mobile_pairing_scope_hash()
         found: dict[str, Any] | None = None
@@ -1300,7 +1304,7 @@ class MobileGatewayAuthV2Mixin:
                         found = dict(entry)
                         break
         if found is None:
-            return ({'ok': True, 'data': {'state': 'not_found'}}, 200)
+            return {'state': 'not_found'}
         if not self._mobile_session_matches_pairing(found, current_pairing_hash):
             state = 'invalidated'
         elif found.get('used'):
@@ -1309,16 +1313,13 @@ class MobileGatewayAuthV2Mixin:
             state = 'expired'
         else:
             state = 'pending'
-        return ({
-            'ok': True,
-            'data': {
-                'qr_id': _clean_text(found.get('qr_id'), 64),
-                'state': state,
-                'expires_at': _safe_num(found.get('expires_at')),
-                'claimed_at': found.get('used_at'),
-                'device_id': _clean_device_id(found.get('claimed_device_id')),
-            },
-        }, 200)
+        return {
+            'qr_id': _clean_text(found.get('qr_id'), 64),
+            'state': state,
+            'expires_at': _safe_num(found.get('expires_at')),
+            'claimed_at': found.get('used_at'),
+            'device_id': _clean_device_id(found.get('claimed_device_id')),
+        }
 
     async def mobile_auth_qr_redeem(self) -> tuple[dict[str, Any], int]:
         """Single-use atomic QR pairing code redemption (``POST /auth/qr-redeem`` / ``/auth/qr-claim``)."""
