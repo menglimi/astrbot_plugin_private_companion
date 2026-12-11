@@ -734,10 +734,15 @@ class MultiHostSession:
         self.application = self.host.application
         self.application.group_roster = self.group_roster
         self.application.host_context = native_context
-        from .external_memory import background_external_memory_reader
+        from .external_memory import (
+            background_external_memory_reader,
+            resolve_default_persona_id,
+            resolve_linked_memory_scope_for_application,
+        )
         self.application.proactive.attach_external_memory(
             background_external_memory_reader(native_context, self.application)
         )
+        self.application.proactive.attach_application(self.application)
         from .core_reply_perception import eager_append_background_delivery_to_conversation
         self.application.on_background_delivery_confirmed = (
             lambda delivery: eager_append_background_delivery_to_conversation(
@@ -751,10 +756,33 @@ class MultiHostSession:
         self.application.agenda_background.bind_connection_gate(connection_guard.available)
         self.application.outbound.bind_connection_gate(connection_guard.available)
         from companion_v2.relationships.account_link_context import persona_for
-        self.application.private_account_link_persona = lambda member: persona_for(self.settings, member)
+        self._resolve_default_persona = lambda member: resolve_default_persona_id(native_context, member)
+        self.application.private_account_link_persona = lambda member: persona_for(
+            self.settings, member, resolve_default_persona=self._resolve_default_persona,
+        )
         self.application.private_account_link_resolve = self._linked_private_context
         self.application.private_account_link_memory_identity = self._linked_memory_identity
-        self.application.runtime.private_account_link_persona = lambda member: self.application.private_account_link_persona(member)
+        self.application.runtime.private_account_link_persona = (
+            lambda member: self.application.private_account_link_persona(member)
+        )
+        self.application.runtime.private_account_link_resolve = self._linked_private_context
+        from companion_v2.proactive.linked_group import LinkedProactiveCoordinator
+        linked_coordinator = LinkedProactiveCoordinator(
+            self.runtime,
+            resolve_context=self._linked_private_context,
+            check_persona=self.application.private_account_link_persona,
+            account_available=connection_guard.available,
+        )
+        self.application.contact_schedule.bind_linked_coordinator(linked_coordinator)
+        self.application.proactive.bind_linked_coordinator(linked_coordinator)
+        from companion_v2.adapters.astrbot.memory_providers import memory_provider_registry
+        registry = memory_provider_registry(native_context)
+        if registry is not None and callable(getattr(registry, "bind_linked_scope_resolver", None)):
+            registry.bind_linked_scope_resolver(
+                lambda session_id, *, purpose="recall": resolve_linked_memory_scope_for_application(
+                    self.application, session_id, purpose=purpose,
+                )
+            )
         from companion_v2.relationships.account_link_delivery import PrivateAccountDelivery
         self.application.outbound.private_account_router = PrivateAccountDelivery(
             self.application, self._linked_private_context, available=self._linked_private_available)

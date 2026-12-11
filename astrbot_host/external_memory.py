@@ -359,3 +359,146 @@ async def push_qzone_life_post_memory(
     if record is None:
         return None
     return await push_memory(port, record)
+
+
+# --- Linked-account default-persona & pull-based memory scope helpers -------
+
+def resolve_default_persona_id(native_context, member) -> str | None:
+    """Resolve AstrBot's explicitly configured default persona ID for a ``[%None]`` binding.
+
+    Returns ``None`` when no explicit default persona is configured so unconfigured
+    or ambiguous hosts never fabricate a synthetic persona consent.
+    """
+    if native_context is None or not isinstance(member, Mapping):
+        return None
+    manager = getattr(native_context, "persona_manager", None)
+    if manager is not None:
+        record = getattr(manager, "selected_default_persona_v3", None)
+        if isinstance(record, Mapping):
+            pid = str(record.get("name") or record.get("persona_id") or "").strip()
+            if pid and pid != "[%None]":
+                return pid
+        elif record is not None:
+            pid = str(getattr(record, "name", "") or getattr(record, "persona_id", "") or "").strip()
+            if pid and pid != "[%None]":
+                return pid
+        default_name = getattr(manager, "default_persona", None)
+        if isinstance(default_name, str):
+            default_name = default_name.strip()
+            if default_name and default_name != "[%None]":
+                return default_name
+    getter = getattr(native_context, "get_config", None)
+    if callable(getter):
+        platform = str(member.get("platform") or "").strip()
+        native_account = str(member.get("native_account_id") or "").strip()
+        umo = f"{platform}:FriendMessage:{native_account}" if platform and native_account else None
+        try:
+            cfg = getter(umo=umo)
+        except Exception:
+            cfg = None
+        if isinstance(cfg, Mapping):
+            agent = cfg.get("agent")
+            if isinstance(agent, Mapping) and agent:
+                agent_cfg = agent.get("config")
+                if isinstance(agent_cfg, Mapping):
+                    if agent.get("runtime") == "astrbot":
+                        persona = agent_cfg.get("persona")
+                        selected = persona.get("persona_id") if isinstance(persona, Mapping) else None
+                    else:
+                        selected = agent_cfg.get("persona_id")
+                    if isinstance(selected, str) and selected.strip() and selected.strip() != "[%None]":
+                        return selected.strip()
+            runner = cfg.get("agent_runner")
+            if isinstance(runner, Mapping) and runner:
+                runner_cfg = runner.get("config")
+                if isinstance(runner_cfg, Mapping):
+                    if runner.get("runner_type") == "local":
+                        persona = runner_cfg.get("persona")
+                        selected = persona.get("persona_id") if isinstance(persona, Mapping) else None
+                    else:
+                        selected = runner_cfg.get("persona_id")
+                    if isinstance(selected, str) and selected.strip() and selected.strip() != "[%None]":
+                        return selected.strip()
+            provider_settings = cfg.get("provider_settings")
+            if isinstance(provider_settings, Mapping):
+                selected = provider_settings.get("default_personality")
+                if isinstance(selected, str) and selected.strip() and selected.strip() != "[%None]":
+                    return selected.strip()
+    return None
+
+
+def resolve_linked_memory_scope_for_application(application, session_id: str, *, purpose: str = "recall"):
+    """Resolve the live revocable linked memory scope for one private AstrBot UMO.
+
+    Returns a pure JSON-serializable dict ONLY when ``session_id`` maps to an
+    authenticated private route inside a linked group with ``memory.enabled == True``.
+    Otherwise returns ``None`` (unlinked, group chat, disabled, revoked, or unavailable).
+    """
+    if application is None or not isinstance(session_id, str):
+        return None
+    if purpose not in ("recall", "summary"):
+        return None
+    sid = session_id.strip()
+    if ":FriendMessage:" not in sid:
+        return None
+    platform, native_scope_id = sid.split(":FriendMessage:", 1)
+    platform = platform.strip()
+    native_scope_id = native_scope_id.strip()
+    if not platform or not native_scope_id:
+        return None
+    runtime = getattr(application, "runtime", None)
+    resolve = getattr(application, "private_account_link_resolve", None)
+    if runtime is None or not callable(resolve):
+        return None
+    try:
+        from companion_v2.relationships.account_links import PrivateAccountLinks
+        from companion_v2.relationships.account_link_memory import read_scope
+
+        state = PrivateAccountLinks(runtime).read()
+    except Exception:
+        return None
+    groups = state.get("groups") if isinstance(state, Mapping) else None
+    if not isinstance(groups, list) or not groups:
+        return None
+    matched_member = None
+    for group in groups:
+        if not isinstance(group, Mapping):
+            continue
+        memory_cfg = group.get("memory")
+        if not isinstance(memory_cfg, Mapping) or memory_cfg.get("enabled") is not True:
+            continue
+        for member in group.get("members") or ():
+            if (
+                isinstance(member, Mapping)
+                and member.get("platform") == platform
+                and member.get("native_account_id") == native_scope_id
+            ):
+                matched_member = dict(member)
+                break
+        if matched_member is not None:
+            break
+    if matched_member is None:
+        return None
+    try:
+        context = resolve(matched_member)
+        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+            return None
+        scope = read_scope(application, context, purpose)
+    except Exception:
+        return None
+    if not isinstance(scope, dict) or not scope.get("group_id"):
+        return None
+    result = dict(scope)
+    result.setdefault("acl_revision", result.get("revision", 0))
+    return result
+
+
+def resolve_linked_memory_scope_for_session(controller, session_id: str, *, purpose: str = "recall"):
+    """Resolve a live revocable linked memory scope from an active host controller."""
+    if controller is None or getattr(controller, "_terminated", False):
+        return None
+    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    application = getattr(session, "application", None) if session is not None else None
+    if application is None:
+        return None
+    return resolve_linked_memory_scope_for_application(application, session_id, purpose=purpose)

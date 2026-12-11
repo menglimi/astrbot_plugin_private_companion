@@ -559,6 +559,12 @@ class AstrBotStagingController:
         self.session = loaded.unwrap()
         self.session.application.group_roster = self._group_roster
         self.session.application.host_context = self.context
+        from .core_reply_perception import eager_append_background_delivery_to_conversation
+        self.session.application.on_background_delivery_confirmed = (
+            lambda delivery: eager_append_background_delivery_to_conversation(
+                self.context, delivery, runtime=self.runtime,
+            )
+        )
         # 关键词材料：服务余额、当前模型与链接正文；读不到时各自判定不可用，登记本身不拦启动。
         try:
             from .service_balance import balance_keyword_material

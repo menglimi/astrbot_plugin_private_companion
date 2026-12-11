@@ -1216,6 +1216,80 @@ def _canonical_umo_and_cid(context):
 
 _EAGER_APPEND_MAX_AGE = timedelta(hours=2)
 _EAGER_APPEND_TIMEOUT_SECONDS = 5.0
+_SYNC_WATERMARK_PREFIX = "native_proactive_sync_watermark:"
+_SYNC_WATERMARK_MAX_KEYS = 128
+_PROACTIVE_CONTINUITY_HINT = (
+    "上一条消息是你此前主动发出的开场，期间没有其他插话；"
+    "对方现在才看到并回复你，即使间隔较久或已跨天，也请自然接回那条主动消息的话头，不要把未回复的等待当成话题已过期。"
+)
+
+
+def _delivery_sync_key(delivered_at, sequence, formatted_body: str) -> str:
+    """Stable idempotency key shared by eager-append and fallback history sync."""
+    from companion_v2.execution.models import digest
+
+    moment = _parse_iso_moment(delivered_at)
+    iso = moment.astimezone(timezone.utc).isoformat() if moment is not None else str(delivered_at or "")
+    seq = int(sequence) if isinstance(sequence, int) else 0
+    return digest(["native-proactive-sync", iso, seq, _normalize_sync_text(formatted_body)])
+
+
+def _watermark_metadata_key(umo: str, cid: str) -> str:
+    from companion_v2.execution.models import digest
+
+    return _SYNC_WATERMARK_PREFIX + digest([str(umo or ""), str(cid or "")])
+
+
+def _read_native_sync_watermark(runtime, umo: str, cid: str) -> dict[str, Any]:
+    if runtime is None or not umo or not cid:
+        return {"synced_keys": [], "last_synced_at": None}
+    try:
+        row = runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (_watermark_metadata_key(umo, cid),),
+        )
+        if row is None:
+            return {"synced_keys": [], "last_synced_at": None}
+        raw = row["value"] if isinstance(row, Mapping) or hasattr(row, "__getitem__") else None
+        data = json.loads(raw) if isinstance(raw, str) and raw.strip() else {}
+        if not isinstance(data, dict):
+            return {"synced_keys": [], "last_synced_at": None}
+        keys = [str(k) for k in (data.get("synced_keys") or ()) if isinstance(k, str) and k]
+        last_at = data.get("last_synced_at") if isinstance(data.get("last_synced_at"), str) else None
+        return {"synced_keys": keys[-_SYNC_WATERMARK_MAX_KEYS:], "last_synced_at": last_at}
+    except Exception:
+        return {"synced_keys": [], "last_synced_at": None}
+
+
+def _record_native_sync_watermark(runtime, umo: str, cid: str, sync_keys: list[str], synced_at: str | None = None) -> None:
+    if runtime is None or not umo or not cid or not sync_keys:
+        return
+    try:
+        meta_key = _watermark_metadata_key(umo, cid)
+        with runtime.transaction() as connection:
+            current = _read_native_sync_watermark(runtime, umo, cid)
+            merged = list(current["synced_keys"])
+            seen = set(merged)
+            for key in sync_keys:
+                if key and key not in seen:
+                    merged.append(key)
+                    seen.add(key)
+            merged = merged[-_SYNC_WATERMARK_MAX_KEYS:]
+            last_at = current["last_synced_at"]
+            if isinstance(synced_at, str) and synced_at and (last_at is None or synced_at > last_at):
+                last_at = synced_at
+            payload = json.dumps(
+                {"synced_keys": merged, "last_synced_at": last_at},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            connection.execute(
+                """INSERT INTO runtime_metadata (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (meta_key, payload),
+            )
+    except Exception:
+        pass
 
 
 def _read_scope_reset_at_sync(runtime, scope):
@@ -1237,15 +1311,15 @@ async def eager_append_background_delivery_to_conversation(
     *,
     runtime=None,
     now=None,
+    allow_stale: bool = False,
 ) -> bool:
     """Strictly tail-append one confirmed background delivery into AstrBot's conversation_manager.
 
     Compatible with stock unpatched AstrBot ``<= v4.29.4`` and ``v4.30+``:
     acquires ``session_lock_manager.acquire_lock(umo)``, validates ``conv.user_id == umo``,
-    enforces ``/reset`` (``reset_at``) and staleness (``<= 2h``) guardrails, deduplicates
-    idempotently, anchors empty conversations with one leading user boundary turn for
-    Gemini/Anthropic/OpenAI, and tail-appends without mutating any earlier message
-    (0% KV-cache invalidation).
+    enforces ``/reset`` (``reset_at``) and durable watermark idempotency, anchors empty
+    conversations with one leading user boundary turn for Gemini/Anthropic/OpenAI, and
+    tail-appends without mutating any earlier message (0% KV-cache invalidation).
     The native lock and write share a bounded time budget.
     """
     if native_context is None or not isinstance(delivery, Mapping):
@@ -1262,7 +1336,15 @@ async def eager_append_background_delivery_to_conversation(
         return False
     delivered_at = _parse_iso_moment(delivery.get("delivered_at"))
     reference_now = _parse_iso_moment(delivery.get("observed_at")) or _parse_iso_moment(now)
-    if delivered_at is not None and reference_now is not None and (reference_now - delivered_at) > _EAGER_APPEND_MAX_AGE:
+    # Without a durable runtime watermark, retain the 2-hour safety window to avoid
+    # resurrecting very old synthetic deliveries in stateless unit invocations.
+    if (
+        runtime is None
+        and not allow_stale
+        and delivered_at is not None
+        and reference_now is not None
+        and (reference_now - delivered_at) > _EAGER_APPEND_MAX_AGE
+    ):
         return False
     reset_at_raw = delivery.get("reset_at")
     if not reset_at_raw and runtime is not None:
@@ -1277,6 +1359,8 @@ async def eager_append_background_delivery_to_conversation(
     _, formatted = _host_contact_entry(delivery)
     norm_formatted = _normalize_sync_text(formatted)
     norm_body = _normalize_sync_text(body)
+    part = delivery.get("part") if isinstance(delivery.get("part"), Mapping) else {}
+    sync_key = _delivery_sync_key(delivery.get("delivered_at"), part.get("sequence", 0), formatted)
 
     async def append_with_session_lock() -> bool:
         async with _acquire_session_lock(umo):
@@ -1288,6 +1372,10 @@ async def eager_append_background_delivery_to_conversation(
                 effective_cid = await getter(umo)
             if not effective_cid:
                 return False
+            if runtime is not None:
+                wm = await asyncio.to_thread(_read_native_sync_watermark, runtime, umo, effective_cid)
+                if sync_key in wm["synced_keys"]:
+                    return False
             get_conv = getattr(conv_manager, "get_conversation", None)
             update_conv = getattr(conv_manager, "update_conversation", None)
             if not callable(get_conv) or not callable(update_conv):
@@ -1324,11 +1412,23 @@ async def eager_append_background_delivery_to_conversation(
             existing_keys = _extract_history_keys(history)
             existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
             if ("assistant", formatted) in existing_keys or ("assistant", norm_formatted) in existing_norm:
+                if runtime is not None:
+                    await asyncio.to_thread(
+                        _record_native_sync_watermark,
+                        runtime, umo, effective_cid, [sync_key],
+                        delivered_at.astimezone(timezone.utc).isoformat() if delivered_at else None,
+                    )
                 return False
             if existing_keys and existing_keys[-1][0] == "assistant":
                 tail_text = existing_keys[-1][1]
                 tail_stripped = _PROACTIVE_MARKER_RE.sub("", tail_text, count=1)
                 if norm_body and _normalize_sync_text(tail_stripped) == norm_body:
+                    if runtime is not None:
+                        await asyncio.to_thread(
+                            _record_native_sync_watermark,
+                            runtime, umo, effective_cid, [sync_key],
+                            delivered_at.astimezone(timezone.utc).isoformat() if delivered_at else None,
+                        )
                     return False
             has_dialogue = any(
                 (msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)) in ("user", "assistant")
@@ -1338,6 +1438,12 @@ async def eager_append_background_delivery_to_conversation(
                 history.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
             history.append({"role": "assistant", "content": formatted})
             await update_conv(umo, effective_cid, history=history)
+            if runtime is not None:
+                await asyncio.to_thread(
+                    _record_native_sync_watermark,
+                    runtime, umo, effective_cid, [sync_key],
+                    delivered_at.astimezone(timezone.utc).isoformat() if delivered_at else None,
+                )
             return True
 
     try:
@@ -1347,6 +1453,85 @@ async def eager_append_background_delivery_to_conversation(
             "[CompanionV2] 主动消息实时写入原生会话历史降级 owner=%s error_type=%s",
             owner, type(exc).__name__,
         )
+        return False
+
+
+async def _persist_synced_proactive_entries(
+    native_context,
+    umo: str,
+    cid: str,
+    entries: list[tuple[str, str, str, str]],
+    *,
+    runtime=None,
+) -> bool:
+    """Persist fallback-synced proactive entries to AstrBot's conversation_manager so Turn 2+ sees them."""
+    if not entries or native_context is None or not umo or not cid:
+        return False
+    conv_manager = getattr(native_context, "conversation_manager", None)
+    if conv_manager is None:
+        return False
+    get_conv = getattr(conv_manager, "get_conversation", None)
+    update_conv = getattr(conv_manager, "update_conversation", None)
+    if not callable(get_conv) or not callable(update_conv):
+        return False
+    try:
+        async with _acquire_session_lock(umo):
+            try:
+                conv = await get_conv(umo, cid, create_if_not_exists=False)
+            except TypeError:
+                conv = await get_conv(umo, cid)
+            if conv is None:
+                return False
+            conv_user_id = getattr(conv, "user_id", None)
+            if conv_user_id is not None and str(conv_user_id).strip() and str(conv_user_id).strip() != umo:
+                return False
+            if hasattr(conv, "history"):
+                raw_history = getattr(conv, "history")
+            elif hasattr(conv, "content"):
+                raw_history = getattr(conv, "content")
+            else:
+                return False
+            if isinstance(raw_history, list):
+                history = list(raw_history)
+            elif isinstance(raw_history, str):
+                history = json.loads(raw_history or "[]")
+            elif raw_history is None:
+                history = []
+            else:
+                return False
+            if not isinstance(history, list):
+                return False
+            existing_keys = _extract_history_keys(history)
+            existing_norm = {(role, _normalize_sync_text(text)) for role, text in existing_keys}
+            appended = False
+            recorded_keys: list[str] = []
+            latest_iso: str | None = None
+            has_dialogue = any(
+                (msg.get("role") if isinstance(msg, Mapping) else getattr(msg, "role", None)) in ("user", "assistant")
+                for msg in history
+            )
+            for sync_key, delivered_iso, role, text in entries:
+                recorded_keys.append(sync_key)
+                if delivered_iso and (latest_iso is None or delivered_iso > latest_iso):
+                    latest_iso = delivered_iso
+                norm = (role, _normalize_sync_text(text))
+                if (role, text) in existing_keys or norm in existing_norm:
+                    continue
+                if not has_dialogue:
+                    history.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
+                    has_dialogue = True
+                history.append({"role": role, "content": text})
+                existing_keys.append((role, text))
+                existing_norm.add(norm)
+                appended = True
+            if appended:
+                await update_conv(umo, cid, history=history)
+            if runtime is not None and recorded_keys:
+                await asyncio.to_thread(
+                    _record_native_sync_watermark, runtime, umo, cid, recorded_keys, latest_iso,
+                )
+            return appended
+    except Exception:
         return False
 
 
@@ -1378,17 +1563,31 @@ def _host_entry_matches_timeline_item(host_entry, item) -> bool:
     return False
 
 
-def _sync_native_contact_history(request, prepared, timeline):
-    """Append the verified tail before AstrBot saves its normal reply."""
+def _sync_native_contact_history(request, prepared, timeline, *, runtime=None):
+    """Append the verified tail before AstrBot saves its normal reply.
+
+    Returns a list of newly appended ``(sync_key, delivered_iso, role, text)``
+    records so the caller can also persist them to ``conversation_manager``.
+    """
     eligible = set(prepared.get("native_contact_parts", ()))
     if not eligible:
-        return
+        return []
     context = prepared.get("context")
     conversation = getattr(request, "conversation", None)
     cid = getattr(conversation, "cid", None)
     contexts = getattr(request, "contexts", None)
     if not _scope_matches_native_conversation(context, cid, allow_group=True, allow_unopened=True) or not isinstance(contexts, list):
-        return
+        return []
+
+    umo, canonical_cid = _canonical_umo_and_cid(context)
+    effective_cid = str(cid or canonical_cid or "")
+    reset_at = None
+    watermark_keys: set[str] = set()
+    if runtime is not None:
+        reset_raw = _read_scope_reset_at_sync(runtime, getattr(context, "scope", None))
+        reset_at = _parse_iso_moment(reset_raw)
+        if umo and effective_cid:
+            watermark_keys = set(_read_native_sync_watermark(runtime, umo, effective_cid)["synced_keys"])
 
     before = list(timeline.get("before_input", ()))
     after = timeline.get("after_input", ())
@@ -1429,8 +1628,9 @@ def _sync_native_contact_history(request, prepared, timeline):
                 break
 
     # A truncated history may have no common text with the native timeline.
-    # Use the latest trusted boundary (updated_at / synced proactive marker /
-    # last non-proactive turn) so only definitely newer receipts are appended.
+    # When a durable runtime watermark is available, rely on synced_keys + reset_at
+    # + actual timeline/synced timestamps instead of letting a metadata-bumped
+    # conversation.updated_at discard unsynced proactive messages.
     cutoff = None
     if last is not None and latest < 0:
         updated_at = getattr(conversation, "updated_at", 0)
@@ -1445,14 +1645,14 @@ def _sync_native_contact_history(request, prepared, timeline):
             and (ts := _parse_iso_moment(item.get("at"))) is not None
         ]
         last_native_at = max(native_moments) if native_moments else None
-        if type(updated_at) in (float, int) and updated_at > 0:
+        if runtime is None and type(updated_at) in (float, int) and updated_at > 0:
             cutoff = datetime.fromtimestamp(updated_at, timezone.utc)
             if last_synced_at is not None:
                 cutoff = max(cutoff, last_synced_at)
         elif last_native_at is not None or last_synced_at is not None:
             cutoff = max(t for t in (last_native_at, last_synced_at) if t is not None)
-        else:
-            return
+        elif runtime is None:
+            return []
 
     seen = set(host)
     seen_norm = {
@@ -1460,6 +1660,7 @@ def _sync_native_contact_history(request, prepared, timeline):
         for role, text in host
     }
     to_append = []
+    appended_records: list[tuple[str, str, str, str]] = []
     for item in before[latest + 1:]:
         if not isinstance(item, Mapping) or "sent_ref" not in item:
             continue
@@ -1469,19 +1670,25 @@ def _sync_native_contact_history(request, prepared, timeline):
         item_at = _parse_iso_moment(item.get("at"))
         if item_at is None:
             continue
+        if reset_at is not None and item_at <= reset_at:
+            continue
         if cutoff is not None and item_at <= cutoff:
             continue
         if not _format_contact_body(item):
             continue
         entry = _host_contact_entry(item)
+        sync_key = _delivery_sync_key(item.get("at"), part.get("sequence", 0), entry[1])
+        if sync_key in watermark_keys:
+            continue
         norm_entry = (entry[0], _normalize_sync_text(entry[1]))
         if entry not in seen and norm_entry not in seen_norm:
             to_append.append(entry)
+            appended_records.append((sync_key, item_at.astimezone(timezone.utc).isoformat(), entry[0], entry[1]))
             seen.add(entry)
             seen_norm.add(norm_entry)
 
     if not to_append:
-        return
+        return []
     # Gemini drops leading ModelContent (gemini_source.py:pop(0)), Anthropic
     # rejects leading assistant turns, and AstrBot ContextTruncator drops
     # pre-user fragments. Anchor brand-new empty conversations with one user
@@ -1494,6 +1701,70 @@ def _sync_native_contact_history(request, prepared, timeline):
         contexts.append({"role": "user", "content": _PROACTIVE_SESSION_START_ANCHOR})
     for entry in to_append:
         contexts.append({"role": entry[0], "content": entry[1]})
+    return appended_records
+
+
+def _extract_recent_proactive_slot(
+    raw_timeline: Mapping[str, Any] | None,
+    compacted_timeline: Mapping[str, Any] | None,
+    *,
+    timezone_name: str = "Asia/Shanghai",
+    max_items: int = 2,
+    max_chars: int = 160,
+) -> list[dict[str, Any]]:
+    """Build the dedicated bounded ``recent_proactive_messages`` Zone C slot."""
+    if not isinstance(raw_timeline, Mapping):
+        return []
+    raw_before = raw_timeline.get("before_input")
+    if not isinstance(raw_before, list) or not raw_before:
+        return []
+    compact_before = (
+        compacted_timeline.get("before_input")
+        if isinstance(compacted_timeline, Mapping) and isinstance(compacted_timeline.get("before_input"), list)
+        else ()
+    )
+    # Collect the trailing proactive opener(s) sent after the last user turn.
+    trailing: list[tuple[int, Mapping[str, Any]]] = []
+    for idx in range(len(raw_before) - 1, -1, -1):
+        entry = raw_before[idx]
+        if not isinstance(entry, Mapping):
+            continue
+        if "sent_ref" in entry:
+            trailing.append((idx, entry))
+            continue
+        if entry.get("speaker") == "user":
+            break
+    if not trailing:
+        return []
+    trailing.reverse()
+    selected = trailing[-max(1, int(max_items)):]
+    try:
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo((timezone_name or "Asia/Shanghai").strip())
+    except Exception:
+        zone = timezone.utc
+    items: list[dict[str, Any]] = []
+    for idx, entry in selected:
+        body = _format_contact_body(entry)
+        if not body:
+            continue
+        if len(body) > max_chars:
+            body = body[: max(1, max_chars - 1)].rstrip() + "…"
+        sent_at_raw = str(entry.get("at") or "")
+        sent_dt = _parse_iso_moment(sent_at_raw)
+        sent_local = sent_dt.astimezone(zone).strftime("%Y-%m-%d %H:%M") if sent_dt is not None else sent_at_raw[:16]
+        in_host = bool(
+            idx < len(compact_before)
+            and isinstance(compact_before[idx], Mapping)
+            and compact_before[idx].get("text_in_host_history")
+        )
+        items.append({
+            "sent_at": sent_at_raw,
+            "sent_local": sent_local,
+            "text": body,
+            "in_host_history": in_host,
+        })
+    return items
 
 
 def _timeline_keys_match(native_key, host_key) -> bool:
@@ -2198,12 +2469,15 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     original = prepared.get("native_input")
     now = None
     private_context = None
+    raw_private_context = None
     if application is not None:
         eligible_parts = set(prepared.get("native_contact_parts", ()))
         contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
                          for material in block.get("materials", ())
                          if (contact := _confirmed_contact(material, eligible_parts=eligible_parts)) is not None)
         synced = False
+        appended_entries: list[tuple[str, str, str, str]] = []
+        app_runtime = getattr(application, "runtime", None)
         try:
             bundle = prefetched.get("private_bundle")
             if isinstance(bundle, BaseException):
@@ -2250,10 +2524,13 @@ async def inject_core_reply_perception_context(event, request, *, native_context
                     at=now, merged_inputs=prepared.get("debounced_inputs", ()),
                     confirmed_contacts=contacts, **reply_budget)
             if private_context is not None:
+                raw_private_context = private_context
                 # The prompt timeline can disable only its before-input half.
                 # Keep native history driven by the separate sent-history budget.
                 if reply_budget.get("before_turns") != 0 and reply_budget.get("before_chars") != 0:
-                    _sync_native_contact_history(request, prepared, private_context)
+                    appended_entries = _sync_native_contact_history(
+                        request, prepared, private_context, runtime=app_runtime,
+                    )
                     synced = True
                 details["private_reply_context"] = _compact_private_reply_context(private_context, request)
         except Exception as error:
@@ -2264,13 +2541,24 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             )
         if not synced and contacts and eligible_parts:
             try:
-                _sync_native_contact_history(
-                    request, prepared, _fallback_timeline_from_contacts(contacts, now),
+                fallback_timeline = _fallback_timeline_from_contacts(contacts, now)
+                if raw_private_context is None:
+                    raw_private_context = fallback_timeline
+                appended_entries = _sync_native_contact_history(
+                    request, prepared, fallback_timeline, runtime=app_runtime,
                 )
             except Exception as sync_error:
                 logger.warning(
                     "[CompanionV2] 主动消息历史补齐降级 error_type=%s",
                     type(sync_error).__name__,
+                )
+        if appended_entries and native_context is not None:
+            turn_ctx = prepared.get("context")
+            umo, canonical_cid = _canonical_umo_and_cid(turn_ctx)
+            req_cid = str(getattr(getattr(request, "conversation", None), "cid", "") or canonical_cid or "")
+            if umo and req_cid:
+                await _persist_synced_proactive_entries(
+                    native_context, umo, req_cid, appended_entries, runtime=app_runtime,
                 )
     from .core_reply_mentions import restore_bare_mention_prompt, restore_group_mentions
     restore_group_mentions(event, request, original, native_context)
@@ -2386,6 +2674,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             details["reply_format_guidance"] = segmentation
 
     context = prepared.get("perception_context")
+    tz_for_slot = "Asia/Shanghai"
     if isinstance(context, str) and context.strip():
         try:
             decoded = json.loads(context)
@@ -2395,15 +2684,42 @@ async def inject_core_reply_perception_context(event, request, *, native_context
             details["conversation"] = decoded
             timeline = details.get("private_reply_context")
             clock = decoded.get("current_local_time") or decoded.get("local_calendar_context")
+            if isinstance(clock, Mapping) and clock.get("timezone"):
+                tz_for_slot = str(clock["timezone"])
             if timeline and timeline["before_input"] and isinstance(clock, Mapping) and clock.get("timezone"):
+                last_entry = timeline["before_input"][-1]
                 # Preserve the gap at message arrival for queued replies.
                 gap = project_interaction_gap(
                     datetime.fromisoformat(timeline["input_received_at"]),
-                    timeline["before_input"][-1]["at"],
+                    last_entry["at"],
                     clock["timezone"],
                 )
                 if gap is not None:
-                    decoded["interaction_gap"] = gap
+                    if (
+                        isinstance(last_entry, Mapping)
+                        and "sent_ref" in last_entry
+                        and (gap["band"] != "in_flow" or int(gap.get("elapsed_minutes", 0) or 0) >= 5)
+                    ):
+                        gap = project_interaction_gap(
+                            datetime.fromisoformat(timeline["input_received_at"]),
+                            last_entry["at"],
+                            clock["timezone"],
+                            awaiting_proactive_reply=True,
+                            intervening_messages=0,
+                            thread_state="awaiting_reply_to_proactive",
+                        )
+                        if gap is not None:
+                            gap["continuity_hint"] = _PROACTIVE_CONTINUITY_HINT
+                    if gap is not None:
+                        decoded["interaction_gap"] = gap
+
+    proactive_slot = _extract_recent_proactive_slot(
+        raw_private_context,
+        details.get("private_reply_context"),
+        timezone_name=tz_for_slot,
+    )
+    if proactive_slot:
+        details["recent_proactive_messages"] = proactive_slot
 
     world_loc = prefetched.get("world_location")
     if isinstance(world_loc, Mapping) and world_loc:

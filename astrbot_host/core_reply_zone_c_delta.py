@@ -1094,3 +1094,90 @@ def apply_zone_c_state_delta(
         persisted_in_history=effective_persisted,
         pinned_zone_b_titles=pinned_zone_b_titles,
     )
+
+
+def format_proactive_scene_slot(
+    details: Mapping[str, Any] | None,
+    *,
+    max_items: int = 2,
+    max_chars: int = 160,
+) -> str:
+    """Format the dedicated ``[刚发的主动消息]`` slot for ``<companion_scene>``."""
+    if not isinstance(details, Mapping):
+        return ""
+    raw_items = details.get("recent_proactive_messages")
+    entries: list[tuple[str, str]] = []
+    if isinstance(raw_items, list):
+        for item in raw_items[-max(1, int(max_items)):]:
+            if not isinstance(item, Mapping):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            if len(text) > max_chars:
+                text = text[: max(1, max_chars - 1)].rstrip() + "…"
+            sent_local = str(item.get("sent_local") or item.get("sent_at") or "").strip()
+            hhmm = sent_local[-5:] if len(sent_local) >= 5 else sent_local
+            entries.append((hhmm, text))
+    if not entries:
+        timeline = details.get("private_reply_context")
+        before = timeline.get("before_input") if isinstance(timeline, Mapping) else None
+        if isinstance(before, list):
+            for item in reversed(before):
+                if not isinstance(item, Mapping):
+                    continue
+                if "sent_ref" in item:
+                    text = str(item.get("text") or "").strip()
+                    if text:
+                        if len(text) > max_chars:
+                            text = text[: max(1, max_chars - 1)].rstrip() + "…"
+                        stamp_raw = str(item.get("at") or "")
+                        hhmm = stamp_raw[11:16] if len(stamp_raw) >= 16 and "T" in stamp_raw else stamp_raw[:16]
+                        entries.append((hhmm, text))
+                    continue
+                if item.get("speaker") == "user":
+                    break
+            entries.reverse()
+            entries = entries[-max(1, int(max_items)):]
+    if not entries:
+        return ""
+    lines = ["[刚发的主动消息]"]
+    for hhmm, text in entries:
+        lines.append(f"- ({hhmm}) {text}" if hhmm else f"- {text}")
+    return "\n".join(lines)
+
+
+def format_interaction_gap_phrase(
+    gap: Mapping[str, Any] | None,
+    *,
+    current_period: str = "",
+) -> str:
+    """Format ``interaction_gap`` for ``[此刻时空]`` without conflating proactive wait with expiry."""
+    if not isinstance(gap, Mapping):
+        return ""
+    elapsed_minutes = gap.get("elapsed_minutes")
+    if not isinstance(elapsed_minutes, int) or elapsed_minutes < 0:
+        return ""
+    days_apart = int(gap.get("days_apart") or 0)
+    thread_state = str(gap.get("thread_state") or "").strip()
+    if elapsed_minutes < 60:
+        dur = f"{elapsed_minutes}分钟"
+    elif elapsed_minutes < 24 * 60:
+        hours, rem = divmod(elapsed_minutes, 60)
+        dur = f"{hours}小时" if rem == 0 else f"{hours}小时{rem}分钟"
+    else:
+        days = max(1, days_apart or (elapsed_minutes // (24 * 60)))
+        dur = f"{days}天"
+    period_prefix = f"{current_period}，" if isinstance(current_period, str) and current_period.strip() else ""
+    if thread_state == "awaiting_reply_to_proactive":
+        sent_local = str(gap.get("last_proactive_sent_local") or "").strip()
+        sent_part = f"（发于 {sent_local}）" if sent_local else ""
+        return f"{period_prefix}距你上次主动发消息{sent_part}已过{dur}，期间没有其他插话，对方正回复你这条主动开场。"
+    band = str(gap.get("band") or "in_flow")
+    if band == "in_flow":
+        return f"{period_prefix}距上一句对话约{dur}，处于连贯交流中。"
+    if band == "same_day_pause":
+        return f"{period_prefix}距上次对话已隔{dur}。"
+    if band == "overnight":
+        return f"{period_prefix}距上次对话已隔夜（约{dur}）。"
+    return f"{period_prefix}距上次对话已隔{dur}。"

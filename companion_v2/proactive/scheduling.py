@@ -158,6 +158,7 @@ class ContactSchedule:
         self._diagnostics_cleaned_at = None
         self._connection_available = None
         self._linked_planning_peers = None
+        self._linked_coordinator = None
         self._extension_proactive_poller = None
         self._extension_proactive_has_providers = None
         self._extension_proactive_signals = []
@@ -168,6 +169,31 @@ class ContactSchedule:
 
     def bind_linked_planning_peers(self, resolve):
         self._linked_planning_peers = resolve
+
+    def bind_linked_coordinator(self, coordinator):
+        """Bind a LinkedProactiveCoordinator for explicitly linked private account groups."""
+        self._linked_coordinator = coordinator
+
+    def _linked_coordinator_instance(self):
+        coordinator = getattr(self, "_linked_coordinator", None)
+        if coordinator is not None:
+            return coordinator
+        from .linked_group import LinkedProactiveCoordinator
+        return LinkedProactiveCoordinator(self.runtime, account_available=self._account_available)
+
+    def _known_linked_contexts(self):
+        seen = {}
+        try:
+            bindings = self.role_bindings().copy().values()
+        except Exception:
+            bindings = ()
+        for binding in bindings:
+            if binding and binding[0] is not None:
+                seen.setdefault(binding[0].key, binding[0])
+        for ctx in self._maintenance_contexts.values():
+            if ctx is not None:
+                seen.setdefault(ctx.key, ctx)
+        return tuple(seen.values())
 
     def bind_extension_proactive_poller(self, poller, *, has_providers=None):
         """Attach an optional zero-overhead proactive signal poller for external extensions."""
@@ -665,9 +691,21 @@ class ContactSchedule:
                 or "morning_event" in origin or not rhythm_event_markers.intersection(origin)):
             if self.contacts.history is None:
                 raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
-            interaction = self.contacts.history.interaction(
-                context, at, action=GROUP, exclude_contact_id=exclude_contact_id,
-            )
+            coordinator = self._linked_coordinator_instance()
+            linked_group = coordinator.active_group(context)
+            if linked_group is not None:
+                resolved = coordinator.resolve_member_contexts(
+                    context, linked_group, known_contexts=self._known_linked_contexts(),
+                )
+                group_contexts = tuple(ctx for _, ctx in resolved) or (context,)
+                interaction = coordinator.group_interaction(
+                    context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
+                    exclude_contact_id=exclude_contact_id,
+                )
+            else:
+                interaction = self.contacts.history.interaction(
+                    context, at, action=GROUP, exclude_contact_id=exclude_contact_id,
+                )
         if "greeting_event" in origin:
             self.greeting_events.validate(context, origin["greeting_event"], at, interaction=interaction)
         if "burst_event" in origin:
@@ -756,7 +794,23 @@ class ContactSchedule:
         result = self._planning_preferences(context, at, preference_cache)
         if result.failure is not None and result.failure.code in REVOCABLE_ABSENCE_CODES:
             return None
-        if self.contacts.has_inflight_contact(context, at) is not None:
+        coordinator = self._linked_coordinator_instance()
+        linked_group = coordinator.active_group(context)
+        group_contexts = (context,)
+        if linked_group is not None:
+            decision = coordinator.elect_leader(
+                context, linked_group, known_contexts=self._known_linked_contexts(),
+            )
+            if not decision.is_leader:
+                return None
+            group_contexts = decision.member_contexts or (context,)
+            if coordinator.group_foreground_busy(group_contexts, at=at):
+                return None
+            if coordinator.group_has_inflight_contact(
+                group_contexts, at=at, contacts=self.contacts, active_workers=self._workers,
+            ):
+                return None
+        elif self.contacts.has_inflight_contact(context, at) is not None:
             return None
         instruction, _ = self.bound_role(context, at)
         preferences = require(result)
@@ -765,7 +819,10 @@ class ContactSchedule:
         sleep = from_health_source(self.health_source, at)
         if sleep is not None and sleep.quiet_until > at:
             return None
-        self.contacts.budget.contacts(context, preferences, at)
+        if linked_group is not None:
+            self.contacts.budget.group_contacts(group_contexts, preferences, at)
+        else:
+            self.contacts.budget.contacts(context, preferences, at)
         base = {"bound_role": context.key, "role_hash": digest(instruction)}
         if self.calendar_events is not None:
             selection, more = self.calendar_events.select(context, preferences, at)
@@ -777,14 +834,27 @@ class ContactSchedule:
         if self._appointment_silence(context, preferences, at):
             return None
         if self.contacts.history is not None:
-            interaction = self.contacts.history.interaction(context, at, action=GROUP)
+            interaction = (
+                coordinator.group_interaction(
+                    context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
+                )
+                if linked_group is not None
+                else self.contacts.history.interaction(context, at, action=GROUP)
+            )
             if interaction["last_input_at"] is not None:
                 first = self.rhythm.first_opening(context, preferences, at,
                     input_at=datetime.fromisoformat(interaction["last_input_at"]))
                 if first is None or at < first:
                     return None
-        if self._recent_attempt_blocking(
-                context, at, timedelta(seconds=self.rhythm.base_interval_seconds(preferences))):
+        role_cooldown = timedelta(seconds=self.rhythm.base_interval_seconds(preferences))
+        blocked = (
+            coordinator.group_recent_attempt_blocking(
+                group_contexts, at=at, cooldown=role_cooldown, check_fn=self._recent_attempt_blocking,
+            )
+            if linked_group is not None
+            else self._recent_attempt_blocking(context, at, role_cooldown)
+        )
+        if blocked:
             return None
         for marker, attribute in ROLE_EVENT_PRODUCERS.items():
             producer = getattr(self, attribute)
@@ -827,13 +897,33 @@ class ContactSchedule:
             self._note_window(context, row, at, "sleep", "skipped", "sleep_wake_grace",
                               next_at=sleep.morning_opened_at)
             return None
-        from companion_v2.conversation.native_turns import foreground_busy
-        if foreground_busy(self.runtime, context, at=at):
-            self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
-            return None
-        if self.contacts.has_inflight_contact(context, at) is not None:
-            self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
-            return None
+        coordinator = self._linked_coordinator_instance()
+        linked_group = coordinator.active_group(context)
+        group_contexts = (context,)
+        if linked_group is not None:
+            decision = coordinator.elect_leader(
+                context, linked_group, known_contexts=self._known_linked_contexts(),
+            )
+            if not decision.is_leader:
+                self._note_window(context, row, at, "linked_group", "skipped", "linked_group_delegated")
+                return None
+            group_contexts = decision.member_contexts or (context,)
+            if coordinator.group_foreground_busy(group_contexts, at=at):
+                self._note_window(context, row, at, "conversation", "skipped", "linked_group_foreground_busy")
+                return None
+            if coordinator.group_has_inflight_contact(
+                group_contexts, at=at, contacts=self.contacts, active_workers=self._workers,
+            ):
+                self._note_window(context, row, at, "rhythm", "skipped", "linked_group_contact_in_flight")
+                return None
+        else:
+            from companion_v2.conversation.native_turns import foreground_busy
+            if foreground_busy(self.runtime, context, at=at):
+                self._note_window(context, row, at, "conversation", "skipped", "foreground_reply_in_flight")
+                return None
+            if self.contacts.has_inflight_contact(context, at) is not None:
+                self._note_window(context, row, at, "rhythm", "skipped", "proactive_contact_in_flight")
+                return None
         origin, batch, event = self._origin(context, row["batch_id"], at, check_foreground=False)
         first = self._first_opening(context, preferences, event, batch, at)
         if first is None or at < first:
@@ -841,10 +931,41 @@ class ContactSchedule:
             return None
         if self.contacts.history is None:
             raise TaskError("delivery_history_unavailable", "automatic contact requires confirmed communication history")
-        interaction = self.contacts.history.interaction(context, at, action=GROUP)
+        if linked_group is not None:
+            interaction = coordinator.group_interaction(
+                context, group_contexts, at=at, history=self.contacts.history, action=GROUP,
+            )
+            if interaction.get("last_input_at") is not None:
+                try:
+                    group_input_at = datetime.fromisoformat(interaction["last_input_at"])
+                    group_first = self.rhythm.first_opening(context, preferences, at, input_at=group_input_at)
+                except ValueError:
+                    group_first = None
+                if group_first is not None and group_first > first:
+                    first = group_first
+                    if at < first:
+                        self._note_window(
+                            context, row, at, "rhythm", "skipped", "idle_period_not_elapsed", next_at=first,
+                        )
+                        return None
+            self.contacts.budget.group_contacts(group_contexts, preferences, at)
+            last_contact = coordinator.group_last_contact(group_contexts, rhythm=self.rhythm)
+        else:
+            interaction = self.contacts.history.interaction(context, at, action=GROUP)
+            self.contacts.budget.contacts(context, preferences, at)
+            last_contact = self.rhythm.last_contact(context)
         unanswered = interaction["contacts_since_last_input"]
-        self.contacts.budget.contacts(context, preferences, at)
-        last_contact = self.rhythm.last_contact(context)
+
+        def _attempt_blocking(cooldown, *, include_skips=False):
+            if linked_group is not None:
+                return coordinator.group_recent_attempt_blocking(
+                    group_contexts,
+                    at=at,
+                    cooldown=cooldown,
+                    check_fn=self._recent_attempt_blocking,
+                    include_skips=include_skips,
+                )
+            return self._recent_attempt_blocking(context, at, cooldown, include_skips=include_skips)
         # A burst continuation is timed from its own round, not from the ordinary
         # slot grid, so the coarse interval gate does not consume its slot. The
         # gate keeps its original meaning: one admitted attempt per base interval,
@@ -908,14 +1029,14 @@ class ContactSchedule:
         if closing_hold is not None:
             self._note_window(context, row, at, "rhythm", "skipped", "closing_silence", next_at=closing_hold)
             return None
-        soft_event_blocked = self._recent_attempt_blocking(context, at, min(base_interval, SOFT_EVENT_MIN_GAP))
+        soft_event_blocked = _attempt_blocking(min(base_interval, SOFT_EVENT_MIN_GAP))
         if soft_event_blocked:
             if self.wake_events is not None:
                 nudge_cooldown = min(
                     base_interval,
                     timedelta(minutes=max(1, preferences.values["morning_nudge_delay_minutes"])),
                 )
-                if not self._recent_attempt_blocking(context, at, nudge_cooldown):
+                if not _attempt_blocking(nudge_cooldown):
                     candidate = self.wake_events.select(context, preferences, at, source=event.source,
                                                          interaction=interaction)
                     if candidate is not None and candidate[2].get("action") == "wake_nudge":
@@ -1071,7 +1192,7 @@ class ContactSchedule:
                 if more:
                     self._note_window(context, row, at, "sources", "pending", "reminiscence_source_pending")
                     return None
-        if burst is None and self._recent_attempt_blocking(context, at, base_interval):
+        if burst is None and _attempt_blocking(base_interval):
             self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
             return None
         chat_reason = preferences.reason("chat")
@@ -1093,8 +1214,8 @@ class ContactSchedule:
         # by the base interval, and reserve the unanswered slowdown for attempts
         # that may actually send. Otherwise a skip near the next slot can consume
         # that slot's entire short window without any message having left.
-        if (self._recent_attempt_blocking(context, at, base_interval, include_skips=True)
-                or self._recent_attempt_blocking(context, at, interval)):
+        if (_attempt_blocking(base_interval, include_skips=True)
+                or _attempt_blocking(interval)):
             self._note_window(context, row, at, "rhythm", "skipped", "recent_attempt_cooldown")
             return None
         expires = opened + min(interval, timedelta(minutes=5))
