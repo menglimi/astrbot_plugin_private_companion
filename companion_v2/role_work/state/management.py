@@ -261,6 +261,12 @@ class StateManagement:
                 except TaskError:
                     continue  # A retired window cannot invalidate the current configuration.
         self.app.calendar_planning.invalidate(self.context)
+        if "planning_timezone" in role_changes or "planning_timezone" in window_changes:
+            try:
+                from companion_v2.role_work.life.runtime import reconcile_role_timezone_change
+                reconcile_role_timezone_change(self.app, self.context, now=observed_at)
+            except Exception:
+                pass
         if self.app.presence is not None:
             # A dashboard write may target a role that is not currently selected
             # in this native window. Keep it available for conflict diagnostics,

@@ -48,8 +48,10 @@ class RoleSleepConfigurationTests(MultiLifeFixture, unittest.IsolatedAsyncioTest
                           second["config"]["sleep_timezone"], second["config"]["sleep_variation_minutes"],
                           second["config"]["sleep_window_minutes"], second["config"]["sleep_minutes"]),
                          (True, "00:01", "UTC", 30, 90, 45))
+        # Life timezone is now role-shared (preventing orphaned window overrides),
+        # while diary_time stays window-private.
         self.assertEqual((first["config"]["diary_time"], first["config"]["timezone"]),
-                         ("21:15", "Europe/London"))
+                         ("21:15", "America/New_York"))
         self.assertEqual((second["config"]["diary_time"], second["config"]["timezone"]),
                          ("23:50", "America/New_York"))
         self.assertEqual((first["sleep_schedule"]["owner"]["bot_id"],

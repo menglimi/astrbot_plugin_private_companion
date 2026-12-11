@@ -21,7 +21,8 @@ from .configuration import GROUP
 from . import rhythm
 from .official_alert_events import SOURCE_OWNER as OFFICIAL_ALERT_SOURCE_OWNER
 from .prompt_templates import effective_template
-from .prompts import (CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION, GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
+from .prompts import (CROSS_TIMEZONE_INSTRUCTION, DIAGNOSTIC_PRESENTATION_INSTRUCTION, FOLLOW_USER_TIMEZONE_INSTRUCTION,
+                      GENERATED_IMAGE_INSTRUCTION, GREETING_INSTRUCTION, INSOMNIA_GREETING_INSTRUCTION,
                       ORIGIN_INSTRUCTIONS, PURPOSE_INSTRUCTIONS, SKIP_REASONS,
                       SOURCE_ORIGINS, TOPIC_CONTINUITY_INSTRUCTION, normalize_contact_decision_data,
                       parse_contact_json_object, resolve_purpose_guidance,
@@ -107,7 +108,11 @@ def plan_request_for(base, job, records, *, preferences=None, prompt_overrides=N
         overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION),
     )))
     _, role_expression_suffix = split_proactive_role_instruction(getattr(job, "role_instruction", ""))
-    cross_tz = CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
+    cross_tz = (
+        CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else (
+            FOLLOW_USER_TIMEZONE_INSTRUCTION if FOLLOW_USER_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
+        )
+    )
     variable_instruction = "\n".join(part for part in (
         role_expression_suffix,
         plan_guidance,
@@ -230,7 +235,9 @@ def write_request_for(base, job, records, preferences, *, reactions_available, v
         EXPRESSION_STYLE_INSTRUCTION if any(item.purpose == "learned_style" for item in materials) else "",
         CADENCE_INSTRUCTION if has_cadence else "",
         variable_extra_instruction,
-        CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else "",
+        (CROSS_TIMEZONE_INSTRUCTION if CROSS_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else (
+            FOLLOW_USER_TIMEZONE_INSTRUCTION if FOLLOW_USER_TIMEZONE_INSTRUCTION in (base.user_instruction or "") else ""
+        )),
         _diagnostic_guidance(job, writing=True),
         "官方预警正文还须输出 coverage=covered 与从预警原文摘录的 coverage_quote。" if official_alert else "",
     ) if part)

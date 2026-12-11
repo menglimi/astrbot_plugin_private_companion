@@ -287,11 +287,15 @@ class ScheduledAuthoring:
             else:
                 slot_title = "文学创作"
                 slot_detail = "写一篇短作或新作品开篇。"
+            from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+            effective_tz = effective_planning_timezone(
+                self.app.runtime, settings["planning_timezone"], context=context,
+            )
             return reserve_routine_slot(
                 self.app.calendar,
                 context,
                 routine="writing",
-                timezone=settings["planning_timezone"],
+                timezone=effective_tz,
                 now=now_utc,
                 items=page["items"],
                 sleep_plan=sleep_plan,

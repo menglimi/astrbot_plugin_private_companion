@@ -1786,6 +1786,8 @@ class UnifiedCompanionExtensionAPI:
 
         user_tz: str | None = None
         explicit_role_tz: str | None = None
+        mode_explicit = False
+        configured_mode = "follow_user"
         if runtime is not None and context is not None:
             try:
                 from companion_v2.proactive.configuration import (
@@ -1807,7 +1809,13 @@ class UnifiedCompanionExtensionAPI:
                     target_for as life_target_for,
                 )
                 l_snap = LifeConfigurationOwner(runtime).read(life_target_for(context), life_fields())
-                for suffix in (".timezone", ".sleep_timezone"):
+                mode_field = l_snap.fields.get(LIFE_GROUP + ".timezone_mode")
+                if mode_field is not None and getattr(mode_field, "source", None) is not None:
+                    raw_mode = str(mode_field.value or "").strip().lower()
+                    if raw_mode in ("follow_user", "role_city"):
+                        mode_explicit = True
+                        configured_mode = raw_mode
+                for suffix in (".sleep_timezone", ".timezone"):
                     field = l_snap.fields.get(LIFE_GROUP + suffix)
                     cand = _valid_tz(field.value if field is not None else None)
                     if cand and getattr(field, "source", None) is not None:
@@ -1833,12 +1841,15 @@ class UnifiedCompanionExtensionAPI:
 
         resolved_user_tz = user_tz or default_tz
         configured_role_tz = explicit_role_tz or resolved_user_tz
-        effective_mode = "role_city" if (explicit_role_tz and explicit_role_tz != resolved_user_tz) else "follow_user"
+        if mode_explicit:
+            effective_mode = configured_mode
+        else:
+            effective_mode = "role_city" if (explicit_role_tz and explicit_role_tz != resolved_user_tz) else "follow_user"
         effective_role_tz = configured_role_tz if effective_mode == "role_city" else resolved_user_tz
         return {
             "timezone_mode": effective_mode,
-            "configured_mode": "follow_user",
-            "mode_explicit": False,
+            "configured_mode": configured_mode,
+            "mode_explicit": mode_explicit,
             "user_timezone": resolved_user_tz,
             "configured_role_timezone": configured_role_tz,
             "effective_role_timezone": effective_role_tz,

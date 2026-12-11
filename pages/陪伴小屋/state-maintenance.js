@@ -616,8 +616,24 @@ window.CompanionStateMaintenance = (() => {
     if(draft.kind==="datetime"){
       const list="state-timezone-suggestions";
       const choices=`<datalist id="${list}">${timezoneSuggestions.map(zone=>`<option value="${zone}"></option>`).join("")}</datalist>`;
-      return configGroup(1,"角色当地时间","开启同频陪伴后，按用户时区计算。",configField("planning_timezone",values,e,{
-        tile:true,list,help:"可选常用时区或填写其他 IANA 时区名，例如 Asia/Tokyo。"})+choices);
+      const tzPolicy=draft.timezonePolicy||null;
+      const isFollowUser=tzPolicy?.timezone_mode==="follow_user";
+      const effectiveTz=tzPolicy?.effective_role_timezone||tzPolicy?.user_timezone||"Asia/Shanghai";
+      const banner=isFollowUser
+        ? `<div class="state-tz-callout is-follow-user" role="status" data-state-tz-callout="follow_user">`
+          + `<span class="state-tz-callout-dot" aria-hidden="true"></span>`
+          + `<span><strong>当前有效时区：${e(effectiveTz)}</strong>（跟随用户自动同步，下方独立城市时区暂停生效）</span></div>`
+        : "";
+      const tzField=configField("planning_timezone",values,e,{
+        tile:true,list,help:isFollowUser
+          ? "同频陪伴生效中，此独立城市时区暂停生效；原值已保留，切回「独立角色城市」后自动恢复。"
+          : "可选常用时区或填写其他 IANA 时区名，例如 Asia/Tokyo。"});
+      const wrappedField=isFollowUser
+        ? `<div class="state-tz-paused-wrap" data-state-tz-paused="true">${tzField}<p class="state-tz-paused-note">已保留备用城市时区：${e(values.planning_timezone||"未填写")}</p></div>`
+        : tzField;
+      return configGroup(1,"角色当地时间",isFollowUser
+        ? "当前角色使用「同频陪伴」模式，小屋日程与状态维护自动跟随用户时区。"
+        : "开启同频陪伴后，按用户时区计算。",banner+wrappedField+choices);
     }
     if(draft.kind==="planning") {
       const modes={

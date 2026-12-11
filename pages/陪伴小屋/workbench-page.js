@@ -1405,6 +1405,19 @@ window.CompanionWorkbench = (() => {
         : "");
   }
 
+  function resolvePausedMeta(item, draft) {
+    const rule = item?.pausedWhen;
+    if (!rule || typeof rule !== "object") return null;
+    const matches = Object.entries(rule)
+      .filter(([key]) => key !== "note" && key !== "badge")
+      .every(([field, expected]) => draft?.[field] === expected);
+    if (!matches) return null;
+    return {
+      badge: rule.badge || "同频暂停生效",
+      note: rule.note || "",
+    };
+  }
+
   function fieldMarkup(state, container, name, spanClass = "", tierBadge = "") {
     const item = container.fields[name];
     if (!item) return "";
@@ -1415,9 +1428,12 @@ window.CompanionWorkbench = (() => {
     const windowOverridden = provenance.explicit === true && provenance.layer === "window"
       && writeLayer === "window" && container.layers.length > 1;
     const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
-    const locked = state.locked() || !layerEditable;
+    const pausedMeta = resolvePausedMeta(item, state.draft);
+    const locked = state.locked() || !layerEditable || Boolean(pausedMeta);
     const label = e(item.label || name);
     const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const pausedBadge = pausedMeta
+      ? `<span class="wb-prov-badge is-paused" data-wb-policy-paused-badge>${e(pausedMeta.badge)}</span>` : "";
     const glossary = glossaryMarkup(state, name);
     const reset = windowOverridden && !locked && container.resetWindowPath
       ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
@@ -1429,6 +1445,8 @@ window.CompanionWorkbench = (() => {
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
     const overrideClass = windowOverridden ? " is-window-override" : "";
+    const pausedClass = pausedMeta ? " is-policy-paused" : "";
+    const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
     const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
       .every(([field, expected]) => state.draft?.[field] === expected);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
@@ -1440,24 +1458,28 @@ window.CompanionWorkbench = (() => {
       const html = item.note(value, state) || "";
       return `<div class="wb-field-note" data-wb-field-note="${e(item.name)}">${html}</div>`;
     };
+    const pausedNoteMarkup = pausedMeta?.note
+      ? `<p class="wb-paused-note" data-wb-paused-note="${e(name)}">${e(pausedMeta.note)}</p>` : "";
     if (container.presentation === "policy") {
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
-      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
+      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+        + pausedNoteMarkup
         + fieldNoteMarkup(item, value, state)
         + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${spanClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+      + pausedNoteMarkup
       + fieldNoteMarkup(item, value, state)
       + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div>`
       + `<div class="wb-field-side">${reset}</div></div>`;
@@ -1724,7 +1746,7 @@ window.CompanionWorkbench = (() => {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
-      visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
+      visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
       presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
       quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
@@ -1901,6 +1923,7 @@ window.CompanionWorkbench = (() => {
        if (Array.isArray(suggestions[name])) fields[name].suggestions = suggestions[name];
         if (segmentedChoices.includes(name)) fields[name].segmented = true;
         if (visibility[name]) fields[name].visibleWhen = {...visibility[name]};
+        if (pausedWhen[name]) fields[name].pausedWhen = {...pausedWhen[name]};
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
@@ -2510,9 +2533,10 @@ window.CompanionWorkbench = (() => {
       state.savedState = "";
       state.ok = false;
       const affectsVisibility = Object.values(state.container.fields)
-        .some(field => field.visibleWhen && Object.hasOwn(field.visibleWhen, name));
+        .some(field => (field.visibleWhen && Object.hasOwn(field.visibleWhen, name))
+          || (field.pausedWhen && Object.hasOwn(field.pausedWhen, name)));
       if (affectsVisibility) {
-        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox";
+        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox" || el.tagName === "SELECT";
         paint();
         if (restoreChoiceFocus) {
           const next = [...(mountPoint()?.querySelectorAll?.("[data-wb-field]") || [])]

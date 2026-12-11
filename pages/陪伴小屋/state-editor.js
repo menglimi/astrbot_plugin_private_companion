@@ -189,6 +189,7 @@ window.CompanionStateEditor = (() => {
         const base=Object.fromEntries(editableFields(kind).map(key=>[key,readSetting(key)]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
+          timezonePolicy:status.timezone_policy||status.sleep_schedule||null,
           ...(kind==="weather"?{weatherLocationParts:maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
       } else if(kind==="align") {
         if(!maintenance?.canAlign(status))return;
@@ -379,6 +380,7 @@ window.CompanionStateEditor = (() => {
         draft={kind:previous.kind,base,token:previous.kind==="settings"&&windowSelected()?fresh.edit_token:fresh.role_edit_token,
           windowToken:fresh.edit_token,roleToken:fresh.role_edit_token,
           values:{...base,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},currentPhase:fresh.state?.cycle_timeline?.phase,
+          timezonePolicy:fresh.timezone_policy||fresh.sleep_schedule||null,
           ...(previous.kind==="weather"?{weatherLocationParts:weatherLocationChanged?{...previous.weatherLocationParts}
             :maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
       } else if(previous.kind==="align") {

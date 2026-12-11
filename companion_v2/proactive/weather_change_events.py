@@ -76,6 +76,16 @@ class WeatherChangeContactEvents:
         settings, _ = self.role_state.settings(context)
         return configured_weather_max_age(settings)
 
+    def _timezone_context(self, context):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+        try:
+            policy = resolve_role_timezone_policy(self.runtime, context)
+            if policy is not None:
+                return policy.effective_role_timezone, policy.effective_mode
+        except Exception:
+            pass
+        return None, None
+
     def _location(self, context, preferences):
         if not preferences.values["weather_change_enabled"] or preferences.reason("environment"):
             return None
@@ -202,7 +212,11 @@ class WeatherChangeContactEvents:
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         if self._location(context, preferences) != configured:
             return None
-        material = planning_weather_material(snapshot, location, at, max_age=self._max_age(context))
+        effective_tz, tz_mode = self._timezone_context(context)
+        material = planning_weather_material(
+            snapshot, location, at, max_age=self._max_age(context),
+            effective_tz=effective_tz, timezone_mode=tz_mode,
+        )
         if material is None or material.get("weather_code") is None or datetime.fromisoformat(material["valid_until"]) <= at:
             retry_dt, _ = self._retry_backoff.record_failure(
                 context.key,

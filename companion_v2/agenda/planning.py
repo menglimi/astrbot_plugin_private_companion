@@ -557,9 +557,23 @@ class CalendarPlanning:
             prompt_instruction += ("\n这份新计划将接替尚未开始的旧自动当天规划。只安排本地当天余下的时段，"
                                    "保留已开始的安排，并避开日历里已有的事项。")
         from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
-        effective_tz = resolve_role_timezone_policy(
+        tz_policy = resolve_role_timezone_policy(
             self.runtime, context, planning_timezone=resolve_planning_timezone(job["settings"]),
-        ).effective_role_timezone
+        )
+        effective_tz = tz_policy.effective_role_timezone
+        effective_offset = job["at"].astimezone(ZoneInfo(effective_tz)).strftime("%z")
+        if len(effective_offset) == 5:
+            effective_offset = f"{effective_offset[:3]}:{effective_offset[3:]}"
+        if job["mode"] in ("daily", "horizon", "intervention"):
+            prompt_instruction += (
+                f"\n时区硬约束：所有输出 start 时间必须严格使用 {effective_tz}（偏移 {effective_offset}），"
+                "严禁输出其他时区偏移。"
+            )
+        if tz_policy.effective_mode == "follow_user":
+            prompt_instruction += (
+                f"\n同频陪伴模式：当前昼夜、日照与作息严格按 {effective_tz} 当地时间表达；"
+                "若异地城市天气处于白昼而当前为夜间，仅借用气温/降水/风力，切勿描写阳光或午后日光。"
+            )
         if job.get("occupied_intervals") or (job.get("free_from") and job["free_from"] > job["at"]):
             free_from_local = job["free_from"].astimezone(ZoneInfo(effective_tz)).isoformat()
             prompt_instruction += (
@@ -995,8 +1009,21 @@ class CalendarPlanning:
         raw_start = item.get("start")
         if isinstance(raw_start, str) and raw_start:
             try:
+                from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
                 occ_start = datetime.fromisoformat(raw_start)
-                tz_name = (series.get("schedule") or {}).get("timezone") or "Asia/Shanghai"
+                sched = series.get("schedule") or {}
+                raw_tz = sched.get("timezone_name") or sched.get("timezone")
+                try:
+                    raw_settings = planning_values(self.app.role_state.settings(context)[0])
+                    configured_tz = resolve_planning_timezone(raw_settings)
+                except Exception:
+                    configured_tz = raw_tz
+                tz_name = effective_planning_timezone(
+                    self.runtime,
+                    configured_tz or raw_tz,
+                    context=context,
+                    fallback=raw_tz or "Asia/Shanghai",
+                )
                 zone = ZoneInfo(tz_name)
                 local_day = occ_start.astimezone(zone).date()
                 day_start = datetime(local_day.year, local_day.month, local_day.day, tzinfo=zone)

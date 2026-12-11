@@ -12,7 +12,7 @@ from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from .rest_gate import DEFAULTS as REST_GATE_DEFAULTS, LIMITS as REST_GATE_LIMITS
 from .rest_gate import validate_changes as validate_rest_changes, validate_values as validate_rest_values
-from .timezone_policy import DEFAULT_TIMEZONE_MODE, TIMEZONE_MODES
+from .timezone_policy import DEFAULT_TIMEZONE_MODE, TIMEZONE_MODES, valid_timezone
 
 GROUP = "role.life"
 DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "timezone": "Asia/Shanghai",
@@ -25,9 +25,13 @@ DEFAULTS = {"enabled": False, "diary_enabled": True, "diary_time": "23:50", "tim
             "dream_intimate_theme_enabled": False, "dream_afterglow_mode": "auto",
             **REST_GATE_DEFAULTS}
 OWNER = "role.life.settings"
-SLEEP_FIELDS = frozenset(("timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
-                          "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
-                          "reading_share_in_group"))
+ROLE_SHARED_LIFE_FIELDS = frozenset((
+    "timezone", "timezone_mode", "sleep_enabled", "sleep_time", "sleep_timezone",
+    "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+    "reading_share_in_group",
+))
+# Backward-compatible alias imported by configuration management, soul presets and tests.
+SLEEP_FIELDS = ROLE_SHARED_LIFE_FIELDS
 AFTERGLOW_MODES = ("auto", "轻", "标准", "明显")
 
 
@@ -94,10 +98,13 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
     legacy_owner_ids = ("configuration",)
 
     def is_shared(self, field):
-        return field.group_id == GROUP and field.field_id.rsplit(".", 1)[-1] in SLEEP_FIELDS
+        return field.group_id == GROUP and field.field_id.rsplit(".", 1)[-1] in ROLE_SHARED_LIFE_FIELDS
+
+    def role_value_overrides_window(self, field):
+        return field.field_id == GROUP + ".timezone"
 
     def adopt_window_value_on_write(self, field, changed_fields):
-        if field.field_id == GROUP + ".timezone_mode":
+        if field.field_id in (GROUP + ".timezone_mode", GROUP + ".timezone"):
             return field.field_id in changed_fields
         return super().adopt_window_value_on_write(field, changed_fields)
 
@@ -165,6 +172,36 @@ class LifeConfigurationOwner(RoleSharedSettingsOwner):
         previous = replace(target, scope=ScopeRef.restore(json.loads(row["target_json"])["scope"]))
         prior = super().read(previous, fields)
         inherited = {key: replace(value, explicit=False) for key, value in prior.fields.items()
-                     if value.source == previous and snapshot.fields[key].source is None}
+                     if key != GROUP + ".timezone"
+                     and value.source == previous and snapshot.fields[key].source is None}
         return replace(snapshot, fields={**snapshot.fields, **inherited},
                        dependencies=tuple(dict.fromkeys((*snapshot.dependencies, *prior.dependencies))))
+
+
+def migrate_life_timezone_to_role(runtime):
+    """Promote the newest valid private-window timezone for each role and bot."""
+    from companion_v2.configuration.migrations import promote_values_to_role
+    from companion_v2.storage.runtime import table_exists
+
+    store = runtime.configuration_store
+    if not table_exists(store, "configuration_targets") or not table_exists(store, "configuration_values"):
+        return 0
+    marker = "migration:role-life-timezone:v1"
+    if store.read_one("SELECT 1 FROM runtime_metadata WHERE key = ?", (marker,)):
+        return 0
+
+    field_id = GROUP + ".timezone"
+    fields = tuple(field for field in configuration_fields() if field.field_id == field_id)
+    with store.transaction() as connection:
+        if connection.execute("SELECT 1 FROM runtime_metadata WHERE key = ?", (marker,)).fetchone():
+            return 0
+        has_legacy = connection.execute(
+            """SELECT 1 FROM configuration_values JOIN configuration_targets USING (target_key)
+               WHERE field_id = ? AND json_extract(target_json, '$.layer') = 'window' LIMIT 1""",
+            (field_id,),
+        ).fetchone()
+        if not has_legacy:
+            return 0
+        promoted = promote_values_to_role(store, fields, accept_value=lambda value: valid_timezone(value) == value)
+        connection.execute("INSERT INTO runtime_metadata(key, value) VALUES (?, 'complete')", (marker,))
+    return len(promoted)

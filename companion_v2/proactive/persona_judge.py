@@ -152,6 +152,10 @@ SAME_TURN_REPLY_INSTRUCTION = (
     "更换措辞、另给一组答案或附带一句邀约，仍属于重答。"
     "确有新进展或补充了尚未回答的部分，可以放行。"
 )
+FOLLOW_USER_JUDGE_INSTRUCTION = (
+    '当前处于同频陪伴模式（timezone_mode="follow_user"）：角色与用户共享 local_time / period / timezone 的昼夜与作息。'
+    "若当前时段为夜间或深夜，而草稿把角色所在城市的异地白昼阳光、午后日光写成眼下日照，必须输出 drop 或 rewrite（category=facts）。"
+)
 
 
 @dataclass(frozen=True)
@@ -237,7 +241,10 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
     if recent_timing:
         draft["recent_timing"] = recent_timing
     role_local = job.get("role_local")
-    if isinstance(role_local, dict) and role_local.get("timezone"):
+    has_role_local = isinstance(role_local, dict) and bool(role_local.get("timezone"))
+    if job.get("timezone_mode"):
+        draft["timezone_mode"] = job["timezone_mode"]
+    if has_role_local:
         draft.update({
             "timezone_mode": job.get("timezone_mode", "role_city"),
             "role_timezone": role_local["timezone"],
@@ -322,7 +329,9 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
         SAME_TURN_REPLY_INSTRUCTION if same_turn_replies else "",
         MEMORY_INSTRUCTION if memory_materials else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
-        CROSS_TIMEZONE_JUDGE_INSTRUCTION if isinstance(role_local, dict) and role_local.get("timezone") else "",
+        CROSS_TIMEZONE_JUDGE_INSTRUCTION if has_role_local else (
+            FOLLOW_USER_JUDGE_INSTRUCTION if job.get("timezone_mode") == "follow_user" else ""
+        ),
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))

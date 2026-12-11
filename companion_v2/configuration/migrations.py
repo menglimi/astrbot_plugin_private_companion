@@ -61,11 +61,12 @@ def promote_values_to_installation(runtime, fields, *, source_layers=(ConfigLaye
         return tuple(candidates)
 
 
-def promote_values_to_role(runtime, fields, *, source_layers=(ConfigLayer.WINDOW,)):
+def promote_values_to_role(runtime, fields, *, source_layers=(ConfigLayer.WINDOW,), accept_value=None):
     """Promote legacy window values into each role+bot default target.
 
     Existing role values win. Conflicting source windows are resolved per field
     by the most recently updated source target. Source rows are retained.
+    A supplied accept_value predicate can exclude legacy values.
     """
     runtime = runtime.configuration_store
     definitions = {field.field_id: field for field in fields}
@@ -87,6 +88,8 @@ def promote_values_to_role(runtime, fields, *, source_layers=(ConfigLayer.WINDOW
                 target = json.loads(row["target_json"])
                 value = json.loads(row["value_json"])
                 definitions[field_id].validate(value)
+                if accept_value is not None and not accept_value(value):
+                    continue
             except (KeyError, TypeError, ValueError):
                 continue
             if (type(target) is not dict or target.get("installation_id") != runtime.installation_id

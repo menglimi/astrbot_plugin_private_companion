@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.agenda.planning import KIND as PLANNING_KIND, planning_profile
@@ -446,7 +447,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
 
     async def test_combined_intervention_updates_both_state_and_calendar_in_single_llm_call(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()
-        moved_start = (plan_start + timedelta(hours=1)).isoformat()
+        moved_start = (plan_start + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
 
         seen_requests = []
 
@@ -496,7 +497,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
 
     async def test_combined_degradation_falls_back_sequentially_state_then_calendar(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()
-        new_start = (plan_start + timedelta(hours=1)).isoformat()
+        new_start = (plan_start + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
 
         call_order = []
         calendar_seen_energy = []

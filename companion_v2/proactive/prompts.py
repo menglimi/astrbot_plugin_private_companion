@@ -562,6 +562,13 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         role_timezone_policy is not None
         and getattr(role_timezone_policy, "is_cross_timezone", False)
     )
+    follow_user_mode = (
+        role_timezone_policy is not None
+        and not cross_timezone
+        and getattr(role_timezone_policy, "effective_mode", None) == "follow_user"
+    )
+    if role_timezone_policy is not None:
+        contact_intent["timezone_mode"] = role_timezone_policy.effective_mode
     if cross_timezone:
         role_local = local_time_fields(
             preferences.observed_at,
@@ -569,7 +576,6 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
             annual_calendars,
         )
         contact_intent.update({
-            "timezone_mode": role_timezone_policy.effective_mode,
             "role_timezone": role_local["timezone"],
             "role_local_now": role_local["local_now"],
             "role_local_date": role_local["local_date"],
@@ -728,7 +734,9 @@ def request_for(job, records, preferences, history=(), *, last_reply=None, reply
         DIALOGUE_INSTRUCTION if dialogue else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         CADENCE_INSTRUCTION if cadence is not None and not administrator_test else "",
-        CROSS_TIMEZONE_INSTRUCTION if cross_timezone else "",
+        CROSS_TIMEZONE_INSTRUCTION if cross_timezone else (
+            FOLLOW_USER_TIMEZONE_INSTRUCTION if follow_user_mode else ""
+        ),
         diagnostic_instruction.strip(),
     ]
     variable_instruction = "\n".join(part for part in variable_parts if part)
@@ -744,6 +752,12 @@ CROSS_TIMEZONE_INSTRUCTION = (
     "问候对方时可贴合对方时段（例如对方早上说早安），但描述角色自己的困意、刚醒、起床、吃饭或活动时必须严格以角色自身当地时间和最近已发消息为准："
     "若角色当地时间处于深夜或凌晨，或角色刚刚说过准备去睡，绝对不要写成角色「刚醒」「刚起床」或「准备吃早饭」；"
     "也不要把用户的早起或手机唤醒信号误当成角色自己刚醒。"
+)
+
+
+FOLLOW_USER_TIMEZONE_INSTRUCTION = (
+    '角色当前处于同频陪伴模式（timezone_mode="follow_user"），严格按 contact_intent.local_now 与 period 表达当前昼夜与作息；'
+    "若角色所在城市的实时天气处于异地白昼，仅借用气温、降水、风力等气象状态，绝不将异地白昼阳光或午后日光写成当前夜间的日照。"
 )
 
 

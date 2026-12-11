@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import unittest
 
+from companion_v2.agenda.weather_material import MAX_AGE, planning_weather_material
 from companion_v2.conversation.foreground import BackgroundPromptTrigger
 from companion_v2.proactive.external_materials import WeatherSnapshot
 from companion_v2.proactive.weather_events import SOURCE_OWNER
@@ -34,6 +35,19 @@ class WeatherContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCa
             edit_token=before["edit_token"], role_edit_token=before["role_edit_token"], changes={"planning_weather_location": ""})).unwrap()
         with self.assertRaises(TaskError):
             events.validate(context, candidate[2], self.clock.now())
+
+    async def test_legacy_receipt_replays_with_its_original_weather_projection(self):
+        from unittest.mock import patch
+
+        app, context, _ = await self.setup_weather()
+        events = app.contact_schedule.weather_events
+        self.advance(app, 60)
+        at = self.clock.now()
+        opportunity, slot, location = events._slot(context, self.preferences(app, context), at)
+        material = planning_weather_material(self.snapshot(location), location, at)
+        with patch.object(events, "_timezone_context", return_value=("America/New_York", "follow_user")):
+            source = events._project(context, opportunity, slot, material, at, MAX_AGE)
+        self.assertIsNotNone(source)
 
     async def setup_weather(self, *, enabled=True, location=LOCATION_JSON):
         host, batch = await self.scheduled()
