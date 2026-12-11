@@ -201,7 +201,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(values)
 
     def test_native_tool_names_and_actual_delivery_step_are_explained(self):
-        self.inject(values={**DEFAULTS, "prompt_format": "natural"})
+        self.inject(values={**DEFAULTS, "prompt_format": "natural", "image_delivery_mode": "model_review"})
         prompt = self.request.system_prompt
         self.assertIn(native_tool_name("image.generate"), prompt)
         self.assertIn(native_tool_name("image.edit"), prompt)
@@ -209,7 +209,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("来张自拍看看", prompt)
         self.assertIn("连贯的自然语言", prompt)
         self.assertIn("send_message_to_user", prompt)
-        self.assertIn('"type":"image"', prompt)
+        self.assertIn("messages 仅含图片项", prompt)
         self.assertIn("session 留空", prompt)
         self.assertIn('reference_indices=[]', prompt)
         self.assertIn("host_image_limit", prompt)
