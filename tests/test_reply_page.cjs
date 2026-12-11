@@ -99,6 +99,9 @@ const DEFAULTS = {
   voice_primary_mention_prompt: '',
   voice_provider_id: '', voice_zh_provider_id: '', voice_ja_provider_id: '',
   voice_en_provider_id: '', voice_extra_prompt: '', style_prompt: '',
+  voice_asmr_enabled: false, voice_asmr_mode: 'auto', voice_asmr_reference_id: '',
+  voice_asmr_dsp_profile: 'close_whisper', voice_asmr_ear_motion: 'auto',
+  voice_asmr_qq_stereo_mode: 'voice_bubble_mono_safe', voice_asmr_room_tone: 'off',
   voice_private_zh_provider_id: '', voice_private_ja_provider_id: '',
   voice_private_en_provider_id: '', voice_group_zh_provider_id: '',
   voice_group_ja_provider_id: '', voice_group_en_provider_id: '',
@@ -215,7 +218,7 @@ function harness() {
     'silence_policy', 'group_air_guard',
     'private_closing', 'group_content_safety',
     'context_image', 'image_narration', 'video_narration', 'file_understanding', 'forwards', 'voice',
-    'voice_channels', 'components', 'checks'];
+    'voice_asmr', 'voice_channels', 'components', 'checks'];
   const sectionTabs = sectionIds.map(id => {
     const tab = {dataset: {wbSection: id}, focus() {}, click() {
       listeners['settings:click']?.({target: {closest: selector => selector === '[data-wb-section]' ? tab : null}});
@@ -452,7 +455,7 @@ test('the card is split into labelled groups but keeps one save', async () => {
   /* vm 上下文里的数组与宿主 realm 不同，比较前先过 plain()。 */
   const ids = plain(instance.state.container.groups.map(group => group.id));
   assert.deepEqual(ids, ['segment', 'style', 'cleanup', 'voice', 'voice_render', 'voice_engine',
-    'voice_limits', 'voice_primary', 'voice_extra', 'voice_channels', 'components', 'checks']);
+    'voice_limits', 'voice_primary', 'voice_extra', 'voice_asmr', 'voice_channels', 'components', 'checks']);
   assert.ok(plain(instance.state.container.groups.find(group => group.id === 'voice_engine').fields)
     .includes('voice_provider_id'));
   assert.ok(!ids.some(id => ['wakeup_direct', 'wakeup_interest', 'wakeup_members', 'wakeup_cold_group',
@@ -2445,6 +2448,81 @@ test('private text debounce order validation warning is suppressed when private_
   h.listeners['root:change']({target: textToggle});
   assert.match(h.slots.settings.innerHTML, /最短等待（900 毫秒）不能大于最长等待（200 毫秒）/);
   assert.match(h.slots.settings.innerHTML, /data-reply-debounce-fix="private"/);
+
+  h.page.unmount();
+});
+
+test('ASMR voice section renders collapsed by default, progressively discloses controls, saves changes, and indexes search aliases', async () => {
+  const h = await loaded(harness());
+  h.page.setExpressionModule('expression-voice');
+  const html = h.slots.settings.innerHTML;
+
+  /* Default: collapsed <details> card with 未启用 pill and all 6 sub-controls hidden. */
+  assert.match(html, /<details class="wb-group wb-group-collapsible(?: is-single-field)?" data-wb-group="voice_asmr">/);
+  assert.doesNotMatch(html, /<details class="wb-group wb-group-collapsible[^"]*" data-wb-group="voice_asmr" open>/);
+  assert.match(html, /ASMR 沉浸语音适配/);
+  assert.match(html, /<span class="wb-group-state is-off">未启用<\/span>/);
+  for (const field of [
+    'voice_asmr_mode',
+    'voice_asmr_reference_id',
+    'voice_asmr_dsp_profile',
+    'voice_asmr_ear_motion',
+    'voice_asmr_qq_stereo_mode',
+    'voice_asmr_room_tone',
+  ]) {
+    assert.match(html, new RegExp(`data-wb-row="${field}" hidden`));
+  }
+
+  /* Toggling voice_asmr_enabled ON opens the card, updates status pill, and reveals sub-controls. */
+  const asmrToggle = {
+    tagName: 'INPUT', type: 'checkbox', checked: true,
+    dataset: {wbField: 'voice_asmr_enabled'}, closest: () => null,
+  };
+  h.listeners['settings:change']({target: asmrToggle});
+  const onHtml = h.slots.settings.innerHTML;
+  assert.match(onHtml, /<details class="wb-group wb-group-collapsible" data-wb-group="voice_asmr" open>/);
+  assert.match(onHtml, /<span class="wb-group-state is-on">已启用<\/span>/);
+  assert.doesNotMatch(onHtml, /data-wb-row="voice_asmr_dsp_profile" hidden/);
+  assert.doesNotMatch(onHtml, /data-wb-row="voice_asmr_qq_stereo_mode" hidden/);
+
+  /* Select binaural profile and stereo MP3 file mode, then save. */
+  h.listeners['settings:change']({
+    target: {tagName: 'SELECT', value: 'binaural_ear', dataset: {wbField: 'voice_asmr_dsp_profile'}, closest: () => null},
+  });
+  h.listeners['settings:change']({
+    target: {tagName: 'SELECT', value: 'stereo_file', dataset: {wbField: 'voice_asmr_qq_stereo_mode'}, closest: () => null},
+  });
+  const saving = live(h).save(false);
+  await drains();
+  assert.equal(h.requests[1].route, 'group/reply/configure');
+  assert.deepEqual(plain(h.requests[1].body.changes), {
+    voice_asmr_enabled: true,
+    voice_asmr_dsp_profile: 'binaural_ear',
+    voice_asmr_qq_stereo_mode: 'stereo_file',
+  });
+  h.requests[1].resolve({
+    result: {operation_id: 'asmr-op', replayed: false},
+    status: status({
+      voice_asmr_enabled: true,
+      voice_asmr_dsp_profile: 'binaural_ear',
+      voice_asmr_qq_stereo_mode: 'stereo_file',
+    }, 'c'.repeat(64)),
+  });
+  await saving;
+
+  /* Search entries index all 7 ASMR fields with Chinese aliases and section id. */
+  const entries = h.page.searchEntries();
+  const byName = Object.fromEntries(entries.map(item => [item.field, item]));
+  for (const field of [
+    'voice_asmr_enabled', 'voice_asmr_mode', 'voice_asmr_reference_id',
+    'voice_asmr_dsp_profile', 'voice_asmr_ear_motion',
+    'voice_asmr_qq_stereo_mode', 'voice_asmr_room_tone',
+  ]) {
+    assert.equal(byName[field]?.section, 'voice_asmr', `${field} is indexed under voice_asmr`);
+  }
+  assert.ok(byName.voice_asmr_enabled.aliases.includes('ASMR'));
+  assert.ok(byName.voice_asmr_dsp_profile.aliases.includes('降齿音'));
+  assert.ok(byName.voice_asmr_qq_stereo_mode.aliases.includes('立体声 MP3 文件'));
 
   h.page.unmount();
 });

@@ -1,0 +1,44 @@
+# Third-Party Notices
+
+This repository includes clean-room implementations and compact reference assets
+compatible with third-party open-source audio specifications and libraries.
+
+## 1. Compact Near-Field Binaural HRIR Asset (`astrbot_host/audio/hrir_sadie2_compact.npz`)
+
+- **Bundled Asset Provenance**:
+  The bundled `astrbot_host/audio/hrir_sadie2_compact.npz` file (`~15 KB`, 7 azimuths
+  at `-90°, -45°, -20°, 0°, +20°, +45°, +90°`, 256 samples × 2 channels, float32 @
+  48 kHz) is a **clean-room analytically synthesized** near-field HRIR table generated
+  from standard published psychoacoustic equations (Woodworth–Schlosberg spherical-head
+  ITD, Brown & Duda 1998 spherical-head diffraction ILD, near-field acoustic proximity,
+  and minimum-phase pinna spectral shaping). No raw third-party audio recordings are
+  redistributed inside the default `.npz` file.
+- **SADIE II HRIR Database Compatibility & Attribution (CC-BY-4.0)**:
+  The 7-angle compact schema and optional user-supplied `.sofa` / `.npz` override loader
+  in `astrbot_host/audio/asmr_dsp.py` are designed for direct compatibility with the
+  **SADIE II Database** (Spatial Audio for Domestic Interactive Entertainment II)
+  published by the AudioLab, University of York:
+  - **Source**: University of York AudioLab — SADIE II Database
+    (<https://www.york.ac.uk/sadie-project/database.html>)
+  - **License**: Creative Commons Attribution 4.0 International (**CC-BY-4.0**,
+    <https://creativecommons.org/licenses/by/4.0/>)
+  - **Citation**: C. Armstrong, L. Thresh, D. Murphy, and G. Kearney, "A Perceptual
+    Evaluation of Individual and Non-Individual HRTFs: A Case Study of the SADIE II
+    Database," *Applied Sciences*, vol. 8, no. 11, 2029, 2018.
+  - Users who supply custom SADIE II `.sofa` or prebaked `.npz` HRIR overrides must
+    preserve the CC-BY-4.0 attribution above when redistributing derived audio assets.
+
+## 2. Algorithmic References & Runtime Dependencies
+
+- **Google Binamix** (<https://github.com/google/binamix>, **Apache-2.0**):
+  Referenced conceptually for overlap-add binaural convolution and smooth inter-frame
+  azimuth interpolation architecture. All DSP code in `astrbot_host/audio/asmr_dsp.py`
+  is an original clean-room implementation in NumPy.
+- **NumPy** (<https://numpy.org/>, **BSD-3-Clause**):
+  Used for FFT overlap-add convolution, near-field HRIR interpolation, dynamic
+  sibilance attenuation fallback, and peak limiting.
+- **FFmpeg** (<https://ffmpeg.org/>):
+  Invoked exclusively as an external runtime subprocess over in-memory stdin/stdout
+  pipes (`pipe:0` -> `pipe:1`) when present on the host; not bundled or statically
+  linked. When FFmpeg is unavailable, the DSP pipeline falls back transparently to
+  pure-NumPy mastering.

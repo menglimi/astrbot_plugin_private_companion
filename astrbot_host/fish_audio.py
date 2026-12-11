@@ -4,6 +4,7 @@ import asyncio
 from random import uniform
 import re
 
+from companion_v2.conversation.asmr_adapters import classify_fish_model_family
 from companion_v2.conversation.voice_markup import VOICE_LANGUAGES
 from companion_v2.system_prompts.catalog import DRAMA_DIRECTION, INDEXTTS_DIRECTION, S3_PRO_DIRECTION
 
@@ -166,18 +167,7 @@ _PAREN_CUE_RE = re.compile(r"\(\s*([A-Za-z][A-Za-z -]{1,24})\s*\)")
 
 def fish_model_family(model) -> str:
     """Classify a Fish Audio model identifier into its emotion-tag family."""
-    folded = str(model or "").strip().casefold()
-    if not folded:
-        return ""
-    if folded in _S3_PRO_MODELS or folded.startswith(("s3-", "s3.")):
-        return "s3_pro"
-    if folded == "drama-3" or folded.startswith("drama-3-"):
-        return "drama_3"
-    if folded in _S2_MODELS or folded.startswith(("s2-", "s2.")):
-        return "s2"
-    if folded in _S1_MODELS or folded.startswith(("s1-", "s1.", "speech-1.")):
-        return "s1"
-    return ""
+    return classify_fish_model_family(str(model or ""))
 
 
 def normalize_fish_emotion_cues(text: str, model: str) -> str:
@@ -216,6 +206,13 @@ def _is_fish_model(provider_type, model, expected):
 def _provider_model(provider, config):
     getter = getattr(provider, "get_model", None)
     return getter() if callable(getter) else config.get("model", "")
+
+
+def provider_model_name(provider) -> str:
+    """Best-effort live model identifier for any TTS provider without mutating state."""
+    config = getattr(provider, "provider_config", None)
+    config = config if isinstance(config, dict) else {}
+    return str(_provider_model(provider, config) or "").strip()
 
 
 def fish_provider_model(provider):

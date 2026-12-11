@@ -1,5 +1,6 @@
 """Keep speech performance controls out of display and intact across chunks."""
 
+from dataclasses import dataclass
 import re
 
 
@@ -7,15 +8,141 @@ VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)"
 VOICE_PROTOCOL_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
 VOICE_PROTOCOL_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
 VOICE_LANGUAGES = frozenset(("zh", "ja", "en"))
+VOICE_MODES = frozenset(("normal", "asmr"))
+VOICE_EARS = frozenset(("center", "left", "right", "pan_lr", "pan_rl"))
+VOICE_CLOSENESS_LEVELS = frozenset(("normal", "close", "whisper"))
+VOICE_PACES = frozenset(("normal", "slow"))
 _VOICE_LANGUAGE_ALIASES = {
     "zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "cn": "zh", "chinese": "zh",
     "ja": "ja", "ja-jp": "ja", "jp": "ja", "japanese": "ja",
     "en": "en", "en-us": "en", "en-gb": "en", "english": "en",
 }
 _VOICE_LANG_ATTR = re.compile(r"""(?:^|\s)lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_-]+))""", re.I)
+_VOICE_MODE_ATTR = re.compile(r"""(?:^|\s)mode\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))""", re.I)
+_VOICE_EAR_ATTR = re.compile(r"""(?:^|\s)ear\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))""", re.I)
+_VOICE_CLOSENESS_ATTR = re.compile(r"""(?:^|\s)closeness\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))""", re.I)
+_VOICE_PACE_ATTR = re.compile(r"""(?:^|\s)pace\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))""", re.I)
 SINGING_PROVIDER_CUE = "[singsing]"
 _SINGING_PROVIDER_CUE = re.compile(re.escape(SINGING_PROVIDER_CUE), re.I)
 _SINGING_BODY_CUE = re.compile(r"(?<!\[)\[singsing\](?!\]|\s*\()", re.I)
+
+
+@dataclass(frozen=True)
+class VoiceDeliveryCue:
+    """Immutable delivery metadata piggybacking on ``<pc_tts ...>`` attributes.
+
+    All fields are strictly normalized to finite protocol tokens and are never
+    emitted to user-visible chat text.
+    """
+
+    lang: str = ""
+    mode: str = "normal"
+    ear: str = "center"
+    closeness: str = "normal"
+    pace: str = "normal"
+
+    def __post_init__(self):
+        lang = self.lang.strip().lower() if isinstance(self.lang, str) else ""
+        lang = _VOICE_LANGUAGE_ALIASES.get(lang, "")
+        mode = self.mode.strip().lower() if isinstance(self.mode, str) else "normal"
+        mode = mode if mode in VOICE_MODES else "normal"
+        ear = self.ear.strip().lower() if isinstance(self.ear, str) else "center"
+        ear = ear if ear in VOICE_EARS else "center"
+        closeness = self.closeness.strip().lower() if isinstance(self.closeness, str) else "normal"
+        closeness = closeness if closeness in VOICE_CLOSENESS_LEVELS else "normal"
+        pace = self.pace.strip().lower() if isinstance(self.pace, str) else "normal"
+        pace = pace if pace in VOICE_PACES else "normal"
+        object.__setattr__(self, "lang", lang)
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "ear", ear)
+        object.__setattr__(self, "closeness", closeness)
+        object.__setattr__(self, "pace", pace)
+
+    @property
+    def is_asmr(self) -> bool:
+        return self.mode == "asmr"
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            not self.lang
+            and self.mode == "normal"
+            and self.ear == "center"
+            and self.closeness == "normal"
+            and self.pace == "normal"
+        )
+
+
+DEFAULT_VOICE_DELIVERY_CUE = VoiceDeliveryCue()
+_CLOSENESS_PRIORITY = {"normal": 0, "close": 1, "whisper": 2}
+
+
+def _extract_attr_token(pattern, attrs):
+    if not isinstance(attrs, str) or not attrs.strip():
+        return ""
+    match = pattern.search(attrs)
+    if match is None:
+        return ""
+    return (match.group(1) or match.group(2) or match.group(3) or "").strip().lower()
+
+
+def extract_voice_delivery_cue(attrs) -> VoiceDeliveryCue:
+    """Parse optional delivery attributes from a ``<pc_tts ...>`` opening tag.
+
+    Supports ``lang="zh|ja|en"``, ``mode="normal|asmr"``,
+    ``ear="center|left|right|pan_lr|pan_rl"``,
+    ``closeness="normal|close|whisper"``, and ``pace="normal|slow"``.
+    Unknown or omitted values fall back to safe defaults so legacy tags such as
+    ``<pc_tts>``, ``<pc_tts lang="ja">``, and ``<pc_tts style="sing">`` keep
+    100% backward compatibility.
+    """
+    if not isinstance(attrs, str) or not attrs.strip():
+        return DEFAULT_VOICE_DELIVERY_CUE
+    lang = extract_voice_language(attrs)
+    raw_mode = _extract_attr_token(_VOICE_MODE_ATTR, attrs)
+    raw_ear = _extract_attr_token(_VOICE_EAR_ATTR, attrs)
+    raw_closeness = _extract_attr_token(_VOICE_CLOSENESS_ATTR, attrs)
+    raw_pace = _extract_attr_token(_VOICE_PACE_ATTR, attrs)
+    mode = raw_mode if raw_mode in VOICE_MODES else "normal"
+    ear = raw_ear if raw_ear in VOICE_EARS else "center"
+    closeness = raw_closeness if raw_closeness in VOICE_CLOSENESS_LEVELS else "normal"
+    pace = raw_pace if raw_pace in VOICE_PACES else "normal"
+    if not lang and mode == "normal" and ear == "center" and closeness == "normal" and pace == "normal":
+        return DEFAULT_VOICE_DELIVERY_CUE
+    return VoiceDeliveryCue(lang=lang, mode=mode, ear=ear, closeness=closeness, pace=pace)
+
+
+def merge_voice_delivery_cues(items) -> VoiceDeliveryCue:
+    """Merge delivery cues across joined speech fragments deterministically."""
+    langs = set()
+    cues = []
+    for item in items or ():
+        if isinstance(item, VoiceDeliveryCue):
+            cue = item
+        else:
+            cue = getattr(item, "cue", None)
+            if not isinstance(cue, VoiceDeliveryCue):
+                explicit_lang = getattr(item, "lang", "")
+                cue = VoiceDeliveryCue(lang=explicit_lang) if explicit_lang else None
+        if cue is None:
+            continue
+        cues.append(cue)
+        if cue.lang:
+            langs.add(cue.lang)
+    merged_lang = next(iter(langs)) if len(langs) == 1 else ""
+    asmr_cues = [cue for cue in cues if cue.is_asmr]
+    if not asmr_cues:
+        return VoiceDeliveryCue(lang=merged_lang) if merged_lang else DEFAULT_VOICE_DELIVERY_CUE
+    ear = next((cue.ear for cue in asmr_cues if cue.ear != "center"), "center")
+    closeness = max((cue.closeness for cue in asmr_cues), key=lambda value: _CLOSENESS_PRIORITY.get(value, 0))
+    pace = "slow" if any(cue.pace == "slow" for cue in asmr_cues) else "normal"
+    return VoiceDeliveryCue(
+        lang=merged_lang,
+        mode="asmr",
+        ear=ear,
+        closeness=closeness,
+        pace=pace,
+    )
 
 
 def strip_singing_provider_cue(text):

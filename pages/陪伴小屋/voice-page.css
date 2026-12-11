@@ -222,6 +222,55 @@
 
 
 
+/* ASMR 沉浸语音适配：可折叠独立卡片，复用暖纸鼠尾草绿语义令牌。 */
+#replyWorkspace.expression-voice-focus details.wb-group-collapsible{
+  display:block;padding:0!important;overflow:hidden;
+  transition:border-color var(--motion-dur-enter,var(--dur)) var(--motion-ease-out,ease);
+}
+#replyWorkspace.expression-voice-focus details.wb-group-collapsible[open]{
+  border-color:var(--t-line-firm)!important;
+}
+#replyWorkspace.expression-voice-focus .wb-group-summary{
+  display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);
+  padding:var(--sp-4);cursor:pointer;list-style:none;
+}
+#replyWorkspace.expression-voice-focus .wb-group-summary:hover{
+  background:var(--t-surface-soft);
+}
+#replyWorkspace.expression-voice-focus .wb-group-summary::-webkit-details-marker{display:none}
+#replyWorkspace.expression-voice-focus .wb-group-summary-meta{
+  display:inline-flex;align-items:center;gap:var(--sp-2);flex:none;
+}
+#replyWorkspace.expression-voice-focus .wb-group-state{
+  padding:var(--sp-1) var(--sp-2);border-radius:var(--r-xs);
+  font-size:var(--fs-micro);font-weight:600;white-space:nowrap;
+}
+#replyWorkspace.expression-voice-focus .wb-group-state.is-on{
+  color:var(--t-ok-ink);background:var(--t-ok-quiet);
+}
+#replyWorkspace.expression-voice-focus .wb-group-state.is-off{
+  color:var(--t-text-faint);background:var(--t-surface-soft);
+}
+#replyWorkspace.expression-voice-focus .wb-group-chevron{
+  color:var(--t-text-faint);font-size:var(--fs-title);line-height:1;
+  transform:rotate(90deg);
+  transition:transform var(--motion-dur-expand,var(--dur)) var(--motion-ease-out,ease);
+}
+#replyWorkspace.expression-voice-focus details.wb-group-collapsible[open]>.wb-group-summary .wb-group-chevron{
+  transform:rotate(-90deg);
+}
+#replyWorkspace.expression-voice-focus details.wb-group-collapsible>.wb-fields{
+  padding:var(--sp-3) var(--sp-4) var(--sp-4);
+}
+@media(max-width:560px){
+  #replyWorkspace.expression-voice-focus .wb-group-summary{
+    align-items:flex-start;flex-direction:column;gap:var(--sp-2);padding:var(--sp-3);
+  }
+  #replyWorkspace.expression-voice-focus details.wb-group-collapsible>.wb-fields{
+    padding:var(--sp-3);
+  }
+}
+
 /* 全局语音默认值：折叠成一条状态摘要，避免和窗口设置混在一起。 */
 .expression-voice-workspace .voice-global{margin-top:var(--sp-3);padding:0!important;
   border:1px solid var(--t-line);border-radius:var(--r-md);background:var(--t-surface);

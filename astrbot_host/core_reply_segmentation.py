@@ -33,6 +33,7 @@ from companion_v2.conversation.voice_markup import (
     VOICE_PROTOCOL_GT,
     VOICE_PROTOCOL_LT,
     VOICE_TAG_NAME_PATTERN,
+    extract_voice_delivery_cue,
     extract_voice_language,
     strip_performance_controls,
     visible_speech,
@@ -41,8 +42,10 @@ from companion_v2.conversation.voice_reply import (
     AuthoredSpeech,
     VoiceReplyPolicy,
     detected_speech_language,
+    speech_delivery_cue,
     strip_breeze_body_cues,
     strip_voice_markup,
+    wrap_authored_speech,
 )
 from companion_v2.sources.privacy import redact_text
 from .core_reply import (
@@ -1451,9 +1454,10 @@ class _StreamingVoiceProtocolFilter:
         if self._voice_open is not None:
             spoken = "".join(self._voice_open["chunks"])
             if spoken.strip():
+                spoken_out = wrap_authored_speech(spoken, lang=self._voice_open["lang"], cue=self._voice_open.get("cue"))
                 spans.append((
                     self._voice_open["start"],
-                    spoken,
+                    spoken_out,
                     self._voice_open["lang"],
                     self._voice_open["singing"],
                 ))
@@ -1659,7 +1663,8 @@ class _StreamingVoiceProtocolFilter:
                     self._emit_visible(out, rem)
         if spoken.strip():
             span_index = len(self._voice_spans)
-            self._voice_spans.append((active["start"], spoken, lang, singing))
+            spoken_out = wrap_authored_speech(spoken, lang=lang, cue=active.get("cue"))
+            self._voice_spans.append((active["start"], spoken_out, lang, singing))
             if singing:
                 self._voice_singing = True
             if self._translate:
@@ -1714,9 +1719,11 @@ class _StreamingVoiceProtocolFilter:
                 self._resolve_pending_fallback(out, force=True)
                 self._close_active_voice(out)
                 self._flush_body(out)
+                cue = extract_voice_delivery_cue(attrs)
                 self._voice_open = {
                     "start": self._visible_len,
-                    "lang": extract_voice_language(attrs),
+                    "lang": cue.lang,
+                    "cue": cue,
                     "singing": bool(_STREAM_STYLE_SING_RE.search(attrs)),
                     "chunks": [],
                     "stripper": (
@@ -1961,7 +1968,7 @@ async def send_managed_core_stream(event, generator):
             if not spans:
                 return
             authored_spans = tuple(
-                (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
                 for offset, spoken, lang, _singing in spans
             )
             existing = core.get("_voice_authored")
@@ -2116,7 +2123,7 @@ async def send_managed_core_stream(event, generator):
                     if callable(renderer):
                         raw_spans = protocol.voice_spans()
                         spans = tuple(
-                            (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                            (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
                             for offset, spoken, lang, _singing in raw_spans
                         )
                         slot_specs = ()
@@ -2130,7 +2137,7 @@ async def send_managed_core_stream(event, generator):
                                     if r_sid == sid
                                 ]
                                 slot_spans = tuple(
-                                    (offset, AuthoredSpeech(spoken, lang=lang) if lang else spoken)
+                                    (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
                                     for offset, spoken, lang, _singing in raw_spans
                                     if any(s_off <= offset < e_off for s_off, e_off in slot_ranges)
                                 )

@@ -1548,6 +1548,29 @@ window.CompanionWorkbench = (() => {
         : `${heading}${groupHelp}`;
       const gridAttr = gridMode ? ` data-wb-grid="${e(gridMode)}"` : "";
       const singleClass = !journal && !policy && visibleNames.length === 1 ? " is-single-field" : "";
+      if (group.collapsible && !journal && !policy) {
+        const groupId = String(group.id || index);
+        const hasDirty = names.some(name => (s.base && s.draft?.[name] !== s.base[name])
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name)));
+        const hasPenetration = names.some(name => {
+          const d = tierResult?.details?.get?.(name);
+          return Boolean(d && (d.pinnedByDirty || d.penetratedBySearch));
+        });
+        const enabledOpen = Boolean(group.openWhenField && s.draft?.[group.openWhenField] === true);
+        const remembered = state.collapsibleOpen && Object.prototype.hasOwnProperty.call(state.collapsibleOpen, groupId)
+          ? Boolean(state.collapsibleOpen[groupId])
+          : null;
+        const isOpen = remembered !== null ? remembered : Boolean(group.defaultOpen || enabledOpen || hasDirty || hasPenetration);
+        const statePill = group.openWhenField
+          ? `<span class="wb-group-state ${enabledOpen ? "is-on" : "is-off"}">${enabledOpen ? "已启用" : "未启用"}</span>`
+          : "";
+        return `<details class="wb-group wb-group-collapsible${singleClass}" data-wb-group="${e(groupId)}"${isOpen ? " open" : ""}>`
+          + `<summary class="wb-group-summary" data-wb-collapsible-toggle="${e(groupId)}">`
+          + `<div class="wb-group-copy">${heading}${groupHelp}</div>`
+          + `<span class="wb-group-summary-meta">${statePill}<span class="wb-group-count">${visibleNames.length} 项</span>`
+          + `<span class="wb-group-chevron" aria-hidden="true">›</span></span></summary>`
+          + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></details>`;
+      }
       return `<section class="wb-group${singleClass}" data-wb-group="${e(group.id || index)}">${headerMarkup}`
         + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></section>`;
     };
@@ -1895,7 +1918,8 @@ window.CompanionWorkbench = (() => {
         members.forEach(name => declared.add(name));
         if (members.length) {
           groups.push({id: group.id || `g${index}`, title: group.title || "", help: group.help || "",
-                       fields: members});
+                       fields: members, collapsible: Boolean(group.collapsible),
+                       defaultOpen: Boolean(group.defaultOpen), openWhenField: group.openWhenField || ""});
         }
       }
       const rest = names.filter(name => !declared.has(name));
@@ -2572,6 +2596,17 @@ window.CompanionWorkbench = (() => {
       if (conflict) { resolveConflict(conflict.dataset.wbConflict, conflict.dataset.wbChoice); return; }
       const clearDate = event.target.closest("[data-wb-date-clear]");
       if (clearDate) { composeDateField(clearDate.dataset.wbDateClear, true); return; }
+      const collapsibleSummary = event.target.closest("[data-wb-collapsible-toggle]");
+      if (collapsibleSummary) {
+        const gId = collapsibleSummary.dataset.wbCollapsibleToggle;
+        const detailsEl = collapsibleSummary.closest("details");
+        if (gId && detailsEl) {
+          state.collapsibleOpen ||= {};
+          // Click fires before native <details> toggles its open attribute.
+          state.collapsibleOpen[gId] = !detailsEl.open;
+        }
+        return;
+      }
       const section = event.target.closest("[data-wb-section]");
       if (section) { selectSection(section.dataset.wbSection, true); return; }
       const removeWord = event.target.closest("[data-wb-word-remove]");
