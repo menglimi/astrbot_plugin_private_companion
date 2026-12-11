@@ -736,7 +736,11 @@ for (const r of entries) {
 
   /* Verify static attribute selectors referenced by entries actually exist in page JS sources */
   if (typeof loc.selector === "string" && loc.selector) {
-    const firstPart = loc.selector.split(",")[0].trim();
+    const selectorParts = vm.runInContext(`splitCssSelectorList(${JSON.stringify(loc.selector)})`, ctx);
+    if (selectorParts.length > 1 && loc.root && selectorParts[0] === loc.root) {
+      errors.push(`Comma-selector ancestor trap: ${g}.${field} lists root container "${loc.root}" first before trailing selectors (${loc.selector})`);
+    }
+    const firstPart = (selectorParts[0] || loc.selector.split(",")[0]).trim();
     const dataAttrMatch = firstPart.match(/^\[(data-[a-z0-9-]+)(?:="([^"]+)")?\]$/i);
     if (dataAttrMatch) {
       const [, attrName, attrVal] = dataAttrMatch;
@@ -1282,6 +1286,79 @@ if (!tiersApi || !wbApi || typeof wbApi.openCollapsibleGroup !== "function" || !
   }
   tiersApi._resetForTest();
 }
+
+/* Gate 7c: Comma-separated selector priority order & async child-field waiting guard */
+const waitTargetFnMatch = appSrcText.match(/function waitAndFocusTarget\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
+if (!waitTargetFnMatch || !waitTargetFnMatch[1].includes("queryPrioritySelector")) {
+  errors.push("Gate 7c: waitAndFocusTarget must delegate spec.selector lookup to queryPrioritySelector()");
+}
+if (waitTargetFnMatch && /scopeHost\.querySelector\s*\(\s*spec\.selector\s*\)/.test(waitTargetFnMatch[1])) {
+  errors.push("Gate 7c: waitAndFocusTarget must not pass raw comma-separated spec.selector to scopeHost.querySelector()");
+}
+const splitCheck = vm.runInContext(
+  `splitCssSelectorList(':is([data-x="a,b"], .c), [data-y=\\'d,e\\'], #fallback')`,
+  ctx
+);
+if (
+  !Array.isArray(splitCheck)
+  || splitCheck.length !== 3
+  || splitCheck[0] !== ':is([data-x="a,b"], .c)'
+  || splitCheck[1] !== "[data-y='d,e']"
+  || splitCheck[2] !== "#fallback"
+) {
+  errors.push(`Gate 7c: splitCssSelectorList broke quoted/grouped commas: ${JSON.stringify(splitCheck)}`);
+}
+const gate7cCheck = vm.runInContext(`(() => {
+  const errs = [];
+  const ancestorNode = { id: "qqEmojiReactPolicySection" };
+  const childNode = { id: "allowPrivateField" };
+  let childRendered = true;
+  const pokeHost = {
+    matches: sel => sel === "#pokePolicyWorkspace",
+    querySelector(sel) {
+      const s = String(sel || "").trim();
+      /* Raw CSS querySelector("child, ancestor") would match ancestor first in DOM order! */
+      if (s.includes(",")) return ancestorNode;
+      if (s === '#qqEmojiReactPolicySection [data-wb-field="allow_private"]') return childRendered ? childNode : null;
+      if (s === "#qqEmojiReactPolicySection") return ancestorNode;
+      return null;
+    },
+  };
+  const comboSel = '#qqEmojiReactPolicySection [data-wb-field="allow_private"], #qqEmojiReactPolicySection';
+  const hitRendered = queryPrioritySelector(pokeHost, comboSel, { allowFallback: false });
+  if (hitRendered !== childNode) {
+    errs.push("Gate 7c: comma-selector matched ancestor instead of higher-priority child field");
+  }
+  childRendered = false;
+  const hitWaiting = queryPrioritySelector(pokeHost, comboSel, { allowFallback: false });
+  if (hitWaiting !== null) {
+    errs.push("Gate 7c: comma-selector early-matched parent container instead of waiting for async child field");
+  }
+  const hitFinal = queryPrioritySelector(pokeHost, comboSel, { allowFallback: true });
+  if (hitFinal !== ancestorNode) {
+    errs.push("Gate 7c: comma-selector failed to fall back to trailing container on final attempt");
+  }
+  const matChild = { id: "retentionDays" };
+  let matRendered = false;
+  const matHost = {
+    matches: sel => sel === "#imageMaterialsWorkspace",
+    querySelector: sel => (matRendered && sel === '[data-im-retention-field="retention_days"]' ? matChild : null),
+  };
+  const matSel = '[data-im-retention-field="retention_days"], #imageMaterialsWorkspace';
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: false }) !== null) {
+    errs.push("Gate 7c: scopeHost.matches() early-matched workspace root before async child field rendered");
+  }
+  matRendered = true;
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: false }) !== matChild) {
+    errs.push("Gate 7c: failed to resolve async child field after render");
+  }
+  matRendered = false;
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: true }) !== matHost) {
+    errs.push("Gate 7c: failed to fall back to scopeHost on final attempt");
+  }
+  return errs;
+})()`, ctx);
+for (const e of gate7cCheck) errors.push(e);
 
 const summary = {
   cold_registry_count: coldCount,

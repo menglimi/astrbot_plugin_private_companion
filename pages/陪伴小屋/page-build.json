@@ -11,7 +11,7 @@
   "files": {
     "README.md": "0ef284ac92d44c21301cf0becdbf68ccf0af00ce0ca001cd5ae10e1ec4074796",
     "action-page.css": "a2c47c6c6eada037065813947b051503aed80df5521c1952f5e3b53f960b0cb0",
-    "app.js": "fd25bbe1362ad4c414f527e6b76b83d146e6006c195478f7b02e72ab62a35a77",
+    "app.js": "0eebbc4e70322333c328d7f66a9b422abc89ad26fc3d13e92b6835f8afef6cc7",
     "appearance-page.css": "094b6d3685f96d4d5b3f29481d3a2c66b754d615a5782a4894119aa6208b9506",
     "appearance-page.js": "0d9bd6f811d21fff256a566d7cded0e26ac929e0c34cae03628bb3be40395f9e",
     "assets/LUCIDE-LICENSE.txt": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
@@ -105,7 +105,7 @@
     "host-options.css": "1691089b6fe3173e669e45dc5d6316c8553fa190fa8c0bfa03ab3944ff7c53f3",
     "huawei-health-page.js": "2bcb535fa5c080d841ca278908fb032d2757d630158f7876573cfefd1f769463",
     "image-materials-page.js": "d34c31b1b3689986b2424fea0b34277745998dd068ea973469c3de1302255d59",
-    "index.html": "aae39317d605c04f2430c0e59e687489b99d867bfdc7eae92872e7d52731c223",
+    "index.html": "259af7338c136f567ec42fff25eb08f38dc47b61d84ebcf834dd7ec9eaf0149c",
     "laya-control-center.css": "570b81ad0277dcf94fc8f8a7db84490fcf20f02296d6144f39f8fda861e583db",
     "laya-control-center.js": "ae1239e3da0f7cfdcb4ebf7bcaf8d04cdd0f7eb749e4d3eaf83eb49c6bd0aa48",
     "layers-page.css": "e46d31e7f71ee94ddc5d26aee4a1d41676cf621cfb0c7c9e5542d6e6d1a75f0c",

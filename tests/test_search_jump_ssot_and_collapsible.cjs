@@ -444,3 +444,108 @@ test("PC-S5 Sticky-clearance CSS & double-rAF layout-settled scroll prevents sti
   assert.equal(h.scrollByCalls.length, 1, "second rAF must nudge scroll to clear sticky header");
   assert.equal(h.scrollByCalls[0].top, 24 - 74, "scrollBy delta must bring rect.top to stickyBottom");
 });
+
+test("PC-S6 Comma-separated selector priority order & async child-field waiting never early-match parent containers", async () => {
+  const h = createJumpHarness();
+
+  // 1. splitCssSelectorList respects quotes, escapes, [...], and (...)
+  const parts = h.run(`splitCssSelectorList(':is([data-label="a,b"], .alt), [data-key=\\'x,y\\'], #fallbackHost')`);
+  assert.deepEqual([...parts], [':is([data-label="a,b"], .alt)', "[data-key='x,y']", "#fallbackHost"]);
+
+  const makeFocusTarget = (id) => {
+    const classes = new Set();
+    return {
+      id,
+      isConnected: true,
+      tagName: "DIV",
+      offsetWidth: 160,
+      scrolled: 0,
+      focused: false,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      matches: () => false,
+      closest: () => null,
+      scrollIntoView() { this.scrolled += 1; },
+      focus() { this.focused = true; },
+      getBoundingClientRect: () => ({ top: 180, bottom: 240, height: 60, width: 320 }),
+    };
+  };
+
+  // 2. Priority order beats DOM ancestor order: '#qqEmojiReactPolicySection [data-wb-field="allow_private"], #qqEmojiReactPolicySection'
+  const ancestorSec = makeFocusTarget("qqEmojiReactPolicySection");
+  const childField = makeFocusTarget("allowPrivateField");
+  const pokeHost = {
+    ...makeFocusTarget("pokePolicyWorkspace"),
+    matches: sel => sel === "#pokePolicyWorkspace",
+    querySelector(sel) {
+      if (String(sel).includes(",")) return ancestorSec; // simulates native CSS DOM-order ancestor trap
+      if (sel === '#qqEmojiReactPolicySection [data-wb-field="allow_private"]') return childField;
+      if (sel === "#qqEmojiReactPolicySection") return ancestorSec;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  h.domBySelector.set("#pokePolicyWorkspace", pokeHost);
+  h.run(`waitAndFocusTarget({
+    root: "#pokePolicyWorkspace",
+    selector: '#qqEmojiReactPolicySection [data-wb-field="allow_private"], #qqEmojiReactPolicySection',
+    highlight: true,
+    maxAttempts: 4,
+  }, tokenTaskSettingsJump)`);
+  assert.equal(childField.scrolled, 1, "must scroll to higher-priority child field, not DOM-earlier ancestor");
+  assert.equal(childField.classList.contains("is-search-target"), true, "must highlight child field");
+  assert.equal(ancestorSec.scrolled, 0, "must NOT stop on ancestor container when child exists");
+
+  // 3. Async child-field waiting: '#imageMaterialsWorkspace' matches scopeHost immediately,
+  //    must WAIT across retries until async '[data-im-retention-field="retention_days"]' renders!
+  const retentionField = makeFocusTarget("retentionDaysField");
+  let asyncRendered = false;
+  let pollCount = 0;
+  const matHost = {
+    ...makeFocusTarget("imageMaterialsWorkspace"),
+    matches: sel => sel === "#imageMaterialsWorkspace",
+    querySelector(sel) {
+      pollCount += 1;
+      if (asyncRendered && sel === '[data-im-retention-field="retention_days"]') return retentionField;
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  h.domBySelector.set("#imageMaterialsWorkspace", matHost);
+  setTimeout(() => { asyncRendered = true; }, 110);
+  h.run(`waitAndFocusTarget({
+    root: "#imageMaterialsWorkspace",
+    selector: '[data-im-retention-field="retention_days"], #imageMaterialsWorkspace',
+    highlight: true,
+    maxAttempts: 8,
+  }, tokenTaskSettingsJump)`);
+  assert.equal(matHost.scrolled, 0, "must NOT early-match scopeHost on attempt 0 before async child renders");
+  assert.equal(retentionField.scrolled, 0);
+  await new Promise(resolve => setTimeout(resolve, 260));
+  assert.ok(pollCount >= 2, "must retry waiting for async child field");
+  assert.equal(retentionField.scrolled, 1, "must scroll to async-rendered retention field once available");
+  assert.equal(retentionField.classList.contains("is-search-target"), true, "must highlight async-rendered retention field");
+  assert.equal(matHost.scrolled, 0, "must never fall back to workspace root when async child renders in time");
+
+  // 4. Final-attempt fallback: when child NEVER renders, falls back cleanly on final attempt
+  const missingHost = {
+    ...makeFocusTarget("missingHost"),
+    matches: sel => sel === "#missingHost",
+    querySelector: sel => (sel === "#fallbackSection" ? ancestorSec : null),
+    querySelectorAll: () => [],
+  };
+  h.domBySelector.set("#missingHost", missingHost);
+  h.run(`waitAndFocusTarget({
+    root: "#missingHost",
+    selector: '[data-never-rendered="1"], #fallbackSection, #missingHost',
+    highlight: true,
+    maxAttempts: 1,
+  }, tokenTaskSettingsJump)`);
+  assert.equal(ancestorSec.scrolled, 0, "must still wait on attempt 0 before final attempt");
+  await new Promise(resolve => setTimeout(resolve, 140));
+  assert.equal(ancestorSec.scrolled, 1, "must fall back to #fallbackSection in priority order on final attempt");
+  assert.equal(missingHost.scrolled, 0, "must prefer #fallbackSection over trailing #missingHost");
+});

@@ -8876,6 +8876,57 @@ function ensureWeatherAuthPanelVisible(host,weatherAuthMode){
     if(typeof Event==='function')radio.dispatchEvent?.(new Event('change',{bubbles:true}));
   }
 }
+function splitCssSelectorList(selector){
+  const src=String(selector||'');
+  const parts=[];
+  let buf='';
+  let quote='';
+  let bracketDepth=0;
+  let parenDepth=0;
+  let escaped=false;
+  for(let i=0;i<src.length;i+=1){
+    const ch=src[i];
+    if(escaped){buf+=ch;escaped=false;continue;}
+    if(ch==='\\'){buf+=ch;escaped=true;continue;}
+    if(quote){
+      buf+=ch;
+      if(ch===quote)quote='';
+      continue;
+    }
+    if(ch==='"'||ch==="'"){quote=ch;buf+=ch;continue;}
+    if(ch==='['){bracketDepth+=1;buf+=ch;continue;}
+    if(ch===']'){bracketDepth=Math.max(0,bracketDepth-1);buf+=ch;continue;}
+    if(ch==='('){parenDepth+=1;buf+=ch;continue;}
+    if(ch===')'){parenDepth=Math.max(0,parenDepth-1);buf+=ch;continue;}
+    if(ch===','&&bracketDepth===0&&parenDepth===0){
+      const trimmed=buf.trim();
+      if(trimmed)parts.push(trimmed);
+      buf='';
+      continue;
+    }
+    buf+=ch;
+  }
+  const tail=buf.trim();
+  if(tail)parts.push(tail);
+  return parts;
+}
+function queryPrioritySelector(scopeHost,selector,{allowFallback=false}={}){
+  if(!scopeHost||typeof scopeHost.querySelector!=='function')return null;
+  const parts=splitCssSelectorList(selector);
+  if(!parts.length)return null;
+  const limit=parts.length>1&&!allowFallback?1:parts.length;
+  for(let i=0;i<limit;i+=1){
+    let found=null;
+    try{found=scopeHost.querySelector(parts[i]);}catch(_){found=null;}
+    if(found)return found;
+  }
+  if(parts.length===1||allowFallback){
+    for(let i=0;i<parts.length;i+=1){
+      try{if(scopeHost.matches?.(parts[i]))return scopeHost;}catch(_){}
+    }
+  }
+  return null;
+}
 function waitAndFocusTarget(spec,jump,attempt=0){
   if(jump!==tokenTaskSettingsJump||!spec)return;
   if(spec.navigationTicket!==undefined&&spec.navigationTicket!==navigationIntent)return;
@@ -8913,9 +8964,7 @@ function waitAndFocusTarget(spec,jump,attempt=0){
   if(tab&&tab.getAttribute?.('aria-selected')!=='true')tab.click();
   if(spec.weatherAuthMode)ensureWeatherAuthPanelVisible(scopeHost,spec.weatherAuthMode);
   if(spec.selector&&typeof scopeHost.querySelector==='function'){
-    let directNode=null;
-    try{directNode=scopeHost.querySelector(spec.selector);}catch(_){directNode=null;}
-    if(!directNode&&scopeHost.matches?.(spec.selector))directNode=scopeHost;
+    const directNode=queryPrioritySelector(scopeHost,spec.selector,{allowFallback:attempt>=maxAttempts});
     if(directNode){
       if(typeof spec.selectTarget==='function'){
         spec.selectTarget();
