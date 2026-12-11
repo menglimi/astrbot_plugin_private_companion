@@ -89,10 +89,8 @@ def _role_state_summary(app, context, at, *, role_global=False):
     if service is None:
         return None
     try:
-        if role_global:
-            record = service.records.get(context, "current")
-            if service.records.storage(context) != "role" or record.get("sources"):
-                return None
+        if role_global and service.records.storage(context) != "role":
+            return None
         state = service.read(context, at=at)
     except Exception:
         return None
@@ -104,20 +102,27 @@ def _role_state_summary(app, context, at, *, role_global=False):
     summary = {}
     if isinstance(values.get("energy"), int):
         summary["energy"] = values["energy"]
-    for key in ("sleep", "busy", "hunger", "health", "location"):
-        if isinstance(values.get(key), str) and values[key].strip():
-            summary[key] = values[key].strip()[:120]
-    mood_val = values.get("mood")
-    if isinstance(mood_val, str) and mood_val.strip():
-        summary["mood"] = mood_val.strip()[:120]
-    elif isinstance(mood_val, dict):
-        desc = mood_val.get("description")
-        if isinstance(desc, str) and desc.strip():
-            summary["mood"] = desc.strip()[:120]
-    conditions = [item.get("text", "").strip()[:120] for item in (values.get("conditions") or ())
-                  if isinstance(item, dict) and isinstance(item.get("text"), str) and item.get("text").strip()]
-    if conditions:
-        summary["conditions"] = conditions[:4]
+    if role_global and state.get("sources"):
+        from companion_v2.role_work.state.service import STATUS_LEVELS
+        for key in ("hunger_level", "sleep_level", "busy_level"):
+            value = values.get(key)
+            if isinstance(value, str) and value in STATUS_LEVELS[key]:
+                summary[key] = value
+    else:
+        for key in ("sleep", "busy", "hunger", "health", "location"):
+            if isinstance(values.get(key), str) and values[key].strip():
+                summary[key] = values[key].strip()[:120]
+        mood_val = values.get("mood")
+        if isinstance(mood_val, str) and mood_val.strip():
+            summary["mood"] = mood_val.strip()[:120]
+        elif isinstance(mood_val, dict):
+            desc = mood_val.get("description")
+            if isinstance(desc, str) and desc.strip():
+                summary["mood"] = desc.strip()[:120]
+        conditions = [item.get("text", "").strip()[:120] for item in (values.get("conditions") or ())
+                      if isinstance(item, dict) and isinstance(item.get("text"), str) and item.get("text").strip()]
+        if conditions:
+            summary["conditions"] = conditions[:4]
     if summary:
         summary["basis"] = "role_simulation"
         summary["updated_at"] = state.get("updated_at")

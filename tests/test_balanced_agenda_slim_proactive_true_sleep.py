@@ -23,7 +23,7 @@ from companion_v2.agenda.planning_config import (
     PLANNING_DENSITY_FULL_DAY,
     PLANNING_DENSITY_SPARSE,
 )
-from companion_v2.agenda.planning_inputs import _role_continuity_summary, capture
+from companion_v2.agenda.planning_inputs import _role_continuity_summary, _role_state_summary, capture
 from companion_v2.agenda.planning_output import evaluate_daily_plan_quality, themes_similar
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
@@ -197,6 +197,28 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIn("空档", attempts[1])
         self.assertEqual(res_retry["saved"], 4)
         await app.close()
+
+    def test_role_global_planning_keeps_only_structural_values_from_sourced_state(self):
+        role_state = SimpleNamespace(
+            records=SimpleNamespace(storage=lambda context: "role"),
+            read=lambda context, at: {
+                "state": "saved",
+                "updated_at": at.isoformat(),
+                "sources": ["validated source"],
+                "values": {
+                    "energy": 45, "hunger_level": "hungry", "sleep_level": "sleepy",
+                    "busy_level": "free", "busy": "来自私聊的细节",
+                    "health_level": "strained", "health": "私密身体感受",
+                },
+            },
+        )
+        summary = _role_state_summary(SimpleNamespace(role_state=role_state), object(), NOW, role_global=True)
+        self.assertEqual(summary["energy"], 45)
+        self.assertEqual(summary["hunger_level"], "hungry")
+        self.assertEqual(summary["sleep_level"], "sleepy")
+        self.assertNotIn("busy", summary)
+        self.assertNotIn("health_level", summary)
+        self.assertNotIn("health", summary)
 
     def test_role_global_sleep_residue_uses_last_nights_real_receipt(self):
         context = SimpleNamespace(
