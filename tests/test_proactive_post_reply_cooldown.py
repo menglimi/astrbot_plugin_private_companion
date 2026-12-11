@@ -431,6 +431,93 @@ class ProactivePostReplyCooldownTests(ContactScheduleFixture, unittest.IsolatedA
             expected_dedup="exact_repeat",
         )
 
+    async def _run_same_turn_review_race(self, *, during_judge):
+        _host, app, context = await self._setup_native_app(
+            idle_seconds=60, proactive_intensity_preset="custom",
+            enable_llm_proactive_persona_judge=True,
+        )
+        observations = NativeConversationObservations(app.messages)
+        turns = NativeConversationTurns(app.runtime)
+        event = _native_input(context, "same-turn-review", "给这两只猫取名字", self.clock.now())
+        turn_id = "core-reply:same-turn-review"
+        observations.capture_input(context, event, turn_id=turn_id)
+        prepared = {"context": context, "turn_id": turn_id, "instruction": event.instruction, "native_input": event}
+        sent_parts = ("我想了两个名字。", "白猫叫雪团，黑猫叫墨点。")
+        observations.capture_output(context, turn_id=turn_id, event_id=event.event_id,
+                                    text=sent_parts[1], at=self.clock.now())
+        for part in sent_parts:
+            observations.capture_output(context, turn_id=turn_id, event_id=event.event_id, text=part,
+                                        at=self.clock.now(), state="send_returned")
+        observations.capture_output(context, turn_id=turn_id, event_id=event.event_id,
+                                    text="这段只生成了。", at=self.clock.now())
+        turns.mark(prepared, "completed", at=self.clock.now())
+        self.advance(app, 120)
+
+        async def late_reply():
+            self.clock.advance(timedelta(seconds=1))
+            await asyncio.to_thread(
+                observations.capture_output, context, turn_id=turn_id, event_id=event.event_id,
+                text="名字就按这两个来。", at=self.clock.now(), state="send_returned",
+            )
+
+        judge_replies = []
+        async def compose_or_judge(envelope):
+            materials = {item.purpose: item.payload for item in envelope.original.context.materials}
+            if persona_judge.DRAFT_PURPOSE not in materials:
+                return answered('{"decision":"send","text":"我刚发现窗台上的栀子花开了。"}')
+            judge_replies.append(json.loads(materials.get(persona_judge.SAME_TURN_REPLY_PURPOSE, "null")))
+            if during_judge:
+                await late_reply()
+            return answered('{"decision":"send","score":98,"reason":"草稿是新话题"}')
+
+        before_dispatch_failures = []
+        async def platform_sender(envelope):
+            await late_reply()
+            try:
+                await asyncio.to_thread(envelope.before_dispatch)
+            except TaskError as error:
+                before_dispatch_failures.append(error.code)
+                return self.receipt(envelope, status="not_sent")
+            return self.receipt(envelope)
+
+        self.model_behavior = compose_or_judge
+        if not during_judge:
+            self.send_behavior = platform_sender
+        origin, _, event_input = app.contact_schedule._origin(context, turn_id, self.clock.now())
+        opportunity = self.opportunity("same-turn-review")
+        intent = self.intent(opportunity, sources=(event_input.source,))
+        task = (await app.proactive.contact(
+            context, opportunity, (intent,), role_instruction=event.instruction,
+            selection_seed=opportunity.opportunity_id, automatic_origin=origin,
+        )).unwrap().task
+
+        def resolved():
+            row = app.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE task_id = ?", (task.task_id,))
+            if row is not None:
+                document = json.loads(row["record_json"])
+                if document["decision"] != "judge_pending":
+                    return document
+            return None
+
+        await self.until(resolved)
+        self.assertEqual(judge_replies, [list(sent_parts)])
+        document = resolved()
+        if during_judge:
+            self.assertEqual(document["decision"], "skip", document)
+            self.assertEqual(document["skip_reason"], "reply_changed_during_review", document)
+            self.assertFalse(document["judge"]["allowed"])
+            self.assertIsNone(app.proactive._delivery_row(task.task_id))
+        else:
+            self.assertEqual(document["decision"], "send", document)
+            await self.delivery_state(app, task.task_id, "failed")
+            self.assertEqual(before_dispatch_failures, ["contact_duplicate"])
+
+    async def test_late_foreground_part_invalidates_persona_judge(self):
+        await self._run_same_turn_review_race(during_judge=True)
+
+    async def test_late_foreground_part_invalidates_proactive_dispatch(self):
+        await self._run_same_turn_review_race(during_judge=False)
+
     def test_legacy_turns_table_check_constraint_migrates_for_absorbed_state(self):
         conn = sqlite3.connect(":memory:")
         self.addCleanup(conn.close)

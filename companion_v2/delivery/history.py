@@ -443,6 +443,38 @@ class BackgroundHistory:
             page_limit = 16
         return native_reply
 
+    def native_turn_replies(self, context, turn_id, at):
+        """Read verified text sent in one native turn and its current fingerprint."""
+        from companion_v2.conversation.native_history import body, reference, rows
+        from companion_v2.conversation.native_observations import ASSISTANT_OWNER
+        from companion_v2.conversation.native_turns import turns_available
+
+        self._authorize(context, "proactive.contact", at)
+        if self.messages is None or not turns_available(self.runtime):
+            raise TaskError("contact_judge_history_unavailable", "native reply history is unavailable")
+        with self.runtime.read_snapshot(), validation_batch(self.runtime, at):
+            turn = self.runtime.read_one(
+                "SELECT observed_at, last_sent_at FROM conversation_native_turns WHERE turn_id = ? AND context_key = ?",
+                (turn_id, context.key),
+            )
+            if turn is None:
+                return (), digest(None)
+            parts = []
+            references = []
+            for row in reversed(rows(self.runtime, context, start=turn["observed_at"], end=stamp(at),
+                                     kind="assistant", turn_id=turn_id, limit=None)):
+                ref = reference(row)
+                try:
+                    item = body(self.messages, ref, context, at)
+                except (TaskError, ValueError, KeyError, TypeError):
+                    continue
+                if item["owner"] == ASSISTANT_OWNER:
+                    parts.append(item["text"])
+                    references.append((ref, item["delivered_at"]))
+            # The turn's send time also advances when a repeated segment reuses
+            # an existing text observation.
+            return tuple(parts), digest([turn["last_sent_at"], references])
+
     def verify_reply(self, reference, context, at, *, historical=False):
         if isinstance(reference, dict) and reference.get("kind") == "native_reply":
             from companion_v2.conversation.native_history import body

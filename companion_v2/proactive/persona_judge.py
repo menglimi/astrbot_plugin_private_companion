@@ -35,6 +35,7 @@ KIND = "proactive.judge"
 # its own material purpose and by the judge task that issues it.
 OUTPUT_FORMAT = "proactive_contact"
 DRAFT_PURPOSE = "proactive_draft"
+SAME_TURN_REPLY_PURPOSE = "current_turn_reply"
 DECISIONS = ("send", "drop", "rewrite")
 PRESCREEN_CHOICES = ("send", "drop", "needs_rewrite")
 DEFAULT_PRESCREEN_MIN_CONFIDENCE = 0.78
@@ -145,6 +146,12 @@ CROSS_TIMEZONE_JUDGE_INSTRUCTION = (
     "而草稿声称角色「刚醒」「刚起床」「准备吃早饭」，或与刚发出的主动消息/私聊直接自相矛盾，"
     "必须输出 drop（category=facts 或 timing）。"
 )
+SAME_TURN_REPLY_INSTRUCTION = (
+    "current_turn_reply 是触发本次机会的同一轮里，角色已经发出的普通回复分段，请按发送顺序合起来理解。"
+    "结合用户原请求，草稿主要在重新执行已答完的请求时，判 drop（category=duplicate）。"
+    "更换措辞、另给一组答案或附带一句邀约，仍属于重答。"
+    "确有新进展或补充了尚未回答的部分，可以放行。"
+)
 
 
 @dataclass(frozen=True)
@@ -180,6 +187,7 @@ class JudgeVerdict:
 JUDGE_DIALOGUE_TURN_LIMIT = 6
 JUDGE_DIALOGUE_MAX_CHARS = 1800
 JUDGE_HISTORY_ITEM_LIMIT = 3
+JUDGE_SAME_TURN_MAX_CHARS = 8192
 
 
 def _slim_judge_dialogue(dialogue):
@@ -281,6 +289,17 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction),
                                        now=history_anchor, timezone_name=timezone_name))
+    same_turn_replies = job.get("same_turn_replies")
+    if same_turn_replies:
+        remaining = JUDGE_SAME_TURN_MAX_CHARS
+        excerpts = []
+        for index, text in enumerate(same_turn_replies):
+            allowance = max(1, remaining // (len(same_turn_replies) - index))
+            excerpt = text if len(text) <= allowance else text[:allowance - 1] + "…"
+            excerpts.append(excerpt)
+            remaining -= len(excerpt)
+        materials.append(PromptMaterial("delivery.history", SAME_TURN_REPLY_PURPOSE,
+                                        json.dumps(excerpts, ensure_ascii=False)))
     if expression_rules:
         materials.extend(PromptMaterial("role.expression", "expression_style_rule", payload)
                          for payload in expression_rules)
@@ -300,6 +319,7 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
         continuity,
         DIALOGUE_INSTRUCTION if slim_dialogue else "",
         CONTEXT_INSTRUCTION,
+        SAME_TURN_REPLY_INSTRUCTION if same_turn_replies else "",
         MEMORY_INSTRUCTION if memory_materials else "",
         TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
         CROSS_TIMEZONE_JUDGE_INSTRUCTION if isinstance(role_local, dict) and role_local.get("timezone") else "",

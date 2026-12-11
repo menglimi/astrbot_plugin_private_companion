@@ -3859,6 +3859,19 @@ class ProactiveContacts:
             self.delivery_confirmed(row["delivery_id"])
         return len(rows)
 
+    @staticmethod
+    def _same_turn_review_id(context, origin, purpose, preferences):
+        if (context.scope.kind is not ScopeKind.PRIVATE or not isinstance(origin, dict)
+                or not preferences.values["dedup_last_message_enabled"]
+                or not preferences.dedup_applies(purpose, origin)):
+            return None
+        turn_id = origin.get("batch_id")
+        relationship = origin.get("relationship_event")
+        is_relationship_slot = isinstance(relationship, dict) and relationship.get("mode") == "slot"
+        if isinstance(turn_id, str) and turn_id.startswith("core-reply:") and (purpose == "chat" or is_relationship_slot):
+            return turn_id
+        return None
+
     def _judge_plan(self, job, body, preferences, at, *, memory_materials=()):
         """Decide whether this sealed body needs a model judgement before it may leave.
 
@@ -3884,14 +3897,19 @@ class ProactiveContacts:
         }
         if ready_memory:
             review_context["memory_digest"] = digest(ready_memory)
+        same_turn_id = None if job.administrator_test else self._same_turn_review_id(
+            job.context, job.automatic_origin, job.intent.purpose, preferences)
+        if same_turn_id is not None:
+            review_context["same_turn_request"] = job.request_hash
         signature = signature_for(job.intent.purpose, body, review_context=review_context)
         if job.intent.purpose in exempt_purposes(preferences):
             return JudgeVerdict("send", 100, "该联系目的按配置豁免主动人格判定", signature, True), None
-        cached = self.persona_judge.cached(job.context, signature, at,
-            ttl_minutes=values["proactive_persona_judge_cache_minutes"],
-            threshold=values["proactive_persona_judge_threshold"])
-        if cached is not None:
-            return cached, None
+        if same_turn_id is None:
+            cached = self.persona_judge.cached(job.context, signature, at,
+                ttl_minutes=values["proactive_persona_judge_cache_minutes"],
+                threshold=values["proactive_persona_judge_threshold"])
+            if cached is not None:
+                return cached, None
         if JUDGE_KIND not in self.gateway.router.profiles:
             return PersonaJudge.denied(signature, "judge_profile_unavailable",
                 reason="主动人格判定模型档未注册，本次不发送"), None
@@ -4146,6 +4164,14 @@ class ProactiveContacts:
         recent_timing = _recent_timing(
             dialogue, history, last_reply, at, timezone_name=preferences.values["quiet_timezone"],
         )
+        same_turn_id = None if data.get("administrator_test") else self._same_turn_review_id(
+            context, origin, data["purpose"], preferences)
+        same_turn_replies, reply_fingerprint = (), None
+        if same_turn_id is not None:
+            if self.history is None:
+                raise TaskError("contact_judge_history_unavailable", "native reply history is unavailable")
+            same_turn_replies, reply_fingerprint = await asyncio.to_thread(
+                self.history.native_turn_replies, context, same_turn_id, at)
         judge_memory = ()
         if not data.get("administrator_test"):
             judge_deadline = None
@@ -4187,6 +4213,7 @@ class ProactiveContacts:
                  "memory": judge_memory,
                  "records": records, "thought": data.get("thought_summary"),
                  "cause_id": run.task.task_id, "history": history, "dialogue": dialogue, "last_reply": last_reply,
+                 "same_turn_replies": same_turn_replies,
                  "awaiting_user_reply": self._awaiting_user_reply(last_reply, data.get("interaction")),
                  "unanswered_streak": unanswered_streak,
                  "unanswered_afterglow": afterglow_active,
@@ -4232,7 +4259,7 @@ class ProactiveContacts:
         threshold = preferences.values["proactive_persona_judge_threshold"]
         prescreen_verdict = None
         laya_resolver = getattr(self, "laya_decision_resolver", None)
-        if callable(laya_resolver):
+        if callable(laya_resolver) and not same_turn_replies:
             try:
                 laya_service = await asyncio.to_thread(laya_resolver, context)
             except Exception:
@@ -4530,6 +4557,18 @@ class ProactiveContacts:
                     if (document.get("decision") != "judge_pending"
                             or (document.get("judge") or {}).get("task_id") != run.task.task_id):
                         raise TaskError("contact_judge_unavailable", "draft already has a resolved judgement")
+                    reply_changed = False
+                    if allowed and reply_fingerprint is not None:
+                        _, current_fingerprint = self.history.native_turn_replies(context, same_turn_id, now_at)
+                        reply_changed = current_fingerprint != reply_fingerprint
+                        if reply_changed:
+                            allowed = False
+                            post_review_skip_reason = "reply_changed_during_review"
+                            generated = None
+                        elif send:
+                            document["reviewed_turn_reply"] = {
+                                "turn_id": same_turn_id, "fingerprint": reply_fingerprint,
+                            }
                     document.pop("pending_reaction_intent", None)
                     document.pop("pending_expression_review", None)
                     document.pop("pending_image_prompt", None)
@@ -4584,8 +4623,12 @@ class ProactiveContacts:
                     if generation is not None:
                         document["image_generation"] = generation
                     document["decision"] = "send" if send else "skip"
-                    document["judge"] = {**judge, "state": "resolved", "decision": decision, "score": score,
-                                         "reason": reason, "allowed": judge_allowed and review_failure is None, "cached": False,
+                    document["judge"] = {**judge, "state": "resolved",
+                                         "decision": "drop" if reply_changed else decision,
+                                         "score": 0 if reply_changed else score,
+                                         "reason": "普通回复在终审期间又发出了新分段，本稿判定已过期" if reply_changed else reason,
+                                         "allowed": judge_allowed and review_failure is None and not reply_changed,
+                                         "cached": False,
                                          "category": category, "rewritten": bool(allowed and rewrite_applied),
                                          "attempt_id": run.claim.attempt_id,
                                          "model_call_id": model_call_id or None,
@@ -5023,6 +5066,13 @@ class ProactiveContacts:
         if request.sequence == 0:
             if request.not_before != datetime.fromisoformat(data["opened_at"]):
                 raise TaskError("contact_delivery_changed", "first contact part must retain its original opening time")
+            reviewed = data.get("reviewed_turn_reply")
+            if reviewed is not None:
+                if self.history is None:
+                    raise TaskError("contact_judge_history_unavailable", "native reply history is unavailable")
+                _, current_fingerprint = self.history.native_turn_replies(request.context, reviewed["turn_id"], at)
+                if current_fingerprint != reviewed["fingerprint"]:
+                    raise TaskError("contact_duplicate", "the ordinary reply changed after the deduplication review")
         else:
             previous_request = self._part_request(row["contact_id"], request.context, data,
                 request.sequence - 1, datetime.fromisoformat(data["opened_at"]))

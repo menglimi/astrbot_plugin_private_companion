@@ -35,7 +35,7 @@ def reference_key(ref):
     return ref["kind"], ref["observation_id"]
 
 
-def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
+def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32):
     if not observations_available(runtime):
         return ()
     has_sends = table_exists(runtime, "conversation_native_sends")
@@ -50,10 +50,19 @@ def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
     if kind is not None:
         where.append("n.kind = ?")
         values.append(kind)
+    order = "n.effective_at DESC, n.rowid DESC"
+    if turn_id is not None:
+        where.append("n.turn_id = ?")
+        values.append(turn_id)
+        if has_sends:
+            order = "n.effective_at DESC, COALESCE(s.rowid, n.rowid) DESC"
     query = ("SELECT n.*, s.sent_at FROM conversation_native_observations n LEFT JOIN conversation_native_sends s USING(observation_id) "
              if has_sends else "SELECT n.*, NULL AS sent_at FROM conversation_native_observations n ")
-    query += "WHERE " + " AND ".join(where) + " ORDER BY n.effective_at DESC, n.rowid DESC LIMIT ?"
-    return resolve_rows_context(runtime, runtime.read_all(query, (*values, limit)))
+    query += "WHERE " + " AND ".join(where) + " ORDER BY " + order
+    if limit is not None:
+        query += " LIMIT ?"
+        values.append(limit)
+    return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
 
 
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):
