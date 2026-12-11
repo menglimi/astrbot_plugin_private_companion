@@ -328,7 +328,70 @@ def direct_image_locators(locators):
     return tuple(item for item in locators if not isinstance(item, _QuotedImages))
 
 
-def frozen_image_locators(event):
+def recent_bare_image_locators(event) -> tuple[NativeImageLocator, ...]:
+    """Return candidate locators from ``RecentBareImageCache`` attached to ``event``."""
+    from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+
+    getter = getattr(event, "get_extra", None)
+    payload = getter(RECENT_BARE_IMAGE_EXTRA) if callable(getter) else None
+    if not isinstance(payload, dict):
+        return ()
+    raw_locators = payload.get("locators")
+    if not isinstance(raw_locators, (list, tuple)):
+        return ()
+    normalized = []
+    for idx, item in enumerate(raw_locators):
+        if isinstance(item, NativeImageLocator):
+            normalized.append(replace(item, position=idx))
+            if len(normalized) >= MAX_INPUT_IMAGES:
+                break
+    return tuple(normalized)
+
+
+async def attach_recent_bare_images_to_request(event, request, *, source_recalled=None) -> int:
+    """Attach the latest same-speaker photo as temporary multimodal context.
+
+    Load through the native image path before handing bytes to AstrBot.
+    """
+    from astrbot.core.agent.message import ImageURLPart, TextPart
+    from companion_v2.conversation.native_tool_media import native_image_data
+    from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+
+    if event is None or request is None:
+        return 0
+    getter = getattr(event, "get_extra", None)
+    payload = getter(RECENT_BARE_IMAGE_EXTRA) if callable(getter) else None
+    if not isinstance(payload, dict):
+        return 0
+    locators = recent_bare_image_locators(event)
+    if not locators:
+        return 0
+    parts = getattr(request, "extra_user_content_parts", None)
+    if parts is None:
+        parts = []
+        request.extra_user_content_parts = parts
+    if not isinstance(parts, list):
+        return 0
+
+    image_id = "companion-recent-bare-image:0"
+    if any(isinstance(part, ImageURLPart) and part.image_url.id == image_id for part in parts):
+        return 0
+    loaded = await load_native_image(locators[-1])
+    if getter(RECENT_BARE_IMAGE_EXTRA) is not payload:
+        return 0
+    if source_recalled is not None and await source_recalled(payload["message_ids"][-1]):
+        return 0
+    url = f"data:{loaded.descriptor.mime_type};base64,{native_image_data(loaded)}"
+    parts.append(ImageURLPart(image_url=ImageURLPart.ImageURL(url=url, id=image_id)).mark_as_temp())
+    age_seconds = max(1, round(float(payload.get("age_seconds") or 1.0)))
+    parts.append(TextPart(text=(
+        f"[近期附图上下文] 当前发言人约 {age_seconds} 秒前发过这张图。"
+        "本轮需要看图时可直接查看，改图时可用 reference_indices=[0]。"
+    )).mark_as_temp())
+    return 1
+
+
+def frozen_image_locators(event, *, include_recent=False):
     """Freeze current attachments and quotes, in AstrBot's attachment order."""
     images, quotes = [], []
     for position, part in enumerate(getattr(getattr(event, "message_obj", None), "message", ())):
@@ -357,7 +420,11 @@ def frozen_image_locators(event):
             quotes.append(_QuotedImages(position, identifier, sender,
                 part.time if client is not None and type(part.time) is int and part.time > 0 else None,
                 embedded, event, client))
-    return (*images, *quotes)
+    if images or quotes:
+        return (*images, *quotes)
+    # When this message carries neither direct images nor replies, expose any
+    # same-speaker unconsumed bare images captured within the 45s window.
+    return recent_bare_image_locators(event) if include_recent else ()
 
 
 def _quote_sender(context, sender):
@@ -537,6 +604,13 @@ async def prepare_native_input_images(session, wrapper):
         return
     async def authorize():
         await session.authorize(wrapper)
+        from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+        payload = session.event.get_extra(RECENT_BARE_IMAGE_EXTRA)
+        if payload:
+            recalls = session.application.messages.recalls
+            message_id = payload["message_ids"][-1]
+            sender_id = session.prepared["native_input"].principal.native_account_id
+            await asyncio.to_thread(recalls.check, session.context.scope, message_id, sender_id)
     await _capture_native_images(session.application, session.prepared, session.image_locators,
                                  turn_id=session.turn_id, authorize_async=authorize)
 

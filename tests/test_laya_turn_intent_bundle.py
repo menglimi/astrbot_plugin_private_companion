@@ -100,6 +100,18 @@ def _bundle(**kwargs) -> TurnIntentBundle:
 
 
 class BundleCompositionAndPurityTests(unittest.TestCase):
+    def test_recent_image_reference_is_conditional_and_round_trips(self):
+        self.assertNotIn("group_image_reference", compose_turn_intent_questions(scope_kind="group"))
+        self.assertNotIn("group_image_reference", compose_turn_intent_questions(has_recent_group_image=True))
+        questions = compose_turn_intent_questions(scope_kind="group", has_recent_group_image=True)
+        bundle = parse_turn_intent_bundle(
+            _choice_answers({"group_image_reference": "recent_image"}),
+            asked_questions=questions, scope_kind="group",
+        )
+        self.assertTrue(bundle.has_head("group_image_reference"))
+        self.assertEqual(bundle.group_image_reference, "recent_image")
+        self.assertEqual(coerce_turn_intent_bundle(bundle.to_dict()), bundle)
+
     def test_minimal_private_turn_includes_only_four_core_heads(self):
         questions = compose_turn_intent_questions(
             scope_kind="private",

@@ -496,6 +496,16 @@ class CoreReplyFunctionTool(FunctionTool):
             reference_limit=reference_limit,
             image_values=effective_values,
         )
+        if action in ("image.generate", "image.edit"):
+            props = parameters.get("properties")
+            if isinstance(props, dict) and "caption" not in props:
+                props["caption"] = {
+                    "type": "string",
+                    "description": (
+                        "可选：附在成图同一气泡里的简短自然配文（群聊自动随图和引用一并发出，"
+                        "避免图文分离；留空则仅发图并在后续回复配文）。"
+                    ),
+                }
         portable_params = portable_tool_schema(parameters)
         fixed_prompt_guided = bool(
             effective_values and effective_values.get("fixed_prompt_mode") == "guide"
@@ -569,7 +579,7 @@ class CoreReplyToolSession:
         self.native_response = self.native_run_context = None
         self.native_calls = []
         from .core_reply_media import frozen_image_locators
-        self.image_locators = frozen_image_locators(event)
+        self.image_locators = frozen_image_locators(event, include_recent=True)
         semantic = getattr(application.tools, "semantic", None)
         original = _field(self.prepared, "native_input")
         if semantic is not None and original is not None:
@@ -1209,6 +1219,12 @@ class CoreReplyToolSession:
                     offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
             if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
+            hitchhike_caption = ""
+            if action in IMAGE_ACTIONS and isinstance(arguments, dict) and "caption" in arguments:
+                raw_caption = arguments.get("caption")
+                arguments = {k: v for k, v in arguments.items() if k != "caption"}
+                if isinstance(raw_caption, str):
+                    hitchhike_caption = " ".join(raw_caption.split()).strip()[:300]
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
             validate(arguments, schema)
@@ -1367,7 +1383,9 @@ class CoreReplyToolSession:
             images = result.pop("_images", ())
             if images:
                 if offered.owner == "external" and action in IMAGE_ACTIONS and result.get("state") == "succeeded":
-                    auto_outcome = await self._maybe_auto_send_generated_images(action, call_id, result, images)
+                    auto_outcome = await self._maybe_auto_send_generated_images(
+                        action, call_id, result, images, caption=hitchhike_caption,
+                    )
                     if auto_outcome is not None:
                         return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images_async
@@ -1411,14 +1429,23 @@ class CoreReplyToolSession:
             return "reply_interrupted"
         return None
 
-    async def _maybe_auto_send_generated_images(self, action, call_id, result, images):
+    async def _maybe_auto_send_generated_images(
+        self,
+        action,
+        call_id,
+        result,
+        images,
+        *,
+        caption: str = "",
+    ):
         """Deliver generated images directly when ``image_delivery_mode == 'auto_send'``.
 
         Every group delivery passes through ``enforce_group_image_review_gate``
         (fail-closed) before touching the platform wire so ``auto_send`` can
-        never bypass group NSFW image review. Also respects unified turn abort
-        predicates (recall / silent / soft-barge-in / interruption) and QQ send
-        pacing + delivery recording hooks.
+        never bypass group NSFW image review. Group auto-send images ALWAYS
+        carry ``Reply(id)`` quoting the requesting member's bubble via
+        ``prepare_core_reply_outbound_message`` and support optional caption
+        hitchhiking or bundled image+text delivery.
         """
         from companion_v2.conversation.media.output_settings import effective_settings
         try:
@@ -1443,11 +1470,12 @@ class CoreReplyToolSession:
             result["status_summary"] = "当前回复已中止（消息已撤回、静默或被打断），已取消图片自动发送。"
             return encode(result)
 
-        from astrbot.core.message.components import Image as _AstrImage
+        from astrbot.core.message.components import Image as _AstrImage, Plain as _AstrPlain
         from astrbot.core.message.message_event_result import MessageChain
         from .core_reply import assert_core_reply_connection
         from .core_reply_idempotency import record_core_reply_delivery
         from .core_reply_image_review_gate import enforce_group_image_review_gate
+        from .core_reply_outbound import prepare_core_reply_outbound_message
 
         encoded_images = await asyncio.to_thread(lambda: [(img, native_image_data(img)) for img in images])
         image_pairs = []
@@ -1475,6 +1503,46 @@ class CoreReplyToolSession:
             return encode(result)
 
         outbound = gate_outcome.message
+        allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
+        delivered_indices = [index for index, (comp, _, _) in enumerate(image_pairs) if id(comp) in allowed_ids]
+        delivered_count = len(delivered_indices)
+
+        clean_caption = " ".join(str(caption or "").split()).strip()[:300]
+        bundle_with_text = bool(prefs.get("image_bundle_with_first_text", False)) and not clean_caption
+        if bundle_with_text and delivered_count > 0:
+            pending_list = self.state.setdefault("_pending_auto_send_images", [])
+            if isinstance(pending_list, list):
+                pending_list.extend(list(getattr(outbound, "chain", ())))
+                self.state["_pending_auto_send_meta"] = {
+                    "action": action,
+                    "artifact_ids": tuple(result.get("artifact_ids") or ()),
+                    "delivered_indices": tuple(delivered_indices),
+                }
+                result["delivered"] = True
+                result["delivery_mode"] = "bundled_with_text"
+                result["bundled_with_first_text"] = True
+                result["delivered_image_count"] = delivered_count
+                result["status_summary"] = (
+                    f"图片已准备完毕（共 {delivered_count} 张），将随你的首条文字配文和引用锚点同气泡合发。"
+                    "请直接用自然语言配文回复，不要重复调用生图工具或 send_message_to_user。"
+                )
+                return encode(result)
+
+        if clean_caption and delivered_count > 0:
+            raw_parts = list(getattr(outbound, "chain", ()))
+            raw_parts.append(_AstrPlain(clean_caption))
+            derive = getattr(outbound, "derive", None)
+            outbound = derive(raw_parts) if callable(derive) else MessageChain(chain=raw_parts)
+
+        # Apply outbound quote/mention/order plan so group auto_send images ALWAYS
+        # carry Reply(id) quoting the requesting user's bubble (and order caption cleanly).
+        outbound = prepare_core_reply_outbound_message(
+            self.event,
+            self.prepared,
+            outbound,
+            force_group_quote_for_media=True,
+        )
+
         authorize_delivery = self.state.get("_authorize_delivery")
         if callable(authorize_delivery):
             await authorize_delivery()
@@ -1526,8 +1594,8 @@ class CoreReplyToolSession:
             tool=f"companion_v2_{action.replace('.', '_')}",
             target_session=getattr(self.event, "unified_msg_origin", ""),
             current_session=getattr(self.event, "unified_msg_origin", ""),
-            modality="media_only",
-            has_text=False,
+            modality="media_and_text" if clean_caption else "media_only",
+            has_text=bool(clean_caption),
             has_mention=False,
             has_media=True,
             finish_turn=False,
@@ -1536,9 +1604,6 @@ class CoreReplyToolSession:
         if "send_returns" in self.state:
             self.state["send_returns"] += 1
 
-        allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
-        delivered_indices = [index for index, (comp, _, _) in enumerate(image_pairs) if id(comp) in allowed_ids]
-        delivered_count = len(delivered_indices)
         artifact_ids = result.get("artifact_ids", ())
         if delivered_indices and len(artifact_ids) == len(image_pairs):
             from .core_reply_image_delivery import record_auto_generated_images
@@ -1546,13 +1611,21 @@ class CoreReplyToolSession:
         result["delivered"] = True
         result["delivery_mode"] = "auto_send"
         result["delivered_image_count"] = delivered_count
+        if clean_caption:
+            result["caption_delivered"] = True
         if gate_outcome.blocked_count > 0:
             result["blocked_image_count"] = gate_outcome.blocked_count
             result["image_review_reason"] = gate_outcome.notice
-        result["status_summary"] = (
-            f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
-            "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
-        )
+        if clean_caption:
+            result["status_summary"] = (
+                f"图片与配文已同气泡自动投递给当前会话（共 {delivered_count} 张，已带引用）。"
+                "请勿重复调用生图工具或重复发相同配文；若无需补充，简短自然收尾即可。"
+            )
+        else:
+            result["status_summary"] = (
+                f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
+                "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
+            )
         if prefs.get("inspect_generated_image", False):
             allowed_contents = [
                 ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)

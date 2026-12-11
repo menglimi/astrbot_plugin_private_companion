@@ -1,8 +1,10 @@
 """Apply captured V2 group reply decorations at AstrBot's send boundary."""
 
+from collections import OrderedDict
 from collections.abc import Mapping
 from datetime import datetime, timezone
 import logging
+import time
 
 from astrbot.core.message.components import At, AtAll, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
@@ -17,6 +19,93 @@ from .core_reply_presentation import CONTROL_TYPES
 
 logger = logging.getLogger(__name__)
 MEMORY_OUTGOING_SEGMENTS_EXTRA = "_memory_outgoing_segments"
+GROUP_INBOUND_SEQ_EXTRA = "_companion_v2_group_inbound_seq"
+GROUP_INBOUND_MONOTONIC_EXTRA = "_companion_v2_group_inbound_monotonic"
+DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD = 2
+DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS = 25.0
+_SCROLL_TRACKER_MAX_GROUPS = 512
+
+
+class GroupScrollDistanceTracker:
+    """Monotonic per-group message counter for adaptive scroll-distance auto-quoting.
+
+    Clean-room implementation: tracks how many newer group messages have arrived
+    since a target message entered the pipeline so delayed replies automatically
+    attach ``Reply(id)`` once the target has scrolled away.
+    """
+
+    def __init__(self, *, max_groups: int = _SCROLL_TRACKER_MAX_GROUPS) -> None:
+        self._max_groups = max(16, int(max_groups))
+        self._seqs: OrderedDict[str, int] = OrderedDict()
+
+    def observe_message(self, group_key: str) -> int:
+        key = str(group_key or "").strip()
+        if not key:
+            return 0
+        seq = self._seqs.get(key, 0) + 1
+        self._seqs[key] = seq
+        self._seqs.move_to_end(key)
+        while len(self._seqs) > self._max_groups:
+            self._seqs.popitem(last=False)
+        return seq
+
+    def current_seq(self, group_key: str) -> int:
+        key = str(group_key or "").strip()
+        return self._seqs.get(key, 0) if key else 0
+
+    def distance_since(self, group_key: str, inbound_seq: int) -> int:
+        if not group_key or inbound_seq <= 0:
+            return 0
+        current = self.current_seq(group_key)
+        return max(0, current - int(inbound_seq))
+
+    def clear(self) -> None:
+        self._seqs.clear()
+
+
+_GROUP_SCROLL_TRACKER = GroupScrollDistanceTracker()
+
+
+def group_scroll_distance_tracker() -> GroupScrollDistanceTracker:
+    """Return the process-wide bounded group scroll-distance tracker."""
+    return _GROUP_SCROLL_TRACKER
+
+
+def _resolve_scrolled_distance_and_elapsed(event, prepared, *, now: float | None = None) -> tuple[int, float]:
+    """Compute how many group messages scrolled past and elapsed seconds since arrival."""
+    scrolled = 0
+    elapsed = 0.0
+    if isinstance(prepared, Mapping):
+        explicit_scrolled = prepared.get("scrolled_count")
+        if type(explicit_scrolled) is int and explicit_scrolled > 0:
+            scrolled = explicit_scrolled
+        explicit_elapsed = prepared.get("elapsed_seconds")
+        if type(explicit_elapsed) in (int, float) and explicit_elapsed > 0:
+            elapsed = float(explicit_elapsed)
+    getter = getattr(event, "get_extra", None)
+    if scrolled == 0:
+        inbound_seq = (
+            prepared.get("group_inbound_seq")
+            if isinstance(prepared, Mapping) and type(prepared.get("group_inbound_seq")) is int
+            else (getter(GROUP_INBOUND_SEQ_EXTRA) if callable(getter) else None)
+        )
+        group_key = ""
+        if isinstance(prepared, Mapping):
+            group_key = str(prepared.get("group_scroll_key") or "").strip()
+        if not group_key:
+            group_key = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        if type(inbound_seq) is int and inbound_seq > 0 and group_key:
+            scrolled = _GROUP_SCROLL_TRACKER.distance_since(group_key, inbound_seq)
+    if elapsed <= 0.0:
+        inbound_ts = (
+            prepared.get("group_inbound_monotonic")
+            if isinstance(prepared, Mapping) and type(prepared.get("group_inbound_monotonic")) in (int, float)
+            else (getter(GROUP_INBOUND_MONOTONIC_EXTRA) if callable(getter) else None)
+        )
+        if type(inbound_ts) in (int, float) and inbound_ts > 0:
+            current_ts = time.monotonic() if now is None else float(now)
+            elapsed = max(0.0, current_ts - float(inbound_ts))
+    return scrolled, elapsed
 
 
 def resolve_multitarget_route(bundle, attrs):
@@ -210,13 +299,16 @@ def prepare_core_reply_outbound_message(
     *,
     segment_index=0,
     now: datetime | None = None,
+    force_group_quote_for_media: bool = False,
 ):
-    """Attach the sealed quote/@ plan and honor explicit component order."""
+    """Attach the sealed quote/@ plan, adaptive scroll-distance quote, and component order."""
     if (not isinstance(prepared, Mapping) or getattr(message, "type", None) in CONTROL_TYPES):
         return message
     settings = prepared.get("outbound_settings")
     if not isinstance(settings, Mapping):
-        return message
+        if not force_group_quote_for_media:
+            return message
+        settings = {}
     chain = getattr(message, "chain", None)
     if isinstance(message, str):
         chain = [Plain(message)]
@@ -225,6 +317,7 @@ def prepare_core_reply_outbound_message(
 
     text = message if isinstance(message, str) else sent_core_text(message)
     route = None
+    core = None
     try:
         core = event.get_extra("_companion_v2_core_reply_context")
         first_text_segment = core.get("outbound_first_text_segment", 0) if isinstance(core, dict) else 0
@@ -314,8 +407,83 @@ def prepare_core_reply_outbound_message(
         if (not (plan and plan.mentions) and inputs[0][1]
                 and settings.get("reply_mention_speaker_enabled", False)):
             native_mentions = (inputs[0][1],)
-    quote_id = native_quote or (plan.quote if plan else "")
+
+    # Resolve fallback anchor ID for group media auto_send and scroll-distance auto-quoting.
+    anchor_id = ""
+    if inputs and inputs[0][0]:
+        anchor_id = str(inputs[0][0]).strip()
+    elif (not isinstance(route, Mapping) or route.get("valid")):
+        raw_eid = prepared.get("event_id")
+        if isinstance(raw_eid, str) and raw_eid.strip():
+            anchor_id = raw_eid.strip()
+    has_behavior_plan = isinstance(core, dict) and bool(core.get("_behavior_plan"))
+    invalid_route = isinstance(route, Mapping) and not route.get("valid")
+
+    # Group auto_send generated images ALWAYS carry Reply(id) quoting the
+    # requester's bubble (unless explicitly directed by a behavior plan or
+    # group quoting is explicitly disabled).
+    forced_media_quote = ""
+    if (
+        force_group_quote_for_media
+        and prepared.get("channel") == "group"
+        and anchor_id
+        and not has_behavior_plan
+        and not invalid_route
+        and settings.get("reply_quote_group_enabled", True) is not False
+    ):
+        forced_media_quote = anchor_id
+
+    # Clean-room adaptive scroll-distance auto-quoting: when newer group
+    # messages have scrolled past (>= threshold) or reply latency exceeded
+    # elapsed threshold, automatically attach Reply(id) on the first visible
+    # reply segment so members know which bubble is being answered.
+    adaptive_quote = ""
+    if (
+        not forced_media_quote
+        and not (native_quote or (plan.quote if plan else ""))
+        and prepared.get("channel") == "group"
+        and anchor_id
+        and text.strip()
+        and is_first_for_route
+        and not has_behavior_plan
+        and not invalid_route
+        and settings.get("reply_quote_group_enabled", True) is not False
+    ):
+        auto_policy = str(settings.get("group_auto_quote_policy", "auto") or "auto").strip().lower()
+        if auto_policy != "never":
+            dist_threshold = settings.get(
+                "group_auto_quote_distance_threshold",
+                DEFAULT_GROUP_AUTO_QUOTE_DISTANCE_THRESHOLD,
+            )
+            elapsed_threshold = settings.get(
+                "group_auto_quote_elapsed_seconds",
+                DEFAULT_GROUP_AUTO_QUOTE_ELAPSED_SECONDS,
+            )
+            scrolled, elapsed = _resolve_scrolled_distance_and_elapsed(event, prepared)
+            if (
+                auto_policy == "always"
+                or (type(dist_threshold) is int and dist_threshold > 0 and scrolled >= dist_threshold)
+                or (type(elapsed_threshold) in (int, float) and elapsed_threshold > 0 and elapsed >= float(elapsed_threshold))
+            ):
+                adaptive_quote = anchor_id
+
+    quote_id = native_quote or (plan.quote if plan else "") or forced_media_quote or adaptive_quote
     output = list(chain)
+
+    # Optional bundled image+text delivery: if an auto_send image was deferred
+    # to coalesce with the first visible text segment, attach it here cleanly.
+    if (
+        isinstance(core, dict)
+        and text.strip()
+        and is_first_for_route
+        and not invalid_route
+        and core.get("_pending_auto_send_images")
+    ):
+        pending_imgs = core.pop("_pending_auto_send_images", None)
+        if isinstance(pending_imgs, list) and pending_imgs:
+            output.extend(pending_imgs)
+            core["_pending_auto_send_bundled"] = True
+
     quote = bool(quote_id) and not any(isinstance(component, Reply) for component in output)
     mentions = [account for account in (behavior_mentions or native_mentions or (plan.mentions if plan else ()))
                 if not any(isinstance(component, At)
