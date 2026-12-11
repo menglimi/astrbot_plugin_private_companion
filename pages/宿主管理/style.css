@@ -177,6 +177,7 @@
   }
 }
 * { box-sizing: border-box; }
+html, body { overflow-x: clip; }
 body { margin: 0; min-width: 0; background: var(--page); }
 button { font: inherit; }
 .shell { width: min(1180px, calc(100% - 32px)); margin: 0 auto; padding: 24px 0 56px; container-type: inline-size; container-name: host-shell; }
@@ -599,9 +600,19 @@ dialog::backdrop { animation: fade .3s both; }
   .topology-summary { width: 100%; flex-direction: row; flex-wrap: wrap; justify-content: space-between; }
   .topology-counts { white-space: normal; overflow-wrap: anywhere; }
 }
+@media (max-width: 640px) {
+  .shell { width: 100%; padding: 10px 8px calc(28px + env(safe-area-inset-bottom, 0px)); overflow-x: clip; }
+  .status-panel, .actions-panel { padding: 14px 12px; }
+  #close-session-manager { width: 44px; height: 44px; }
+  .shared-model-fallback-chain button,
+  .shared-model-select select,
+  .session-window-link-controls select,
+  .status-actions button,
+  .actions-panel button { min-height: 44px; }
+}
 @media (max-width: 520px) {
-  :root[data-density] { --pad: 15px; }
-  .topology-panel { padding: 18px 15px 15px; }
+  :root[data-density] { --pad: 12px; }
+  .topology-panel { padding: 14px 12px; }
   .topology-column { padding: 10px; }
   .topology-session-filter,
   .session-window-link-actions button { min-height: 44px; }

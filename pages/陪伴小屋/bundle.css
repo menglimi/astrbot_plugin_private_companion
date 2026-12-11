@@ -17709,10 +17709,12 @@ body.reduce-motion :is(.model-stale-banner,.model-stale-body,.model-stale-toggle
   .product-scope-fields{flex-direction:column;gap:var(--sp-2)}
   .product-scope-actions>span{flex-basis:100%}
   .product-domain-grid{grid-template-columns:minmax(0,1fr)}
-  .product-workspace{border-radius:var(--r-sm)}
+  .product-workspace{border-inline:0;border-radius:var(--r-sm)}
   .product-growth-form{padding:var(--sp-4)}
-  .product-workspace-frame{min-height:750px}
-  .product-scope-actions .button{min-height:40px}
+  .product-workspace-frame{min-height:min(620px,75dvh)}
+  .product-scope-actions .button,
+  .product-growth-actions .button,
+  .role-context select{min-height:44px}
 }
 
 body.room-editing .product-scope{display:none}
