@@ -331,6 +331,21 @@ def core_image_tools(session, offered):
 
 
 _EXPLICIT_TIME_CUE_RE = None
+_EXPLICIT_WEATHER_CUE_RE = None
+_EXPLICIT_LIGHTING_OR_BACKDROP_RE = None
+_EXPLICIT_SCENE_SETTING_RE = None
+_REFERENCE_DRIVEN_EDIT_ROLES = frozenset({
+    "pose",
+    "edit_source",
+    "edit_mask",
+    "style",
+    "composition",
+    "scene",
+    "continuity",
+    "background",
+    "layout",
+    "reference",
+})
 
 
 def _parse_iso_timestamp(value):
@@ -349,25 +364,77 @@ def _parse_iso_timestamp(value):
 
 
 def _has_explicit_time_cue(prompt):
-    import re
     global _EXPLICIT_TIME_CUE_RE
     if _EXPLICIT_TIME_CUE_RE is None:
         _EXPLICIT_TIME_CUE_RE = re.compile(
-            r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|daytime|daylight|sunlight|sunny|golden\s+hour)\b"
-            r"|夜|晚上|深夜|凌晨|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳",
+            r"\b(?:night|nighttime|midnight|evening|sunset|dusk|dawn|sunrise|morning|noon|midday|afternoon|daytime|daylight|sunlight|sunlit|sunny|golden\s+hour|moonlight|moonlit|starry)\b"
+            r"|夜|晚上|深夜|凌晨|黄昏|傍晚|日落|夕阳|清晨|早上|早晨|上午|中午|正午|下午|午后|白天|日间|日光|阳光|大太阳|月光|星空",
             re.IGNORECASE,
         )
     return bool(_EXPLICIT_TIME_CUE_RE.search(prompt or ""))
 
 
+def _has_explicit_lighting_or_backdrop(prompt):
+    """Detect explicit lighting direction, studio backdrop, or sky lighting already authored."""
+    global _EXPLICIT_LIGHTING_OR_BACKDROP_RE
+    if _EXPLICIT_LIGHTING_OR_BACKDROP_RE is None:
+        _EXPLICIT_LIGHTING_OR_BACKDROP_RE = re.compile(
+            r"\b(?:lighting|backlighting|backlight|rim\s+light(?:ing)?|dramatic\s+light(?:ing)?|"
+            r"studio\s+light(?:ing)?|neon\s+light(?:ing)?|candlelight|warm\s+light(?:ing)?|"
+            r"cool\s+light(?:ing)?|natural\s+light(?:ing)?|ambient\s+light(?:ing)?|"
+            r"simple\s+background|white\s+background|plain\s+background|solid\s+background|"
+            r"transparent\s+background|gradient\s+background|black\s+background)\b"
+            r"|未开灯|开灯|逆光|背光|侧光|柔光|暖光|冷光|霓虹|影棚光|纯色背景|白底|黑底|透明背景",
+            re.IGNORECASE,
+        )
+    return bool(_EXPLICIT_LIGHTING_OR_BACKDROP_RE.search(prompt or ""))
+
+
 def _has_explicit_weather_cue(prompt):
-    import re
-    return bool(re.search(
-        r"\b(?:rain|rainy|raining|drizzle|downpour|snow|snowy|snowing|blizzard|fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|clear\s+sky)\b"
-        r"|雨|雪|阴天|多云|雾|霾|晴天|晴朗|阳光|雷暴|暴风",
-        prompt or "",
-        re.IGNORECASE,
-    ))
+    global _EXPLICIT_WEATHER_CUE_RE
+    if _EXPLICIT_WEATHER_CUE_RE is None:
+        _EXPLICIT_WEATHER_CUE_RE = re.compile(
+            r"\b(?:rain|rainy|raining|raindrops|drizzle|downpour|snow|snowy|snowing|blizzard|"
+            r"fog|foggy|mist|misty|overcast|cloudy|storm|stormy|thunderstorm|sunny|clear\s+sky|"
+            r"cloudy\s+sky|stormy\s+sky|dramatic\s+sky)\b"
+            r"|雨|雪|阴天|多云|雾|霾|晴天|晴朗|阳光|雷暴|暴风",
+            re.IGNORECASE,
+        )
+    return bool(_EXPLICIT_WEATHER_CUE_RE.search(prompt or ""))
+
+
+def _has_explicit_scene_setting(prompt):
+    """Detect prompts that already specify an explicit outdoor/studio/non-default setting."""
+    global _EXPLICIT_SCENE_SETTING_RE
+    if _EXPLICIT_SCENE_SETTING_RE is None:
+        _EXPLICIT_SCENE_SETTING_RE = re.compile(
+            r"\b(?:outdoors?|simple\s+background|white\s+background|plain\s+background|"
+            r"transparent\s+background|solid\s+background|gradient\s+background|"
+            r"cloudy\s+sky|stormy\s+sky|blue\s+sky|night\s+sky|starry\s+sky|dramatic\s+sky)\b"
+            r"|室外|户外|纯色背景|白底|黑底|透明背景",
+            re.IGNORECASE,
+        )
+    return bool(_EXPLICIT_SCENE_SETTING_RE.search(prompt or ""))
+
+
+def _is_reference_driven_image_edit(action, arguments):
+    """Return True when image.edit targets an existing artifact or user reference image."""
+    if action != "image.edit" or not isinstance(arguments, Mapping):
+        return False
+    if arguments.get("artifact_id"):
+        return True
+    if str(arguments.get("subject_mode") or "").strip().lower() == "edit_preserve":
+        return True
+    ref_indices = arguments.get("reference_indices")
+    if isinstance(ref_indices, (list, tuple)) and len(ref_indices) > 0:
+        return True
+    ref_roles = arguments.get("reference_roles")
+    if isinstance(ref_roles, (list, tuple, set)):
+        for raw_role in ref_roles:
+            role = str(getattr(raw_role, "value", raw_role) or "").strip().lower()
+            if role in _REFERENCE_DRIVEN_EDIT_ROLES:
+                return True
+    return False
 
 
 def scene_time_constraint(clock):
@@ -445,10 +512,10 @@ def scene_visual_hint(clock, weather=None, *, include_time=True, include_weather
 
 
 def should_attach_image_scene_context(action, arguments):
-    """Skip scene lookup & hints for mask edits and existing-artifact edits."""
+    """Skip scene lookup & hints for mask edits, artifact edits, and reference-driven edits."""
     if action not in {"image.generate", "image.edit"} or not isinstance(arguments, dict):
         return False
-    if action == "image.edit" and arguments.get("artifact_id"):
+    if _is_reference_driven_image_edit(action, arguments):
         return False
     return True
 
@@ -595,8 +662,20 @@ async def prefetch_image_scene_context(session):
             )
             if ext_brief:
                 extension_visual_brief = ext_brief
-                guidance = f"{guidance} 当前场景氛围参考：{ext_brief}".strip()
-                visual_hint = f"{visual_hint}, {ext_brief}" if visual_hint else ext_brief
+                guidance = (
+                    f"{guidance} 当前默认位置氛围参考（仅适用于角色当下日常自拍，"
+                    f"用户附图改图/Cosplay 或已指定其他场景时不要套用）：{ext_brief}"
+                ).strip()
+                compat_visual_hint = scene_visual_hint(
+                    clock,
+                    valid_weather,
+                    include_time=not (
+                        _has_explicit_time_cue(ext_brief)
+                        or _has_explicit_lighting_or_backdrop(ext_brief)
+                    ),
+                    include_weather=not _has_explicit_weather_cue(ext_brief),
+                )
+                visual_hint = f"{compat_visual_hint}, {ext_brief}" if compat_visual_hint else ext_brief
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -684,25 +763,39 @@ def append_image_scene_context(session, action, arguments):
     # per-turn note, it already applied time/weather, mirror framing, and user overrides.
     if state.get("_image_scene_turn_note_delivered"):
         return
+    # Implicit inbound-attachment image.edit (prompt-only edit with attached images
+    # and no saved reference_ids) edits the user's picture directly; never inject
+    # ambient room/time/weather cues into it.
+    if (
+        action == "image.edit"
+        and arguments.get("reference_indices") is None
+        and not arguments.get("reference_ids")
+        and bool(getattr(session, "image_locators", ()))
+    ):
+        return
     cues = []
     if state.get("_image_mirror_selfie") or detect_mirror_selfie(prompt):
         mirror_cue = "full-length mirror selfie framing, phone held cleanly without covering face"
         if "mirror selfie" not in prompt.lower() and "镜" not in prompt:
             cues.append(mirror_cue)
+    # Never blindly splice raw extension location briefs (e.g. extension-provided
+    # default room descriptions) onto backend image prompts: they belong exclusively
+    # in the LLM turn-note guidance so the model can translate or ignore them when
+    # authoring outdoor, fictional, cosplay, or custom-scene prompts.
+    has_explicit_scene = _has_explicit_scene_setting(prompt)
+    has_explicit_lighting = _has_explicit_time_cue(prompt) or _has_explicit_lighting_or_backdrop(prompt)
+    has_explicit_weather = _has_explicit_weather_cue(prompt)
     clock = state.get("_image_scene_clock")
     weather = state.get("_image_scene_weather")
-    if isinstance(clock, Mapping) or isinstance(weather, Mapping):
+    if not has_explicit_scene and (isinstance(clock, Mapping) or isinstance(weather, Mapping)):
         scene_cue = scene_visual_hint(
             clock,
             weather,
-            include_time=not _has_explicit_time_cue(prompt),
-            include_weather=not _has_explicit_weather_cue(prompt),
+            include_time=not has_explicit_lighting,
+            include_weather=not (has_explicit_weather or has_explicit_lighting),
         )
         if scene_cue:
             cues.append(scene_cue)
-    ext_brief = state.get("_image_scene_extension_visual_brief")
-    if isinstance(ext_brief, str) and ext_brief.strip():
-        cues.append(ext_brief.strip()[:160])
     hint = ", ".join(cues)
     if not hint:
         return
