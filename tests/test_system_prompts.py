@@ -92,8 +92,7 @@ def test_tts_provider_direction_uses_the_role_override():
 
 def test_reply_policy_override_replaces_editable_body_while_keeping_private_reply_protocol():
     from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
-    from astrbot_host.core_reply_perception import inject_core_reply_perception_policy
-    from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
+    from astrbot_host.core_reply_perception import SLIM_PRIVATE_REPLY_INSTRUCTION, inject_core_reply_perception_policy
 
     def run_inject(perception_policy):
         extra = {CORE_REPLY_CONTEXT_EXTRA: {"prepared": {"perception_policy": perception_policy}}}
@@ -104,16 +103,16 @@ def test_reply_policy_override_replaces_editable_body_while_keeping_private_repl
 
     default_prompt = run_inject(None)
     assert catalog.CORE_REPLY_POLICY in default_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in default_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in default_prompt
 
     custom_prompt = run_inject("自定义感知与媒体边界")
     assert "自定义感知与媒体边界" in custom_prompt
     assert catalog.CORE_REPLY_POLICY not in custom_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in custom_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in custom_prompt
 
     disabled_prompt = run_inject("")
     assert catalog.CORE_REPLY_POLICY not in disabled_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in disabled_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in disabled_prompt
 
 
 def test_proactive_judge_prompt_includes_anti_boilerplate_rewrite_and_honors_override():

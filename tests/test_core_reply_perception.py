@@ -3,7 +3,11 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart
+try:
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
@@ -26,10 +30,11 @@ class Event:
         return self.extra.get(key, default)
 
 
-def prepared(*, options=(True, True, True), route="chat-route", guidance=""):
+def prepared(*, options=(True, True, True), route="chat-route", guidance="", diagnostics=False):
     return {
         "context": NS(scope=NS(platform="qq-main")),
         "perception_options": options,
+        "diagnostic_route_enabled": diagnostics,
         "perception_context": json.dumps({"current_local_time": {"period": "晚上"}},
                                           ensure_ascii=False),
         "perception_instructions": ("时间只在相关时自然使用。",),
@@ -139,7 +144,9 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         )
         native_context = NS(get_provider_by_id=Mock(return_value=provider),
                             get_using_provider_async=AsyncMock())
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(guidance="只在自然时顺带提起时间。")}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {
+            "prepared": prepared(guidance="只在自然时顺带提起时间。", diagnostics=True),
+        }
         request = NS(system_prompt="AstrBot 人格", model=None, image_urls=["image"], audio_urls=[],
                      func_tool=NS(tools=[object()]), extra_user_content_parts=[])
 
@@ -147,7 +154,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         await inject_core_reply_perception_context(event, request, native_context=native_context)
         payload = perception_payload(request)
 
-        self.assertIn("若包含角色当前状态", request.system_prompt)
+        self.assertIn("把当下状态融进语气", request.system_prompt)
         self.assertNotIn("只在自然时顺带提起时间", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
         self.assertNotIn("qwen-chat-alias", request.system_prompt)
@@ -186,7 +193,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         for route, provider in (("route-a", provider_a), ("route-b", provider_b)):
             event = Event()
             event.extra["selected_provider"] = route
-            turn = prepared(route=route, guidance="只在适合时提到" + route)
+            turn = prepared(route=route, guidance="只在适合时提到" + route, diagnostics=True)
             turn["stable_prompt_instruction"] = "固定角色档案与表达规则"
             turn["perception_instructions"] = ("按本轮时区接话：" + route,)
             turn["perception_context"] = json.dumps({"current_local_time": {"period": route}},
@@ -250,8 +257,8 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja",
                                   provider_id="default-voice", ja_provider_id="fish-ja",
                                   foreign_text_mode="translation")
-        turn = prepared()
-        turn.update(voice_reply_policy=policy, configured_voice_reply_policy=policy)
+        turn = prepared(diagnostics=True)
+        turn.update(voice_reply_policy=policy, configured_voice_reply_policy=policy, zone_c_format="scene")
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
         native = NS(get_provider_by_id=Mock(side_effect=lambda key: voice if key == "fish-ja" else chat),
                     get_all_tts_providers=lambda: [voice], get_using_tts_provider_async=AsyncMock(),
@@ -273,7 +280,10 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(route["drama_3_directions"])
         self.assertFalse(route["verified_server_model"])
         self.assertFalse(route["host_tts_enabled"])
-        self.assertEqual(perception_payload(request)["environment"]["chat_route"]["model"], "gpt-4.1")
+        environment = perception_payload(request)["environment"]
+        self.assertEqual(environment["chat_route"]["model"], "gpt-4.1")
+        self.assertIn("实际合成和投递状态", environment["route_guidance"])
+        self.assertNotIn("chat_route", request.system_prompt)
 
         assembled = await object.__new__(ProviderOpenAIOfficial).assemble_context(
             "现在用哪些聊天和朗读模型？", extra_user_content_parts=request.extra_user_content_parts)
@@ -302,7 +312,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind):
                 event = Event()
                 event.unified_msg_origin = f"qq-main:{kind}:200"
-                turn = prepared()
+                turn = prepared(diagnostics=True)
                 turn["configured_voice_reply_policy"] = None
                 event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
                 voice = NS(provider_config={"id": "session-voice", "model": "host-speech-model"})
@@ -326,7 +336,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         for case in ("disabled", "not_selected", "provider_not_loaded", "lookup_unavailable"):
             with self.subTest(case=case):
                 event = Event()
-                turn = prepared()
+                turn = prepared(diagnostics=True)
                 turn["configured_voice_reply_policy"] = None
                 native = NS(get_using_tts_provider_async=AsyncMock(return_value=None),
                             get_using_tts_provider=Mock(),
@@ -351,7 +361,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_older_host_voice_resolver_remains_supported(self):
         event = Event()
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(diagnostics=True)}
         voice = NS(provider_config={"id": "legacy-host-voice", "model": "legacy-speech"})
         native = NS(get_using_tts_provider=Mock(return_value=voice))
         request = NS(extra_user_content_parts=[])
@@ -396,12 +406,26 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         inject_core_reply_perception_policy(event, request)
         await inject_core_reply_perception_context(event, request)
 
-        self.assertIn("感知背景帮助理解当下", request.system_prompt)
+        self.assertIn("背景资料按原来源、时间和不确定性理解", request.system_prompt)
         self.assertEqual(perception_payload(request)["conversation"]["current_local_time"]["period"], "晚上")
+
+    async def test_ordinary_turn_skips_provider_route_diagnostics(self):
+        event = Event()
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        native = NS(get_provider_by_id=Mock(), get_using_provider_async=AsyncMock())
+        request = NS(model="chat-route", extra_user_content_parts=[])
+
+        inject_core_reply_perception_policy(event, request)
+        await inject_core_reply_perception_context(event, request, native_context=native)
+
+        self.assertNotIn("environment", perception_payload(request))
+        self.assertNotIn("chat_route", request.system_prompt)
+        native.get_provider_by_id.assert_not_called()
+        native.get_using_provider_async.assert_not_awaited()
 
     async def test_unavailable_route_and_undeclared_modalities_are_not_guessed(self):
         event = Event()
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(diagnostics=True)}
         native_context = NS(get_provider_by_id=Mock(return_value=None),
                             get_using_provider_async=AsyncMock(return_value=None))
         request = NS(system_prompt="AstrBot 人格", model=None, image_urls=[], audio_urls=[], func_tool=None,

@@ -217,6 +217,8 @@ test('挂载只读取安装级配置正本，不访问宿主当前会话', async
   assert.equal(h.page.state.data.settings.enabled, true);
   assert.equal(h.page.state.data.configToken, 'c'.repeat(64));
   assert.match(h.element.innerHTML, /全局设置/);
+  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override">[\s\S]*?<\/details>/);
+  assert.match(timezone?.[0] || "", /免打扰时区 · Asia\/Shanghai[\s\S]*data-field="quiet_timezone"/);
 });
 
 test('全局设置始终只来自 installation 分区', async () => {

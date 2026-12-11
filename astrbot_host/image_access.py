@@ -53,13 +53,10 @@ def _verified_cache_key(runtime: StorageRuntime, context: TaskContext):
 
 
 def _probe_chat_image_enabled(runtime: StorageRuntime, context: TaskContext, *, native_tool_port=None) -> bool:
-    """Derive effective chat image availability from existing switches with zero new schema bloat.
+    """Derive effective chat image availability from role and capability settings.
 
     Checks (in O(1) once cached by the dual-DB capability/config epoch token):
-    1. Role/installation image output settings (honouring an optional explicit
-       ``chat_image_enabled`` boolean override for smooth migration alongside
-       ``allow_user_requests``, ``trigger_mode != "off"``, ``group_enabled``,
-       and ``request_permission``);
+    1. Role/installation image output settings via the shared conversation policy;
     2. Native ``image`` installation desired state & role selection;
     3. Native image extension ``enabled`` flag when ``native_tool_port`` is bound.
     Fails open (returns ``True``) for lightweight stub runtimes without SQLite tables.
@@ -72,8 +69,6 @@ def _probe_chat_image_enabled(runtime: StorageRuntime, context: TaskContext, *, 
             image_request_denial,
         )
         values = effective_settings(runtime, context)
-        if values.get("chat_image_enabled") is False:
-            return False
         if image_request_denial(runtime, context, values) is not None:
             return False
     except Exception:

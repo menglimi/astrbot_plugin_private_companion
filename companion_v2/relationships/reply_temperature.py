@@ -139,30 +139,30 @@ def render_reply_temperature_hint(
         return ""
     if tier == "guarded":
         if boundary_clamped:
-            body = "保持冷静克制与清晰边界，简短回应即可。"
+            body = "按角色的分寸保持清晰边界，简短回应。"
         elif dynamics.hurt_level >= ACTIVE_NEGATIVE_THRESHOLD:
             if dynamics.recent_repair_turns > 0:
-                body = "被哄后气消了些，嘴上还带点别扭，但语气比刚才松动了一点。"
+                body = "刚才的芥蒂缓和了一些，顺着角色的性情接话。"
             else:
-                body = "心里还有点小委屈，语气略收着、慢半拍，若对方诚恳哄劝会慢慢软化。"
+                body = "心里仍有一点芥蒂，按角色的反应决定是否缓和。"
         else:
-            body = "此刻略显疏离，回复简短克制，保持礼貌分寸。"
+            body = "此刻留有一点距离，按角色本色简短回应。"
     elif tier == "warm":
         if energy_influence == "low":
-            body = "氛围轻松温和，但精力偏低，语气轻柔简短、自然接话即可。"
+            body = "相处熟悉而精力偏低，按角色本色简短接话。"
         elif mood_influence == "high_distress":
-            body = "心里虽有点闷，对对方仍保持温和自然，不必强撑热闹。"
+            body = "心绪有些低沉，按角色面对熟人时的方式回应。"
         elif dynamics.positive_tier == "lively":
-            body = "当下氛围轻快愉悦，语气温和带点笑意，自然接梗回应。"
+            body = "当下互动轻快，按角色面对熟人时的方式自然回应。"
         else:
-            body = "当下氛围轻松温和，语气温润自然，可以多带一点熟稔笑意。"
+            body = "相处轻松熟稔，按角色本色自然交流。"
     elif tier == "close":
         if energy_influence == "low":
-            body = "此刻格外亲近，精力偏低，用轻柔黏一点的短句自然回应。"
+            body = "此刻格外亲近但精力偏低，按角色本色简短回应。"
         elif dynamics.positive_tier == "affectionate":
-            body = "此刻格外亲近依恋，语气柔和松弛、带点自然亲昵，仍贴合本色。"
+            body = "此刻亲近而信赖，按角色面对亲近之人时的方式回应。"
         else:
-            body = "此刻很亲近放松，语气柔软亲切、带点熟稔偏爱，自然不刻意。"
+            body = "此刻亲近又放松，按角色面对信赖之人时的方式回应。"
     else:
         return ""
     return _truncate_hint(REPLY_TEMPERATURE_PREFIX + body)

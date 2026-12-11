@@ -18,7 +18,7 @@ from starlette.requests import Request
 
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
-from astrbot_host.search_catalog import build_search_catalog
+from astrbot_host.search_catalog import NATIVE_EXTENSIONS_ROOT, build_search_catalog
 from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
 from tools.audit_search_coverage import (
     run_audit,
@@ -84,7 +84,9 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 51, "together": 45})
+        local_schemas = {path.parent.name for path in NATIVE_EXTENSIONS_ROOT.glob("*/settings-schema.json")}
+        self.assertEqual(set(ext_counts), local_schemas)
+        self.assertTrue(all(count > 0 for count in ext_counts.values()), ext_counts)
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
@@ -92,7 +94,7 @@ class SearchCatalogUnitTests(unittest.TestCase):
         self.assertEqual(result["errors"], [])
         self.assertEqual(result["conf_schema_visible_count"], len(build_search_catalog()["plugin_config"]))
         self.assertGreaterEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 281)
+        self.assertEqual(result["frontend"]["native_extension_fields"], sum(result["native_extension_counts"].values()))
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
         self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)

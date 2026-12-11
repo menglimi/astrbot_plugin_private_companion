@@ -6,7 +6,11 @@ from unittest.mock import Mock, patch
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_context import CURRENT_TIME_MEANING, build_core_reply_prompt
-from astrbot_host.core_reply_perception import inject_core_reply_perception_context, inject_core_reply_perception_policy
+from astrbot_host.core_reply_perception import (
+    SLIM_CALENDAR_RULE,
+    inject_core_reply_perception_context,
+    inject_core_reply_perception_policy,
+)
 from companion_v2.conversation.date_context import CALENDAR_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.system_prompts.catalog import CORE_REPLY_TIME_STYLE
@@ -82,7 +86,8 @@ class CoreReplyTimeContextTests(unittest.IsolatedAsyncioTestCase):
                     await inject_core_reply_perception_context(event, request, prefetched={})
                     user_context = "\n".join(part.text for part in request.extra_user_content_parts)
                     full_prompt = request.system_prompt + "\n" + user_context
-                    self.assertIn(CALENDAR_INSTRUCTION, request.system_prompt)
+                    self.assertIn(SLIM_CALENDAR_RULE, request.system_prompt)
+                    self.assertNotIn(CALENDAR_INSTRUCTION, user_context)
                     self.assertRegex(user_context, r'"local_date":\s*"2026-10-12"')
                     self.assertNotIn(CORE_REPLY_TIME_STYLE, full_prompt)
                     self.assertNotIn("先自然打招呼", full_prompt)

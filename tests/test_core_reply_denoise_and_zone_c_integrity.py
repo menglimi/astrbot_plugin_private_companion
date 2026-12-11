@@ -22,6 +22,7 @@ from astrbot_host.core_reply_context import (
     _ensure_daily_pin_cache,
     _window_static_contract_features,
 )
+from astrbot_host.core_reply_extra_slimmer import window_role_state_schedule
 from astrbot_host.core_reply_image_prompt import (
     _identity_reference_guidance_static,
     inject_core_image_prompt,
@@ -591,6 +592,84 @@ class CoreReplyDenoiseAndZoneCIntegrityTests(unittest.IsolatedAsyncioTestCase):
         tool_contract, tool_hoisted, _ = build_static_contract(ScopeKind.GROUP, group_features)
         self.assertIn(SLIM_GROUP_BEHAVIOR_RULE, tool_contract)
         self.assertIn(GROUP_BEHAVIOR_INSTRUCTION, tool_hoisted)
+
+
+    async def test_scene_keeps_schedule_separate_from_three_location_cues(self):
+        now = datetime.fromisoformat("2026-12-09T09:00:00+08:00")
+        slots = (
+            ("08:00", "09:40", "高等数学"),
+            ("10:00", "11:40", "线性代数"),
+            ("14:00", "15:40", "物理实验"),
+            ("16:00", "17:40", "音乐史"),
+            ("19:00", "20:30", "乐团排练"),
+        )
+        items = [
+            {"start": f"2026-12-09T{start}:00+08:00", "end": f"2026-12-09T{end}:00+08:00", "title": title}
+            for start, end, title in slots
+        ]
+        schedule = window_role_state_schedule(
+            {"calendar": {"items": items, "today_remaining": ["21:00-22:00 琴房加练"]}},
+            now=now,
+        )
+        self.assertIn("16:00-17:40 音乐史", schedule["schedule_summary"])
+        app = NS(tasks=NS(now=lambda: now), messages=None)
+        ctx = NS(
+            key="scene-timetable",
+            scope=NS(kind=ScopeKind.PRIVATE, platform="aiocqhttp", conversation_id="timetable"),
+        )
+        event = _Event()
+        event.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"prepared": {
+            "context": ctx,
+            "channel": "private",
+            "zone_c_format": "scene",
+            "prompt_instruction": "日程与位置参考",
+            "prompt_context_instruction": "日程与位置参考",
+            "prompt_context_blocks": (
+                {
+                    "title": "角色当前状态",
+                    "materials": [
+                        {"kind": "role_state", "content": {"embodied_prose": "课间醒了醒神"}},
+                        {"kind": "role_schedule", "content": schedule},
+                    ],
+                },
+                {
+                    "title": "跨窗口在场",
+                    "materials": [{"kind": "cross_window", "content": {"summary": "刚在群里回了排练消息"}}],
+                },
+            ),
+        }})
+        req = NS(
+            prompt="晚上也有安排吗？", contexts=[], conversation=NS(cid="timetable"),
+            extra_user_content_parts=[],
+        )
+        await inject_core_reply_perception_context(
+            event, req, application=app, prefetched={
+                "world_location": {"room": "第三教学楼"},
+                "extension_context": {"summary": "桌上放着习题册"},
+            },
+        )
+        scene = req.extra_user_content_parts[-1].text
+        somatic, = (line for line in scene.splitlines() if line.startswith("[身心体感]"))
+        schedule_line, = (line for line in scene.splitlines() if line.startswith("[今日日程]"))
+        self.assertIn("课间醒了醒神（第三教学楼｜桌上放着习题册｜刚在群里回了排练消息）", somatic)
+        for start, end, title in (*slots, ("21:00", "22:00", "琴房加练")):
+            item = f"{start}-{end} {title}"
+            self.assertIn(item, schedule_line)
+            self.assertNotIn(item, somatic)
+
+        details = {
+            "companion_background": {"sections": [{
+                "title": "今日日程",
+                "materials": [{"content": {"today_remaining": [
+                    {"start": "14:00", "end": "15:40", "title": "物理实验"},
+                    "14:00-15:40 物理实验",
+                    *(f"{hour:02d}:00 行程 {hour}" for hour in range(10, 24)),
+                ]}}],
+            }]},
+        }
+        entries = render_companion_scene(details).split("[今日日程] ", 1)[1].splitlines()[0].split("；")
+        self.assertEqual(len(entries), 12)
+        self.assertEqual(entries.count("14:00-15:40 物理实验"), 1)
 
 
     async def test_companion_scene_supports_late_video_state_rewrite_and_group_speaker_stability(self):

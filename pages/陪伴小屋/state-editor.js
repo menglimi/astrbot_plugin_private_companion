@@ -18,6 +18,7 @@ window.CompanionStateEditor = (() => {
     :isHomeCommand(command)?"home"
     :["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).length>0&&Object.keys(command.changes).every(key=>maintenance?.fields("weather").includes(key))?"weather"
       :["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).some(key=>maintenance?.fields("planning").includes(key))?"planning"
+        :["configure","configure_role"].includes(command?.action)&&Object.hasOwn(command.changes,"planning_timezone")?"datetime"
         :command?.action==="cycle.align"||["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).some(key=>!fields.includes(key))?"maintenance":"presentation";
   const cache=new Map();
   const origins=new Map();
@@ -597,12 +598,13 @@ window.CompanionStateEditor = (() => {
           if(isHomeCommand(pending))return "home";
           if(keys.length&&keys.every(key=>maintenance?.fields("weather").includes(key)))return "weather";
           if(keys.some(key=>maintenance?.fields("planning").includes(key)))return "planning";
+          if(keys.includes("planning_timezone"))return "datetime";
           if(keys.some(key=>key.startsWith("cycle_")))return "cycle";
           if(keys.some(key=>key.startsWith("planning_")))return "planning";
           if(keys.some(key=>key.startsWith("mood_")))return "mood";
           if(keys.some(key=>key.startsWith("daily_state_patrol_")))return "patrol";
           if(keys.includes("humanized_state_intensity")||keys.includes("energy_expression_prompt"))return "energy";
-          if(keys.some(key=>["typing_enabled","typing_refresh_seconds","presence_enabled","online_status_enabled"].includes(key)))return "presentation";
+          if(keys.some(key=>fields.includes(key)))return "presentation";
           if(keys.some(key=>["health_enabled","health_expression_prompt"].includes(key)))return "health";
           if(keys.some(key=>["hunger_enabled","hunger_expression_prompt"].includes(key)))return "hunger";
         }

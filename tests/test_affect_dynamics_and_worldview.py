@@ -776,7 +776,7 @@ class AffectWorldviewIntegrationTests(MessageFixture, unittest.IsolatedAsyncioTe
         ]
         self.assertEqual(len(temp_parts_hurt), 1)
         self.assertLessEqual(len(temp_parts_hurt[0].text), MAX_HINT_CHARS)
-        self.assertIn("委屈", temp_parts_hurt[0].text)
+        self.assertIn("芥蒂", temp_parts_hurt[0].text)
 
         # Ironclad KV-cache check: system_prompt & system_hash are 100% byte-identical across ALL tiers!
         hashes = {

@@ -140,6 +140,28 @@ test("news diagnostics distinguish a failed latest attempt from the last success
   page.unmount();
 });
 
+test("an incomplete Bilibili source shows where to fix the UID and pauses sync", async () => {
+  const {requests, news, page} = harness();
+  const current = status();
+  const failure = {
+    code:"news_bilibili_uid_invalid",
+    message:"请填写有效的 B 站 UID。修改位置为当前私聊窗口的「外部资讯」设置。",
+  };
+  current.news.source = {ready:false, assembled:false, kind:"bilibili", label:"B 站动态"};
+  current.news.diagnostic = {...current.news.diagnostic,
+    source:current.news.source, network_status:"configuration_error", failure};
+  requests[0].resolve({status:"ok", data:current});
+  await flush();
+
+  assert.match(news.innerHTML, /B 站动态已暂停/);
+  assert.match(news.innerHTML, /请填写有效的 B 站 UID/);
+  assert.match(news.innerHTML, /当前私聊窗口的「外部资讯」/);
+  assert.doesNotMatch(news.innerHTML, /等待后台首次同步|后台自动维护|自动重试/);
+  const unsubscribe = page.subscribe(snapshot => assert.equal(snapshot.news.failureMessage, failure.message));
+  unsubscribe();
+  page.unmount();
+});
+
 test("a failed reread clears the previous native perception snapshot", async () => {
   const {requests, environment, page} = harness();
   requests[0].resolve({status:"ok", data:status("revision-1", "Asia/Shanghai", "第一次读取")});

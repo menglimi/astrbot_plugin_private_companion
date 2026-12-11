@@ -5,7 +5,9 @@ from datetime import timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from astrbot_host.image_access import GROUP_IMAGE_CAPABILITIES, IMAGE_CAPABILITIES, ensure_image_access
+from astrbot_host.image_access import (
+    GROUP_IMAGE_CAPABILITIES, IMAGE_CAPABILITIES, ensure_image_access, is_chat_image_effectively_enabled,
+)
 from companion_v2.capabilities import CapabilityAuthorizationState, CapabilityPackageDescriptor
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
@@ -77,6 +79,20 @@ class ImageAccessTests(G6Fixture):
         self.clock.advance(timedelta(minutes=1))
         self.ensure()
         self.assertEqual(self.records(), before)
+
+    def test_chat_image_master_switch_takes_effect_without_reinitializing_capability(self):
+        self.install_image()
+        self.ensure()
+        recorded_access = self.records()
+        self.assertTrue(is_chat_image_effectively_enabled(self.runtime, self.context))
+
+        self.set_image_output(chat_image_enabled=False)
+        self.assertFalse(is_chat_image_effectively_enabled(self.runtime, self.context))
+        self.assertFalse(is_chat_image_effectively_enabled(self.runtime, self.group_context()))
+        self.assertEqual(self.records(), recorded_access)
+
+        self.set_image_output(chat_image_enabled=True)
+        self.assertTrue(is_chat_image_effectively_enabled(self.runtime, self.context))
 
     def test_explicit_role_disable_is_not_retried_or_overwritten(self):
         self.install_image()

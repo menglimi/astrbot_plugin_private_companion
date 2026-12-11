@@ -416,17 +416,17 @@ class VoiceReplyPolicy:
         else:
             prompt = VOICE_RULES
         if self.conversion_scope == "partial":
-            prompt = "按本轮语境选取适合口述的自然短句放进语音标签，其余内容保留为文字；无需让语音覆盖整条回复。" + prompt
+            prompt = "无需让语音覆盖整条回复，把适合口述的短句写进语音标签。" + prompt
         elif self.trigger_mode == "request":
             prompt = "用户本轮请求语音时，用语音标签承载实际说给对方听的完整回应。" + prompt
         elif self.trigger_mode == "always":
-            prompt = "本轮采用语音回复，普通短句也将完整口语回应放进语音标签，不必等用户重复请求。" + prompt
+            prompt = "本轮采用语音回复，把完整口语回应写进语音标签。" + prompt
         else:
             prompt = "本轮按语境决定是否使用语音；适合口述的内容写入语音标签，没有合适内容时直接写普通正文。" + prompt
         if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
-            prompt += "同一条回复若自然分成多段，各段都保持一致的语音标签与可见文字配对；不要只给前几段加标签，却把后续仍属于本次口语回应的内容留在标签外。"
+            prompt += "后续仍属于本次口语回应时，各段都保持一致的语音标签与可见文字配对。"
         if self.delivery_mode == "voice_only" and self.conversion_scope == "full":
-            prompt += "本轮为仅语音发送：请把全部口语正文放进语音标签内，不要在标签外再附带重复文字或多余旁白（代码、链接与表格可留在标签外）。"
+            prompt += "仅语音模式把全部口语写进标签，代码、链接和表格留在标签外。"
         prompt += f"每段朗读控制在 {self.max_speech_chars} 字以内；较长内容按自然语意停顿分成多个语音标签。"
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"

@@ -23,7 +23,7 @@ from companion_v2.agenda.planning_config import (
     PLANNING_DENSITY_FULL_DAY,
     PLANNING_DENSITY_SPARSE,
 )
-from companion_v2.agenda.planning_inputs import capture
+from companion_v2.agenda.planning_inputs import _role_continuity_summary, _role_state_summary, capture
 from companion_v2.agenda.planning_output import evaluate_daily_plan_quality, themes_similar
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
@@ -74,9 +74,11 @@ from companion_v2.role_work.growth.progress import growth_progress_profile
 from companion_v2.role_work.journal.models import (
     DreamRecall,
     JournalContext,
+    JournalDerivatives,
     JournalDraft,
     JournalKey,
     JournalKind,
+    JournalRef,
 )
 from companion_v2.role_work.life import rest_gate
 from companion_v2.role_work.life.configuration import (
@@ -196,6 +198,45 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(res_retry["saved"], 4)
         await app.close()
 
+    def test_role_global_planning_keeps_only_structural_values_from_sourced_state(self):
+        role_state = SimpleNamespace(
+            records=SimpleNamespace(storage=lambda context: "role"),
+            read=lambda context, at: {
+                "state": "saved",
+                "updated_at": at.isoformat(),
+                "sources": ["validated source"],
+                "values": {
+                    "energy": 45, "hunger_level": "hungry", "sleep_level": "sleepy",
+                    "busy_level": "free", "busy": "来自私聊的细节",
+                    "health_level": "strained", "health": "私密身体感受",
+                },
+            },
+        )
+        summary = _role_state_summary(SimpleNamespace(role_state=role_state), object(), NOW, role_global=True)
+        self.assertEqual(summary["energy"], 45)
+        self.assertEqual(summary["hunger_level"], "hungry")
+        self.assertEqual(summary["sleep_level"], "sleepy")
+        self.assertNotIn("busy", summary)
+        self.assertNotIn("health_level", summary)
+        self.assertNotIn("health", summary)
+
+    def test_role_global_sleep_residue_uses_last_nights_real_receipt(self):
+        context = SimpleNamespace(
+            scope=SimpleNamespace(installation_id="install", bot_id="bot"),
+            role_binding=SimpleNamespace(role=SimpleNamespace(subject_id="role")),
+        )
+        schedule = {"enabled": True, "sleep_time": "23:30", "timezone": "Asia/Shanghai"}
+        noon = datetime(2026, 12, 11, 12, 0, tzinfo=SHANGHAI)
+        execution = {"sleep_kind": "night", "started_at": "2026-12-11T00:50:00+08:00", "debt_minutes": 95}
+        actual = _role_continuity_summary(
+            SimpleNamespace(), context, noon, SHANGHAI, sleep_schedule=schedule, sleep_execution=execution,
+        )
+        self.assertEqual(actual["yesterday_rhythm_residue"], {"late_sleep_minutes": 80, "debt_minutes": 95})
+        old_execution = {**execution, "started_at": "2026-12-08T00:50:00+08:00", "debt_minutes": 0}
+        self.assertIsNone(_role_continuity_summary(
+            SimpleNamespace(), context, noon, SHANGHAI, sleep_schedule=schedule, sleep_execution=old_execution,
+        ))
+
     async def test_role_global_continuity_horizon_dedup_and_refine_neighbors(self):
         host, app, context, manager = self.setup_state()
         self.configure(manager, calendar_enabled=True, planning_enabled=True, planning_timezone="Asia/Shanghai")
@@ -245,6 +286,18 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
             operation_id="private-sourced-diary",
             observed_at=NOW - timedelta(hours=1),
         )
+        diary_key = JournalKey(owner, JournalKind.DIARY, (day - timedelta(days=2)).isoformat())
+        diary = app.role_journal.save(
+            JournalDraft(context=JournalContext(diary_key, context.scope, "Asia/Shanghai"), body="写了几页速写札记。"),
+            expected_revision=0,
+            operation_id="role-only-diary",
+            observed_at=NOW - timedelta(days=1),
+        )
+        app.role_journal.save_derivatives(
+            JournalDerivatives(JournalRef(diary_key, diary.head.revision), continuity="给街角的画留了一个空白"),
+            operation_id="role-only-derivative",
+            observed_at=NOW - timedelta(hours=5),
+        )
         # Active role-owned goal vs private-chat-sourced goal (private-chat goal must be excluded!).
         role_goal_src = SourceRef("role-journal-src-1", "role.journal", context.scope, VersionRef("role-journal-src-1", 1), NOW - timedelta(hours=4))
         app.messages.sources.publish(
@@ -266,6 +319,26 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         app.role_growth.confirm(
             "goal-role-sketch", owner=owner, scope=context.scope, expected_revision=1,
             operation_id="conf-role-goal", actor=self.core.subject, observed_at=NOW - timedelta(hours=3),
+        )
+        seed = SourceRef("growth-seed", "dashboard.growth.seed", context.scope, VersionRef("growth-seed", 1), NOW - timedelta(hours=4))
+        app.messages.sources.publish(
+            SourceRecord(seed, context.audience, "hs", "管理员配置的角色技能"),
+            observed_at=NOW - timedelta(hours=4),
+        ).unwrap()
+        app.role_growth.propose(
+            RoleGrowthRecord(
+                owner=owner, growth_id="skill-role-sketch", scope=context.scope,
+                kind=GrowthKind.SKILL, state=GrowthState.PROPOSED, revision=1,
+                title="街景速写", description="练习观察与构图", progress_note="",
+                sources=(seed,), proposed_by=self.core.subject, confirmed_by=None,
+                changed_by=self.core.subject, created_at=NOW - timedelta(hours=4),
+                updated_at=NOW - timedelta(hours=4),
+            ),
+            operation_id="propose-skill-sketch",
+        )
+        app.role_growth.confirm(
+            "skill-role-sketch", owner=owner, scope=context.scope, expected_revision=1,
+            operation_id="confirm-skill-sketch", actor=self.core.subject, observed_at=NOW - timedelta(hours=3),
         )
         app.role_growth.propose(
             RoleGrowthRecord(
@@ -293,7 +366,9 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNotNone(continuity)
         serialized_cont = json.dumps(continuity, ensure_ascii=False)
         self.assertIn("海风的咸意", serialized_cont)
+        self.assertIn("给街角的画留了一个空白", serialized_cont)
         self.assertIn("手绘速写集", serialized_cont)
+        self.assertIn({"kind": "skill", "title": "街景速写"}, continuity["active_role_goals"])
         self.assertNotIn("秘密私聊原文绝不能跨窗口", serialized_cont)
         self.assertNotIn("绝不能跨窗口泄漏的私聊目标", serialized_cont)
 
@@ -326,7 +401,7 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(h_res["replaced"], 1)
         self.assertEqual(app.calendar.read(context, "old-horizon-camp")["state"], "cancelled")
 
-        # Refine injects adjacent occurrences (previous tail + next preview) and wakes on prior slot.
+        # Refine injects adjacent occurrences (previous tail + next timing) and wakes on prior slot.
         for cid, title, hh, mm, detail in (
             ("slot-prev", "上午逛旧书店", 9, 0, "挑了两本旧散文集"),
             ("slot-mid", "午后整理笔记", 11, 0, "把上午的摘抄和想法好好归类整理成一小页清晰的随笔记录"),
@@ -356,6 +431,7 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIsNotNone(adj)
         self.assertEqual(adj["previous"]["title"], "上午逛旧书店")
         self.assertEqual(adj["next"]["title"], "傍晚公园慢跑")
+        self.assertNotIn("preview", adj["next"])
         await app.close()
 
 
@@ -644,7 +720,7 @@ class Pillar4EmbodiedStateAndEmotionEventBridgeTests(StateFixture, unittest.Isol
         payload_struct = json.loads(contrib_struct[0].payload)
         self.assertEqual(payload_struct["simulation"]["values"]["energy"], 35)
 
-        # Switch to embodied_prose -> <=60 chars first-person somatic prose, zero numeric energy leakage!
+        # Switch to embodied_prose -> bounded first-person somatic prose, zero numeric energy leakage!
         self.configure(manager, state_projection_style=STATE_PROJECTION_STYLE_EMBODIED_PROSE)
         snap_prose = state_ctx.capture(context, self.clock.now())
         contrib_prose = state_ctx.contributions(snap_prose, context, self.clock.now())
@@ -687,6 +763,33 @@ class Pillar4EmbodiedStateAndEmotionEventBridgeTests(StateFixture, unittest.Isol
             )
         self.assertEqual(err.exception.code, "state_projection_style_invalid")
         await app.close()
+
+    def test_embodied_prose_keeps_salient_complete_clauses_and_private_details_in_scope(self):
+        simulation = {"values": {
+            "energy": 78,
+            "hunger": "还没吃早饭，胃里有点空，准备继续写下去之前想先去厨房找一点简单又热乎的东西",
+            "hunger_level": "hungry",
+            "location": "公寓里的琴房",
+            "sleep": "早上的那点困倦已经过去了",
+            "sleep_level": "awake",
+            "health": "手腕有一点酸",
+            "health_level": "strained",
+            "cycle": "恢复期第八天",
+        }}
+        private = render_embodied_prose(simulation)
+        self.assertLessEqual(len(private), EMBODIED_PROSE_MAX_CHARS)
+        self.assertIn("胃里有点空", private)
+        self.assertIn("公寓里的琴房", private)
+        self.assertNotIn("早上的那点困倦", private)
+        self.assertNotIn("78", private)
+        short = render_embodied_prose(simulation, max_chars=48)
+        self.assertLessEqual(len(short), 48)
+        self.assertIn("胃里有点空", short)
+        self.assertTrue(short.endswith("。"))
+        group = render_embodied_prose(simulation, scope_kind=ScopeKind.GROUP)
+        self.assertIn("胃里有点空", group)
+        for private_detail in ("公寓里的琴房", "手腕有一点酸", "恢复期第八天"):
+            self.assertNotIn(private_detail, group)
 
     def test_unidirectional_companion_emotion_event_v1_bridge_contract_parity(self):
         expected_fp = hashlib.sha256("|".join(EMOTION_EVENT_CONTRACT_FIELDS).encode("ascii")).hexdigest()[:20]

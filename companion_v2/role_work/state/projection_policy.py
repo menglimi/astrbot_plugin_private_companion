@@ -3,7 +3,7 @@
 Uses ``Protocol + PolicyRegistry`` (``MappingProxyType``) instead of global boolean
 branches. ``structured`` preserves byte-identical existing behavior as the upstream
 default; ``embodied_prose`` renders a compact first-person somatic/mood feel
-(<= 60 visible characters, zero raw numeric leakage).
+(up to 110 visible characters, with energy expressed in words).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ STATE_PROJECTION_STYLES = frozenset({
     STATE_PROJECTION_STYLE_STRUCTURED,
     STATE_PROJECTION_STYLE_EMBODIED_PROSE,
 })
-EMBODIED_PROSE_MAX_CHARS = 60
+EMBODIED_PROSE_MAX_CHARS = 110
 
 EMBODIED_PROSE_STATE_INSTRUCTION = (
     "role_state 中的 embodied_prose 是角色自身此刻的身体感受与心绪底色（并非用户处境）；"
@@ -34,13 +34,19 @@ EMBODIED_PROSE_STATE_INSTRUCTION = (
 _SLEEP_EXECUTION_STATES = frozenset({"awake", "sleeping", "interrupted"})
 
 
-def _trim_sentence(text: str, *, max_chars: int) -> str:
-    cleaned = " ".join(str(text or "").split()).strip("，,、；; ")
-    if not cleaned:
+_CLAUSE_MARKS = "，、；。！？,.!?"
+
+
+def _leading_clauses(raw: object, *, limit: int) -> str:
+    if not isinstance(raw, str):
         return ""
-    if len(cleaned) <= max_chars:
-        return cleaned
-    return cleaned[: max(1, max_chars - 1)].rstrip("，,、；; ") + "…"
+    text = " ".join(raw.split()).strip(_CLAUSE_MARKS + " ")
+    if len(text) <= limit:
+        return text
+    for index in range(limit, 0, -1):
+        if text[index] in _CLAUSE_MARKS:
+            return text[:index].rstrip(_CLAUSE_MARKS + " ")
+    return text
 
 
 def render_embodied_prose(
@@ -49,53 +55,57 @@ def render_embodied_prose(
     scope_kind=None,
     max_chars: int = EMBODIED_PROSE_MAX_CHARS,
 ) -> str:
-    """Render a compact <=60-char first-person embodied feel with zero raw numbers."""
+    """Express the role's most relevant feelings as bounded first-person prose."""
     if not isinstance(simulation, Mapping):
         return ""
     is_group = scope_kind is ScopeKind.GROUP
     effective = (
-        PrivacyBoundaryEnforcer.strip_private_role_state(dict(simulation), scope_kind=ScopeKind.GROUP)
-        if is_group
-        else dict(simulation)
+        PrivacyBoundaryEnforcer.strip_private_role_state(dict(simulation), scope_kind=scope_kind)
+        if is_group else simulation
     )
-    values = effective.get("values") if isinstance(effective.get("values"), Mapping) else {}
-    fragments: list[str] = []
+    values = effective.get("values")
+    if not isinstance(values, Mapping):
+        values = {}
+    hunger = _leading_clauses(values.get("hunger"), limit=36)
+    health = _leading_clauses(values.get("health"), limit=32) if not is_group else ""
+    sleep = _leading_clauses(values.get("sleep"), limit=32)
+    mood = values.get("mood")
+    if isinstance(mood, Mapping):
+        mood = mood.get("description")
+    location = "" if is_group else _leading_clauses(values.get("location"), limit=24)
+    if location and not location.startswith(("在", "正待在", "眼下在")):
+        location = f"眼下在{location}"
 
-    sleep_phrase = humanized._sleep_execution_text(effective)
-    if sleep_phrase:
-        fragments.append(sleep_phrase)
+    conditions = humanized._condition_texts(dict(effective), 1) if not is_group else []
+    fragments = (
+        _leading_clauses(humanized._sleep_execution_text(effective), limit=36),
+        humanized.energy_phrase(values.get("energy")),
+        hunger if values.get("hunger_level") in ("hungry", "full") else "",
+        health if values.get("health_level") in ("strained", "recovering") else "",
+        _leading_clauses(conditions[0], limit=32) if conditions else "",
+        sleep if values.get("sleep_level") in ("sleepy", "restless", "rest") else "",
+        location,
+        _leading_clauses(mood, limit=44),
+        "" if is_group else _leading_clauses(values.get("busy"), limit=30),
+        hunger if values.get("hunger_level") != "sated" else "",
+        health if values.get("health_level") != "well" else "",
+        "" if is_group else _leading_clauses(values.get("cycle"), limit=32),
+        sleep if values.get("sleep_level") != "awake" else "",
+    )
+    if not any(fragments):
+        fragments = (hunger, health, sleep)
 
-    energy_text = humanized.energy_phrase(values.get("energy"))
-    if energy_text:
-        fragments.append(energy_text)
-
-    mood_val = values.get("mood")
-    mood_text = ""
-    if isinstance(mood_val, str) and mood_val.strip():
-        mood_text = " ".join(mood_val.split())
-    elif isinstance(mood_val, Mapping):
-        desc = mood_val.get("description")
-        if isinstance(desc, str) and desc.strip():
-            mood_text = " ".join(desc.split())
-    if mood_text and mood_text not in fragments:
-        fragments.append(mood_text)
-
-    body_keys = ("sleep", "hunger") if is_group else ("sleep", "hunger", "health", "cycle")
-    for key in body_keys:
-        raw = values.get(key)
-        if isinstance(raw, str) and raw.strip():
-            text = " ".join(raw.split())
-            if text and text not in fragments:
-                fragments.append(text)
-
-    if not fragments:
-        return ""
     prefix = "此刻我感觉"
-    body = "，".join(fragments[:3])
-    combined = prefix + body
-    if not combined.endswith(("。", "…")):
-        combined += "。"
-    return _trim_sentence(combined, max_chars=max_chars)
+    remaining = max_chars - len(prefix) - 1
+    chosen = []
+    for fragment in fragments:
+        if remaining <= 0 or len(chosen) == 5:
+            break
+        clauses = _leading_clauses(fragment, limit=remaining)
+        if clauses and len(clauses) <= remaining and clauses not in chosen:
+            chosen.append(clauses)
+            remaining -= len(clauses) + 1
+    return prefix + "，".join(chosen) + "。" if chosen else ""
 
 
 class StateProjectionPolicy(Protocol):
@@ -144,7 +154,7 @@ class StructuredStateProjectionPolicy:
 
 
 class EmbodiedProseStateProjectionPolicy:
-    """Compact <=60-char first-person somatic prose with zero raw numeric leakage."""
+    """Compact first-person prose that prioritizes the role's salient feelings."""
 
     name = STATE_PROJECTION_STYLE_EMBODIED_PROSE
 

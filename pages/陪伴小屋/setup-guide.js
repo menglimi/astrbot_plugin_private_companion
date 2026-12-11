@@ -233,6 +233,7 @@ window.CompanionSetup = (() => {
   let activeStep = "";
   let wizardReopened = false;
   let quickstartOpen = false;
+  let unsubscribeExperience = null;
   let setupHealth = null;
   let setupHealthBusy = false;
   let setupTargets = null;
@@ -1238,6 +1239,7 @@ window.CompanionSetup = (() => {
           <button type="button" class="setup-hero-tool" data-setup-action="advanced-open">快速配置</button>
         </div>
       </header>
+      ${window.CompanionExperiencePresets?.renderCard({variant:"hero", surface:"setup"}) || ""}
       ${upgradeCard()}
       ${mcCard}
       ${profileNotes.length ? `<ul class="setup-profile-notes" aria-label="档案提醒">${profileNotes.map(note => `<li>${escape(note)}</li>`).join("")}</ul>` : ""}
@@ -1289,6 +1291,7 @@ window.CompanionSetup = (() => {
     }
     if (state.ready && !wizardReopened) {
       root.innerHTML = renderStartGuide();
+      void window.CompanionExperiencePresets?.refreshLiveStatus();
       return;
     }
     const step = currentStep();
@@ -1932,6 +1935,7 @@ window.CompanionSetup = (() => {
       return;
     }
     if (busy) return;
+    if (window.CompanionExperiencePresets?.handleActionClick(event)) return;
     const gotoStepButton = event.target.closest?.("[data-setup-goto-step]");
     if (gotoStepButton) {
       const targetStep = gotoStepButton.dataset.setupGotoStep;
@@ -2135,6 +2139,9 @@ window.CompanionSetup = (() => {
     root.addEventListener("click", onClick);
     root.addEventListener("change", onChange);
     root.addEventListener("input", onInput);
+    unsubscribeExperience = window.CompanionExperiencePresets?.subscribe(() => {
+      if (root && state?.ready && !wizardReopened && !advancedOpen && !quickstartOpen) render();
+    });
     state = null;
     notice = "";
     progressError = "";
@@ -2184,6 +2191,8 @@ window.CompanionSetup = (() => {
   function unmount() {
     generation++;
     mountGeneration++;
+    unsubscribeExperience?.();
+    unsubscribeExperience = null;
     proactiveWatcher = null;
     quickstartOpen = false;
     window.CompanionQuickstartWizard?.unmount?.();

@@ -44,7 +44,7 @@ GENERATED_CSS: set[str] = {"bundle.css"}
 # 已迁移到尺度令牌的页面：这几页必须零写死。
 MIGRATED = ("text-page.css", "voice-page.css", "memory-page.css", "learning-page.css", "contact-page.css",
             "entrance.css", "appearance-page.css", "setup-guide.css", "quickstart-wizard.css", "companion-tour.css",
-            "reply-page.css", "product-page.css",
+            "reply-page.css", "product-page.css", "experience-presets.css",
             "backup-page.css", "layers-page.css", "console.css",
             # 2026-10-01 这一批：模型与连接、状态、语义、行动、决策。
             "models-page.css", "state-page.css", "semantic-page.css",

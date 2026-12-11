@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_extra_slimmer import window_role_state_schedule
 from astrbot_host.core_reply_perception import (
+    SLIM_ORCHESTRATED_SCHEDULE_RULE,
     _PRIVATE_STATIC_CONTRACT,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
@@ -296,8 +297,7 @@ class OrchestratedFullDayOverviewTests(StateFixture, unittest.IsolatedAsyncioTes
         self.assertNotIn("calendar_remaining", late_snap)
         self.assertNotIn("schedule_timezone", late_snap)
 
-        # Static prefix contract remains byte-identical across turns and hoists ORCHESTRATED_SCHEDULE_RULES.
-        self.assertIn(ORCHESTRATED_SCHEDULE_RULES, _PRIVATE_STATIC_CONTRACT)
+        self.assertIn(SLIM_ORCHESTRATED_SCHEDULE_RULE, _PRIVATE_STATIC_CONTRACT)
         system_prompts = []
         for turn in (1, 2):
             prepared = {

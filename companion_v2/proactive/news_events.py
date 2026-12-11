@@ -10,7 +10,7 @@ from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
-from .news_sources import news_failure
+from .news_sources import NewsSourceConfigurationError, news_failure
 
 from .contact_models import ContactIntent
 from .diagnostic_models import DiagnosticSourceError
@@ -71,10 +71,6 @@ class NewsContactEvents:
         self._feed_locks = {}
         self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self._closed = False
-
-    def _port(self, preferences, context=None):
-        resolver = getattr(self.port, "for_settings", None)
-        return resolver(preferences.values, context) if callable(resolver) else self.port
 
     def close(self):
         self._closed = True
@@ -373,7 +369,7 @@ class NewsContactEvents:
                 "item_count": 0, "candidate": False}, port=port)
 
     def _settings(self, context, preferences):
-        port = self._port(preferences, context) if self.port is not None else None
+        port = self._source(preferences, context)
         kind = preferences.values["news_source_kind"]
         source_enabled = (preferences.values["web_exploration_enabled"] if kind == "search" else
                           preferences.values["news_daily_hot_read_enabled"] if kind == "hot" else
@@ -421,9 +417,17 @@ class NewsContactEvents:
     def _row(self, context):
         return self.runtime.read_one("SELECT * FROM proactive_news_polls WHERE origin_key = ?", (context.key,))
 
-    def _source(self, preferences, context=None):
+    def _resolve_source(self, preferences, context=None):
         resolver = getattr(self.port, "for_settings", None)
-        return resolver(preferences.values, context) if callable(resolver) else self.port
+        try:
+            port = resolver(preferences.values, context) if callable(resolver) else self.port
+        except NewsSourceConfigurationError as error:
+            return None, error
+        return port, None
+
+    def _source(self, preferences, context=None):
+        port, _ = self._resolve_source(preferences, context)
+        return port
 
     @staticmethod
     def source_fingerprint(port):
@@ -434,15 +438,19 @@ class NewsContactEvents:
 
     def diagnostic(self, context, preferences, *, include_full_text=True):
         """Return only bounded, non-secret fetch state for the management page."""
+        source_error = None
         try:
-            port = self._source(preferences, context)
-            source = {"ready": port is not None, "assembled": port is not None,
-                      "kind": getattr(port, "kind", "") if port is not None else "",
-                      "label": getattr(port, "source_label", "") if port is not None else ""}
+            port, source_error = self._resolve_source(preferences, context)
         except (ValueError, TypeError):
-            port, source = None, {"ready": False, "assembled": False, "kind": "", "label": ""}
+            port = None
+        source = {"ready": port is not None, "assembled": port is not None,
+                  "kind": source_error.kind if source_error is not None else getattr(port, "kind", ""),
+                  "label": getattr(port, "source_label", "")}
+        if source_error is not None and source_error.kind == "bilibili":
+            source["label"] = "B 站动态"
         key = "proactive.news.status:" + context.key
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+        row = (self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+               if source_error is None else None)
         status = {}
         if row is not None:
             try:
@@ -458,6 +466,11 @@ class NewsContactEvents:
             status.update({key: shared.get(key) for key in (
                 "source_fingerprint", "last_attempt_at", "last_checked_at", "failure", "item_count", "items")})
         failure = status.get("failure")
+        if source_error is not None:
+            location = ("AstrBot 插件配置的「AI 资讯来源（宿主级默认）」"
+                        if preferences.values.get("news_source_kind", "host") == "host"
+                        else "当前私聊窗口的「外部资讯」设置")
+            failure = {**news_failure(source_error), "message": f"{source_error}修改位置为{location}。"}
         if type(failure) is not dict:
             failure = None
         item_count = status.get("item_count", 0)
@@ -481,7 +494,9 @@ class NewsContactEvents:
                 items.append(compact_item)
         last_attempt_at = status.get("last_attempt_at")
         last_checked_at = status.get("last_success_at") or status.get("last_checked_at")
-        if port is None:
+        if source_error is not None:
+            network_status = "configuration_error"
+        elif port is None:
             network_status = "not_configured"
         elif not last_attempt_at:
             network_status = "not_checked"
@@ -608,7 +623,9 @@ class NewsContactEvents:
         attempt_at = self.contacts.tasks.now()
         port = None
         try:
-            port = self._source(preferences, context)
+            port, source_error = self._resolve_source(preferences, context)
+            if source_error is not None:
+                return self.diagnostic(context, preferences)
             if port is None:
                 value = {"last_attempt_at": stamp(attempt_at), "last_checked_at": None,
                          "failure": {"code": "news_source_disabled", "http_status": None,
@@ -624,7 +641,9 @@ class NewsContactEvents:
 
     async def diagnostic_candidate(self, context, preferences, *, test_id):
         """Fetch current articles for one test without consuming natural poll/seen state."""
-        port = self._source(preferences, context)
+        port, source_error = self._resolve_source(preferences, context)
+        if source_error is not None:
+            raise DiagnosticSourceError(source_error.code, str(source_error), stage="news_fetch")
         if port is None or not self._maintenance_allowed(context, preferences):
             raise DiagnosticSourceError("contact_news_unavailable", "当前配置的真实资讯源不可用", stage="news_fetch")
         fingerprint = self.source_fingerprint(port)
@@ -768,7 +787,7 @@ class NewsContactEvents:
             return None
         port = None
         try:
-            port = self._port(preferences, context)
+            port = self._source(preferences, context)
             if port is None:
                 return None
             feed = await self._refresh_shared_feed(context, preferences, port)

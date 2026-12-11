@@ -549,7 +549,10 @@ window.CompanionStatePage = (() => {
       const densityText=densityLabels[settings.planning_density||"balanced"]||"均衡日常";
       const running=!settings.calendar_enabled?"角色日程已关闭":continuous?"对话时接续现有计划":!settings.planning_enabled?"自动规划已关闭":plan?.running?"正在规划":plan?"等待下次检查":"运行状态尚未提供";
       body=overviewMarkup(feature,"当前运行",running,"日程配置对同一角色的所有私聊生效，各私聊安排仍相互隔离。",[["所选模式",continuous?"连续日程（HDSI）":"日程编排"],["安排节奏",continuous?"接续已接受的计划；自动编排暂停":`${densityText} · 每天安排 · 提前 ${settings.planning_refine_minutes??"未提供"} 分钟细化`],["规划范围",`${settings.planning_horizon_days??"未提供"} 天 · 每次最多 ${settings.planning_max_items??"未提供"} 项`],["下次检查",plan?.next_check?when(plan.next_check):"尚未排程"]]);
-      body+=(editor?.markup({feature,related:relatedSettings([["天气感知","长期安排会参考所在地天气；前往调整开关、地点与信息时效。","cloud-sun","data-state-open-weather"]])})||"")+(editor?.plansMarkup?.()||"");
+      body+=(editor?.markup({feature,related:relatedSettings([
+        ["时间与日期","配置小屋与日程时区。","clock",'data-state-open-feature="datetime"'],
+        ["天气感知","长期安排会参考所在地天气；前往调整开关、地点与信息时效。","cloud-sun","data-state-open-weather"],
+      ])})||"")+(editor?.plansMarkup?.()||"");
       body+=`<details class="state-config-diagnostics"><summary>查看规划运行记录</summary>${window.CompanionStateMaintenance?.planningSummary(status,e)||""}</details>`;
     } else if(feature==="weather") {
       const location=window.CompanionStateMaintenance?.weatherLocationParts(settings.planning_weather_location)||{};
