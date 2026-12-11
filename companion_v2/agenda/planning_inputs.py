@@ -380,12 +380,77 @@ def _is_role_owned_sources(sources) -> bool:
     )
 
 
+def _is_journal_continuity_sources(sources) -> bool:
+    """True when journal sources come solely from role modules, dashboard seeds, or governed conversation turns."""
+    return all(
+        isinstance(getattr(ref, "owner", None), str)
+        and ref.owner.startswith(("role.", "dashboard.growth.", "conversation."))
+        for ref in (sources or ())
+    )
+
+
+def _private_peer_key(scope) -> tuple[str, str] | None:
+    from companion_v2.foundation.refs import ScopeKind
+
+    if scope is None or getattr(scope, "kind", None) is not ScopeKind.PRIVATE:
+        return None
+    platform = str(getattr(scope, "platform", "") or "")
+    native_id = str(getattr(scope, "native_scope_id", "") or "")
+    return (platform, native_id) if native_id else None
+
+
+def _has_single_private_partner(app, context, owner, journal_entries) -> bool:
+    """Verify this role belongs exclusively to one private partner (and zero group windows)
+    before projecting sanitized conversation-backed diary continuity into shared role planning.
+    """
+    from companion_v2.foundation.refs import ScopeKind
+
+    peers = set()
+    ctx_scope = getattr(context, "scope", None)
+    if ctx_scope is not None:
+        if getattr(ctx_scope, "kind", None) is not ScopeKind.PRIVATE:
+            return False
+        ctx_peer = _private_peer_key(ctx_scope)
+        if ctx_peer is not None:
+            peers.add(ctx_peer)
+    bindings = getattr(getattr(app, "state_maintenance", None), "bindings", None)
+    if isinstance(bindings, dict):
+        for item in bindings.values():
+            bound_ctx = item[0] if isinstance(item, tuple) and item else None
+            bound_role = getattr(getattr(bound_ctx, "role_binding", None), "role", None)
+            bound_scope = getattr(bound_ctx, "scope", None)
+            if (
+                bound_role is not None
+                and bound_scope is not None
+                and bound_scope.installation_id == owner.installation_id
+                and bound_scope.bot_id == owner.bot_id
+                and bound_role.subject_id == owner.persona_id
+            ):
+                if getattr(bound_scope, "kind", None) is not ScopeKind.PRIVATE:
+                    return False
+                peer = _private_peer_key(bound_scope)
+                if peer is not None:
+                    peers.add(peer)
+    for _head, entry in journal_entries:
+        draft = getattr(entry, "draft", entry)
+        draft_scope = getattr(getattr(draft, "context", None), "scope", None)
+        if draft_scope is not None:
+            if getattr(draft_scope, "kind", None) is not ScopeKind.PRIVATE:
+                return False
+            peer = _private_peer_key(draft_scope)
+            if peer is not None:
+                peers.add(peer)
+    return len(peers) == 1
+
+
 def _role_continuity_summary(app, context, at, zone, *, current_weather=None, recent_daily_plans=(),
                              sleep_schedule=None, sleep_execution=None):
     """Role-perspective sanitized cross-day continuity for role_global planning.
 
-    Strictly reads role-owned entries (zero private chat sources) so no private
-    chat text or window-scoped material can ever cross conversations.
+    Reads role-owned entries unconditionally; only when the role is verified to
+    serve a single private partner exclusively (zero other private or group
+    windows) may sanitized diary continuity derivatives backed by governed
+    conversation turns also enter next-day planning.
     """
     from companion_v2.foundation.refs import RoleOwnerRef
     from companion_v2.role_work.growth.models import GrowthKind, GrowthState
@@ -404,15 +469,19 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
         try:
             today_iso = at.astimezone(zone).date().isoformat()
             heads = journal_service.recent_days(owner, through_date=today_iso, limit=6)
-            afterglows = []
+            loaded_entries = []
             for head in heads:
                 try:
                     entry = journal_service.get(head.key, observed_at=at)
                 except Exception:
                     continue
+                loaded_entries.append((head, entry))
+            single_private_partner = _has_single_private_partner(app, context, owner, loaded_entries)
+            afterglows = []
+            for head, entry in loaded_entries:
                 draft = entry.draft
-                # The resulting schedule is shared by all windows of the role.
-                if draft.journals or draft.activities or not _is_role_owned_sources(draft.sources):
+                role_only = not draft.journals and not draft.activities and _is_role_owned_sources(draft.sources)
+                if not role_only and not (single_private_partner and _is_journal_continuity_sources(draft.sources)):
                     continue
                 text = draft.afterglow
                 if not text:
@@ -422,7 +491,8 @@ def _role_continuity_summary(app, context, at, zone, *, current_weather=None, re
                         derivative = None
                     if derivative is not None:
                         text = derivative.material.continuity or derivative.material.summary
-                text = redact_public_text(text or draft.summary)[:120]
+                fallback_summary = draft.summary if role_only else ""
+                text = redact_public_text(text or fallback_summary)[:120]
                 if not text:
                     continue
                 afterglows.append({

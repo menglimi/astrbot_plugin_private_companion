@@ -112,7 +112,8 @@ class CalendarContactEvents:
                 "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
                 "meaning": "这是双方此前已接受、且预定时间段已经结束的约定；这只证明原定时间已过，不证明双方线下见过面或完成了约定事项，结合期间实际聊天情况自然回味或轻声问候。"}
         if phase == "role_plan_finished":
-            return {"event": "role_plan_window_concluded", "title": record["title"],
+            share_seed = str((record.get("planning") or {}).get("share_seed") or "").strip()[:48]
+            payload = {"event": "role_plan_window_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
                 "local_start": due.astimezone(schedule.zone()).isoformat(),
@@ -120,6 +121,9 @@ class CalendarContactEvents:
                 "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
                 "presence": record.get("presence", ""),
                 "meaning": "这是角色自己日程表上刚到收尾时段的一项安排；日程代表原定生活节奏，不证明实际执行或已确认回执。可顺着此刻状态与近期对话，把它当作自然的生活切口随口分享或轻轻过渡。"}
+            if share_seed:
+                payload["share_seed"] = share_seed
+            return payload
         return {"event": "accepted_commitment_upcoming", "title": record["title"],
             "detail": record["detail"], "sequence": sequence,
             "starts_at": stamp(due), "local_start": due.astimezone(schedule.zone()).isoformat(),

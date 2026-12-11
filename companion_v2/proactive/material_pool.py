@@ -149,7 +149,8 @@ def _record_projection(record, settings, at):
             title = _text(body.get("title"), 160) or "已接受的约定"
         detail = " · ".join(part for part in (_text(body.get("detail"), 220),
             _text(body.get("local_end") or body.get("local_start") or body.get("starts_at"), 64)) if part)
-        note = ""
+        share_seed = _text(body.get("share_seed"), 48) if body.get("event") == "role_plan_window_concluded" else ""
+        note = ("随口想分享的小念头：" + share_seed) if share_seed else ""
     elif owner == REMINISCENCE_OWNER:
         if body.get("event") == "shared_activity_reminiscence":
             title = "共同经历回忆 · " + (_text(body.get("title"), 96) or "一起做的事")

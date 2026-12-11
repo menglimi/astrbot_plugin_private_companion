@@ -670,7 +670,7 @@ class CalendarPlanning:
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
                             planning_meta = {"mode": "intervention", "slot": job["slot"]}
-                            for field in ("interruptibility", "room_category", "outing_kind", "activity_kind"):
+                            for field in ("interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed"):
                                 if field in change:
                                     planning_meta[field] = change[field]
                             if reference_hints:
