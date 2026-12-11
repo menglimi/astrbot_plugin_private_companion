@@ -240,42 +240,84 @@ window.CompanionHostOptionsPage = (() => {
   }
 
   const QQ_REACTION_PICKER_OPTIONS = [
-    ["auto_jev", "优先 Laya 动态选表情"],
+    ["hybrid", "混合智能（Laya 门卫 + 向量选表情，推荐）"],
+    ["embedding", "纯向量语义选表情"],
+    ["laya_only", "仅 Laya 选表情"],
     ["static", "固定表情编号"],
   ];
-  const QQ_REACTION_SCOPE_OPTIONS = [
-    ["all", "所有会话"],
-    ["companion", "仅陪伴对象"],
+  const QQ_REACTION_SEMANTICS_OPTIONS = [
+    ["auto", "自动区分（情感保留 / 思考撤回）"],
+    ["emotional_keep", "始终作为情感表情保留"],
+    ["processing_ack", "仅作思考提示，回复后撤回"],
   ];
+  const QQ_REACTION_CHANNEL_OPTIONS = [
+    ["group_only", "仅群聊（推荐，防私聊协议不支持）"],
+    ["all", "群聊与私聊"],
+  ];
+  const QQ_REACTION_SCOPE_OPTIONS = [
+    ["all", "全部对话"],
+    ["companion", "仅陪伴会话"],
+  ];
+  const QQ_REACTION_MAX_EMOJI_ID = 1114111;
+
+  function normalizeQqPickerMode(raw) {
+    const mode = String(raw || "hybrid").trim().toLowerCase();
+    if (mode === "static" || mode === "fixed") return "static";
+    if (mode === "embedding" || mode === "semantic") return "embedding";
+    if (mode === "laya_only" || mode === "laya" || mode === "jev_only") return "laya_only";
+    return "hybrid";
+  }
+
+  function normalizeQqSemanticsMode(raw) {
+    const mode = String(raw || "auto").trim().toLowerCase();
+    if (mode === "emotional_keep" || mode === "keep") return "emotional_keep";
+    if (mode === "processing_ack" || mode === "ack" || mode === "indicator") return "processing_ack";
+    return "auto";
+  }
 
   function renderQqReaction() {
     const value = state.qqPreReplyReaction;
     if (!value) return "";
-    const pickerMode = value.picker_mode === "static" || value.picker_mode === "fixed" ? "static" : "auto_jev";
+    const pickerMode = normalizeQqPickerMode(value.picker_mode);
+    const semanticsMode = normalizeQqSemanticsMode(value.semantics_mode);
+    const channelScope = String(value.channel_scope || "group_only").trim().toLowerCase() === "all" ? "all" : "group_only";
     const scope = value.scope === "companion" ? "companion" : "all";
     const emojiId = Number.isInteger(Number(value.emoji_id)) ? Number(value.emoji_id) : 212;
+    const clearAfterReply = value.clear_after_reply !== false;
+    const turnNoteEnabled = value.turn_note_enabled !== false;
     return `<section id="qqReactionPolicySection" class="host-options-panel" aria-label="QQ 消息气泡贴回应（回复前）">
       <header class="host-options-heading"><div><h3>QQ 消息气泡贴回应（回复前）</h3>
-        <p>NapCat / OneBot v11 确认进入回复后先在原消息上贴表情，支持 Laya 按语气挑选或使用固定表情，保存后立即生效。</p></div></header>
+        <p>NapCat / OneBot v11 确认进入回复后先在原消息上贴气泡表情，支持「Laya 门卫 + 向量精挑」混合智能、纯向量、仅 Laya 或固定表情，并清晰区分情感保留与思考提示双轨，保存后立即生效。</p></div>
+        <span class="host-options-scope-badge">全局设置 · 立即生效</span></header>
       <form data-host-form="qq_pre_reply_reaction" novalidate>
         <div class="host-options-row"><div class="host-options-copy"><strong>开启回复前气泡贴表情</strong>
-          <small>关闭后回复前不再贴表情。</small></div>
+          <small>关闭后回复前不再贴气泡表情。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
             <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
-        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情选择方式</strong>
-          <small>优先 Laya 选时按消息语气动态挑选或严肃语境跳过；不可用时自动回落下方固定表情。</small></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情挑选模式</strong>
+          <small>混合智能先由 Laya 拦截严肃/难过/冲突语境，再由向量模型从 32 枚校验表情池防复读精挑（裸图交由主模型看完图后补贴）；无 Laya 时可切纯向量模式。</small></div>
           <select class="host-options-select" name="picker_mode" data-wb-field="picker_mode">${renderSelectOptions(QQ_REACTION_PICKER_OPTIONS, pickerMode)}</select></div>
-        <div class="host-options-row"><div class="host-options-copy"><strong>固定 / 兜底 QQ 表情编号</strong>
-          <small>0–999999 整数，常用如 212（托腮）/ 76（赞）。</small></div>
-          <input class="host-options-number" type="number" name="emoji_id" min="0" max="999999" step="1"
-            inputmode="numeric" data-wb-field="emoji_id" value="${emojiId}"></div>
-        <div class="host-options-row"><div class="host-options-copy"><strong>生效范围</strong>
-          <small>控制全部会话生效还是仅对陪伴对象生效。</small></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>双轨语义模式</strong>
+          <small>自动区分下，动态选出的情感表情贴上即永久保留，固定表情或思考兜底作为处理中指示灯回复后撤回。</small></div>
+          <select class="host-options-select" name="semantics_mode" data-wb-field="semantics_mode">${renderSelectOptions(QQ_REACTION_SEMANTICS_OPTIONS, semanticsMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>适用会话渠道</strong>
+          <small>QQNT / NapCat 私聊通常不支持气泡贴表情且已有原生输入状态，推荐保持「仅群聊」。</small></div>
+          <select class="host-options-select" name="channel_scope" data-wb-field="channel_scope">${renderSelectOptions(QQ_REACTION_CHANNEL_OPTIONS, channelScope)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>生效对话范围</strong>
+          <small>控制全部唤醒对话生效还是仅对陪伴会话生效。</small></div>
           <select class="host-options-select" name="scope" data-wb-field="scope">${renderSelectOptions(QQ_REACTION_SCOPE_OPTIONS, scope)}</select></div>
-        <div class="host-options-row"><div class="host-options-copy"><strong>回复完成后自动撤回表情</strong>
-          <small>开启后发送完回复即自动取消气泡上的表情回应。</small></div>
-          <label class="host-options-switch"><input type="checkbox" role="switch" name="clear_after_reply" data-wb-field="clear_after_reply" ${value.clear_after_reply ? "checked" : ""}>
-            <span>${value.clear_after_reply ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>固定 / 兜底 QQ 表情编号</strong>
+          <small>0–1114111 整数；&lt;1000 走 QQ 系统表情（如 212 托腮 / 76 赞 / 21 可爱微笑），&gt;=1000 自动走标准 Unicode 码点（如 128064 👀 / 9203 ⏳）。</small></div>
+          <input class="host-options-number" type="number" name="emoji_id" min="0" max="${QQ_REACTION_MAX_EMOJI_ID}" step="1"
+            inputmode="numeric" data-wb-field="emoji_id" value="${emojiId}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回复后撤回思考提示表情</strong>
+          <small>仅撤回「思考提示（processing_ack）」轨道的临时标记（如固定表情或兜底 212）；情感轨道挑出的贴表情贴上即永久保留，不会因回复完成而被撤回。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="clear_after_reply" data-wb-field="clear_after_reply" ${clearAfterReply ? "checked" : ""}>
+            <span>${clearAfterReply ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>告知主模型已保留的贴表情</strong>
+          <small>仅在本轮确实贴上并保留情感表情时，在非缓存用户尾注附一行极短状态提示（0 破坏 KV-Cache），避免对方问起贴表情时主模型不知情。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="turn_note_enabled" data-wb-field="turn_note_enabled" ${turnNoteEnabled ? "checked" : ""}>
+            <span>${turnNoteEnabled ? "已开启" : "已关闭"}</span></label></div>
         <footer class="host-options-footer">${messageMarkup("qq_pre_reply_reaction")}
           <button type="submit" class="button small primary" ${state.saving === "qq_pre_reply_reaction" ? "disabled" : ""}>${state.saving === "qq_pre_reply_reaction" ? "正在保存…" : "保存贴回应设置"}</button>
         </footer>
@@ -378,22 +420,31 @@ window.CompanionHostOptionsPage = (() => {
           changes.poke_decision_engine = decisionEngine;
         }
       } else if (group === "qq_pre_reply_reaction") {
-        const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "");
+        const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "").trim();
         const emojiId = Number(emojiRaw);
-        if (!Number.isInteger(emojiId) || emojiId < 0 || emojiId > 999999)
-          throw new Error("QQ 表情编号请输入 0 到 999999 之间的整数。");
-        const pickerMode = String(formElement(form, "picker_mode")?.value || "auto_jev").trim();
-        if (!["auto_jev", "static"].includes(pickerMode))
-          throw new Error("请选择有效的贴表情选择方式。");
+        if (emojiRaw === "" || !Number.isInteger(emojiId) || emojiId < 0 || emojiId > QQ_REACTION_MAX_EMOJI_ID)
+          throw new Error(`QQ 表情编号请输入 0 到 ${QQ_REACTION_MAX_EMOJI_ID} 之间的整数。`);
+        const pickerMode = String(formElement(form, "picker_mode")?.value || "hybrid").trim();
+        if (!["hybrid", "embedding", "laya_only", "static"].includes(pickerMode))
+          throw new Error("请选择有效的贴表情挑选模式。");
+        const semanticsMode = String(formElement(form, "semantics_mode")?.value || "auto").trim();
+        if (!["auto", "emotional_keep", "processing_ack"].includes(semanticsMode))
+          throw new Error("请选择有效的双轨语义模式。");
+        const channelScope = String(formElement(form, "channel_scope")?.value || "group_only").trim();
+        if (!["group_only", "all"].includes(channelScope))
+          throw new Error("请选择有效的适用会话渠道。");
         const scope = String(formElement(form, "scope")?.value || "all").trim();
         if (!["all", "companion"].includes(scope))
-          throw new Error("请选择有效的生效范围。");
+          throw new Error("请选择有效的生效对话范围。");
         changes = {
           enabled: !!formElement(form, "enabled")?.checked,
           picker_mode: pickerMode,
-          emoji_id: emojiId,
+          semantics_mode: semanticsMode,
+          channel_scope: channelScope,
           scope,
+          emoji_id: emojiId,
           clear_after_reply: !!formElement(form, "clear_after_reply")?.checked,
+          turn_note_enabled: !!formElement(form, "turn_note_enabled")?.checked,
         };
       } else {
         changes = {};
@@ -511,6 +562,17 @@ window.CompanionHostOptionsPage = (() => {
       ["replies", "可选回复", "收到戳一戳", ["戳戳文案", "预设短句"]],
     ].map(([field, label, sectionTitle, aliases]) => ({group: "poke", groupTitle: "平台动作",
       field, label, help: "", section: "received", sectionTitle, sectionCount: 1, aliases}));
+    const qqReaction = [
+      ["enabled", "开启回复前气泡贴表情", "QQ 消息气泡贴回应（回复前）", ["气泡贴表情", "回复前贴表情", "QQ 表情预回应"]],
+      ["picker_mode", "贴表情挑选模式", "QQ 消息气泡贴回应（回复前）", ["混合智能", "纯向量语义选表情", "仅 Laya 选表情", "固定表情编号", "hybrid", "embedding", "laya_only"]],
+      ["semantics_mode", "双轨语义模式", "QQ 消息气泡贴回应（回复前）", ["自动区分", "情感保留", "思考提示", "processing_ack", "emotional_keep"]],
+      ["channel_scope", "适用会话渠道", "QQ 消息气泡贴回应（回复前）", ["仅群聊", "群聊与私聊", "私聊跳过", "group_only"]],
+      ["scope", "生效对话范围", "QQ 消息气泡贴回应（回复前）", ["全部对话", "仅陪伴会话"]],
+      ["emoji_id", "固定 / 兜底 QQ 表情编号", "QQ 消息气泡贴回应（回复前）", ["表情编号", "212", "Unicode", "1114111"]],
+      ["clear_after_reply", "回复后撤回思考提示表情", "QQ 消息气泡贴回应（回复前）", ["撤回思考提示", "自动撤回", "processing_ack"]],
+      ["turn_note_enabled", "告知主模型已保留的贴表情", "QQ 消息气泡贴回应（回复前）", ["尾注提示", "已保留贴表情", "KV-Cache"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "qq_pre_reply_reaction", groupTitle: "平台动作",
+      field, label, help: "", section: "qq_pre_reply_reaction", sectionTitle, sectionCount: 1, aliases}));
     const forward = [
       ["max_forwards", "每条消息中的转发数", "每次摄取的数量上限", ["合并转发", "上限"]],
       ["max_nodes", "单次最多展开节点数", "转发节点上限", ["合并转发", "节点", "300"]],
@@ -518,7 +580,7 @@ window.CompanionHostOptionsPage = (() => {
       ["parse_nested", "展开嵌套合并转发", "关闭时保留未展开提示", ["嵌套", "开关"]],
     ].map(([field, label, sectionTitle, aliases]) => ({group: "forward_intake", groupTitle: "合并转发理解",
       field, label, help: "", section: "intake", sectionTitle, sectionCount: 1, aliases}));
-    return [...voice, ...poke, ...forward];
+    return [...voice, ...poke, ...qqReaction, ...forward];
   }
 
   return {mount, unmount, searchEntries, get state() {return state;}};

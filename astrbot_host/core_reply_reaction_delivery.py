@@ -240,26 +240,34 @@ def _trailing_meta_bubble_react(core):
     return bubble if isinstance(bubble, dict) else None
 
 
-def _resolve_semantic_embed_fn(core):
-    """Build a lightweight async embed_fn from the active SemanticService gateway when available."""
+_MAX_SEMANTIC_EMBED_CHUNK = 32
+
+
+def _resolve_semantic_embed_context(core):
+    """Build a chunked (``<=32``) async embed_fn, model fingerprint, and SQLite DB path."""
     reaction = core.get("_reaction_reply") if isinstance(core, dict) else None
     semantic = reaction.get("semantic") if isinstance(reaction, dict) else None
     if semantic is None:
         prepared = core.get("prepared") if isinstance(core, dict) else None
         semantic = prepared.get("semantic") if isinstance(prepared, dict) else None
     if semantic is None:
-        return None, ""
+        return None, "", None
     gateway = getattr(semantic, "gateway", None)
     store = getattr(semantic, "store", None)
     embed_call = getattr(gateway, "embed", None)
     if not callable(embed_call) or store is None:
-        return None, ""
+        return None, "", None
     try:
         cfg = store.settings()
         if not cfg.get("enabled", True):
-            return None, ""
+            return None, "", None
         provider_id = str(cfg.get("embedding_provider") or "")
         owner = "qq-bubble-react"
+        raw_batch = cfg.get("batch_size", _MAX_SEMANTIC_EMBED_CHUNK)
+        try:
+            chunk_size = max(1, min(_MAX_SEMANTIC_EMBED_CHUNK, int(raw_batch)))
+        except (TypeError, ValueError):
+            chunk_size = _MAX_SEMANTIC_EMBED_CHUNK
         model_id = ""
         port = getattr(gateway, "port", None)
         if port is not None and callable(getattr(port, "binding", None)):
@@ -267,14 +275,28 @@ def _resolve_semantic_embed_fn(core):
                 model_id = str(port.binding(provider_id, "embedding") or "")
             except Exception:
                 model_id = provider_id
+        db_path = getattr(store, "path", None)
     except Exception:
-        return None, ""
+        return None, "", None
 
     async def _embed(texts):
-        _binding, vectors = await embed_call(owner, list(texts), provider_id)
-        return vectors
+        items = list(texts)
+        if not items:
+            return []
+        all_vectors = []
+        for offset in range(0, len(items), chunk_size):
+            chunk = items[offset : offset + chunk_size]
+            _binding, vectors = await embed_call(owner, chunk, provider_id)
+            all_vectors.extend(vectors)
+        return all_vectors
 
-    return _embed, model_id
+    return _embed, model_id, db_path
+
+
+def _resolve_semantic_embed_fn(core):
+    """Build a lightweight async embed_fn from the active SemanticService gateway when available."""
+    embed_fn, model_id, _db_path = _resolve_semantic_embed_context(core)
+    return embed_fn, model_id
 
 
 async def dispatch_core_bubble_reaction(
@@ -285,6 +307,8 @@ async def dispatch_core_bubble_reaction(
     prototype_router=None,
     query_vector=None,
     model_id="",
+    db_path=None,
+    scope_key="",
     threshold=0.60,
     min_margin=0.02,
 ):
@@ -308,10 +332,17 @@ async def dispatch_core_bubble_reaction(
     bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
     active_embed = embed_fn
     active_model = model_id
+    active_db_path = db_path
     if active_embed is None and (prototype_router is None or query_vector is None):
-        active_embed, inferred_model = _resolve_semantic_embed_fn(core)
+        active_embed, inferred_model, inferred_db_path = _resolve_semantic_embed_context(core)
         if not active_model:
             active_model = inferred_model
+        if active_db_path is None:
+            active_db_path = inferred_db_path
+    elif active_db_path is None:
+        _, _, inferred_db_path = _resolve_semantic_embed_context(core)
+        active_db_path = inferred_db_path
+    eff_scope_key = scope_key or str(getattr(event, "unified_msg_origin", "") or prepared.get("origin_key") or "")
     result = await apply_pc_meta_bubble_reaction(
         event,
         bubble_react,
@@ -323,6 +354,8 @@ async def dispatch_core_bubble_reaction(
         prototype_router=prototype_router,
         query_vector=query_vector,
         model_id=active_model,
+        db_path=active_db_path,
+        scope_key=eff_scope_key,
         threshold=threshold,
         min_margin=min_margin,
     )
@@ -398,13 +431,16 @@ def observe_core_reaction_response(event, response):
             and bubble_react.get("intent")
             and core.get("_bubble_react_task") is None
         ):
-            embed_fn, inferred_model = _resolve_semantic_embed_fn(core)
+            embed_fn, inferred_model, inferred_db_path = _resolve_semantic_embed_context(core)
             if embed_fn is not None:
                 try:
                     loop = asyncio.get_running_loop()
                     task = loop.create_task(
                         dispatch_core_bubble_reaction(
-                            event, embed_fn=embed_fn, model_id=inferred_model,
+                            event,
+                            embed_fn=embed_fn,
+                            model_id=inferred_model,
+                            db_path=inferred_db_path,
                         ),
                         name="companion:pc-meta-bubble-react",
                     )

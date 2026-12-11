@@ -78,7 +78,7 @@
       },
       "semantics_mode": {
         "description": "预回应语义模式",
-        "hint": "auto（默认，平滑兼容）：静态固定表情走处理中指示灯并按开关撤回，Laya 动态情感选表情贴上即永久保留；emotional_keep（拟人情感保留）：贴上情感表情后永久保留、绝不在回复后自动撤回；processing_ack（处理中指示灯）：仅使用中性固定小表情（如 212 托腮 / 128064 👀 / 9203 ⏳），回复发出后自动撤回。",
+        "hint": "auto（默认，自动区分）：固定表情与思考兜底走处理中指示灯并按开关撤回，混合智能 / 纯向量 / Laya 选出的情感表情贴上即永久保留；emotional_keep（始终作为情感表情保留）：贴上后永久保留、绝不在回复后自动撤回；processing_ack（仅作思考提示，回复后撤回）：始终贴中性固定小表情（如 212 托腮 / 128064 👀 / 9203 ⏳），回复发出后按开关撤回。",
         "type": "string",
         "options": [
           "auto",
@@ -89,7 +89,7 @@
       },
       "emoji_id": {
         "description": "QQ 表情编号",
-        "hint": "固定/兜底表情编号（<1000 走 QQ 系统表情，如 212 托腮、124 OK、76 赞、21 可爱；>=1000 自动走标准 Unicode 表情码点，如 128064 👀、9203 ⏳）。",
+        "hint": "固定/兜底表情编号（0–1114111 整数；<1000 走 QQ 系统表情，如 212 托腮、124 OK、76 赞、21 可爱；>=1000 自动走标准 Unicode 表情码点，如 128064 👀、9203 ⏳）。",
         "type": "int",
         "default": 212
       },
@@ -104,7 +104,7 @@
       },
       "channel_scope": {
         "description": "适用会话渠道",
-        "hint": "group_only（默认）：仅在群聊贴气泡表情，私聊优雅跳过（避免 NapCat/QQNT 私聊不支持 set_msg_emoji_like 触发 ActionFailed 报错，私聊已有原生输入状态）；all：所有渠道均尝试贴表情。",
+        "hint": "group_only（默认）：仅在群聊贴气泡表情，私聊优雅跳过（避免 NapCat/QQNT 私聊不支持 set_msg_emoji_like 触发 ActionFailed 报错，私聊已有原生输入状态）；all：群聊与私聊均尝试贴表情。",
         "type": "string",
         "options": [
           "group_only",
@@ -114,19 +114,21 @@
       },
       "clear_after_reply": {
         "description": "回复后撤销处理中表情",
-        "hint": "仅作用于处理中指示灯（processing_ack）轨道；拟人情感贴表情（emotional_keep）贴上即永久保留，不会因回复发出而自动撤回。",
+        "hint": "仅作用于处理中指示灯（processing_ack）轨道（如固定表情或思考兜底）；拟人情感贴表情（emotional_keep）贴上即永久保留，不会因回复发出而自动撤回。",
         "type": "bool",
         "default": true
       },
       "picker_mode": {
         "description": "回复前表情挑选模式",
-        "hint": "auto_jev：优先 0ms 复用本轮 Laya 意图包（或可选回退单次 Laya 分类）按入站消息语气从安全表情池动态挑选，严肃/难过/明确点名贴表情语境自动跳过；static：始终使用固定配置的 QQ 表情编号。",
+        "hint": "hybrid（推荐默认）：Laya 0ms 严肃/冲突门卫 + 向量模型从 32 枚校验表情池精挑并防复读，裸图交由主模型看完图后通过 <pc_meta> 补贴，无 Laya 或无向量时平滑降级；embedding：零 Laya 社区模式，硬危机门卫 + 3 组拒识原型高安全阈值纯向量选表情；laya_only：仅用 Laya 意图包或单次分类挑表情；static：始终使用固定配置的 QQ 表情编号作处理中指示灯。",
         "type": "string",
         "options": [
-          "auto_jev",
+          "hybrid",
+          "embedding",
+          "laya_only",
           "static"
         ],
-        "default": "auto_jev"
+        "default": "hybrid"
       },
       "turn_note_enabled": {
         "description": "向主模型告知已保留的情感表情",

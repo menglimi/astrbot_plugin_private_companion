@@ -78,7 +78,7 @@
 }
 .host-options-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(180px, 280px);
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 320px);
   align-items: center;
   gap: var(--sp-4);
   min-width: 0;
@@ -121,9 +121,9 @@
   font-size: var(--fs-tiny);
   transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
 }
-.host-options-percent input { min-height: 36px; padding: 0 var(--sp-2); }
-.host-options-number { width: 100%; max-width: 180px; min-height: 36px; padding: 0 var(--sp-2); }
-.host-options-select { width: 100%; max-width: 240px; min-height: 36px; padding: 0 var(--sp-2); cursor: pointer; }
+.host-options-percent input { min-height: 44px; padding: 0 var(--sp-2); }
+.host-options-number { width: 100%; max-width: 200px; min-height: 44px; padding: 0 var(--sp-2); }
+.host-options-select { width: 100%; max-width: 320px; min-height: 44px; padding: 0 var(--sp-2); cursor: pointer; }
 .host-options-inherit {
   display: inline-flex;
   align-items: center;
@@ -140,7 +140,7 @@
   display: inline-flex;
   align-items: center;
   justify-self: start;
-  min-height: 36px;
+  min-height: 44px;
   cursor: pointer;
   user-select: none;
 }
@@ -230,7 +230,9 @@
   .host-options-metrics-grid { grid-template-columns: minmax(0, 1fr); }
   .host-options-row,
   .host-options-replies { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
-  .host-options-control { width: 100%; }
+  .host-options-control,
+  .host-options-select,
+  .host-options-number { width: 100%; max-width: 100%; }
   .host-options-footer { align-items: stretch; }
   .host-options-footer .button { width: 100%; margin-left: 0; }
 }
@@ -246,7 +248,9 @@
   .host-options-metrics-grid { grid-template-columns: minmax(0, 1fr); }
   .host-options-row,
   .host-options-replies { grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); }
-  .host-options-control { width: 100%; }
+  .host-options-control,
+  .host-options-select,
+  .host-options-number { width: 100%; max-width: 100%; }
   .host-options-footer { align-items: stretch; }
   .host-options-footer .button { width: 100%; margin-left: 0; }
 }

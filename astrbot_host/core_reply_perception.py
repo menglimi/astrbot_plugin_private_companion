@@ -277,6 +277,19 @@ _GROUP_HOISTED_RULES = tuple(sorted(set(_COMMON_HOISTED_RULES + (
 )), key=len, reverse=True))
 
 _STATIC_CONTRACT_HEADER = "【陪伴静态规则】以下准则固定适用于本会话动态背景："
+BUBBLE_REACT_TRAILING_META_RULE = (
+    "如本轮看完对方消息或图片后适合给本条气泡贴 QQ 表情，可在末尾 <pc_meta> 附 "
+    "bubble_react（{\"intent\":\"4到12字情绪态度\",\"appropriate\":true/false}）；"
+    "严肃/冲突/不适合时省略或 appropriate=false。"
+)
+
+
+def ensure_bubble_react_trailing_meta_rule(rule: str, *, bubble_react_enabled: bool = False) -> str:
+    """Ensure ``<pc_meta>.bubble_react`` stays visible when enabled, with 0 extra tokens otherwise."""
+    text = str(rule or "")
+    if not bubble_react_enabled or not text or "bubble_react" in text:
+        return text
+    return text.rstrip() + "\n" + BUBBLE_REACT_TRAILING_META_RULE
 _COMMON_RULE_ENTRIES = (
     ("current_time", CURRENT_TIME_MEANING + "\n" + CORE_REPLY_TIME_STYLE),
     ("calendar", SLIM_CALENDAR_RULE),
@@ -411,6 +424,8 @@ def build_static_contract(scope_kind, features=None):
             effective_rule = LIFE_MATERIAL_GUIDANCE
         if flag == "current_time" and features.get("custom_time_style"):
             effective_rule = CURRENT_TIME_MEANING
+        if flag == "trailing_meta" and features.get("bubble_react"):
+            effective_rule = ensure_bubble_react_trailing_meta_rule(effective_rule, bubble_react_enabled=True)
         selected.append(effective_rule)
         if rule not in (SLIM_GROUP_PARTICIPATION_RULES, SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED):
             hoisted.append(effective_rule)

@@ -42,6 +42,42 @@ CONFIG_KEY = "qq_pre_reply_reaction"
 
 SEMANTICS_MODES = frozenset({"auto", "emotional_keep", "processing_ack"})
 CHANNEL_SCOPES = frozenset({"group_only", "all"})
+PICKER_MODES = frozenset({"hybrid", "embedding", "laya_only", "static"})
+_PICKER_MODE_ALIASES: Mapping[str, str] = MappingProxyType({
+    "hybrid": "hybrid",
+    "auto_jev": "hybrid",
+    "auto": "hybrid",
+    "embedding": "embedding",
+    "semantic": "embedding",
+    "embed": "embedding",
+    "laya_only": "laya_only",
+    "laya": "laya_only",
+    "jev_only": "laya_only",
+    "static": "static",
+    "fixed": "static",
+})
+_NON_EMOTIONAL_SOURCES = frozenset({
+    "static",
+    "static_empty",
+    "fallback",
+    "pending",
+    "crisis:skip",
+    "bundle:skip",
+    "bundle:skip_explicit_react",
+    "bundle:skip_text_only",
+    "bundle:abstain_bland",
+    "bundle:thinking",
+    "bundle:thinking_ack",
+    "laya:skip",
+    "laya:thinking",
+    "laya:thinking_ack",
+    "embedding:abstain",
+    "embedding:unavailable",
+    "embedding:skip_empty",
+    "hybrid:abstain",
+})
+_MAX_EMBED_CHUNK = 32
+_EMBED_PICKER_TIMEOUT_SECONDS = 2.5
 
 # 中性无歧义处理态推荐图标（QQ 系统表情 <1000 走 emoji_type="1"；Unicode >=1000 自动走 "2"）
 NEUTRAL_ACK_EMOJIS: Mapping[int, str] = MappingProxyType({
@@ -145,9 +181,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "channel_scope": "group_only",
     "clear_after_reply": True,
     "timeout_seconds": 180,
-    # auto_jev: 优先 0ms 复用本轮 TurnIntentBundle，再可选回退 Laya 按语气挑表情；
-    # static: 始终使用固定配置的 emoji_id。
-    "picker_mode": "auto_jev",
+    # hybrid: Laya 0ms 门控 + Embedding 32 表情原型语义精挑（无 Laya 降级高安全纯向量，无向量降级 Laya）；
+    # embedding: 零 Laya 社区模式，硬危机拦截 + 3 组拒识原型高边界纯向量挑表情；
+    # laya_only: 仅用 Laya 意图包 / 单次分类挑表情；
+    # static: 始终使用固定配置的 emoji_id（处理中指示灯）。
+    "picker_mode": "hybrid",
     # 仅在确实贴上保留型情感预回应表情时，向本轮非缓存用户尾注附极短状态提示。
     "turn_note_enabled": True,
 }
@@ -192,6 +230,14 @@ def format_emoji_label(emoji_id: int, emoji_type: str = "1") -> str:
     return f"编号{numeric_id}"
 
 
+def normalize_picker_mode(raw: Any) -> str:
+    """Normalize picker_mode across canonical 4-mode values and legacy aliases."""
+    cleaned = str(raw or "").strip().lower()
+    if not cleaned:
+        return "hybrid"
+    return _PICKER_MODE_ALIASES.get(cleaned, "hybrid")
+
+
 def read_settings(config: Any) -> dict[str, Any]:
     """从插件配置里读本功能的一段，缺省值兜底 + 归一化。"""
     raw: Any = {}
@@ -217,8 +263,8 @@ def read_settings(config: Any) -> dict[str, Any]:
     settings["turn_note_enabled"] = bool(settings["turn_note_enabled"])
     settings["emoji_type"] = str(settings["emoji_type"] or "").strip()
     settings["scope"] = "all" if str(settings["scope"]).strip() == "all" else "companion"
-    raw_picker = str(settings.get("picker_mode") or "auto_jev").strip().lower()
-    settings["picker_mode"] = "static" if raw_picker in {"static", "fixed"} else "auto_jev"
+    raw_picker = str(settings.get("picker_mode") or "hybrid").strip().lower()
+    settings["picker_mode"] = normalize_picker_mode(raw_picker)
     raw_semantics = str(settings.get("semantics_mode") or "auto").strip().lower()
     if raw_semantics in {"emotional_keep", "keep"}:
         settings["semantics_mode"] = "emotional_keep"
@@ -245,15 +291,15 @@ def resolve_track_policy(settings: Mapping[str, Any], *, picker_source: str = "s
         return REACTION_TRACK_REGISTRY["emotional_keep"]
     # Auto backward-compatible mode:
     # - static picker -> neutral processing_ack (auto-clear on reply)
-    # - auto_jev with a real Laya/Bundle mood pick -> emotional_keep (keep permanently)
-    # - auto_jev degraded to static/fallback neutral emoji -> processing_ack
-    if settings.get("picker_mode") != "auto_jev":
+    # - hybrid / embedding / laya_only genuine emotional pick -> emotional_keep (keep permanently)
+    # - thinking fallback (212) / degraded static / skip / abstain -> processing_ack
+    picker_mode = normalize_picker_mode(settings.get("picker_mode"))
+    if picker_mode == "static":
         return REACTION_TRACK_REGISTRY["processing_ack"]
     source = str(picker_source or "static").strip()
-    if (
-        source.startswith(("bundle:", "laya:", "pc_meta:"))
-        and source not in {"bundle:skip", "bundle:skip_explicit_react", "laya:skip"}
-    ):
+    if source in _NON_EMOTIONAL_SOURCES:
+        return REACTION_TRACK_REGISTRY["processing_ack"]
+    if source.startswith(("hybrid:", "embedding:", "bundle:", "laya:", "pc_meta:")):
         return REACTION_TRACK_REGISTRY["emotional_keep"]
     return REACTION_TRACK_REGISTRY["processing_ack"]
 
@@ -262,7 +308,7 @@ def _should_use_mood_picker(settings: Mapping[str, Any]) -> bool:
     mode = str(settings.get("semantics_mode") or "auto").strip().lower()
     if mode == "processing_ack":
         return False
-    return settings.get("picker_mode") == "auto_jev"
+    return normalize_picker_mode(settings.get("picker_mode")) in {"hybrid", "embedding", "laya_only"}
 
 
 def _is_hit(event: Any, *, core_extra_key: str, scope: str) -> bool:
@@ -557,57 +603,216 @@ def _extract_turn_intent_bundle(event: Any, *, core_extra_key: str) -> Any | Non
     return None
 
 
-def _emoji_from_turn_intent_bundle(bundle: Any) -> tuple[int | None, str]:
+def _has_hard_crisis(user_text: str) -> bool:
+    if not isinstance(user_text, str) or not user_text.strip():
+        return False
+    try:
+        from companion_v2.decision.turn_intent_bundle import has_hard_crisis_signal
+    except Exception:
+        return False
+    try:
+        return bool(has_hard_crisis_signal(user_text))
+    except Exception:
+        return False
+
+
+def _bundle_veto_reason(bundle: Any) -> str | None:
+    """0ms TurnIntentBundle safety & suppression gate (returns skip reason or None)."""
     posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
     tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
     media = _bundle_field(bundle, "media_request", "none") or "none"
     group_mood = _bundle_field(bundle, "group_mood", "")
-    # Explicit user request to stick a QQ bubble reaction: skip pre-reply so the
-    # model's qq_emoji_react tool sticks the exact requested emoji cleanly.
+    affect_cue = _bundle_field(bundle, "affect_interaction_cue", "")
+    wake_urgency = _bundle_field(bundle, "wake_urgency", "")
+    reply_style = _bundle_field(bundle, "reply_style", "")
     if media == "qq_bubble_react":
-        return None, "bundle:skip_explicit_react"
+        return "bundle:skip_explicit_react"
+    if media == "text_only":
+        return "bundle:skip_text_only"
     if (
         posture in ("serious", "distressed", "hostile")
         or tone in ("stressed", "upset", "distant")
         or group_mood == "heated"
+        or affect_cue in ("avoidant_cool", "hurt_directed")
+        or wake_urgency == "quiet_respect"
+        or reply_style == "serious"
     ):
-        return None, "bundle:skip"
-    if posture == "playful" or tone == "playful":
+        return "bundle:skip"
+    return None
+
+
+def _bundle_mood_hint(bundle: Any) -> str:
+    """Derive a soft mood hint (playful / warm / comfort / media / casual) for Hybrid biasing."""
+    posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
+    tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
+    media = _bundle_field(bundle, "media_request", "none") or "none"
+    group_mood = _bundle_field(bundle, "group_mood", "")
+    affect_cue = _bundle_field(bundle, "affect_interaction_cue", "")
+    reply_style = _bundle_field(bundle, "reply_style", "")
+    if (
+        posture == "playful"
+        or tone == "playful"
+        or group_mood == "playful_tease"
+        or affect_cue == "playful_banter"
+        or reply_style == "playful"
+    ):
+        return "playful"
+    if affect_cue == "comfort":
+        return "comfort"
+    if tone == "warm" or affect_cue == "warm_affection":
+        return "warm"
+    if media != "none":
+        return "media"
+    return "casual"
+
+
+def _emoji_from_turn_intent_bundle(bundle: Any) -> tuple[int | None, str]:
+    veto = _bundle_veto_reason(bundle)
+    if veto is not None:
+        return None, veto
+    posture = _bundle_field(bundle, "turn_posture", "casual") or "casual"
+    tone = _bundle_field(bundle, "turn_tone", "neutral") or "neutral"
+    media = _bundle_field(bundle, "media_request", "none") or "none"
+    group_mood = _bundle_field(bundle, "group_mood", "")
+    affect_cue = _bundle_field(bundle, "affect_interaction_cue", "")
+    wake_urgency = _bundle_field(bundle, "wake_urgency", "")
+    reply_intent = _bundle_field(bundle, "reply_intent", "")
+    reply_style = _bundle_field(bundle, "reply_style", "")
+    # Celebratory high-warmth playful joy -> 320 (庆祝)
+    if (posture == "playful" and tone == "warm") or (
+        affect_cue == "warm_affection" and (posture == "playful" or tone == "playful" or group_mood == "playful_tease")
+    ):
+        return MOOD_EMOJI_MAP["celebrate"], "bundle:celebrate"
+    # Non-distressed urgent exclamation / playful surprise -> 0 (惊讶)
+    if wake_urgency == "urgent" or (group_mood == "playful_tease" and posture == "casual" and tone == "neutral"):
+        return MOOD_EMOJI_MAP["surprised"], "bundle:surprised"
+    if (
+        posture == "playful"
+        or tone == "playful"
+        or group_mood == "playful_tease"
+        or affect_cue == "playful_banter"
+        or reply_style == "playful"
+    ):
         return MOOD_EMOJI_MAP["smile"], "bundle:smile"
-    if tone == "warm":
+    if tone == "warm" or affect_cue in ("warm_affection", "comfort"):
         return MOOD_EMOJI_MAP["thumbs_up"], "bundle:thumbs_up"
     if media != "none":
         return MOOD_EMOJI_MAP["ok"], "bundle:ok"
-    return MOOD_EMOJI_MAP["thinking"], "bundle:thinking"
+    # Help / explanation turns get a temporary processing_ack thinking marker (never permanent emotional_keep!).
+    if group_mood == "help_request" or reply_intent in ("explain", "summarize"):
+        return MOOD_EMOJI_MAP["thinking"], "bundle:thinking_ack"
+    # Bland casual + neutral chat: abstain cleanly instead of spamming permanent 212!
+    return None, "bundle:abstain_bland"
 
 
-async def pick_pre_reply_emoji(
+def _event_scope_key(event: Any, *, core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT) -> str:
+    origin = getattr(event, "unified_msg_origin", "")
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    getter = getattr(event, "get_extra", None)
+    if callable(getter):
+        try:
+            core_state = getter(core_extra_key)
+        except Exception:
+            core_state = None
+        if isinstance(core_state, Mapping):
+            prepared = core_state.get("prepared")
+            if isinstance(prepared, Mapping):
+                origin_key = prepared.get("origin_key")
+                if isinstance(origin_key, str) and origin_key.strip():
+                    return origin_key.strip()
+    get_group_id = getattr(event, "get_group_id", None)
+    if callable(get_group_id):
+        try:
+            gid = get_group_id()
+            if gid not in (None, "", 0, "0"):
+                return f"group:{gid}"
+        except Exception:
+            pass
+    return "default"
+
+
+def _resolve_embed_context(
+    event: Any,
+    *,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+    semantic_service: Any = None,
+    embed_fn: Any = None,
+    model_id: str = "",
+    db_path: Any = None,
+) -> tuple[Any | None, str, Any]:
+    """Resolve a chunked (``<=32``) async embed_fn, model fingerprint, and SQLite DB path."""
+    if callable(embed_fn):
+        return embed_fn, str(model_id or ""), db_path
+
+    semantic = semantic_service
+    if semantic is None and callable(getattr(event, "get_extra", None)):
+        try:
+            core_state = event.get_extra(core_extra_key)
+        except Exception:
+            core_state = None
+        if isinstance(core_state, Mapping):
+            reaction_reply = core_state.get("_reaction_reply")
+            if isinstance(reaction_reply, Mapping):
+                semantic = reaction_reply.get("semantic")
+            if semantic is None:
+                prepared = core_state.get("prepared")
+                if isinstance(prepared, Mapping):
+                    semantic = prepared.get("semantic")
+    if semantic is None:
+        return None, str(model_id or ""), db_path
+
+    gateway = getattr(semantic, "gateway", None)
+    store = getattr(semantic, "store", None)
+    embed_call = getattr(gateway, "embed", None)
+    if not callable(embed_call) or store is None:
+        return None, str(model_id or ""), db_path
+    try:
+        cfg = store.settings()
+        if not cfg.get("enabled", True):
+            return None, str(model_id or ""), db_path
+        provider_id = str(cfg.get("embedding_provider") or "")
+        owner = "qq-bubble-react"
+        raw_batch = cfg.get("batch_size", _MAX_EMBED_CHUNK)
+        try:
+            chunk_size = max(1, min(_MAX_EMBED_CHUNK, int(raw_batch)))
+        except (TypeError, ValueError):
+            chunk_size = _MAX_EMBED_CHUNK
+        inferred_model = str(model_id or "")
+        if not inferred_model:
+            port = getattr(gateway, "port", None)
+            if port is not None and callable(getattr(port, "binding", None)):
+                try:
+                    inferred_model = str(port.binding(provider_id, "embedding") or "")
+                except Exception:
+                    inferred_model = provider_id
+        resolved_db_path = db_path if db_path is not None else getattr(store, "path", None)
+    except Exception:
+        return None, str(model_id or ""), db_path
+
+    async def _chunked_embed(texts: list[str]):
+        items = list(texts)
+        if not items:
+            return []
+        all_vectors: list[Any] = []
+        for offset in range(0, len(items), chunk_size):
+            chunk = items[offset : offset + chunk_size]
+            _binding, vectors = await embed_call(owner, chunk, provider_id)
+            all_vectors.extend(vectors)
+        return all_vectors
+
+    return _chunked_embed, inferred_model, resolved_db_path
+
+
+async def _pick_via_standalone_laya(
     event: Any,
     settings: Mapping[str, Any],
     *,
-    laya_service: Any = None,
-    timeout_seconds: float = _PICKER_TIMEOUT_SECONDS,
-    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+    laya_service: Any,
+    timeout_seconds: float,
+    core_extra_key: str,
 ) -> tuple[int | None, str]:
-    """Choose a mood-appropriate QQ reaction emoji (or skip) via TurnIntentBundle or optional Laya service.
-
-    In ``processing_ack`` or ``static`` mode, always returns the configured neutral
-    ``emoji_id`` without invoking Laya. Otherwise reuses an existing ``TurnIntentBundle``
-    (0 extra RTT) when attached to the event, and silently falls back to
-    ``settings["emoji_id"]`` whenever Laya is disabled, unavailable, times out,
-    or returns an invalid answer.
-    """
     default_emoji = int(settings["emoji_id"])
-    if not _should_use_mood_picker(settings):
-        return default_emoji, "static"
-    # Bare image / sticker (no text): JEV/Laya cannot inspect images
-    # (`laya_multimodal_unsupported`). Defer emotional reaction to Main LLM
-    # `<pc_meta>.bubble_react` instead of blind-guessing or falling back to 212.
-    if _is_bare_media_event(event, core_extra_key=core_extra_key):
-        return None, "defer:bare_media_pc_meta"
-    bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
-    if bundle is not None:
-        return _emoji_from_turn_intent_bundle(bundle)
     if laya_service is None:
         return default_emoji, "static"
     classify_fn = getattr(laya_service, "classify_questions", None)
@@ -654,6 +859,215 @@ async def pick_pre_reply_emoji(
     if mapped is None:
         return default_emoji, "fallback"
     return mapped, f"laya:{choice}"
+
+
+async def _pick_via_embedding(
+    event: Any,
+    user_text: str,
+    *,
+    embed_fn: Any,
+    model_id: str,
+    db_path: Any,
+    prototype_router: Any = None,
+    query_vector: Any = None,
+    matcher: Any = None,
+    mood_hint: str | None = None,
+    strict_safety: bool = False,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+    timeout_seconds: float = _EMBED_PICKER_TIMEOUT_SECONDS,
+    rng: Any = None,
+    now: float | None = None,
+) -> tuple[int | None, str, bool]:
+    """Run non-blocking utterance prototype matching.
+
+    Returns ``(emoji_id_or_None, source, ok)`` where ``ok=False`` signals a
+    technical error/timeout eligible for fallback vs ``ok=True, emoji_id=None``
+    signaling a deliberate semantic abstain (never fall back to permanent 212).
+    """
+    try:
+        from companion_v2.decision.qq_emoji_prototypes import (
+            DEFAULT_QQ_BUBBLE_EMOJI_MATCHER,
+            QQ_BUBBLE_EMOJI_HYBRID_ABSTAIN_MARGIN,
+            QQ_BUBBLE_EMOJI_HYBRID_THRESHOLD,
+            QQ_BUBBLE_EMOJI_STRICT_ABSTAIN_MARGIN,
+            QQ_BUBBLE_EMOJI_STRICT_THRESHOLD,
+        )
+    except Exception:
+        return None, "embedding:unavailable", False
+
+    active_matcher = matcher if matcher is not None else DEFAULT_QQ_BUBBLE_EMOJI_MATCHER
+    threshold = QQ_BUBBLE_EMOJI_STRICT_THRESHOLD if strict_safety else QQ_BUBBLE_EMOJI_HYBRID_THRESHOLD
+    abstain_margin = QQ_BUBBLE_EMOJI_STRICT_ABSTAIN_MARGIN if strict_safety else QQ_BUBBLE_EMOJI_HYBRID_ABSTAIN_MARGIN
+    scope_key = _event_scope_key(event, core_extra_key=core_extra_key)
+    prefix = "embedding" if strict_safety else "hybrid"
+
+    try:
+        match = await asyncio.wait_for(
+            active_matcher.match_utterance(
+                user_text,
+                embed_fn=embed_fn,
+                model_id=model_id,
+                router=prototype_router,
+                query_vector=query_vector,
+                threshold=threshold,
+                abstain_margin=abstain_margin,
+                mood_hint=mood_hint if not strict_safety else None,
+                scope_key=scope_key,
+                enable_antirepeat=True,
+                record_usage=True,
+                db_path=db_path,
+                rng=rng,
+                now=now,
+                raise_on_error=True,
+            ),
+            timeout=max(0.2, float(timeout_seconds)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] QQ 预回应向量选表情降级 error_type=%s", type(error).__name__)
+        return None, f"{prefix}:error", False
+
+    if match is None:
+        return None, f"{prefix}:abstain", True
+    return int(match.emoji_id), f"{prefix}:{match.route}", True
+
+
+async def pick_pre_reply_emoji(
+    event: Any,
+    settings: Mapping[str, Any],
+    *,
+    laya_service: Any = None,
+    semantic_service: Any = None,
+    embed_fn: Any = None,
+    prototype_router: Any = None,
+    query_vector: Any = None,
+    model_id: str = "",
+    db_path: Any = None,
+    matcher: Any = None,
+    rng: Any = None,
+    now: float | None = None,
+    timeout_seconds: float = _PICKER_TIMEOUT_SECONDS,
+    embed_timeout_seconds: float = _EMBED_PICKER_TIMEOUT_SECONDS,
+    core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
+) -> tuple[int | None, str]:
+    """Choose a mood-appropriate QQ reaction emoji (or skip) under the 4-mode architecture.
+
+    - ``static`` / ``processing_ack``: always returns configured neutral ``emoji_id`` (0ms).
+    - ``hybrid``: hard crisis + 0ms Laya ``TurnIntentBundle`` safety gate -> Embedding
+      32-emoji dual-perspective matcher with soft mood biasing & anti-repeat Softmax ->
+      clean fallback to strict ``embedding`` (if no Laya), improved ``laya_only`` (if no
+      Embedding), or ``static`` ``processing_ack`` (if neither).
+    - ``embedding``: zero-Laya community mode with hard crisis gate + 3 abstain routes +
+      strict safety margin (Fail-Open = skip when unsure).
+    - ``laya_only``: improved Laya bundle / standalone classification without permanent 212 spam.
+    """
+    default_emoji = int(settings["emoji_id"])
+    if not _should_use_mood_picker(settings):
+        return default_emoji, "static"
+
+    user_text = _event_user_text(event)
+    if _has_hard_crisis(user_text):
+        return None, "crisis:skip"
+
+    # Bare image / sticker / video (no text): never blind-guess; defer to Main multimodal LLM `<pc_meta>.bubble_react`.
+    if _is_bare_media_event(event, core_extra_key=core_extra_key):
+        return None, "defer:bare_media_pc_meta"
+
+    picker_mode = normalize_picker_mode(settings.get("picker_mode"))
+    bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key)
+
+    if picker_mode == "laya_only":
+        if bundle is not None:
+            return _emoji_from_turn_intent_bundle(bundle)
+        return await _pick_via_standalone_laya(
+            event,
+            settings,
+            laya_service=laya_service,
+            timeout_seconds=timeout_seconds,
+            core_extra_key=core_extra_key,
+        )
+
+    active_embed, active_model, active_db = _resolve_embed_context(
+        event,
+        core_extra_key=core_extra_key,
+        semantic_service=semantic_service,
+        embed_fn=embed_fn,
+        model_id=model_id,
+        db_path=db_path,
+    )
+    has_embedding = callable(active_embed) or (prototype_router is not None and query_vector is not None)
+
+    if picker_mode == "embedding":
+        if not user_text:
+            return None, "embedding:skip_empty"
+        if not has_embedding:
+            return None, "embedding:unavailable"
+        emoji_id, source, _ok = await _pick_via_embedding(
+            event,
+            user_text,
+            embed_fn=active_embed,
+            model_id=active_model,
+            db_path=active_db,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+            matcher=matcher,
+            mood_hint=None,
+            strict_safety=True,
+            core_extra_key=core_extra_key,
+            timeout_seconds=embed_timeout_seconds,
+            rng=rng,
+            now=now,
+        )
+        return emoji_id, source
+
+    # Hybrid mode (default):
+    # 1. 0ms TurnIntentBundle safety veto gate
+    if bundle is not None:
+        veto = _bundle_veto_reason(bundle)
+        if veto is not None:
+            return None, veto
+
+    # 2. Embedding 32-emoji matcher (with soft Laya mood bias when bundle exists,
+    #    or strict high-margin embedding safety mode when Laya is unavailable)
+    if has_embedding and user_text:
+        has_laya_bundle = bundle is not None
+        mood_hint = _bundle_mood_hint(bundle) if has_laya_bundle else None
+        emoji_id, source, ok = await _pick_via_embedding(
+            event,
+            user_text,
+            embed_fn=active_embed,
+            model_id=active_model,
+            db_path=active_db,
+            prototype_router=prototype_router,
+            query_vector=query_vector,
+            matcher=matcher,
+            mood_hint=mood_hint,
+            strict_safety=not has_laya_bundle,
+            core_extra_key=core_extra_key,
+            timeout_seconds=embed_timeout_seconds,
+            rng=rng,
+            now=now,
+        )
+        if ok:
+            # Healthy Embedding match OR deliberate semantic abstain (never spam permanent 212).
+            return emoji_id, source
+        # Technical error/timeout -> graceful fallback below.
+
+    # 3. Graceful fallback when Embedding unavailable or errored -> improved laya_only
+    if bundle is not None:
+        return _emoji_from_turn_intent_bundle(bundle)
+    if laya_service is not None:
+        return await _pick_via_standalone_laya(
+            event,
+            settings,
+            laya_service=laya_service,
+            timeout_seconds=timeout_seconds,
+            core_extra_key=core_extra_key,
+        )
+
+    # 4. Neither Laya nor Embedding available -> temporary static processing_ack
+    return default_emoji, "static"
 
 
 def _entry_applied_key(entry: Mapping[str, Any]) -> tuple[int, str] | None:
@@ -776,11 +1190,34 @@ async def _pick_and_send_reaction(
     entry: dict[str, Any],
     *,
     laya_service: Any,
+    semantic_service: Any = None,
+    embed_fn: Any = None,
+    prototype_router: Any = None,
+    query_vector: Any = None,
+    model_id: str = "",
+    db_path: Any = None,
+    matcher: Any = None,
+    rng: Any = None,
+    now: float | None = None,
+    embed_timeout_seconds: float = _EMBED_PICKER_TIMEOUT_SECONDS,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
 ) -> bool:
     settings = entry["settings"]
     emoji_id, source = await pick_pre_reply_emoji(
-        event, settings, laya_service=laya_service, core_extra_key=core_extra_key,
+        event,
+        settings,
+        laya_service=laya_service,
+        semantic_service=semantic_service,
+        embed_fn=embed_fn,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+        model_id=model_id,
+        db_path=db_path,
+        matcher=matcher,
+        rng=rng,
+        now=now,
+        embed_timeout_seconds=embed_timeout_seconds,
+        core_extra_key=core_extra_key,
     )
     entry["picker_source"] = source
     policy = resolve_track_policy(settings, picker_source=source)
@@ -829,10 +1266,23 @@ async def apply_pre_reply_reaction(
     config: Any,
     core_extra_key: str = CORE_REPLY_CONTEXT_EXTRA_DEFAULT,
     laya_service: Any = None,
+    semantic_service: Any = None,
+    embed_fn: Any = None,
+    prototype_router: Any = None,
+    query_vector: Any = None,
+    model_id: str = "",
+    db_path: Any = None,
+    matcher: Any = None,
+    rng: Any = None,
+    now: float | None = None,
+    embed_timeout_seconds: float = _EMBED_PICKER_TIMEOUT_SECONDS,
 ) -> bool:
     """命中回复时贴「处理中指示灯」或「拟人情感表情」。返回是否安排了贴表情动作。
 
-    - 若命中 ``TurnIntentBundle``，0ms 同步解析出表情并直接派发 OneBot 后台任务；
+    - 支持 4 档策略（``hybrid`` / ``embedding`` / ``laya_only`` / ``static``）；
+    - ``hybrid`` / ``embedding`` 向量匹配全部在后台非阻塞任务执行（0ms 阻塞主 LLM）；
+    - 硬危机与 Laya 严肃/难过/冲突/纯文字/显式贴表情均在 0ms 立即跳过；
+    - 裸图/表情包/视频延后至主多模态 LLM ``<pc_meta>.bubble_react``；
     - 私聊在默认 ``channel_scope="group_only"`` 下优雅跳过，避免 ``ActionFailed``；
     - 所有失败与异常均隔离，绝不影响正常回复。
     """
@@ -858,8 +1308,16 @@ async def apply_pre_reply_reaction(
             return False
 
         want_picker = _should_use_mood_picker(settings)
-        # Bare image / sticker in emotional mode: never let text-only JEV blind-guess
-        # or fall back to static 212; defer to Main multimodal LLM `<pc_meta>.bubble_react`.
+        user_text = _event_user_text(event)
+        if want_picker and _has_hard_crisis(user_text):
+            logger.info(
+                "[CompanionV2] QQ 表情预回应硬危机安全门跳过 event_message_id=%s",
+                message_id,
+            )
+            return False
+
+        # Bare image / sticker in emotional mode: never blind-guess or fall back
+        # to static 212; defer to Main multimodal LLM `<pc_meta>.bubble_react`.
         if _is_bare_media_event(event, core_extra_key=core_extra_key) and (
             settings["semantics_mode"] == "emotional_keep" or want_picker
         ):
@@ -878,25 +1336,79 @@ async def apply_pre_reply_reaction(
             )
             return False
 
+        picker_mode = normalize_picker_mode(settings.get("picker_mode"))
         bundle = _extract_turn_intent_bundle(event, core_extra_key=core_extra_key) if want_picker else None
+        active_embed, active_model, active_db = (
+            _resolve_embed_context(
+                event,
+                core_extra_key=core_extra_key,
+                semantic_service=semantic_service,
+                embed_fn=embed_fn,
+                model_id=model_id,
+                db_path=db_path,
+            )
+            if want_picker and picker_mode in {"hybrid", "embedding"}
+            else (None, "", None)
+        )
+        has_embedding = callable(active_embed) or (prototype_router is not None and query_vector is not None)
 
         initial_emoji_id: int | None = settings["emoji_id"]
         initial_source = "static"
         use_async_picker = False
 
-        if bundle is not None:
-            initial_emoji_id, initial_source = _emoji_from_turn_intent_bundle(bundle)
-            if initial_emoji_id is None:
-                logger.info(
-                    "[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
-                    message_id,
-                    initial_source,
-                )
-                return False
-        elif want_picker and laya_service is not None:
-            use_async_picker = True
-            initial_emoji_id = None
-            initial_source = "pending"
+        if want_picker:
+            if picker_mode == "embedding":
+                if not user_text or not has_embedding:
+                    return False
+                use_async_picker = True
+                initial_emoji_id = None
+                initial_source = "pending"
+            elif picker_mode == "laya_only":
+                if bundle is not None:
+                    initial_emoji_id, initial_source = _emoji_from_turn_intent_bundle(bundle)
+                    if initial_emoji_id is None:
+                        logger.info(
+                            "[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
+                            message_id,
+                            initial_source,
+                        )
+                        return False
+                elif laya_service is not None:
+                    use_async_picker = True
+                    initial_emoji_id = None
+                    initial_source = "pending"
+            else:
+                # hybrid (default):
+                # 1) 0ms Laya veto gate before firing any async Embedding call
+                if bundle is not None:
+                    veto = _bundle_veto_reason(bundle)
+                    if veto is not None:
+                        logger.info(
+                            "[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
+                            message_id,
+                            veto,
+                        )
+                        return False
+                # 2) Non-blocking Embedding picker when available and text present
+                if has_embedding and user_text:
+                    use_async_picker = True
+                    initial_emoji_id = None
+                    initial_source = "pending"
+                # 3) Fallback to improved laya_only when Embedding unavailable
+                elif bundle is not None:
+                    initial_emoji_id, initial_source = _emoji_from_turn_intent_bundle(bundle)
+                    if initial_emoji_id is None:
+                        logger.info(
+                            "[CompanionV2] QQ 表情预回应按语义跳过 event_message_id=%s source=%s",
+                            message_id,
+                            initial_source,
+                        )
+                        return False
+                elif laya_service is not None:
+                    use_async_picker = True
+                    initial_emoji_id = None
+                    initial_source = "pending"
+                # 4) Neither Laya nor Embedding available -> static processing_ack
 
         policy = resolve_track_policy(settings, picker_source=initial_source)
         initial_emoji_type = (
@@ -929,7 +1441,21 @@ async def apply_pre_reply_reaction(
         if use_async_picker:
             entry["apply_task"] = loop.create_task(
                 _pick_and_send_reaction(
-                    bot, event, entry, laya_service=laya_service, core_extra_key=core_extra_key,
+                    bot,
+                    event,
+                    entry,
+                    laya_service=laya_service,
+                    semantic_service=semantic_service,
+                    embed_fn=active_embed,
+                    prototype_router=prototype_router,
+                    query_vector=query_vector,
+                    model_id=active_model,
+                    db_path=active_db,
+                    matcher=matcher,
+                    rng=rng,
+                    now=now,
+                    embed_timeout_seconds=embed_timeout_seconds,
+                    core_extra_key=core_extra_key,
                 )
             )
         else:
@@ -1069,11 +1595,45 @@ def build_kept_reaction_turn_note(event: Any) -> str:
     return f"本轮已顺手给对方这条消息气泡贴了一个「{label}」表情（会保留，无需刻意提及，对方问起时自然回应即可）。"
 
 
+def build_deferred_bubble_react_turn_note(event: Any) -> str:
+    """Build a concise ephemeral user-side turn note when bare media defers ``bubble_react`` to Main LLM.
+
+    Adds **0 tokens** when pre-reply already handled the turn or bubble reaction is disabled.
+    Never mutates static system prompts (0 KV-Cache prefix drift).
+    """
+    if event is None:
+        return ""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return ""
+    deferred = getter(DEFERRED_BUBBLE_REACT_EXTRA)
+    if not isinstance(deferred, Mapping) or not deferred.get("deferred"):
+        return ""
+    existing = getter(STATE_EXTRA)
+    if isinstance(existing, Mapping) and existing.get("applied") and not existing.get("removed"):
+        if existing.get("effective_track") == "emotional_keep":
+            return ""
+    return (
+        "本轮用户发来纯图片/表情包或视频，回复前未盲贴气泡表情；"
+        "看完画面后如适合给对方这条气泡贴一个 QQ 表情，请在全部可见正文结束后附 "
+        '<pc_meta>{"bubble_react":{"intent":"4到12字情绪态度","appropriate":true}}</pc_meta>'
+        "（严肃/冲突或不适合时直接省略或填 appropriate=false）。"
+    )
+
+
+def build_pre_reply_reaction_turn_note(event: Any) -> str:
+    """Return the active ephemeral reaction turn note (kept reaction OR deferred bare-media handoff)."""
+    kept = build_kept_reaction_turn_note(event)
+    if kept:
+        return kept
+    return build_deferred_bubble_react_turn_note(event)
+
+
 def inject_pre_reply_reaction_turn_note(event: Any, request: Any) -> bool:
     """Attach (or clear) the ephemeral user-side turn note without touching KV-Cache prefix."""
     if event is None or request is None:
         return False
-    note = build_kept_reaction_turn_note(event)
+    note = build_pre_reply_reaction_turn_note(event)
     try:
         from .native_extensions.request_context import set_turn_context
 
@@ -1230,6 +1790,9 @@ async def apply_pc_meta_bubble_reaction(
     prototype_router: Any = None,
     query_vector: Any = None,
     model_id: str = "",
+    db_path: Any = None,
+    scope_key: str = "",
+    matcher: Any = None,
     threshold: float = 0.60,
     min_margin: float = 0.02,
 ) -> dict[str, Any]:
@@ -1300,7 +1863,8 @@ async def apply_pc_meta_bubble_reaction(
     except Exception:
         return {"applied": False, "reason": "matcher_unavailable"}
 
-    match = await DEFAULT_QQ_BUBBLE_EMOJI_MATCHER.match_intent(
+    active_matcher = matcher if matcher is not None else DEFAULT_QQ_BUBBLE_EMOJI_MATCHER
+    match = await active_matcher.match_intent(
         intent,
         embed_fn=embed_fn,
         model_id=model_id,
@@ -1308,6 +1872,9 @@ async def apply_pc_meta_bubble_reaction(
         query_vector=query_vector,
         threshold=threshold,
         min_margin=min_margin,
+        db_path=db_path,
+        scope_key=scope_key or None,
+        enable_antirepeat=bool(scope_key),
     )
     if match is None:
         return {"applied": False, "reason": "below_threshold_fail_open"}

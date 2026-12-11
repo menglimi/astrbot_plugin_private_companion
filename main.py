@@ -659,6 +659,27 @@ class PrivateCompanionV2StagingPlugin(Star):
         except Exception:
             return None
 
+    def _semantic_service_for_event(self, event=None):
+        """Resolve an optional SemanticService for pre-reply hybrid/embedding reactions without raising."""
+        try:
+            if event is not None and callable(getattr(event, "get_extra", None)):
+                state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+                if isinstance(state, dict):
+                    reaction_reply = state.get("_reaction_reply")
+                    if isinstance(reaction_reply, dict) and reaction_reply.get("semantic") is not None:
+                        return reaction_reply["semantic"]
+                    prepared = state.get("prepared")
+                    if isinstance(prepared, dict) and prepared.get("semantic") is not None:
+                        return prepared["semantic"]
+            staging = getattr(self, "staging", None)
+            if staging is None:
+                return None
+            session = getattr(staging, "session", None) or getattr(staging, "last_session", None)
+            app = getattr(session, "application", None)
+            return getattr(app, "semantics", None)
+        except Exception:
+            return None
+
     def _laya_service_for_bus(self):
         """Resolve a shared read-only LayaDecisionService for cross-plugin LayaDecisionPort."""
         try:
@@ -3517,7 +3538,8 @@ class PrivateCompanionV2StagingPlugin(Star):
         observe_core_waiting_llm_request(event, now=self.staging.now)
         await apply_pre_reply_reaction(event, config=getattr(self, "config", {}),
                                        core_extra_key=CORE_REPLY_CONTEXT_EXTRA,
-                                       laya_service=self._laya_service_for_event(event))
+                                       laya_service=self._laya_service_for_event(event),
+                                       semantic_service=self._semantic_service_for_event(event))
         try:
             await self._route_core_video_to_image_provider(event)
         except Exception as error:

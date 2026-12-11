@@ -50,7 +50,7 @@ QQ_REACTION_FIELDS = frozenset((
     "turn_note_enabled",
 ))
 QQ_REACTION_SCOPES = frozenset(("all", "companion"))
-QQ_REACTION_PICKER_MODES = frozenset(("auto_jev", "static", "fixed"))
+QQ_REACTION_PICKER_MODES = frozenset(("hybrid", "embedding", "laya_only", "static", "auto_jev", "fixed"))
 QQ_REACTION_SEMANTICS_MODES = frozenset(("auto", "emotional_keep", "processing_ack", "keep", "ack", "indicator"))
 QQ_REACTION_CHANNEL_SCOPES = frozenset(("group_only", "all"))
 
@@ -335,9 +335,17 @@ class HostOptionsWebAPI:
                         normalized_changes[key] = "auto"
                 elif key == "picker_mode":
                     if type(value) is not str or value.strip().lower() not in QQ_REACTION_PICKER_MODES:
-                        raise TaskError("host_options_invalid", "QQ reaction picker_mode must be auto_jev or static")
+                        raise TaskError(
+                            "host_options_invalid",
+                            "QQ reaction picker_mode must be hybrid, embedding, laya_only, or static",
+                        )
                     cleaned = value.strip().lower()
-                    normalized_changes[key] = "static" if cleaned in ("static", "fixed") else "auto_jev"
+                    if cleaned in ("static", "fixed"):
+                        normalized_changes[key] = "static"
+                    elif cleaned in ("hybrid", "auto_jev"):
+                        normalized_changes[key] = "hybrid"
+                    else:
+                        normalized_changes[key] = cleaned
             section.update(normalized_changes)
             apply_mode = "immediate"
             save = getattr(self.controller, "save_plugin_config", None)
