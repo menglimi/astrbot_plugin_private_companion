@@ -7648,35 +7648,12 @@ const configSearchLocations={
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
-const NATIVE_PERCEPTION_CALENDAR_FIELDS=new Set(['calendar_enabled','calendar_timezone','holiday_enabled','holiday_country','lunar_enabled','automatic_solar_terms_enabled','almanac_enabled','current_time_enabled']);
-const ROLE_PROFILE_SECTION_IDS=new Set(['identity','appearance','personality','voice','motivations','boundaries','world','expression_learning']);
-const CONTACT_FIELD_VIEW_OVERRIDES={
-  note:'gates',pause_until:'gates',
-  max_contacts_24h:'budgets',enable_proactive_burst:'budgets',
-  proactive_burst_max_messages:'budgets',proactive_burst_gap_min_seconds:'budgets',
-  proactive_burst_gap_max_seconds:'budgets',proactive_closing_grace_minutes:'budgets',
-  proactive_closing_contacts_threshold:'budgets',proactive_share_probability:'budgets',
-  proactive_expression_style:'sources',proactive_cadence_engine:'sources',
-  generation_mode:'sources',
-};
-const CONTACT_SECTION_VIEW_MAP={
-  morning:'morning',
-  bond:'purposes',daily:'purposes',share:'purposes',followup:'purposes',
-  dedup:'budgets',
-  meal:'sources',date:'sources',weather:'sources',news:'sources',web:'sources',
-  selflink:'sources',balance:'sources',screen:'sources',action:'sources',
-  appointment:'sources',context:'sources',judgement:'sources',prompts:'sources',
-  master:'dial',rhythm:'dial',intensity:'dial',quiet:'dial',greeting:'dial',freshness:'dial',
-};
 function contactSearchView(entry){
   const field=entry?.field||'';
   const section=entry?.section||'';
   if(typeof window!=='undefined'&&typeof window.CompanionContactPage?.viewForField==='function'){
     return window.CompanionContactPage.viewForField(field,section);
   }
-  if(field&&Object.hasOwn(CONTACT_FIELD_VIEW_OVERRIDES,field))return CONTACT_FIELD_VIEW_OVERRIDES[field];
-  if(field&&/^[a-z0-9_]+\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.test(field))return 'purposes';
-  if(section&&Object.hasOwn(CONTACT_SECTION_VIEW_MAP,section))return CONTACT_SECTION_VIEW_MAP[section];
   return 'dial';
 }
 function configSearchLocation(entry){
@@ -7686,8 +7663,10 @@ function configSearchLocation(entry){
   if(entry.group==='memory')return {next:'manage',tab:'memory',subtab:'settings',memoryRoute:'settings',
     root:'#memorySettingsHost',focusSection:entry.section};
   if(entry.group==='conversation.perception'){
+    const nativeRoute=window.CompanionNativePerceptionPage?.routeForField?.(entry.field,entry.section);
+    if(nativeRoute)return {...nativeRoute};
     const dynamicCal=window.CompanionNativePerceptionPage?.CALENDAR_FIELDS;
-    const isCalendar=entry.section==='environment'||NATIVE_PERCEPTION_CALENDAR_FIELDS.has(entry.field)||(Array.isArray(dynamicCal)&&dynamicCal.includes(entry.field));
+    const isCalendar=entry.section==='environment'||(Array.isArray(dynamicCal)&&dynamicCal.includes(entry.field));
     return isCalendar
       ?{next:'manage',tab:'perception',perceptionTab:'config-environment:perception-detail-calendar',
         perceptionSection:'environment',perceptionField:entry.field,root:'#nativeCalendarWorkspace',fieldAttr:'data-native-field'}
@@ -7706,7 +7685,8 @@ function configSearchLocation(entry){
     return {next:'manage',tab:'output',outputTab:'visual',root:'#imageOutputWorkspace',focusSection:entry.section||'triggers'};
   }
   if(entry.group==='role_profile'){
-    const selfSection=ROLE_PROFILE_SECTION_IDS.has(entry.section)?entry.section:'identity';
+    const knownRoleSections=window.CompanionConfigEditors?.sectionIdsFor?.('role_profile')||[];
+    const selfSection=knownRoleSections.includes(entry.section)?entry.section:(knownRoleSections[0]||'identity');
     return {next:'manage',tab:'governance',subtab:'profile',selfSection,
       root:'#roleProfileConfigWorkspace',focusSection:selfSection};
   }
@@ -7730,22 +7710,10 @@ function configSearchLocation(entry){
   return configSearchLocations[entry.group] || null;
 }
 function replySearchLocation(entry){
-  const decisionView=['wakeup_direct','wakeup_interest','wakeup_members'].includes(entry.section)?'response'
-    :['group_continuation','group_debounce','private_debounce','private_reply_decision','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
-      :['silence_policy','private_closing','group_air_guard','group_content_safety'].includes(entry.section)?'safety':'';
-  if(decisionView)return {next:'manage',tab:'decision',decisionView,root:'#decisionReplyWorkspace'};
-  const understandingTab={media_permissions:'overview',context_image:'image',native_image:'image',image_narration:'image',
-    video_narration:'video',file_understanding:'file',forwards:'forwards'}[entry.section];
-  if(understandingTab)return {next:'manage',tab:'understanding',understandingTab,root:'#contextImageWorkspace'};
-  const voiceSections=['voice','voice_render','voice_engine','voice_limits','voice_primary','voice_extra','voice_channels'];
-  if(voiceSections.includes(entry.section))return {next:'manage',tab:'expression',subtab:'voice',root:'#replyWorkspace',
-    expressionModule:'expression-voice'};
-  const platformSections=['components','checks'];
-  if(platformSections.includes(entry.section))return {next:'manage',tab:'expression',subtab:entry.section,root:'#replyWorkspace',
-    expressionModule:'expression-platform'};
-  const textSubtab=['segment','style','cleanup'].includes(entry.section)?entry.section:'';
-  return {next:'manage',tab:'expression',subtab:textSubtab,root:'#replyWorkspace',
-    expressionModule:'expression-text'};
+  const section=entry?.section||'';
+  const route=window.CompanionReplyPage?.sectionRouteFor?.(section);
+  if(route)return {...route};
+  return null;
 }
 function resolveSettingTarget(entry){
   if(!entry||typeof entry!=='object')return null;
@@ -8544,13 +8512,83 @@ const tokenTaskSettings={
 };
 function tokenTaskSettingsFor(kind){return tokenTaskSettings[kind]||{next:'manage',tab:'models'};}
 function expandAncestorDetails(node){
-  if(!node)return;
+  if(!node)return false;
+  let expanded=false;
+  const visited=new Set();
+  const openOne=details=>{
+    if(!details||visited.has(details))return;
+    visited.add(details);
+    const wasOpen=Boolean(details.open);
+    const groupId=details.dataset?.wbGroup||details.getAttribute?.('data-wb-group')||'';
+    if(groupId){
+      window.CompanionWorkbench?.openCollapsibleGroup?.(groupId,details);
+      if(details.closest?.('#replyWorkspace, #decisionReplyWorkspace, #contextImageWorkspace')){
+        window.CompanionReplyPage?.openCollapsibleGroup?.(groupId);
+      }
+    }
+    if(!details.open)details.open=true;
+    if(!wasOpen&&details.open)expanded=true;
+  };
+  if(node.tagName==='DETAILS')openOne(node);
   const nearest=node.closest?.('details');
-  if(nearest)nearest.open=true;
+  if(nearest)openOne(nearest);
   for(let parent=node.parentElement;parent;parent=parent.parentElement){
-    if(parent.tagName==='DETAILS')parent.open=true;
+    if(parent.tagName==='DETAILS')openOne(parent);
+  }
+  return expanded;
+}
+function stickyHeaderClearance(){
+  let clearance=0;
+  try{
+    const docEl=document.documentElement;
+    if(docEl&&typeof window.getComputedStyle==='function'){
+      const cs=window.getComputedStyle(docEl);
+      const padTop=parseFloat(cs.getPropertyValue('--shell-scroll-pad-top'));
+      const stickyTop=parseFloat(cs.getPropertyValue('--shell-sticky-top'));
+      if(Number.isFinite(padTop)&&padTop>0)clearance=Math.max(clearance,padTop);
+      else if(Number.isFinite(stickyTop)&&stickyTop>0)clearance=Math.max(clearance,stickyTop+16);
+    }
+    const rail=document.querySelector?.('#homeShell > .rail');
+    const railRect=rail?.getBoundingClientRect?.();
+    if(railRect&&railRect.height>0&&railRect.width>railRect.height&&railRect.top<=4){
+      clearance=Math.max(clearance,Math.ceil(railRect.bottom)+12);
+    }
+  }catch(_){}
+  return clearance;
+}
+function settleAndScrollTarget(element,{reduced=false,hadDetailsExpanded=false}={}){
+  if(!element)return;
+  const behavior=reduced?'instant':'smooth';
+  element.scrollIntoView?.({behavior,block:'center'});
+  const verify=()=>{
+    if(!element||element.isConnected===false)return;
+    const rect=element.getBoundingClientRect?.();
+    const stickyBottom=stickyHeaderClearance();
+    if(rect&&rect.height>0){
+      if(stickyBottom>0&&rect.top<stickyBottom){
+        if(typeof window.scrollBy==='function'){
+          window.scrollBy({top:rect.top-stickyBottom,behavior});
+        }else{
+          element.scrollIntoView?.({behavior,block:'center'});
+        }
+        return;
+      }
+      const vh=Number(window.innerHeight)||0;
+      if(hadDetailsExpanded&&vh>0&&(rect.top<0||rect.bottom>vh)){
+        element.scrollIntoView?.({behavior,block:'center'});
+      }
+    }
+  };
+  if(typeof requestAnimationFrame==='function'){
+    requestAnimationFrame(()=>{
+      if(!element||element.isConnected===false)return;
+      requestAnimationFrame(verify);
+    });
+  }else{
+    verify();
   }
 }
+window.CompanionSearchScrollSettle=settleAndScrollTarget;
 function applySearchHighlight(element){
   if(!element)return;
   const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .self-affect-settings, .soul-slider-card, .soul-subbox, .soul-lock-toggle, .ap-switch-row, .maint-efficiency-panel, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
@@ -8586,30 +8624,116 @@ function showSimplePrivateSearchBanner(tab){
 function clearSimplePrivateSearchBanner(){
   document.querySelector?.('[data-search-simple-private-banner]')?.remove?.();
 }
-function resolveHiddenFieldDependency(element,scopeHost,explicitField=''){
+function lookupFieldDependency(fieldName,preferredGroup=''){
+  if(!fieldName)return null;
+  if(preferredGroup==='conversation.presentation'){
+    return window.CompanionReplyPage?.dependencyOf?.(fieldName)
+      ||window.CompanionConfigEditors?.dependencyOf?.(fieldName,preferredGroup)||null;
+  }
+  return window.CompanionConfigEditors?.dependencyOf?.(fieldName,preferredGroup)
+    ||window.CompanionReplyPage?.dependencyOf?.(fieldName)||null;
+}
+function collectDependencyChain(fieldName,preferredGroup='',maxDepth=5){
+  if(!fieldName)return [];
+  const chain=[];
+  const visited=new Set([String(fieldName)]);
+  const queue=[{field:String(fieldName),group:String(preferredGroup||''),depth:0}];
+  while(queue.length){
+    const current=queue.shift();
+    if(current.depth>=maxDepth)continue;
+    const dep=lookupFieldDependency(current.field,current.group);
+    if(!dep||!Array.isArray(dep.conditions)||!dep.conditions.length)continue;
+    for(const cond of dep.conditions){
+      const parentField=String(cond?.field||'');
+      if(!parentField||visited.has(parentField))continue;
+      visited.add(parentField);
+      const parentGroup=String(cond.group||dep.group||current.group||'');
+      const parentSection=String(
+        cond.section
+        ||(parentGroup==='conversation.presentation'
+          ?window.CompanionReplyPage?.sectionOfField?.(parentField)
+          :window.CompanionConfigEditors?.sectionOfField?.(parentGroup,parentField))
+        ||''
+      );
+      chain.push({
+        field:parentField,
+        group:parentGroup,
+        section:parentSection,
+        label:cond.label||parentField,
+        expected:cond.expected,
+        expectedLabel:cond.expectedLabel||'',
+        depth:current.depth+1,
+      });
+      queue.push({field:parentField,group:parentGroup,depth:current.depth+1});
+    }
+  }
+  return chain;
+}
+function isConditionSatisfiedInDom(control,expected){
+  if(!control)return false;
+  if(control.type==='checkbox')return Boolean(control.checked)===Boolean(expected);
+  if(typeof control.value==='string')return control.value===String(expected);
+  return false;
+}
+function isFieldOwnRowHidden(control){
+  const row=control?.closest?.('[data-wb-row], .wb-field');
+  if(!row)return Boolean(control?.closest?.('[hidden]'));
+  if(row.hidden||row.hasAttribute?.('hidden'))return true;
+  let parent=row.parentElement;
+  while(parent){
+    if(parent.hidden||parent.hasAttribute?.('hidden')){
+      if(parent.dataset?.wbSectionPanel||parent.hasAttribute?.('data-wb-section-panel'))return false;
+      return true;
+    }
+    parent=parent.parentElement;
+  }
+  return false;
+}
+function resolveHiddenFieldDependency(element,scopeHost,explicitField='',preferredGroup=''){
   const fieldName=explicitField||element?.dataset?.wbField||element?.getAttribute?.('name')||'';
-  const lookupDep=name=>window.CompanionReplyPage?.dependencyOf?.(name)||window.CompanionConfigEditors?.dependencyOf?.(name)||null;
   if(!fieldName||(typeof window.CompanionReplyPage?.dependencyOf!=='function'&&typeof window.CompanionConfigEditors?.dependencyOf!=='function'))return null;
   const root=scopeHost||element?.closest?.('[data-config-host], #replyWorkspace, #decisionReplyWorkspace, #contextImageWorkspace, #shellPanel')||document;
   let cursor=fieldName;
+  let cursorGroup=preferredGroup||'';
   let targetLabel='';
   let lastBlocker=null;
+  const visited=new Set();
   for(let depth=0;depth<5;depth+=1){
-    const dep=lookupDep(cursor);
+    if(visited.has(cursor))break;
+    visited.add(cursor);
+    const dep=lookupFieldDependency(cursor,cursorGroup);
     if(!dep||!Array.isArray(dep.conditions)||!dep.conditions.length)break;
     if(!targetLabel)targetLabel=dep.label||fieldName;
-    let foundVisible=null;
+    let foundUnsatisfiedVisible=null;
+    let foundAnyVisible=null;
+    let foundSwitchableTab=null;
     let hiddenParent=null;
     for(const cond of dep.conditions){
       const parentEl=matchSearchField(root,cond.field,'data-wb-field');
       if(parentEl&&!parentEl.closest?.('[hidden]')){
-        foundVisible={cond,parentEl};
-        break;
+        if(!isConditionSatisfiedInDom(parentEl,cond.expected)&&!foundUnsatisfiedVisible){
+          foundUnsatisfiedVisible={cond,parentEl};
+        }
+        if(!foundAnyVisible)foundAnyVisible={cond,parentEl};
+        continue;
       }
-      if(!hiddenParent)hiddenParent={cond,parentEl};
+      if(parentEl&&!isFieldOwnRowHidden(parentEl)){
+        const panel=parentEl.closest?.('[data-wb-section-panel]');
+        const panelId=panel?.dataset?.wbSectionPanel||panel?.getAttribute?.('data-wb-section-panel')||'';
+        if(panelId&&!foundSwitchableTab&&!isConditionSatisfiedInDom(parentEl,cond.expected)){
+          foundSwitchableTab={cond,parentEl,panelId};
+          continue;
+        }
+      }
+      if(!hiddenParent)hiddenParent={cond,parentEl,group:cond.group||dep.group||cursorGroup};
     }
-    if(foundVisible){
-      const {cond,parentEl}=foundVisible;
+    const chosen=foundUnsatisfiedVisible||foundSwitchableTab||foundAnyVisible;
+    if(chosen){
+      const {cond,parentEl,panelId}=chosen;
+      if(panelId){
+        const sectionTab=[...(root.querySelectorAll?.('[data-wb-section]')||[])].find(t=>t.dataset?.wbSection===panelId);
+        if(sectionTab&&sectionTab.getAttribute?.('aria-selected')!=='true')sectionTab.click?.();
+      }
       const hint=cond.expected===true
         ?`「${targetLabel}」当前已折叠；请先开启「${cond.label}」后再编辑（不会自动改写你的配置）。`
         :`「${targetLabel}」当前已折叠；请先将「${cond.label}」设为「${cond.expectedLabel}」后再编辑（不会自动改写你的配置）。`;
@@ -8618,13 +8742,14 @@ function resolveHiddenFieldDependency(element,scopeHost,explicitField=''){
     if(hiddenParent){
       lastBlocker={cond:hiddenParent.cond,targetLabel};
       cursor=hiddenParent.cond.field;
+      cursorGroup=hiddenParent.group||cursorGroup;
     }else break;
   }
   if(lastBlocker){
     const {cond}=lastBlocker;
     const hint=cond.expected===true
-      ?`「${targetLabel}」当前已折叠；请先开启「${cond.label}」后再编辑。`
-      :`「${targetLabel}」当前已折叠；请先将「${cond.label}」设为「${cond.expectedLabel}」后再编辑。`;
+      ?`「${targetLabel}」当前已折叠；请先开启「${cond.label}」后再编辑（不会自动改写你的配置）。`
+      :`「${targetLabel}」当前已折叠；请先将「${cond.label}」设为「${cond.expectedLabel}」后再编辑（不会自动改写你的配置）。`;
     return {parentEl:null,hint,condition:cond,targetLabel};
   }
   return null;
@@ -8633,6 +8758,7 @@ const CompanionSearchPenetrator={
   isCollapsedBySimplePrivate,
   showSimplePrivateBanner:showSimplePrivateSearchBanner,
   clearSimplePrivateBanner:clearSimplePrivateSearchBanner,
+  collectDependencyChain,
   revealPage(tab){
     const tiersApi=window.CompanionConfigTiers;
     if(tiersApi&&tiersApi.getTier()!=='expert'&&tab){
@@ -8645,29 +8771,56 @@ const CompanionSearchPenetrator={
   },
   revealSetting(entry,location){
     const tiersApi=window.CompanionConfigTiers;
+    const targetField=location?.targetField||entry?.field||'';
+    const dependencyChain=targetField?collectDependencyChain(targetField,entry?.group||'',5):[];
+    let penetratedCount=0;
     if(tiersApi&&tiersApi.getTier()!=='expert'&&entry&&location){
+      const currentRank=tiersApi.tierRank(tiersApi.getTier());
+      const targets=[];
       const targetTier=tiersApi.classifyField({
         group:entry.group,
         section:entry.section,
-        field:location.targetField||entry.field,
+        field:targetField,
         navTab:location.tab,
       });
-      if(tiersApi.tierRank(targetTier)>tiersApi.tierRank(tiersApi.getTier())){
-        tiersApi.penetrate({
+      if(tiersApi.tierRank(targetTier)>currentRank){
+        targets.push({
           group:entry.group,
           section:location.focusSection!==undefined?location.focusSection:entry.section,
-          field:location.targetField||entry.field,
+          field:targetField,
           tab:location.tab,
         });
       }
+      for(const parent of dependencyChain){
+        const parentLoc=resolveSettingTarget({group:parent.group,section:parent.section,field:parent.field})||location;
+        const parentTier=tiersApi.classifyField({
+          group:parent.group,
+          section:parent.section,
+          field:parent.field,
+          navTab:parentLoc?.tab||location.tab,
+        });
+        if(tiersApi.tierRank(parentTier)>currentRank){
+          targets.push({
+            group:parent.group,
+            section:parent.section,
+            field:parent.field,
+            tab:parentLoc?.tab||location.tab,
+          });
+        }
+      }
+      penetratedCount=targets.length;
+      if(targets.length){
+        if(typeof tiersApi.penetrateMany==='function')tiersApi.penetrateMany(targets);
+        else targets.forEach(t=>tiersApi.penetrate(t));
+      }
     }
-    return {collapsedBySimplePrivate:isCollapsedBySimplePrivate(location?.tab||'')};
+    return {collapsedBySimplePrivate:isCollapsedBySimplePrivate(location?.tab||''),penetratedCount,dependencyChain};
   },
-  revealElement(element,{scopeHost=null,fieldName='',highlight=false}={}){
+  revealElement(element,{scopeHost=null,fieldName='',preferredGroup='',highlight=false}={}){
     if(!element)return {revealed:false,redirectedToParent:false};
     expandAncestorDetails(element);
     if(element.closest?.('[hidden]')){
-      const resolved=resolveHiddenFieldDependency(element,scopeHost,fieldName);
+      const resolved=resolveHiddenFieldDependency(element,scopeHost,fieldName,preferredGroup);
       if(resolved){
         if(resolved.parentEl){
           focusTokenTaskElement(resolved.parentEl,{highlight,skipHiddenCheck:true});
@@ -8680,17 +8833,17 @@ const CompanionSearchPenetrator={
   },
 };
 window.CompanionSearchPenetrator=CompanionSearchPenetrator;
-function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName='',skipHiddenCheck=false}={}){
+function focusTokenTaskElement(element,{highlight=false,scopeHost=null,fieldName='',preferredGroup='',skipHiddenCheck=false}={}){
   if(!element)return false;
-  expandAncestorDetails(element);
+  const hadDetailsExpanded=expandAncestorDetails(element);
   if(!skipHiddenCheck&&element.closest?.('[hidden]')){
-    const redirected=CompanionSearchPenetrator.revealElement(element,{scopeHost,fieldName,highlight});
+    const redirected=CompanionSearchPenetrator.revealElement(element,{scopeHost,fieldName,preferredGroup,highlight});
     if(redirected.redirectedToParent)return true;
   }
   const reduced=Boolean(state.reduceMotion||document.body?.classList?.contains('reduce-motion')
     ||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
     ||['low','off'].includes(document.documentElement?.dataset?.motion));
-  element.scrollIntoView?.({behavior:reduced?'instant':'smooth',block:'center'});
+  settleAndScrollTarget(element,{reduced,hadDetailsExpanded});
   if(element.matches?.('button,input,select,textarea,a'))element.focus?.({preventScroll:true});
   else if(typeof element.focus==='function'){
     if(!element.hasAttribute?.('tabindex'))element.tabIndex=-1;
@@ -8739,10 +8892,14 @@ function waitAndFocusTarget(spec,jump,attempt=0){
   expandAncestorDetails(host);
   const safeGroup=spec.group?(globalThis.CSS?.escape?.(spec.group)||String(spec.group).replace(/["\\]/g,'\\$&')):'';
   const scopeHost=(safeGroup&&typeof host.querySelector==='function'&&host.querySelector(`[data-config-host="${safeGroup}"]`))||host;
+  if(spec.section){
+    window.CompanionWorkbench?.openCollapsibleGroup?.(spec.section,scopeHost);
+  }
   const tabs=[...(scopeHost.querySelectorAll?.('[data-wb-section]')||[])];
   const tab=spec.section?tabs.find(item=>item.dataset.wbSection===spec.section):null;
   const groups=[...(scopeHost.querySelectorAll?.('[data-wb-group]')||[])];
   const group=spec.section?groups.find(item=>item.dataset.wbGroup===spec.section):null;
+  if(group)expandAncestorDetails(group);
   if(spec.section&&!tab&&!group){
     if(attempt<maxAttempts){
       const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
@@ -8765,10 +8922,10 @@ function waitAndFocusTarget(spec,jump,attempt=0){
         return;
       }
       const focusResult=directNode.closest?.('[hidden]')
-        ?CompanionSearchPenetrator.revealElement(directNode,{scopeHost,fieldName:spec.targetField||spec.field||'',highlight:Boolean(spec.highlight)})
+        ?CompanionSearchPenetrator.revealElement(directNode,{scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||'',highlight:Boolean(spec.highlight)})
         :{redirectedToParent:false};
       if(!focusResult.redirectedToParent){
-        focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||''});
+        focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||''});
         const matchedTargetField=spec.targetField&&(
           directNode.dataset?.balanceField===spec.targetField
           ||directNode.dataset?.imgConfigField===spec.targetField
@@ -8794,10 +8951,10 @@ function waitAndFocusTarget(spec,jump,attempt=0){
   const field=spec.field?matchSearchField(scopeHost,spec.field,spec.fieldAttr):null;
   if(field){
     const redirected=field.closest?.('[hidden]')
-      ?CompanionSearchPenetrator.revealElement(field,{scopeHost,fieldName:spec.targetField||spec.field||'',highlight:Boolean(spec.highlight)})
+      ?CompanionSearchPenetrator.revealElement(field,{scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||'',highlight:Boolean(spec.highlight)})
       :{redirectedToParent:false};
     if(!redirected.redirectedToParent){
-      focusTokenTaskElement(field,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||''});
+      focusTokenTaskElement(field,{highlight:Boolean(spec.highlight),scopeHost,fieldName:spec.targetField||spec.field||'',preferredGroup:spec.group||''});
       if(spec.hostConfigHint)toast(spec.hostConfigHint);
     }
     return;

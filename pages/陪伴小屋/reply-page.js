@@ -723,19 +723,14 @@ window.CompanionReplyPage = (() => {
       ],
     },
   };
-  const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
-    "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "group_debounce", "private_debounce",
-    "private_reply_decision",
-    "silence_policy", "group_air_guard", "private_closing", "group_content_safety"]);
   const decisionViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
     tempo: ["group_continuation", "group_debounce", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
+  const decisionSectionIds = new Set(Object.values(decisionViewSections).flat());
   const decisionSectionViews = Object.fromEntries(Object.entries(decisionViewSections)
     .flatMap(([view, sections]) => sections.map(section => [section, view])));
-  const perceptionSectionIds = new Set(["media_permissions", "context_image", "native_image", "image_narration",
-    "video_narration", "file_understanding", "forwards"]);
   const perceptionModuleSections = {
     overview: ["media_permissions"],
     image: ["context_image", "native_image", "image_narration"],
@@ -743,6 +738,9 @@ window.CompanionReplyPage = (() => {
     file: ["file_understanding"],
     forwards: ["forwards"],
   };
+  const perceptionSectionIds = new Set(Object.values(perceptionModuleSections).flat());
+  const perceptionSectionModules = Object.fromEntries(Object.entries(perceptionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
   function specFor(view) {
     const sections = spec.sections.filter(section => {
       if (view === "decision") return decisionSectionIds.has(section.id);
@@ -801,6 +799,72 @@ window.CompanionReplyPage = (() => {
       "voice_primary", "voice_extra", "voice_channels"],
     "expression-platform": ["components", "checks"],
   };
+  const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
+  const fieldToSection = new Map();
+  for (const section of spec.sections) {
+    for (const field of section.fields || []) {
+      if (!fieldToSection.has(field)) fieldToSection.set(field, section.id);
+    }
+  }
+  function sectionOfField(field) {
+    return fieldToSection.get(String(field || "")) || "";
+  }
+  /* 全站搜索路由单一事实源（SSOT）：直接由 expressionModuleSections /
+     decisionViewSections / perceptionModuleSections 实时推导，新增任意分区
+     （含语音折叠子组）后搜索路由自动同步，结构上消除重复硬编码表漂移。 */
+  function sectionRouteFor(sectionId) {
+    const raw = String(sectionId || "").trim();
+    if (!raw) return null;
+    const id = raw === "timing" ? "segment" : raw;
+    const decisionView = decisionSectionViews[id];
+    if (decisionView) {
+      return Object.freeze({next: "manage", tab: "decision", decisionView, root: "#decisionReplyWorkspace"});
+    }
+    const understandingTab = perceptionSectionModules[id];
+    if (understandingTab) {
+      return Object.freeze({next: "manage", tab: "understanding", understandingTab, root: "#contextImageWorkspace"});
+    }
+    const expressionModule = expressionSectionModules[id];
+    if (expressionModule === "expression-voice") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: "voice", root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-platform") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-text") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    return null;
+  }
+  function sectionRoutes() {
+    const out = {};
+    for (const id of [
+      ...Object.keys(decisionSectionViews),
+      ...Object.keys(perceptionSectionModules),
+      ...Object.keys(expressionSectionModules),
+    ]) {
+      const route = sectionRouteFor(id);
+      if (route) out[id] = route;
+    }
+    return Object.freeze(out);
+  }
+  function moduleSections() {
+    const freezeMap = source => Object.freeze(
+      Object.fromEntries(Object.entries(source).map(([key, list]) => [key, Object.freeze([...list])]))
+    );
+    return Object.freeze({
+      expressionModuleSections: freezeMap(expressionModuleSections),
+      decisionViewSections: freezeMap(decisionViewSections),
+      perceptionModuleSections: freezeMap(perceptionModuleSections),
+    });
+  }
+  function collapsibleGroupIds() {
+    return Object.freeze(spec.sections.filter(section => section.collapsible === true).map(section => section.id));
+  }
+  function openCollapsibleGroup(groupId) {
+    return Boolean(instance?.openCollapsibleGroup?.(groupId));
+  }
   const expressionModuleDefaults = {
     "expression-text": "segment",
     "expression-voice": "voice",
@@ -2645,8 +2709,7 @@ window.CompanionReplyPage = (() => {
   function selectSection(id, {scroll = true} = {}) {
     if (!root) return false;
     if (root.dataset?.replyView === "perception") {
-      const module = {media_permissions: "overview", context_image: "image", native_image: "image",
-        image_narration: "image", video_narration: "video", file_understanding: "file", forwards: "forwards"}[id];
+      const module = perceptionSectionModules[id];
       if (module) return setPerceptionModule(module);
     }
     if (root.dataset?.replyView === "decision" && decisionSectionViews[id]) {
@@ -2931,6 +2994,8 @@ window.CompanionReplyPage = (() => {
           : (choices[depField]?.[String(expected)] || String(expected));
       return {
         field: depField,
+        group: GROUP,
+        section: sectionOfField(depField),
         label: spec.labels[depField] || depField,
         expected,
         expectedLabel,
@@ -2938,6 +3003,8 @@ window.CompanionReplyPage = (() => {
     });
     if (!conditions.length) return null;
     return {
+      group: GROUP,
+      section: sectionOfField(field),
       field,
       label: spec.labels[field] || field,
       conditions,
@@ -2964,6 +3031,7 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
+    sectionRouteFor, sectionRoutes, moduleSections, sectionOfField, collapsibleGroupIds, openCollapsibleGroup,
     dependencyOf, visibilityRules,
     searchEntries,
     groupDebouncePresetStatusMeta, groupDebouncePresetBadgeMarkup,

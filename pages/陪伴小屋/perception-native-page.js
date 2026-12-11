@@ -895,6 +895,23 @@ window.CompanionNativePerceptionPage = (() => {
      后 4 项落在「模型能力 / 对话感知与表达偏好」（#nativeModelWorkspace），搜索分区必须与真实 DOM 一致。
      「资讯」段的字段其实是主动联系的 news.*，spec 里已经能搜到，这里不再重复索引。 */
   const calendarFieldNames = new Set(fields.model.slice(0, calendarFieldCount).map(([name]) => name));
+  function routeForField(field = "", section = "") {
+    const name = String(field || "");
+    const isCalendar = section === "environment" || calendarFieldNames.has(name);
+    return isCalendar
+      ? Object.freeze({
+          next: "manage", tab: "perception",
+          perceptionTab: "config-environment:perception-detail-calendar",
+          perceptionSection: "environment", perceptionField: name,
+          root: "#nativeCalendarWorkspace", fieldAttr: "data-native-field",
+        })
+      : Object.freeze({
+          next: "manage", tab: "perception",
+          perceptionTab: "config-models:perception-detail-context",
+          perceptionSection: "models", perceptionField: name,
+          root: "#nativeModelWorkspace", fieldAttr: "data-native-field",
+        });
+  }
   function searchEntries() {
     return (fields.model || []).map(([field, label, , help]) => {
       const isCalendar = calendarFieldNames.has(field);
@@ -936,7 +953,7 @@ window.CompanionNativePerceptionPage = (() => {
     const keyScope = scope || currentScope;
     return stateByScope.get(`${keyScope}:${candidatePath}`)?.status || null;
   }
-  return {mount, unmount, refresh:load, hydrate, cachedStatus, searchEntries, isDirty, changedFields, saveBeforeLeave, discardChanges, CALENDAR_FIELDS, subscribe(listener) {
+  return {mount, unmount, refresh:load, hydrate, cachedStatus, searchEntries, routeForField, isDirty, changedFields, saveBeforeLeave, discardChanges, CALENDAR_FIELDS, subscribe(listener) {
     if (typeof listener !== "function") return () => {};
     subscribers.add(listener); listener(publicSnapshot());
     return () => subscribers.delete(listener);

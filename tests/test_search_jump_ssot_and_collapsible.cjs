@@ -1,0 +1,446 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const PAGE_DIR = path.resolve(__dirname, "../pages/陪伴小屋");
+const readPage = name => fs.readFileSync(path.join(PAGE_DIR, name), "utf8");
+
+function createJumpHarness({
+  replySrcOverride = null,
+  stickyTopPx = 58,
+  railRect = { top: 0, bottom: 58, height: 58, width: 390 },
+  deferRaf = false,
+} = {}) {
+  const toasts = [];
+  const scrollByCalls = [];
+  const rafQueue = [];
+  const domBySelector = new Map();
+
+  const document = {
+    hidden: false,
+    head: { appendChild() {} },
+    body: { classList: { contains: () => false, add() {}, remove() {}, toggle() {} }, appendChild() {} },
+    documentElement: { dataset: {} },
+    addEventListener() {},
+    removeEventListener() {},
+    querySelector(sel) {
+      if (sel === "#homeShell > .rail") {
+        return railRect ? { getBoundingClientRect: () => railRect } : null;
+      }
+      return domBySelector.get(sel) || null;
+    },
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    createElement: () => ({ style: {}, classList: { add() {}, remove() {}, toggle() {} }, setAttribute() {}, appendChild() {} }),
+  };
+
+  const windowObj = {
+    document,
+    location: { hash: "", pathname: "/", search: "" },
+    history: { replaceState() {}, pushState() {} },
+    innerHeight: 844,
+    innerWidth: 390,
+    addEventListener() {},
+    removeEventListener() {},
+    scrollTo() {},
+    scrollBy(opts) { scrollByCalls.push(opts); },
+    getComputedStyle: () => ({
+      getPropertyValue(prop) {
+        if (prop === "--shell-sticky-top") return `${stickyTopPx}px`;
+        if (prop === "--shell-scroll-pad-top") return `${stickyTopPx + 16}px`;
+        return "";
+      },
+    }),
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    CompanionProduct: {
+      hosted: () => true,
+      scopeKey: () => "test-scope",
+      role: () => ({
+        role_id: "role-1",
+        reply_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/reply",
+        config_api: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/config",
+      }),
+      target: () => ({ target_id: "t1", scope_kind: "private", bot_id: "b1" }),
+      targets: () => [],
+      identity: () => ({ installation_id: "inst-1", operator_id: "op-1" }),
+      manifest: { extensions: [], providers: [] },
+      extension: () => null,
+      provider: () => null,
+      capability: () => null,
+      workspace: () => "",
+      appearance: () => ({ theme: "courtyard", density: "standard", radius: "standard", typeScale: "m", motion: "full" }),
+      followLight: () => false,
+      request: async () => ({}),
+    },
+  };
+
+  const raf = cb => {
+    if (deferRaf) rafQueue.push(cb);
+    else cb();
+  };
+
+  const ctx = vm.createContext({
+    window: windowObj,
+    document,
+    globalThis: windowObj,
+    location: windowObj.location,
+    history: windowObj.history,
+    console,
+    structuredClone,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: raf,
+    matchMedia: windowObj.matchMedia,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    crypto: { randomUUID: () => "test-uuid-1" },
+    CSS: { escape: s => String(s).replace(/["\\]/g, "\\$&") },
+    Event: class { constructor(type) { this.type = type; } },
+    CustomEvent: class { constructor(type, opts) { this.type = type; this.detail = opts?.detail; } },
+    MutationObserver: class { observe() {} disconnect() {} },
+    WeakMap, WeakSet, URLSearchParams, RegExp, Intl, Math, Date, JSON, Object, Array, Map, Set, Number, String, Boolean, Promise,
+  });
+  ctx.window = windowObj;
+  windowObj.window = windowObj;
+
+  for (const file of [
+    "shell.js",
+    "page-guards.js",
+    "search-engine.js",
+    "config-tiers.js",
+    "workbench-page.js",
+    "config-editor.js",
+    "perception-native-page.js",
+    "contact-page.js",
+    "models-page.js",
+    "decision-page.js",
+    "understanding-page.js",
+  ]) {
+    vm.runInContext(readPage(file), ctx, { filename: file });
+  }
+  vm.runInContext(replySrcOverride ?? readPage("reply-page.js"), ctx, { filename: "reply-page.js" });
+
+  const appSrc = readPage("app.js");
+  const cutoff = appSrc.indexOf("document.addEventListener('click'");
+  assert.ok(cutoff > 0, "app.js cutoff must exist");
+  vm.runInContext(appSrc.slice(0, cutoff), ctx, { filename: "app.js" });
+  vm.runInContext("toast = msg => { window.__toasts.push(msg); };", ctx);
+  windowObj.__toasts = toasts;
+
+  return {
+    ctx,
+    win: windowObj,
+    toasts,
+    scrollByCalls,
+    domBySelector,
+    flushRaf() {
+      const pending = rafQueue.splice(0, rafQueue.length);
+      pending.forEach(cb => cb());
+    },
+    run: code => vm.runInContext(code, ctx),
+  };
+}
+
+test("PC-S1 SSOT: CompanionReplyPage.sectionRouteFor covers every module section and automatically routes newly added voice_asmr without touching app.js", () => {
+  // Inject a synthetic voice_asmr section into reply-page.js ONLY (never touching app.js!)
+  const baseReplySrc = readPage("reply-page.js");
+  const patchedReplySrc = baseReplySrc
+    .replace(
+      `"voice_primary", "voice_extra", "voice_channels"`,
+      `"voice_primary", "voice_extra", "voice_asmr", "voice_channels"`
+    )
+    .replace(
+      `{id: "voice_channels", title:`,
+      `{id: "voice_asmr", title: "ASMR 沉浸语音适配", collapsible: true, openWhenField: "voice_asmr_enabled", fields: ["voice_asmr_enabled", "voice_asmr_mode"]},\n      {id: "voice_channels", title:`
+    );
+  assert.notEqual(patchedReplySrc, baseReplySrc, "synthetic voice_asmr patch should apply cleanly");
+
+  const h = createJumpHarness({ replySrcOverride: patchedReplySrc });
+  const appSrc = readPage("app.js");
+  const replySearchBlock = appSrc.match(/function replySearchLocation\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(replySearchBlock, "replySearchLocation must exist in app.js");
+  assert.match(replySearchBlock[1], /sectionRouteFor/, "replySearchLocation must delegate to sectionRouteFor SSOT");
+  assert.doesNotMatch(replySearchBlock[1], /\bvoiceSections\b|\bplatformSections\b/, "app.js must not duplicate hardcoded voice/platform section arrays");
+
+  // Newly added voice_asmr section automatically resolves to expression-voice!
+  const asmrRoute = h.win.CompanionReplyPage.sectionRouteFor("voice_asmr");
+  assert.deepEqual({ ...asmrRoute }, {
+    next: "manage",
+    tab: "expression",
+    subtab: "voice",
+    root: "#replyWorkspace",
+    expressionModule: "expression-voice",
+  });
+  const resolved = h.run(`resolveSettingTarget({ group: "conversation.presentation", section: "voice_asmr", field: "voice_asmr_enabled" })`);
+  assert.equal(resolved.tab, "expression");
+  assert.equal(resolved.subtab, "voice");
+  assert.equal(resolved.expressionModule, "expression-voice");
+  assert.equal(resolved.root, "#replyWorkspace");
+
+  // Unknown section returns null instead of silently dumping into expression-text Tab 1
+  assert.equal(h.win.CompanionReplyPage.sectionRouteFor("nonexistent_future_section"), null);
+  assert.equal(h.run(`resolveSettingTarget({ group: "conversation.presentation", section: "nonexistent_future_section", field: "x" })`), null);
+
+  // Verify SSOT exports on other modules
+  assert.ok(Array.isArray(h.win.CompanionModelsPage.MODEL_TABS) && h.win.CompanionModelsPage.MODEL_TABS.includes("laya"));
+  assert.ok(Array.isArray(h.win.CompanionContactPage.VALID_VIEWS) && h.win.CompanionContactPage.VALID_VIEWS.includes("gates"));
+  assert.ok(Array.isArray(h.win.CompanionDecisionPage.VALID_VIEWS) && h.win.CompanionDecisionPage.VALID_VIEWS.includes("laya"));
+  assert.ok(Array.isArray(h.win.CompanionUnderstandingPage.VALID_TABS) && h.win.CompanionUnderstandingPage.VALID_TABS.includes("forwards"));
+  assert.equal(
+    h.win.CompanionNativePerceptionPage.routeForField("current_time_enabled", "models").root,
+    "#nativeCalendarWorkspace"
+  );
+  assert.ok(h.win.CompanionConfigEditors.sectionIdsFor("role_profile").includes("identity"));
+});
+
+test("PC-S2 Collapsible persistence: openCollapsibleGroup persists across async adopt/paint re-renders across core/advanced/expert tiers", () => {
+  const h = createJumpHarness();
+  const tiers = h.win.CompanionConfigTiers;
+  const wb = h.win.CompanionWorkbench;
+
+  for (const tier of ["core", "advanced", "expert"]) {
+    tiers._resetForTest();
+    tiers.setTier(tier);
+
+    const detailsNode = {
+      tagName: "DETAILS",
+      open: false,
+      dataset: { wbGroup: "voice_asmr" },
+      parentElement: null,
+      closest(sel) { return sel === "details" ? this : null; },
+      getAttribute(attr) { return attr === "data-wb-group" ? "voice_asmr" : ""; },
+    };
+    const childInput = {
+      tagName: "INPUT",
+      dataset: { wbField: "voice_enabled" },
+      parentElement: detailsNode,
+      closest(sel) { return sel === "details" ? detailsNode : null; },
+    };
+    const hostNode = {
+      isConnected: true,
+      innerHTML: "",
+      addEventListener() {},
+      removeEventListener() {},
+      contains(node) { return node === detailsNode || node === childInput || node === hostNode; },
+      closest: () => null,
+      querySelector(sel) {
+        if (sel.includes('data-wb-group="voice_asmr"')) return detailsNode;
+        return null;
+      },
+      querySelectorAll: () => [],
+    };
+    detailsNode.parentElement = hostNode;
+
+    const sectionsDef = [{
+      id: "voice_asmr",
+      title: "ASMR 沉浸语音适配",
+      collapsible: true,
+      openWhenField: "voice_enabled",
+      fields: ["voice_enabled", "voice_extra_prompt"],
+    }];
+    const fieldsPayload = {
+      voice_enabled: { kind: "bool", value: false, default: false, editable: ["role"] },
+      voice_extra_prompt: { kind: "text", value: "", default: "", editable: ["role"] },
+    };
+    const settingsPayload = { voice_enabled: false, voice_extra_prompt: "" };
+
+    const inst = wb.create({
+      group: "conversation.presentation",
+      title: "语音朗读",
+      labels: { voice_enabled: "启用语音", voice_extra_prompt: "语音表达偏好" },
+      sections: sectionsDef,
+      navigationLimit: 0,
+      visibility: { voice_extra_prompt: { voice_enabled: true } },
+      order: ["voice_enabled", "voice_extra_prompt"],
+      endpoint: "/astrbot_plugin_private_companion/targets/t1/roles/role-1/reply",
+      mount: () => hostNode,
+    });
+    inst.state.status = { scope: "role", layers: ["role"], fields: fieldsPayload, settings: settingsPayload, edit_token: "b".repeat(64) };
+    inst.state.base = { ...settingsPayload };
+    inst.state.draft = { ...settingsPayload };
+    inst.state.container = {
+      group: "conversation.presentation",
+      title: "语音朗读",
+      order: ["voice_enabled", "voice_extra_prompt"],
+      fields: {
+        voice_enabled: { name: "voice_enabled", kind: "bool", label: "启用语音", editable: ["role"], visibleWhen: null },
+        voice_extra_prompt: { name: "voice_extra_prompt", kind: "text", label: "语音表达偏好", editable: ["role"], visibleWhen: { voice_enabled: true } },
+      },
+      layers: ["role"],
+      groups: [{ ...sectionsDef[0], defaultOpen: false }],
+      navigationLimit: 0,
+      writeLayer: "role",
+    };
+
+    inst.attach();
+    assert.match(hostNode.innerHTML, /<details class="wb-group wb-group-collapsible[^"]*" data-wb-group="voice_asmr">/, `(${tier}) should start collapsed`);
+
+    // Simulate search jump calling expandAncestorDetails(childInput)
+    const expanded = h.run("expandAncestorDetails")(childInput);
+    assert.equal(expanded, true, `(${tier}) expandAncestorDetails should return true`);
+    assert.equal(detailsNode.open, true, `(${tier}) DOM details.open must be true`);
+    assert.equal(inst.state.collapsibleOpen.voice_asmr, true, `(${tier}) state.collapsibleOpen must persist true`);
+
+    // Simulate async GET .../reply adopt() / paint() re-render while toggle is still OFF
+    inst.attach();
+    assert.match(hostNode.innerHTML, /<details class="wb-group wb-group-collapsible[^"]*" data-wb-group="voice_asmr" open>/, `(${tier}) collapsible card must NOT snap shut after async re-render`);
+
+    inst.unmount();
+  }
+});
+
+test("PC-S3 Recursive cross-section & 4-hop dependency penetration + smart unsatisfied parent guidance without mutating settings", () => {
+  const h = createJumpHarness();
+  const tiers = h.win.CompanionConfigTiers;
+  const pen = h.win.CompanionSearchPenetrator;
+
+  // 1. Cross-section dependency: private_closing_guard_window_seconds (private_closing) -> private_closing_guard_enabled (silence_policy)
+  tiers._resetForTest();
+  tiers.setTier("core");
+  const crossEntry = {
+    group: "conversation.presentation",
+    section: "private_closing",
+    field: "private_closing_guard_window_seconds",
+  };
+  const crossLoc = h.run(`resolveSettingTarget(${JSON.stringify(crossEntry)})`);
+  assert.equal(crossLoc.decisionView, "safety");
+  const crossRes = pen.revealSetting(crossEntry, crossLoc);
+  assert.ok(crossRes.dependencyChain.some(c => c.field === "private_closing_guard_enabled" && c.section === "silence_policy"));
+  assert.equal(tiers.isPenetrated({ group: "conversation.presentation", section: "private_closing", field: "private_closing_guard_window_seconds" }), true);
+  assert.equal(tiers.isPenetrated({ group: "conversation.presentation", section: "silence_policy", field: "private_closing_guard_enabled" }), true);
+
+  // 2. 4-hop chain: private_debounce_image_wait_ms -> private_debounce_image_mode -> private_debounce_image_enabled -> private_debounce_enabled
+  tiers._resetForTest();
+  tiers.setTier("core");
+  const deepEntry = {
+    group: "conversation.presentation",
+    section: "private_debounce",
+    field: "private_debounce_image_wait_ms",
+  };
+  const deepLoc = h.run(`resolveSettingTarget(${JSON.stringify(deepEntry)})`);
+  const deepRes = pen.revealSetting(deepEntry, deepLoc);
+  const chainFields = deepRes.dependencyChain.map(c => c.field);
+  assert.ok(chainFields.includes("private_debounce_image_mode"));
+  assert.ok(chainFields.includes("private_debounce_image_enabled"));
+  assert.ok(chainFields.includes("private_debounce_enabled"));
+  for (const parent of ["private_debounce_image_mode", "private_debounce_image_enabled", "private_debounce_enabled"]) {
+    assert.equal(
+      tiers.isPenetrated({ group: "conversation.presentation", section: "private_debounce", field: parent }),
+      true,
+      `ancestor ${parent} must be penetrated in core tier`
+    );
+  }
+
+  // 3. Multi-condition smart parent guidance: when enabled & image_enabled are ALREADY true, redirect to image_mode (the unsatisfied parent) without mutating values!
+  const makeControl = (field, props) => {
+    const classes = new Set();
+    return {
+      dataset: { wbField: field },
+      ...props,
+      focused: false,
+      scrolled: false,
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        contains(c) { return classes.has(c); },
+      },
+      offsetWidth: 100,
+      matches: () => true,
+      closest(sel) {
+        if (sel === "[hidden]") return props.hidden ? this : null;
+        if (sel.includes(".wb-field")) return this;
+        return null;
+      },
+      focus(opts) { this.focused = true; this.focusOpts = opts; },
+      scrollIntoView(opts) { this.scrolled = true; this.scrollOpts = opts; },
+    };
+  };
+  const cEnabled = makeControl("private_debounce_enabled", { type: "checkbox", checked: true, hidden: false });
+  const cImgEnabled = makeControl("private_debounce_image_enabled", { type: "checkbox", checked: true, hidden: false });
+  const cImgMode = makeControl("private_debounce_image_mode", { type: "select-one", value: "auto", hidden: false });
+  const cWaitMs = makeControl("private_debounce_image_wait_ms", { type: "number", value: "1800", hidden: true });
+
+  const scopeHost = {
+    querySelectorAll(sel) {
+      if (sel === "[data-wb-field]") return [cEnabled, cImgEnabled, cImgMode, cWaitMs];
+      return [];
+    },
+  };
+  h.toasts.length = 0;
+  const redirect = pen.revealElement(cWaitMs, {
+    scopeHost,
+    fieldName: "private_debounce_image_wait_ms",
+    preferredGroup: "conversation.presentation",
+    highlight: true,
+  });
+  assert.equal(redirect.redirectedToParent, true);
+  assert.equal(redirect.parentElement, cImgMode, "must highlight the unsatisfied parent (image_mode), not already-ON checkbox");
+  assert.equal(cImgMode.classList.contains("is-search-target"), true);
+  assert.equal(cImgMode.focused, true);
+  assert.equal(cImgMode.focusOpts?.preventScroll, true);
+  assert.equal(cImgMode.value, "auto", "must NEVER mutate user setting");
+  assert.equal(cEnabled.checked, true);
+  assert.ok(h.toasts.length === 1 && h.toasts[0].includes("不会自动改写你的配置"), "must show clear Chinese guidance toast");
+});
+
+test("PC-S5 Sticky-clearance CSS & double-rAF layout-settled scroll prevents sticky header clipping", () => {
+  const wbCss = readPage("workbench.css");
+  const motionCss = readPage("page-motion.css");
+  for (const sel of [".wb-field", ".wb-row", ".wb-group", ".wb-group-collapsible", ".host-options-row"]) {
+    assert.ok(wbCss.includes(sel), `workbench.css must include ${sel}`);
+  }
+  assert.match(wbCss, /scroll-margin-top:\s*var\(--shell-scroll-pad-top/, "workbench.css must bind scroll-margin-top to --shell-scroll-pad-top");
+  assert.match(motionCss, /\.is-search-target\s*\{[\s\S]*scroll-margin-top:\s*var\(--shell-scroll-pad-top/, "page-motion.css .is-search-target must declare scroll-margin-top");
+
+  const h = createJumpHarness({ deferRaf: true, stickyTopPx: 58, railRect: { top: 0, bottom: 58, height: 58, width: 390 } });
+  const classes = new Set();
+  const detailsNode = {
+    tagName: "DETAILS",
+    open: false,
+    dataset: { wbGroup: "voice_asmr" },
+    parentElement: null,
+    closest(sel) { return sel === "details" ? this : null; },
+    getAttribute: () => "voice_asmr",
+  };
+  const target = {
+    isConnected: true,
+    tagName: "INPUT",
+    parentElement: detailsNode,
+    classList: { add(c) { classes.add(c); }, remove(c) { classes.delete(c); }, contains(c) { return classes.has(c); } },
+    offsetWidth: 120,
+    scrolled: 0,
+    focused: false,
+    focusOpts: null,
+    matches: () => true,
+    closest(sel) {
+      if (sel === "details") return detailsNode;
+      if (sel === "[hidden]") return null;
+      if (sel.includes(".wb-field")) return this;
+      return null;
+    },
+    scrollIntoView() { this.scrolled += 1; },
+    focus(opts) { this.focused = true; this.focusOpts = opts; },
+    /* Simulates element landing at y=24px (clipped behind 74px sticky clearance!) after <details> reflow */
+    getBoundingClientRect: () => ({ top: 24, bottom: 80, height: 56, width: 340 }),
+  };
+
+  h.run("focusTokenTaskElement")(target, { highlight: true });
+  assert.equal(detailsNode.open, true);
+  assert.equal(target.scrolled, 1);
+  assert.equal(target.focused, true);
+  assert.equal(target.focusOpts?.preventScroll, true);
+  assert.equal(target.classList.contains("is-search-target"), true);
+  assert.equal(h.scrollByCalls.length, 0, "must wait for double-rAF before measuring settled layout");
+
+  // Frame 1 queues Frame 2
+  h.flushRaf();
+  assert.equal(h.scrollByCalls.length, 0, "must wait for second rAF frame");
+
+  // Frame 2 verifies rect.top (24) < stickyBottom (74) and nudges up by -50px
+  h.flushRaf();
+  assert.equal(h.scrollByCalls.length, 1, "second rAF must nudge scroll to clear sticky header");
+  assert.equal(h.scrollByCalls[0].top, 24 - 74, "scrollBy delta must bring rect.top to stickyBottom");
+});

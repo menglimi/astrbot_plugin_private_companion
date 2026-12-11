@@ -12,11 +12,7 @@ window.CompanionDecisionPage = (() => {
     ["guard", "shield-alert", "防骚扰", "private"],
     ["group", "users-round", "群聊参与"],
   ];
-  const replyViewSections = {
-    response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
-    tempo: ["group_continuation", "group_debounce", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
-    safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
-  };
+  const VALID_VIEWS = Object.freeze(views.map(([id]) => id));
   let root = null;
   let activeView = "overview";
   let replyStatus = null;
@@ -910,5 +906,5 @@ window.CompanionDecisionPage = (() => {
     windowStatus = null;
   }
 
-  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus};
+  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus, VALID_VIEWS};
 })();

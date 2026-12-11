@@ -7678,5 +7678,12 @@ window.CompanionModelsPage = (() => {
     },
   ]);
 
-  return { mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
+  const MODEL_SUBS = Object.freeze(["cfg", "pol"]);
+  const MODEL_POL_MODES = Object.freeze(["kw", "peak", "refuse"]);
+  return {
+    mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges,
+    MODEL_TABS: Object.freeze([...MODEL_TABS]),
+    MODEL_SUBS,
+    MODEL_POL_MODES,
+  };
 })();
