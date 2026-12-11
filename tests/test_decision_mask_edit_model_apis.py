@@ -29,7 +29,7 @@ from astrbot_host.astrbot_decision_compat import (
     is_system_one_compat_cached,
     validate_system_one_answers,
 )
-from astrbot_host.laya_client import LayaDecisionClient, astrbot_decision_catalog
+from astrbot_host.laya_client import LayaDecisionClient, astrbot_decision_catalog, reset_laya_circuit_breakers
 from astrbot_host.model_api import ModelWebAPI, PREFIX as MODEL_PREFIX
 from astrbot_host.native_extensions.image_native.nai_backend import NAIImageBackend
 from astrbot_host.native_extensions.image_native.output_configuration import (
@@ -143,7 +143,9 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
 
     def test_astrbot_decision_catalog_is_defensive_and_secret_free(self):
         unsupported = astrbot_decision_catalog(_fake_decision_context(supported=False))
-        self.assertEqual(unsupported, {"supported": False, "default_provider_id": "", "providers": []})
+        self.assertEqual(unsupported, {
+            "supported": False, "available": False, "default_provider_id": "", "providers": [],
+        })
 
         ctx = _fake_decision_context(supported=True, default_id="dec-default")
         catalog = astrbot_decision_catalog(ctx)
@@ -182,7 +184,7 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
                     choice=val,
                     confidence=0.81,
                     probability=0.91,
-                    probabilities={val: 0.91},
+                    probabilities={val: 1.0},
                 )
             return out
 
@@ -341,7 +343,9 @@ class AstrBotDecisionProviderTests(unittest.TestCase):
 class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
     def setUp(self):
         clear_system_one_compat_cache()
+        reset_laya_circuit_breakers()
         self.addCleanup(clear_system_one_compat_cache)
+        self.addCleanup(reset_laya_circuit_breakers)
 
     def _build_unpatched_provider(self, handler, *, pid="tokenrhythm_jev", model="NeoHorse-Jev-4B",
                                   api_base="https://jev.example.com/v1", api_key="sk-jev-secret"):
@@ -580,6 +584,7 @@ class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
         self.assertAlmostEqual(score_ok["answers"]["urgency"]["score"], 1.0)
 
         # 3) Real 401/500 errors during compat fallback are never swallowed
+        reset_laya_circuit_breakers()
         float32_err = ValueError(
             'System One endpoint returned an invalid choice answer for turn_state: '
             '{"choice": "complete", "probabilities": {"complete": 0.7650908827781677, '
@@ -610,6 +615,7 @@ class SystemOneFloat32SoftmaxCompatTests(unittest.TestCase):
                 self.assertEqual(e401.exception.code, "laya_auth_failed")
                 self.assertFalse(is_system_one_compat_cached(provider, "tokenrhythm_jev", decision_service=ctx_err.decision))
 
+                reset_laya_circuit_breakers()
                 mode["response"] = httpx.Response(503, json={"error": "unavailable"})
                 with self.assertRaises(LayaClientError) as e503:
                     await client_err.classify_turn_completeness({"scope_kind": "private", "user_text": "hi"})
@@ -969,6 +975,7 @@ class ImageMaskEditBackendTests(unittest.TestCase):
             prompt="replace hair with blue ribbon",
             negative_prompt="",
             parameters={},
+            envelope={"arguments": {"prompt": "replace hair with blue ribbon"}},
             outfit_prompt_receipt=lambda prompt, neg="": {"prompt": prompt},
         )
         refs = (
