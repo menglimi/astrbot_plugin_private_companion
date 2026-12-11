@@ -846,6 +846,8 @@ class AstrBotMultiController:
                          operation or "control", code, type(error).__name__, cause_suffix, trace_text)
         reason = ("插件模块未能导入，请重新加载 V2 插件；若仍失败，请检查安装包是否完整并查看 AstrBot 日志。"
                   if code == "host_module_unavailable" else
+                  (str(error).strip() or "shared host provider is not ready yet")
+                  if code in ("host_provider_unavailable", "host_provider_required") else
                   str(error) if code.split("__", 1)[0] == "host_native_lookup_timeout"
                   or code in ("host_binding_changed", "account_config_save_failed", "account_config_persistence_unavailable",
                               "backup_restore_rollback_incomplete", "backup_restore_journal_unreadable",
@@ -987,8 +989,19 @@ class AstrBotMultiController:
         if not native_text_provider(self.native_types, provider):
             model_issue = "host_provider_unavailable" if provider_id else "host_provider_required"
             if not allow_unavailable_model:
-                reason = ("the configured model has no verified native adapter" if provider_id
-                          else "select a loaded AstrBot text provider")
+                if not provider_id:
+                    reason = "phase=provider_lookup: select a loaded AstrBot text provider"
+                elif provider is None:
+                    loaded_count = self._count_loaded_text_providers(self.context)
+                    reason = (
+                        "phase=provider_lookup: configured text provider not loaded yet "
+                        f"(loaded_text_providers={loaded_count})"
+                    )
+                else:
+                    reason = (
+                        "phase=provider_adapter: configured text provider has no verified native adapter "
+                        f"(adapter_type={type(provider).__name__})"
+                    )
                 raise TaskError(model_issue, reason)
         else:
             try:
@@ -1018,6 +1031,18 @@ class AstrBotMultiController:
         if self._terminated:
             raise TaskError("host_terminated", "the shared host is stopping or terminated")
         return manifest, conversations
+
+    @staticmethod
+    def _count_loaded_text_providers(context) -> int:
+        """Safely count loaded text providers without exposing provider IDs or credentials."""
+        getter = getattr(context, "get_all_providers", None)
+        if not callable(getter):
+            return 0
+        try:
+            providers = getter()
+            return len(providers) if providers is not None else 0
+        except Exception:
+            return 0
 
     def _open(self):
         if self.runtime is None:
