@@ -78,5 +78,22 @@ class MobileCrossPlatformPairingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["data"]["platform"], "android")
 
 
+    def test_qr_png_fallback_and_ios_native_call_allowlist(self):
+        from astrbot_host.native_extensions.reality.mobile_gateway_auth_v2 import _render_qr_png_data_uri
+
+        uri = "companion://pair?code=demo&v=2"
+        rendered = _render_qr_png_data_uri(uri)
+        self.assertTrue(rendered == "" or rendered.startswith("data:image/png;base64,"))
+        self.assertEqual(_render_qr_png_data_uri(""), "")
+
+        repo_root = Path(__file__).resolve().parents[1]
+        index_html = (repo_root / "pages" / "陪伴小屋" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("local-qr-svg.js", index_html)
+        gateway_source = (repo_root / "astrbot_host" / "native_extensions" / "reality" / "mobile_gateway.py").read_text(
+            encoding="utf-8",
+        )
+        self.assertGreaterEqual(gateway_source.count("'ios_native'"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

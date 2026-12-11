@@ -702,6 +702,9 @@ window.CompanionNativeExtensionPanel = (() => {
         try {
           qrSvgMarkup = window.CompanionLocalQr?.renderSvg?.(this.mobileQr.qr_uri, {ariaLabel:"手机扫码配对二维码"}) || "";
         } catch (_) { qrSvgMarkup = ""; }
+        if (!qrSvgMarkup && typeof this.mobileQr.qr_data_uri === "string" && this.mobileQr.qr_data_uri.startsWith("data:image/")) {
+          qrSvgMarkup = `<img class="mobile-qr-svg" src="${escape(this.mobileQr.qr_data_uri)}" alt="手机扫码配对二维码" width="220" height="220">`;
+        }
       }
       const qrChipsMarkup = netInfo.suggestions.length
         ? `<div class="mobile-qr-chips" role="group" aria-label="快速切换手机访问地址">${netInfo.suggestions.map(item => {

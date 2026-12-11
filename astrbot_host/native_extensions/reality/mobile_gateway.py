@@ -2521,7 +2521,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
             async with self._mobile_room_start_lock:
                 try:
                     access = await self._mobile_prepare_together_access(together)
-                    native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+                    native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
                     access_base = self._mobile_external_origin() if self._mobile_proxy_rooms_enabled() else str(access.get('url') or '')
                     native_local_allowed = native_client and self._mobile_proxy_rooms_enabled()
                     if mode == 'call' and (not native_local_allowed) and (not access_base or urlsplit(access_base).scheme.lower() != 'https'):
@@ -2554,7 +2554,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
                 )
             room = result.get('result', {}).get('room', {})
             room_url = self._mobile_room_url_via_gateway(str(room.get('url') or ''))
-            native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+            native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
             if mode == 'call' and urlsplit(room_url).scheme.lower() != 'https' and (not (native_client and self._mobile_proxy_rooms_enabled())):
                 return self._mobile_json_error('视频通话需要 HTTPS 安全地址，才能由手机浏览器安全申请摄像头和麦克风', 409)
             bus = self._mobile_extension_bus()
@@ -2644,7 +2644,7 @@ class MobileGatewayMixin(MobileGatewayAuthV2Mixin):
         if together is None or not callable(callback):
             return self._mobile_json_error('V2 一起房间服务不可用', 503)
         request_id = payload.get('request_id')
-        native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native'}
+        native_client = _clean(payload.get('client'), 40).lower() in {'android_native', 'android-native', 'ios_native', 'ios-native'}
         async with self._mobile_room_start_lock:
             try:
                 access = await self._mobile_prepare_together_access(together)

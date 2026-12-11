@@ -48,6 +48,32 @@ _IPV4_LAN_10 = ipaddress.IPv4Network('10.0.0.0/8')
 _IPV4_LAN_172_ALL = ipaddress.IPv4Network('172.16.0.0/12')
 _IPV4_LAN_172_PRIMARY = ipaddress.IPv4Network('172.16.0.0/16')
 _MOBILE_QR_MAX_URI_BYTES = 380  # Safe margin below local ISO/IEC 18004 v15-M 412-byte limit
+
+
+def _render_qr_png_data_uri(payload: str) -> str:
+    """Optional server-side PNG QR fallback when qrcode + Pillow are available."""
+    text = str(payload or "").strip()
+    if not text:
+        return ""
+    try:
+        import base64
+        import io
+        import qrcode  # type: ignore[import-not-found]
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=6,
+            border=3,
+        )
+        qr.add_data(text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#1d2620", back_color="#ffffff")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+        return f"data:image/png;base64,{encoded}"
+    except Exception:
+        return ""
 _ASTRBOT_DASHBOARD_DEFAULT_PORT = 6185
 
 
@@ -1202,6 +1228,7 @@ class MobileGatewayAuthV2Mixin:
             'qr_code': ephemeral_code,
             'uri': uri,
             'qr_uri': uri,
+            'qr_data_uri': _render_qr_png_data_uri(uri),
             'gateway_url': gateway_url,
             'base_url': gateway_url,
             'gateway_urls': qr_urls,
