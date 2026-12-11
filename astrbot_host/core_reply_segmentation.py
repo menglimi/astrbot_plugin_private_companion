@@ -1844,6 +1844,46 @@ def _strip_stray_voice_markup_chain(message):
     return derive(updated) if callable(derive) else MessageChain(chain=updated)
 
 
+def _whole_spans_need_language_repair(spans, policy) -> bool:
+    """Return True when whole-reply spans contain untagged speech in the wrong language."""
+    if not isinstance(policy, VoiceReplyPolicy) or policy.language == "zh" or not spans:
+        return False
+    for item in spans:
+        speech = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if not isinstance(speech, str) or not speech.strip():
+            continue
+        if not getattr(speech, "lang", ""):
+            detected = detected_speech_language(speech)
+            if detected and detected != policy.language:
+                return True
+    return False
+
+
+def _resolve_whole_voice_spans(protocol, core, policy=None):
+    """Resolve authoritative whole-reply voice spans from live stream or repaired authoring.
+
+    Prefers live ``protocol.voice_spans()`` when non-empty and language-compatible;
+    otherwise falls back to ``core["_voice_authored"]["spans"]`` produced by
+    stateless voice authoring repair so whole-reply TTS never drops repaired spans.
+    """
+    raw_spans = protocol.voice_spans() if hasattr(protocol, "voice_spans") else ()
+    protocol_spans = tuple(
+        (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
+        for offset, spoken, lang, _singing in raw_spans
+    )
+    authored = core.get("_voice_authored") if isinstance(core, Mapping) else None
+    authored_spans = ()
+    if isinstance(authored, Mapping) and not authored.get("_incremental_stream"):
+        raw_authored = authored.get("spans")
+        if raw_authored:
+            authored_spans = tuple(raw_authored)
+    if protocol_spans and not _whole_spans_need_language_repair(protocol_spans, policy):
+        return protocol_spans, raw_spans
+    if authored_spans:
+        return authored_spans, raw_spans
+    return protocol_spans, raw_spans
+
+
 async def send_managed_core_stream(event, generator):
     """Consume an upstream SSE stream and deliver clean native MessageChains.
 
@@ -2116,16 +2156,31 @@ async def send_managed_core_stream(event, generator):
                     await publish(final_parts, final=True)
 
                 voice_spec = None
-                if async_whole_voice and (sent_any_text or protocol.voice_spans()):
+                deferred_repair = core.pop("_voice_deferred_repair", None)
+                resolved_spans, raw_spans = _resolve_whole_voice_spans(protocol, core, voice_policy)
+                if async_whole_voice and (sent_any_text or resolved_spans or deferred_repair is not None):
                     runtime = core.get("_voice_async_runtime")
                     renderer = runtime.get("renderer") if isinstance(runtime, dict) else None
                     delivery = runtime.get("delivery") if isinstance(runtime, dict) else None
                     if callable(renderer):
-                        raw_spans = protocol.voice_spans()
-                        spans = tuple(
-                            (offset, wrap_authored_speech(spoken, lang=lang, cue=speech_delivery_cue(spoken)))
-                            for offset, spoken, lang, _singing in raw_spans
-                        )
+                        spans = resolved_spans
+                        repair_fn = None
+                        if isinstance(deferred_repair, dict) and (
+                            not spans or _whole_spans_need_language_repair(spans, voice_policy)
+                        ):
+                            async def _run_deferred_voice_repair(
+                                target_visible_text=None,
+                                _spec=deferred_repair,
+                            ):
+                                from .core_reply_voice_authoring import run_deferred_voice_authoring_repair
+                                plan = await run_deferred_voice_authoring_repair(
+                                    event,
+                                    _spec,
+                                    visible_text=target_visible_text,
+                                )
+                                return tuple(plan.get("spans") or ()) if isinstance(plan, Mapping) else ()
+
+                            repair_fn = _run_deferred_voice_repair
                         slot_specs = ()
                         built_specs = []
                         if len(slot_delivery_order) >= 2 or (recalled_any_slot and len(slot_delivery_order) == 1):
@@ -2159,14 +2214,22 @@ async def send_managed_core_stream(event, generator):
                             voice_spec = None
                         elif recalled_any_slot and len(built_specs) == 1:
                             only_spec = built_specs[0]
+                            only_spans = only_spec["spans"]
+                            only_repair_fn = None
+                            if callable(repair_fn) and (
+                                not only_spans or _whole_spans_need_language_repair(only_spans, voice_policy)
+                            ):
+                                only_vis = only_spec["visible_text"]
+                                only_repair_fn = lambda _v=only_vis, _fn=repair_fn: _fn(_v)
                             voice_spec = {
                                 "visible_text": only_spec["visible_text"],
-                                "spans": only_spec["spans"],
+                                "spans": only_spans,
                                 "singing": only_spec["singing"],
                                 "quote_msg_id": only_spec["quote_msg_id"],
                                 "renderer": renderer,
                                 "delivery": delivery,
                                 "slot_specs": (),
+                                **({"repair_fn": only_repair_fn} if callable(only_repair_fn) else {}),
                             }
                         else:
                             slot_specs = tuple(built_specs) if len(built_specs) >= 2 else ()
@@ -2177,6 +2240,7 @@ async def send_managed_core_stream(event, generator):
                                 "renderer": renderer,
                                 "delivery": delivery,
                                 "slot_specs": slot_specs,
+                                **({"repair_fn": repair_fn} if callable(repair_fn) else {}),
                             }
 
                 deliver_reaction = False

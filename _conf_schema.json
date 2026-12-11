@@ -1194,6 +1194,14 @@
         "type": "int",
         "default": 300
       },
+      "group_max_tool_steps": {
+        "description": "群聊单轮工具步数上限",
+        "hint": "默认 0（跟随 AstrBot 全局步数上限，不额外限制）；填写 1–256 时仅对群聊普通回复生效，达到上限后自动引导模型直接收敛作答，不影响私聊或后台子代理任务。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 256
+      },
       "part_gap_seconds": {
         "description": "分段间隔秒数",
         "type": "int",

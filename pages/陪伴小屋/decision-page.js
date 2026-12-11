@@ -368,6 +368,8 @@ window.CompanionDecisionPage = (() => {
     }
     const reply = root.querySelector?.("#decisionReplyWorkspace");
     if (reply) reply.hidden = !["response", "tempo", "safety"].includes(view);
+    const groupToolBudget = root.querySelector?.("#groupToolBudgetWorkspace");
+    if (groupToolBudget) groupToolBudget.hidden = view !== "tempo";
     const groupWrap = root.querySelector?.("[data-decision-editor='participation']");
     if (groupWrap) groupWrap.hidden = !["safety", "group"].includes(view);
     const groupOnly = root.querySelector?.("[data-decision-group-only]");
@@ -479,6 +481,7 @@ window.CompanionDecisionPage = (() => {
       <div class="decision-panels">${panels}</div>
       <div class="decision-editors">
         <section id="decisionReplyWorkspace" class="decision-reply-workspace" aria-label="回应判断设置" hidden></section>
+        <section id="groupToolBudgetWorkspace" class="decision-group-tool-budget-workspace" aria-label="群聊单轮工具步数上限" hidden></section>
         <div class="decision-group-workspace" data-decision-editor="participation" hidden>
           <div class="decision-joke-heading" data-decision-joke-heading hidden><span>附加边界</span><h3>玩笑护栏</h3></div>
           ${groupSettingsMarkup}

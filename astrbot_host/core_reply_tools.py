@@ -202,6 +202,26 @@ KB_TOOL_INSTRUCTION = (
 PRIVATE_EVIDENCE_GROUPS = frozenset(("memory", "calendar", "records"))
 
 
+def resolve_group_max_tool_steps(prepared: Mapping[str, Any] | None, config: object = None) -> int:
+    """Resolve optional soft per-turn tool-step cap strictly for group chats.
+
+    Returns ``0`` (follow AstrBot's global limit) for private chats, subagents,
+    or whenever the user left ``runtime.group_max_tool_steps`` at ``0``.
+    """
+    if not isinstance(prepared, Mapping) or prepared.get("channel") != "group":
+        return 0
+    if "group_max_tool_steps" in prepared:
+        raw = prepared.get("group_max_tool_steps")
+        if type(raw) is int and not isinstance(raw, bool) and raw > 0:
+            from .settings import GROUP_MAX_TOOL_STEPS_MAX
+            return min(raw, GROUP_MAX_TOOL_STEPS_MAX)
+        return 0
+    if config is not None:
+        from .settings import read_group_max_tool_steps
+        return read_group_max_tool_steps(config)
+    return 0
+
+
 def private_tool_group(owner: str, action: str) -> str:
     """Map one private-chat Companion tool to its functional group."""
     if owner == "evidence":

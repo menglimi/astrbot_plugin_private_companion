@@ -12,6 +12,7 @@ window.CompanionHostOptionsPage = (() => {
     host_options_unavailable: "插件设置暂时不可读取。",
   };
   const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
+    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256},
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -365,12 +366,50 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  function renderGroupToolBudget() {
+    const value = state.groupToolBudget;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊工具步数设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "群聊工具步数设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+      ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+    const current = Number.isInteger(Number(value.group_max_tool_steps)) ? Number(value.group_max_tool_steps) : 0;
+    return `<section id="groupToolBudgetSection" class="host-options-panel" aria-label="群聊单轮工具步数上限">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">群聊运行保护</span>
+          <h3>群聊单轮工具步数上限</h3>
+          <p>可选限制群聊单轮最多执行几轮工具调用，避免单次问答反复查工具长时间占用群聊队列。私聊与后台子代理不受此项影响。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="group_tool_budget" novalidate>
+        <div class="host-options-row">
+          <div class="host-options-copy">
+            <strong>群聊单轮工具步数上限</strong>
+            <small>默认 0（跟随 AstrBot 全局上限，不额外限制）；填写 1–${maxSteps} 时仅对群聊普通回复生效，达到上限后自动引导模型直接收敛作答。</small>
+          </div>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="group_max_tool_steps" min="0" max="${maxSteps}"
+              step="1" inputmode="numeric" data-wb-field="group_max_tool_steps" value="${current}">
+            <span class="host-options-unit">步</span>
+          </span>
+        </div>
+        <footer class="host-options-footer">${messageMarkup("group_tool_budget")}
+          <button type="submit" class="button small primary" ${state.saving === "group_tool_budget" ? "disabled" : ""}>
+            ${state.saving === "group_tool_budget" ? "正在保存…" : "保存群聊步数上限"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function paint() {
     for (const root of state.roots) {
       if (!root) continue;
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
       if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
+      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
     }
   }
 
@@ -381,6 +420,8 @@ window.CompanionHostOptionsPage = (() => {
     state.qqEmojiReact = value.qq_emoji_react || null;
     state.forwardIntake = value.forward_intake || null;
     state.forwardBounds = value.forward_bounds || {};
+    state.groupToolBudget = value.group_tool_budget || null;
+    state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
     state.editTokens = value.edit_tokens || {};
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
@@ -398,7 +439,7 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -506,6 +547,14 @@ window.CompanionHostOptionsPage = (() => {
         if (changes.pacing_min_ms > changes.pacing_max_ms)
           throw new Error("连贴最小点击间隔不能大于最大点击间隔。");
         changes.allow_private = !!formElement(form, "allow_private")?.checked;
+      } else if (group === "group_tool_budget") {
+        const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+          ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+        const raw = String(formElement(form, "group_max_tool_steps")?.value ?? "").trim();
+        const value = raw === "" ? NaN : Number(raw);
+        if (!Number.isInteger(value) || value < 0 || value > maxSteps)
+          throw new Error(`群聊单轮工具步数上限请输入 0 到 ${maxSteps} 之间的整数（0 表示跟随全局上限）。`);
+        changes = {group_max_tool_steps: value};
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -536,7 +585,8 @@ window.CompanionHostOptionsPage = (() => {
       state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
         : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
           : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
-            : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。" : "已保存";
+            : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
+              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -548,7 +598,8 @@ window.CompanionHostOptionsPage = (() => {
       else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
         : group === "poke" ? "保存戳一戳设置"
           : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
-            : group === "qq_emoji_react" ? "保存主动贴表情设置" : "保存合并转发设置";}
+            : group === "qq_emoji_react" ? "保存主动贴表情设置"
+              : group === "group_tool_budget" ? "保存群聊步数上限" : "保存合并转发设置";}
     }
   }
 
@@ -588,10 +639,10 @@ window.CompanionHostOptionsPage = (() => {
     onStatus = null;
   }
 
-  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, onStatus: statusCallback = null} = {}) {
+  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, onStatus: statusCallback = null} = {}) {
     unmount();
     onStatus = typeof statusCallback === "function" ? statusCallback : null;
-    state.roots = [voiceRoot, pokeRoot, forwardRoot].filter(Boolean);
+    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot].filter(Boolean);
     for (const root of state.roots) {
       root.dataset.hostOptionsRoot = "";
       for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
@@ -631,7 +682,13 @@ window.CompanionHostOptionsPage = (() => {
       ["parse_nested", "展开嵌套合并转发", "关闭时保留未展开提示", ["嵌套", "开关"]],
     ].map(([field, label, sectionTitle, aliases]) => ({group: "forward_intake", groupTitle: "合并转发理解",
       field, label, help: "", section: "intake", sectionTitle, sectionCount: 1, aliases}));
-    return [...voice, ...poke, ...forward];
+    const groupToolBudget = [
+      ["group_max_tool_steps", "群聊单轮工具步数上限", "群聊运行保护",
+        ["群聊工具步数", "群聊步数上限", "工具步数上限", "群聊工具上限", "防死循环", "group_max_tool_steps"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "group_tool_budget", groupTitle: "群聊单轮工具步数上限",
+      field, label, help: "默认 0 跟随 AstrBot 全局上限；>0 仅限制群聊单轮工具步数，不影响私聊与子代理。",
+      section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+    return [...voice, ...poke, ...forward, ...groupToolBudget];
   }
 
   return {mount, unmount, searchEntries, get state() {return state;}};

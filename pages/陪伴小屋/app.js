@@ -1989,9 +1989,10 @@ function mountPanelWorkspaces(){
   const voiceDefaultsHost=$('#voiceReplyPolicyWorkspace');
   const pokePolicyHost=$('#pokePolicyWorkspace');
   const forwardIntakeHost=$('#forwardIntakeWorkspace');
-  guarded('语音默认值、戳一戳与合并转发上限',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost
+  const groupToolBudgetHost=$('#groupToolBudgetWorkspace');
+  guarded('语音默认值、戳一戳、合并转发上限与群聊工具步数上限',()=>voiceDefaultsHost||pokePolicyHost||forwardIntakeHost||groupToolBudgetHost
     ?window.CompanionHostOptionsPage?.mount({voiceRoot:voiceDefaultsHost,pokeRoot:pokePolicyHost,
-      forwardRoot:forwardIntakeHost,
+      forwardRoot:forwardIntakeHost,groupToolBudgetRoot:groupToolBudgetHost,
       onStatus:status=>window.CompanionUnderstandingPage?.updateHostOptions?.(status)})
     :window.CompanionHostOptionsPage?.unmount());
   const understandingRoot=$('#understandingPage');
@@ -7697,6 +7698,7 @@ const configSearchLocations={
   voice_reply:{next:'manage',tab:'expression',subtab:'voice',expressionModule:'expression-voice',root:'#voiceReplyPolicyWorkspace'},
   poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
+  group_tool_budget:{next:'manage',tab:'decision',decisionView:'tempo',root:'#groupToolBudgetWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
 function contactSearchView(entry){

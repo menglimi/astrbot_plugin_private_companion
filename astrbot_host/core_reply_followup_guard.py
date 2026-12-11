@@ -63,6 +63,7 @@ MEDIA_COMPONENT_KINDS = frozenset({
 REPLY_COMPONENT_KINDS = frozenset({"reply"})
 MEDIA_PART_TYPES = frozenset({"image_url", "audio_url", "input_audio"})
 DEFAULT_WAIT_TIMEOUT_SECONDS = 180.0
+DEFAULT_MAX_LIVE_WAIT_TIMEOUT_SECONDS = 900.0
 DEFAULT_HOST_POLL_INTERVAL_SECONDS = 0.05
 DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS = 180.0
 GROUP_MULTITARGET_MAX_SPEAKERS = 4
@@ -607,6 +608,8 @@ class _QueuedWaiter:
     absorbed_by_leader: bool = False
     superseded_duplicate: bool = False
     recalled: bool = False
+    folded_message_ids: list[str] = field(default_factory=list)
+    folded_texts: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -623,6 +626,7 @@ class CoreReplyFollowUpGuard:
         self,
         *,
         wait_timeout_seconds: float = DEFAULT_WAIT_TIMEOUT_SECONDS,
+        max_live_wait_timeout_seconds: float | None = None,
         host_poll_interval_seconds: float = DEFAULT_HOST_POLL_INTERVAL_SECONDS,
         image_ref_dedup_window_seconds: float = DEFAULT_IMAGE_REF_DEDUP_WINDOW_SECONDS,
         clock: Callable[[], float] = time.monotonic,
@@ -637,6 +641,15 @@ class CoreReplyFollowUpGuard:
         if type(image_ref_dedup_window_seconds) not in (int, float) or image_ref_dedup_window_seconds < 0:
             raise ValueError("image_ref_dedup_window_seconds must be non-negative")
         self._wait_timeout_seconds = float(wait_timeout_seconds)
+        if max_live_wait_timeout_seconds is None:
+            self._max_live_wait_timeout_seconds = max(
+                self._wait_timeout_seconds * 5.0,
+                DEFAULT_MAX_LIVE_WAIT_TIMEOUT_SECONDS if self._wait_timeout_seconds >= 60.0 else self._wait_timeout_seconds * 5.0,
+            )
+        else:
+            if type(max_live_wait_timeout_seconds) not in (int, float) or max_live_wait_timeout_seconds < self._wait_timeout_seconds:
+                raise ValueError("max_live_wait_timeout_seconds must be >= wait_timeout_seconds")
+            self._max_live_wait_timeout_seconds = float(max_live_wait_timeout_seconds)
         self._host_poll_interval_seconds = float(host_poll_interval_seconds)
         self._image_ref_dedup_window_seconds = float(image_ref_dedup_window_seconds)
         self._clock = clock
@@ -659,6 +672,7 @@ class CoreReplyFollowUpGuard:
         self._group_waiters: dict[str, deque[_QueuedWaiter]] = {}
         self._group_wakes: dict[str, asyncio.Event] = {}
         self._recent_image_refs: OrderedDict[tuple[str, str, str], float] = OrderedDict()
+        self._group_live_progress: dict[str, tuple[int, tuple[Any, ...], float]] = {}
         self._seq = 0
         self._closed = False
         _ACTIVE_FOLLOWUP_GUARDS.add(self)
@@ -786,6 +800,7 @@ class CoreReplyFollowUpGuard:
         waiters = self._group_waiters.get(umo)
         if waiters is not None and not waiters:
             self._group_waiters.pop(umo, None)
+            self._group_live_progress.pop(umo, None)
             previous = self._group_wakes.pop(umo, None)
             if previous is not None:
                 previous.set()
@@ -863,6 +878,216 @@ class CoreReplyFollowUpGuard:
             return runners.get(umo) if isinstance(runners, Mapping) else None
         except Exception:
             return None
+
+    @staticmethod
+    def _runner_progress_signature(runner: Any) -> tuple[Any, ...]:
+        run_context = getattr(runner, "run_context", None)
+        messages = getattr(run_context, "messages", None)
+        msg_count = len(messages) if isinstance(messages, (list, tuple)) else 0
+        step_used = getattr(runner, "_step_budget_used", None)
+        stats = getattr(runner, "stats", None)
+        usage = getattr(stats, "token_usage", None)
+        total_tokens = getattr(usage, "total", None)
+        parts = getattr(runner, "_message_parts", None)
+        part_count = len(parts) if isinstance(parts, (list, tuple)) else 0
+        state = getattr(runner, "_state", getattr(runner, "state", None))
+        return (msg_count, step_used, total_tokens, part_count, str(state))
+
+    def _is_host_runner_actively_progressing(
+        self,
+        umo: str,
+        *,
+        exclude_event: Any = None,
+        now: float,
+    ) -> bool:
+        """Return True when a live host runner on ``umo`` is still actively running.
+
+        Prevents premature 180s queue-timeout leakage into AstrBot's blind FIFO
+        ``session_lock`` while the active turn is legitimately executing tools or
+        streaming, while still allowing safe release if the prior turn is dead/orphaned
+        or genuinely stalled past ``max_live_wait_timeout_seconds``.
+        """
+        runner = self._resolve_host_runner(umo)
+        if not runner_is_live(runner, exclude_event=exclude_event):
+            self._group_live_progress.pop(umo, None)
+            return False
+        sig = self._runner_progress_signature(runner)
+        runner_id = id(runner)
+        prev = self._group_live_progress.get(umo)
+        if prev is None or prev[0] != runner_id or prev[1] != sig:
+            self._group_live_progress[umo] = (runner_id, sig, now)
+            return True
+        # Runner is still explicitly live on this umo; allow waiting while within
+        # the bounded live-wait ceiling (enforced by caller) even during long
+        # single-request thinking/tool execution where counters update at boundaries.
+        return True
+
+    @staticmethod
+    def _event_mentions_other_only(event: Any, bot_account_id: str | None = None) -> bool:
+        """Return True when a group follow-up explicitly @-mentions someone other than the bot."""
+        message_obj = getattr(event, "message_obj", None)
+        components = getattr(message_obj, "message", None)
+        if not isinstance(components, (list, tuple)) or not components:
+            return False
+        bot_id = str(bot_account_id or "").strip()
+        if not bot_id:
+            getter = getattr(event, "get_self_id", None)
+            if callable(getter):
+                try:
+                    bot_id = str(getter() or "").strip()
+                except Exception:
+                    bot_id = ""
+        if not bot_id:
+            bot_id = str(getattr(message_obj, "self_id", "") or "").strip()
+        mentioned_bot = False
+        mentioned_other = False
+        for part in components:
+            kind = _component_kind(part)
+            if kind == "atall":
+                return False
+            if kind != "at":
+                continue
+            target = str(_attr_or_key(part, "qq", "") or _attr_or_key(part, "account", "") or "").strip()
+            if not target:
+                continue
+            if target.lower() == "all":
+                return False
+            if bot_id and target == bot_id:
+                mentioned_bot = True
+            else:
+                mentioned_other = True
+        return mentioned_other and not mentioned_bot
+
+    @staticmethod
+    def _append_text_to_waiter_event(target_event: Any, followup_text: str) -> None:
+        if target_event is None or not followup_text:
+            return
+        try:
+            current = str(getattr(target_event, "message_str", "") or "").strip()
+            combined = f"{current}\n{followup_text}".strip() if current else followup_text
+            target_event.message_str = combined
+        except Exception:
+            combined = followup_text
+        message_obj = getattr(target_event, "message_obj", None)
+        if message_obj is not None:
+            try:
+                cur_obj = str(getattr(message_obj, "message_str", "") or "").strip()
+                message_obj.message_str = f"{cur_obj}\n{followup_text}".strip() if cur_obj else combined
+            except Exception:
+                pass
+            chain = getattr(message_obj, "message", None)
+            if isinstance(chain, list):
+                try:
+                    from astrbot.core.message.components import Plain
+                    chain.append(Plain(f"\n{followup_text}"))
+                except Exception:
+                    pass
+        getter = getattr(target_event, "get_extra", None)
+        if callable(getter):
+            try:
+                from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+                core = getter(CORE_REPLY_CONTEXT_EXTRA)
+                if isinstance(core, dict):
+                    prepared = core.get("prepared")
+                    if isinstance(prepared, dict):
+                        prev_text = str(prepared.get("text") or "").strip()
+                        prepared["text"] = f"{prev_text}\n{followup_text}".strip() if prev_text else combined
+                        native = prepared.get("native_input")
+                        if native is not None and hasattr(native, "text"):
+                            try:
+                                prev_native = str(getattr(native, "text", "") or "").strip()
+                                setattr(native, "text", f"{prev_native}\n{followup_text}".strip() if prev_native else combined)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+    def _find_foldable_group_waiter(
+        self,
+        umo: str,
+        sender_id: str,
+        *,
+        exclude_event: Any = None,
+    ) -> _QueuedWaiter | None:
+        waiters = self._group_waiters.get(umo)
+        if not waiters:
+            return None
+        candidate: _QueuedWaiter | None = None
+        for waiter in waiters:
+            if waiter.event is exclude_event:
+                continue
+            if (
+                waiter.recalled
+                or waiter.absorbed_by_leader
+                or waiter.superseded_duplicate
+                or _event_stopped_or_suppressed(waiter.event)
+            ):
+                continue
+            if waiter.owner_task is not None and waiter.owner_task.done():
+                continue
+            if waiter.sender_id != sender_id:
+                continue
+            if waiter.is_media:
+                # Never fold plain text ahead of or across the speaker's own queued media turn.
+                candidate = None
+                continue
+            candidate = waiter
+        return candidate
+
+    def has_unstarted_group_waiter(self, event: Any) -> bool:
+        """Return True when this event's speaker already has a foldable unstarted group waiter."""
+        if self._closed or event is None:
+            return False
+        umo = event_umo(event)
+        sender_id = event_sender_id(event)
+        if not umo or not sender_id or event_media_kinds(event):
+            return False
+        return self._find_foldable_group_waiter(umo, sender_id, exclude_event=event) is not None
+
+    def fold_same_speaker_group_followup(
+        self,
+        event: Any,
+        *,
+        text: str | None = None,
+        event_ref: str = "",
+        bot_account_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fold a same-speaker plain-text follow-up into their unstarted queued group waiter."""
+        if self._closed or event is None:
+            return None
+        umo = event_umo(event)
+        sender_id = event_sender_id(event)
+        if not umo or not sender_id:
+            return None
+        if event_media_kinds(event):
+            return None
+        if self._event_mentions_other_only(event, bot_account_id=bot_account_id):
+            return None
+        target = self._find_foldable_group_waiter(umo, sender_id, exclude_event=event)
+        if target is None:
+            return None
+        followup_text = (text if isinstance(text, str) else _event_plain_text(event)).strip()
+        if not followup_text:
+            return None
+        target.text = f"{target.text}\n{followup_text}".strip() if target.text else followup_text
+        target.folded_texts.append(followup_text)
+        mid = _event_message_id(event)
+        if mid and mid != target.message_id and mid not in target.folded_message_ids:
+            target.folded_message_ids.append(mid)
+        self._append_text_to_waiter_event(target.event, followup_text)
+        logger.info(
+            "[CompanionV2] 群聊同发言人追发已合并至排队轮次 event_ref=%s target_event_ref=%s folded_count=%d",
+            event_ref or "unknown",
+            target.event_ref or "unknown",
+            len(target.folded_texts),
+        )
+        return {
+            "folded": True,
+            "target_event_ref": target.event_ref,
+            "target_message_id": target.message_id,
+            "folded_count": len(target.folded_texts),
+            "combined_text": target.text,
+        }
 
     def _has_live_host_runner_any_sender(
         self,
@@ -1256,7 +1481,12 @@ class CoreReplyFollowUpGuard:
         for cand in list(waiters):
             if cand is leader:
                 continue
-            if cand.recalled or cand.absorbed_by_leader or _event_stopped_or_suppressed(cand.event):
+            if (
+                cand.recalled
+                or cand.absorbed_by_leader
+                or cand.superseded_duplicate
+                or _event_stopped_or_suppressed(cand.event)
+            ):
                 continue
             if cand.owner_task is not None and cand.owner_task.done():
                 continue
@@ -1284,7 +1514,12 @@ class CoreReplyFollowUpGuard:
         for idx, spk in enumerate(speaker_order, start=1):
             spk_waiters = by_speaker[spk]
             texts = [w.text for w in spk_waiters if w.text]
-            mids = tuple(dict.fromkeys(w.message_id for w in spk_waiters if w.message_id))
+            all_mids = []
+            for w in spk_waiters:
+                if w.message_id:
+                    all_mids.append(w.message_id)
+                all_mids.extend(mid for mid in w.folded_message_ids if mid)
+            mids = tuple(dict.fromkeys(all_mids))
             quote_msg_id = mids[-1] if mids else ""
             display_name = next((w.display_name for w in spk_waiters if w.display_name), spk)
             quoted_text = next((w.quoted_text for w in spk_waiters if w.quoted_text), "")
@@ -1419,6 +1654,19 @@ class CoreReplyFollowUpGuard:
                 "multitarget_slots": (),
             }
 
+        if not serialize_behind_active and has_group_queued:
+            folded = self.fold_same_speaker_group_followup(event, event_ref=event_ref)
+            if folded is not None:
+                return {
+                    "waited": False,
+                    "waited_ms": 0,
+                    "reason": "folded_into_queued_waiter",
+                    "folded_into_event_ref": folded["target_event_ref"],
+                    "media_kinds": media_kinds,
+                    "had_active_turn": True,
+                    "multitarget_slots": (),
+                }
+
         waiters = self._group_waiters.setdefault(umo, deque())
         # 2) If this speaker already has an earlier queued waiter with the same
         #    reference image SHA-256, supersede the stale queued copy so only
@@ -1482,6 +1730,8 @@ class CoreReplyFollowUpGuard:
 
         started_at = self._clock()
         deadline = started_at + self._wait_timeout_seconds
+        live_hard_deadline = started_at + self._max_live_wait_timeout_seconds
+        live_extensions = 0
         reason = "serialized"
         stopped = False
         registered = False
@@ -1525,12 +1775,12 @@ class CoreReplyFollowUpGuard:
                     event=event,
                     current_task=current_task,
                 )
-                host_live_any = False
+                now = self._clock()
+                host_live_any = self._has_live_host_runner_any_sender(
+                    umo,
+                    exclude_event=event,
+                )
                 if is_head:
-                    host_live_any = self._has_live_host_runner_any_sender(
-                        umo,
-                        exclude_event=event,
-                    )
                     if serialize_behind_active:
                         if not other_group_turns and not host_live_any:
                             reason = "prior_turn_finished"
@@ -1565,12 +1815,46 @@ class CoreReplyFollowUpGuard:
                             reason = "prior_media_started"
                             break
 
-                remaining = deadline - self._clock()
+                remaining = deadline - now
                 if remaining <= 0:
-                    reason = "timeout"
-                    break
+                    if (
+                        host_live_any
+                        and now < live_hard_deadline
+                        and self._is_host_runner_actively_progressing(
+                            umo, exclude_event=event, now=now,
+                        )
+                    ):
+                        live_extensions += 1
+                        deadline = min(live_hard_deadline, now + self._wait_timeout_seconds)
+                        remaining = deadline - now
+                        if live_extensions == 1:
+                            logger.info(
+                                "[CompanionV2] 群聊前序宿主轮次仍在活跃运行，继续留在隔离队列保留多目标合并 "
+                                "event_ref=%s waited_ms=%d",
+                                event_ref or "unknown",
+                                round(max(0.0, now - started_at) * 1000),
+                            )
+                    elif (
+                        not is_head
+                        and not other_group_turns
+                        and not host_live_any
+                        and waiters
+                        and waiters[0] is not waiter
+                        and now < live_hard_deadline
+                    ):
+                        # Prior turn just finished; wake the head waiter and allow a brief
+                        # grace slice so it can drain multitarget_batch before we time out.
+                        self._notify_group(umo)
+                        deadline = min(
+                            live_hard_deadline,
+                            now + max(self._host_poll_interval_seconds * 4, 0.05),
+                        )
+                        remaining = deadline - now
+                    else:
+                        reason = "timeout"
+                        break
 
-                if is_head and not other_group_turns and host_live_any:
+                if host_live_any and (is_head or remaining <= self._host_poll_interval_seconds * 2):
                     step_timeout = min(remaining, self._host_poll_interval_seconds)
                 else:
                     step_timeout = remaining
