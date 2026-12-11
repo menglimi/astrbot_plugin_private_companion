@@ -737,6 +737,7 @@ class MultiHostSession:
         from .external_memory import (
             background_external_memory_reader,
             resolve_default_persona_id,
+            resolve_linked_memory_scope_checked,
             resolve_linked_memory_scope_for_application,
         )
         self.application.proactive.attach_external_memory(
@@ -757,10 +758,12 @@ class MultiHostSession:
         self.application.outbound.bind_connection_gate(connection_guard.available)
         from companion_v2.relationships.account_link_context import persona_for
         self._resolve_default_persona = lambda member: resolve_default_persona_id(native_context, member)
+        self.application.private_account_link_default_persona = self._resolve_default_persona
         self.application.private_account_link_persona = lambda member: persona_for(
             self.settings, member, resolve_default_persona=self._resolve_default_persona,
         )
         self.application.private_account_link_resolve = self._linked_private_context
+        self.application.private_account_link_active_binding = self._linked_active_binding
         self.application.private_account_link_memory_identity = self._linked_memory_identity
         self.application.runtime.private_account_link_persona = (
             lambda member: self.application.private_account_link_persona(member)
@@ -781,7 +784,10 @@ class MultiHostSession:
             registry.bind_linked_scope_resolver(
                 lambda session_id, *, purpose="recall": resolve_linked_memory_scope_for_application(
                     self.application, session_id, purpose=purpose,
-                )
+                ),
+                checked_resolver=lambda session_id, *, purpose="recall": resolve_linked_memory_scope_checked(
+                    self.application, session_id, purpose=purpose,
+                ),
             )
         from companion_v2.relationships.account_link_delivery import PrivateAccountDelivery
         self.application.outbound.private_account_router = PrivateAccountDelivery(
@@ -2864,6 +2870,27 @@ class MultiHostSession:
         if member_for(context) != member:
             raise TaskError("account_link_route_changed", "current identity no longer matches the associated account")
         return context
+
+    def _linked_active_binding(self, member):
+        """Return the currently active role/binding revision for one private account target."""
+        target = self.settings.private_target(member["platform"], member["account_id"], member["native_account_id"])
+        if target is None or target.bot_id != member["bot_id"]:
+            return None
+        active = self.authority.read("host.multi.active:" + target.target_id)
+        if not isinstance(active, dict):
+            return None
+        scope = ScopeRef.restore(active)
+        resolution = self.authority.personas.resolve(scope, observed_at=self.now())
+        if resolution.failure is not None:
+            return None
+        binding = resolution.unwrap().binding
+        role_id = self.settings.canonical_role_id(binding.role.subject_id)
+        return {
+            "role_id": role_id,
+            "role_binding_revision": binding.revision,
+            "scope_key": scope.key,
+            "conversation_id": scope.conversation_id,
+        }
 
     def _linked_memory_identity(self, context):
         # Resolve the live adapter, including its account-qualified session check.

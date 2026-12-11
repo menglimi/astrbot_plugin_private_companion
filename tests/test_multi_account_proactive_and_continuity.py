@@ -49,7 +49,7 @@ from companion_v2.relationships.account_link_context import (
 )
 from companion_v2.relationships.account_link_memory import CONFIRMATION
 from companion_v2.relationships.account_links import PrivateAccountLinks, member_for, member_key
-from tests.multi_host_support import MultiFixture
+from tests.multi_host_support import MultiFixture, multi_config
 from tests.proactive_support import ContactFixture
 
 
@@ -282,69 +282,137 @@ class PullLinkedMemoryScopeTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
         self.a = first.unwrap()["context"]
         self.b = second.unwrap()["context"]
         self.api = UnifiedCompanionExtensionAPI(self.controller, claim=True)
+        self.addCleanup(self.api.close_memory_providers)
         self.session_a = f"{self.a.scope.platform}:FriendMessage:{self.a.scope.session_id}"
         self.session_b = f"{self.b.scope.platform}:FriendMessage:{self.b.scope.session_id}"
+        self._stars = []
+        self.controller.context.get_all_stars = lambda: list(self._stars)
+
+    def _register_plugin_star(self, *, activated: bool = True):
+        plugin = object()
+        star = NS(star_cls=plugin, activated=activated)
+        self._stars.append(star)
+        return plugin, star
+
+    def _register_memory_caller(
+        self,
+        provider_id: str = "memory_companion",
+        *,
+        linked_memory_read: bool = True,
+        handles_model_memory: bool = True,
+        with_read: bool = True,
+        with_write: bool = False,
+        is_active=None,
+        plugin=None,
+    ):
+        star = None
+        if plugin is None:
+            plugin, star = self._register_plugin_star(activated=True)
+        reg_id = self.api.register_memory_provider(
+            provider_id,
+            plugin=plugin,
+            read=(lambda _req: {"items": []}) if with_read else None,
+            write=(lambda _req: "") if with_write else None,
+            handles_model_memory=handles_model_memory,
+            linked_memory_read=linked_memory_read,
+            is_active=is_active,
+        )
+        return provider_id, reg_id, plugin, star
+
+    def _enable_linked_memory(self, ctx_a=None, ctx_b=None, *, persona_id=None, enabled=True, op_key="link-with-mem"):
+        ctx_a = ctx_a or self.a
+        ctx_b = ctx_b or self.b
+        links = PrivateAccountLinks(self.controller.runtime)
+        resolved_persona = persona_id or self.app.private_account_link_persona(member_for(ctx_a))
+        memory_cfg = {"enabled": enabled, "history": "since_enabled"}
+        if enabled:
+            memory_cfg["confirmation"] = CONFIRMATION
+        return links.configure(
+            ctx_a,
+            (ctx_a, ctx_b),
+            persona_id=resolved_persona,
+            expected_revision=links.read()["revision"],
+            share_context=True,
+            operation_key=op_key,
+            operator_id="admin",
+            at=self.clock.now(),
+            memory=memory_cfg,
+        )
 
     async def test_pull_lease_contract_and_live_revocation_on_both_surfaces(self):
         reg = memory_provider_registry(self.controller.context)
         self.assertIsNotNone(reg)
+        caller_id, reg_id, _plugin, _star = self._register_memory_caller("memory_companion")
 
         # Unlinked -> None on both surfaces; GroupMessage -> None.
-        self.assertIsNone(self.api.acquire_linked_memory_scope(self.session_a))
-        self.assertIsNone(reg.acquire_linked_memory_scope(self.session_a))
-        self.assertIsNone(self.api.acquire_linked_memory_scope("aiocqhttp:GroupMessage:12345"))
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertIsNone(
+            reg.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                "aiocqhttp:GroupMessage:12345", caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
 
         # Link with memory.enabled=False -> still None.
-        links = PrivateAccountLinks(self.controller.runtime)
         persona_id = self.app.private_account_link_persona(member_for(self.a))
-        links.configure(
-            self.a,
-            (self.a, self.b),
-            persona_id=persona_id,
-            expected_revision=links.read()["revision"],
-            share_context=True,
-            operation_key="link-no-mem",
-            operator_id="admin",
-            at=self.clock.now(),
-            memory={"enabled": False, "history": "since_enabled"},
+        self._enable_linked_memory(enabled=False, op_key="link-no-mem")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
         )
-        self.assertIsNone(self.api.acquire_linked_memory_scope(self.session_a))
 
-        # Enable memory sharing -> both surfaces return exact pure-dict lease.
-        links.configure(
-            self.a,
-            (self.a, self.b),
-            persona_id=persona_id,
-            expected_revision=links.read()["revision"],
-            share_context=True,
-            operation_key="link-with-mem",
-            operator_id="admin",
-            at=self.clock.now(),
-            memory={"enabled": True, "history": "since_enabled", "confirmation": CONFIRMATION},
+        # Enable memory sharing -> both surfaces return exact pure-dict lease for authorized caller.
+        self._enable_linked_memory(enabled=True, op_key="link-with-mem")
+        lease = self.api.acquire_linked_memory_scope(
+            self.session_a, purpose="recall", caller_provider_id=caller_id, registration_id=reg_id,
         )
-        lease = self.api.acquire_linked_memory_scope(self.session_a, purpose="recall")
         self.assertIsInstance(lease, dict)
         self.assertEqual(lease["schema"], "companion.linked-memory-read.v1")
         self.assertTrue(lease["group_id"])
         self.assertEqual(lease["persona_id"], persona_id)
+        self.assertEqual(lease["role_id"], self.a.role_binding.role.subject_id)
         self.assertEqual(lease["reader_user_id"], self.a.scope.native_scope_id)
         self.assertEqual(lease["acl_revision"], lease["revision"])
         self.assertEqual(len(lease["members"]), 2)
         self.assertTrue(isinstance(lease["lease_id"], str) and lease["lease_id"])
         self.assertGreater(lease["expires_at"], 0)
-        # Pure JSON-serializable check (MIT-safe pure-dict contract).
-        json.dumps(lease, ensure_ascii=False)
+        # Pure JSON-serializable check and secret registration_id must never leak.
+        serialized = json.dumps(lease, ensure_ascii=False)
+        self.assertNotIn(reg_id, serialized)
+        self.assertNotIn(reg_id, json.dumps(self.api.list_memory_providers(), ensure_ascii=False))
 
-        # Validation succeeds on both extension_api and registry directly.
-        self.assertEqual(self.api.validate_linked_memory_scope(lease["lease_id"])["group_id"], lease["group_id"])
-        self.assertEqual(reg.validate_linked_memory_scope(lease["lease_id"])["group_id"], lease["group_id"])
+        # Validation succeeds on both extension_api and registry directly for the owning caller.
+        self.assertEqual(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )["group_id"],
+            lease["group_id"],
+        )
+        self.assertEqual(
+            reg.validate_linked_memory_scope(
+                lease["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )["group_id"],
+            lease["group_id"],
+        )
 
         # Direct registry pull also succeeds.
-        reg_lease = reg.acquire_linked_memory_scope(self.session_b, purpose="recall")
+        reg_lease = reg.acquire_linked_memory_scope(
+            self.session_b, purpose="recall", caller_provider_id=caller_id, registration_id=reg_id,
+        )
         self.assertIsInstance(reg_lease, dict)
         self.assertEqual(reg_lease["group_id"], lease["group_id"])
 
         # Unlink -> immediate revocation on both existing leases and new calls!
+        links = PrivateAccountLinks(self.controller.runtime)
         links.unlink(
             self.a,
             expected_revision=links.read()["revision"],
@@ -352,9 +420,486 @@ class PullLinkedMemoryScopeTests(MultiFixture, unittest.IsolatedAsyncioTestCase)
             operator_id="admin",
             at=self.clock.now(),
         )
-        self.assertIsNone(self.api.validate_linked_memory_scope(lease["lease_id"]))
-        self.assertIsNone(reg.validate_linked_memory_scope(reg_lease["lease_id"]))
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "link_revoked")
+        self.assertIsNone(
+            reg.validate_linked_memory_scope(
+                reg_lease["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+
+    async def test_different_caller_plugins_authorization_and_cross_plugin_replay_denial(self):
+        reg = memory_provider_registry(self.controller.context)
+        self._enable_linked_memory(enabled=True, op_key="link-callers")
+
+        # 1) Registered external memory provider WITH linked-memory permission -> PASS.
+        auth_id, auth_reg, _auth_plugin, _auth_star = self._register_memory_caller(
+            "memory_companion", linked_memory_read=True, handles_model_memory=True,
+        )
+        # 2) Second authorized memory provider (for cross-plugin lease hijack test).
+        peer_mem_id, peer_mem_reg, _peer_plugin, _peer_star = self._register_memory_caller(
+            "other_memory_plugin", linked_memory_read=True, handles_model_memory=False,
+        )
+        # 3) Registered memory provider WITHOUT linked_memory_read permission -> DENIED.
+        no_link_id, no_link_reg, _nl_plugin, _nl_star = self._register_memory_caller(
+            "basic_memory_reader", linked_memory_read=False, handles_model_memory=False,
+        )
+        # 4) Write-only memory provider (no read / handles_model_memory) even with flag -> DENIED.
+        write_only_id, write_only_reg, _wo_plugin, _wo_star = self._register_memory_caller(
+            "memory_sink_only", linked_memory_read=True, handles_model_memory=False,
+            with_read=False, with_write=True,
+        )
+        # 5) Non-memory plugins registered on ExtensionBus (game & map providers) -> DENIED.
+        game_provider = NS(mobile_status=lambda *_a, **_kw: {}, mobile_create_room=lambda *_a, **_kw: {})
+        game_token = self.api.register_mobile_game_provider("game_extension", game_provider)
+        map_token = self.api.register_context_provider("map_extension", get_context=lambda _ctx: "")
+
+        # Authorized provider succeeds.
+        lease_a = self.api.acquire_linked_memory_scope(
+            self.session_a, purpose="recall", caller_provider_id=auth_id, registration_id=auth_reg,
+        )
+        self.assertIsInstance(lease_a, dict)
+
+        # Missing / empty / unregistered / forged callers -> fail-closed!
         self.assertIsNone(self.api.acquire_linked_memory_scope(self.session_a))
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+        self.assertIsNone(self.api.acquire_linked_memory_scope(self.session_a, caller_provider_id=""))
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id="rogue_plugin", registration_id="forged",
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+        # Spoofing registered provider_id without its secret registration_id -> DENIED!
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(self.session_a, caller_provider_id=auth_id)
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "caller_credential_required")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=auth_id, registration_id="wrong-token",
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "caller_credential_mismatch")
+
+        # Registered plugins WITHOUT linked-memory permission -> DENIED!
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=no_link_id, registration_id=no_link_reg,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_permission_denied")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=write_only_id, registration_id=write_only_reg,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_permission_denied")
+
+        # ExtensionBus game/map plugins cannot acquire linked memory scope even with their bus tokens!
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id="game_extension", registration_id=str(game_token),
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id="map_extension", registration_id=str(map_token),
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+
+        # Validate without caller credentials -> DENIED!
+        self.assertIsNone(self.api.validate_linked_memory_scope(lease_a["lease_id"]))
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+
+        # Cross-plugin lease replay: Plugin B (even with linked_memory_read=True) cannot validate Plugin A's lease!
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_a["lease_id"], caller_provider_id=peer_mem_id, registration_id=peer_mem_reg,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "caller_mismatch")
+
+        # Non-permitted plugin attempting to validate Plugin A's lease -> DENIED!
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_a["lease_id"], caller_provider_id=no_link_id, registration_id=no_link_reg,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_permission_denied")
+
+        # Plugin A's own legitimate lease was NOT revoked by foreign validation probes!
+        rechecked = self.api.validate_linked_memory_scope(
+            lease_a["lease_id"], caller_provider_id=auth_id, registration_id=auth_reg,
+        )
+        self.assertIsInstance(rechecked, dict)
+        self.assertEqual(rechecked["group_id"], lease_a["group_id"])
+
+    async def test_post_revocation_reverification_on_link_and_provider_changes(self):
+        reg = memory_provider_registry(self.controller.context)
+        self._enable_linked_memory(enabled=True, op_key="link-revoke-suite")
+        active_flag = True
+        caller_id, reg_id, plugin, star = self._register_memory_caller(
+            "memory_companion", is_active=lambda: active_flag,
+        )
+
+        # 1) Disable memory sharing (keeping link group) -> immediate 0ms denial.
+        lease_1 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_1, dict)
+        self._enable_linked_memory(enabled=False, op_key="disable-mem-now")
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_1["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "link_revoked")
+
+        # Re-enable memory sharing for provider revocation checks.
+        self._enable_linked_memory(enabled=True, op_key="reenable-mem-now")
+
+        # 2) Provider is_active flips to False -> immediate 0ms denial!
+        lease_2 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_2, dict)
+        active_flag = False
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_2["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_inactive")
+        active_flag = True
+        # Lease_2 was purged upon inactive denial -> stays invalid even if re-enabled!
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_2["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+
+        # 3) Provider Star deactivated -> immediate 0ms denial!
+        lease_3 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_3, dict)
+        star.activated = False
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_3["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_inactive")
+        star.activated = True
+
+        # 4) Strip linked-memory permission via re-registration -> immediate 0ms denial!
+        lease_4 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_4, dict)
+        downgraded_reg_id = self.api.register_memory_provider(
+            caller_id,
+            plugin=plugin,
+            read=lambda _req: {"items": []},
+            handles_model_memory=True,
+            linked_memory_read=False,
+        )
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_4["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "caller_credential_mismatch")
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_4["lease_id"], caller_provider_id=caller_id, registration_id=downgraded_reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "provider_permission_denied")
+
+        # 5) Re-register with permission, acquire, then unregister provider -> immediate 0ms denial!
+        fresh_reg_id = self.api.register_memory_provider(
+            caller_id,
+            plugin=plugin,
+            read=lambda _req: {"items": []},
+            handles_model_memory=True,
+            linked_memory_read=True,
+        )
+        lease_5 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=fresh_reg_id,
+        )
+        self.assertIsInstance(lease_5, dict)
+        self.assertTrue(self.api.unregister_memory_provider(fresh_reg_id))
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_5["lease_id"], caller_provider_id=caller_id, registration_id=fresh_reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "unregistered_provider")
+
+        # 6) TTL expiry -> immediate denial!
+        exp_reg_id = self.api.register_memory_provider(
+            caller_id,
+            plugin=plugin,
+            read=lambda _req: {"items": []},
+            handles_model_memory=True,
+            linked_memory_read=True,
+        )
+        lease_6 = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=exp_reg_id,
+        )
+        self.assertIsInstance(lease_6, dict)
+        with patch("companion_v2.adapters.astrbot.memory_providers.monotonic", return_value=float("inf")):
+            self.assertIsNone(
+                self.api.validate_linked_memory_scope(
+                    lease_6["lease_id"], caller_provider_id=caller_id, registration_id=exp_reg_id,
+                )
+            )
+            self.assertEqual(reg.last_linked_scope_denial_reason, "lease_expired")
+
+    async def test_active_role_switch_invalidates_old_lease_and_reacquire_uses_only_new_role_scope(self):
+        reg = memory_provider_registry(self.controller.context)
+        caller_id, reg_id, _plugin, _star = self._register_memory_caller("memory_companion")
+
+        # Provision role-b ("second") on both accounts first so both role groups can be configured.
+        self.window_personas[self.session_a] = "second"
+        self.window_personas[self.session_b] = "second"
+        self.native.selections["qq-main"] = "second"
+        self.native.selections["qq-second"] = "second"
+        first_b = await self.controller.prepare_core_reply(self.event("first", "m-role-b-1", "hi second"))
+        self.assertTrue(first_b.is_success, first_b.failure)
+        second_b = await self.controller.prepare_core_reply(self.event("second", "m-role-b-2", "hi second"))
+        self.assertTrue(second_b.is_success, second_b.failure)
+        while pending := self.observer._pending - self.observer._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+        ctx_a_role_b = first_b.unwrap()["context"]
+        ctx_b_role_b = second_b.unwrap()["context"]
+
+        # Switch first & second back to role-a ("original") as current active role.
+        self.window_personas[self.session_a] = "original"
+        self.window_personas[self.session_b] = "original"
+        self.native.selections["qq-main"] = "original"
+        self.native.selections["qq-second"] = "original"
+        first_a = await self.controller.prepare_core_reply(self.event("first", "m-role-a-1", "back to original"))
+        self.assertTrue(first_a.is_success, first_a.failure)
+        second_a = await self.controller.prepare_core_reply(self.event("second", "m-role-a-2", "back to original"))
+        self.assertTrue(second_a.is_success, second_a.failure)
+        while pending := self.observer._pending - self.observer._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+        ctx_a_role_a = first_a.unwrap()["context"]
+        ctx_b_role_a = second_a.unwrap()["context"]
+
+        # Link Group A (role-a / "original") ONLY first.
+        res_a = self._enable_linked_memory(ctx_a_role_a, ctx_b_role_a, enabled=True, op_key="link-role-a")
+        group_a_id = res_a["group"]["id"]
+
+        lease_a = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_a, dict)
+        self.assertEqual(lease_a["group_id"], group_a_id)
+        self.assertEqual(lease_a["persona_id"], "original")
+        self.assertEqual(lease_a["role_id"], "role-a")
+
+        # Switch first's active persona to "second" (role-b) while Group B is NOT linked yet.
+        self.window_personas[self.session_a] = "second"
+        self.native.selections["qq-main"] = "second"
+        switched = await self.controller.prepare_core_reply(self.event("first", "m-switch-b", "switch to second"))
+        self.assertTrue(switched.is_success, switched.failure)
+        while pending := self.observer._pending - self.observer._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+
+        # Old lease_a MUST immediately fail with persona_switched!
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_a["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+        # Re-acquiring under role-b while Group B is unlinked MUST return None (never Group A)!
+        self.assertIsNone(
+            self.api.acquire_linked_memory_scope(
+                self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+
+        # Now link Group B (role-b / "second") too!
+        res_b = self._enable_linked_memory(ctx_a_role_b, ctx_b_role_b, enabled=True, op_key="link-role-b")
+        group_b_id = res_b["group"]["id"]
+        self.assertNotEqual(group_a_id, group_b_id)
+
+        # Re-acquiring under role-b returns ONLY Group B (Persona B), NEVER Group A (Persona A)!
+        lease_b = self.api.acquire_linked_memory_scope(
+            self.session_a, caller_provider_id=caller_id, registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_b, dict)
+        self.assertEqual(lease_b["group_id"], group_b_id)
+        self.assertEqual(lease_b["persona_id"], "second")
+        self.assertEqual(lease_b["role_id"], "role-b")
+        self.assertIsInstance(
+            self.api.validate_linked_memory_scope(
+                lease_b["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            ),
+            dict,
+        )
+
+        # Switch back to role-a -> lease_b immediately invalidates with persona_switched!
+        self.window_personas[self.session_a] = "original"
+        self.native.selections["qq-main"] = "original"
+        switched_back = await self.controller.prepare_core_reply(self.event("first", "m-switch-a", "back again"))
+        self.assertTrue(switched_back.is_success, switched_back.failure)
+        while pending := self.observer._pending - self.observer._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+        self.assertIsNone(
+            self.api.validate_linked_memory_scope(
+                lease_b["lease_id"], caller_provider_id=caller_id, registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+
+    async def test_default_persona_switch_invalidates_lease_and_reacquire_reflects_new_default(self):
+        """Follow-default ([%None]) persona switch invalidates old lease in 0ms and isolates new default."""
+        # Configure a dedicated controller where both bots follow AstrBot's global default persona ([%None]).
+        cfg = multi_config(
+            personas=[
+                dict(bot_id="bot-a", persona_id="[%None]", role_id="role-default"),
+                dict(bot_id="bot-b", persona_id="[%None]", role_id="role-default"),
+            ],
+        )
+        self.native.persona_manager.selected_default_persona_v3 = {"name": "original"}
+        self.native.persona_manager.default_persona = "original"
+        self.window_personas["qq-main:FriendMessage:200"] = None
+        self.window_personas["qq-second:FriendMessage:200"] = None
+        self.native.selections["qq-main"] = "original"
+        self.native.selections["qq-second"] = "original"
+        default_root = self.root / "default-persona-host"
+        default_root.mkdir(parents=True, exist_ok=True)
+        from astrbot_host.multi_controller import AstrBotMultiController
+
+        ctrl = AstrBotMultiController(self.native, cfg, default_root, native_types=self.types, now=self.clock.now)
+        self.addAsyncCleanup(ctrl.terminate)
+        init_res = await ctrl.initialize_profile()
+        self.assertTrue(init_res.is_success, init_res.failure)
+        start_res = await ctrl.start()
+        self.assertTrue(start_res.is_success, start_res.failure)
+        await ctrl.session.account_recovery.refresh(wait=True)
+
+        # Prepare private routes under default persona "original".
+        ev_a = self.event("first", "def-m1", "hi under default A")
+        ev_b = self.event("second", "def-m2", "hi under default A")
+        self.window_personas[ev_a.unified_msg_origin] = None
+        self.window_personas[ev_b.unified_msg_origin] = None
+        r_a = await ctrl.prepare_core_reply(ev_a)
+        self.assertTrue(r_a.is_success, r_a.failure)
+        r_b = await ctrl.prepare_core_reply(ev_b)
+        self.assertTrue(r_b.is_success, r_b.failure)
+        obs = ctrl.session.core_reply_observations
+        while pending := obs._pending - obs._intervention_tasks:
+            await asyncio.gather(*tuple(pending))
+        ctx_a = r_a.unwrap()["context"]
+        ctx_b = r_b.unwrap()["context"]
+
+        api = UnifiedCompanionExtensionAPI(ctrl, claim=True)
+        self.addCleanup(api.close_memory_providers)
+        reg = memory_provider_registry(ctrl.context)
+        plugin, _star = self._register_plugin_star(activated=True)
+        reg_id = api.register_memory_provider(
+            "memory_companion",
+            plugin=plugin,
+            read=lambda _req: {"items": []},
+            handles_model_memory=True,
+            linked_memory_read=True,
+        )
+
+        # Link Account A & B under default Persona A ("[%default:original]").
+        app = ctrl.session.application
+        persona_token_a = app.private_account_link_persona(member_for(ctx_a))
+        self.assertEqual(persona_token_a, f"{DEFAULT_PERSONA_PREFIX}original]")
+        links = PrivateAccountLinks(ctrl.runtime)
+        links.configure(
+            ctx_a,
+            (ctx_a, ctx_b),
+            persona_id=persona_token_a,
+            expected_revision=links.read()["revision"],
+            share_context=True,
+            operation_key="link-default-a",
+            operator_id="admin",
+            at=self.clock.now(),
+            memory={"enabled": True, "history": "since_enabled", "confirmation": CONFIRMATION},
+        )
+        session_a = f"{ctx_a.scope.platform}:FriendMessage:{ctx_a.scope.session_id}"
+        lease_a = api.acquire_linked_memory_scope(
+            session_a, caller_provider_id="memory_companion", registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_a, dict)
+        self.assertEqual(lease_a["persona_id"], f"{DEFAULT_PERSONA_PREFIX}original]")
+
+        # Switch global AstrBot default persona from "original" -> "second"!
+        self.native.persona_manager.selected_default_persona_v3 = {"name": "second"}
+        self.native.persona_manager.default_persona = "second"
+        self.native.agent_configuration = {"provider_settings": {"default_personality": "second"}}
+
+        # 0ms immediate invalidation of lease_a -> persona_switched!
+        self.assertIsNone(
+            api.validate_linked_memory_scope(
+                lease_a["lease_id"], caller_provider_id="memory_companion", registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+        # Acquiring before re-consenting under new default persona -> None (never Persona A's scope)!
+        self.assertIsNone(
+            api.acquire_linked_memory_scope(
+                session_a, caller_provider_id="memory_companion", registration_id=reg_id,
+            )
+        )
+        self.assertEqual(reg.last_linked_scope_denial_reason, "persona_switched")
+
+        # Re-link explicitly under new default Persona B ("[%default:second]").
+        persona_token_b = app.private_account_link_persona(member_for(ctx_a))
+        self.assertEqual(persona_token_b, f"{DEFAULT_PERSONA_PREFIX}second]")
+        links.configure(
+            ctx_a,
+            (ctx_a, ctx_b),
+            persona_id=persona_token_b,
+            expected_revision=links.read()["revision"],
+            share_context=True,
+            operation_key="link-default-b",
+            operator_id="admin",
+            at=self.clock.now(),
+            memory={"enabled": True, "history": "since_enabled", "confirmation": CONFIRMATION},
+        )
+        # Re-acquire returns ONLY Persona B's scope, and lease_a stays permanently invalid!
+        lease_b = api.acquire_linked_memory_scope(
+            session_a, caller_provider_id="memory_companion", registration_id=reg_id,
+        )
+        self.assertIsInstance(lease_b, dict)
+        self.assertEqual(lease_b["persona_id"], f"{DEFAULT_PERSONA_PREFIX}second]")
+        self.assertNotEqual(lease_b["persona_id"], lease_a["persona_id"])
+        self.assertIsNone(
+            api.validate_linked_memory_scope(
+                lease_a["lease_id"], caller_provider_id="memory_companion", registration_id=reg_id,
+            )
+        )
+        self.assertIsInstance(
+            api.validate_linked_memory_scope(
+                lease_b["lease_id"], caller_provider_id="memory_companion", registration_id=reg_id,
+            ),
+            dict,
+        )
 
 
 class ProactiveContinuityAndTimeAwarenessTests(MultiFixture, unittest.IsolatedAsyncioTestCase):

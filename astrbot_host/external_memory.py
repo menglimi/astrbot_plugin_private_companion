@@ -427,40 +427,47 @@ def resolve_default_persona_id(native_context, member) -> str | None:
     return None
 
 
-def resolve_linked_memory_scope_for_application(application, session_id: str, *, purpose: str = "recall"):
-    """Resolve the live revocable linked memory scope for one private AstrBot UMO.
+def resolve_linked_memory_scope_checked(
+    application,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+) -> tuple[dict | None, str]:
+    """Resolve the live revocable linked memory scope for one private AstrBot UMO with denial reason.
 
-    Returns a pure JSON-serializable dict ONLY when ``session_id`` maps to an
-    authenticated private route inside a linked group with ``memory.enabled == True``.
-    Otherwise returns ``None`` (unlinked, group chat, disabled, revoked, or unavailable).
+    Returns ``(scope_dict, "")`` ONLY when ``session_id`` maps to an authenticated
+    private route whose currently active role/persona belongs to a linked group with
+    ``memory.enabled == True``. Otherwise returns ``(None, reason_code)``.
     """
     if application is None or not isinstance(session_id, str):
-        return None
+        return None, "invalid_request"
     if purpose not in ("recall", "summary"):
-        return None
+        return None, "invalid_request"
     sid = session_id.strip()
     if ":FriendMessage:" not in sid:
-        return None
+        return None, "non_private_session"
     platform, native_scope_id = sid.split(":FriendMessage:", 1)
     platform = platform.strip()
     native_scope_id = native_scope_id.strip()
     if not platform or not native_scope_id:
-        return None
+        return None, "invalid_request"
     runtime = getattr(application, "runtime", None)
     resolve = getattr(application, "private_account_link_resolve", None)
     if runtime is None or not callable(resolve):
-        return None
+        return None, "host_unavailable"
     try:
         from companion_v2.relationships.account_links import PrivateAccountLinks
+        from companion_v2.relationships.account_link_context import DEFAULT_PERSONA_PREFIX
         from companion_v2.relationships.account_link_memory import read_scope
 
         state = PrivateAccountLinks(runtime).read()
     except Exception:
-        return None
+        return None, "host_unavailable"
     groups = state.get("groups") if isinstance(state, Mapping) else None
     if not isinstance(groups, list) or not groups:
-        return None
-    matched_member = None
+        return None, "link_revoked"
+
+    candidates = []
     for group in groups:
         if not isinstance(group, Mapping):
             continue
@@ -473,32 +480,117 @@ def resolve_linked_memory_scope_for_application(application, session_id: str, *,
                 and member.get("platform") == platform
                 and member.get("native_account_id") == native_scope_id
             ):
-                matched_member = dict(member)
+                candidates.append((group, dict(member)))
                 break
-        if matched_member is not None:
-            break
-    if matched_member is None:
-        return None
+    if not candidates:
+        return None, "link_revoked"
+
+    active_binding_fn = getattr(application, "private_account_link_active_binding", None)
+    filtered = []
+    saw_persona_mismatch = False
+    for group, member in candidates:
+        active_binding = None
+        if callable(active_binding_fn):
+            try:
+                active_binding = active_binding_fn(member)
+            except Exception:
+                active_binding = None
+            if isinstance(active_binding, Mapping) and active_binding.get("role_id"):
+                if str(active_binding.get("role_id")) != str(member.get("role_id") or ""):
+                    saw_persona_mismatch = True
+                    continue
+        filtered.append((group, member, active_binding))
+
+    if not filtered:
+        return None, "persona_switched" if saw_persona_mismatch else "link_revoked"
+    if len(filtered) > 1:
+        return None, "scope_ambiguous"
+
+    _matched_group, matched_member, active_binding = filtered[0]
     try:
         context = resolve(matched_member)
-        if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
-            return None
-        scope = read_scope(application, context, purpose)
+    except TaskError as error:
+        code = str(getattr(error, "code", "") or "")
+        if code in ("account_link_route_changed", "role_binding_changed"):
+            return None, "persona_switched"
+        return None, code or "scope_unavailable"
     except Exception:
-        return None
+        return None, "scope_unavailable"
+
+    if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None, "non_private_session"
+
+    role_binding = getattr(context, "role_binding", None)
+    role_obj = getattr(role_binding, "role", None)
+    role_id = str(getattr(role_obj, "subject_id", "") or matched_member.get("role_id") or "")
+    role_binding_revision = getattr(role_binding, "revision", None)
+    if isinstance(active_binding, Mapping) and active_binding.get("role_id"):
+        if role_id != str(active_binding.get("role_id")):
+            return None, "persona_switched"
+        active_rev = active_binding.get("role_binding_revision")
+        if type(active_rev) is int and type(role_binding_revision) is int and role_binding_revision != active_rev:
+            return None, "persona_switched"
+
+    try:
+        scope = read_scope(application, context, purpose)
+    except TaskError as error:
+        code = str(getattr(error, "code", "") or "")
+        if code == "account_link_memory_scope_changed":
+            return None, "persona_switched"
+        return None, code or "access_denied"
+    except Exception:
+        return None, "scope_unavailable"
+
     if not isinstance(scope, dict) or not scope.get("group_id"):
-        return None
+        return None, "link_revoked"
+
     result = dict(scope)
     result.setdefault("acl_revision", result.get("revision", 0))
-    return result
+    if role_id:
+        result["role_id"] = role_id
+    if type(role_binding_revision) is int:
+        result["role_binding_revision"] = role_binding_revision
+    persona_id = str(result.get("persona_id") or "")
+    if persona_id.startswith(DEFAULT_PERSONA_PREFIX):
+        default_persona_fn = getattr(application, "private_account_link_default_persona", None)
+        if callable(default_persona_fn):
+            try:
+                resolved_default = default_persona_fn(matched_member)
+                if isinstance(resolved_default, str) and resolved_default.strip():
+                    result["default_persona_id"] = resolved_default.strip()
+            except Exception:
+                pass
+    return result, ""
+
+
+def resolve_linked_memory_scope_for_application(application, session_id: str, *, purpose: str = "recall"):
+    """Resolve the live revocable linked memory scope for one private AstrBot UMO.
+
+    Returns a pure JSON-serializable dict ONLY when ``session_id`` maps to an
+    authenticated private route inside a linked group with ``memory.enabled == True``.
+    Otherwise returns ``None`` (unlinked, group chat, disabled, revoked, or unavailable).
+    """
+    scope, _reason = resolve_linked_memory_scope_checked(application, session_id, purpose=purpose)
+    return scope
+
+
+def resolve_linked_memory_scope_for_session_checked(
+    controller,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+) -> tuple[dict | None, str]:
+    """Resolve a live revocable linked memory scope with denial reason from an active host controller."""
+    if controller is None or getattr(controller, "_terminated", False):
+        return None, "host_stopped"
+    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    application = getattr(session, "application", None) if session is not None else None
+    if application is None:
+        return None, "host_unavailable"
+    return resolve_linked_memory_scope_checked(application, session_id, purpose=purpose)
 
 
 def resolve_linked_memory_scope_for_session(controller, session_id: str, *, purpose: str = "recall"):
     """Resolve a live revocable linked memory scope from an active host controller."""
-    if controller is None or getattr(controller, "_terminated", False):
-        return None
-    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
-    application = getattr(session, "application", None) if session is not None else None
-    if application is None:
-        return None
-    return resolve_linked_memory_scope_for_application(application, session_id, purpose=purpose)
+    scope, _reason = resolve_linked_memory_scope_for_session_checked(controller, session_id, purpose=purpose)
+    return scope
