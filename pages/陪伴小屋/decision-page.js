@@ -188,13 +188,17 @@ window.CompanionDecisionPage = (() => {
     const directCount = replyReady ? count(s.group_wakeup_direct_words) : null;
     const interestCount = replyReady ? count(s.group_wakeup_interest_keywords) : null;
     const memberCount = replyReady ? count(s.group_wakeup_primary_member_ids) : null;
+    const layaCounts = window.CompanionLayaControlCenter?.summaryCounts?.() || null;
+    const layaBannerCopy = layaCounts
+      ? `统一管理全站 ${layaCounts.switches} 项模块 Laya / JEV 决策引擎、一键全局预设、${layaCounts.advancedControls} 项进阶阈值与 ${layaCounts.autoGates} 项内置自动门控。`
+      : "统一管理全站模块 Laya / JEV 决策引擎、一键全局预设、进阶阈值与内置自动门控。";
     return `
       <section class="decision-laya-banner" aria-label="Laya 决策控制中心入口">
         <div class="decision-laya-banner-copy">
           <span class="decision-laya-banner-icon">${icon("cpu")}</span>
           <div>
             <strong>Laya 决策控制中心</strong>
-            <small>统一管理全站 10 项模块 Laya / JEV 决策引擎、一键全局预设与 6 项内置自动门控。</small>
+            <small>${layaBannerCopy}</small>
           </div>
         </div>
         <button type="button" class="button small primary" data-decision-open="laya">进入控制中心 ›</button>
@@ -575,6 +579,7 @@ window.CompanionDecisionPage = (() => {
         ${guardField("keywords_weak", "弱词（命中先冷却）", "textarea", draft, disabled)}
         ${guardField("keyword_regex", "正则（可选）", "text", draft, disabled)}
         ${guardField("judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool", draft, disabled)}
+        ${guardField("judge_threshold", "语义分诊判定灵敏度（0.05–0.99，默认 0.70）", "number", { ...draft, judge_threshold: draft.judge_threshold ?? 0.7 }, `${disabled} min="0.05" max="0.99" step="0.01"`)}
         ${guardField("model_tag_enabled", "模型输出标签（预留，当前版本未接入）", "bool", draft, "disabled")}
       </div>
       <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含防骚扰边界语义分诊）现已汇总至「Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-decision-open="laya">前往控制中心 ›</button></aside>

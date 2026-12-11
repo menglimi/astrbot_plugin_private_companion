@@ -662,10 +662,15 @@ window.CompanionReplyPage = (() => {
         "日常对话防单调节奏引擎", "防单调引擎", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
         "JEV 姿态辅助", "聊天姿态", "任务路由辅助", "passive_cadence_engine",
       ],
-      multimodal_gate_engine: ["多模态门控", "智能触发门控"],
-      voice_gate_engine: ["语音门控", "语音引擎", "多模态门控"],
-      sticker_gate_engine: ["表情包门控", "表情触发门控", "表情包引擎", "多模态门控"],
-      visual_gate_engine: ["配图门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控"],
+      multimodal_gate_engine: ["多模态门控", "智能触发门控", "Laya", "JEV", "决策模型", "Laya 门控", "JEV 门控", "multimodal_gate_engine"],
+      voice_gate_engine: ["语音门控", "语音触发门控", "语音引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 语音门控", "voice_gate_engine"],
+      sticker_gate_engine: ["表情包门控", "表情包触发门控", "表情触发门控", "表情包引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 表情包门控", "sticker_gate_engine"],
+      visual_gate_engine: ["配图门控", "配图触发门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控", "Laya", "JEV", "决策模型", "Laya 配图门控", "visual_gate_engine"],
+      group_wakeup_semantic_review_enabled: [
+        "群聊语义复核", "群聊提问复核", "群聊提问与兴趣复核", "灰区语义复核", "群聊复核",
+        "Laya 复核", "Laya 群聊复核", "JEV 复核", "Laya", "JEV", "决策模型",
+        "group_wakeup_semantic_review_enabled",
+      ],
       group_debounce_enabled: [
         "群聊防抖", "群防抖", "群消息防抖", "群聊连发合并", "关闭群防抖", "逐条响应",
         "group_debounce", "group_debounce_enabled",
@@ -693,7 +698,7 @@ window.CompanionReplyPage = (() => {
         "连续输入防抖", "private_debounce_preset",
       ],
       private_debounce_semantic_mode: [
-        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖",
+        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖", "Laya", "JEV", "决策模型",
         "private_debounce_semantic_mode",
       ],
       private_debounce_image_enabled: [
@@ -709,17 +714,21 @@ window.CompanionReplyPage = (() => {
         "private_debounce_image_wait_ms",
       ],
       private_reply_decision_enabled: [
-        "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
+        "私聊接话判断", "私聊决定是否回复", "私聊决定等待", "接话判断", "私聊等待静默",
+        "Laya 私聊接话", "自动静默", "Laya", "JEV", "决策模型",
         "private_reply_decision", "private_reply_decision_enabled",
       ],
       private_reply_decision_min_confidence: [
-        "私聊接话置信度", "等待静默置信度", "private_reply_decision_min_confidence",
+        "私聊接话置信度", "最低把握", "等待静默置信度", "Laya", "JEV", "决策模型",
+        "private_reply_decision_min_confidence",
       ],
       private_reply_decision_wait_seconds: [
-        "私聊未说完等待", "接话等待秒数", "private_reply_decision_wait_seconds",
+        "私聊未说完等待", "等待秒数", "接话等待秒数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_wait_seconds",
       ],
       private_reply_decision_max_silent_per_hour: [
-        "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
+        "每小时静默上限", "每小时最多沉默", "私聊静默次数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_max_silent_per_hour",
       ],
     },
   };

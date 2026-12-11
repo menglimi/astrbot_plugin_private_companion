@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from datetime import datetime, timezone
+import json
 import math
 import numbers
 from time import perf_counter
 from typing import Any
 
+from companion_v2.conversation import private_closing
 from companion_v2.conversation.multimodal_gate import evaluate_sticker_gate
 from companion_v2.conversation.private_closing import closing_categories
 from companion_v2.decision import LayaDecisionService, LayaSettingsStore
@@ -34,6 +37,11 @@ from companion_v2.decision.turn_intent_bundle import (
 )
 
 from .laya_client import LayaDecisionClient
+from .private_reply_decision import (
+    HEAD as _PRIVATE_REPLY_HEAD,
+    QUESTIONS as _PRIVATE_REPLY_QUESTIONS,
+    _acknowledgement as _is_brief_acknowledgement,
+)
 from .private_semantic_debounce import fast_path_complete_reason
 
 
@@ -43,6 +51,11 @@ _DEBOUNCE_SUMMARIES = {
     "complete": "判断为已说完，可直接回复",
     "unfinished": "判断为话还没说完，继续等待补句",
     "uncertain": "语意略显截断，保守处理",
+}
+_PRIVATE_REPLY_SUMMARIES = {
+    "reply": "需要回应当前消息，正常进入回复",
+    "wait": "对方可能还在组织后半句，短暂等待补充",
+    "silent": "简短附和或收束回应，可礼貌保持安静",
 }
 _HARASSMENT_SUMMARIES = {
     "safe": "正常交流，放行",
@@ -315,6 +328,117 @@ async def _run_private_debounce(
         verdict=choice,
         tone=tone,
         summary=_DEBOUNCE_SUMMARIES.get(choice, choice),
+        latency_ms=elapsed,
+        engine="laya",
+    )
+
+
+async def _run_private_reply_decision(
+    service: LayaDecisionService,
+    *,
+    text: str,
+    ready: bool,
+    not_ready_reason: str,
+) -> dict[str, Any]:
+    label = "私聊接话判断"
+    started = perf_counter()
+    if len(text) > 480 or private_closing.question_or_request(text):
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="明确提问、请求或较长消息，0ms 规则直通回复",
+            latency_ms=0,
+            engine="rules",
+        )
+    if not ready:
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="Laya 未就绪，按默认流程直接回复",
+            latency_ms=0,
+            engine="rules",
+            fallback_reason=not_ready_reason,
+        )
+    observed_at = datetime.now(timezone.utc).isoformat()
+    sample_assistant = "刚才我们聊到这儿，有需要随时叫我。"
+    facts = {
+        "current_message": text,
+        "observed_at": observed_at,
+        "last_assistant": {"at": observed_at, "text": sample_assistant},
+        "unanswered_user_message": False,
+        "dialogue": [
+            {"speaker": "assistant", "text": sample_assistant},
+            {"speaker": "user", "text": text[:360]},
+        ],
+    }
+    try:
+        res = await service.classify_questions(
+            json.dumps(facts, ensure_ascii=False),
+            _PRIVATE_REPLY_QUESTIONS,
+            logical_source="dry_run_private_reply_decision",
+            timeout_seconds=_DRY_RUN_TIMEOUT_SECONDS,
+        )
+    except Exception as error:
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="私聊接话判断降级，按默认流程直接回复",
+            latency_ms=round((perf_counter() - started) * 1000),
+            engine="rules",
+            fallback_reason=str(getattr(error, "code", None) or type(error).__name__),
+        )
+    elapsed = round((perf_counter() - started) * 1000)
+    if res.get("status") != "ok":
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="私聊接话判断跳过，按默认流程直接回复",
+            latency_ms=elapsed,
+            engine="rules",
+            fallback_reason=str(res.get("reason") or "laya_skipped"),
+        )
+    answer = (res.get("answers") or {}).get(_PRIVATE_REPLY_HEAD) or {}
+    choice = str(answer.get("choice") or "reply")
+    if choice not in _PRIVATE_REPLY_QUESTIONS[_PRIVATE_REPLY_HEAD]["criteria"]:
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="返回选项超出范围，安全回落直接回复",
+            latency_ms=elapsed,
+            engine="rules",
+            fallback_reason="laya_contract_invalid",
+        )
+    confidence = _extract_answer_confidence(answer)
+    if choice == "silent" and not _is_brief_acknowledgement(text):
+        return _card(
+            module="private_reply_decision",
+            label=label,
+            verdict="reply",
+            tone="allow",
+            summary="非简短附和或表情，安全守卫回落正常回复",
+            confidence=confidence,
+            latency_ms=elapsed,
+            engine="laya",
+            fallback_reason="dialogue_needs_reply",
+        )
+    tone = "wait" if choice == "wait" else ("silence" if choice == "silent" else "allow")
+    return _card(
+        module="private_reply_decision",
+        label=label,
+        verdict=choice,
+        tone=tone,
+        summary=_PRIVATE_REPLY_SUMMARIES.get(choice, choice),
+        confidence=confidence,
         latency_ms=elapsed,
         engine="laya",
     )
@@ -945,6 +1069,7 @@ async def run_laya_dry_run(
         coros = [
             _run_turn_intent_bundle(service, values, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_private_debounce(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
+            _run_private_reply_decision(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
             _run_harassment_triage(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),
             _run_passive_cadence(service, text=cleaned_text, scope_kind=scope, ready=ready, not_ready_reason=not_ready_reason),
             _run_multimodal_gate(service, text=cleaned_text, ready=ready, not_ready_reason=not_ready_reason),

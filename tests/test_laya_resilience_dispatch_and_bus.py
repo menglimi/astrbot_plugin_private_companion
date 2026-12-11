@@ -941,6 +941,29 @@ def test_dry_run_sandbox_zero_db_writes_and_bundle_comparison(tmp_path):
         assert cmp_data["split"]["calls"] >= 2
         assert cmp_data["saved_calls"] >= 1
         assert result_grp["bundle_comparison"] is None
+        # Private dry-run must include private_reply_decision aligned with real runtime fast-path
+        priv_by_mod = {card["module"]: card for card in result_priv["modules"]}
+        assert "private_reply_decision" in priv_by_mod
+        assert priv_by_mod["private_reply_decision"]["verdict"] == "reply"
+        assert priv_by_mod["private_reply_decision"]["engine"] == "rules"
+        assert "private_reply_decision" not in {card["module"] for card in result_grp["modules"]}
+
+        # Non-question private utterance exercises Laya path for private_reply_decision
+        result_ack = asyncio.run(
+            run_laya_dry_run(
+                store,
+                text="嗯嗯",
+                scope_kind="private",
+                compare_bundle=False,
+                client_factory=LayaDecisionClient,
+                astrbot_context=ctx,
+            )
+        )
+        ack_card = {card["module"]: card for card in result_ack["modules"]}["private_reply_decision"]
+        assert ack_card["engine"] == "laya"
+        assert ack_card["verdict"] in {"reply", "wait", "silent"}
+        flush_laya_ledger(runtime)
+        assert _count_events() == 0
     finally:
         runtime.close()
 
