@@ -364,14 +364,14 @@ test("output page renders the generated image gallery and opens a preview", asyn
   state.page.unmount();
 });
 
-test("gallery supports selection, export, delete and open-folder actions", async () => {
+test("gallery supports selection, export, hide and open-folder actions", async () => {
   const state = fixture();
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
   const gallery = state.single.get("#outputAlbumWorkspace");
   assert.match(gallery.innerHTML, /导出选中/);
-  assert.match(gallery.innerHTML, /删除选中/);
+  assert.match(gallery.innerHTML, /隐藏选中/);
   assert.match(gallery.innerHTML, /打开图库目录/);
   assert.doesNotMatch(gallery.innerHTML, /打开数据目录/);
   assert.doesNotMatch(gallery.innerHTML, /data-output-native-action="album-refresh"/);
@@ -389,6 +389,9 @@ test("gallery supports selection, export, delete and open-folder actions", async
   assert.ok(state.requests.some(request => request.method === "POST" &&
     request.endpoint === "image-materials/album/hide"));
   assert.doesNotMatch(gallery.innerHTML, /output-album-card/);
+  assert.match(gallery.innerHTML, /图库暂无可显示的图片/);
+  assert.match(gallery.innerHTML, /已在图库隐藏 1 张图片/);
+  assert.equal(state.single.get(".output-image-status span").textContent, "暂无可预览的图片");
 
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
@@ -398,10 +401,14 @@ test("gallery supports selection, export, delete and open-folder actions", async
   state.page.unmount();
 });
 
-test("album delete waits for the page dialog and refuses a stale role", async () => {
+test("album hide explains disk use, waits for confirmation and refuses a stale role", async () => {
   let answer;
   const state = fixture(null, {confirm: options => {
     assert.equal(options.danger, true);
+    assert.equal(options.title, "隐藏图库图片");
+    assert.equal(options.confirmText, "隐藏");
+    assert.match(options.message, /从当前图库隐藏选中的 1 张图片/);
+    assert.match(options.message, /磁盘空间为 0 字节/);
     return new Promise(resolve => {answer = resolve;});
   }});
   state.page.mount(state.root);
@@ -556,7 +563,7 @@ test("role gallery preserves the failed account selection after a partial hide",
   s.toggleAlbum("qq-image");s.toggleAlbum("wx-new");s.failAction("/hide");
   s.clickAction("album-hide");await settleAlbum();
   let html=s.single.get("#outputAlbumWorkspace").innerHTML;
-  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分删除未确认/);
+  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分隐藏未确认/);
   assert.match(html,/已选 <b>1<\/b> 张/);
   s.recover();s.clickAction("album-hide");await settleAlbum();
   assert.equal(s.requests.filter(r=>r.endpoint==="image-materials/album/hide").length,1);

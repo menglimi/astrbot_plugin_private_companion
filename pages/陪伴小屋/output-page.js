@@ -144,7 +144,7 @@ window.CompanionOutputPage=(()=>{
     const latest=albumItems[0];
     if(!latest?.thumbnail){
       image.hidden=true;image.removeAttribute("src");
-      status.textContent="还没有生成图片";
+      status.textContent="暂无可预览的图片";
       frame.dataset.imageState="unavailable";
       if(trigger)trigger.disabled=true;
       return;
@@ -436,13 +436,13 @@ window.CompanionOutputPage=(()=>{
     if(albumLoading&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+'<div class="output-album-state is-loading"><strong>正在读取产出图库</strong><span>只展示当前角色已经生成并保存的图片。</span></div>';
     else if(albumError&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+`<div class="output-album-state is-error"><strong>产出图库暂不可读</strong><span>${esc(albumError)}</span><button type="button" class="button small" data-output-native-action="album-refresh">重新读取</button></div>`;
     else if(!albumLoaded&&!albumItems.length)body='<div class="output-album-state"><strong>等待读取产出图库</strong><span>点击刷新图库读取当前角色的生成记录。</span></div>';
-    else if(!albumItems.length&&hasActiveOrigin)body=buildHeadBar()+'<div class="output-album-state"><strong>当前来源下暂无产出图片</strong><span>可切换其他来源，或返回查看角色全部产出图。</span><button type="button" class="button small" data-output-native-action="album-origin" data-output-album-origin="all">查看全部来源</button></div>';
-    else if(!albumItems.length)body='<div class="output-album-state"><strong>还没有生成图片</strong><span>完成一次图像生成后，图片会自动出现在这里。</span></div>';
+    else if(!albumItems.length&&hasActiveOrigin)body=buildHeadBar()+'<div class="output-album-state"><strong>当前来源暂无可显示的图片</strong><span>可切换其他来源，或返回查看角色全部产出图。</span><button type="button" class="button small" data-output-native-action="album-origin" data-output-album-origin="all">查看全部来源</button></div>';
+    else if(!albumItems.length)body='<div class="output-album-state"><strong>图库暂无可显示的图片</strong><span>新生成的图片会显示在这里。</span></div>';
     else body=buildHeadBar();
     if(albumItems.length){
       const selected=visibleSelectedIds().length;
       const all=visible.length>0&&visible.every(item=>albumSelectedIds.has(item.image_id));
-      body+='<div class="output-album-toolbar"><label class="output-album-check"><input type="checkbox" data-output-album-select-all'+(all?' checked':'')+' aria-label="全选产出图片">全选</label><span class="output-album-selected">已选 <b>'+selected+'</b> 张</span><div class="output-album-actions"><button type="button" class="button small primary" data-output-native-action="album-export"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='export'?'正在导出…':'导出选中')+'</button><button type="button" class="button small" data-output-native-action="album-reference"'+(selected===1&&!albumBusy?'':' disabled')+'>加入参考图</button><button type="button" class="button small danger" data-output-native-action="album-hide"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='hide'?'正在删除…':'删除选中')+'</button><button type="button" class="button small" data-output-native-action="album-open-folder"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='folder'?'正在打开…':'打开图库目录')+'</button></div></div>';
+      body+='<div class="output-album-toolbar"><label class="output-album-check"><input type="checkbox" data-output-album-select-all'+(all?' checked':'')+' aria-label="全选产出图片">全选</label><span class="output-album-selected">已选 <b>'+selected+'</b> 张</span><div class="output-album-actions"><button type="button" class="button small primary" data-output-native-action="album-export"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='export'?'正在导出…':'导出选中')+'</button><button type="button" class="button small" data-output-native-action="album-reference"'+(selected===1&&!albumBusy?'':' disabled')+'>加入参考图</button><button type="button" class="button small danger" data-output-native-action="album-hide"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='hide'?'正在隐藏…':'隐藏选中')+'</button><button type="button" class="button small" data-output-native-action="album-open-folder"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='folder'?'正在打开…':'打开图库目录')+'</button></div></div>';
     }
     body+=renderAlbumReference();
     if(albumNotice)body+='<div class="output-album-notice'+(albumError?' is-error':'')+'" role="status">'+esc(albumNotice)+'</div>';
@@ -887,14 +887,14 @@ window.CompanionOutputPage=(()=>{
     const ids=visibleSelectedIds();
     if(albumBusy||!ids.length)return;
     const id=ticket;
-    const confirmed=await window.CompanionConfirm?.({title:"从图库删除",
-      message:`确定从图库删除选中的 ${ids.length} 张图片？图片会从当前角色图库中移除，不会删除原始来源记录。`,
-      confirmText:"删除",cancelText:"取消",danger:true});
+    const confirmed=await window.CompanionConfirm?.({title:"隐藏图库图片",
+      message:`从当前图库隐藏选中的 ${ids.length} 张图片？此操作释放的磁盘空间为 0 字节。`,
+      confirmText:"隐藏",cancelText:"取消",danger:true});
     if(!live(id)||albumBusy)return;
-    if(confirmed==null){albumError="当前页面无法弹出确认框，未执行删除。";albumNotice=albumError;renderAlbum();return;}
+    if(confirmed==null){albumError="图库隐藏需要确认，当前确认框不可用。";albumNotice=albumError;renderAlbum();return;}
     const currentIds=visibleSelectedIds();
     if(confirmed!==true||ids.length!==currentIds.length||ids.some((imageId,index)=>imageId!==currentIds[index]))return;
-    albumBusy="hide";albumNotice="正在从图库删除…";albumError="";renderAlbum();
+    albumBusy="hide";albumNotice="正在隐藏图库图片…";albumError="";renderAlbum();
     try{
       const groups=selectedAlbumGroups();let count=0,errors=[];
       for(const [endpoint,imageIds] of groups){
@@ -907,16 +907,16 @@ window.CompanionOutputPage=(()=>{
           const matchedSource=albumSources.find(source=>source.endpoint===endpoint);
           if(matchedSource&&typeof matchedSource.total==="number")matchedSource.total=Math.max(0,matchedSource.total-removedCount);
           count+=removedCount;
-        }catch(error){errors.push(ERRORS[error?.code]||error?.message||"删除失败");}
+        }catch(error){errors.push(ERRORS[error?.code]||error?.message||"隐藏失败");}
         if(!live(id))return;
       }
       if(!albumItems.some(item=>item.image_id===albumSelectedId)){albumSelectedId="";albumZoomed=false;}
       syncAlbumSelectedIndex();
       albumTotal=computeAlbumTotal(albumSources);
       albumError=errors.join("；");
-      albumNotice=`已从图库删除 ${count} 张图片${albumError?`；部分删除未确认：${albumError}`:""}`;
+      albumNotice=`已在图库隐藏 ${count} 张图片。${albumError?`部分隐藏未确认。${albumError}`:""}`;
       updatePreviewFromAlbum();
-    }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"删除失败";albumNotice=albumError;}}
+    }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"隐藏失败";albumNotice=albumError;}}
     finally{if(live(id)){albumBusy="";renderAlbum();}}
   }
   async function openAlbumFolder(){
