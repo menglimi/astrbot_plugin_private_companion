@@ -77,6 +77,12 @@ from companion_v2.conversation.reply_settings import (
     validate as validate_reply_settings,
 )
 from companion_v2.conversation.segmentation import SegmentationPolicy
+from companion_v2.decision.prototype_router import (
+    OFFLINE_MULTIMODAL_INTENT_ROUTES,
+    OFFLINE_VISUAL_SALIENCE_ROUTES,
+    SemanticPrototypeRouter,
+)
+from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.decision.service import LayaDecisionService
 from companion_v2.decision.store import LayaSettingsStore
@@ -118,6 +124,34 @@ def _base_reply_values(**extra):
 
 
 class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
+    @staticmethod
+    def _intent_router() -> SemanticPrototypeRouter:
+        routes = [r.name for r in OFFLINE_MULTIMODAL_INTENT_ROUTES]
+        dim = len(routes)
+        anchors = {}
+        for idx, name in enumerate(routes):
+            vec = [0.0] * dim
+            vec[idx] = 1.0
+            anchors[name] = (vec,)
+        return SemanticPrototypeRouter.from_anchor_vectors(
+            OFFLINE_MULTIMODAL_INTENT_ROUTES,
+            anchors,
+            threshold=0.60,
+            min_margin=0.05,
+        )
+
+    @staticmethod
+    def _visual_router() -> SemanticPrototypeRouter:
+        return SemanticPrototypeRouter.from_anchor_vectors(
+            OFFLINE_VISUAL_SALIENCE_ROUTES,
+            {
+                "visual_concrete": ([1.0, 0.0],),
+                "abstract_logistical": ([0.0, 1.0],),
+            },
+            threshold=0.60,
+            min_margin=0.05,
+        )
+
     def test_tier1_detects_all_five_hard_suppressor_categories(self):
         self.assertIn("code_block", detect_suppressor_signals(user_text="```python\nprint(1)\n```"))
         self.assertIn(
@@ -126,17 +160,39 @@ class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
                 user_text='Traceback (most recent call last):\n  File "app.py", line 12, in main\nValueError: bad',
             ),
         )
+        # Zero-wordlist: natural-language serious/conflict routes via TurnIntentBundle or PrototypeRouter,
+        # while acute self-harm / suicide crisis (A-class) is always enforced unconditionally.
+        serious_bundle = parse_turn_intent_bundle({"turn_posture": "serious"})
+        distressed_bundle = parse_turn_intent_bundle({"turn_posture": "distressed"})
         self.assertIn(
-            "technical_troubleshooting",
-            detect_suppressor_signals(user_text="帮我排查一下 docker compose 启动报错和接口返回 502"),
+            "serious_conflict",
+            detect_suppressor_signals(
+                user_text="我们谈谈吧，我很生气，别拿表情包敷衍我。",
+                turn_intent_bundle=serious_bundle,
+            ),
         )
         self.assertIn(
             "serious_conflict",
-            detect_suppressor_signals(user_text="我们谈谈吧，我很生气，别拿表情包敷衍我。"),
+            detect_suppressor_signals(
+                user_text="外婆昨晚住院抢救了，我现在很难受。",
+                turn_intent_bundle=distressed_bundle,
+            ),
         )
         self.assertIn(
             "serious_conflict",
-            detect_suppressor_signals(user_text="外婆昨晚住院抢救了，我现在很难受。"),
+            detect_suppressor_signals(user_text="我真的不想活了，好绝望"),
+        )
+        # Offline SemanticPrototypeRouter serious_conflict vector also suppresses without wordlists.
+        router = self._intent_router()
+        routes = [r.name for r in OFFLINE_MULTIMODAL_INTENT_ROUTES]
+        serious_vec = [1.0 if r == "serious_conflict" else 0.0 for r in routes]
+        self.assertIn(
+            "serious_conflict",
+            detect_suppressor_signals(
+                user_text="我们认真谈谈这件事",
+                prototype_router=router,
+                query_vector=serious_vec,
+            ),
         )
         structured_reply = (
             "原因如下，建议按下面步骤逐条排查：\n"
@@ -166,20 +222,37 @@ class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
         )
 
     def test_explicit_user_requests_are_preserved_and_text_only_is_respected(self):
-        self.assertTrue(is_explicit_voice_request("发语音给我听呀"))
-        self.assertTrue(is_explicit_voice_request("唱一首歌给我听"))
-        self.assertTrue(is_explicit_voice_request("Please send a voice message!"))
-        self.assertTrue(is_explicit_voice_request("用日语说一句晚安"))
-        # Code block mentioning "voice" / "tts" is NOT an explicit voice request.
+        voice_bundle = parse_turn_intent_bundle({"media_request": "voice"})
+        sing_bundle = parse_turn_intent_bundle({"media_request": "voice_sing"})
+        text_only_bundle = parse_turn_intent_bundle({"media_request": "text_only"})
+        sticker_bundle = parse_turn_intent_bundle({"media_request": "sticker", "sticker_pref_signal": "explicit_request"})
+        opt_out_bundle = parse_turn_intent_bundle({"media_request": "none", "sticker_pref_signal": "opt_out"})
+        image_bundle = parse_turn_intent_bundle({"media_request": "image_gen"})
+        none_bundle = parse_turn_intent_bundle({"media_request": "none"})
+
+        self.assertTrue(is_explicit_voice_request("发语音给我听呀", turn_intent_bundle=voice_bundle))
+        self.assertTrue(is_explicit_voice_request("唱一首歌给我听", turn_intent_bundle=sing_bundle))
+        self.assertTrue(is_explicit_voice_request("Please send a voice message!", turn_intent_bundle=voice_bundle))
+        # Without authoritative bundle or prototype match, zero-wordlist gates Fail Open (False).
         self.assertFalse(is_explicit_voice_request("```python\ntts_provider = 'voice'\n```\n帮我看下报错"))
+        self.assertFalse(is_explicit_voice_request("发语音给我听呀"))
         # Negated / text-only requests suppress voice & stickers.
-        self.assertTrue(is_text_only_request("这次只用文字回复，别发语音"))
-        self.assertFalse(is_explicit_voice_request("这次只用文字回复，别发语音"))
-        self.assertFalse(is_explicit_voice_request("别发语音，我开会呢"))
-        self.assertTrue(is_explicit_sticker_request("来发个表情包斗图"))
-        self.assertFalse(is_explicit_sticker_request("别发表情包了"))
-        self.assertTrue(is_explicit_image_request("帮我画一张窗边热茶的插画"))
-        self.assertFalse(is_explicit_image_request("不要画图，纯文字说明就行"))
+        self.assertTrue(is_text_only_request("这次只用文字回复，别发语音", turn_intent_bundle=text_only_bundle))
+        self.assertFalse(is_explicit_voice_request("这次只用文字回复，别发语音", turn_intent_bundle=text_only_bundle))
+        self.assertFalse(is_explicit_voice_request("别发语音，我开会呢", turn_intent_bundle=none_bundle))
+        self.assertTrue(is_explicit_sticker_request("来发个表情包斗图", turn_intent_bundle=sticker_bundle))
+        self.assertFalse(is_explicit_sticker_request("别发表情包了", turn_intent_bundle=opt_out_bundle))
+        self.assertTrue(is_explicit_image_request("帮我画一张窗边热茶的插画", turn_intent_bundle=image_bundle))
+        self.assertFalse(is_explicit_image_request("不要画图，纯文字说明就行", turn_intent_bundle=text_only_bundle))
+
+        # Offline SemanticPrototypeRouter also routes voice/sticker/image/text_only cleanly.
+        router = self._intent_router()
+        routes = [r.name for r in OFFLINE_MULTIMODAL_INTENT_ROUTES]
+        vec_for = lambda name: [1.0 if r == name else 0.0 for r in routes]
+        self.assertTrue(is_explicit_voice_request("说给我听", prototype_router=router, query_vector=vec_for("voice_request")))
+        self.assertTrue(is_text_only_request("打字就行", prototype_router=router, query_vector=vec_for("text_only")))
+        self.assertTrue(is_explicit_sticker_request("发张表情包", prototype_router=router, query_vector=vec_for("sticker_request")))
+        self.assertTrue(is_explicit_image_request("画一张图", prototype_router=router, query_vector=vec_for("image_request")))
 
     def test_explicit_voice_request_never_blocked_even_with_code_or_serious_context(self):
         policy = VoiceReplyPolicy(trigger_mode="adaptive")
@@ -187,6 +260,7 @@ class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
             user_text="帮我看下这段代码报错，然后发语音给我讲一下：\n```python\nraise ValueError('x')\n```",
             policy=policy,
             laya_decision={"status": "ok", "applied_decision": {"reply_form": "text", "reply_style": "serious"}},
+            turn_intent_bundle=parse_turn_intent_bundle({"media_request": "voice", "turn_posture": "serious"}),
             engine="auto_jev",
             random_flip=True,
         )
@@ -202,21 +276,38 @@ class Tier1SuppressorAndExplicitRequestTests(unittest.TestCase):
         self.assertFalse(abstract.allow)
         self.assertEqual(abstract.tier, "tier1_rule")
 
-        abstract_prompt = evaluate_visual_scene_tier1(
+        # Compose JSON hitchhike visual_worthy=False / True is authoritative.
+        abstract_compose = evaluate_visual_scene_tier1(
             thought_text="梳理沟通方式和关系边界的反思总结",
             prompt_text="梳理沟通方式与关系边界的思考总结",
+            visual_worthy=False,
         )
-        self.assertFalse(abstract_prompt.allow)
+        self.assertFalse(abstract_compose.allow)
+        self.assertEqual(abstract_compose.tier, "compose_schema")
+
+        # Offline 2-class SemanticPrototypeRouter classifies abstract vs concrete visual scenes.
+        v_router = self._visual_router()
+        abstract_proto = evaluate_visual_scene_tier1(
+            thought_text="梳理沟通方式和关系边界的反思总结",
+            prompt_text="梳理沟通方式与关系边界的思考总结",
+            prototype_router=v_router,
+            query_vector=[0.0, 1.0],
+        )
+        self.assertFalse(abstract_proto.allow)
+        self.assertEqual(abstract_proto.tier, "prototype_router")
 
         visual_zh = evaluate_visual_scene_tier1(
             thought_text="夕阳照在靠窗的木桌上，有一杯热茶和打开的书",
             prompt_text="窗边的书和热茶，暖光水彩插画",
+            prototype_router=v_router,
+            query_vector=[1.0, 0.0],
         )
         self.assertTrue(visual_zh.allow)
         self.assertEqual(visual_zh.reason, "visual_scene_salient")
 
         visual_en = evaluate_visual_scene_tier1(
             prompt_text="cozy bedroom window at sunset with warm light and a steaming cup of coffee",
+            visual_worthy=True,
         )
         self.assertTrue(visual_en.allow)
 
@@ -348,7 +439,9 @@ class StickerGateModesAndVlmSkipTests(MultiFixture, unittest.IsolatedAsyncioTest
         )
         self.event_counter = 0
 
-    async def _prepare_turn(self, *, user_text="你好", reply_text="你好呀！", laya_decision=None, engine="auto_jev"):
+    async def _prepare_turn(
+        self, *, user_text="你好", reply_text="你好呀！", laya_decision=None, turn_intent_bundle=None, engine="auto_jev"
+    ):
         self.event_counter += 1
         event = self.event(identifier=f"gate-reaction-{self.event_counter}", text=user_text)
         event.get_platform_name = lambda: "aiocqhttp"
@@ -356,6 +449,8 @@ class StickerGateModesAndVlmSkipTests(MultiFixture, unittest.IsolatedAsyncioTest
         prepared["multimodal_gate_engine"] = engine
         if laya_decision is not None:
             prepared["laya_decision"] = laya_decision
+        if turn_intent_bundle is not None:
+            prepared["turn_intent_bundle"] = turn_intent_bundle
         context = prepared["context"]
         self.semantic.reactions.import_image(
             self.semantic.ensure_reaction_catalog(context),
@@ -381,9 +476,10 @@ class StickerGateModesAndVlmSkipTests(MultiFixture, unittest.IsolatedAsyncioTest
         self.semantic.search.search = search_spy
         self.semantic.reactions._review = review_spy
 
-        # 1) Turn-level suppression on serious conflict user message
+        # 1) Turn-level suppression on serious conflict user message (via TurnIntentBundle)
         event_conflict, _prepared_c, _ctx_c = await self._prepare_turn(
             user_text="我们谈谈，我很生气，不要敷衍我！",
+            turn_intent_bundle=parse_turn_intent_bundle({"turn_posture": "serious"}),
         )
         core_c = event_conflict.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         self.assertFalse(core_c["_reaction_reply"]["enabled"])
@@ -409,13 +505,14 @@ class StickerGateModesAndVlmSkipTests(MultiFixture, unittest.IsolatedAsyncioTest
         self.assertTrue(core_code["_reaction_reply"]["reason"].startswith("multimodal_gate:"))
         self.assertEqual(len(event_code.sent), 1)
 
-        # 3) Direct ReactionLibrary._select / search_native call with serious/code reply also skips VLM _review!
+        # 3) Direct ReactionLibrary._select / search_native call with distressed TurnIntentBundle skips VLM _review!
         payload = await self.semantic.reactions.search_native(
             prepared_code["context"],
             prepared_code["turn_id"],
             "direct-gate-test",
             "安慰一下",
             user_text="爷爷刚进 ICU 抢救，我整个人都慌了",
+            turn_intent_bundle=parse_turn_intent_bundle({"turn_posture": "distressed"}),
         )
         self.assertEqual(payload["items"], [])
         self.assertEqual(search_spy.await_count, 0)

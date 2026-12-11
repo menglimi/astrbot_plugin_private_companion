@@ -199,14 +199,16 @@ class FastPathTests(unittest.TestCase):
         long_text = "这是一段已经表达非常完整而且字数超过四十个可见字符的普通私聊内容不需要再问决策模型"
         self.assertEqual(fast_path_complete_reason(long_text, 5.0), "long_complete")
 
-        # Must NOT fast-path: bare punctuation, <=4 visible chars, deferral/media cues, or hesitant suffixes.
+        # Must NOT fast-path: bare punctuation, <=4 visible chars, semantic deferral hold, or hesitant suffixes.
         self.assertIsNone(fast_path_complete_reason("？", 5.0))
         self.assertIsNone(fast_path_complete_reason("啊？", 5.0))
         self.assertIsNone(fast_path_complete_reason("嗯！", 5.0))
         self.assertIsNone(fast_path_complete_reason("收到!", 5.0))
         self.assertIsNone(fast_path_complete_reason("等一下！", 5.0))
-        self.assertIsNone(fast_path_complete_reason("等一下我发张图。", 5.0))
-        self.assertIsNone(fast_path_complete_reason("我发个图给你看！", 5.0))
+        self.assertIsNone(fast_path_complete_reason("等一下我发张图。", 5.0, debounce_hold=True))
+        self.assertIsNone(fast_path_complete_reason("我发个图给你看！", 5.0, debounce_hold=True))
+        # Zero-wordlist: without semantic debounce_hold signal, terminal punctuation fails open cleanly.
+        self.assertEqual(fast_path_complete_reason("等一下我发张图。", 5.0), "terminal_punctuation")
         self.assertIsNone(fast_path_complete_reason("跟你说个事", 5.0))
         self.assertIsNone(fast_path_complete_reason("等一下……", 5.0))
         self.assertIsNone(fast_path_complete_reason("等一下...", 5.0))

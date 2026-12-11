@@ -15,8 +15,10 @@ from astrbot_host.core_reply_reaction_delivery import (
     REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS,
     _reaction_retrieval_timeout_seconds,
     capture_core_reaction_intent, observe_core_reaction_response, prepare_core_reaction_message,
+    prepare_reaction_turn,
 )
 from astrbot_host.core_reply_tools import inject_core_reply_tools
+from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
 from companion_v2.execution.models import TaskError, require
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.expression.reply_intent import authored_reply_decision, extract_reply_intent
@@ -93,7 +95,7 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.queued = []
         self.event_number = 0
 
-    async def prepare(self, *, mode="separate_after", text="你好", enabled=True, has_image=True):
+    async def prepare(self, *, mode="separate_after", text="你好", enabled=True, has_image=True, turn_intent_bundle=None):
         cfg = self.semantic.store.settings()
         self.semantic.store.configure({"reactions_delivery_mode": mode, "reactions_image_format": "qq_emoji",
                                       "reactions_enabled": enabled}, cfg["revision"])
@@ -102,6 +104,12 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         event.get_platform_name = lambda: "aiocqhttp"
         prepared = require(await self.controller.prepare_core_reply(event))
         context = prepared["context"]
+        if turn_intent_bundle is not None:
+            prepared["turn_intent_bundle"] = turn_intent_bundle
+            prepare_reaction_turn(
+                self.semantic, context, prepared["native_input"], prepared["turn_id"],
+                turn_intent_bundle=turn_intent_bundle,
+            )
         self.original = animation()
         if has_image:
             self.semantic.reactions.import_image(self.semantic.ensure_reaction_catalog(context), self.original,
@@ -251,8 +259,9 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
             self.assertEqual(first_wire[0]["type"], "image" if mode == "separate_before" else "text")
 
     async def test_opt_out_and_disabled_feature_preserve_plain_reply(self):
-        for enabled, text in ((False, "你好"), (True, "不要发表情包")):
-            event, message = await self.prepare(enabled=enabled, text=text)
+        opt_out_bundle = parse_turn_intent_bundle({"sticker_pref_signal": "opt_out"})
+        for enabled, text, bundle in ((False, "你好", None), (True, "不要发表情包", opt_out_bundle)):
+            event, message = await self.prepare(enabled=enabled, text=text, turn_intent_bundle=bundle)
             await event.send(message)
             self.assertEqual([item.get_plain_text() for item in event.sent], ["你好！"])
             self.assertEqual(self.queued, [])

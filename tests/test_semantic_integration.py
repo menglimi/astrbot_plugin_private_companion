@@ -18,6 +18,7 @@ from astrbot_host.media import inspect_image
 from companion_v2.conversation.media.animation import CapturedAnimation, PromptAnimation
 from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor
 from companion_v2.conversation.media.reply import ImageReplyDraft
+from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.model_gateway.embedding import EmbeddingGateway, unit
 from companion_v2.proactive.external_materials import NewsItem, ParseBatch
@@ -574,6 +575,11 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(getattr(self.sent[-1], "images", ()))
 
         explicit = host.receive(self.event("reaction-explicit-zero", text="给我发表情包")).unwrap()
+        self.semantic.reaction_preferences.prepare(
+            self.context(app, explicit),
+            explicit,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "explicit_request"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, explicit))["state"], "complete")
         self.assertIn("reaction.search", {tool.action for tool in self.called[-1].tools})
@@ -619,6 +625,11 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reaction.search", {tool.action for tool in self.called[-1].tools})
 
         explicit = restarted.receive(self.event("reaction-cooldown-explicit", text="给我发表情包")).unwrap()
+        self.semantic.reaction_preferences.prepare(
+            self.context(app, explicit),
+            explicit,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "explicit_request"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, explicit, seconds=12))["state"], "complete")
         self.assertEqual(len(self.sent[-1].images), 1)
@@ -632,13 +643,23 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         host = await self.semantic_host(images=True)
         app = host.application
         paused = host.receive(self.event("reaction-pause", text="别再发表情包")).unwrap()
+        context = self.context(app, paused)
+        self.semantic.reaction_preferences.prepare(
+            context,
+            paused,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "opt_out"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, paused))["state"], "complete")
-        context = self.context(app, paused)
         self.assertNotIn("reaction.search", {t.action for t in self.semantic.catalog_for(context, paused)})
         self.assertIn("暂停自动发表情", self.called[-1].original.instruction)
 
         requested_batch = host.receive(self.event("reaction-request", text="给我发表情包")).unwrap()
+        self.semantic.reaction_preferences.prepare(
+            context,
+            requested_batch,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "explicit_request"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, requested_batch))["state"], "complete")
         self.assertIn("reaction.search", {t.action for t in self.semantic.catalog_for(context, requested_batch)})
@@ -651,9 +672,14 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         await self.start(restarted, 1, 1)
         app = restarted.application
         resumed = restarted.receive(self.event("reaction-resume", text="恢复发表情包")).unwrap()
+        context = self.context(app, resumed)
+        self.semantic.reaction_preferences.prepare(
+            context,
+            resumed,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "opt_in"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, resumed))["state"], "complete")
-        context = self.context(app, resumed)
         self.assertIn("reaction.search", {t.action for t in self.semantic.catalog_for(context, resumed)})
         self.assertEqual(self.semantic.reaction_preferences.state(context, resumed), (False, False))
 
@@ -683,11 +709,21 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
 
         feedback_event = self.event("reaction-negative", text="刚才那张表情包不合适")
         feedback = host.receive(feedback_event).unwrap()
+        self.semantic.reaction_preferences.prepare(
+            context,
+            feedback,
+            authoritative_feedback={"target": "sticker", "polarity": "neg"},
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, feedback))["state"], "complete")
         self.assertEqual(self.semantic.reaction_preferences.scores(context)[item["id"]], -1)
         self.assertEqual(host.receive(feedback_event).unwrap(), feedback)
         second = host.receive(self.event("reaction-repeat-feedback", text="这张表情包不错")).unwrap()
+        self.semantic.reaction_preferences.prepare(
+            context,
+            second,
+            authoritative_feedback={"target": "sticker", "polarity": "pos"},
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, second))["state"], "complete")
         self.assertEqual(self.semantic.reaction_preferences.scores(context)[item["id"]], -1)
@@ -700,9 +736,14 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         host = await self.semantic_host(images=True)
         app = host.application
         batch = host.receive(self.event("scope-pause", text="别再发表情包")).unwrap()
+        context = self.context(app, batch)
+        self.semantic.reaction_preferences.prepare(
+            context,
+            batch,
+            turn_intent_bundle=parse_turn_intent_bundle({"sticker_pref_signal": "opt_out"}),
+        )
         self.advance(app)
         self.assertEqual((await self.done(app, batch))["state"], "complete")
-        context = self.context(app, batch)
         other_speaker = replace(context, actor=self.standard)
         other_scope = replace(context.scope, session_id="session-b")
         other_session = replace(context, role_binding=replace(context.role_binding, scope=other_scope),
@@ -801,8 +842,17 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO reaction_deliveries VALUES (?,?,?,?,?,NULL,NULL)",
                        (owner, actor, "new", first["id"], at - 10))
         preferences = self.semantic.reaction_preferences
-        preferences._observe(owner, actor, "negative-feedback", "刚才那张表情包不合适", at)
-        preferences._observe(owner, actor, "repeat-feedback", "这张表情包不错", at + 1)
+        # Zero-wordlist: raw text without authoritative feedback fails open (no-op).
+        preferences._observe(owner, actor, "raw-no-signal", "刚才那张表情包不合适", at)
+        self.assertEqual(preferences.scores(context), {})
+        preferences._observe(
+            owner, actor, "negative-feedback", "刚才那张表情包不合适", at,
+            authoritative_feedback={"target": "sticker", "polarity": "neg"},
+        )
+        preferences._observe(
+            owner, actor, "repeat-feedback", "这张表情包不错", at + 1,
+            authoritative_feedback={"target": "sticker", "polarity": "pos"},
+        )
         with self.semantic.store.db() as db:
             rows = db.execute("SELECT id,feedback_signal FROM reaction_deliveries ORDER BY delivered_at").fetchall()
         self.assertEqual([(row["id"], row["feedback_signal"]) for row in rows],
@@ -833,8 +883,11 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             db.execute("INSERT INTO reaction_deliveries VALUES (?,?,?,?,?,NULL,NULL)",
                        (owner, actor, "expired-delivery", item["id"], delivered_at))
         from companion_v2.expression.reaction_preferences import REACTION_FEEDBACK_WINDOW_SECONDS
-        self.semantic.reaction_preferences._observe(owner, actor, "expired-feedback",
-            "刚才那张表情包不合适", delivered_at + REACTION_FEEDBACK_WINDOW_SECONDS + 1)
+        self.semantic.reaction_preferences._observe(
+            owner, actor, "expired-feedback",
+            "刚才那张表情包不合适", delivered_at + REACTION_FEEDBACK_WINDOW_SECONDS + 1,
+            authoritative_feedback={"target": "sticker", "polarity": "neg"},
+        )
         self.assertEqual(self.semantic.reaction_preferences.scores(context), {})
 
     async def test_confirmed_reaction_is_deprioritized_on_the_next_reply(self):
@@ -892,8 +945,11 @@ class SemanticConversationTests(HostFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM uses").fetchone()[0], 0)
         delivered_at = self.clock.now()
         self.clock.advance(timedelta(seconds=1))
-        self.semantic.reaction_preferences._observe(scope_owner, self.semantic.reaction_preferences.actor(context),
-            "late-feedback", "刚才那张表情包不合适", self.clock.now().timestamp())
+        self.semantic.reaction_preferences._observe(
+            scope_owner, self.semantic.reaction_preferences.actor(context),
+            "late-feedback", "刚才那张表情包不合适", self.clock.now().timestamp(),
+            authoritative_feedback={"target": "sticker", "polarity": "neg"},
+        )
         self.assertEqual(self.semantic.reaction_preferences.scores(context), {})
         self.semantic.store.put(owner, "reaction", item["id"],
             {**item["payload"], "description": "更新后的说明"}, expected=item["revision"])
