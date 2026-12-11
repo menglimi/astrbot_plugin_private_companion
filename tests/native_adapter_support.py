@@ -158,6 +158,9 @@ class FakeEvent:
     def set_extra(self, key, value):
         self._extra[key] = value
 
+    def get_ui_interaction(self):
+        return None
+
     async def send(self, message):
         self.sent.append(message)
         self._has_send_oper = True

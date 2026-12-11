@@ -78,3 +78,8 @@ dialog[open]::backdrop{animation:none;opacity:1;transition:opacity var(--motion-
 .is-search-target{border-radius:var(--r-sm);outline:2px solid color-mix(in srgb,var(--accent) 70%,transparent);outline-offset:2px;animation:workspace-search-pulse 2.4s ease 1}
 :root:is([data-motion="low"],[data-motion="off"]) .is-search-target,body.reduce-motion .is-search-target{animation:none;background-color:color-mix(in srgb,var(--accent-soft) 50%,transparent)}
 @media (prefers-reduced-motion:reduce){.extension-status-hero,.extension-flow-line,.is-search-target{animation:none}.is-search-target{background-color:color-mix(in srgb,var(--accent-soft) 50%,transparent)}}
+/* 嵌入工作区统一移动端防横向溢出与 dvh / 安全区对齐 */
+:root[data-theme],:root[data-theme] body{overflow-x:clip}
+@media (max-width:760px){
+  :root[data-theme] dialog{max-height:90dvh;padding-bottom:calc(var(--sp-4) + env(safe-area-inset-bottom, 0px))}
+}

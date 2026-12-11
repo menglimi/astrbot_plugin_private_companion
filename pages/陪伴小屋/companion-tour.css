@@ -3,7 +3,7 @@
 .ctour-layer{
   position:fixed;
   inset:0;
-  z-index:90;
+  z-index:var(--z-tour,65);
 }
 .ctour-backdrop{
   position:fixed;
@@ -23,7 +23,7 @@
 }
 .ctour-card{
   position:fixed;
-  z-index:92;
+  z-index:calc(var(--z-tour,65) + 1);
   box-sizing:border-box;
   width:min(calc(100vw - var(--sp-6)),348px);
   max-height:calc(100vh - var(--sp-6));
@@ -108,7 +108,7 @@
   position:fixed;
   right:var(--sp-5);
   bottom:var(--sp-5);
-  z-index:75;
+  z-index:var(--z-popover,60);
   box-sizing:border-box;
   width:min(calc(100vw - var(--sp-6)),360px);
   display:flex;
@@ -126,6 +126,12 @@
     right:var(--sp-3);
     width:auto;
     bottom:calc(76px + env(safe-area-inset-bottom));
+  }
+  .ctour-close{
+    min-width:44px;
+    min-height:44px;
+    display:grid;
+    place-items:center;
   }
 }
 .ctour-invite-copy{

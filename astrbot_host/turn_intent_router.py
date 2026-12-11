@@ -549,6 +549,11 @@ async def prepare_turn_intent_bundle(
         memory_provider_active=memory_provider_active,
         affect_tracking_active=affect_tracking_active,
         active_extension_mode=active_extension_mode,
+        has_recent_group_image=bool(
+            group_admission and group_admission.get("recent_bare_image_id")
+            and group_trigger and group_trigger.get("mentioned")
+            and not group_trigger.get("bare_mention"),
+        ),
     )
 
     # Optionally piggyback enabled group DECISION_QUESTIONS into the exact same

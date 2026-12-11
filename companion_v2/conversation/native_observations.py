@@ -48,28 +48,22 @@ def conversation_owner(context):
 
 
 def _media_only_observation_text(native_input) -> str:
-    """Build a compact structured placeholder for media-only inputs (#1276).
-
-    Returns ``""`` when the input has neither text nor images/audios/videos/forwards,
-    preserving the original empty-input skip behavior.
-    """
-    images = tuple(getattr(native_input, "images", ()) or ())
-    audios = tuple(getattr(native_input, "audios", ()) or ())
-    videos = tuple(getattr(native_input, "videos", ()) or ())
-    forwards = tuple(getattr(native_input, "forwards", ()) or ())
-    if not (images or audios or videos or forwards):
-        return ""
+    """Describe media presence without storing native attachment locators."""
+    observed_counts = dict(getattr(native_input, "observation_media_counts", ()))
     tokens: list[str] = []
     summaries: list[str] = []
-    for label, items in (
-        ("图片", images),
-        ("语音", audios),
-        ("视频", videos),
-        ("转发", forwards),
+    for kind, label, attribute in (
+        ("Image", "图片", "images"),
+        ("Record", "语音", "audios"),
+        ("Video", "视频", "videos"),
+        ("File", "文件", "files"),
+        ("Forward", "转发", "forwards"),
     ):
-        if not items:
+        items = getattr(native_input, attribute, ()) or ()
+        count = len(items) or observed_counts.get(kind, 0)
+        if not count:
             continue
-        tokens.append(f"[{label}]" if len(items) == 1 else f"[{label}×{len(items)}]")
+        tokens.append(f"[{label}]" if count == 1 else f"[{label}×{count}]")
         for item in items:
             for attr in ("summary", "transcript", "caption", "description", "text"):
                 val = getattr(item, attr, None)
@@ -248,12 +242,13 @@ class NativeConversationObservations:
                                    context.actor.principal.native_account_id)
         from .native_turns import NativeConversationTurns
         effective_text = native_input.text.strip()
-        if not effective_text:
+        media_only = not effective_text
+        if media_only:
             effective_text = _media_only_observation_text(native_input)
         if not effective_text:
             NativeConversationTurns(self.runtime).admit(context, native_input, turn_id, None)
             return None
-        defer_feedback = (
+        defer_feedback = media_only or (
             bool(getattr(self.messages, "trailing_meta_active", True))
             if defer_expression_feedback is None
             else bool(defer_expression_feedback)

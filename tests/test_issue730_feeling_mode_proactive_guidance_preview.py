@@ -6,7 +6,7 @@ Covers all three deliverables and exact v7.4.0 reproduction scenarios:
    alignment, while keeping background `role.state.maintain` numeric axes &
    timelines untouched and reading records / diaries independently preserved.
 2. Per-purpose proactive `round_guidance` control (`default` / `custom` / `off`)
-   decoupling built-in questioning/album examples and cadence nudges from
+   decoupling built-in purpose and cadence guidance from
    factual & safety contracts (`rhythm` sent count/limit, reply timing, contact
    origin, source checks, `send`/`skip` JSON schema) in both single-stage and
    two-stage proactive pipelines.
@@ -633,24 +633,21 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
             {"role": "assistant", "text": "是呀，听着雨声很舒服", "delivered_at": "2026-10-16T12:01:00+00:00"},
         )
 
-        # 1. Default ("default") preserves exact v7.4.0 output (including album questioning example & full rhythm guidance).
+        # Default mode includes the current purpose and rhythm guidance.
         default_req = request_for(
             _proactive_job("chat"), (), _proactive_preferences(),
             dialogue=dialogue, rhythm_snapshot=rhythm_snapshot,
         )
-        self.assertIn("最近常听一张专辑", default_req.user_instruction)
-        self.assertIn("哪一首让他想重听", default_req.user_instruction)
+        self.assertIn(PURPOSE_INSTRUCTIONS["chat"], default_req.user_instruction)
         self.assertIn(RHYTHM_INSTRUCTION, default_req.user_instruction)
 
-        # 2. Setting chat.guidance_mode="off" removes questioning/album examples & cadence nudges,
+        # 2. Setting chat.guidance_mode="off" removes default purpose and cadence guidance,
         #    while strictly preserving factual blocks & send/skip JSON contract AND leaving greeting/care/reminder on defaults.
         off_prefs = _proactive_preferences({"chat.guidance_mode": "off"})
         off_req = request_for(
             _proactive_job("chat"), (), off_prefs,
             dialogue=dialogue, rhythm_snapshot=rhythm_snapshot,
         )
-        self.assertNotIn("最近常听一张专辑", off_req.user_instruction)
-        self.assertNotIn("哪一首让他想重听", off_req.user_instruction)
         self.assertNotIn("主动换个生活侧面、表达方式或留白", off_req.user_instruction)
         self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], off_req.user_instruction)
         # Factual rhythm summary & safety/JSON contracts stay intact!
@@ -686,7 +683,7 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
             dialogue=dialogue, rhythm_snapshot=rhythm_snapshot,
         )
         self.assertIn(custom_text, custom_req.user_instruction)
-        self.assertNotIn("最近常听一张专辑", custom_req.user_instruction)
+        self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], custom_req.user_instruction)
         self.assertNotIn("主动换个生活侧面、表达方式或留白", custom_req.user_instruction)
         self.assertIn(RHYTHM_FACTS_INSTRUCTION, custom_req.user_instruction)
         self.assertIn(CONTACT_FORMAT.strip(), custom_req.user_instruction)
@@ -708,8 +705,8 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
             reactions_available=False, voice_available=False, poke_available=False,
             extra_instruction="",
         )
-        self.assertNotIn("最近常听一张专辑", plan_off.user_instruction)
-        self.assertNotIn("最近常听一张专辑", write_off.user_instruction)
+        self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], plan_off.user_instruction)
+        self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], write_off.user_instruction)
         self.assertIn(CONTACT_EVIDENCE, plan_off.user_instruction)
         self.assertIn(CONTACT_EVIDENCE, write_off.user_instruction)
         self.assertEqual(plan_off.instruction, write_off.instruction)
@@ -723,7 +720,7 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         )
         self.assertIn("简短说一句生活见闻，避免反问。", plan_custom.user_instruction)
         self.assertIn("简短说一句生活见闻，避免反问。", write_custom.user_instruction)
-        self.assertNotIn("最近常听一张专辑", plan_custom.user_instruction)
+        self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], plan_custom.user_instruction)
 
         # Greeting on off_prefs still inherits built-in greeting purpose guidance in both stages.
         base_greeting = request_for(greeting_job, (), off_prefs)
@@ -752,7 +749,7 @@ class Deliverable2ProactiveRoundGuidanceTests(ContactFixture, unittest.IsolatedA
         task = (await self.contact(app, self.opportunity("chat-guidance-off"))).unwrap().task
         await self.delivery_state(app, task.task_id, "delivered")
         self.assertEqual(len(captured), 1)
-        self.assertNotIn("最近常听一张专辑", captured[0].original.user_instruction)
+        self.assertNotIn(PURPOSE_INSTRUCTIONS["chat"], captured[0].original.user_instruction)
         self.assertNotIn("主动换个生活侧面、表达方式或留白", captured[0].original.user_instruction)
         self.assertIn(RHYTHM_FACTS_INSTRUCTION, captured[0].original.user_instruction)
         self.assertIn(CONTACT_FORMAT.strip(), captured[0].original.user_instruction)
@@ -791,7 +788,7 @@ class Deliverable3PromptPreviewSlotsTests(unittest.TestCase):
 
     def test_live_preview_reflects_feeling_only_zero_intensity_life_independence_and_purpose_guidance(self):
         base_values = dict(catalog.FIELD_DEFAULTS)
-        # 1. Default preview: reply & proactive show full state; chat shows built-in guidance with album example.
+        # 1. Default preview shows full state and the current chat-purpose guidance.
         default_scenes = {s["key"]: s for s in build_role_preview(base_values)}
         reply_default = {b.get("dynamic_kind") or b.get("key") or b["label"]: b for b in default_scenes["reply"]["blocks"]}
         self.assertEqual(reply_default["reply_role_state"]["injection_slot"], "user_context")
@@ -807,7 +804,7 @@ class Deliverable3PromptPreviewSlotsTests(unittest.TestCase):
         contact_default = {b.get("dynamic_kind") or b.get("key") or b["label"]: b for b in default_scenes["contact"]["blocks"]}
         self.assertEqual(contact_default["proactive_purpose_guidance"]["injection_slot"], "round_guidance")
         self.assertEqual(contact_default["proactive_purpose_guidance"]["injection_slot_label"], "主动本轮指导")
-        self.assertIn("最近常听一张专辑", contact_default["proactive_purpose_guidance"]["text"])
+        self.assertEqual(contact_default["proactive_purpose_guidance"]["text"], PURPOSE_INSTRUCTIONS["chat"])
         self.assertEqual(contact_default["proactive_rhythm_guidance"]["text"], RHYTHM_INSTRUCTION)
 
         # 2. Switch reply to feeling_only, proactive to feeling_only, chat.guidance_mode to off, life stays enabled.
@@ -841,7 +838,7 @@ class Deliverable3PromptPreviewSlotsTests(unittest.TestCase):
         self.assertFalse(contact_live["proactive_purpose_guidance"]["active"])
         self.assertEqual(contact_live["proactive_purpose_guidance"]["state"], "disabled")
         self.assertEqual(contact_live["proactive_purpose_guidance"]["chars"], 0)
-        self.assertNotIn("最近常听一张专辑", contact_live["proactive_purpose_guidance"]["text"])
+        self.assertEqual(contact_live["proactive_purpose_guidance"]["text"], "")
         self.assertEqual(contact_live["proactive_purpose_guidance"]["jump_target"]["group"], "proactive.contact")
         self.assertEqual(contact_live["proactive_purpose_guidance"]["jump_target"]["field"], "chat.guidance_mode")
         self.assertEqual(contact_live["proactive_rhythm_guidance"]["text"], RHYTHM_FACTS_INSTRUCTION)

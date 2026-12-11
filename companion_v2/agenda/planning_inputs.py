@@ -1029,6 +1029,19 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 material["role_continuity"] = role_continuity
                 used_chars += size
     horizon_candidates = _horizon_candidates(inventory["items"], at, zone) if mode == "horizon" else ()
+    allow_share_seed = role_global and not manual and mode in ("daily", "horizon") and not reference_hints
+    if allow_share_seed:
+        # Older role plans can carry conversation-derived text even when their
+        # sources list is empty. Keep using them for scheduling, but do not
+        # turn them into a new shared suggestion.
+        prompt_plan_ids = {item["id"] for item in calendar}
+        prompt_plan_ids.update(item["id"] for item in occupied_summaries)
+        prompt_plans = [item for item in inventory["items"] if item["id"] in prompt_plan_ids]
+        prompt_plans.extend(record for _, record in inventory.get("recent_daily_plans", ()))
+        allow_share_seed = not any(
+            planning.get("reference_hints") or planning.get("mode") == "intervention"
+            for item in prompt_plans if isinstance(planning := item.get("planning"), dict)
+        )
     return {"context": context, "instruction": instruction, "mode": mode, "slot": slot, "at": at, "end": end,
         "settings": settings, "sources": (), "reference_hints": tuple(reference_hints),
         "goal_refs": goal_refs, "calendar_refs": calendar_refs, "memory_refs": memory_refs, "growth_refs": growth_refs,
@@ -1040,6 +1053,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
          "occupied_intervals": occupied_intervals, "free_from": in_progress_end,
          "calendar_active_since": active_since,
         "occurrence": occurrence, "role_global": role_global, "material": material,
+        "allow_share_seed": allow_share_seed,
         "intervention_dialogue": intervention_dialogue,
         "intervention_dialogue_fingerprint": intervention_dialogue_fingerprint,
         "calendar_snapshot": calendar_snapshot}

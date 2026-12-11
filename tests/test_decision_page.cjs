@@ -399,7 +399,9 @@ test("the perception overview stays on perception while decision settings remain
   assert.match(app, /if\(\$\('#perceptionOverviewWorkspace'\)\)guarded\('感知上下文',[\s\S]*?CompanionPerceptionOverviewPage\?\.mount/);
   assert.doesNotMatch(app, /决策页复用感知页的只读上下文流/);
   assert.match(app, /decisionView:entry\.section==='joke_guard'\?'safety':'group'/);
-  assert.match(app, /const decisionView=\['wakeup_direct','wakeup_interest','wakeup_members'\]/);
+  assert.match(app, /CompanionReplyPage\?\.sectionRouteFor\?\.\(section\)/);
+  const replyJs = fs.readFileSync(path.join(pageRoot, "reply-page.js"), "utf8");
+  assert.match(replyJs, /response:\s*\["wakeup_direct",\s*"wakeup_interest",\s*"wakeup_members"\]/);
   const searchOpen = app.slice(app.indexOf("function openSearchSetting("), app.indexOf("function openTokenTaskSettings("));
   const tokenOpen = app.slice(app.indexOf("function openTokenTaskSettings("), app.indexOf("function openSearch("));
   assert.match(searchOpen, /if\(location\.decisionView\)window\.CompanionDecisionPage\?\.setView/);

@@ -398,7 +398,7 @@ test("普通聊天阶段表达建议支持默认/仅角色阶段偏好/关闭，
 
 test("后台状态与日记智能预筛引擎支持三模式、状态与治理维护双入口、缺省兼容与唯一全局搜索",()=>{
   const m=load();
-  assert.equal(m.label("background_gate_engine"),"后台状态与日记智能预筛引擎");
+  assert.equal(m.label("background_gate_engine"),"后台状态维护智能预筛引擎");
   assert.ok(m.fields("home").includes("background_gate_engine"));
   assert.ok(m.fields("patrol").includes("background_gate_engine"));
   for(const mode of ["auto_jev","llm","rules_only"])assert.equal(m.validField("background_gate_engine",mode),true,mode);
@@ -422,7 +422,7 @@ test("后台状态与日记智能预筛引擎支持三模式、状态与治理�
 
   const matches=m.searchEntries().filter(item=>item.field==="background_gate_engine");
   assert.equal(matches.length,1,"background_gate_engine 在全局搜索中应仅保留唯一入口");
-  assert.equal(matches[0].label,"后台状态与日记智能预筛引擎");
+  assert.equal(matches[0].label,"后台状态维护智能预筛引擎");
   assert.equal(matches[0].section,"home");
   assert.ok(matches[0].aliases.includes("Laya JEV"));
   assert.ok(matches[0].aliases.includes("后台预筛"));

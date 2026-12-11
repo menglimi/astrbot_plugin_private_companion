@@ -11,7 +11,7 @@
 .migration-config-search svg { flex:0 0 14px; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:1.5; }
 .migration-config-search input { width:100%; min-width:0; padding:var(--sp-2) 0; border:0; background:transparent; color:var(--t-text); font:inherit; outline-offset:3px; }
 .migration-config-reset { min-height:34px; padding:var(--sp-2) var(--sp-3); border:0; background:transparent; color:var(--t-accent-ink); font:inherit; cursor:pointer; }
-.migration-config-table-wrap { max-height:58vh; min-height:160px; overflow:auto; border:1px solid var(--t-line-firm); border-radius:var(--r-xs); }
+.migration-config-table-wrap { max-height:58dvh; min-height:160px; overflow:auto; -webkit-overflow-scrolling:touch; border:1px solid var(--t-line-firm); border-radius:var(--r-xs); background:linear-gradient(to right, var(--t-surface) 30%, transparent) left center / 24px 100% no-repeat local, linear-gradient(to left, var(--t-surface) 30%, transparent) right center / 24px 100% no-repeat local, radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) left center / 12px 100% no-repeat scroll, radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) right center / 12px 100% no-repeat scroll; background-color:var(--t-surface); }
 .migration-config-table { width:100%; border-collapse:separate; border-spacing:0; table-layout:fixed; font-size:inherit; line-height:1.45; text-align:left; }
 .migration-config-table col.field { width:28%; }
 .migration-config-table col.values { width:25%; }
@@ -61,8 +61,12 @@
 }
 @media (max-width:700px) {
   .migration-config-tools { width:100%; justify-content:space-between; }
-  .migration-config-search { flex:1 1 160px; }
-  .migration-config-table-wrap { max-height:62vh; }
+  .migration-config-search { flex:1 1 160px; min-height:44px; }
+  .migration-config-toolbar nav button,
+  .migration-config-reset,
+  .migration-config-segment button,
+  .migration-config-mini { min-height:44px; padding:var(--sp-2) var(--sp-3); }
+  .migration-config-table-wrap { max-height:62dvh; }
   .migration-config-group small { display:none; }
   .migration-config-table th, .migration-config-table td { padding:var(--sp-2); }
   .migration-config-summary { align-items:flex-start; }

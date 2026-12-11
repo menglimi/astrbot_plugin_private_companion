@@ -278,7 +278,9 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
     return report
 
 
-def repair_run_context_history(event: Any, run_context: Any) -> ToolPairingRepair:
+def repair_run_context_history(
+    event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+) -> ToolPairingRepair:
     """Repair the messages the runner will actually send, if a hook got there first."""
     if not _is_companion_turn(event):
         return ToolPairingRepair()
@@ -289,9 +291,10 @@ def repair_run_context_history(event: Any, run_context: Any) -> ToolPairingRepai
     except Exception:
         runner = None
     request = getattr(runner, "req", None) if runner is not None else None
-    _trim_history_reasoning(
-        messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
-    )
+    if trim_historical_reasoning:
+        _trim_history_reasoning(
+            messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
+        )
     _normalize_history_pc_instructions(messages, event, where="run_context")
     report = _repair(messages, event, where="run_context")
     if runner is not None:

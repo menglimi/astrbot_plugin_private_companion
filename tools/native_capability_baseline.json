@@ -1,9 +1,9 @@
 {
   "schema": "companion.native-capability-baseline.v1",
-  "package_version": "7.5.12",
+  "package_version": "7.6.0",
   "artifact_hashes": {
     "content": "f34690a1fd4c6bb2151936db4bd91db9c04ad2a6039aa42bb199335d4fc00c93",
-    "image": "5f83507dd1d0777fcf925dae9413667c736f1d656d6fe39d240ed1d4b5556325",
+    "image": "1eb5ce71b1e3e3ed9ceff887dfddb9822e59a1d6324253339f9bc2ace1921e46",
     "live": "223ff54b48dab26232027e4763c2a6999a944e254e48f0cb215d2ce235238c92",
     "reality": "b5b108962cd88d31a2eea4aeaaad107cf2d7b5998739406e52e6e576d943f37d",
     "screen": "a94791807019e0b2ac94b085361b8ca85965c8cda9a9d4af0ca18500ef8804fd",

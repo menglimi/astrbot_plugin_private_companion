@@ -79,6 +79,22 @@ window.CompanionReplyPage = (() => {
     voice_language: {zh: "中文", ja: "日语", en: "英语"},
     voice_foreign_text_mode: {original: "原文", translation: "中文译文", bilingual: "双语"},
     voice_direction_mode: {off: "关闭", auto: "自动识别", indextts2: "IndexTTS2", fishaudio: "FishAudio", breeze: "Breeze"},
+    voice_asmr_mode: {auto: "自动感知", always: "始终开启", manual: "仅主动要求"},
+    voice_asmr_dsp_profile: {
+      off: "关闭",
+      close_whisper: "贴耳温润降齿音（兼容 QQ 语音条）",
+      binaural_ear: "双耳 3D 空间立体声（耳机最佳）",
+    },
+    voice_asmr_ear_motion: {
+      auto: "由角色自动决定",
+      gentle_sway: "轻柔左右耳移动",
+      center_close: "正中贴耳",
+    },
+    voice_asmr_qq_stereo_mode: {
+      voice_bubble_mono_safe: "QQ 语音条（自动转单声道防刺耳）",
+      stereo_file: "立体声 MP3 文件（保留真双耳）",
+    },
+    voice_asmr_room_tone: {off: "关闭", night_quiet: "静谧夜室微风（-52 dB）"},
     video_understanding_oversize_action: {
       compress: "自动压缩后再发送",
       truncate: "截断至最大时长并压缩",
@@ -250,6 +266,13 @@ window.CompanionReplyPage = (() => {
       voice_primary_mention_keywords: "核心用户提及语音词",
       voice_primary_mention_probability: "核心用户提及概率",
       voice_primary_mention_prompt: "核心用户提及提示",
+      voice_asmr_enabled: "启用 ASMR 语音适配",
+      voice_asmr_mode: "ASMR 触发方式",
+      voice_asmr_reference_id: "ASMR 专属轻声音色 ID",
+      voice_asmr_dsp_profile: "声学贴耳处理",
+      voice_asmr_ear_motion: "双耳声像方位",
+      voice_asmr_qq_stereo_mode: "QQ 端双耳发送方式",
+      voice_asmr_room_tone: "静室氛围微底噪",
     },
     helps: {
       enabled: "让一轮回复自然地分成多条消息。",
@@ -333,6 +356,13 @@ window.CompanionReplyPage = (() => {
       voice_group_zh_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_ja_provider_id: "可选，优先于通用与语种绑定。",
       voice_group_en_provider_id: "可选，优先于通用与语种绑定。",
+      voice_asmr_enabled: "开启后，角色在深夜轻哄、说悄悄话等场景会自动切换为轻柔贴耳的气声语音；关闭时零开销、不改变日常语音。",
+      voice_asmr_mode: "自动感知：AI 按聊天氛围自然切换；始终开启：本窗口一直轻声耳语；仅主动要求：只有你开口要听才开。",
+      voice_asmr_reference_id: "选填。填写轻声/气声参考音色 ID，ASMR 时自动切换、日常说话仍用原音色；留空则无缝复用主音色。",
+      voice_asmr_dsp_profile: "贴耳温润降齿音兼容 QQ 语音条；双耳 3D 空间立体声戴耳机听左右耳与缓移最佳。",
+      voice_asmr_ear_motion: "控制双耳 3D 空间立体声的方位；选由角色自动决定时会随语境在左耳、右耳与缓移间自然切换。",
+      voice_asmr_qq_stereo_mode: "QQ 语音条默认单声道，选语音条会自动安全降级防相位发闷；选立体声 MP3 文件可保留真双耳左右声道。",
+      voice_asmr_room_tone: "极轻 -52 dB 夜室氛围微底噪，防止气声停顿处听起来像被突然静音。",
       group_wakeup_enabled: "关闭后群聊不使用这组参与判断。此设置跟随角色，同一角色的群聊共用。",
       group_wakeup_direct_words: "在同一角色的群聊中，直呼词作为明确参与信号。",
       group_wakeup_context_words: "在同一角色的群聊中，用于识别与角色有关的上下文。",
@@ -544,6 +574,11 @@ window.CompanionReplyPage = (() => {
                 "voice_primary_mention_prompt"]},
       {id: "voice_extra", title: "关键词与语气", help: "触发关键词留空使用默认值；语音表达偏好只补充朗读语气，不改变朗读内容。",
        fields: ["voice_trigger_keywords", "voice_extra_prompt"]},
+      {id: "voice_asmr", title: "ASMR 沉浸语音适配", collapsible: true, openWhenField: "voice_asmr_enabled",
+       help: "按语境自动切换轻柔贴耳气声与渠道感知声学处理；留空专属音色 ID 时无缝复用主音色，关闭时零开销。",
+       fields: ["voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
+                "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
+                "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone"]},
       {id: "voice_channels", title: "私聊 / 群聊覆盖", help: "同一语种可为私聊和群聊指定不同的 TTS；留空时沿用上面的语种绑定。",
        fields: ["voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
                 "voice_group_zh_provider_id", "voice_group_ja_provider_id", "voice_group_en_provider_id"]},
@@ -619,6 +654,12 @@ window.CompanionReplyPage = (() => {
       private_debounce_image_mode: {private_debounce_enabled: true, private_debounce_image_enabled: true},
       private_debounce_image_wait_ms: {private_debounce_enabled: true, private_debounce_image_enabled: true, private_debounce_image_mode: "timed"},
       multimodal_gate_engine: {voice_gate_engine: undefined, sticker_gate_engine: undefined, visual_gate_engine: undefined},
+      voice_asmr_mode: {voice_asmr_enabled: true},
+      voice_asmr_reference_id: {voice_asmr_enabled: true},
+      voice_asmr_dsp_profile: {voice_asmr_enabled: true},
+      voice_asmr_ear_motion: {voice_asmr_enabled: true},
+      voice_asmr_qq_stereo_mode: {voice_asmr_enabled: true},
+      voice_asmr_room_tone: {voice_asmr_enabled: true},
     },
     listFields: {
       split_words: {maxItems: 80, maxLength: 40, unique: "exact", trim: true,
@@ -662,10 +703,15 @@ window.CompanionReplyPage = (() => {
         "日常对话防单调节奏引擎", "防单调引擎", "自动优先 Laya JEV", "轻量 LLM 辅助", "仅本地规则",
         "JEV 姿态辅助", "聊天姿态", "任务路由辅助", "passive_cadence_engine",
       ],
-      multimodal_gate_engine: ["多模态门控", "智能触发门控"],
-      voice_gate_engine: ["语音门控", "语音引擎", "多模态门控"],
-      sticker_gate_engine: ["表情包门控", "表情触发门控", "表情包引擎", "多模态门控"],
-      visual_gate_engine: ["配图门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控"],
+      multimodal_gate_engine: ["多模态门控", "智能触发门控", "Laya", "JEV", "决策模型", "Laya 门控", "JEV 门控", "multimodal_gate_engine"],
+      voice_gate_engine: ["语音门控", "语音触发门控", "语音引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 语音门控", "voice_gate_engine"],
+      sticker_gate_engine: ["表情包门控", "表情包触发门控", "表情触发门控", "表情包引擎", "多模态门控", "Laya", "JEV", "决策模型", "Laya 表情包门控", "sticker_gate_engine"],
+      visual_gate_engine: ["配图门控", "配图触发门控", "生图门控", "主动生图触发门控", "视觉门控", "多模态门控", "Laya", "JEV", "决策模型", "Laya 配图门控", "visual_gate_engine"],
+      group_wakeup_semantic_review_enabled: [
+        "群聊语义复核", "群聊提问复核", "群聊提问与兴趣复核", "灰区语义复核", "群聊复核",
+        "Laya 复核", "Laya 群聊复核", "JEV 复核", "Laya", "JEV", "决策模型",
+        "group_wakeup_semantic_review_enabled",
+      ],
       group_debounce_enabled: [
         "群聊防抖", "群防抖", "群消息防抖", "群聊连发合并", "关闭群防抖", "逐条响应",
         "group_debounce", "group_debounce_enabled",
@@ -693,7 +739,7 @@ window.CompanionReplyPage = (() => {
         "连续输入防抖", "private_debounce_preset",
       ],
       private_debounce_semantic_mode: [
-        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖",
+        "语义防抖", "语义补话判断", "异步语义", "Laya 防抖", "ONNX 防抖", "Laya", "JEV", "决策模型",
         "private_debounce_semantic_mode",
       ],
       private_debounce_image_enabled: [
@@ -709,33 +755,53 @@ window.CompanionReplyPage = (() => {
         "private_debounce_image_wait_ms",
       ],
       private_reply_decision_enabled: [
-        "私聊接话判断", "接话判断", "私聊等待静默", "Laya 私聊接话", "自动静默",
+        "私聊接话判断", "私聊决定是否回复", "私聊决定等待", "接话判断", "私聊等待静默",
+        "Laya 私聊接话", "自动静默", "Laya", "JEV", "决策模型",
         "private_reply_decision", "private_reply_decision_enabled",
       ],
       private_reply_decision_min_confidence: [
-        "私聊接话置信度", "等待静默置信度", "private_reply_decision_min_confidence",
+        "私聊接话置信度", "最低把握", "等待静默置信度", "Laya", "JEV", "决策模型",
+        "private_reply_decision_min_confidence",
       ],
       private_reply_decision_wait_seconds: [
-        "私聊未说完等待", "接话等待秒数", "private_reply_decision_wait_seconds",
+        "私聊未说完等待", "等待秒数", "接话等待秒数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_wait_seconds",
       ],
       private_reply_decision_max_silent_per_hour: [
-        "每小时静默上限", "私聊静默次数", "private_reply_decision_max_silent_per_hour",
+        "每小时静默上限", "每小时最多沉默", "私聊静默次数", "Laya", "JEV", "决策模型",
+        "private_reply_decision_max_silent_per_hour",
+      ],
+      voice_asmr_enabled: [
+        "ASMR", "沉浸语音", "耳语", "气声", "轻声", "贴耳", "哄睡语音", "voice_asmr_enabled",
+      ],
+      voice_asmr_mode: [
+        "ASMR 触发方式", "自动感知", "始终开启耳语", "仅主动要求", "voice_asmr_mode",
+      ],
+      voice_asmr_reference_id: [
+        "ASMR 专属音色", "轻声音色 ID", "耳语音色", "reference_id", "voice_asmr_reference_id",
+      ],
+      voice_asmr_dsp_profile: [
+        "声学贴耳处理", "贴耳温润降齿音", "双耳 3D 空间立体声", "HRTF", "HRIR", "降齿音", "voice_asmr_dsp_profile",
+      ],
+      voice_asmr_ear_motion: [
+        "双耳声像方位", "左右耳移动", "正中贴耳", "pan_lr", "voice_asmr_ear_motion",
+      ],
+      voice_asmr_qq_stereo_mode: [
+        "QQ 端双耳发送方式", "QQ 语音条单声道", "立体声 MP3 文件", "SILK", "voice_asmr_qq_stereo_mode",
+      ],
+      voice_asmr_room_tone: [
+        "静室氛围微底噪", "夜室微风", "底噪", "room_tone", "voice_asmr_room_tone",
       ],
     },
   };
-  const decisionSectionIds = new Set(["wakeup_direct", "wakeup_interest", "wakeup_members",
-    "wakeup_cold_group", "wakeup_fatigue", "group_continuation", "group_debounce", "private_debounce",
-    "private_reply_decision",
-    "silence_policy", "group_air_guard", "private_closing", "group_content_safety"]);
   const decisionViewSections = {
     response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
     tempo: ["group_continuation", "group_debounce", "private_debounce", "private_reply_decision", "wakeup_cold_group", "wakeup_fatigue"],
     safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
   };
+  const decisionSectionIds = new Set(Object.values(decisionViewSections).flat());
   const decisionSectionViews = Object.fromEntries(Object.entries(decisionViewSections)
     .flatMap(([view, sections]) => sections.map(section => [section, view])));
-  const perceptionSectionIds = new Set(["media_permissions", "context_image", "native_image", "image_narration",
-    "video_narration", "file_understanding", "forwards"]);
   const perceptionModuleSections = {
     overview: ["media_permissions"],
     image: ["context_image", "native_image", "image_narration"],
@@ -743,6 +809,9 @@ window.CompanionReplyPage = (() => {
     file: ["file_understanding"],
     forwards: ["forwards"],
   };
+  const perceptionSectionIds = new Set(Object.values(perceptionModuleSections).flat());
+  const perceptionSectionModules = Object.fromEntries(Object.entries(perceptionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
   function specFor(view) {
     const sections = spec.sections.filter(section => {
       if (view === "decision") return decisionSectionIds.has(section.id);
@@ -798,9 +867,75 @@ window.CompanionReplyPage = (() => {
   const expressionModuleSections = {
     "expression-text": ["segment", "style", "cleanup"],
     "expression-voice": ["voice", "voice_render", "voice_engine", "voice_limits",
-      "voice_primary", "voice_extra", "voice_channels"],
+      "voice_primary", "voice_extra", "voice_asmr", "voice_channels"],
     "expression-platform": ["components", "checks"],
   };
+  const expressionSectionModules = Object.fromEntries(Object.entries(expressionModuleSections)
+    .flatMap(([module, sections]) => sections.map(section => [section, module])));
+  const fieldToSection = new Map();
+  for (const section of spec.sections) {
+    for (const field of section.fields || []) {
+      if (!fieldToSection.has(field)) fieldToSection.set(field, section.id);
+    }
+  }
+  function sectionOfField(field) {
+    return fieldToSection.get(String(field || "")) || "";
+  }
+  /* 全站搜索路由单一事实源（SSOT）：直接由 expressionModuleSections /
+     decisionViewSections / perceptionModuleSections 实时推导，新增任意分区
+     （含语音折叠子组）后搜索路由自动同步，结构上消除重复硬编码表漂移。 */
+  function sectionRouteFor(sectionId) {
+    const raw = String(sectionId || "").trim();
+    if (!raw) return null;
+    const id = raw === "timing" ? "segment" : raw;
+    const decisionView = decisionSectionViews[id];
+    if (decisionView) {
+      return Object.freeze({next: "manage", tab: "decision", decisionView, root: "#decisionReplyWorkspace"});
+    }
+    const understandingTab = perceptionSectionModules[id];
+    if (understandingTab) {
+      return Object.freeze({next: "manage", tab: "understanding", understandingTab, root: "#contextImageWorkspace"});
+    }
+    const expressionModule = expressionSectionModules[id];
+    if (expressionModule === "expression-voice") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: "voice", root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-platform") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    if (expressionModule === "expression-text") {
+      return Object.freeze({next: "manage", tab: "expression", subtab: id, root: "#replyWorkspace", expressionModule});
+    }
+    return null;
+  }
+  function sectionRoutes() {
+    const out = {};
+    for (const id of [
+      ...Object.keys(decisionSectionViews),
+      ...Object.keys(perceptionSectionModules),
+      ...Object.keys(expressionSectionModules),
+    ]) {
+      const route = sectionRouteFor(id);
+      if (route) out[id] = route;
+    }
+    return Object.freeze(out);
+  }
+  function moduleSections() {
+    const freezeMap = source => Object.freeze(
+      Object.fromEntries(Object.entries(source).map(([key, list]) => [key, Object.freeze([...list])]))
+    );
+    return Object.freeze({
+      expressionModuleSections: freezeMap(expressionModuleSections),
+      decisionViewSections: freezeMap(decisionViewSections),
+      perceptionModuleSections: freezeMap(perceptionModuleSections),
+    });
+  }
+  function collapsibleGroupIds() {
+    return Object.freeze(spec.sections.filter(section => section.collapsible === true).map(section => section.id));
+  }
+  function openCollapsibleGroup(groupId) {
+    return Boolean(instance?.openCollapsibleGroup?.(groupId));
+  }
   const expressionModuleDefaults = {
     "expression-text": "segment",
     "expression-voice": "voice",
@@ -2645,8 +2780,7 @@ window.CompanionReplyPage = (() => {
   function selectSection(id, {scroll = true} = {}) {
     if (!root) return false;
     if (root.dataset?.replyView === "perception") {
-      const module = {media_permissions: "overview", context_image: "image", native_image: "image",
-        image_narration: "image", video_narration: "video", file_understanding: "file", forwards: "forwards"}[id];
+      const module = perceptionSectionModules[id];
       if (module) return setPerceptionModule(module);
     }
     if (root.dataset?.replyView === "decision" && decisionSectionViews[id]) {
@@ -2931,6 +3065,8 @@ window.CompanionReplyPage = (() => {
           : (choices[depField]?.[String(expected)] || String(expected));
       return {
         field: depField,
+        group: GROUP,
+        section: sectionOfField(depField),
         label: spec.labels[depField] || depField,
         expected,
         expectedLabel,
@@ -2938,6 +3074,8 @@ window.CompanionReplyPage = (() => {
     });
     if (!conditions.length) return null;
     return {
+      group: GROUP,
+      section: sectionOfField(field),
       field,
       label: spec.labels[field] || field,
       conditions,
@@ -2964,6 +3102,7 @@ window.CompanionReplyPage = (() => {
   }
 
   return {mount, unmount, choices, selectSection, setExpressionModule, setPerceptionModule, setDecisionView,
+    sectionRouteFor, sectionRoutes, moduleSections, sectionOfField, collapsibleGroupIds, openCollapsibleGroup,
     dependencyOf, visibilityRules,
     searchEntries,
     groupDebouncePresetStatusMeta, groupDebouncePresetBadgeMarkup,

@@ -402,6 +402,13 @@
 
 .soul-diff-scroll{
   overflow-x:auto;
+  -webkit-overflow-scrolling:touch;
+  background:
+    linear-gradient(to right, var(--t-surface-raised) 30%, transparent) left center / 24px 100% no-repeat local,
+    linear-gradient(to left, var(--t-surface-raised) 30%, transparent) right center / 24px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) left center / 12px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) right center / 12px 100% no-repeat scroll;
+  background-color:var(--t-surface-raised);
 }
 
 .soul-diff-table{
@@ -731,4 +738,11 @@
 
 :root[data-motion="off"] .soul-preset-item:hover{
   transform:none;
+}
+@media (max-width: 760px), (pointer: coarse){
+  .soul-btn,
+  .soul-chip,
+  .soul-text-input{
+    min-height:44px;
+  }
 }

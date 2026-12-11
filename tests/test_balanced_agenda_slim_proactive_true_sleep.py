@@ -388,7 +388,8 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
 
         async def dup_horizon(_env):
             return answered(json.dumps({"items": [
-                _plan_item("周末露营清单准备", datetime.combine(target_day, time(14, 0), SHANGHAI), 60, "整理帐篷和保温杯"),
+                _plan_item("周末露营清单准备", datetime.combine(target_day, time(14, 0), SHANGHAI), 60, "整理帐篷和保温杯")
+                | {"share_seed": "这段来自手动规划，不能进入共享日程备注。"},
                 _plan_item("周末露营清单准备整理", datetime.combine(target_day, time(16, 0), SHANGHAI), 45, "整理帐篷、保温杯与手电筒"),
             ]}, ensure_ascii=False))
 
@@ -400,6 +401,39 @@ class Pillar1BalancedAgendaTests(StateFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(h_res["saved"], 1)
         self.assertEqual(h_res["replaced"], 1)
         self.assertEqual(app.calendar.read(context, "old-horizon-camp")["state"], "cancelled")
+        self.assertFalse(any(record.get("planning", {}).get("share_seed") for record in app.calendar.records.list(context)))
+
+        async def role_horizon(_env):
+            start = datetime.combine(target_day + timedelta(days=1), time(14, 0), SHANGHAI)
+            item = _plan_item("整理手绘札记", start, 35, "给街角留一页速写。")
+            item["share_seed"] = "想留一页街角，\n把速写发到 drawer@example.com"
+            return answered(json.dumps({"items": [item]}, ensure_ascii=False))
+
+        self.model_behavior = role_horizon
+        automatic = await app.calendar_planning.run(
+            context, "原角色设定", mode="horizon", slot="horizon:share-seed-test", automatic=True,
+        )
+        self.assertEqual(automatic["state"], "succeeded", automatic)
+        record = next(item for item in app.calendar.records.list(context) if item["title"] == "整理手绘札记")
+        self.assertEqual(record["planning"]["share_seed_scope"], "role")
+        self.assertEqual(record["planning"]["share_seed"], "想留一页街角， 把速写发到 [REDACTED]")
+        self.assertEqual(record["sources"], [])
+
+        app.calendar.command(
+            context, identifier="legacy-window-plan", action="create", expected_revision=0,
+            operation_key="legacy-window-plan",
+            data=calendar_data(
+                title="以前的聊天安排",
+                detail="来自单一窗口的日程背景",
+                schedule=json.loads(encode(Schedule(datetime.combine(target_day, time(10, 0), SHANGHAI), "Asia/Shanghai"))),
+            ),
+            planning={"mode": "horizon", "reference_hints": [{"kind": "native_input"}]},
+        )
+        sourced_job = capture(
+            app.calendar_planning, context, "原角色设定", "horizon", "horizon:legacy-input-test", role_global=True,
+        )
+        self.assertFalse(sourced_job["allow_share_seed"])
+        self.assertIn("legacy-window-plan", {item["id"] for item in sourced_job["material"]["calendar"]})
 
         # Refine injects adjacent occurrences (previous tail + next timing) and wakes on prior slot.
         for cid, title, hh, mm, detail in (

@@ -136,3 +136,29 @@ test("a failed background read marks previous connection results as stale", asyn
   assert.equal(h.nodes.get("account-runtime-list").innerHTML, previous);
   assert.doesNotMatch(h.nodes.get("account-runtime-summary").textContent, /private failure/);
 });
+
+test("a faulted host displays its failure code and recovery even during a status refresh", () => {
+  const nodes = new Map();
+  const context = vm.createContext({
+    document: {getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, {textContent: "", dataset: {}});
+      return nodes.get(id);
+    }},
+  });
+  vm.runInContext(source.slice(0, source.indexOf("  let bridge = null;")) + `
+    let status = {}, host = {};
+    const isEnabled = () => true;
+    const isAccepting = () => false;
+    const paintStatusValue = (id, text) => { $(id).textContent = text; };
+    const renderAccountConnections = () => {};
+    const updateControls = () => {};
+    ${section("  function stateLabel(", "  function modelProviderName(")}
+    ${section("  function renderStatus(", "  function accountRuntimeReason(")}
+    globalThis.show = value => { status = value; renderStatus({showNotice:false}); };
+  })();`, context);
+  context.show({state:"faulted", failure_code:"host_dispatch_failed"});
+  assert.equal(nodes.get("runtime-state").textContent, "已因故障停止");
+  assert.match(nodes.get("safety-note").textContent, /host_dispatch_failed.*重新启动宿主/);
+  context.show({state:"faulted", failure_code:"supervisor_fenced"});
+  assert.match(nodes.get("safety-note").textContent, /当前接管的实例/);
+});

@@ -131,6 +131,32 @@ class StorageApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({method for route, _, methods, _ in self.api.routes()
                           if route == PREFIX for method in methods}, {"GET", "POST"})
 
+    async def test_status_counts_image_files_in_each_folder_of_the_current_runtime(self):
+        files = {
+            self.runtime_root / "media/conversation-images" / "original.png": b"image",
+            self.runtime_root / "media/generated-album/role-a" / "copy.png": b"image",
+            self.runtime_root / "media/generated-album/role-b" / "edited.png": b"edited copy",
+            self.runtime_root / "extensions/image/native_v2/media/images" / "artifact.png": b"image",
+            self.runtime_root / "extensions/image/endpoint_tests/media/images" / "test.png": b"test",
+            self.default_root / "installations/old/runtime/media/generated-album" / "old.png": b"old",
+        }
+        for path, content in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+        with patch("astrbot_host.storage_api.request", self.request):
+            response = await self.api.status()
+
+        self.assertEqual(response["status"], "ok", response)
+        inventory = response["data"]["inventory"]
+        self.assertEqual(inventory["image_files"], {
+            "conversation_images": {"files": 1, "bytes": 5},
+            "generated_album": {"files": 2, "bytes": 16},
+            "native_images": {"files": 1, "bytes": 5},
+        })
+        self.assertEqual(inventory["total_bytes"], sum(map(len, files.values())))
+        self.assertEqual({path: path.read_bytes() for path in files}, files)
+
     async def test_auto_backup_settings_are_bounded_and_preserved_for_old_clients(self):
         base = {"action": "save", "path": "", "backup_path": "",
                 "retention_count": 5, "retention_days": 30}

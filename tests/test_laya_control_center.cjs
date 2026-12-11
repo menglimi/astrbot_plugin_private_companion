@@ -418,9 +418,9 @@ test("1-click presets open confirmation modal with exact per-layer summary and f
   });
   await drain();
 
-  // Initial state matches rules_only across all 11 switches
+  // Initial state matches rules_only across all 11 available legacy switches (12 total slots incl. private_reply_decision_enabled)
   assert.match(h.root.innerHTML, /data-laya-preset="rules_only"/);
-  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 11 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>11 \/ 12 项<\/b>/);
   assert.match(h.root.innerHTML, /单次意图汇总加速/);
   assert.match(h.root.innerHTML, /QQ 消息气泡贴回应（回复前）/);
   assert.match(h.root.innerHTML, /全局与角色默认（推荐）/);
@@ -672,8 +672,13 @@ test("24h health pulse strip renders P50/P95 latency, success rate, breaker stat
   assert.match(h.root.innerHTML, /熔断：正常闭合/);
   assert.match(h.root.innerHTML, /单次意图汇总加速<\/span><b>48%<\/b>/);
   assert.match(h.root.innerHTML, /表达风格预判<\/span><b>32%<\/b>/);
-  assert.match(h.root.innerHTML, /后台状态与日记预筛<\/span><b>20%<\/b>/);
-  assert.doesNotMatch(h.root.innerHTML, /expression_style_preseal|state_background_gate/);
+  assert.match(h.root.innerHTML, /后台状态维护预筛<\/span><b>20%<\/b>/);
+  const pulseIdx = h.root.innerHTML.indexOf("data-laya-hub-pulse");
+  assert.ok(pulseIdx >= 0, "pulse strip must be rendered");
+  const pulseEnd = h.root.innerHTML.indexOf("data-laya-hub-presets", pulseIdx);
+  const pulseSlice = pulseEnd > pulseIdx ? h.root.innerHTML.slice(pulseIdx, pulseEnd) : h.root.innerHTML.slice(pulseIdx, pulseIdx + 2000);
+  assert.doesNotMatch(pulseSlice, /expression_style_preseal|state_background_gate/);
+  assert.doesNotMatch(h.root.innerHTML.replace(/<[^>]+>/g, " "), /expression_style_preseal|state_background_gate/);
   h.hub.unmount();
 });
 
@@ -873,7 +878,7 @@ test("sticky dirty bar CSS, desktop PiP collapse toggle with localStorage persis
   hub.hub.mount(hub.root, { scopeKind: "private", harassmentApi: "targets/t1/roles/r1/reply/harassment" });
   await drain();
   assert.match(hub.root.innerHTML, /data-manage="expression" data-manage-subtab="platform" data-page-anchor="qqReactionPolicySection"/);
-  assert.match(hub.root.innerHTML, /data-go="life" data-life-target="state" data-manage-subtab="patrol"/);
+  assert.match(hub.root.innerHTML, /data-go="life" data-life-target="state" data-state-view="home" data-state-field="background_gate_engine"/);
 
   // Simulate sibling subtab editing reply & rotating edit_token, then returning to Laya tab
   hub.stateStore["targets/t1/roles/r1/reply?layer=role"].edit_token = "N".repeat(64);
@@ -1005,7 +1010,7 @@ test("models-page Laya decision logs map all module sources to Chinese labels wi
   assert.ok(historyMatch, "must render model-laya-history list");
   const historyHtml = historyMatch[0];
   assert.match(historyHtml, /表达风格预判/);
-  assert.match(historyHtml, /后台状态与日记预筛/);
+  assert.match(historyHtml, /后台状态维护预筛/);
   assert.match(historyHtml, /QQ 空间动态分流/);
   assert.match(historyHtml, /主动开场预筛/);
   assert.match(historyHtml, /单次意图汇总加速/);
@@ -1031,7 +1036,7 @@ test("mixed-state detection switches to 自定义组合 and custom fine-tuning t
   assert.equal(h.registeredGuards.get("laya-control-center")?.dirty(), true);
   assert.match(h.root.innerHTML, /data-laya-preset="custom"/);
   assert.match(h.root.innerHTML, /当前：自定义组合/);
-  assert.match(h.root.innerHTML, /已调整 <strong>1<\/strong> 项模块策略/);
+  assert.match(h.root.innerHTML, /已调整 <strong data-laya-hub-dirty-count>1<\/strong> 项模块策略/);
 
   const postBefore = h.calls.filter(c => c.method === "POST").length;
   h.root.click("[data-laya-hub-save]", {});
@@ -1104,7 +1109,7 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.mount(h.root, { scopeKind: "group", harassmentApi: "" });
   await drain();
 
-  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 11 项<\/b>/);
+  assert.match(h.root.innerHTML, /本页可控：<b>3 \/ 12 项<\/b>/);
   assert.match(h.root.innerHTML, /仅私聊窗口生效/);
   assert.match(h.root.innerHTML, /当前后端未启用此模块开关/);
 
@@ -1129,7 +1134,7 @@ test("graceful partial-key handling when optional keys are absent and in group s
   h.hub.unmount();
 });
 
-test("auto-piggyback 6 gates reflect live Laya + parent feature + multimodal backend status", () => {
+test("auto-piggyback 10 gates reflect live Laya + parent feature + multimodal backend status", () => {
   const h = createHubHarness();
   const { buildAutoGatesState } = h.hub._helpers;
 
@@ -1140,8 +1145,8 @@ test("auto-piggyback 6 gates reflect live Laya + parent feature + multimodal bac
     imageReview: { phase: "ready", settings: { enable_group_nsfw_private_fallback: true } },
     proactive: { phase: "ready", settings: { enabled: true, enable_llm_proactive_persona_judge: true } },
   });
-  assert.equal(active.length, 6);
-  assert.ok(active.every(item => item.state === "active"), `Expected all 6 gates active: ${JSON.stringify(active)}`);
+  assert.equal(active.length, 10);
+  assert.ok(active.every(item => item.state === "active"), `Expected all 10 gates active: ${JSON.stringify(active)}`);
 
   const nonMm = buildAutoGatesState({
     laya: { phase: "ready", data: { enabled: true, mode: "remote", endpoint_configured: true, supports_multimodal: false } },
@@ -1153,6 +1158,10 @@ test("auto-piggyback 6 gates reflect live Laya + parent feature + multimodal bac
   const byId = Object.fromEntries(nonMm.map(item => [item.id, item]));
   assert.equal(byId.followup_guard.state, "active");
   assert.equal(byId.role_intervention.state, "active");
+  assert.equal(byId.conversation.state, "active");
+  assert.equal(byId.expression_style_preseal.state, "active");
+  assert.equal(byId.dsh_completion.state, "active");
+  assert.equal(byId.external_plugin.state, "active");
   assert.equal(byId.private_closing.state, "parent_off");
   assert.equal(byId.group_repeat.state, "parent_off");
   assert.equal(byId.image_review_gate.state, "parent_off");
@@ -1452,7 +1461,8 @@ test("sandbox translates all backend English verdicts, statuses, summaries, sour
   assert.equal(helpers.routeMissing({ status: 404 }), true);
   assert.equal(helpers.routeMissing({ code: "route_not_found" }), true);
   assert.equal(helpers.routeMissing({ message: "Not Found" }), true);
-  assert.match(readPage("search-engine.js"), /全部 11 项 Laya \/ JEV/);
+  assert.doesNotMatch(readPage("search-engine.js"), /全部 11 项 Laya \/ JEV/);
+  assert.match(readPage("search-engine.js"), /全部模块 Laya \/ JEV/);
   h.hub.unmount();
 });
 

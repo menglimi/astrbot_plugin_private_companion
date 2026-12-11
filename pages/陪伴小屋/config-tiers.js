@@ -305,6 +305,13 @@
       voice_segment_mode: "advanced",
       voice_max_speech_chars: "advanced",
       voice_direction_mode: "advanced",
+      voice_asmr_enabled: "advanced",
+      voice_asmr_mode: "advanced",
+      voice_asmr_reference_id: "advanced",
+      voice_asmr_dsp_profile: "advanced",
+      voice_asmr_ear_motion: "expert",
+      voice_asmr_qq_stereo_mode: "expert",
+      voice_asmr_room_tone: "expert",
       voice_cooldown_seconds: "advanced",
       voice_timeout_seconds: "expert",
       voice_private_zh_provider_id: "expert",
@@ -604,7 +611,7 @@
     return `${String(group || "")}::${String(section || "")}::${String(field || "")}::${String(tab || "")}`;
   }
 
-  function penetrate(target = {}) {
+  function penetrate(target = {}, { silent = false } = {}) {
     const g = String(target.group || "");
     const s = String(target.section || "");
     const f = String(target.field || "");
@@ -615,8 +622,18 @@
     if (g && s) penetratedTargets.add(penetrationKey({ group: g, section: s }));
     if (f) penetratedTargets.add(penetrationKey({ field: f }));
     if (t) penetratedTargets.add(penetrationKey({ tab: t }));
-    emitChange(getTier(), getTier(), "search_penetration");
+    if (!silent) emitChange(getTier(), getTier(), "search_penetration");
     return true;
+  }
+
+  function penetrateMany(targets = []) {
+    if (!Array.isArray(targets) || !targets.length) return false;
+    let changed = false;
+    for (const target of targets) {
+      if (penetrate(target, { silent: true })) changed = true;
+    }
+    if (changed) emitChange(getTier(), getTier(), "search_penetration");
+    return changed;
   }
 
   function isPenetrated({ group = "", section = "", field = "", tab = "" } = {}) {
@@ -1098,6 +1115,7 @@
     filterFields,
     evaluateNavVisibility,
     penetrate,
+    penetrateMany,
     isPenetrated,
     clearPenetration,
     setGroupExpanded,

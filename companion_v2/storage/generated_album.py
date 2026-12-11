@@ -78,8 +78,8 @@ def generated_album_root(data_root: Path) -> Path:
     if album_root.is_symlink():
         raise ValueError("generated album root cannot be a symlink")
     resolved = album_root.resolve()
-    if not resolved.is_relative_to(root):
-        raise ValueError("generated album root escapes data root")
+    if resolved != album_root:
+        raise ValueError("generated album root resolves to another directory")
     return resolved
 
 
@@ -100,9 +100,18 @@ def role_album_dir(data_root: Path, role_id: str | None = None, *, owner: str | 
     if candidate.is_symlink():
         raise ValueError("generated album role folder cannot be a symlink")
     resolved = candidate.resolve()
-    if resolved == base or resolved.parent != base or not resolved.is_relative_to(base):
-        raise ValueError("generated album role folder escapes album root")
+    if resolved != candidate:
+        raise ValueError("generated album role folder resolves to another directory")
     return resolved
+
+
+def prepare_album_folder(data_root: Path, role_id: str | None, *, owner: str | None = None) -> Path:
+    """Create the album directory and verify its actual path before use."""
+    target = role_album_dir(data_root, role_id, owner=owner)
+    target.mkdir(parents=True, exist_ok=True)
+    if role_album_dir(data_root, role_id, owner=owner) != target:
+        raise ValueError("generated album directory has moved")
+    return target
 
 
 def album_short_id(image_id: str) -> str:
@@ -221,16 +230,7 @@ def sync_generated_album_folder(
     owner: str | None = None,
 ) -> dict:
     """Incrementally materialize missing generated album entries for one role."""
-    base = generated_album_root(data_root)
-    target = role_album_dir(data_root, role_id, owner=owner)
-    target.mkdir(parents=True, exist_ok=True)
-    # Re-verify containment after directory creation in case of symlink swaps.
-    resolved_target = target.resolve()
-    if role_id is not None and isinstance(role_id, str) and role_id.strip():
-        if resolved_target == base or resolved_target.parent != base or not resolved_target.is_relative_to(base):
-            raise ValueError("generated album role folder escapes album root")
-    elif not resolved_target.is_relative_to(Path(data_root).resolve()):
-        raise ValueError("generated album root escapes data root")
+    resolved_target = prepare_album_folder(data_root, role_id, owner=owner)
 
     with _ALBUM_SYNC_LOCK:
         existing, paths_by_size = _existing_album_files(resolved_target)

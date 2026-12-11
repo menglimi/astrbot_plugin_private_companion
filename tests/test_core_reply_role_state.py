@@ -36,6 +36,7 @@ class Event:
 
 class CoreReplyRoleStateTests(unittest.IsolatedAsyncioTestCase):
     async def test_state_snapshot_is_composed_and_sent_as_temporary_provider_context(self):
+        lease = {"activity": "整理未读手稿", "remaining_minutes": 15}
         simulation = {
             "state": "saved",
             "revision": 4,
@@ -51,6 +52,8 @@ class CoreReplyRoleStateTests(unittest.IsolatedAsyncioTestCase):
                 "conditions": [],
             },
             "mood_dynamics": {"neutral": True},
+            "life_lease": lease,
+            "active_episode": dict(lease),
         }
         intensity_material = ContextContribution(
             "synthetic-role-state-intensity", "role.state", "role_state_intensity",
@@ -134,6 +137,9 @@ class CoreReplyRoleStateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("角色自己的状态不表示用户也有同样经历", prompt.context_instruction)
                 if scope_kind is ScopeKind.GROUP:
                     self.assertIn("group_speaker", prompt.sections)
+                else:
+                    self.assertEqual(prompt.context_instruction.count(lease["activity"]), 1)
+                    self.assertNotIn(lease["activity"], prompt.stable_instruction)
 
                 event = Event()
                 event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": {
@@ -184,6 +190,8 @@ class CoreReplyRoleStateTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("role_state", disabled_prompt.sections)
                     self.assertNotIn("角色当前状态", disabled_prompt.context_instruction)
                     owner_enabled["value"] = True
+                else:
+                    self.assertEqual(request_text.count(lease["activity"]), 1)
 
     def test_group_injection_uses_only_the_current_collective_reply_authorization(self):
         scope = ScopeRef("test-install", "qq-main", ScopeKind.GROUP, "group-1",

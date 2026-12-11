@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from companion_v2.agenda.models import Schedule
 from companion_v2.agenda.planning import planning_profile
 from companion_v2.agenda.planning_inputs import capture
-from companion_v2.agenda.planning_output import intervals_overlap, parse_output
+from companion_v2.agenda.planning_output import intervals_overlap, parse_intervention, parse_output
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import encode
 from companion_v2.model_gateway.routing import configuration_fields
@@ -230,6 +230,21 @@ class SingleTimelineAgendaNoOverlapTests(StateFixture, unittest.IsolatedAsyncioT
         self.assertTrue(
             intervals_overlap(occ_start, occ_end, occ_start + timedelta(minutes=20), occ_end + timedelta(minutes=10))
         )
+
+    def test_intervention_creation_cannot_persist_or_project_a_private_share_seed(self):
+        at = datetime(2026, 4, 15, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+        job = {"at": at, "end": at + timedelta(days=1),
+               "settings": {"planning_timezone": "Asia/Shanghai", "planning_max_items": 4},
+               "material": {"calendar": []}, "calendar_refs": {}, "allow_share_seed": True}
+        result, rejected = parse_intervention({"changes": [{
+            "action": "create", "title": "留出午休", "detail": "休息一会",
+            "start": (at + timedelta(hours=2)).isoformat(), "minutes": 25,
+            "share_seed": "本窗口私聊里的内容",
+        }]}, job)
+        self.assertEqual(rejected, ())
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("share_seed", json.dumps(result[0], ensure_ascii=False))
+        self.assertNotIn("本窗口私聊里的内容", json.dumps(result[0], ensure_ascii=False))
 
     async def test_commit_time_cancels_stale_unstarted_overlap_and_drops_immutable_overlap(self):
         tz = ZoneInfo("Asia/Shanghai")

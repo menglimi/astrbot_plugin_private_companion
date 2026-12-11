@@ -15,6 +15,7 @@ from companion_v2.model_gateway.models import ProviderResponse
 from companion_v2.role_work.reader import reading_profile
 from companion_v2.role_work.life.management import RoleLifeManagement
 from companion_v2.role_work.models import RoleActivityState as State
+from companion_v2.role_work.journal import JournalContext, JournalDerivatives, JournalDraft, JournalKey, JournalKind, JournalRef
 from companion_v2.role_work.journal.writing import writing_profiles
 from tests.test_host_application import HostFixture
 from tests.test_management_access import SCOPE
@@ -90,6 +91,51 @@ class LifeFixture(HostFixture):
 
 
 class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_privately_realigns_exact_confirmed_revisions_and_preserves_the_original_body(self):
+        await self.setup_life()
+        journal = self.app.role_journal
+        today = self.clock.now().date()
+        keys = tuple(JournalKey(self.manager.owner, JournalKind.DIARY, (today - timedelta(days=offset)).isoformat())
+                     for offset in (2, 1, 0))
+        original, child, grandchild = keys
+        for index, key in enumerate(keys):
+            deps = (JournalRef(keys[index - 1], 1),) if index else ()
+            draft = JournalDraft(JournalContext(key, SCOPE, "Asia/Shanghai"), body=f"第 {index} 篇日记", journals=deps)
+            journal.save(draft, expected_revision=0, operation_id=f"fixture-journal-{index}")
+        derived = JournalDerivatives(JournalRef(child, 1), summary="旧索引")
+        journal.save_derivatives(derived, operation_id="fixture-child-derivative")
+
+        def view(key):
+            return next(item for item in self.status()["journals"] if item["local_date"] == key.local_date)
+
+        self.assertTrue((await self.command("edit", view(original), body="更正正文。")).is_success)
+        item = view(child)
+        pending = item["unavailable_details"]["realign_token"]
+        self.assertIsNone(item["body"])
+        self.assertFalse(view(grandchild)["unavailable_details"].get("realign_token"))
+        self.assertTrue((await self.command("edit", view(original), body="再次更正正文。")).is_success)
+        stale = await self.command("realign_journal_dependencies", item, dependency_token=pending)
+        self.assertEqual(stale.failure.code, "journal_realign_stale")
+        self.assertEqual(journal.head(child).revision, 1)
+
+        current = view(child)["unavailable_details"]["realign_token"]
+        args = {"dependency_token": current, "operation_key": "confirmed-realign"}
+        resolved = await self.command("realign_journal_dependencies", item, **args)
+        self.assertTrue(resolved.is_success, resolved)
+        self.assertTrue((await self.command("realign_journal_dependencies", item, **args)).unwrap()["replayed"])
+        entry = journal.get(child)
+        self.assertEqual(entry.reference.revision, 2)
+        self.assertEqual(entry.draft.body, "第 1 篇日记")
+        self.assertEqual(entry.draft.journals, (JournalRef(original, 3),))
+        self.assertIsNone(journal.derivatives(child))
+        child_receipt = journal.operation_receipt(resolved.unwrap()["operation_id"] + ":realign", owner=self.manager.owner)
+        self.assertEqual(child_receipt.action, "realign_dependencies")
+
+        pending = view(grandchild)["unavailable_details"]["realign_token"]
+        result = await self.command("realign_journal_dependencies", view(grandchild), dependency_token=pending)
+        self.assertTrue(result.is_success, result)
+        self.assertEqual(journal.get(grandchild).draft.journals, (JournalRef(child, 2),))
+
     async def test_a_snoozed_sleep_is_checked_again_by_the_host(self):
         await self.setup_life()
         await self.configure(sleep_enabled=False)
@@ -244,14 +290,14 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
 
         await self.setup_life()
         today = self.clock.now().date()
-        dates = [(today - timedelta(days=offset)).isoformat() for offset in (3, 2, 1)]
+        dates = [(today - timedelta(days=offset)).isoformat() for offset in (4, 3, 2, 1)]
         targets = [
             self.app.journal_triggers.target(
                 self.task_context, JournalKind.DIARY, local_date, "Asia/Shanghai",
             )
             for local_date in dates
         ]
-        first, second, third = targets
+        first, second, third, fourth = targets
         self.app.role_journal.save(
             JournalDraft(first, body="原始来源日记。"),
             expected_revision=0,
@@ -278,8 +324,16 @@ class LifeRuntimeTests(LifeFixture, unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        (await self.command("edit", before_edit, body="更正后的来源日记。" )).unwrap()
+        (await self.command("edit", before_edit, body="更正后的来源日记。")).unwrap()
+        self.app.role_journal.save(
+            JournalDraft(fourth, body="引用更正后的来源日记。", journals=(JournalRef(first.key, 2),)),
+            expected_revision=0,
+            operation_id="dependency-new-revision",
+        )
         after_edit = self.status()["journals"]
+        source = next(item for item in after_edit if item["local_date"] == dates[0])
+        self.assertEqual(source["dependent_journal_count"], 1)
+        self.assertEqual(source["dependent_journals"], [{"kind": "diary", "local_date": dates[3]}])
         hidden = next(item for item in after_edit if item["local_date"] == dates[1])
         self.assertEqual(hidden["unavailable_reason"], "journal_dependency_changed")
         self.assertEqual(

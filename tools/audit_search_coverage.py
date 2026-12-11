@@ -227,6 +227,11 @@ function makeSandbox() {
     requestAnimationFrame: cb => cb(),
     matchMedia: windowObj.matchMedia,
     localStorage: { getItem: () => null, setItem(){}, removeItem(){} },
+    sessionStorage: { getItem: () => null, setItem(){}, removeItem(){} },
+    crypto: { randomUUID: () => "audit-uuid-0000" },
+    CSS: { escape: s => String(s).replace(/["\\]/g, "\\$&") },
+    Event: class { constructor(type){ this.type = type; } },
+    CustomEvent: class { constructor(type, opts){ this.type = type; this.detail = opts?.detail; } },
     MutationObserver: class { observe() {} disconnect() {} },
     WeakMap,
     WeakSet,
@@ -257,6 +262,8 @@ function makeSandbox() {
     "shell.js",
     "page-guards.js",
     "search-engine.js",
+    "config-tiers.js",
+    "workbench-page.js",
     "config-editor.js",
     "reply-page.js",
     "host-options-page.js",
@@ -268,7 +275,9 @@ function makeSandbox() {
     "models-page.js",
     "image-materials-page.js",
     "maintenance-page.js",
+    "laya-control-center.js",
     "decision-page.js",
+    "understanding-page.js",
     "role-profile-transfer.js",
   ];
   const eagerFiles = moduleFiles.filter(f => !lazyScriptSet.has(f));
@@ -453,10 +462,97 @@ if (visBlockMatch) {
   }
 }
 
-const VALID_MODELS_TABS = new Set(["fn", "voice", "image", "search", "laya", "pricing", "quota"]);
-const VALID_MODELS_SUBS = new Set(["cfg", "pol"]);
-const VALID_MODELS_POL_MODES = new Set(["kw", "peak", "refuse"]);
+const VALID_MODELS_TABS = new Set(win.CompanionModelsPage?.MODEL_TABS || ["fn", "voice", "image", "search", "laya", "pricing", "quota"]);
+const VALID_MODELS_SUBS = new Set(win.CompanionModelsPage?.MODEL_SUBS || ["cfg", "pol"]);
+const VALID_MODELS_POL_MODES = new Set(win.CompanionModelsPage?.MODEL_POL_MODES || ["kw", "peak", "refuse"]);
+const VALID_DECISION_VIEWS = new Set(win.CompanionDecisionPage?.VALID_VIEWS || ["overview", "laya", "response", "tempo", "safety", "guard", "group"]);
+const VALID_UNDERSTANDING_TABS = new Set(win.CompanionUnderstandingPage?.VALID_TABS || ["overview", "image", "video", "file", "web", "forwards"]);
+const VALID_CONTACT_VIEWS = new Set(win.CompanionContactPage?.VALID_VIEWS || ["dial", "purposes", "morning", "budgets", "gates", "sources", "materials"]);
 const VALID_MAINT_SUBTABS = new Set(["overview", "diagnostics", "delivery", "reply-diagnostics", "delivery-audit", "cache", "efficiency", "recent", "prompts", "system-prompts", "logs", "patrol"]);
+
+/* Gate 6 helpers: extract every mounted config editor root (configEditors AND mountConfigEditor AND identitySettingsSpecs) */
+const appSrcText = readPage("app.js");
+const mountedGroupToRoots = new Map();
+const recordMountedRoot = (rootId, groupList) => {
+  if (!rootId) return;
+  for (const grp of groupList) {
+    if (!grp) continue;
+    if (!mountedGroupToRoots.has(grp)) mountedGroupToRoots.set(grp, new Set());
+    mountedGroupToRoots.get(grp).add(rootId);
+  }
+};
+for (const m of appSrcText.matchAll(/\b(?:configEditors|mountConfigEditor)\s*\(\s*['"]([A-Za-z0-9_-]+)['"]\s*,\s*\[([^\]]+)\]/g)) {
+  const rootId = m[1];
+  const groups = [...m[2].matchAll(/['"]([^'"]+)['"]/g)].map(g => g[1]);
+  recordMountedRoot(rootId, groups);
+}
+for (const specItem of vm.runInContext("Object.values(identitySettingsSpecs)", ctx) || []) {
+  if (specItem && specItem.id && Array.isArray(specItem.kinds)) {
+    recordMountedRoot(specItem.id, specItem.kinds);
+  }
+}
+/* Also recognize mountConfigEditor(workspaceId, ['busy_gate','group_participation','life'], ...) dynamic wrapper */
+for (const id of ["replyGateConfigWorkspace", "decisionGateWorkspace"]) {
+  recordMountedRoot(id, ["busy_gate", "group_participation", "life"]);
+}
+const replyModSections = win.CompanionReplyPage?.moduleSections?.() || null;
+if (typeof win.CompanionReplyPage?.sectionRouteFor !== "function" || !replyModSections) {
+  errors.push("Gate 6: CompanionReplyPage.sectionRouteFor / moduleSections SSOT missing");
+}
+const replySearchFnMatch = appSrcText.match(/function replySearchLocation\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
+if (!replySearchFnMatch || !replySearchFnMatch[1].includes("sectionRouteFor")) {
+  errors.push("Gate 6: app.js replySearchLocation must delegate to CompanionReplyPage.sectionRouteFor() SSOT");
+}
+if (replySearchFnMatch && /\b(?:voiceSections|platformSections)\s*=/.test(replySearchFnMatch[1])) {
+  errors.push("Gate 6: app.js replySearchLocation still contains duplicated hardcoded section arrays");
+}
+if (replyModSections) {
+  const { expressionModuleSections = {}, decisionViewSections = {}, perceptionModuleSections = {} } = replyModSections;
+  for (const [mod, secList] of Object.entries(expressionModuleSections)) {
+    for (const sec of secList) {
+      const rt = win.CompanionReplyPage.sectionRouteFor(sec);
+      if (!rt || rt.tab !== "expression" || rt.expressionModule !== mod || rt.root !== "#replyWorkspace") {
+        errors.push(`Gate 6 SSOT drift: reply section "${sec}" belongs to ${mod}, but sectionRouteFor returned ${JSON.stringify(rt)}`);
+      }
+    }
+  }
+  for (const [view, secList] of Object.entries(decisionViewSections)) {
+    for (const sec of secList) {
+      const rt = win.CompanionReplyPage.sectionRouteFor(sec);
+      if (!rt || rt.tab !== "decision" || rt.decisionView !== view || rt.root !== "#decisionReplyWorkspace") {
+        errors.push(`Gate 6 SSOT drift: decision section "${sec}" belongs to ${view}, but sectionRouteFor returned ${JSON.stringify(rt)}`);
+      }
+    }
+  }
+  for (const [mod, secList] of Object.entries(perceptionModuleSections)) {
+    for (const sec of secList) {
+      const rt = win.CompanionReplyPage.sectionRouteFor(sec);
+      if (!rt || rt.tab !== "understanding" || rt.understandingTab !== mod || rt.root !== "#contextImageWorkspace") {
+        errors.push(`Gate 6 SSOT drift: understanding section "${sec}" belongs to ${mod}, but sectionRouteFor returned ${JSON.stringify(rt)}`);
+      }
+    }
+  }
+}
+const decisionViewAllowedRoots = {
+  overview: new Set(["decisionReplyWorkspace", "groupParticipationConfigWorkspace", "groupInterjectionConfigWorkspace", "decisionGateWorkspace"]),
+  laya: new Set(["layaControlCenter", "decisionWorkspace"]),
+  response: new Set(["decisionReplyWorkspace"]),
+  tempo: new Set(["decisionReplyWorkspace"]),
+  safety: new Set(["decisionReplyWorkspace", "groupParticipationConfigWorkspace"]),
+  guard: new Set(["decisionHarassmentWorkspace", "decisionWorkspace"]),
+  group: new Set(["groupParticipationConfigWorkspace", "groupInterjectionConfigWorkspace"]),
+};
+const understandingTabAllowedRoots = {
+  overview: new Set(["contextImageWorkspace"]),
+  image: new Set(["contextImageWorkspace"]),
+  video: new Set(["contextImageWorkspace"]),
+  file: new Set(["contextImageWorkspace"]),
+  web: new Set(["webUnderstandingWorkspace"]),
+  forwards: new Set(["contextImageWorkspace", "forwardIntakeWorkspace"]),
+};
+const configSpecGroups = new Set(Object.keys(win.CompanionConfigEditors?.spec || {}));
+const configEditorDedicatedExclusions = new Set(["proactive.contact", "memory", "role.state", "relationship_profile"]);
+let gate6CheckedEntries = 0;
 
 const tuningCatalogKeys = new Set((catalog.performance_tuning || []).map(item => item && item.key).filter(Boolean));
 const byField = new Set(entries.map(r => r.entry.field));
@@ -557,6 +653,83 @@ for (const r of entries) {
     }
   }
 
+  /* Gate 6: Bi-directional Subtab/Module Route Consistency across EVERY searchableConfigEntries() item */
+  gate6CheckedEntries += 1;
+  if (g === "conversation.presentation" && replyModSections) {
+    const expectedRoute = win.CompanionReplyPage.sectionRouteFor(r.entry.section);
+    if (!expectedRoute) {
+      errors.push(`Gate 6: conversation.presentation.${field} section "${r.entry.section}" has no SSOT route in CompanionReplyPage.sectionRouteFor()`);
+    } else {
+      for (const prop of ["tab", "root", "expressionModule", "decisionView", "understandingTab"]) {
+        if ((loc[prop] || "") !== (expectedRoute[prop] || "")) {
+          errors.push(`Gate 6 route mismatch for ${g}.${field} (section=${r.entry.section}): loc.${prop}=${JSON.stringify(loc[prop])} !== SSOT ${JSON.stringify(expectedRoute[prop])}`);
+        }
+      }
+      if (loc.expressionModule) {
+        const owned = replyModSections.expressionModuleSections[loc.expressionModule] || [];
+        if (!owned.includes(r.entry.section)) {
+          errors.push(`Gate 6 bi-directional expressionModule mismatch: ${g}.${field} section "${r.entry.section}" is NOT rendered in ${loc.expressionModule}`);
+        }
+      }
+      if (loc.decisionView) {
+        const owned = replyModSections.decisionViewSections[loc.decisionView] || [];
+        if (!owned.includes(r.entry.section)) {
+          errors.push(`Gate 6 bi-directional decisionView mismatch: ${g}.${field} section "${r.entry.section}" is NOT rendered in decisionView=${loc.decisionView}`);
+        }
+      }
+      if (loc.understandingTab) {
+        const owned = replyModSections.perceptionModuleSections[loc.understandingTab] || [];
+        if (!owned.includes(r.entry.section)) {
+          errors.push(`Gate 6 bi-directional understandingTab mismatch: ${g}.${field} section "${r.entry.section}" is NOT rendered in understandingTab=${loc.understandingTab}`);
+        }
+      }
+    }
+  }
+  if (g === "proactive.contact") {
+    const expectedView = win.CompanionContactPage?.viewForField?.(field, r.entry.section);
+    if (!loc.contactView || loc.contactView !== expectedView || !VALID_CONTACT_VIEWS.has(loc.contactView)) {
+      errors.push(`Gate 6 contactView mismatch for ${g}.${field}: got "${loc.contactView}", expected "${expectedView}"`);
+    }
+  }
+  if (g === "conversation.perception") {
+    const expectedNative = win.CompanionNativePerceptionPage?.routeForField?.(field, r.entry.section);
+    if (!expectedNative || loc.root !== expectedNative.root || loc.perceptionTab !== expectedNative.perceptionTab) {
+      errors.push(`Gate 6 native perception route mismatch for ${g}.${field}: got ${JSON.stringify({root: loc.root, perceptionTab: loc.perceptionTab})}, expected ${JSON.stringify(expectedNative)}`);
+    }
+  }
+  if (loc.decisionView) {
+    if (!VALID_DECISION_VIEWS.has(loc.decisionView)) {
+      errors.push(`Gate 6 invalid decisionView "${loc.decisionView}" for ${g}.${field}`);
+    } else if (loc.root && loc.root.startsWith("#")) {
+      const rootId = loc.root.slice(1);
+      const allowedRoots = decisionViewAllowedRoots[loc.decisionView];
+      if (allowedRoots && !allowedRoots.has(rootId)) {
+        errors.push(`Gate 6 decisionView root mismatch: ${loc.root} is NOT mounted in decisionView="${loc.decisionView}" for ${g}.${field}`);
+      }
+    }
+  }
+  if (loc.understandingTab) {
+    if (!VALID_UNDERSTANDING_TABS.has(loc.understandingTab)) {
+      errors.push(`Gate 6 invalid understandingTab "${loc.understandingTab}" for ${g}.${field}`);
+    } else if (loc.root && loc.root.startsWith("#")) {
+      const rootId = loc.root.slice(1);
+      const allowedRoots = understandingTabAllowedRoots[loc.understandingTab];
+      if (allowedRoots && !allowedRoots.has(rootId)) {
+        errors.push(`Gate 6 understandingTab root mismatch: ${loc.root} is NOT mounted in understandingTab="${loc.understandingTab}" for ${g}.${field}`);
+      }
+    }
+  }
+  if (loc.contactView && !VALID_CONTACT_VIEWS.has(loc.contactView)) {
+    errors.push(`Gate 6 invalid contactView "${loc.contactView}" for ${g}.${field}`);
+  }
+  if (configSpecGroups.has(g) && !configEditorDedicatedExclusions.has(g) && loc.root && loc.root.startsWith("#")) {
+    const rootId = loc.root.slice(1);
+    const mountedRoots = mountedGroupToRoots.get(g);
+    if (!mountedRoots || !mountedRoots.has(rootId)) {
+      errors.push(`Gate 6 unmounted config-editor root: ${loc.root} is not mounted for group "${g}" via configEditors() or mountConfigEditor() (field=${field})`);
+    }
+  }
+
   /* Blind spot 2: No plugin_config.* entry may pass a raw dotted field to waitAndFocusTarget without selector/targetField/workspaceFocus */
   if (g.startsWith("plugin_config.") && field.includes(".") && !loc.selector && !loc.targetField && !loc.workspaceFocus) {
     errors.push(`Unresolved dotted plugin_config field (will 4s-timeout): ${g}.${field}`);
@@ -564,7 +737,11 @@ for (const r of entries) {
 
   /* Verify static attribute selectors referenced by entries actually exist in page JS sources */
   if (typeof loc.selector === "string" && loc.selector) {
-    const firstPart = loc.selector.split(",")[0].trim();
+    const selectorParts = vm.runInContext(`splitCssSelectorList(${JSON.stringify(loc.selector)})`, ctx);
+    if (selectorParts.length > 1 && loc.root && selectorParts[0] === loc.root) {
+      errors.push(`Comma-selector ancestor trap: ${g}.${field} lists root container "${loc.root}" first before trailing selectors (${loc.selector})`);
+    }
+    const firstPart = (selectorParts[0] || loc.selector.split(",")[0]).trim();
     const dataAttrMatch = firstPart.match(/^\[(data-[a-z0-9-]+)(?:="([^"]+)")?\]$/i);
     if (dataAttrMatch) {
       const [, attrName, attrVal] = dataAttrMatch;
@@ -903,6 +1080,471 @@ if (!guoluHits.some(h => {
   errors.push(`Live search for "guolu" did not rank any 过滤 entry in top 5: ${JSON.stringify(guoluHits.map(h => h.kind === "page" ? h.data[0] : h.entry.label))}`);
 }
 
+/* Gate 7: Collapsible & Cross-Section Dependency Jump Integrity across all 3 tiers (core / advanced / expert) */
+const tiersApi = win.CompanionConfigTiers;
+const wbApi = win.CompanionWorkbench;
+const penetratorApi = win.CompanionSearchPenetrator;
+const TIERS_TO_VERIFY = ["core", "advanced", "expert"];
+let gate7CollapsibleChecked = 0;
+let gate7DependencyChecked = 0;
+
+if (!tiersApi || !wbApi || typeof wbApi.openCollapsibleGroup !== "function" || !penetratorApi) {
+  errors.push("Gate 7: CompanionConfigTiers / CompanionWorkbench.openCollapsibleGroup / CompanionSearchPenetrator required");
+} else {
+  const realReplyCollapsible = (win.CompanionReplyPage?.collapsibleGroupIds?.() || []).map(sec => ({
+    group: "conversation.presentation",
+    section: sec,
+  }));
+  const realCfgCollapsible = win.CompanionConfigEditors?.collapsibleGroupIds?.() || [];
+  const collapsibleTargets = [...realReplyCollapsible, ...realCfgCollapsible];
+
+  /* 7a-1: Verify every declared collapsible: true group resolves to its owning subtab & penetrates across all 3 tiers */
+  for (const item of collapsibleTargets) {
+    const matchingEntries = entries.filter(r => r.entry.group === item.group && r.entry.section === item.section);
+    if (!matchingEntries.length) {
+      errors.push(`Gate 7: collapsible group ${item.group}.${item.section} has 0 searchable entries`);
+      continue;
+    }
+    for (const tier of TIERS_TO_VERIFY) {
+      tiersApi._resetForTest();
+      tiersApi.setTier(tier);
+      const sample = matchingEntries[0];
+      const loc = sample.location;
+      if (!loc || !loc.tab || !loc.root) {
+        errors.push(`Gate 7 (${tier}): collapsible group ${item.group}.${item.section} missing target location`);
+        continue;
+      }
+      penetratorApi.revealSetting(sample.entry, loc);
+      const fieldTier = tiersApi.classifyField({
+        group: sample.entry.group,
+        section: sample.entry.section,
+        field: loc.targetField || sample.entry.field,
+        navTab: loc.tab,
+      });
+      if (tiersApi.tierRank(fieldTier) > tiersApi.tierRank(tier)) {
+        const ok = tiersApi.isPenetrated({
+          group: sample.entry.group,
+          section: sample.entry.section,
+          field: loc.targetField || sample.entry.field,
+          tab: loc.tab,
+        });
+        if (!ok) {
+          errors.push(`Gate 7 (${tier}): collapsible entry ${item.group}.${sample.entry.field} failed tier penetration`);
+        }
+      }
+    }
+    gate7CollapsibleChecked += 1;
+  }
+
+  /* 7a-2: Live workbench simulation verifying openCollapsibleGroup persists across async adopt/paint re-renders in all 3 tiers */
+  const synthGroupIds = collapsibleTargets.length
+    ? collapsibleTargets.map(c => c.section)
+    : ["_audit_collapsible"];
+  for (const tier of TIERS_TO_VERIFY) {
+    tiersApi._resetForTest();
+    tiersApi.setTier(tier);
+    const detailsStubs = new Map();
+    const makeMockRoot = () => ({
+      isConnected: true,
+      innerHTML: "",
+      addEventListener() {},
+      removeEventListener() {},
+      contains: () => true,
+      closest: () => null,
+      querySelector(sel) {
+        const m = String(sel || "").match(/details\[data-wb-group="([^"]+)"\]/);
+        if (m) {
+          if (!detailsStubs.has(m[1])) {
+            detailsStubs.set(m[1], { tagName: "DETAILS", open: false, dataset: { wbGroup: m[1] } });
+          }
+          return detailsStubs.get(m[1]);
+        }
+        return null;
+      },
+      querySelectorAll: () => [],
+    });
+    const hostNode = makeMockRoot();
+    /* Use real core field (voice_enabled) + expert field (voice_extra_prompt) under conversation.presentation
+       so the collapsible card renders natively in core/advanced/expert without penetration, verifying
+       starts-collapsed -> openCollapsibleGroup -> survives async adopt/paint re-render across all 3 tiers. */
+    const firstId = synthGroupIds[0];
+    const sectionsDef = [{
+      id: firstId,
+      title: "折叠分组审计",
+      collapsible: true,
+      openWhenField: "voice_enabled",
+      fields: ["voice_enabled", "voice_extra_prompt"],
+    }];
+    const fieldsPayload = {
+      voice_enabled: { kind: "bool", value: false, default: false, editable: ["role"] },
+      voice_extra_prompt: { kind: "text", value: "", default: "", editable: ["role"] },
+    };
+    const settingsPayload = { voice_enabled: false, voice_extra_prompt: "" };
+    const labelsDef = { voice_enabled: "启用语音朗读", voice_extra_prompt: "语音表达偏好" };
+    const visDef = { voice_extra_prompt: { voice_enabled: true } };
+    const inst = wbApi.create({
+      group: "conversation.presentation",
+      title: "审计折叠工作台",
+      labels: labelsDef,
+      sections: sectionsDef,
+      navigationLimit: 0,
+      visibility: visDef,
+      order: Object.keys(fieldsPayload),
+      endpoint: "/astrbot_plugin_private_companion/audit",
+      mount: () => hostNode,
+    });
+    inst.state.status = { scope: "role", layers: ["role"], fields: fieldsPayload, settings: settingsPayload, edit_token: "a".repeat(64) };
+    inst.state.base = { ...settingsPayload };
+    inst.state.draft = { ...settingsPayload };
+    inst.state.container = {
+      group: "conversation.presentation",
+      title: "审计折叠工作台",
+      order: Object.keys(fieldsPayload),
+      fields: Object.fromEntries(Object.entries(fieldsPayload).map(([k, v]) => [k, { ...v, name: k, label: labelsDef[k], editable: ["role"], visibleWhen: visDef[k] || null }])),
+      layers: ["role"],
+      groups: sectionsDef.map(s => ({ ...s, defaultOpen: false })),
+      navigationLimit: 0,
+      writeLayer: "role",
+    };
+    inst.attach();
+    const initialTag = hostNode.innerHTML.match(new RegExp(`<details[^>]*data-wb-group="${firstId}"[^>]*>`));
+    if (!initialTag || /\sopen\b/.test(initialTag[0])) {
+      errors.push(`Gate 7 (${tier}): collapsible group "${firstId}" should start collapsed when toggle is off`);
+    }
+    const opened = wbApi.openCollapsibleGroup(firstId, hostNode);
+    if (!opened || inst.state.collapsibleOpen[firstId] !== true) {
+      errors.push(`Gate 7 (${tier}): openCollapsibleGroup("${firstId}") failed to persist state.collapsibleOpen`);
+    }
+    /* Simulate async adopt/refresh re-render */
+    inst.attach();
+    const afterTag = hostNode.innerHTML.match(new RegExp(`<details[^>]*data-wb-group="${firstId}"[^>]*>`));
+    if (!afterTag || !/\sopen\b/.test(afterTag[0])) {
+      errors.push(`Gate 7 (${tier}): collapsible group "${firstId}" snapped shut after async re-render!`);
+    }
+    /* Also verify expert child penetration inside collapsible group */
+    if (tier !== "expert") {
+      tiersApi.penetrate({ group: "conversation.presentation", section: firstId, field: "voice_extra_prompt" });
+      inst.attach();
+      if (!hostNode.innerHTML.includes('data-wb-field="voice_extra_prompt"')) {
+        errors.push(`Gate 7 (${tier}): penetrated expert child inside collapsible group "${firstId}" failed to render`);
+      }
+    }
+    inst.unmount();
+  }
+  if (!collapsibleTargets.length) gate7CollapsibleChecked = 1;
+
+  /* 7b: Every visibleWhen dependency field (including cross-section & multi-hop chains) penetrates its entire parent chain across all 3 tiers */
+  const depTestItems = [];
+  const replyVisRules = win.CompanionReplyPage?.visibilityRules?.() || {};
+  for (const field of Object.keys(replyVisRules)) {
+    const entry = entries.find(r => r.entry.group === "conversation.presentation" && r.entry.field === field);
+    if (entry) depTestItems.push(entry);
+  }
+  for (const [grp, def] of Object.entries(win.CompanionConfigEditors?.spec || {})) {
+    for (const field of Object.keys(def.visibility || {})) {
+      const entry = entries.find(r => r.entry.group === grp && r.entry.field === field);
+      if (entry) depTestItems.push(entry);
+    }
+  }
+  for (const item of depTestItems) {
+    gate7DependencyChecked += 1;
+    const chain = penetratorApi.collectDependencyChain(item.entry.field, item.entry.group, 5);
+    if (!chain.length) {
+      errors.push(`Gate 7: visibleWhen field ${item.entry.group}.${item.entry.field} produced empty dependency chain`);
+      continue;
+    }
+    for (const tier of TIERS_TO_VERIFY) {
+      tiersApi._resetForTest();
+      tiersApi.setTier(tier);
+      const tierRankVal = tiersApi.tierRank(tier);
+      penetratorApi.revealSetting(item.entry, item.location);
+      for (const parent of chain) {
+        const parentLoc = vm.runInContext(
+          `resolveSettingTarget(${JSON.stringify({ group: parent.group, section: parent.section, field: parent.field })})`,
+          ctx
+        ) || item.location;
+        const parentTier = tiersApi.classifyField({
+          group: parent.group,
+          section: parent.section,
+          field: parent.field,
+          navTab: parentLoc?.tab || item.location.tab,
+        });
+        if (tiersApi.tierRank(parentTier) > tierRankVal) {
+          const ok = tiersApi.isPenetrated({
+            group: parent.group,
+            section: parent.section,
+            field: parent.field,
+            tab: parentLoc?.tab || item.location.tab,
+          });
+          if (!ok) {
+            errors.push(
+              `Gate 7 (${tier}): dependency parent ${parent.group}.${parent.field} (section=${parent.section}, tier=${parentTier}) was NOT penetrated when revealing ${item.entry.group}.${item.entry.field}`
+            );
+          }
+        }
+      }
+    }
+  }
+  tiersApi._resetForTest();
+}
+
+/* Gate 7c: Comma-separated selector priority order & async child-field waiting guard */
+const waitTargetFnMatch = appSrcText.match(/function waitAndFocusTarget\s*\([^)]*\)\s*\{([\s\S]*?)\n\}/);
+if (!waitTargetFnMatch || !waitTargetFnMatch[1].includes("queryPrioritySelector")) {
+  errors.push("Gate 7c: waitAndFocusTarget must delegate spec.selector lookup to queryPrioritySelector()");
+}
+if (waitTargetFnMatch && /scopeHost\.querySelector\s*\(\s*spec\.selector\s*\)/.test(waitTargetFnMatch[1])) {
+  errors.push("Gate 7c: waitAndFocusTarget must not pass raw comma-separated spec.selector to scopeHost.querySelector()");
+}
+const splitCheck = vm.runInContext(
+  `splitCssSelectorList(':is([data-x="a,b"], .c), [data-y=\\'d,e\\'], #fallback')`,
+  ctx
+);
+if (
+  !Array.isArray(splitCheck)
+  || splitCheck.length !== 3
+  || splitCheck[0] !== ':is([data-x="a,b"], .c)'
+  || splitCheck[1] !== "[data-y='d,e']"
+  || splitCheck[2] !== "#fallback"
+) {
+  errors.push(`Gate 7c: splitCssSelectorList broke quoted/grouped commas: ${JSON.stringify(splitCheck)}`);
+}
+const gate7cCheck = vm.runInContext(`(() => {
+  const errs = [];
+  const ancestorNode = { id: "qqEmojiReactPolicySection" };
+  const childNode = { id: "allowPrivateField" };
+  let childRendered = true;
+  const pokeHost = {
+    matches: sel => sel === "#pokePolicyWorkspace",
+    querySelector(sel) {
+      const s = String(sel || "").trim();
+      /* Raw CSS querySelector("child, ancestor") would match ancestor first in DOM order! */
+      if (s.includes(",")) return ancestorNode;
+      if (s === '#qqEmojiReactPolicySection [data-wb-field="allow_private"]') return childRendered ? childNode : null;
+      if (s === "#qqEmojiReactPolicySection") return ancestorNode;
+      return null;
+    },
+  };
+  const comboSel = '#qqEmojiReactPolicySection [data-wb-field="allow_private"], #qqEmojiReactPolicySection';
+  const hitRendered = queryPrioritySelector(pokeHost, comboSel, { allowFallback: false });
+  if (hitRendered !== childNode) {
+    errs.push("Gate 7c: comma-selector matched ancestor instead of higher-priority child field");
+  }
+  childRendered = false;
+  const hitWaiting = queryPrioritySelector(pokeHost, comboSel, { allowFallback: false });
+  if (hitWaiting !== null) {
+    errs.push("Gate 7c: comma-selector early-matched parent container instead of waiting for async child field");
+  }
+  const hitFinal = queryPrioritySelector(pokeHost, comboSel, { allowFallback: true });
+  if (hitFinal !== ancestorNode) {
+    errs.push("Gate 7c: comma-selector failed to fall back to trailing container on final attempt");
+  }
+  const matChild = { id: "retentionDays" };
+  let matRendered = false;
+  const matHost = {
+    matches: sel => sel === "#imageMaterialsWorkspace",
+    querySelector: sel => (matRendered && sel === '[data-im-retention-field="retention_days"]' ? matChild : null),
+  };
+  const matSel = '[data-im-retention-field="retention_days"], #imageMaterialsWorkspace';
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: false }) !== null) {
+    errs.push("Gate 7c: scopeHost.matches() early-matched workspace root before async child field rendered");
+  }
+  matRendered = true;
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: false }) !== matChild) {
+    errs.push("Gate 7c: failed to resolve async child field after render");
+  }
+  matRendered = false;
+  if (queryPrioritySelector(matHost, matSel, { allowFallback: true }) !== matHost) {
+    errs.push("Gate 7c: failed to fall back to scopeHost on final attempt");
+  }
+  return errs;
+})()`, ctx);
+for (const e of gate7cCheck) errors.push(e);
+
+/* Gate 8: Permanent Laya Control Center Completeness, Searchability, Jump Target & Zero-Stale-Count CI Guard */
+let gate8LayaSwitchesChecked = 0;
+let gate8LayaAdvancedChecked = 0;
+let gate8LayaJumpsChecked = 0;
+const layaHubApi = win.CompanionLayaControlCenter;
+if (!layaHubApi || !layaHubApi._helpers) {
+  errors.push("Gate 8: CompanionLayaControlCenter must load and expose _helpers");
+} else {
+  const regSources = win.CompanionSearchRegistry?.listSources?.() || [];
+  if (!regSources.includes("laya.control_center")) {
+    errors.push("Gate 8: CompanionLayaControlCenter.searchEntries() is dead code (not registered in CompanionSearchRegistry)");
+  }
+  const helpers = layaHubApi._helpers;
+  const modernSwitches = (helpers.ALL_SWITCHES || []).filter(s => s.id !== "multimodal_gate_engine");
+  const advancedControls = helpers.ADVANCED_CONTROLS || [];
+  const autoGates = helpers.AUTO_PIGGYBACK_GATES || [];
+  const bundleSubsystems = helpers.TURN_INTENT_SUBSYSTEMS || [];
+
+  const counts = typeof layaHubApi.summaryCounts === "function" ? layaHubApi.summaryCounts() : null;
+  if (!counts
+    || counts.switches !== modernSwitches.length
+    || counts.autoGates !== autoGates.length
+    || counts.bundleSubsystems !== bundleSubsystems.length
+    || counts.advancedControls !== advancedControls.length) {
+    errors.push(`Gate 8: summaryCounts() drifted from SSOT registries: ${JSON.stringify(counts)}`);
+  }
+  if (autoGates.length < 10) {
+    errors.push(`Gate 8: AUTO_PIGGYBACK_GATES must list all 10 built-in gates, got ${autoGates.length}`);
+  }
+  if (bundleSubsystems.length < 11) {
+    errors.push(`Gate 8: TURN_INTENT_SUBSYSTEMS must list all 11 bundle subsystems, got ${bundleSubsystems.length}`);
+  }
+
+  /* 8a. Every switch & advanced control in Laya Control Center must be searchable */
+  const expectedSearchFieldsForId = id => {
+    if (id === "turn_intent_bundle_enabled") return ["laya_turn_intent_bundle_enabled", "turn_intent_bundle_enabled"];
+    if (id === "qq_pre_reply_reaction.picker_mode") return ["qq_pre_reply_reaction.picker_mode"];
+    if (id === "poke.poke_decision_engine") return ["poke_decision_engine", "poke.poke_decision_engine"];
+    if (id === "harassment.judge_threshold") return ["judge_threshold", "harassment.judge_threshold"];
+    return [id];
+  };
+  for (const sw of modernSwitches) {
+    gate8LayaSwitchesChecked += 1;
+    const candidates = expectedSearchFieldsForId(sw.id);
+    if (!candidates.some(f => byField.has(f) || bySchemaPath.has(f))) {
+      errors.push(`Gate 8: Laya Control Center switch "${sw.id}" is NOT searchable in searchableConfigEntries()`);
+    }
+    for (const preset of helpers.PRESETS || []) {
+      if (!Object.hasOwn(preset.targets || {}, sw.id)) {
+        errors.push(`Gate 8: Laya switch "${sw.id}" missing from preset "${preset.id}" targets`);
+      }
+    }
+  }
+  for (const adv of advancedControls) {
+    gate8LayaAdvancedChecked += 1;
+    const candidates = expectedSearchFieldsForId(adv.id);
+    if (!candidates.some(f => byField.has(f) || bySchemaPath.has(f))) {
+      errors.push(`Gate 8: Laya advanced control "${adv.id}" is NOT searchable in searchableConfigEntries()`);
+    }
+  }
+
+  /* 8b. Live recall checks for jev / laya / 决策模型 / 防骚扰 / 骚扰阈值 */
+  for (const query of ["jev", "laya", "决策模型"]) {
+    const qHits = rankedSearchResults(query);
+    const qFields = new Set(qHits.filter(h => h.kind === "setting").map(h => h.entry.field));
+    for (const requiredField of [
+      "laya_control_center",
+      "voice_gate_engine",
+      "sticker_gate_engine",
+      "visual_gate_engine",
+      "private_reply_decision_enabled",
+      "judge_enabled",
+      "judge_threshold",
+      "group_wakeup_semantic_review_enabled",
+    ]) {
+      if (!qFields.has(requiredField)) {
+        errors.push(`Gate 8: query "${query}" failed to recall "${requiredField}"`);
+      }
+    }
+  }
+  for (const probe of [
+    { q: "防骚扰", expectAny: ["enabled", "judge_enabled", "judge_threshold"] },
+    { q: "骚扰阈值", expectAny: ["judge_threshold"] },
+    { q: "judge_threshold", expectAny: ["judge_threshold"] },
+    { q: "判断是否说完", expectAny: ["decision_fields.turn_state", "laya_decision_fields"] },
+  ]) {
+    const top5 = rankedSearchResults(probe.q).slice(0, 5);
+    const ok = top5.some(h => h.kind === "setting" && probe.expectAny.includes(h.entry.field));
+    if (!ok) {
+      errors.push(`Gate 8: probe "${probe.q}" missed ${probe.expectAny.join("|")} in top 5: ${JSON.stringify(top5.map(h => h.kind === "setting" ? h.entry.field : `page:${h.data[0]}`))}`);
+    }
+  }
+
+  /* 8c. Validate every jump target in switches, parent-disabled warnings, advanced controls, and built-in gates */
+  const VALID_STATE_VIEWS = new Set(["home", "energy", "health", "hunger", "sleep", "cycle", "busy", "location", "mood", "planning", "weather", "datetime", "patrol", "presentation"]);
+  const checkLayaJump = (label, jump) => {
+    if (!jump) return;
+    gate8LayaJumpsChecked += 1;
+    if (!jump.next || !jump.tab) {
+      errors.push(`Gate 8: invalid jump target (${label}): missing next/tab`);
+      return;
+    }
+    if (jump.contactView && !VALID_CONTACT_VIEWS.has(jump.contactView)) {
+      errors.push(`Gate 8: invalid contactView "${jump.contactView}" in ${label}`);
+    }
+    if (jump.stateView && !VALID_STATE_VIEWS.has(jump.stateView)) {
+      errors.push(`Gate 8: invalid stateView "${jump.stateView}" in ${label}`);
+    }
+    if (jump.tab === "decision" && jump.subtab && !VALID_DECISION_VIEWS.has(jump.subtab)) {
+      errors.push(`Gate 8: invalid decision subtab "${jump.subtab}" in ${label}`);
+    }
+    if (jump.tab === "models" && jump.subtab && !VALID_MODELS_TABS.has(jump.subtab)) {
+      errors.push(`Gate 8: invalid models subtab "${jump.subtab}" in ${label}`);
+    }
+    if (jump.outputTab && !outputPanelIds.has(jump.outputTab)) {
+      errors.push(`Gate 8: invalid outputTab "${jump.outputTab}" in ${label}`);
+    }
+    if (jump.pageAnchor && !allDomIds.has(jump.pageAnchor) && !allPageJsCorpus.includes(jump.pageAnchor)) {
+      errors.push(`Gate 8: unknown pageAnchor "${jump.pageAnchor}" in ${label}`);
+    }
+  };
+  const allOffSnaps = {
+    laya: { phase: "ready", data: { enabled: false } },
+    harassment: { phase: "ready", settings: { enabled: false } },
+    hostOptions: { phase: "ready", qq_pre_reply_reaction: { enabled: false }, poke: { enabled: false } },
+    proactive: { phase: "ready", settings: { enabled: false, enable_llm_proactive_persona_judge: false } },
+    qzone: { phase: "ready", settings: { enabled: false } },
+    state: { phase: "ready", settings: { enabled: false } },
+  };
+  const offReplySnap = {
+    phase: "ready",
+    settings: {
+      private_debounce_enabled: false,
+      private_debounce_text_enabled: false,
+      group_wakeup_enabled: false,
+      passive_cadence_enabled: false,
+    },
+  };
+  for (const sw of helpers.ALL_SWITCHES || []) {
+    checkLayaJump(`switch:${sw.id}`, sw.jump);
+    const warn = helpers.resolveParentWarning(sw, allOffSnaps, offReplySnap);
+    if (warn?.jump) checkLayaJump(`parentWarn:${sw.id}`, warn.jump);
+    if (sw.id === "proactive_cadence_engine") {
+      if (warn?.jump?.contactView !== "dial") {
+        errors.push(`Gate 8: proactive_cadence_engine parent-disabled jump must target contactView="dial", got ${JSON.stringify(warn?.jump)}`);
+      }
+    }
+    if (sw.id === "background_gate_engine") {
+      if (sw.jump?.stateView !== "home" || sw.jump?.subtab === "patrol") {
+        errors.push(`Gate 8: background_gate_engine jump must target stateView="home" (not patrol), got ${JSON.stringify(sw.jump)}`);
+      }
+      if (warn?.jump?.stateView !== "home" || warn?.jump?.subtab === "patrol") {
+        errors.push(`Gate 8: background_gate_engine parent-disabled jump must target stateView="home" (not patrol), got ${JSON.stringify(warn?.jump)}`);
+      }
+    }
+  }
+  for (const adv of advancedControls) checkLayaJump(`advanced:${adv.id}`, adv.jump);
+  for (const gate of autoGates) {
+    checkLayaJump(`autoGate:${gate.id}`, gate.jump);
+    checkLayaJump(`autoGateMaster:${gate.id}`, gate.masterJump);
+    checkLayaJump(`autoGateMM:${gate.id}`, gate.multimodalJump);
+  }
+
+  /* 8d. Zero stale hardcoded count mismatches or misleading diary prefilter copy */
+  for (const fname of ["decision-page.js", "laya-control-center.js", "search-engine.js"]) {
+    const src = readPage(fname);
+    if (/(?:全站|全部|控制)\s*(?:10|11)\s*项/.test(src)) {
+      errors.push(`Gate 8: stale hardcoded Laya switch count (10/11 项) found in ${fname}`);
+    }
+    if (/6\s*项(?:内置|自动)/.test(src)) {
+      errors.push(`Gate 8: stale hardcoded built-in gate count (6 项) found in ${fname}`);
+    }
+    if (/后台状态与日记预筛/.test(src)) {
+      errors.push(`Gate 8: misleading copy "后台状态与日记预筛" still present in ${fname}`);
+    }
+  }
+  if (/if\(!scrollToPageAnchor\(anchorTarget\)&&anchorFallback\)scrollToPageAnchor\(anchorFallback\);\s*\},180\)/.test(appSrcText)) {
+    errors.push("Gate 8: app.js still contains brittle 180ms pageAnchor fallback race");
+  }
+  if (typeof layaHubApi.openCollapsibleGroup !== "function" || !layaHubApi.openCollapsibleGroup("advanced_thresholds")) {
+    errors.push("Gate 8: CompanionLayaControlCenter.openCollapsibleGroup('advanced_thresholds') missing or failed");
+  }
+}
+
 const summary = {
   cold_registry_count: coldCount,
   warm_registry_count: warmCount,
@@ -914,6 +1556,13 @@ const summary = {
   native_extension_fields: (catalog.native_extensions || []).reduce((acc, e) => acc + (e.items || []).length, 0),
   model_tasks_count: taskFields.size,
   learning_subtabs_count: learningSubtabs.size,
+  gate6_checked_entries: gate6CheckedEntries,
+  gate6_mounted_groups_count: mountedGroupToRoots.size,
+  gate7_collapsible_groups_checked: gate7CollapsibleChecked,
+  gate7_dependency_fields_checked: gate7DependencyChecked,
+  gate8_laya_switches_checked: gate8LayaSwitchesChecked,
+  gate8_laya_advanced_checked: gate8LayaAdvancedChecked,
+  gate8_laya_jumps_checked: gate8LayaJumpsChecked,
   errors,
 };
 process.stdout.write(JSON.stringify(summary, null, 2) + "\n");

@@ -55,6 +55,43 @@ class CoreReplyEvent:
 
 
 class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_group_bare_mention_prefers_the_same_speakers_unanswered_text(self):
+        from astrbot.core.agent.message import TextPart
+        from astrbot.core.message.components import At, Plain
+        from astrbot.core.provider.entities import ProviderRequest
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.staging = NS()
+        native_prompt = (
+            "注意，你正在社交媒体上中与用户进行聊天，用户只是通过@来唤醒你，但并未在这条消息中输入内容，他可能会在接下来一条发送他想发送的内容。"
+            "你友好地询问用户想要聊些什么或者需要什么帮助，回复要符合人设，不要太过机械化。"
+            "请注意，你仅需要输出要回复用户的内容，不要输出其他任何东西"
+        )
+        group_history = TextPart(text="[甲/20:01:20]: 扣掉的发给我吧\n[乙/20:01:24]: 刚回家")
+        for group_id, components, use_continuation in (
+            ("group", [At(qq="100")], True),
+            ("group", [At(qq="201")], False),
+            ("group", [At(qq="100"), Plain("在吗")], False),
+            ("", [At(qq="100")], False),
+        ):
+            with self.subTest(group_id=group_id, components=components):
+                event = CoreReplyEvent()
+                event.message_obj = NS(group_id=group_id, self_id="100", message=components)
+                wrapped_prompt = f"[回复风格] {native_prompt} [结束]"
+                request = ProviderRequest(prompt=wrapped_prompt, extra_user_content_parts=[group_history])
+
+                await plugin.prepare_companion_core_request(event, request)
+
+                self.assertEqual(request.extra_user_content_parts, [group_history])
+                if use_continuation:
+                    self.assertTrue(request.prompt.startswith("[回复风格] "))
+                    self.assertTrue(request.prompt.endswith(" [结束]"))
+                    self.assertIn("先看同一发言人刚在本群说过的话", request.prompt)
+                    self.assertIn("衔接明确且你还没回应过前文时，直接接着答", request.prompt)
+                    self.assertNotIn("他可能会在接下来一条发送", request.prompt)
+                else:
+                    self.assertEqual(request.prompt, wrapped_prompt)
+
     async def test_private_text_image_quote_and_followup_reach_one_latest_event(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         target = NS(key="target", target_id="target")
@@ -657,6 +694,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
                 "prompt_instruction": "Reply conversationally.",
                 "stable_prompt_instruction": "Use the configured companion voice.",
                 "perception_options": (True, True, True),
+                "diagnostic_route_enabled": True,
                 "configured_voice_reply_policy": VoiceReplyPolicy(provider_id="voice-route", trigger_mode="request"),
                 "target_id": "target", "channel": "private", "event_id": "event-1",
             })),
@@ -668,7 +706,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         request = NS(system_prompt="AstrBot base prompt", model=None, image_urls=[], audio_urls=[], func_tool=None)
         await plugin.prepare_companion_core_request(event, request)
 
-        self.assertIn("自然交谈", request.system_prompt)
+        self.assertIn("陪伴感知与自然表达", request.system_prompt)
         self.assertIn("Use the configured companion voice.", request.system_prompt)
         self.assertNotIn("Reply conversationally.", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
@@ -797,7 +835,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
             authorize_core_reply=AsyncMock(return_value=Outcome.success(True)))
         plugin.staging = staging
 
-        with patch.object(ENTRY, "group_event_route", side_effect=lambda event: NS(sender_id="200")):
+        with patch.object(ENTRY, "group_event_route", return_value=NS(sender_id="200", account_id="100")):
             first_task = asyncio.create_task(plugin.receive_companion_message(first))
             await asyncio.sleep(0.01)
             second_task = asyncio.create_task(plugin.receive_companion_message(second))
@@ -867,8 +905,9 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         old_authorize = AsyncMock(return_value=Outcome.failed(
             "host_not_claimed", "the native event is outside the active configured targets"))
         on_denied = Mock()
+        old_owner = object()
         ENTRY.prepare_core_reply_event(
-            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=object())
+            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=old_owner)
         ENTRY.activate_core_reply_delivery_guard(event)
 
         with self.assertRaises(TaskError):
@@ -887,6 +926,14 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
 
         await plugin.guard_companion_core_delivery(event)
         state = event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)
+        self.assertIs(state["owner"], old_owner)
+        self.assertTrue(state["denial_notified"])
+        new_authorize.assert_not_awaited()
+
+        require_running = Mock()
+        plugin.staging.session.application = NS(require_running=require_running)
+        await plugin.guard_companion_core_delivery(event)
+        require_running.assert_called_once()
         self.assertIs(state["owner"], plugin._core_reply_owner_token())
         self.assertFalse(state["denial_notified"])
 

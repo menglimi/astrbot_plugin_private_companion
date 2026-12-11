@@ -18,7 +18,7 @@ from companion_v2.role_work.models import (RoleActivity, RoleActivityState as St
 from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal import codec
 from companion_v2.role_work.journal.models import (DreamRecall, JournalContext, JournalDraft, JournalKey,
-    JournalKind, JournalOrigin, JournalState)
+    JournalKind, JournalOrigin, JournalRef, JournalState)
 
 from .configuration import DEFAULTS, GROUP, OWNER as CONFIGURATION_OWNER, target_for, values
 
@@ -139,6 +139,12 @@ class RoleLifeManagement:
             except TaskError as error:
                 data["unavailable_reason"] = error.code
                 data["unavailable_details"] = error.details
+                if error.code == "journal_dependency_changed":
+                    pending = journal.preview_dependency_realign(
+                        key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=now,
+                    )
+                    if pending:
+                        data["unavailable_details"] = {**error.details, "realign_token": pending}
         return data
 
     def _journal_dependency_index(self):
@@ -155,24 +161,24 @@ class RoleLifeManagement:
                 continue
             if entry.draft.context.scope != self.context.scope:
                 continue
-            child_key = entry.reference.key
             for dependency in entry.draft.journals:
-                children.setdefault(dependency.key, set()).add(child_key)
+                children.setdefault(dependency, set()).add(entry.reference)
         return children
 
     @staticmethod
-    def _journal_dependents(key, children):
+    def _journal_dependents(reference, children):
         descendants = set()
-        pending = [key]
+        pending = [reference]
         while pending:
             current = pending.pop()
             for child in children.get(current, ()):
-                if child not in descendants and child != key:
+                if child not in descendants and child != reference:
                     descendants.add(child)
                     pending.append(child)
+        keys = (item.key for item in descendants)
         return [
             {"kind": item.kind.value, "local_date": item.local_date}
-            for item in sorted(descendants, key=lambda item: (item.local_date, item.kind.value))
+            for item in sorted(keys, key=lambda item: (item.local_date, item.kind.value))
         ]
 
     def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None):
@@ -223,7 +229,8 @@ class RoleLifeManagement:
             last_local_date = target.key.local_date
             if target.scope == self.context.scope:
                 journal = self._journal(target.key, operator, access, now=now, row=row, target=target)
-                dependents = self._journal_dependents(target.key, dependency_index)
+                reference = JournalRef(target.key, journal["revision"])
+                dependents = self._journal_dependents(reference, dependency_index)
                 journal["dependent_journals"] = dependents[:20]
                 journal["dependent_journal_count"] = len(dependents)
                 journals.append(journal)
@@ -457,7 +464,7 @@ class RoleLifeManagement:
             if type(revision) is not int or revision < 0:
                 raise ValueError("original revision required")
             journal_target = None
-            if action in ("edit", "delete", "restore", "derive"):
+            if action in ("edit", "delete", "restore", "derive", "realign_journal_dependencies"):
                 journal_target = JournalContext(JournalKey(self.owner, JournalKind(data["kind"]), data["local_date"]),
                     self.context.scope, data.get("timezone", "Asia/Shanghai"))
                 identifier = digest(journal_target.key)
@@ -558,6 +565,13 @@ class RoleLifeManagement:
                                 self.app.life_runtime.cancel_activity(related.activity_id)
                     self.app.role_life.delete_activity(identifier, owner=self.owner)
                     result = {"removed": identifier}
+                elif action == "realign_journal_dependencies":
+                    receipt = self.app.role_journal.realign_journal_dependencies(
+                        journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,
+                        expected_revision=revision, dependency_token=data["dependency_token"],
+                        operation_id=op_id + ":realign", observed_at=self.app.now(),
+                    )
+                    result = {"revision": receipt.head.revision, "action": receipt.action}
                 elif action in ("edit", "delete", "restore"):
                     old = self._journal(journal_target.key, operator, access)
                     if old is None or old["revision"] != revision:

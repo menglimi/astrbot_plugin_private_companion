@@ -56,11 +56,17 @@ class NewsSource:
     def read(cls, values):
         kind = values.get("news_source_kind", "host")
         if kind not in SOURCE_KINDS:
-            raise ValueError("unknown news source kind")
+            raise NewsSourceConfigurationError("news_source_kind_invalid", "", "请选择有效的资讯来源类型。")
         if kind == "bilibili":
             return cls(kind, uid=news_uid(values.get("news_source_uid", "")))
         if kind in ("rss", "json"):
-            return cls(kind, url=news_url(values.get("news_source_url", "")))
+            try:
+                url = news_url(values.get("news_source_url", ""))
+            except ValueError:
+                raise NewsSourceConfigurationError(
+                    "news_source_url_invalid", kind, "请填写有效的外部 HTTPS 订阅地址。",
+                ) from None
+            return cls(kind, url=url)
         return cls(kind)
 
 

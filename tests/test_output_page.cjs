@@ -78,8 +78,8 @@ function fixture(nai = null, album = {}) {
         if (endpoint === "image-materials/album/open-folder") return {
           path: "C:\\data\\media\\generated-album\\role-a",
           opened: true,
-          synced_count: 1,
-          total_count: 1,
+          synced_count: body.sync === false ? 0 : 1,
+          total_count: body.sync === false ? null : 1,
         };
         throw new Error(`unexpected request: ${method} ${endpoint}`);
       },
@@ -364,15 +364,16 @@ test("output page renders the generated image gallery and opens a preview", asyn
   state.page.unmount();
 });
 
-test("gallery supports selection, export, delete and open-folder actions", async () => {
+test("gallery supports selection, export, hide and open-folder actions", async () => {
   const state = fixture();
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
   const gallery = state.single.get("#outputAlbumWorkspace");
   assert.match(gallery.innerHTML, /导出选中/);
-  assert.match(gallery.innerHTML, /删除选中/);
+  assert.match(gallery.innerHTML, /隐藏选中/);
   assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.match(gallery.innerHTML, /同步副本并打开/);
   assert.doesNotMatch(gallery.innerHTML, /打开数据目录/);
   assert.doesNotMatch(gallery.innerHTML, /data-output-native-action="album-refresh"/);
 
@@ -389,19 +390,29 @@ test("gallery supports selection, export, delete and open-folder actions", async
   assert.ok(state.requests.some(request => request.method === "POST" &&
     request.endpoint === "image-materials/album/hide"));
   assert.doesNotMatch(gallery.innerHTML, /output-album-card/);
+  assert.match(gallery.innerHTML, /图库暂无可显示的图片/);
+  assert.match(gallery.innerHTML, /已在图库隐藏 1 张图片/);
+  assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.doesNotMatch(gallery.innerHTML, /同步副本并打开/);
+  assert.equal(state.single.get(".output-image-status span").textContent, "暂无可预览的图片");
 
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
-  assert.ok(state.requests.some(request => request.method === "POST" &&
-    request.endpoint === "image-materials/album/open-folder"));
-  assert.match(gallery.innerHTML, /已打开产出图库目录（已同步 1 张，共 1 张）：C:\\data\\media\\generated-album\\role-a/);
+  const open = state.requests.find(request => request.method === "POST" &&
+    request.endpoint === "image-materials/album/open-folder");
+  assert.equal(open?.body.sync, false);
+  assert.match(gallery.innerHTML, /已打开产出图库目录 C:\\data\\media\\generated-album\\role-a/);
   state.page.unmount();
 });
 
-test("album delete waits for the page dialog and refuses a stale role", async () => {
+test("album hide explains disk use, waits for confirmation and refuses a stale role", async () => {
   let answer;
   const state = fixture(null, {confirm: options => {
     assert.equal(options.danger, true);
+    assert.equal(options.title, "隐藏图库图片");
+    assert.equal(options.confirmText, "隐藏");
+    assert.match(options.message, /从当前图库隐藏选中的 1 张图片/);
+    assert.match(options.message, /磁盘空间为 0 字节/);
     return new Promise(resolve => {answer = resolve;});
   }});
   state.page.mount(state.root);
@@ -419,15 +430,19 @@ test("album delete waits for the page dialog and refuses a stale role", async ()
   state.page.unmount();
 });
 
-test("open-folder notice reports existing count without sync noise and maps album folder errors", async () => {
+test("only explicit folder sync reports copy counts and both actions map folder errors", async () => {
   let mode = "already-synced";
   const state = fixture(null, {
-    request: async (method, endpoint) => {
+    request: async (method, endpoint, body) => {
       if (method === "GET" && endpoint === "image-materials/album") {
         return {items: [{image_id: "img-1", thumbnail: "data:image/png;base64,AAA", width: 512, height: 512,
           created_at: "2026-10-12T04:05:00Z", action: "image.generate"}], next_cursor: null};
       }
       if (method === "POST" && endpoint === "image-materials/album/open-folder") {
+        assert.equal(body.sync, ["already-synced", "headless"].includes(mode) ? undefined : false);
+        if (mode === "older-host") {
+          throw Object.assign(new Error("unexpected or missing fields"), {code: "image_material_request_invalid"});
+        }
         if (mode === "already-synced") {
           return {path: "C:\\data\\media\\generated-album\\role-a", opened: true, synced_count: 0, total_count: 3};
         }
@@ -457,13 +472,13 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   const gallery = state.single.get("#outputAlbumWorkspace");
-  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张）：C:\\data\\media\\generated-album\\role-a/);
+  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张可同步） C:\\data\\media\\generated-album\\role-a/);
 
   mode = "headless";
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无桌面\/服务器环境/);
   assert.match(gallery.innerHTML, /已同步 2 张，共 5 张/);
@@ -474,12 +489,20 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /非交互桌面\/后台服务/);
+  assert.doesNotMatch(gallery.innerHTML, /图库副本已同步/);
   assert.match(gallery.innerHTML, /C:\\data\\media\\generated-album\\role-a/);
 
   mode = "error";
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无法打开产出图库目录，请检查运行环境权限。/);
+
+  mode = "older-host";
+  state.clickAction("album-open-folder");
+  await settleAlbum();
+  assert.match(gallery.innerHTML, /请重载陪伴插件后使用「打开图库目录」/);
+  const opens = state.requests.filter(request => request.endpoint.endsWith("/open-folder"));
+  assert.deepEqual(opens.map(request => request.body.sync), [undefined, undefined, false, false, false]);
   state.page.unmount();
 });
 
@@ -556,7 +579,7 @@ test("role gallery preserves the failed account selection after a partial hide",
   s.toggleAlbum("qq-image");s.toggleAlbum("wx-new");s.failAction("/hide");
   s.clickAction("album-hide");await settleAlbum();
   let html=s.single.get("#outputAlbumWorkspace").innerHTML;
-  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分删除未确认/);
+  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分隐藏未确认/);
   assert.match(html,/已选 <b>1<\/b> 张/);
   s.recover();s.clickAction("album-hide");await settleAlbum();
   assert.equal(s.requests.filter(r=>r.endpoint==="image-materials/album/hide").length,1);

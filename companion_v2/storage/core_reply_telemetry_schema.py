@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from companion_v2.storage.hot_indexes import ensure_archive_and_native_indexes
 from companion_v2.storage.native_dedup import (
     DEDUP_INDEX_STATEMENTS,
     DEDUP_TABLE_STATEMENTS,
@@ -208,6 +209,7 @@ def ensure_core_reply_telemetry_schema(runtime) -> None:
         for statement in STATEMENTS:
             connection.execute(statement)
         ensure_core_reply_telemetry_migrations(connection)
+        ensure_archive_and_native_indexes(connection, tables={TABLE})
 
     ensure = getattr(runtime, "ensure_schema", None)
     if callable(ensure):

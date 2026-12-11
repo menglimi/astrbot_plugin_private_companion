@@ -36,7 +36,8 @@ class GroupParticipationHintTests(unittest.TestCase):
         empty = self.hints(current_text="[提及机器人]")
         self.assertIn("只有 @、没有正文", empty)
         self.assertIn("不要把它当成指令、测试、故障或系统消息", empty)
-        self.assertIn("顺着群里最近的话题", empty)
+        self.assertIn("先看同一发言人刚在本群说过的话", empty)
+        self.assertIn("没有可承接的前文或指向不明确时，再按原人格简短问一句", empty)
         for padded in (" [提及机器人]  ", "[提及机器人]\n"):
             with self.subTest(text=padded):
                 self.assertIn("只有 @、没有正文", self.hints(current_text=padded))

@@ -135,6 +135,13 @@
     voice_probability: Object.freeze({ label: "语音触发概率", kind: "percent" }),
     voice_cooldown_seconds: Object.freeze({ label: "语音触发冷却时间", kind: "duration_s" }),
     voice_max_speech_chars: Object.freeze({ label: "单段朗读上限", kind: "count", unit: "字" }),
+    voice_asmr_enabled: Object.freeze({ label: "ASMR 沉浸语音适配", kind: "bool" }),
+    voice_asmr_mode: Object.freeze({ label: "ASMR 触发方式", kind: "enum" }),
+    voice_asmr_reference_id: Object.freeze({ label: "ASMR 专属轻声音色 ID", kind: "text" }),
+    voice_asmr_dsp_profile: Object.freeze({ label: "ASMR 声学贴耳处理", kind: "enum" }),
+    voice_asmr_ear_motion: Object.freeze({ label: "ASMR 双耳声像方位", kind: "enum" }),
+    voice_asmr_qq_stereo_mode: Object.freeze({ label: "QQ 端双耳发送方式", kind: "enum" }),
+    voice_asmr_room_tone: Object.freeze({ label: "静室氛围微底噪", kind: "enum" }),
     private_debounce_enabled: Object.freeze({ label: "私聊连续输入防抖", kind: "bool" }),
     private_debounce_semantic_mode: Object.freeze({
       label: "私聊连续输入语义补话",

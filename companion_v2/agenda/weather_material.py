@@ -34,6 +34,8 @@ def planning_weather_material(snapshot, location, at, *, max_age=MAX_AGE, worldv
     }
     if snapshot.weather_code is not None:
         material["weather_code"] = snapshot.weather_code
+    if snapshot.code:
+        material["code"] = snapshot.code
     if snapshot.adverse_level is not None:
         material["adverse_level"] = snapshot.adverse_level
     if isinstance(worldview_note, str) and worldview_note.strip():

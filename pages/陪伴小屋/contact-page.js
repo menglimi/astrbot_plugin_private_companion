@@ -676,7 +676,7 @@ window.CompanionContactPage = (() => {
     data.recipientSaving = true; render();
     try {
       const payload = await api("POST", "setup/proactive-recipient", {target_id:data.recipientDraft});
-      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存，仅影响手动消息测试。"); }
+      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存。启用宿主故障通知后，此私聊也会接收故障告警。"); }
     } catch (error) {
       if (live(ticket)) { data.recipientError = "收件人保存失败，请重新读取并确认核心管理员权限。"; notice(data.recipientError, true); }
     } finally {
@@ -2925,12 +2925,15 @@ window.CompanionContactPage = (() => {
     return "";
   }
   function expandContactDetails(node) {
-    if (!node) return;
+    if (!node) return false;
+    let expanded = false;
+    if (node.tagName === "DETAILS" && !node.open) { node.open = true; expanded = true; }
     const nearest = node.closest?.("details");
-    if (nearest) nearest.open = true;
+    if (nearest && !nearest.open) { nearest.open = true; expanded = true; }
     for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-      if (parent.tagName === "DETAILS") parent.open = true;
+      if (parent.tagName === "DETAILS" && !parent.open) { parent.open = true; expanded = true; }
     }
+    return expanded;
   }
   function highlightContactTarget(node) {
     if (!node) return;
@@ -3003,11 +3006,15 @@ window.CompanionContactPage = (() => {
       if (!root || root.isConnected === false) return;
       const target = findContactTarget(field, section, targetView);
       if (target) {
-        expandContactDetails(target);
+        const hadDetailsExpanded = expandContactDetails(target);
         const reduced = Boolean(document.body?.classList?.contains("reduce-motion")
           || ["low", "off"].includes(document.documentElement?.dataset?.motion)
           || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-        target.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
+        if (typeof window.CompanionSearchScrollSettle === "function") {
+          window.CompanionSearchScrollSettle(target, {reduced, hadDetailsExpanded});
+        } else {
+          target.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
+        }
         if (target.matches?.("button, input, select, textarea, a")) target.focus?.({preventScroll: true});
         else {
           if (!target.hasAttribute?.("tabindex")) target.tabIndex = -1;
@@ -3575,7 +3582,8 @@ window.CompanionContactPage = (() => {
   }
   /* `state` 只为测试驱动而暴露：这一页的 data 是模块私有的，
      测试要断言环的几何与阈值时没有别的入口。 */
-  return {mount, unmount, selectView, openGateSettingsView, focusField, viewForField,
+  const VALID_VIEWS = Object.freeze(VIEWS.map(([id]) => id));
+  return {mount, unmount, selectView, openGateSettingsView, focusField, viewForField, VALID_VIEWS,
     get state() { return {data}; },
     _internals:{minutes, hm, angle, point, curveOf, curveText, tierOf, arc, quietSpan}};
 })();

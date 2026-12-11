@@ -740,7 +740,7 @@ def build_live_injection_blocks(
         if isinstance(prc, Mapping):
             item_count = sum(
                 len(prc.get(k) or ())
-                for k in ("before_input", "after_input", "current_inputs")
+                for k in ("earlier_host_history", "before_input", "after_input", "current_inputs")
                 if isinstance(prc.get(k), (list, tuple))
             )
         truncated, reason = _detect_truncation_in_value(prc)

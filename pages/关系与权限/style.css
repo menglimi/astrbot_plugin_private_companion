@@ -122,7 +122,7 @@ h3 { margin: 0; font-size: 16px; line-height: 1.4; }
 .graph-frame { overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-lg, 16px); background: var(--surface); box-shadow: var(--shadow); }
 .graph-meta { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 42px; padding: 9px 15px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
 .graph-scroll-hint { color: var(--quiet); font-size: 11px; }
-.graph-viewport { overflow: auto; max-height: min(69vh, 740px); min-height: 390px; background-color: var(--surface-soft); background-image: linear-gradient(to right, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px), linear-gradient(to bottom, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px); background-size: 28px 28px; scrollbar-color: var(--line-strong) transparent; }
+.graph-viewport { overflow: auto; max-height: min(69dvh, 740px); min-height: 390px; background-color: var(--surface-soft); background-image: linear-gradient(to right, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px), linear-gradient(to bottom, color-mix(in srgb, var(--line) 48%, transparent) 1px, transparent 1px); background-size: 28px 28px; scrollbar-color: var(--line-strong) transparent; }
 .relationship-graph-svg { display: block; width: 100%; min-width: 0; height: auto; overflow: visible; }
 .graph-column-label { fill: var(--quiet); font-size: 12px; font-weight: 700; letter-spacing: .7px; }
 .graph-edge { fill: none; stroke-width: 1.8; opacity: .55; vector-effect: non-scaling-stroke; }
@@ -340,7 +340,7 @@ h3 { margin: 0; font-size: 16px; line-height: 1.4; }
   .graph-controls { align-self: flex-start; }
   .graph-frame { margin-right: -1px; margin-left: -1px; }
   .graph-meta { align-items: flex-start; flex-direction: column; gap: 2px; }
-  .graph-viewport { min-height: 360px; max-height: 62vh; }
+  .graph-viewport { min-height: 360px; max-height: 62dvh; }
   .graph-legend { align-items: flex-start; flex-wrap: wrap; gap: 8px 14px; }
   .graph-caveat { width: 100%; margin-left: 0; }
   .filter-row { max-width: 100%; overflow-x: auto; }
@@ -749,7 +749,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
   .member-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; gap: 4px; padding: 8px 10px; }
   .member-tabs button { min-width: 0; padding: 7px 6px; font-size: 11px; line-height: 1.35; white-space: normal; }
   .member-dialog-host { padding: 0; place-items: stretch; }
-  .member-dialog { width: 100%; max-height: 100vh; border: 0; border-radius: 0; }
+  .member-dialog { width: 100%; max-height: 100dvh; border: 0; border-radius: 0; }
   .member-group-row { flex-wrap: wrap; }
   .member-group-metrics { width: 100%; padding-top: 7px; border-top: 1px solid var(--line); }
   .member-block-body { padding: 13px; }
@@ -920,7 +920,7 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
 .member-hero-stat:first-child { padding-left: 16px; }
 .member-hero-stat:first-child strong { font-size: 20px; letter-spacing: 0; }
 .member-dialog-host { background: var(--backdrop, color-mix(in srgb, var(--ink) 42%, transparent)); backdrop-filter: blur(2px); }
-.member-dialog { width: min(820px, 100%); max-height: min(86vh, 820px); border-radius: var(--r-xl, 20px); }
+.member-dialog { width: min(820px, 100%); max-height: min(86dvh, 820px); border-radius: var(--r-xl, 20px); }
 .member-dialog::before { display: none; }
 .member-dialog-head { align-items: center; padding: 18px 22px; background: var(--surface); }
 .member-dialog-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0; }
@@ -1003,6 +1003,9 @@ select:focus-visible, textarea:focus-visible { outline: 3px solid color-mix(in s
   .member-dialog .member-savebar { flex-wrap: wrap; }
   .member-dialog .member-draft-state { flex-basis: 100%; }
   .member-schedule-facts > div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .relationship-app { padding: 8px 8px calc(20px + env(safe-area-inset-bottom, 0px)); }
+  .member-dialog-close { width: 44px; height: 44px; }
+  .secondary, .graph-filter, .chip, .stranger-add .secondary, .stranger-action .secondary, .stranger-field select, .stranger-field input { min-height: 44px; }
 }
 
 /* 近期私聊被拒：只读的敲门记录，放在用户目录上方，不进入成员网格。 */

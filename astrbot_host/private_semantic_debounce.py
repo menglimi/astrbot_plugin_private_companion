@@ -6,6 +6,7 @@ import logging
 import math
 from pathlib import Path
 import threading
+import time
 
 
 from companion_v2.conversation.private_debounce import (
@@ -415,6 +416,7 @@ class LayaTurnCompleteness:
                 facts["attachment_kinds"] = kinds
         if has_deferral_or_media_cue(text):
             facts["deferral_cue"] = True
+        started = time.monotonic()
         try:
             result = await asyncio.wait_for(
                 service.classify_turn_completeness(facts, timeout_seconds=budget),
@@ -423,8 +425,13 @@ class LayaTurnCompleteness:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning("[CompanionV2] 私聊 Laya 补话判断失败，按计时规则收口 code=%s",
-                           getattr(error, "code", type(error).__name__))
+            elapsed_ms = round(max(0.0, (time.monotonic() - started) * 1000.0))
+            logger.warning(
+                "[CompanionV2] 私聊 Laya 补话判断失败，按计时规则收口 code=%s elapsed_ms=%d budget_ms=%d",
+                getattr(error, "code", type(error).__name__),
+                elapsed_ms,
+                round(budget * 1000.0),
+            )
             return None
         if not isinstance(result, dict) or result.get("status") != "ok":
             return None

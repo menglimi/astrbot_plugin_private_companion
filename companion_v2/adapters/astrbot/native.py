@@ -26,12 +26,12 @@ from companion_v2.conversation.media.video.models import CapturedVideo, MAX_VIDE
 from .files import file_locator, prepare_file_text, MAX_FILES
 
 
-SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1"))
+SUPPORTED_VERSIONS = frozenset(("4.27.2", "4.28.2", "4.29.0", "4.29.1", "4.30.4"))
 # Each entry above was exercised against that release's source. The version is
 # never a gate: every host is allowed to start, the native symbols are imported
 # eagerly, and a real surface change fails loudly at import instead of being
 # guessed from a version string. An unreviewed host only earns one warning.
-VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29"))
+VERIFIED_SERIES = frozenset(("4.27", "4.28", "4.29", "4.30"))
 # Only adapters with a native account and participant projection can use these routes.
 SUPPORTED_PLATFORM_NAMES = frozenset((
     "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "wechat_native", "telegram", "douyin",
@@ -501,6 +501,7 @@ class NativeConversationInput:
     videos: tuple[CapturedVideo, ...] = ()
     merged_event_ids: tuple[str, ...] = ()
     group_message_text: str | None = None
+    observation_media_counts: tuple[tuple[str, int], ...] = ()
 
 
 NativePrivateInput = NativeConversationInput  # Preserve the private adapter's public snapshot name.

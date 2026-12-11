@@ -22,7 +22,11 @@ from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCT
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
-from companion_v2.conversation.life_context import PUBLIC_READING_INSTRUCTION, life_reference_instruction
+from companion_v2.conversation.life_context import (
+    PUBLIC_READING_INSTRUCTION,
+    dream_fragment_projection,
+    life_reference_instruction,
+)
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
@@ -145,12 +149,13 @@ SENT_CONTINUATION_INSTRUCTION = (
     "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
     "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
     "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
-    "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】、【已发送回复 · …】或带时间戳的方括号信封前缀。"
+    "回复正文直接自然开口说话，不附加任何带时间戳的方括号标签外壳。"
 )
 LEGACY_MEMORY_INSTRUCTION = (
     "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
     "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。"
 )
+EDITABLE_STATIC_MATERIAL_RULES = frozenset({"memory", "knowledge", "relationship"})
 PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
     "这段摘要只用于理解当前发言者，不要向群内其他人复述私聊原文、称呼、关系细节或时间；"
     "不要声称这些内容是在群里说的，也不要据此推断其他人的私聊。"
@@ -176,6 +181,8 @@ class CoreReplyPrompt:
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
     section_snapshots: tuple[dict, ...] = ()
+    daily_pin_date: str = ""
+    static_material_rules: dict[str, str] | None = None
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -802,7 +809,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     def role_state():
         from companion_v2.conversation.state_context import ConversationStateContext
         from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
-        from .core_reply_extra_slimmer import window_role_state_schedule
+        from .core_reply_extra_slimmer import slim_private_role_state, window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
         if not materials:
@@ -831,11 +838,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             else ConversationStateContext.base_instruction(materials)
         )
         guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
+        projection = (slim_private_role_state if context.scope.kind is ScopeKind.PRIVATE
+                      else window_role_state_schedule)
         return _material_section(
             "角色当前状态",
             base_instruction + owner.instruction(materials, **guidance),
             materials,
-            transform=lambda p: window_role_state_schedule(p, now=at),
+            transform=lambda p: projection(p, now=at),
         )
 
     def expression_preferences():
@@ -1323,7 +1332,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
-            return _material_section("角色生活", life_reference_instruction(prompt_overrides), life_materials)
+            return _material_section(
+                "角色生活", life_reference_instruction(prompt_overrides), life_materials,
+                transform=dream_fragment_projection(native_input.text) if settings["life_dream_mode"] == "auto" else None,
+            )
 
         def private_public_reading():
             settings = perception_settings()
@@ -1556,6 +1568,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
         section_snapshots=tuple(section_snapshots),
+        daily_pin_date=pin_day,
+        static_material_rules={key: prompt_overrides[key] for key in EDITABLE_STATIC_MATERIAL_RULES
+                               if key in prompt_overrides},
     )
 
 

@@ -136,6 +136,67 @@
       }
     }
   },
+  "trim_historical_reasoning": {
+    "description": "裁剪历史轮次的未签名思考",
+    "hint": "在发送模型请求前裁剪已完成轮次的未签名思考，减小历史体积。签名思考和当前工具轮保留，AstrBot 的会话记录不受影响。",
+    "type": "bool",
+    "default": true
+  },
+  "host_fault_notice_enabled": {
+    "description": "宿主故障时通知核心管理员",
+    "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
+    "type": "bool",
+    "default": false
+  },
+  "qq_emoji_react": {
+    "description": "QQ 主动贴表情（工具）",
+    "hint": "控制角色调用 qq_emoji_react 工具给消息气泡贴 QQ/Unicode 表情的上限、防风控限频、连贴间隔与私聊开关。多项上限默认 0（不限制），单条消息会自然贴到 QQ 协议真实上限（约 20 枚，65001）后优雅收口。保存后立即生效。",
+    "type": "object",
+    "items": {
+      "max_per_turn": {
+        "description": "单轮最多贴表情数",
+        "hint": "单轮回复允许贴表情的总数（0–200）。默认 0 表示不限制，随角色心意与 QQ 协议自然上限。",
+        "type": "int",
+        "default": 0
+      },
+      "max_per_message": {
+        "description": "单条消息最多贴表情数",
+        "hint": "单条消息最多贴多少个不同表情（0–50）。默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动优雅收口）。",
+        "type": "int",
+        "default": 0
+      },
+      "max_messages_per_turn": {
+        "description": "单轮最多跨消息数",
+        "hint": "单轮最多同时给多少条不同的群聊消息贴表情（0–20）。默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。",
+        "type": "int",
+        "default": 0
+      },
+      "group_rate_limit_per_min": {
+        "description": "同群每分钟防风控上限",
+        "hint": "单个群聊每分钟最多执行的贴表情次数（0–240）。默认 40（足够一次贴满单条消息并兼顾日常互动）；设为 0 表示关闭插件侧限频。",
+        "type": "int",
+        "default": 40
+      },
+      "pacing_min_ms": {
+        "description": "连贴最小点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最小自然点击间隔（0–2000 ms），默认 220。长连贴（≥10 枚）会自动温和退避保护账号。",
+        "type": "int",
+        "default": 220
+      },
+      "pacing_max_ms": {
+        "description": "连贴最大点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最大自然点击间隔（0–2000 ms），默认 450。与最小间隔均设为 0 可关闭人工停顿。",
+        "type": "int",
+        "default": 450
+      },
+      "allow_private": {
+        "description": "允许私聊贴表情",
+        "hint": "默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发 ActionFailed；若所用适配器支持私聊贴表情可按需开启。",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
   "qzone_credential_watch": {
     "description": "QQ 空间凭据自动恢复",
     "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
@@ -867,6 +928,71 @@
         "min": -1,
         "max": 86400,
         "hint": "-1 继承基础会话冷却；0 不等待。"
+      },
+      "asmr_enabled": {
+        "description": "启用 ASMR 语音适配",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，角色在轻柔低语或深夜轻哄等语境下可通过结构化标签切换为贴耳气声与声学适配；关闭时零额外开销、零行为改变。"
+      },
+      "asmr_mode": {
+        "description": "ASMR 触发方式",
+        "type": "string",
+        "options": [
+          "auto",
+          "always",
+          "manual"
+        ],
+        "default": "auto",
+        "hint": "auto 按聊天氛围由模型自然决定；always 本窗口始终以轻柔 ASMR 风格朗读；manual 仅在对方主动要求时启用。"
+      },
+      "asmr_reference_id": {
+        "description": "ASMR 专属轻声音色 ID",
+        "type": "string",
+        "default": "",
+        "hint": "选填。填写轻声/气声参考音色 ID 后，ASMR 轮次自动切换、日常对话自动切回主音色；留空则无缝复用主音色。"
+      },
+      "asmr_dsp_profile": {
+        "description": "声学贴耳处理",
+        "type": "string",
+        "options": [
+          "off",
+          "close_whisper",
+          "binaural_ear"
+        ],
+        "default": "close_whisper",
+        "hint": "off 关闭后处理；close_whisper 贴耳温润降齿音单声道母带（兼容 QQ 语音条）；binaural_ear 近场双耳 3D 空间立体声（耳机体验最佳）。"
+      },
+      "asmr_ear_motion": {
+        "description": "双耳声像方位",
+        "type": "string",
+        "options": [
+          "auto",
+          "gentle_sway",
+          "center_close"
+        ],
+        "default": "auto",
+        "hint": "auto 由角色按语境自动决定左右耳与缓移；gentle_sway 轻柔左右耳缓缓移动；center_close 保持正中贴耳。"
+      },
+      "asmr_qq_stereo_mode": {
+        "description": "QQ 端双耳发送方式",
+        "type": "string",
+        "options": [
+          "voice_bubble_mono_safe",
+          "stereo_file"
+        ],
+        "default": "voice_bubble_mono_safe",
+        "hint": "voice_bubble_mono_safe 发 QQ 语音条并自动转单声道贴耳母带（避免 SILK 单声道混音相位抵消）；stereo_file 以立体声 MP3 音频文件发送以保留真双耳左右声道。"
+      },
+      "asmr_room_tone": {
+        "description": "静室氛围微底噪",
+        "type": "string",
+        "options": [
+          "off",
+          "night_quiet"
+        ],
+        "default": "off",
+        "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
       }
     }
   },

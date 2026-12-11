@@ -61,7 +61,8 @@ from companion_v2.references.wardrobe import (
     seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, sync_generated_album_folder,
+    ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, prepare_album_folder,
+    sync_generated_album_folder,
 )
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
@@ -760,8 +761,10 @@ class ReferenceMaterialManagement:
                 seen_ids.add(image_id)
                 yield _build_daily_outfit_album_item(loaded)
 
-    def open_album_folder(self, operator, context, *, at, role_id=None):
+    def open_album_folder(self, operator, context, *, at, role_id=None, sync=True):
         owner = self._admit(operator, context, at)
+        if type(sync) is not bool:
+            raise TaskError("image_material_request_invalid", "album folder sync must be a boolean")
         from pathlib import Path
         root = Path(self.runtime.data_root).resolve()
         if not root.is_dir():
@@ -779,11 +782,15 @@ class ReferenceMaterialManagement:
         else:
             effective_role_id = bound_role if isinstance(bound_role, str) and bound_role.strip() else None
         try:
-            entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
-            synced = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
+            if sync:
+                entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
+                result = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
+            else:
+                folder = prepare_album_folder(root, effective_role_id, owner=owner)
+                result = {"path": str(folder), "synced_count": 0, "total_count": None}
         except (OSError, ValueError) as error:
             raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be prepared") from error
-        target = Path(clean_windows_path(synced["path"]) if os.name == "nt" else synced["path"])
+        target = Path(clean_windows_path(result["path"]) if os.name == "nt" else result["path"])
         if not target.is_dir():
             raise TaskError("generated_album_folder_unavailable", "the generated album folder is unavailable")
         try:
@@ -801,8 +808,8 @@ class ReferenceMaterialManagement:
         payload = {
             "path": opened_path,
             "opened": opened,
-            "synced_count": synced["synced_count"],
-            "total_count": synced["total_count"],
+            "synced_count": result["synced_count"],
+            "total_count": result["total_count"],
         }
         if not opened and reason:
             payload["reason"] = reason

@@ -147,6 +147,7 @@
   let modelSaving = false;
   let modelRestartRequired = false;
   let bindingsDirty = false;
+  let excludedAccountKeys = new Set();
   let groupTargetsDirty = false;
   let groupTargetDraft = null;
   let directoryRead = null;
@@ -271,17 +272,26 @@
   function activeRoleAssignments() {
     const editor = $("edit-accounts");
     if (!bindingsDirty || !editor) return bindingConfig?.personas || [];
-    const mappings = [...editor.querySelectorAll(".role-binding-card")].flatMap(card => {
-      const roleId = card.querySelector("[data-role-id]").value.trim();
-      return [...card.querySelectorAll("[data-persona-choice]:checked")].map(input => ({
-        bot_id: input.dataset.botId, persona_id: input.dataset.personaId, role_id: roleId,
+    const mappings = [...editor.querySelectorAll(".account-binding-card")]
+      .filter(accountCard => accountCard.dataset.excluded !== "true")
+      .flatMap(accountCard => [...accountCard.querySelectorAll(".role-binding-card")].flatMap(card => {
+        const roleId = card.querySelector("[data-role-id]").value.trim();
+        return [...card.querySelectorAll("[data-persona-choice]:checked")].map(input => ({
+          bot_id: input.dataset.botId, persona_id: input.dataset.personaId, role_id: roleId,
+        }));
       }));
-    });
     return [...new Map(mappings.map(row => [JSON.stringify([row.bot_id, row.persona_id, row.role_id]), row])).values()];
   }
   function mappedAccounts() {
     const accounts = bindingConfig?.discovered?.accounts || bindingConfig?.accounts || [];
-    return [...new Map(accounts.filter(account => activeRoleAssignments().some(row => row.bot_id === account.bot_id))
+    const assignedBots = new Set(activeRoleAssignments().map(row => row.bot_id));
+    const excluded = typeof excludedAccountKeys !== "undefined" ? excludedAccountKeys : new Set();
+    return [...new Map(accounts
+      .filter(account => {
+        const key = bindingAccountKey(account);
+        if (excluded.has(key)) return false;
+        return assignedBots.has(account.bot_id);
+      })
       .map(account => [bindingAccountKey(account), {platform_id: account.platform_id,
         account_id: account.account_id, bot_id: account.bot_id}])).values()];
   }
@@ -1328,7 +1338,7 @@
     if (value === "uninitialized" && isEnabled()) {
       return hasSavedRoleMappings() ? "角色已映射，等待准备" : "等待角色映射";
     }
-    return ({ running: "运行中", new: "正在准备", stopped: "已停止", uninitialized: "等待角色映射", unloaded: "正在准备" })[value] || "状态待核对";
+    return ({ running: "运行中", new: "正在准备", stopped: "已停止", faulted: "已因故障停止", uninitialized: "等待角色映射", unloaded: "正在准备" })[value] || "状态待核对";
   }
   function hasSavedRoleMappings() {
     return (status?.targets || []).some(target => Array.isArray(target?.roles) && target.roles.length > 0);
@@ -1777,27 +1787,78 @@
     return `${publicError(error)} 本次角色映射未保存；请在插件日志中查找「账号校验未通过」确认具体账号。`;
   }
   function accountBindingCard(account, mappings) {
+    const key = bindingAccountKey(account);
+    const isExcluded = typeof excludedAccountKeys !== "undefined" && excludedAccountKeys.has(key);
+    const statusMap = {
+      ready: {label: "已在线", state: "online"},
+      platform_unavailable: {label: "平台实例未加载（已关闭）", state: "waiting"},
+      account_unavailable: {label: "账号离线（等待上线）", state: "waiting"},
+      client_unavailable: {label: "客户端未就绪", state: "error"},
+      unknown: {label: "连接未确认", state: "unknown"},
+    };
+    const badgeInfo = statusMap[account.connection_status] || statusMap.unknown;
+    const isRemovableOffline = account.connection_status === "platform_unavailable"
+      || account.connection_status === "account_unavailable";
     const card = document.createElement("section");
     card.className = "account-binding-card";
     card.dataset.accountBot = String(account.bot_id || "");
-    card.dataset.accountKey = bindingAccountKey(account);
+    card.dataset.accountKey = key;
+    card.dataset.platformId = String(account.platform_id || "");
+    card.dataset.accountId = String(account.account_id || "");
+    card.dataset.connectionState = badgeInfo.state;
+    card.dataset.excluded = String(isExcluded);
     card._account = account;
     const heading = document.createElement("div");
     heading.className = "account-binding-heading";
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "account-binding-title";
     const title = document.createElement("strong");
     title.textContent = accountChoiceLabel(account);
+    const badge = document.createElement("span");
+    badge.className = "account-connection-badge";
+    badge.dataset.state = isExcluded ? "excluded" : badgeInfo.state;
+    badge.textContent = isExcluded ? "保存时移出此实例" : badgeInfo.label;
+    titleWrap.append(title, badge);
     const meta = document.createElement("small");
-    meta.textContent = `${platformLabel(account.platform_name || account.platform_id)} · Bot ${account.bot_id || "未标记"}`
-      + ` · ${accountMappingLabel(account)}`
-      + (account.connection_status ? ` · ${accountConnectionLabel(account.connection_status)}` : "");
+    meta.textContent = `${platformLabel(account.platform_name || account.platform_id)} · 实例 ${account.platform_id || "未标记"} · Bot ${account.bot_id || "未标记"}`
+      + ` · ${accountMappingLabel(account)}`;
+    const actions = document.createElement("div");
+    actions.className = "account-binding-actions";
     const add = document.createElement("button");
     add.type = "button";
     add.className = "button button-quiet";
     add.textContent = "添加角色";
+    add.hidden = isExcluded;
     add.addEventListener("click", () => appendRoleToAccount(card));
-    heading.append(title, meta, add);
+    actions.append(add);
+    if (isRemovableOffline) {
+      const toggleRemove = document.createElement("button");
+      toggleRemove.type = "button";
+      toggleRemove.className = "button button-quiet account-remove-offline";
+      toggleRemove.dataset.toggleExcludeAccount = key;
+      toggleRemove.textContent = isExcluded
+        ? "恢复保留此实例"
+        : (account.connection_status === "platform_unavailable" ? "移出此已关闭实例" : "移出此离线实例");
+      toggleRemove.addEventListener("click", () => {
+        if (excludedAccountKeys.has(key)) excludedAccountKeys.delete(key);
+        else excludedAccountKeys.add(key);
+        const nowExcluded = excludedAccountKeys.has(key);
+        card.dataset.excluded = String(nowExcluded);
+        badge.dataset.state = nowExcluded ? "excluded" : badgeInfo.state;
+        badge.textContent = nowExcluded ? "保存时移出此实例" : badgeInfo.label;
+        add.hidden = nowExcluded;
+        roles.hidden = nowExcluded;
+        toggleRemove.textContent = nowExcluded
+          ? "恢复保留此实例"
+          : (account.connection_status === "platform_unavailable" ? "移出此已关闭实例" : "移出此离线实例");
+        markBindingsDirty(null);
+      });
+      actions.append(toggleRemove);
+    }
+    heading.append(titleWrap, meta, actions);
     const roles = document.createElement("div");
     roles.className = "account-role-list";
+    roles.hidden = isExcluded;
     const roleGroups = new Map();
     mappings.forEach(row => {
       if (!roleGroups.has(row.role_id)) roleGroups.set(row.role_id, []);
@@ -1855,7 +1916,7 @@
     });
   }
   function syncSharedAccountDraft(source) {
-    if (!source) return;
+    if (!source || source.dataset.excluded === "true") return;
     const drafts = [...source.querySelectorAll(".role-binding-card")].map(card => ({
       name: card.querySelector("[data-role-id]").value,
       mappings: [...card.querySelectorAll("[data-persona-choice]:checked")].map(input => ({
@@ -1863,7 +1924,8 @@
       })),
     }));
     $("edit-accounts").querySelectorAll(".account-binding-card").forEach(account => {
-      if (account === source || account.dataset.accountBot !== source.dataset.accountBot) return;
+      if (account === source || account.dataset.excluded === "true"
+          || account.dataset.accountBot !== source.dataset.accountBot) return;
       account.querySelector(".account-role-list").replaceChildren(...drafts.map(draft =>
         roleBindingCard(account._account, draft.name, draft.mappings)));
     });
@@ -1877,6 +1939,7 @@
     const accountByKey = new Map(accounts.map(x => [`${x.platform_id}|${x.account_id}|${x.bot_id}`, x]));
     bindingConfig._accountByKey = accountByKey;
     if (!bindingsDirty) {
+      if (typeof excludedAccountKeys !== "undefined") excludedAccountKeys.clear();
       renderAccountEditor(data);
     }
     const nativeCount = discovered.targets?.filter(row => row.native).length || 0;
@@ -2099,9 +2162,13 @@
       groupTargetsDirty = false;
       groupTargetDraft = null;
       renderGroupTargets();
-      notice(groups.some(row => row.group_id === "*")
+      const waitingList = Array.isArray(result.waiting_accounts) ? result.waiting_accounts : [];
+      const waitingHint = waitingList.length
+        ? ` 其中 ${waitingList.length} 个账号（${waitingList.map(row => accountChoiceLabel(row)).join("、")}）当前平台实例未加载或离线，已暂挂为等待状态，在 AstrBot 重新启用该实例后会自动接入。`
+        : "";
+      notice((groups.some(row => row.group_id === "*")
         ? "群目标已保存：该账号下所有群都会接入 V2。"
-        : `群目标已保存并启用 ${groups.length} 个群。`, "success");
+        : `群目标已保存并启用 ${groups.length} 个群。`) + waitingHint, "success");
     } catch (error) {
       notice(`群目标保存未完成：${publicError(error)}`, "error");
     } finally {
@@ -2111,6 +2178,7 @@
   }
   function updateBindingCheck() {
     const accountsByBot = new Map([...$("edit-accounts").querySelectorAll(".account-binding-card")]
+      .filter(card => card.dataset.excluded !== "true")
       .map(card => [card.dataset.accountBot, card]));
     const roleCards = [...accountsByBot.values()].flatMap(account => [...account.querySelectorAll(".role-binding-card")])
       .filter(card => card.querySelector("[data-role-id]").value.trim()
@@ -2162,6 +2230,7 @@
       const result = await api("POST", accountApi, {enabled: true, accounts,
         personas, groups: bindingConfig?.groups || []});
       bindingsDirty = false;
+      if (typeof excludedAccountKeys !== "undefined") excludedAccountKeys.clear();
       if (result.configuration) renderBindingEditor(result.configuration);
       acquaintanceDirectory = null;
       window.parent?.postMessage?.({channel: "companion-workspace", kind: "host-mappings-updated"}, "*");
@@ -2171,19 +2240,23 @@
         ? `已自动修复旧配置（${Object.entries(result.repaired_settings)
           .map(([section, names]) => `${section}: ${names.join("、")}`).join("；")}）。`
         : "";
+      const waitingList = Array.isArray(result.waiting_accounts) ? result.waiting_accounts : [];
+      const waitingHint = waitingList.length
+        ? `其中 ${waitingList.length} 个账号（${waitingList.map(row => accountChoiceLabel(row)).join("、")}）当前平台实例未加载，已暂挂为等待状态，在 AstrBot 重新启用该实例后会自动接入。`
+        : "";
       if (result.startup_error) {
         const modelPending = ["host_provider_required", "host_provider_unavailable"].includes(result.startup_error);
         const message = modelPending
           ? "角色映射已经保存。共享启动模型会自动跟随 AstrBot 当前模型；如无可用模型，请先在 AstrBot 模型配置中启用 Provider，再点「准备并启动」。"
           : `运行未启动：${failureMessage(result.startup_error)}`;
-        notice(`${repaired}角色映射已保存。${message}`, modelPending ? "info" : "error");
+        notice(`${repaired}角色映射已保存。${waitingHint}${message}`, modelPending ? "info" : "error");
         return;
       }
       if (result.requires_initialize) {
-        notice(`${repaired}角色映射已保存；点「准备并启动」完成角色准备。`, "info");
+        notice(`${repaired}角色映射已保存；${waitingHint}点「准备并启动」完成角色准备。`, "info");
         return;
       }
-      notice(`${repaired}${result.started ? "角色映射已保存并自动加载。" : "角色映射已保存，运行状态已更新。"}`,
+      notice(`${repaired}${result.started ? "角色映射已保存并生效。" : "角色映射已保存，运行状态已更新。"}${waitingHint}`,
         "success");
     } catch (error) { notice(`保存未完成：${await bindingSaveError(error, accounts)}`, "error"); }
     finally { setBusy(false); updateBindingCheck(); }
@@ -2195,12 +2268,24 @@
     $("connection").dataset.state = "ready";
     $("status-heading").textContent = isEnabled() ? "配置已加载" : "插件未启用或配置无效";
     paintStatusValue("profile", "陪伴运行范围");
-    paintStatusValue("runtime-state", stateLabel(status.state || status.session_state || (status.configured ? "new" : "unloaded")));
+    const runtimeState = status.state || status.session_state || (status.configured ? "new" : "unloaded");
+    paintStatusValue("runtime-state", stateLabel(runtimeState));
     paintStatusValue("accepting", isAccepting() ? "正在运行" : "未运行");
-    $("safety-note").textContent = isAccepting()
-      ? "已接入账号下归入角色的人格自动处理其会话；主动消息按各窗口权限发送。"
-      : hasSavedRoleMappings() ? "角色映射已保存；准备并启动后开始处理对应会话。"
-        : "保存角色映射后，插件会自动准备并运行对应窗口。";
+    if (runtimeState === "faulted") {
+      const code = labelFor(status.failure_code) || (
+        typeof status.failure_code === "string" && /^[a-z][a-z0-9_]{0,127}$/.test(status.failure_code)
+          ? `错误码 ${status.failure_code}` : "请查看 AstrBot 日志中的 CompanionV2 详情"
+      );
+      const fenced = ["supervisor_fenced", "supervisor_generation_conflict"].includes(status.failure_code);
+      const recovery = fenced ? "请在当前接管的实例中查看运行状态。" : "请检查日志，修正原因后重新启动宿主。";
+      $("safety-note").textContent = `陪伴宿主已停止。 ${code.replace(/[。！？]$/, "")}。 ${recovery}`;
+    } else {
+      $("safety-note").textContent = isAccepting()
+        ? "已接入账号下归入角色的人格自动处理其会话，主动消息按各窗口权限发送。"
+        : hasSavedRoleMappings() ? "角色映射已保存。准备并启动后开始处理对应会话。"
+          : "保存角色映射后，插件会自动准备并运行对应窗口。";
+    }
+    $("safety-note").classList?.toggle("is-faulted", runtimeState === "faulted");
     $("safety-note").hidden = !$("safety-note").textContent;
     if (showNotice && (status.last_failure?.code || status.settings_error)) {
       const code = status.last_failure?.code || status.settings_error;

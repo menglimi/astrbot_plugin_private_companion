@@ -2898,8 +2898,6 @@ class StorageRuntime:
         from .hot_indexes import ensure_archive_and_native_indexes, ensure_hot_table_indexes
         if ensure_hot_table_indexes(connection, tables=tables, existing_indexes=existing):
             changed = True
-        if ensure_archive_and_native_indexes(connection, tables=tables, existing_indexes=existing):
-            changed = True
         if "wardrobe_items" in tables:
             from .reference_asset_schema import WARDROBE_EXTENSION_TABLES, ensure_wardrobe_extension_tables
             if not WARDROBE_EXTENSION_TABLES.issubset(tables):
@@ -2912,6 +2910,8 @@ class StorageRuntime:
             from .core_reply_telemetry_schema import ensure_core_reply_telemetry_migrations
             if ensure_core_reply_telemetry_migrations(connection):
                 changed = True
+        if ensure_archive_and_native_indexes(connection, tables=tables, existing_indexes=existing):
+            changed = True
         if "conversation_contexts" in tables:
             from .native_dedup import drop_dead_native_indexes, ensure_dedup_tables
             if ensure_dedup_tables(connection):

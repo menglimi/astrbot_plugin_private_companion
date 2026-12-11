@@ -80,6 +80,7 @@ from .breeze_audio import is_breeze
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA, assert_core_reply_connection
 from .core_reply_context import (
     CURRENT_TIME_MEANING,
+    EDITABLE_STATIC_MATERIAL_RULES,
     GROUP_INSTRUCTION,
     LEGACY_MEMORY_INSTRUCTION,
     PRIVATE_GROUP_CONTEXT_INSTRUCTION,
@@ -94,9 +95,14 @@ from .core_reply_mobile import (
 logger = logging.getLogger(__name__)
 SLIM_PRIVATE_REPLY_INSTRUCTION = (
     "private_reply_context 记录本轮到达前后消息先后顺序（含 repeat_suppressed 与未落盘主动触达），按序承接最近未完话头。"
+    "earlier_host_history 按序标记较早消息的轮次、时间和发言人，正文见主历史。"
 )
 _POLICY = CORE_REPLY_POLICY + "\n" + SLIM_PRIVATE_REPLY_INSTRUCTION
 _SYNCABLE_BACKGROUND_OWNERS = frozenset({"proactive.contact", "agenda.reminder", "phone.notice", "device.notice"})
+_CONTACT_PROVENANCE_FIELDS = ("owner", "origin", "recipient_read")
+_TIMELINE_CONTACT_FIELDS = frozenset({
+    "ref", "part", "delivered_at", "role", "text", *_CONTACT_PROVENANCE_FIELDS,
+})
 _FALLBACK_SESSION_LOCKS = defaultdict(asyncio.Lock)
 _PROACTIVE_MARKER_PREFIX = "【已送达主动消息 · "
 _PROACTIVE_MARKER_RE = re.compile(r"^【已送达主动消息 · ([^】]+)】\n")
@@ -336,7 +342,7 @@ _GROUP_STATIC_CONTRACT = "\n".join(
 )
 
 
-def build_static_contract(scope_kind, features=None):
+def build_static_contract(scope_kind, features=None, *, material_rules=None):
     """Build channel static contract & hoisted strip rules gated on window/role switches.
 
     When ``features`` is ``None`` (e.g. direct unit-test stubs), returns the
@@ -344,6 +350,9 @@ def build_static_contract(scope_kind, features=None):
     When ``features`` is a window-level feature map, disabled domain blocks are
     omitted deterministically so system_prompt stays both lean and turn-invariant.
     """
+    material_rules = material_rules if isinstance(material_rules, Mapping) else {}
+    if material_rules and not isinstance(features, Mapping):
+        features = {}
     if scope_kind is ScopeKind.PRIVATE:
         if not isinstance(features, Mapping):
             return _PRIVATE_STATIC_CONTRACT, _PRIVATE_HOISTED_RULES, "private"
@@ -411,6 +420,8 @@ def build_static_contract(scope_kind, features=None):
             effective_rule = LIFE_MATERIAL_GUIDANCE
         if flag == "current_time" and features.get("custom_time_style"):
             effective_rule = CURRENT_TIME_MEANING
+        if flag in EDITABLE_STATIC_MATERIAL_RULES and flag in material_rules:
+            effective_rule = material_rules[flag]
         selected.append(effective_rule)
         if rule not in (SLIM_GROUP_PARTICIPATION_RULES, SLIM_GROUP_PARTICIPATION_RULES_PRE_SETTLED):
             hoisted.append(effective_rule)
@@ -786,7 +797,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
         if isinstance(blk, Mapping) and blk.get("title")
     }
     outfit_val = None
-    local_day = ""
+    local_day = str(prepared.get("daily_pin_date") or "").strip()
     raw_perc = prepared.get("perception_context")
     if isinstance(raw_perc, str) and raw_perc.strip():
         try:
@@ -794,7 +805,7 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
             if isinstance(perc_doc, Mapping):
                 outfit_val = perc_doc.get("today_outfit")
                 clk = perc_doc.get("local_calendar_context") or perc_doc.get("current_local_time")
-                if isinstance(clk, Mapping):
+                if not local_day and isinstance(clk, Mapping):
                     local_day = str(clk.get("local_date") or clk.get("date") or "").strip()
         except (TypeError, ValueError):
             pass
@@ -809,18 +820,24 @@ def _resolve_daily_pinned_zone_b_card(prepared, state) -> tuple[str, frozenset[s
     )
     app = state.get("application") if isinstance(state, Mapping) else None
     ctx = prepared.get("context")
-    if app is not None and ctx is not None and getattr(ctx, "key", ""):
+    if app is not None and ctx is not None and getattr(ctx, "key", "") and local_day:
+        from companion_v2.execution.models import digest
         from .core_reply_context import _ensure_daily_pin_cache
 
         cache = _ensure_daily_pin_cache(app)
         scope_val = getattr(getattr(ctx, "scope", None), "kind", None)
         scope_str = getattr(scope_val, "value", str(scope_val or "private"))
         if cache is not None:
+            # Use the authorized sections and the rendered outfit. Raw outfit snapshots carry timestamps.
+            active_titles = sorted(title for title in ZONE_B_PINNABLE_TITLES if by_title.get(title))
+            policy_revision = getattr(getattr(ctx, "actor", None), "policy_revision", None)
+            outfit = render_daily_pinned_micro_card(today_outfit=outfit_val)
+            section = "daily_scene_card:" + digest((active_titles, policy_revision, outfit))
             card = cache.get_or_pin(
                 role_key=str(ctx.key),
                 scope_kind=scope_str,
-                local_day=local_day or "same-day",
-                section="daily_scene_card",
+                local_day=local_day,
+                section=section,
                 loader=loader,
             )
             return (card, ZONE_B_PINNABLE_TITLES) if card else ("", frozenset())
@@ -851,7 +868,7 @@ def inject_core_reply_perception_policy(event, request):
     effective_policy = "\n".join(filter(None, (policy_body, private_clause)))
     static_features = prepared.get("static_contract_features")
     static_contract, hoisted_rules, hoisted_channel = build_static_contract(
-        scope_kind, static_features)
+        scope_kind, static_features, material_rules=prepared.get("static_material_rules"))
     pinned_card, pinned_titles = _resolve_daily_pinned_zone_b_card(prepared, state)
     pinned_section = f"【今日定锚背景】\n{pinned_card}" if pinned_card else ""
     block = "\n\n【陪伴感知与自然表达】\n" + "\n".join(
@@ -1485,7 +1502,9 @@ def _timeline_keys_match(native_key, host_key) -> bool:
     return bool(norm_n and norm_n == norm_h)
 
 
-def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tuple[Any, str]]) -> set[int]:
+def _align_private_context_to_host(
+    native: list[tuple[Any, str]], host: list[tuple[Any, str]],
+) -> dict[int, bool]:
     """Reverse-suffix dual-boundary LCS alignment between native timeline and host history.
 
     Aligns *native* (the recent ``before_input`` tail) against the relevant suffix of *host*
@@ -1498,10 +1517,13 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
        matched *native* indices guarantees every matched item is 1-to-1 unambiguous, while
        preserving text on genuinely ambiguous many-to-fewer truncations (e.g. two identical
        turns in *native* when *host* retained only one).
+
+    Each matched native index is marked true when both passes agree on a host index
+    and the corresponding text also matches before protocol normalization.
     """
     n_len = len(native)
     if n_len == 0 or not host:
-        return set()
+        return {}
 
     max_host_window = max(n_len * 8, 256)
     host_tail = host[-max_host_window:] if len(host) > max_host_window else host
@@ -1537,7 +1559,7 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
                 row[j] = up if up >= left else left
 
     if dp[n_len][m_len] == 0:
-        return set()
+        return {}
 
     # Pass 1: Rightmost backtrack from (n_len, m_len) to anchor on latest host suffix.
     right_map: dict[int, int] = {}
@@ -1553,7 +1575,7 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
             i -= 1
 
     if not right_map:
-        return set()
+        return {}
 
     first_j = min(right_map.values())
     m2 = m_len - first_j
@@ -1571,11 +1593,13 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
                 right = row[j2 + 1]
                 row[j2] = down if down >= right else right
 
-    left_matched: set[int] = set()
+    matches: dict[int, bool] = {}
     i, j2 = 0, 0
     while i < n_len and j2 < m2:
-        if _cell_match(i, first_j + j2) and dp_suf[i][j2] == dp_suf[i + 1][j2 + 1] + 1:
-            left_matched.add(i)
+        host_index = first_j + j2
+        if _cell_match(i, host_index) and dp_suf[i][j2] == dp_suf[i + 1][j2 + 1] + 1:
+            if i in right_map:
+                matches[i] = right_map[i] == host_index and n_exact[i] == h_exact[host_index]
             i += 1
             j2 += 1
         elif dp_suf[i][j2] == dp_suf[i][j2 + 1]:
@@ -1583,22 +1607,26 @@ def _align_private_context_to_host(native: list[tuple[Any, str]], host: list[tup
         else:
             i += 1
 
-    return set(right_map.keys()) & left_matched
+    return matches
 
 
-def format_compact_host_timeline_anchors(context: Mapping[str, Any]) -> list[str]:
-    """Build a compact lossless anchor summary ``tN@HH:MM:SS(u|a)`` for matched history turns."""
-    anchors: list[str] = []
-    for item in context.get("before_input", ()) or ():
-        if not isinstance(item, Mapping) or not item.get("text_in_host_history"):
-            continue
-        turn_id = str(item.get("turn_id") or "")
-        short_turn = turn_id.replace("turn_", "t") if turn_id.startswith("turn_") else turn_id
-        speaker = "u" if item.get("speaker") == "user" else "a"
-        stamp_raw = str(item.get("at") or "")
-        hhmmss = stamp_raw[11:19] if len(stamp_raw) >= 19 and "T" in stamp_raw else stamp_raw
-        anchors.append(f"{short_turn}@{hhmmss}({speaker})" if hhmmss else f"{short_turn}({speaker})")
-    return anchors
+def format_compact_host_timeline_anchors(entries: list[dict[str, Any]]) -> list[str]:
+    """Keep the complete timestamps and turn references for matched history."""
+    return [f"{item['turn_id']}@{item['at']}({item['speaker']})" for item in entries]
+
+
+def _older_matched_history_length(before, matched, last_reply):
+    """Find the leading plain-text history rows safe to render as timing references."""
+    latest = {item["speaker"]: index for index, item in enumerate(before)
+              if isinstance(item, Mapping) and item.get("speaker") in ("user", "assistant")}
+    cutoff = min(latest.get("user", 0), latest.get("assistant", 0))
+    for index, item in enumerate(before[:cutoff]):
+        if (not matched.get(index) or not isinstance(item, dict)
+                or item.keys() != {"speaker", "text", "at", "turn_id"}
+                or not isinstance(item["turn_id"], str) or not item["turn_id"]
+                or item["turn_id"] == last_reply or _parse_iso_moment(item["at"]) is None):
+            return index
+    return cutoff
 
 
 def _compact_private_reply_context(context, request):
@@ -1648,6 +1676,10 @@ def _compact_private_reply_context(context, request):
         current["text_in_current_prompt"] = True
         result["current_inputs"] = [current]
     result["last_sent_reply_turn_id"] = turn_ref(context.get("last_sent_reply_turn_id"))
+    older = _older_matched_history_length(before, matched, context.get("last_sent_reply_turn_id"))
+    if older:
+        result["earlier_host_history"] = format_compact_host_timeline_anchors(result["before_input"][:older])
+        result["before_input"] = result["before_input"][older:]
     return result
 
 
@@ -1854,7 +1886,8 @@ def request_has_host_kb_results(request) -> bool:
 
 
 def _structured_background(prepared, turn_context, private_context=None, *,
-                           skip_official_kb=False, hoisted_rules=(), hoisted_channel=""):
+                           original_private_context=None, skip_official_kb=False,
+                           hoisted_rules=(), hoisted_channel=""):
     base = prepared.get("prompt_context_instruction")
     blocks = prepared.get("prompt_context_blocks")
     current = turn_context.strip()
@@ -1864,9 +1897,17 @@ def _structured_background(prepared, turn_context, private_context=None, *,
     if not current.startswith(prefix):
         return _strip_hoisted_rules(current, hoisted_rules) if hoisted_rules else current
     eligible_parts = set(prepared.get("native_contact_parts", ()))
-    timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"])
+    timeline_parts = {(entry["sent_ref"], entry["part"]["sequence"]): entry
                       for group in ("before_input", "after_input")
                       for entry in (private_context or {}).get(group, ()) if "sent_ref" in entry}
+    earlier = (original_private_context or {}).get("before_input", ())
+    last_prior_user = next(
+        (index for index in range(len(earlier) - 1, -1, -1) if earlier[index].get("speaker") == "user"), 0,
+    )
+    earlier_contact_text = {
+        (entry["sent_ref"], entry["part"]["sequence"]): entry["text"]
+        for entry in earlier[:last_prior_user] if "sent_ref" in entry
+    }
     sections = []
     for block in blocks:
         section = dict(block)
@@ -1902,19 +1943,41 @@ def _structured_background(prepared, turn_context, private_context=None, *,
             sections.append(section)
             continue
         materials = []
+        folded_contact = False
         for material in section["materials"]:
             if (skip_official_kb and isinstance(material, Mapping)
                     and str(material.get("kind") or "").startswith(_OFFICIAL_KB_MATERIAL_PREFIX)):
                 continue
             content = (_confirmed_contact(material, eligible_parts=eligible_parts)
                        if timeline_parts else None)
-            if content is not None and (content["ref"], content["part"]["sequence"]) in timeline_parts:
-                reduced = dict(content, text_in_private_reply_context=True)
-                reduced.pop("text", None)
-                material = dict(material, content=reduced)
+            if content is not None:
+                key = (content["ref"], content["part"]["sequence"])
+                entry = timeline_parts.get(key)
+                if entry is not None:
+                    provenance = {field: content[field] for field in _CONTACT_PROVENANCE_FIELDS if field in content}
+                    if (key in eligible_parts
+                            and entry.get("text_in_host_history") is True
+                            and earlier_contact_text.get(key) == content["text"].strip()
+                            and entry.get("at") == content["delivered_at"]
+                            and entry.get("part") == content["part"]
+                            and entry.get("speaker") == content.get("role", "assistant")
+                            and material.keys() == {"kind", "content"}
+                            and content.keys() <= _TIMELINE_CONTACT_FIELDS
+                            and all(field not in entry or entry[field] == value
+                                    for field, value in provenance.items())):
+                        # Keep the receipt's source and read status with its timeline entry.
+                        entry.update(provenance)
+                        folded_contact = True
+                        continue
+                    reduced = dict(content, text_in_private_reply_context=True)
+                    reduced.pop("text", None)
+                    material = dict(material, content=reduced)
             materials.append(material)
         if materials:
             section["materials"] = materials
+            sections.append(section)
+        elif folded_contact and (section.get("instruction") or section.get("text")):
+            section.pop("materials")
             sections.append(section)
     additional = current[len(prefix):].strip()
     if not sections and not additional:
@@ -2128,6 +2191,7 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     details = {}
     original = prepared.get("native_input")
     now = None
+    private_context = None
     if application is not None:
         eligible_parts = set(prepared.get("native_contact_parts", ()))
         contacts = tuple(contact for block in prepared.get("prompt_context_blocks", ())
@@ -2276,7 +2340,8 @@ async def inject_core_reply_perception_context(event, request, *, native_context
     if isinstance(turn_context, str) and turn_context.strip():
         background = _structured_background(
             prepared, turn_context, details.get("private_reply_context"),
-            skip_official_kb=host_kb_injected, hoisted_rules=hoisted_rules,
+            original_private_context=private_context, skip_official_kb=host_kb_injected,
+            hoisted_rules=hoisted_rules,
             hoisted_channel=hoisted_channel)
         if background:
             details["companion_background"] = background
@@ -2909,7 +2974,7 @@ def rewrite_core_reply_video_state(request):
         body_scene = raw_scene[len(_SCENE_PREFIX):]
         if body_scene.endswith(_SCENE_SUFFIX):
             body_scene = body_scene[:-len(_SCENE_SUFFIX)]
-        scene_lines = body_scene.splitlines()
+        scene_lines = body_scene.split("\n")
         media_idx = next(
             (i for i, line in enumerate(scene_lines) if line.startswith("[媒体输入] 视频状态：")),
             -1,

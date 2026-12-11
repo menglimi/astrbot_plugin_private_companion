@@ -85,9 +85,9 @@ from .astrbot_host.native import warm_session_settings
 from .astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
 from .astrbot_host.core_reply_turn_gate import close_core_reply_turn, install_core_reply_turn
 from .astrbot_host.core_reply_tool_guard import (
-    close_core_reply_tool_guard, install_core_reply_tool_guard, mark_managed_turn,
+    close_core_reply_tool_guard, install_core_reply_tool_guard, managed_turn, mark_managed_turn,
 )
-from .astrbot_host.core_reply_mentions import prepare_bare_mention_request
+from .astrbot_host.core_reply_mentions import prefer_group_mention_continuation, prepare_bare_mention_request
 from .astrbot_host.core_reply_forwards import (
     PARSED_FORWARDS_EXTRA,
     _extract_reply_snippet,
@@ -138,6 +138,7 @@ from .astrbot_host.core_reply_telemetry import (
 from .astrbot_host.calendar_command import parse_calendar_command
 from .astrbot_host.functional_commands import classify_functional_command, inject_functional_command_instruction
 from .astrbot_host.group_command import receive_group_llm_command
+from .astrbot_host.group_courtesy import hold_reason as group_courtesy_reason
 from .astrbot_host.diagnostic_command import receive_diagnostic_command
 from .astrbot_host.reset_command import receive_reset_command
 from .astrbot_host.phone_command import receive_phone_command
@@ -238,6 +239,8 @@ CORE_REPLY_SEND_DENIAL_HINTS = {
     "core_reply_instruction_changed": "人格提示词在准入之后改变，本条回复作废",
     "host_persona_changed": "当前人格与准入时不同，本条回复作废",
     "message_withdrawn": "触发消息已被撤回，本条回复按撤回静默",
+    "group_quiet": "本群暂时安静，本条回复已取消",
+    "group_addressed_elsewhere": "发言人随后点名了群友，本条回复已取消",
     "group_llm_blocked": "该群已开启模型封锁，本条回复作废",
     "private_access_dialogue_denied": "该私聊用户已失去对话权限，本条回复作废",
 }
@@ -361,6 +364,7 @@ def _is_host_wakeup_event(event: Any) -> bool:
 class PrivateCompanionV2StagingPlugin(Star):
     PLATFORM_STARTUP_COALESCE_SECONDS = 1.5
     PLATFORM_BATCH_COALESCE_SECONDS = 0.05
+    STARTUP_COLD_BOOT_GRACE_SECONDS = 15.0
 
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         self._imports_retired = False
@@ -368,6 +372,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             super().__init__(context, config)
             self._host_start_task = None
             self._core_reply_owner = None
+            self._constructed_at = time.monotonic()
             self._startup_failure_key = None
             self._startup_failure_at = 0.0
             self._session_settings_warm_task = None
@@ -727,6 +732,150 @@ class PrivateCompanionV2StagingPlugin(Star):
             manager = GroupDebounce(high_intensity=high_intensity)
             self._group_debounce = manager
         return manager
+
+    def _recent_bare_image_cache(self):
+        cache = getattr(self, "_recent_bare_image_cache_store", None)
+        if cache is None:
+            from .astrbot_host.group_debounce import RecentBareImageCache
+            cache = RecentBareImageCache()
+            self._recent_bare_image_cache_store = cache
+        return cache
+
+    def _ensure_event_loop_watchdog(self):
+        watchdog = getattr(self, "_event_loop_watchdog", None)
+        if watchdog is None:
+            from .astrbot_host.event_loop_watchdog import EventLoopStallWatchdog
+            watchdog = EventLoopStallWatchdog(name="private_companion")
+            self._event_loop_watchdog = watchdog
+        if not watchdog.running:
+            watchdog.start()
+        return watchdog
+
+    def _record_silent_group_bare_image(self, event, *, group_target: str, group_sender: str) -> bool:
+        if not group_target or not group_sender:
+            return False
+        from .astrbot_host.group_debounce import extract_bare_image_locators
+        locators = extract_bare_image_locators(event)
+        if not locators:
+            return False
+        msg_obj = getattr(event, "message_obj", None)
+        mid = str(getattr(msg_obj, "message_id", "") or "").strip()
+        if not mid:
+            return False
+        recorded = self._recent_bare_image_cache().record(
+            group_target,
+            group_sender,
+            message_id=mid,
+            locators=locators,
+        )
+        if recorded:
+            logger.debug(
+                "[CompanionV2] 群聊未消费裸图已暂存候选缓存 target=%s sender=%s count=%d",
+                group_target, group_sender, len(locators),
+            )
+        return recorded
+
+    async def _consume_group_bare_image_candidate(self, event, prepared, *, application) -> bool:
+        from .astrbot_host.group_debounce import RECENT_BARE_IMAGE_EXTRA, is_bare_image_followup
+        from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
+
+        admission = prepared.get("group_admission") or {}
+        trigger = prepared.get("group_trigger") or {}
+        message_id = admission.get("recent_bare_image_id")
+        cache = getattr(self, "_recent_bare_image_cache_store", None)
+        if not message_id or cache is None or not is_bare_image_followup(event, trigger):
+            return False
+        if not trigger.get("bare_mention"):
+            bundle = get_event_turn_intent_bundle(event)
+            if (bundle is None or not bundle.has_head("group_image_reference")
+                    or bundle.group_image_reference != "recent_image"):
+                return False
+
+        context = prepared["context"]
+        sender = prepared["native_input"].principal.native_account_id
+        recalls = application.messages.recalls
+        if await asyncio.to_thread(recalls.recalled, context.scope, message_id, sender):
+            cache.evict_message(message_id, group_target=prepared["target_id"])
+            return False
+        entries = cache.consume(prepared["target_id"], sender, message_id=message_id)
+        if not entries:
+            return False
+        latest = entries[-1]
+        event.set_extra(RECENT_BARE_IMAGE_EXTRA, {
+            "locators": latest.locators[-1:],
+            "message_ids": (latest.message_id,),
+            "age_seconds": max(1.0, time.monotonic() - latest.recorded_at),
+        })
+        return True
+
+    async def _attach_group_bare_image(self, event, request, prepared, application):
+        from .astrbot_host.core_reply_media import attach_recent_bare_images_to_request
+
+        sender = prepared["native_input"].principal.native_account_id
+        scope = prepared["context"].scope
+        recalls = application.messages.recalls
+
+        async def source_recalled(message_id):
+            return await asyncio.to_thread(recalls.recalled, scope, message_id, sender)
+
+        return await attach_recent_bare_images_to_request(event, request, source_recalled=source_recalled)
+
+    async def _attach_native_bare_mention_image(self, event, request):
+        cache = getattr(self, "_recent_bare_image_cache_store", None)
+        if cache is None:
+            return
+        route = group_event_route(event)
+        target = self.staging.target_for_event(event)
+        if target is None:
+            return
+        entries = cache.peek(target.target_id, route.sender_id)
+        if not entries or not await self.staging.session_topology.reply_enabled(event):
+            return
+        candidate = await self.staging.group_reply_candidate(event)
+        if candidate.failure is not None:
+            return
+        admission = candidate.unwrap()
+        if not admission.get("admitted"):
+            return
+        result = await self.staging.prepare_core_reply_context(event, target, group_admission=admission)
+        if result.failure is not None:
+            return
+        plan = result.unwrap()
+        prepared = {
+            "target_id": target.target_id,
+            "context": plan.context,
+            "connection_lease": plan.connection_lease,
+            "event_id": plan.captured.event_id,
+            "instruction": plan.captured.instruction,
+            "native_input": plan.captured,
+            "group_admission": {"recent_bare_image_id": entries[-1].message_id},
+            "group_trigger": {**admission["trigger_facts"], "bare_mention": True},
+        }
+        authorize = await self.staging.authorize_core_reply(event, target, prepared)
+        if authorize.failure is not None:
+            return
+        application = self.staging.session.application
+        if await self._consume_group_bare_image_candidate(event, prepared, application=application):
+            await self._attach_group_bare_image(event, request, prepared, application)
+
+    def _evict_recalled_group_bare_image(self, event) -> int:
+        cache = getattr(self, "_recent_bare_image_cache_store", None)
+        if cache is None:
+            return 0
+        getter = getattr(event, "get_extra", None)
+        record = getter("_companion_v2_authenticated_recall") if callable(getter) else None
+        if record is None or getattr(getattr(record, "kind", None), "value", None) != "group":
+            return 0
+        session = getattr(self.staging, "session", None)
+        groups = getattr(getattr(session, "bridge", None), "groups", None)
+        lookup = getattr(groups, "target_for_route", None)
+        target = lookup(record.platform, record.account_id, record.native_scope_id) if callable(lookup) else None
+        if target is None:
+            return 0
+        removed = cache.evict_message(record.message_id, group_target=target.target_id)
+        if removed > 0:
+            logger.info("[CompanionV2] 撤回已清除群聊候选裸图缓存 message_id=%s removed=%d", record.message_id, removed)
+        return removed
 
     async def _resolve_group_debounce_settings(self, event, target):
         """Read this group's live debounce policy (window > role > installation fallback)."""
@@ -1634,6 +1783,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                                        detail=started.failure.reason, retrying=retry)
             return not retry
         self._startup_failure_key = None
+        self._ensure_event_loop_watchdog()
         logger.info("[CompanionV2] staging profile %s并开始接收入站消息",
                     "已自动初始化" if initialized_profile else "已加载")
         return True
@@ -1644,16 +1794,49 @@ class PrivateCompanionV2StagingPlugin(Star):
                 and (code in RETRYABLE_HOST_STARTUP_CODES
                      or code.startswith("host_native_lookup_timeout")))
 
+    def _startup_monotonic_now(self) -> float:
+        return time.monotonic()
+
+    def _startup_elapsed_seconds(self, now: float | None = None) -> float:
+        current = self._startup_monotonic_now() if now is None else float(now)
+        constructed = getattr(self, "_constructed_at", None)
+        if not isinstance(constructed, (int, float)):
+            self._constructed_at = current
+            return 0.0
+        return max(0.0, current - float(constructed))
+
+    def _is_cold_boot_grace_retry(self, stage: str, code: str, *, retrying: bool, now: float) -> bool:
+        if not retrying or stage != "load_existing":
+            return False
+        if not self._retry_startup_failure(code):
+            return False
+        grace = float(getattr(self, "STARTUP_COLD_BOOT_GRACE_SECONDS", 15.0))
+        return grace > 0.0 and self._startup_elapsed_seconds(now) < grace
+
     def _note_startup_failure(self, stage: str, code: str, error_type: str | None = None,
                               detail: str | None = None, *, retrying: bool = False) -> None:
-        key = (stage, code, error_type)
-        now = asyncio.get_running_loop().time()
+        now = self._startup_monotonic_now()
+        grace_info = self._is_cold_boot_grace_retry(stage, code, retrying=retrying, now=now)
+        severity = "info" if grace_info else "warning"
+        key = (stage, code, error_type, severity)
         previous_key = getattr(self, "_startup_failure_key", None)
         previous_at = getattr(self, "_startup_failure_at", 0.0)
         if previous_key == key and now - previous_at < 60.0:
             return
         self._startup_failure_key = key
         self._startup_failure_at = now
+        if grace_info:
+            if code in ("host_provider_unavailable", "host_provider_required"):
+                logger.info(
+                    "[CompanionV2] 等待宿主模型提供方就绪后自动载入… stage=%s code=%s detail=%s",
+                    stage, code, detail or "unavailable",
+                )
+            else:
+                logger.info(
+                    "[CompanionV2] 等待宿主就绪后自动载入… stage=%s code=%s detail=%s",
+                    stage, code, detail or "unavailable",
+                )
+            return
         suffix = "，将自动重试" if retrying else "，请修正配置或重新加载插件"
         if code == "host_provider_required":
             logger.warning(
@@ -1838,6 +2021,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] 原生通知未受理: %s", result.failure.code)
         elif result is not None and result.failure is None:
             self._clear_recalled_private_held_image(event)
+            self._evict_recalled_group_bare_image(event)
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=235000)
     async def observe_companion_group_early(self, event: AstrMessageEvent):
@@ -1850,12 +2034,34 @@ class PrivateCompanionV2StagingPlugin(Star):
         """
         if _is_host_wakeup_event(event) or is_notice_event(event):
             return
+        # Track monotonic per-group scroll distance for adaptive auto-quoting.
+        try:
+            import time
+            from .astrbot_host.core_reply_outbound import (
+                GROUP_INBOUND_MONOTONIC_EXTRA,
+                GROUP_INBOUND_SEQ_EXTRA,
+                group_scroll_distance_tracker,
+            )
+            scroll_key = str(getattr(event, "unified_msg_origin", "") or "").strip()
+            if scroll_key:
+                seq = group_scroll_distance_tracker().observe_message(scroll_key)
+                setter = getattr(event, "set_extra", None)
+                if callable(setter):
+                    setter(GROUP_INBOUND_SEQ_EXTRA, seq)
+                    setter(GROUP_INBOUND_MONOTONIC_EXTRA, time.monotonic())
+        except Exception:
+            pass
         # AstrBot has already resolved command filters before invoking adapter
         # handlers.  Let another plugin's explicit group command continue down
         # the normal dispatch chain; observing it here would add work and make
         # the companion look like it owns a command it does not handle.
         if competing_command_handler(event, own_module=__name__) is not None:
             return
+        try:
+            from .astrbot_host.qq_emoji_react import record_recent_group_message
+            record_recent_group_message(event)
+        except Exception:
+            pass
         result = await self.staging.observe_group_early(event)
         if result is not None and result.failure is None:
             try:
@@ -1970,7 +2176,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             hint = CORE_REPLY_SEND_DENIAL_HINTS.get(
                 reason, "发送前复核未通过，这条已生成的回复没有发出")
             if reason in SILENT_SEND_DENIAL_CODES:
-                logger.info("[CompanionV2] 核心回复按撤回静默跳过发送 event_ref=%s code=%s 说明=%s",
+                logger.info("[CompanionV2] 核心回复静默跳过发送 event_ref=%s code=%s 说明=%s",
                             event_ref, reason, hint)
             else:
                 logger.warning("[CompanionV2] 核心回复发送前复核失败，这条已生成的回复没有发出 "
@@ -1980,7 +2186,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             dsh = getattr(self, "_dsh_tasks", None)
             if dsh is not None:
                 dsh.confirm_sent(event, text)
-            observer = getattr(current_session(), "core_reply_observations", None)
+            session = current_session()
+            courtesy = getattr(session, "group_courtesy", None)
+            if courtesy is not None:
+                courtesy.note_sent(event)
+            observer = getattr(session, "core_reply_observations", None)
             if observer is not None:
                 observer.output(current, text, state="send_returned")
 
@@ -2334,6 +2544,10 @@ class PrivateCompanionV2StagingPlugin(Star):
                 else:
                     logger.info("[CompanionV2] 群 LLM 指令由专用流程处理 event_ref=%s", event_ref)
                 return
+            if reason := group_courtesy_reason(event):
+                suppress_default_reply(event)
+                logger.info("[CompanionV2] 群聊本轮保持沉默 event_ref=%s reason=%s", event_ref, reason)
+                return
             block = (GroupLLMBlock(self.staging.runtime, now=self.staging.now)
                      if getattr(self.staging, "runtime", None) is not None else None)
             if block is not None and await asyncio.to_thread(block.status_for_target, target) is not None:
@@ -2508,12 +2722,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_debounced_entries = None
         group_owner_entries = None
         group_burst_context = ()
+        group_target = ""
+        group_sender = ""
         if channel == "group":
             group_target = str(getattr(target, "target_id", "") or "")
             try:
                 group_route = group_event_route(event)
             except Exception:
                 group_route = None
+            group_sender = group_route.sender_id if group_route is not None else ""
             group_debounce_cfg = await self._resolve_group_debounce_settings(event, target)
             if group_debounce_cfg is not None and not group_debounce_cfg.active:
                 existing_group_debounce = getattr(self, "_group_debounce", None)
@@ -2625,7 +2842,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                 if status in {"closed", "aborted", "finished"}:
                     suppress_default_reply(event)
                     return
+                if group_courtesy_reason(event):
+                    suppress_default_reply(event)
+                    return
                 if group_debounced_entries:
+                    group_debounced_entries = tuple(
+                        item for item in group_debounced_entries if not group_courtesy_reason(item[0])
+                    )
                     merge_account_id = (
                         mention_account_id
                         or (group_route.account_id if group_route is not None else None)
@@ -2677,6 +2900,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                         return
                     suppress_default_reply(event)
                     if candidate.failure.code == "host_text_invalid":
+                        self._record_silent_group_bare_image(
+                            event, group_target=group_target, group_sender=group_sender,
+                        )
                         logger.debug("[CompanionV2] 群回复候选跳过无正文消息 event_ref=%s code=%s",
                                      event_ref, candidate.failure.code)
                     else:
@@ -2690,6 +2916,9 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
                 return
             if not group_admission["admitted"]:
+                self._record_silent_group_bare_image(
+                    event, group_target=group_target, group_sender=group_sender,
+                )
                 suppress_default_reply(event)
                 # 群聊「故意不说话」不写台账（那是 SUPPRESSED 的语义），但也不能
                 # 什么都不留：用户反馈「机器人不理我」时，这行是唯一能区分
@@ -2698,6 +2927,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
+            image_cache = getattr(self, "_recent_bare_image_cache_store", None)
+            if image_cache is not None:
+                from .astrbot_host.group_debounce import is_bare_image_followup
+                if is_bare_image_followup(event, group_admission.get("trigger_facts") or {}):
+                    recent = image_cache.peek(group_target, group_sender)
+                    if recent and recent[-1].message_id:
+                        group_admission = {**group_admission, "recent_bare_image_id": recent[-1].message_id}
             if candidate_kwargs.get("merged_event_ids"):
                 group_admission = dict(group_admission)
                 group_admission["debounced_event_ids"] = candidate_kwargs["merged_event_ids"]
@@ -3296,8 +3532,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 event, event_ref=event_ref, channel=channel, prepared=prepared,
                 defer_text_behind_active=defer_text_behind_active)
             guard_reason = guard_outcome.get("reason")
-            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled"}:
-                if guard_reason in {"closed", "multitarget_batched", "recalled"}:
+            if guard_reason in {"stopped", "closed", "multitarget_batched", "recalled", "duplicate_image_ref"}:
+                if guard_reason in {"closed", "multitarget_batched", "recalled", "duplicate_image_ref"}:
                     suppress_default_reply(event)
                 if guard_reason == "recalled":
                     suppress_recalled_turn_history(event)
@@ -3413,13 +3649,16 @@ class PrivateCompanionV2StagingPlugin(Star):
         scope = getattr(context, "scope", None)
         if getattr(getattr(scope, "kind", None), "value", None) not in ("private", "group"):
             return
+        has_remembered_video = bool(peek(key_from_context(context)))
+        if not has_remembered_video and not event_has_video(event, include_quoted=True):
+            return
         application = getattr(getattr(self.staging, "session", None), "application", None)
         settings = self._video_understanding_settings(application, context)
         if settings.get("video_understanding_enabled") is not True or not media_scope_enabled(
                 settings, "video_understanding", scope):
             return
         include_quoted = bool(settings.get("video_understanding_quoted_enabled", True))
-        if not event_has_video(event, include_quoted=include_quoted) and not peek(key_from_context(context)):
+        if not include_quoted and not has_remembered_video and not event_has_video(event, include_quoted=False):
             return
         native = getattr(self.staging, "context", None)
         if native is None:
@@ -3531,6 +3770,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def prepare_companion_core_request(self, event: AstrMessageEvent, req):
         if _is_host_wakeup_event(event):
             return
+        # The built-in empty-mention handler can reach this hook before companion intake.
+        native_bare_mention = prefer_group_mention_continuation(event, req)
         # Never mutate req.contexts in place here: AstrBot 4.30's
         # ConversationHistoryObserver treats any in-place history rewrite as
         # context.rebased(origin="plugin"), which rewrites persisted history and
@@ -3538,6 +3779,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         # read-only wire projection in on_agent_begin (install_core_reply_wire_projection).
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if not isinstance(state, dict):
+            if native_bare_mention:
+                try:
+                    await self._attach_native_bare_mention_image(event, req)
+                except Exception as error:
+                    logger.debug("[CompanionV2] 宿主单独提及的群图候选跳过 error_type=%s", type(error).__name__)
             prepare_native_host_request(self.staging, event, req)
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
@@ -3596,6 +3842,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             if not internal_report:
                 self._observe_core_phase(prepared, "running")
                 classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
+                if application is not None and prepared.get("channel") == "group":
+                    try:
+                        await self._consume_group_bare_image_candidate(event, prepared, application=application)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊近期裸图候选核验跳过 error_type=%s", type(error).__name__)
             # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
             # no 300ms tool skip timeout, no detached orphan tasks).
             prefetched = await prefetch_core_reply_hotpath_io(
@@ -3658,6 +3909,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         )
                 except Exception as error:
                     logger.warning("[CompanionV2] 群聊轮次语境提醒暂不可用 error_type=%s", type(error).__name__)
+                from .astrbot_host.group_debounce import RECENT_BARE_IMAGE_EXTRA
+                if event.get_extra(RECENT_BARE_IMAGE_EXTRA):
+                    try:
+                        await self._attach_group_bare_image(event, req, prepared, application)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊近期裸图候选注入跳过 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
             inject_functional_command_instruction(
                 event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,
@@ -3707,7 +3964,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             from .astrbot_host.dsh.tools import inject_tools as inject_dsh_tools
             inject_dsh_tools(getattr(self, "_dsh_tasks", None), event, req)
             from .astrbot_host.qq_emoji_react import inject_qq_emoji_react_tool
-            inject_qq_emoji_react_tool(event, req)
+            inject_qq_emoji_react_tool(event, req, config=getattr(self, "config", None))
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
             from .astrbot_host.core_reply_presentation import capture_core_reply_tool_names
@@ -4340,10 +4597,13 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _is_host_wakeup_event(event):
             return
         from .astrbot_host.core_reply_wire_projection import install_core_reply_wire_projection
-        if install_core_reply_wire_projection(event, run_context):
+        trim_historical_reasoning = self.config.get("trim_historical_reasoning", True) is not False
+        if install_core_reply_wire_projection(
+            event, run_context, trim_historical_reasoning=trim_historical_reasoning,
+        ):
             return
         from .astrbot_host.core_reply_history_guard import repair_run_context_history
-        repair_run_context_history(event, run_context)
+        repair_run_context_history(event, run_context, trim_historical_reasoning=trim_historical_reasoning)
 
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
@@ -4405,6 +4665,15 @@ class PrivateCompanionV2StagingPlugin(Star):
     async def guard_companion_core_delivery(self, event: AstrMessageEvent):
         if _is_host_wakeup_event(event):
             return
+        if group_courtesy_reason(event) and managed_turn(event) and event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is None:
+            getter = getattr(event, "get_result", None)
+            result = getter() if callable(getter) else None
+            chain = getattr(result, "chain", None)
+            if (isinstance(chain, list)
+                    and getattr(getattr(result, "result_content_type", None), "name", None) == "LLM_RESULT"):
+                suppress_recalled_turn_history(event)
+                chain.clear()
+                return
         if is_soft_barge_in_aborted(event):
             getter = getattr(event, "get_result", None)
             result = getter() if callable(getter) else None
@@ -4833,6 +5102,16 @@ class PrivateCompanionV2StagingPlugin(Star):
         group_debounce_manager = getattr(self, "_group_debounce", None)
         if group_debounce_manager is not None:
             await _run_cleanup("群聊防抖", group_debounce_manager.close)
+
+        bare_cache = getattr(self, "_recent_bare_image_cache_store", None)
+        self._recent_bare_image_cache_store = None
+        if bare_cache is not None:
+            await _run_cleanup("群聊裸图缓存", bare_cache.clear)
+
+        event_loop_watchdog = getattr(self, "_event_loop_watchdog", None)
+        self._event_loop_watchdog = None
+        if event_loop_watchdog is not None:
+            await _run_cleanup("事件循环卡顿哨兵", event_loop_watchdog.stop)
 
         followup_guard = getattr(self, "_core_followup_guard", None)
         if followup_guard is not None:

@@ -16,6 +16,7 @@ from companion_v2.conversation.multimodal_gate import (
     resolve_gate_engine,
 )
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
+from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy,
     authored_singing,
@@ -25,16 +26,19 @@ from companion_v2.conversation.voice_reply import (
     speech_candidates,
     speech_chunks,
     speech_covers_visible,
+    speech_delivery_cue,
     strip_voice_markup,
     tts_wait_budget,
     voice_policy_for_turn,
     voice_wrapper_pairing,
+    wrap_authored_speech,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
 from companion_v2.conversation.voice_markup import (
     MAX_PC_INSTRUCTION_CHARS,
     extract_pc_instructions,
+    merge_voice_delivery_cues,
     slice_speech,
     strip_singing_provider_cue,
     visible_speech,
@@ -228,6 +232,15 @@ def voice_turn_note(prepared):
             notes.append('本轮支持按语境使用唱歌样式（style="sing"）。')
         else:
             notes.append('本轮不使用唱歌样式（不要使用 style="sing"）。')
+    if active_policy.asmr_enabled and active_policy.asmr_mode == "always":
+        if active_policy.uses_model_tags:
+            notes.append(
+                '本轮处于沉浸 ASMR 模式：请在 <pc_tts> 标签上标注 mode="asmr"'
+                '（可按语境附 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"），'
+                '以轻柔贴耳的自然气声表达。'
+            )
+        else:
+            notes.append("本轮处于沉浸 ASMR 模式：请以轻柔贴耳、语速舒缓的自然低语口吻表达。")
     return "\n".join(notes)
 
 
@@ -502,24 +515,20 @@ def _captured_speech(core, visible):
     selected = []
     for index, (position, speech) in enumerate(authored["spans"]):
         displayed = visible_speech(speech)
-        lang = getattr(speech, "lang", "")
+        cue = speech_delivery_cue(speech)
         if authored["visible"].startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
                 piece = slice_speech(speech, left - position, right - position)
-                if lang:
-                    from companion_v2.conversation.voice_reply import AuthoredSpeech
-                    piece = AuthoredSpeech(piece, lang=lang)
+                piece = wrap_authored_speech(piece, cue=cue)
                 selected.append(piece)
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
     joined = "\n".join(selected)
-    langs = {getattr(item, "lang", "") for item in selected if getattr(item, "lang", "")}
-    if len(langs) == 1 and joined:
-        from companion_v2.conversation.voice_reply import AuthoredSpeech
-        return AuthoredSpeech(joined, lang=next(iter(langs)))
-    return joined
+    if not joined:
+        return ""
+    return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(selected))
 
 
 def _plain_text(message):
@@ -787,10 +796,9 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     candidates = speech_candidates(visible, (visible,), spans, policy)
     first_candidate = candidates[0] if candidates else ""
     first_stripped = first_candidate.strip() if first_candidate else ""
-    first_lang = getattr(first_candidate, "lang", "")
-    if first_lang and first_stripped:
-        from companion_v2.conversation.voice_reply import AuthoredSpeech
-        first_stripped = AuthoredSpeech(first_stripped, lang=first_lang)
+    first_cue = speech_delivery_cue(first_candidate)
+    if first_stripped:
+        first_stripped = wrap_authored_speech(first_stripped, cue=first_cue)
     segment_speech = captured_speech or first_stripped
     fallback_plain = False
     if not segment_speech:
@@ -810,6 +818,28 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
         "singing": singing,
         "fallback_plain": fallback_plain,
     }
+
+
+def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: str):
+    """Build an AstrBot ``File`` component for QQ stereo ASMR audio, falling back to ``Record``."""
+    try:
+        import base64
+        from pathlib import Path
+        from uuid import uuid4
+        from astrbot.core.message.components import File
+        from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+        raw_name = str(audio_data.get("name") or "asmr_binaural.mp3").strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name) or "asmr_binaural.mp3"
+        suffix = Path(safe_name).suffix or ".mp3"
+        payload = base64.b64decode(file_value[len("base64://"):])
+        temp_dir = Path(get_astrbot_temp_path())
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        out_path = temp_dir / f"companion_asmr_{uuid4().hex[:12]}{suffix}"
+        out_path.write_bytes(payload)
+        return File(name=safe_name, file=str(out_path))
+    except Exception:
+        return Record(file=file_value, text=chunk)
 
 
 async def _render_chunk(
@@ -844,6 +874,17 @@ async def _render_chunk(
         umo = getattr(event, "unified_msg_origin", "")
         if umo:
             render_options.update(singing_umo=umo, singing_config_umo=singsing_config_origin(event))
+    elif getattr(policy, "asmr_enabled", False) and _callable_accepts_kwarg(renderer, "asmr_config"):
+        platform_getter = getattr(event, "get_platform_name", None)
+        platform_name = ""
+        if callable(platform_getter):
+            try:
+                platform_name = str(platform_getter() or "")
+            except Exception:
+                platform_name = ""
+        if not platform_name:
+            platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
+        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
     render = renderer(context, chunk, **render_options)
     budget = tts_wait_budget(
         policy,
@@ -855,11 +896,15 @@ async def _render_chunk(
         audio = await asyncio.wait_for(render, timeout=budget)
     else:
         audio = await render
-    audio_data = audio.get("data") if isinstance(audio, dict) and audio.get("type") == "record" else None
+    audio_type = audio.get("type") if isinstance(audio, dict) else None
+    audio_data = audio.get("data") if isinstance(audio, dict) and audio_type in {"record", "file"} else None
     file_value = audio_data.get("file") if isinstance(audio_data, dict) else None
     if not isinstance(file_value, str) or not file_value.startswith("base64://"):
         raise ValueError("tts_audio_unavailable")
-    record = Record(file=file_value, text=chunk)
+    if audio_type == "file":
+        record = _build_stereo_file_component(file_value, audio_data, chunk)
+    else:
+        record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:
         object.__setattr__(record, "_companion_v2_optional_singing", True)
@@ -1063,27 +1108,18 @@ def _observe_voice_prefetch_completion(task):
 
 
 def _strip_singing_preserving_lang(speech):
-    from companion_v2.conversation.voice_reply import AuthoredSpeech
-
-    lang = getattr(speech, "lang", "")
+    cue = speech_delivery_cue(speech)
     cleaned = strip_singing_provider_cue(speech)
-    if lang and cleaned:
-        return AuthoredSpeech(cleaned, lang=lang)
-    return cleaned
+    return wrap_authored_speech(cleaned, cue=cue) if cleaned else cleaned
 
 
 def _join_whole_speech_parts(speech_parts, *, singsing=False):
-    from companion_v2.conversation.voice_reply import AuthoredSpeech
-
     joined = "\n".join(speech_parts).strip()
     if not joined:
         return ""
     if singsing:
         joined = strip_singing_provider_cue(joined).strip()
-    langs = {getattr(item, "lang", "") for item in speech_parts if getattr(item, "lang", "")}
-    if len(langs) == 1 and joined:
-        return AuthoredSpeech(joined, lang=next(iter(langs)))
-    return joined
+    return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(speech_parts)) if joined else ""
 
 
 def _schedule_whole_reply_prefetch(
@@ -1614,23 +1650,18 @@ def _evaluate_prepared_voice_delivery_gate(
 
 def _join_deferred_whole_speech(visible_text, spans, policy, *, singsing=False):
     """Assemble whole-reply spoken text from collected streaming spans or plain visible text."""
-    from companion_v2.conversation.voice_reply import AuthoredSpeech
-
     selected = []
     for item in spans or ():
         speech = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
         if isinstance(speech, str) and speech.strip():
-            lang = getattr(speech, "lang", "")
+            cue = speech_delivery_cue(speech)
             cleaned = speech.strip()
-            selected.append(AuthoredSpeech(cleaned, lang=lang) if lang else cleaned)
+            selected.append(wrap_authored_speech(cleaned, cue=cue))
     if selected:
         joined = "\n".join(selected).strip()
         if singsing:
             joined = strip_singing_provider_cue(joined).strip()
-        langs = {getattr(item, "lang", "") for item in selected if getattr(item, "lang", "")}
-        if len(langs) == 1 and joined:
-            joined = AuthoredSpeech(joined, lang=next(iter(langs)))
-        return joined
+        return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(selected)) if joined else ""
     if policy.uses_model_tags:
         return ""
     candidates = speech_candidates(visible_text, (visible_text,), (), policy)

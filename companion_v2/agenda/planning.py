@@ -54,6 +54,7 @@ from . import planning_observation
 from .planning_output import (
     INSTRUCTION,
     INTERVENTION_INSTRUCTION,
+    SHARE_SEED_INSTRUCTION,
     WEEKLY_SCHEDULE_INSTRUCTION,
     decode as decode_planning_output,
     evaluate_daily_plan_quality,
@@ -527,6 +528,8 @@ class CalendarPlanning:
         mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
+        if job.get("allow_share_seed"):
+            prompt_instruction += "\n" + SHARE_SEED_INSTRUCTION
         from companion_v2.role_work.worldview import read_worldview_instruction
         worldview_note = read_worldview_instruction(self.runtime, context, scene="schedule")
         if worldview_note:

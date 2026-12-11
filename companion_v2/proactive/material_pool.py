@@ -141,15 +141,18 @@ def _record_projection(record, settings, at):
         note = "梦境记录属于角色的主观记忆。" if body.get("kind") == "dream" else ""
         expires_at = record.reference.issued_at + timedelta(seconds=settings.get("event_max_age_seconds", 3600))
     elif owner == CALENDAR_OWNER:
+        note = ""
         if body.get("event") == "accepted_commitment_concluded":
             title = "约定余温 · " + (_text(body.get("title"), 140) or "已结束约定")
         elif body.get("event") == "role_plan_window_concluded":
             title = "日程结束 · " + (_text(body.get("title"), 140) or "角色安排")
+            seed = _text(body.get("share_seed"), 48)
+            if seed:
+                note = "日程里的分享灵感：" + seed
         else:
             title = _text(body.get("title"), 160) or "已接受的约定"
         detail = " · ".join(part for part in (_text(body.get("detail"), 220),
             _text(body.get("local_end") or body.get("local_start") or body.get("starts_at"), 64)) if part)
-        note = ""
     elif owner == REMINISCENCE_OWNER:
         if body.get("event") == "shared_activity_reminiscence":
             title = "共同经历回忆 · " + (_text(body.get("title"), 96) or "一起做的事")

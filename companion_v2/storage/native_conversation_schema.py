@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from companion_v2.storage.hot_indexes import ensure_archive_and_native_indexes
 from companion_v2.storage.native_dedup import (
     DEDUP_INDEX_STATEMENTS,
     DEDUP_TABLE_STATEMENTS,
@@ -693,6 +694,7 @@ def ensure_native_conversation_schema(runtime) -> None:
             connection.execute(statement)
         for statement in MATERIALIZED_INDEX_STATEMENTS:
             connection.execute(statement)
+        ensure_archive_and_native_indexes(connection, tables={TABLE})
 
     ensure = getattr(runtime, "ensure_schema", None)
     if callable(ensure):

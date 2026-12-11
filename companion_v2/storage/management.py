@@ -21,6 +21,9 @@ import shutil
 import stat
 from uuid import uuid4
 
+from .generated_album import GENERATED_ALBUM_DIRNAME
+from .image_payloads import image_root
+
 
 DEFAULT_RETENTION_COUNT = 10
 DEFAULT_RETENTION_DAYS = 90
@@ -595,18 +598,36 @@ def cleanup_all_backups(data_root: Path, *, retention_count: int, retention_days
 
 
 
-def inventory(data_root: Path, *, backup_directory: Path | None = None) -> dict:
+def inventory(data_root: Path, *, backup_directory: Path | None = None,
+              runtime_root: Path | None = None) -> dict:
     """Measure V2 plugin data without following links or opening user databases."""
     root = Path(data_root)
     totals = {"database": {"files": 0, "bytes": 0},
               "backups": {"files": 0, "bytes": 0},
               "other": {"files": 0, "bytes": 0}}
+    image_dirs = {}
+    if runtime_root is not None:
+        runtime = Path(runtime_root).absolute()
+        if runtime.is_relative_to(root.absolute()):
+            image_dirs = {
+                "conversation_images": image_root(runtime),
+                "generated_album": runtime / "media" / GENERATED_ALBUM_DIRNAME,
+                "native_images": runtime / "extensions" / "image" / "native_v2" / "media" / "images",
+            }
+    image_files = {name: {"files": 0, "bytes": 0} for name in image_dirs}
     if root.is_dir():
-        for _current, files, _links in _safe_walk(root):
+        for current, files, _links in _safe_walk(root):
+            image_group = None
+            if image_dirs and files:
+                area = current.absolute()
+                image_group = next((name for name, directory in image_dirs.items()
+                                    if area.is_relative_to(directory)), None)
             for path in files:
                 try:
-                    size = path.stat().st_size
+                    info = path.stat(follow_symlinks=False)
                 except OSError:
+                    continue
+                if not stat.S_ISREG(info.st_mode):
                     continue
                 # Whole-installation bundles keep their payload below
                 # ``backups/<id>.bundle``, so the category is decided by any
@@ -619,7 +640,10 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None) -> dict:
                 else:
                     group = "other"
                 totals[group]["files"] += 1
-                totals[group]["bytes"] += size
+                totals[group]["bytes"] += info.st_size
+                if image_group is not None and group != "backups":
+                    image_files[image_group]["files"] += 1
+                    image_files[image_group]["bytes"] += info.st_size
     extra_backup = Path(backup_directory).resolve() if backup_directory is not None else None
     if extra_backup is not None and not extra_backup.is_relative_to(root.resolve()) and extra_backup.is_dir():
         for _current, files, _links in _safe_walk(extra_backup):
@@ -645,5 +669,8 @@ def inventory(data_root: Path, *, backup_directory: Path | None = None) -> dict:
         backup_free_bytes = shutil.disk_usage(backup_anchor).free
     except OSError:
         backup_free_bytes = None
-    return {"root": str(root), "total_bytes": total_bytes,
-            "categories": totals, "free_bytes": free_bytes, "backup_free_bytes": backup_free_bytes}
+    result = {"root": str(root), "total_bytes": total_bytes,
+              "categories": totals, "free_bytes": free_bytes, "backup_free_bytes": backup_free_bytes}
+    if image_dirs:
+        result["image_files"] = image_files
+    return result

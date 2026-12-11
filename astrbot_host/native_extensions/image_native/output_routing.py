@@ -157,6 +157,137 @@ _CONTROL_CHARS = {code: " " for code in (*range(0, 32), *range(127, 160))}
 _BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
 _USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@]+@")
 _RETRY_AFTER = re.compile(r"[0-9]{1,6}")
+_IMAGE_RESULT_DEPTH = 4
+_FAILED_IMAGE_STATES = frozenset({
+    "failed", "error", "incomplete", "cancelled", "canceled",
+})
+_NONFINAL_IMAGE_STATES = _FAILED_IMAGE_STATES | {
+    "queued", "pending", "running", "processing", "in_progress", "partial_image", "progress",
+}
+
+
+def _image_payload_states(payload, *, event=""):
+    states = {event.lower().rsplit(".", 1)[-1]}
+    if isinstance(payload, dict):
+        states.add(str(payload.get("status") or "").strip().lower())
+        states.add(str(payload.get("type") or "").lower().rsplit(".", 1)[-1])
+        if payload.get("error"):
+            states.add("error")
+    return states
+
+
+def _may_have_image_result(payload):
+    if _NONFINAL_IMAGE_STATES & _image_payload_states(payload):
+        return False
+    return not isinstance(payload, dict) or payload.get("type") not in (
+        "input_image", "input_text", "function_call", "function_call_output",
+    )
+
+
+def _image_location(value):
+    if isinstance(value, dict):
+        value = value.get("url")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.lower().startswith("data:image/"):
+        return {"b64_json": value}
+    try:
+        remote = urlsplit(value)
+    except ValueError:
+        return None
+    if remote.scheme in {"http", "https"} and remote.hostname and not (remote.username or remote.password):
+        return {"url": value}
+    return None
+
+
+def _compatible_image_entry(payload, *, depth=0, image_collection=False):
+    """Find the first image in known gateway result containers."""
+    if depth > _IMAGE_RESULT_DEPTH or not _may_have_image_result(payload):
+        return None
+    if isinstance(payload, list):
+        for item in payload:
+            entry = _compatible_image_entry(item, depth=depth + 1, image_collection=image_collection)
+            if entry is not None:
+                return entry
+        return None
+    if not isinstance(payload, dict):
+        return _image_location(payload) if image_collection else None
+    kind = payload.get("type")
+    for key in ("b64_json", "b64", "image_base64", "base64"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return {"b64_json": value}
+    if kind == "image_generation_call":
+        result = payload.get("result")
+        if isinstance(result, str) and result.strip():
+            return _image_location(result) or {"b64_json": result}
+    for key in (("image_url", "image", "url") if image_collection else ("image_url", "image")):
+        entry = _image_location(payload.get(key))
+        if entry is not None:
+            return entry
+    if image_collection:
+        for key in ("image_base64", "image_urls"):
+            values = payload.get(key)
+            if isinstance(values, list):
+                for value in values:
+                    if isinstance(value, str) and value.strip():
+                        entry = {"b64_json": value} if key == "image_base64" else _image_location(value)
+                        if entry is not None:
+                            return entry
+    for key in ("data", "images", "output", "results"):
+        if key in payload:
+            entry = _compatible_image_entry(
+                payload[key], depth=depth + 1, image_collection=key in {"data", "images"},
+            )
+            if entry is not None:
+                return entry
+    if kind in ("response.completed", "response.done"):
+        return _compatible_image_entry(payload.get("response"), depth=depth + 1)
+    return None
+
+
+def _parse_compatible_image_payload(raw):
+    """Use complete image results in SSE bodies, including those followed by metadata."""
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as original_error:
+        try:
+            lines = raw.decode("utf-8-sig").splitlines()
+        except UnicodeError:
+            raise original_error from None
+        data = []
+        event = ""
+        last_payload = image_payload = None
+        has_json_frame = False
+        lines.append("")
+        for line in lines:
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                value = line[5:].lstrip(" ")
+                if value != "[DONE]":
+                    data.append(value)
+            elif not line.strip():
+                if data:
+                    try:
+                        payload = json.loads("\n".join(data))
+                    except ValueError:
+                        payload = None
+                    if isinstance(payload, (dict, list)):
+                        has_json_frame = True
+                        states = _image_payload_states(payload, event=event)
+                        if _FAILED_IMAGE_STATES & states:
+                            image_payload = last_payload = None
+                        elif not _NONFINAL_IMAGE_STATES & states:
+                            last_payload = payload
+                            if _compatible_image_entry(payload) is not None:
+                                image_payload = payload
+                data.clear()
+                event = ""
+        if not has_json_frame:
+            raise
+        return image_payload if image_payload is not None else last_payload
 
 
 def _flatten(value: str) -> str:
@@ -311,6 +442,11 @@ def _decode_openai_image_b64(value):
         if not separator or ";base64" not in header.lower():
             raise ValueError("image data URL is malformed")
     encoded = re.sub(r"\s+", "", encoded)
+    if not encoded:
+        raise ValueError("image base64 is empty")
+    remainder = len(encoded) % 4
+    if remainder in (2, 3) and "=" not in encoded:
+        encoded += "=" * (4 - remainder)
     return base64.b64decode(encoded, validate=True)
 
 
@@ -769,6 +905,11 @@ class OnlineImageBackend:
                     return {"proxy": proxy}
         return {}
 
+    def _api_request_options(self, url):
+        if self.network.get("proxy_api_requests") is True:
+            return self._request_options(url)
+        return {}
+
     @property
     def operations(self):
         config = self.config
@@ -989,7 +1130,8 @@ class OnlineImageBackend:
                                  parameters=parameters, reference_roles=[ref.role for ref in references],
                                  boundary="http_request_body")
                 request_started = True
-                async with session.post(url, headers=submit_headers, allow_redirects=False, **kwargs) as response:
+                async with session.post(url, headers=submit_headers, allow_redirects=False,
+                                        **self._api_request_options(url), **kwargs) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if minimax_h3 and isinstance(failure, Rejected):
@@ -1013,8 +1155,9 @@ class OnlineImageBackend:
             finally:
                 if uploaded:
                     await self._xai_release(session, uploaded, headers)
+            compatible_gateway = platform in OPENAI_COMPATIBLE_PLATFORMS or platform == XAI_PLATFORM
             try:
-                payload = json.loads(raw)
+                payload = _parse_compatible_image_payload(raw) if compatible_gateway else json.loads(raw)
             except (ValueError, UnicodeError) as exc:
                 raise _unconfirmed_image_response(
                     config,
@@ -1038,6 +1181,15 @@ class OnlineImageBackend:
                     entries = modelscope_image_entries(payload)
             else:
                 entries = payload.get("data", []) if isinstance(payload, dict) else []
+                if compatible_gateway:
+                    if not _may_have_image_result(payload):
+                        entries = []
+                    else:
+                        image_entry = _compatible_image_entry(payload)
+                        if image_entry is not None:
+                            entries = [image_entry]
+                        elif isinstance(entries, list):
+                            entries = [entry for entry in entries if _may_have_image_result(entry)]
             if isinstance(entries, dict):
                 entries = [{"b64_json":item} for item in entries.get("image_base64", [])] or [
                     {"url":item} for item in entries.get("image_urls", [])]
@@ -1201,7 +1353,10 @@ class OnlineImageBackend:
 
     async def _download_remote_image(self, session, url: str, before_dispatch) -> bytes:
         """Idempotently download a paid remote image URL with bounded retries and safe HTTPS redirects."""
-        remote = urlsplit(url)
+        try:
+            remote = urlsplit(url)
+        except (TypeError, ValueError, AttributeError) as error:
+            raise NativeImageError("backend_image_url_invalid") from error
         if remote.scheme not in {"http", "https"} or not remote.hostname or remote.username or remote.password:
             raise NativeImageError("backend_image_url_invalid")
         delays = tuple(self._DOWNLOAD_RETRY_DELAYS)
@@ -1308,13 +1463,14 @@ class OnlineImageBackend:
         bytes.  Uploading them first keeps the edit request JSON-only.
         """
         uploaded = []
+        url = self._xai_files_url()
         try:
             for index, reference in enumerate(references, start=1):
                 form = aiohttp.FormData()
                 form.add_field("file", reference.data, filename=f"reference-{index}.png",
                                content_type="image/png")
-                async with session.post(self._xai_files_url(), headers=headers, data=form,
-                                        allow_redirects=False) as response:
+                async with session.post(url, headers=headers, data=form, allow_redirects=False,
+                                        **self._api_request_options(url)) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if isinstance(failure, Rejected):
@@ -1344,8 +1500,9 @@ class OnlineImageBackend:
         """Best-effort deletion of uploaded references; never masks the result."""
         for file_id in file_ids:
             try:
-                async with session.delete(self._xai_files_url(file_id), headers=headers,
-                                          allow_redirects=False) as response:
+                url = self._xai_files_url(file_id)
+                async with session.delete(url, headers=headers, allow_redirects=False,
+                                          **self._api_request_options(url)) as response:
                     reader = getattr(response, "read", None)
                     if callable(reader):
                         await reader()

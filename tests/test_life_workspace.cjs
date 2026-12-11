@@ -49,7 +49,10 @@ test("life workspace sends with getRandomValues and localizes command errors", a
       sleep_timezone: "UTC", sleep_variation_minutes: 0, sleep_window_minutes: 60,
       sleep_minutes: 480,
     },
-    journals: [], activities: [], receipts: [], running: [],
+    journals: [{
+      kind: "diary", local_date: "2026-09-21", state: "active", revision: 2, view_token: "journal-view",
+      unavailable_reason: "journal_dependency_changed", unavailable_details: {realign_token: "dependency-check"},
+    }], activities: [], receipts: [], running: [],
     next_diary_at: null, next_sleep_at: null, next_date: null, next_activity: null,
     view_token: "view-test", edit_token: "edit-test", sleep_schedule: null,
   };
@@ -89,6 +92,19 @@ test("life workspace sends with getRandomValues and localizes command errors", a
   assert.equal(requests[0].endpoint, "life/command");
   assert.match(requests[0].body.operation_key, /^(?:[0-9a-f]{32}|life-[0-9]+-[a-z0-9]+)$/);
   assert.equal(elements.get("notice").textContent, "生活记录或操作信息已变化，请刷新后重新尝试。");
+
+  const realign = elements.get("journal-detail").children.at(-1).children.find(b => b.textContent === "重新对齐依赖版本");
+  realign.click();
+  assert.equal(elements.get("editor").open, true);
+  assert.equal(elements.get("dialog-title").textContent, "重新对齐依赖版本");
+  assert.equal(requests.length, 1);
+  elements.get("editor-form").submit();
+  await new Promise(setImmediate);
+
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.action, "realign_journal_dependencies");
+  assert.equal(requests[1].body.expected_revision, 2);
+  assert.equal(requests[1].body.dependency_token, "dependency-check");
 });
 
 test("reading source dialog refreshes the book list after a host save", async () => {

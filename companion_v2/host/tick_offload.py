@@ -64,7 +64,6 @@ from companion_v2.role_work.journal.self_review_service import (
     retry_delay as self_review_retry_delay,
 )
 from companion_v2.role_work.life.calendar_work import (
-    require_window as life_require_window,
     reserve_routine_slot as life_reserve_routine_slot,
     routine_for as life_routine_for,
 )
@@ -788,6 +787,7 @@ def _scan_life_routine_sync(
                 activity.work.kind == "reading"
                 and activity.state is LifeState.ACTIVE
                 and activity.activity_id not in active_workers
+                and not routine.reading_in_flight(activity.activity_id)
             ):
                 routine.app.role_life.transition_activity(
                     activity.activity_id,
@@ -1027,13 +1027,13 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
         ):
             continue
         try:
-            saved = _prepare_scheduled_reading(
-                routine,
-                queued.activity_id,
-                expected_revision=queued.revision,
-                request_id="scheduled-read-" + digest([queued.activity_id, queued.revision]),
-                window=item,
-            )
+            with routine.runtime.transaction():
+                saved = routine.prepare_reading(
+                    queued.activity_id,
+                    expected_revision=queued.revision,
+                    request_id="scheduled-read-" + digest([queued.activity_id, queued.revision]),
+                    window=item,
+                )
             to_launch.append(
                 (queued.activity_id, lambda r=routine, s=saved, w=item: r._read(s, window=w), None)
             )
@@ -1059,43 +1059,6 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
             calendar, context, routine="reading", timezone=effective_tz,
             now=now, items=page["items"], sleep_plan=(routine._next_sleep, routine._next_wake),
         )
-
-
-def _prepare_scheduled_reading(routine: RoleLifeRuntime, identifier, *, expected_revision, request_id, window):
-    routine.authorize()
-    if window is not None:
-        life_require_window(routine.app.calendar, routine.context, window, routine.app.now())
-    activity = routine.activity(identifier)
-    if activity.work.kind != "reading":
-        raise TaskError("life_reading_invalid", "select a reading activity")
-    if activity.state is LifeState.PAUSED and routine.reading_unsettled(activity, scheduled=window is not None):
-        raise TaskError("life_reading_unresolved", "the original reading must settle before another attempt")
-    if routine.app.role_state.body_clock.active(routine.context, "sleep"):
-        raise TaskError("life_sleeping", "wake the role before reading")
-    if routine.app.role_state.body_clock.active(routine.context, "reading"):
-        raise TaskError("life_reading_active", "another reading is already running")
-    record = require(
-        routine.app.role_journal.sources.read(
-            activity.work.source,
-            resolved=routine.context.actor,
-            capability="role.reading.record",
-            observed_at=routine.app.now(),
-            authorizer=routine.app.tasks.identity,
-        )
-    )
-    if record.content_hash != activity.work.content_hash or digest(record.payload) != activity.work.content_hash:
-        raise TaskError("reading_source_changed", "reading must retain its original text")
-    work = replace(activity.work, request_id=request_id)
-    return routine.app.role_life.transition_activity(
-        identifier,
-        owner=routine.owner,
-        expected_revision=expected_revision,
-        state=LifeState.ACTIVE,
-        operation_id="read-start-" + digest([routine.context.key, request_id]),
-        observed_at=routine.app.now(),
-        work=work,
-        checkpoint="正在阅读实际提供的片段",
-    )
 
 
 def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | None:

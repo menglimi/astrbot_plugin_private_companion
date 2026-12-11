@@ -149,6 +149,11 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
             _persist(state, "send_started", at=at)
 
         def send_returned(result):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict) and core.get("denial_notified"):
+                state["send_state"] = "denied"
+                _persist(state, "send_denied")
+                return
             state["send_returns"] += 1
             if state["send_state"] not in ("unknown", "denied"):
                 state["send_state"] = "returned"

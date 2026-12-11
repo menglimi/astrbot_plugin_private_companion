@@ -255,6 +255,7 @@ def project_wire_messages(
     req: Any = None,
     func_tool: Any = _UNSET,
     include_orphan_pairing: bool = True,
+    trim_historical_reasoning: bool = True,
     where: str = "wire_projection",
 ) -> tuple[Any, WireProjectionStats]:
     """Return a provider-safe copy of *messages* without mutating the input list or items."""
@@ -274,9 +275,11 @@ def project_wire_messages(
         return projected, WireProjectionStats(orphan_batches_removed=removed)
 
     working: list[Any] = messages
-    working, reasoning_trimmed = _project_trim_reasoning(
-        working, current_prompt=getattr(req, "prompt", None),
-    )
+    reasoning_trimmed = 0
+    if trim_historical_reasoning:
+        working, reasoning_trimmed = _project_trim_reasoning(
+            working, current_prompt=getattr(req, "prompt", None),
+        )
     if reasoning_trimmed:
         logger.info(
             "[CompanionV2] 出站投影已清理历史助手思考 mode=wire_projection where=%s messages=%s event_ref=%s",
@@ -369,7 +372,9 @@ def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
             state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
 
 
-def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
+def install_core_reply_wire_projection(
+    event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+) -> bool:
     """Install a read-only outbound wire projection wrapper on the active runner.
 
     Returns ``True`` when the outbound wrapper is active (so callers must NOT mutate
@@ -397,17 +402,20 @@ def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
         had_local = "_recorded_responses" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_recorded_responses")
 
-        async def projected_recorded_responses(payload, *, contexts, streaming):
+        async def projected_recorded_responses(payload, *, contexts, streaming, **kwargs):
             func_tool = payload.get("func_tool", _UNSET) if isinstance(payload, Mapping) else _UNSET
             projected, stats = project_wire_messages(
                 contexts,
                 event=event,
                 req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
                 func_tool=func_tool,
                 where="runner._recorded_responses",
             )
             _record_projection_stats(event, stats)
-            async with aclosing(recorded(payload, contexts=projected, streaming=streaming)) as responses:
+            async with aclosing(
+                recorded(payload, contexts=projected, streaming=streaming, **kwargs)
+            ) as responses:
                 async for response in responses:
                     yield response
 
@@ -435,15 +443,16 @@ def install_core_reply_wire_projection(event: Any, run_context: Any) -> bool:
         had_local = "_sanitize_contexts_for_provider" in getattr(runner, "__dict__", {})
         old_local = getattr(runner, "__dict__", {}).get("_sanitize_contexts_for_provider")
 
-        def projected_sanitize(contexts):
+        def projected_sanitize(contexts, *args, **kwargs):
             projected, stats = project_wire_messages(
                 contexts,
                 event=event,
                 req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
                 where="runner._sanitize_contexts_for_provider",
             )
             _record_projection_stats(event, stats)
-            return sanitizer(projected)
+            return sanitizer(projected, *args, **kwargs)
 
         setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
         state = {

@@ -10,6 +10,7 @@ from companion_v2.execution.sap_json_repair import (
     parse_json_value_tolerant,
     repair_json_text,
 )
+from companion_v2.sources.privacy import redact_public_text
 from .calendar import event_data
 from .models import Schedule
 from .planning_config import (
@@ -41,6 +42,12 @@ calendar_context 是当日语境，节日名不等于放假、调休或节气，
 daily/horizon 输出 {"items":[{"title":"计划标题","start":"含时区ISO时间","minutes":30,"detail":"准备如何做","goal_id":null,"parent_id":null,"routine":"reading","presence":"阅读中","interruptibility":"free"}]}；无新安排用空数组。goal_id/parent_id/routine/presence/interruptibility 可省略，有关联只用材料中的目标或日历 ID；presence 可选填 2–8 字公开短状态词（如“阅读中”“散步中”“排练中”），仅写对外可见状态，不泄露隐私或细碎细节；interruptibility 可选填 "busy"（需专注、不便立刻回消息，如开会/上课/答辩/看诊/整理资料）或 "free"（休闲/用餐/休息、可随时看手机）；身份、来源、控制 ID 与保存由程序负责，不另造控制字段。
 refine 只输出 {"detail":"指定期次接下来准备怎么做"}，不改时间、不替换其他期次、不宣称完成。仅返回任务要求的 JSON，不附推理、来源编号或检查过程。
 """ + ACTIVITY_KIND_HINT
+
+SHARE_SEED_INSTRUCTION = (
+    '少数角色自己的活动可在 items 对象中附上 "share_seed"。写一句不超过 48 字的第一人称念头，'
+    '供安排结束后自然分享时参考。只围绕该项活动，省略用户身份、私聊细节和完成声明。'
+    '没有合适内容时省略该字段。'
+)
 
 MODE_INSTRUCTIONS = {
     "daily": (
@@ -619,11 +626,13 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
         else None
     )
     accepted, accepted_indexes, rejected, seen = [], [], [], set()
+    allow_share_seed = job.get("allow_share_seed") is True
     occupied = [_utc_interval(s, e) for s, e in (job.get("occupied_intervals") or ())]
     for index, item in enumerate(data["items"]):
         try:
             if (type(item) is not dict or not {"title", "start", "minutes"}.issubset(item)
-                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence", "interruptibility", "room_category", "outing_kind", "activity_kind"}
+                    or set(item) - {"title", "start", "minutes", "detail", "goal_id", "parent_id", "routine", "presence",
+                                    "interruptibility", "room_category", "outing_kind", "activity_kind", "share_seed"}
                     or item.get("routine") not in (None, "reading", "writing")):
                 raise ValueError("invalid fields")
             interruptibility = _normalize_interruptibility(item.get("interruptibility"))
@@ -661,13 +670,19 @@ def parse_output(text, job, *, outfit=None, exploration_queries=None):
             seen.add(signature)
             accepted_indexes.append(index)
             occupied.append((cand_start, cand_end))
+            share_seed = item.get("share_seed")
+            if allow_share_seed and isinstance(share_seed, str):
+                share_seed = " ".join(redact_public_text(share_seed).split())[:48]
+            else:
+                share_seed = ""
             accepted.append((event, {"mode": job["mode"], "slot": job["slot"],
                 "goal": job["goal_refs"].get(goal), "parent": job["calendar_refs"].get(parent),
                 **({"routine": item["routine"]} if item.get("routine") else {}),
                 **({"interruptibility": interruptibility} if interruptibility else {}),
                 **({"room_category": room_category} if room_category else {}),
                 **({"activity_kind": activity_kind} if activity_kind else {}),
-                **({"outing_kind": outing_kind} if outing_kind else {})}))
+                **({"outing_kind": outing_kind} if outing_kind else {}),
+                **({"share_seed": share_seed, "share_seed_scope": "role"} if share_seed else {})}))
         except (ValueError, TypeError, KeyError, TaskError):
             rejected.append({"index": index, "code": "invalid_plan_item"})
     fixed_weekly_items = job.get("fixed_weekly_items") or ()
@@ -703,7 +718,8 @@ def parse_intervention(data, job):
             action = change["action"]
             if action == "create":
                 if (not {"action", "title", "start", "minutes", "detail"}.issubset(change)
-                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility", "room_category", "outing_kind", "activity_kind"}):
+                        or set(change) - {"action", "title", "start", "minutes", "detail", "presence", "interruptibility",
+                                         "room_category", "outing_kind", "activity_kind", "share_seed"}):
                     raise ValueError("invalid create fields")
                 interruptibility = _normalize_interruptibility(change.get("interruptibility"))
                 room_category = _normalize_location_enum(change.get("room_category"), kind="room_category")

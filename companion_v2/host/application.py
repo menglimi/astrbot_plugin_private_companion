@@ -697,6 +697,7 @@ class CompanionApplication:
         self._post_delivery_tasks = set()
         self._last_reconcile_contact_stats = {"confirmed_scanned": 0, "reactions_scanned": 0}
         self.on_background_delivery_confirmed = None
+        self.on_driver_fault = None
         self._storage_closed = False
         self._image_migration_task = None
         self._closing = asyncio.Lock()
@@ -1927,6 +1928,12 @@ class CompanionApplication:
                 fenced = is_supervisor_fencing_error(error)
                 if fenced or len(restarts) >= len(self.DRIVER_RESTART_DELAYS_SECONDS):
                     self._fault_driver(error, reason="fenced" if fenced else "retry_exhausted")
+                    if not fenced and self.on_driver_fault is not None:
+                        try:
+                            await asyncio.wait_for(self.on_driver_fault(self.failure_detail), timeout=8.0)
+                        except Exception as notice_error:
+                            logger.warning("[CompanionV2] 宿主故障通知未确认 error_type=%s",
+                                           type(notice_error).__name__)
                     return
                 delay = self.DRIVER_RESTART_DELAYS_SECONDS[len(restarts)]
                 restarts.append(now)

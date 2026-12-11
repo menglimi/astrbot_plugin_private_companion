@@ -716,9 +716,10 @@ class NewsSourceRouter:
 
     def __init__(self, default_source, *, auth, default_source_auth=True, bilibili_cookie="", search_url="",
                  hot_sources=("weibo", "hackernews"), hot_result_count=10, host_context=None,
-                 deepseek_provider_resolver=None, search_priority_resolver=None):
+                 deepseek_provider_resolver=None, search_priority_resolver=None, default_source_error=None):
         self.default_source, self.auth, self.bilibili_cookie = default_source, auth, bilibili_cookie
         self.default_source_auth = default_source_auth
+        self.default_source_error = default_source_error
         self.search_url, self.hot_sources = search_url, tuple(hot_sources)
         self.hot_result_count = max(3, min(30, int(hot_result_count)))
         self.host_context = host_context
@@ -728,6 +729,8 @@ class NewsSourceRouter:
     def for_settings(self, values, task_context=None):
         source = NewsSource.read(values)
         if source.kind == "host":
+            if self.default_source_error is not None:
+                raise NewsSourceConfigurationError(*self.default_source_error)
             source = self.default_source
         if source.kind in ("host", "disabled"):
             return None
@@ -769,26 +772,21 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
     if type(settings) is not dict:
         raise ValueError("news host settings must be an object")
     configured_kind = settings.get("source_kind")
-    # 缺键或空串都落到与 _conf_schema.json 相同的默认源（https://daily.juya.uk/rss.xml）。
-    # 原先取 ""，于是 kind=rss 但没有 feed_url 的数据根会拿空地址去请求；
-    # 只有 kind=host 那条分支有兜底，rss 这条没有。
-    feed_url = settings.get("feed_url") or DEFAULT_AI_NEWS_FEED_URL
+    if configured_kind is None and settings.get("feed_url"):
+        configured_kind = "rss"
+    feed_url = settings.get("feed_url") or (DEFAULT_AI_NEWS_FEED_URL if configured_kind == "rss" else "")
+    default_source_error = None
     try:
-        if configured_kind is None and settings.get("feed_url"):
-            source = NewsSource.read({"news_source_kind": "rss", "news_source_url": settings["feed_url"]})
-        else:
-            source = NewsSource.read({"news_source_kind": configured_kind or "host",
-                                      "news_source_uid": settings.get("bilibili_uid", ""),
-                                      "news_source_url": feed_url})
+        source = NewsSource.read({"news_source_kind": configured_kind or "host",
+                                  "news_source_uid": settings.get("bilibili_uid", ""),
+                                  "news_source_url": feed_url})
+        if source.kind == "host":
+            source = (NewsSource.read({"news_source_kind": "json", "news_source_url": values["URL"]})
+                      if values["URL"] else NewsSource("rss", url=DEFAULT_AI_NEWS_FEED_URL))
     except NewsSourceConfigurationError as error:
-        # Keep the router available for all windows with their own valid source.
-        # BilibiliNewsPort validates the unresolved default again on use.
-        logger.warning("[CompanionV2] 宿主默认资讯源已暂停，请填写有效的 B 站 UID code=%s", error.code)
-        source = NewsSource(error.kind)
-    if source.kind == "host" and values["URL"]:
-        source = NewsSource("json", url=news_url(values["URL"]))
-    elif source.kind == "host":
-        source = NewsSource("rss", url=DEFAULT_AI_NEWS_FEED_URL)
+        logger.warning("[CompanionV2] 宿主默认资讯源已暂停。%s code=%s", error, error.code)
+        source = NewsSource("disabled")
+        default_source_error = (error.code, error.kind, str(error))
     hot_sources = settings.get("hot_sources", "weibo,hackernews")
     if type(hot_sources) is not str:
         raise ValueError("news hot sources must be comma-separated text")
@@ -799,7 +797,8 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
                               hot_sources=tuple(item.strip().lower() for item in hot_sources.split(",")),
                               hot_result_count=settings.get("hot_result_count", 10), host_context=context,
                               deepseek_provider_resolver=deepseek_provider_resolver,
-                              search_priority_resolver=search_priority_resolver)
-    if source.kind != "bilibili" or source.uid:
+                              search_priority_resolver=search_priority_resolver,
+                              default_source_error=default_source_error)
+    if default_source_error is None:
         router.for_settings({})
     return router

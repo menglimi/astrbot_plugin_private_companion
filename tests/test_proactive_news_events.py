@@ -145,6 +145,38 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(report["network_status"], "succeeded")
         self.assertEqual(app.state, "running")
 
+    async def test_invalid_feed_addresses_pause_only_the_selected_source(self):
+        with self.assertLogs("astrbot_host.news", level="WARNING") as logs:
+            router = configured_news_port({"news": {
+                "source_kind": "rss", "feed_url": "http://legacy.example/feed?private=value",
+            }})
+        self.assertNotIn("legacy.example", "".join(logs.output))
+        app, context = await self.setup_news(router)
+        events = app.contact_schedule.news_events
+
+        for kind, label, location in (
+            ("host", "RSS 订阅", "AstrBot 插件配置"),
+            ("json", "HTTPS JSON", "当前私聊窗口"),
+        ):
+            self.settings(app, {"news_source_kind": kind}).unwrap()
+            preferences = self.preferences(app, context)
+            events.maintain(context, preferences)
+            self.assertFalse(events._maintenance_workers)
+            self.assertIsNone(events.select(context, preferences, self.clock.now()))
+            report = await events.probe(context, preferences)
+            self.assertEqual(report["network_status"], "configuration_error")
+            self.assertEqual(report["source"]["label"], label)
+            self.assertEqual(report["failure"]["code"], "news_source_url_invalid")
+            self.assertIn(location, report["failure"]["message"])
+
+        self.settings(app, {"news_source_url": "https://news.example/feed.json"}).unwrap()
+        batch = parse_news_response({"items": [self.article()]})
+        with patch.object(NewsJsonPort, "fetch", new_callable=AsyncMock, return_value=batch) as fetch:
+            report = await events.probe(context, self.preferences(app, context))
+        fetch.assert_awaited_once()
+        self.assertEqual(report["network_status"], "succeeded")
+        self.assertEqual(app.state, "running")
+
     async def test_overnight_news_waits_on_a_stable_activity_slot_while_materials_refresh(self):
         self.clock.advance(timedelta(hours=21, minutes=11))  # Local 05:11 in Shanghai.
         port = NewsPort(self.clock, [[self.article()], lambda: [self.article("daytime")]])

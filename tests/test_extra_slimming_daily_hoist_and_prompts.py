@@ -19,6 +19,7 @@ from astrbot_host.core_reply_extra_slimmer import (
     DailyPinnedHoistCache,
     STRIPPED_METADATA_SHELL_KEYS,
     slim_group_participation_payload,
+    slim_private_role_state,
     slim_proactive_inspirations_material,
     slim_sent_messages_after_last_user,
     split_person_card_static_and_dynamic,
@@ -169,6 +170,14 @@ class ExtraSlimmingAndHoistTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("schedule_summary", windowed)
         self.assertIn("其余 8 项日程", windowed["schedule_summary"])
         self.assertEqual(windowed["energy"], 75)
+
+    def test_private_role_state_slims_only_identical_activity_aliases(self):
+        lease = {"activity": "在书房读书", "remaining_minutes": 15}
+        payload = {"simulation": {"life_lease": lease, "active_episode": dict(lease)}}
+        self.assertEqual(slim_private_role_state(payload, now=AT), {"simulation": {"life_lease": lease}})
+        self.assertIn("active_episode", payload["simulation"])
+        payload["simulation"]["active_episode"]["remaining_minutes"] = 10
+        self.assertEqual(slim_private_role_state(payload, now=AT), payload)
 
     def test_split_person_card_separates_static_header_from_volatile_counters(self):
         card = ContextContribution(

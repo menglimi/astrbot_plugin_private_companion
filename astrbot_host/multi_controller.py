@@ -59,6 +59,16 @@ logger = logging.getLogger(__name__)
 _UNSET = object()
 
 
+_WAITING_ACCOUNT_REASON_CODES = frozenset({
+    "host_platform_unavailable",
+    "host_account_offline",
+})
+_IDENTITY_TAMPER_REASON_CODES = frozenset({
+    "host_platform_changed",
+    "host_account_changed",
+})
+
+
 class AstrBotMultiController:
     def __init__(self, context, config, data_root, *, native_types=None, now=None):
         self.lifecycle_token = uuid4().hex
@@ -846,6 +856,8 @@ class AstrBotMultiController:
                          operation or "control", code, type(error).__name__, cause_suffix, trace_text)
         reason = ("插件模块未能导入，请重新加载 V2 插件；若仍失败，请检查安装包是否完整并查看 AstrBot 日志。"
                   if code == "host_module_unavailable" else
+                  (str(error).strip() or "shared host provider is not ready yet")
+                  if code in ("host_provider_unavailable", "host_provider_required") else
                   str(error) if code.split("__", 1)[0] == "host_native_lookup_timeout"
                   or code in ("host_binding_changed", "account_config_save_failed", "account_config_persistence_unavailable",
                               "backup_restore_rollback_incomplete", "backup_restore_journal_unreadable",
@@ -878,6 +890,26 @@ class AstrBotMultiController:
             self.last_failure["operation"] = operation
         return Outcome.failed(code, reason)
 
+    def _known_account_keys(self) -> set[tuple[str, str, str]]:
+        """Return previously configured ``(platform_id, account_id, bot_id)`` tuples."""
+        known: set[tuple[str, str, str]] = set()
+        settings = getattr(self, "settings", None)
+        if settings is not None:
+            for item in getattr(settings, "accounts", ()) or ():
+                known.add((str(item.platform_id), str(item.self_id), str(item.bot_id)))
+        config = getattr(self, "config", None)
+        section = config.get("multi_host", {}) if isinstance(config, dict) else {}
+        if isinstance(section, dict):
+            for bucket in ("accounts", "targets", "group_targets"):
+                for row in section.get(bucket, ()) or ():
+                    if isinstance(row, dict):
+                        pid = str(row.get("platform_id", "")).strip()
+                        aid = str(row.get("account_id", "")).strip()
+                        bid = str(row.get("bot_id", "")).strip()
+                        if pid and aid:
+                            known.add((pid, aid, bid))
+        return known
+
     async def _probe(self, settings=None, *, include_conversations=True, include_window_personas=True,
                      allow_unavailable_model=False, allow_unavailable_accounts=True):
         settings = settings or self._settings()
@@ -900,19 +932,61 @@ class AstrBotMultiController:
             private_session_lookup=self.session_topology.private_session_id)
         conversations = {}
         available = set()
+        waiting_accounts = []
+        allow_waiting = allow_unavailable_accounts == "waiting"
+        known_accounts = self._known_account_keys() if allow_waiting else set()
+        known_pairs = {(pid, aid) for pid, aid, _ in known_accounts}
+        live_connections = getattr(self, "_account_connections", None) if allow_waiting else None
         for account in settings.accounts:
             try:
                 bridge.connections.acquire(account)
+                if (
+                    live_connections is not None
+                    and (account.platform_id, account.self_id) in getattr(live_connections, "_accounts", {})
+                ):
+                    live_record = live_connections._accounts[(account.platform_id, account.self_id)]
+                    if live_record.account == account:
+                        live_connections.acquire(account)
             except TaskError as error:
-                if allow_unavailable_accounts:
+                if allow_unavailable_accounts is True:
                     continue
                 platform = self.context.get_platform_inst(account.platform_id)
                 client, has_client_getter = safe_platform_client(platform)
+                account_triple = (account.platform_id, account.self_id, account.bot_id)
+                if (
+                    allow_waiting
+                    and error.code in _WAITING_ACCOUNT_REASON_CODES
+                    and not (platform is not None and client is None)
+                    and (
+                        platform is not None
+                        or account_triple in known_accounts
+                        or (account.platform_id, account.self_id) in known_pairs
+                    )
+                ):
+                    waiting_accounts.append({
+                        "platform_id": account.platform_id,
+                        "account_id": account.self_id,
+                        "bot_id": account.bot_id,
+                        "reason_code": error.code,
+                    })
+                    logger.info(
+                        "[CompanionV2] 账号实例暂不可用，保存时记为等待态 platform=%r account=%r code=%s",
+                        account.platform_id, account.self_id, error.code,
+                    )
+                    continue
                 logger.warning(
                     "[CompanionV2] 账号校验未通过 platform=%r account=%r client_present=%s client_getter=%s code=%s",
                     account.platform_id, account.self_id,
                     client is not None, has_client_getter, error.code,
                 )
+                if allow_waiting and error.code in _IDENTITY_TAMPER_REASON_CODES and not (
+                    platform is not None and client is None
+                ):
+                    raise TaskError(
+                        error.code,
+                        f"配置的 Bot 账号 {account.platform_id}:{account.self_id} 平台或身份校验发生变化（{error.code}），"
+                        "请核对平台配置后重试。",
+                    ) from error
                 hint = (
                     f"配置的 Bot 账号 {account.platform_id}:{account.self_id} 所在适配器未提供标准 get_client() 连接接口或尚未就绪；"
                     "请确认该平台适配器已启动在线，再重试初始化。"
@@ -987,8 +1061,19 @@ class AstrBotMultiController:
         if not native_text_provider(self.native_types, provider):
             model_issue = "host_provider_unavailable" if provider_id else "host_provider_required"
             if not allow_unavailable_model:
-                reason = ("the configured model has no verified native adapter" if provider_id
-                          else "select a loaded AstrBot text provider")
+                if not provider_id:
+                    reason = "phase=provider_lookup: select a loaded AstrBot text provider"
+                elif provider is None:
+                    loaded_count = self._count_loaded_text_providers(self.context)
+                    reason = (
+                        "phase=provider_lookup: configured text provider not loaded yet "
+                        f"(loaded_text_providers={loaded_count})"
+                    )
+                else:
+                    reason = (
+                        "phase=provider_adapter: configured text provider has no verified native adapter "
+                        f"(adapter_type={type(provider).__name__})"
+                    )
                 raise TaskError(model_issue, reason)
         else:
             try:
@@ -1012,12 +1097,26 @@ class AstrBotMultiController:
         # the already-saved mapping without changing its identity contract.
         if model_issue is not None:
             manifest["_model_issue"] = model_issue
+        if waiting_accounts:
+            manifest["_waiting_accounts"] = waiting_accounts
         # Native reads may outlive termination. A reviewed candidate can also be
         # the first valid configuration, so rechecking the old settings here
         # would reject the very mapping that apply_bindings is preparing.
         if self._terminated:
             raise TaskError("host_terminated", "the shared host is stopping or terminated")
         return manifest, conversations
+
+    @staticmethod
+    def _count_loaded_text_providers(context) -> int:
+        """Safely count loaded text providers without exposing provider IDs or credentials."""
+        getter = getattr(context, "get_all_providers", None)
+        if not callable(getter):
+            return 0
+        try:
+            providers = getter()
+            return len(providers) if providers is not None else 0
+        except Exception:
+            return 0
 
     def _open(self):
         if self.runtime is None:
@@ -1189,6 +1288,10 @@ class AstrBotMultiController:
             ),
             solar_term_port=configured_solar_term_port(
                 self.config.get("solar_terms") if isinstance(self.config, dict) else None))
+        from .host_fault_notice import notify_host_fault
+
+        session = self.session
+        session.application.on_driver_fault = lambda detail: notify_host_fault(self, session, detail)
         phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)
         await asyncio.to_thread(self.session.application.phone_settings.adopt_role_aliases, phone_roles, self.now())
         from .worker_lifecycle import AstrBotWorkerLifecycle
@@ -1417,8 +1520,9 @@ class AstrBotMultiController:
                 if not callable(save):
                     raise TaskError("account_config_persistence_unavailable", "the host has no plugin configuration writer")
             manifest, _ = await self._probe(settings, include_conversations=False,
-                                            allow_unavailable_model=True, allow_unavailable_accounts=False)
+                                            allow_unavailable_model=True, allow_unavailable_accounts="waiting")
             model_issue = manifest.pop("_model_issue", None)
+            waiting_accounts = list(manifest.pop("_waiting_accounts", ()))
             async with self._control_lock:
                 if self._terminated:
                     raise TaskError("host_terminated", "the shared host is stopping or terminated")
@@ -1518,7 +1622,7 @@ class AstrBotMultiController:
                     self.unregister_routes()
                     self.register_routes()
                 result = {"saved": True, "requires_reload": False, "requires_initialize": False,
-                          "started": False}
+                          "started": False, "waiting_accounts": waiting_accounts}
         # The old runtime is released before this point.  Re-enter the public
         # lifecycle methods only after the apply lock has been released; both
         # methods acquire the same lifecycle lock themselves.
@@ -1920,6 +2024,7 @@ class AstrBotMultiController:
             target = None
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_target_unavailable", "the native group route is not configured")
+        self.session.group_courtesy.observe(event, target)
         return await self.session.prepare_group(event, target)
 
     async def process_relay_group_presence(self, event, target, context):

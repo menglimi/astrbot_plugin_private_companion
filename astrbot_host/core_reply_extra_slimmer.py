@@ -248,6 +248,18 @@ def window_role_state_schedule(
     return out
 
 
+def slim_private_role_state(payload: Any, *, now: datetime) -> Any:
+    """Project the schedule and emit an identical activity lease only once."""
+    out = window_role_state_schedule(payload, now=now)
+    simulation = out.get("simulation") if isinstance(out, dict) else None
+    lease = simulation.get("life_lease") if isinstance(simulation, Mapping) else None
+    if isinstance(lease, Mapping) and lease and simulation.get("active_episode") == lease:
+        slim = dict(simulation)
+        slim.pop("active_episode")
+        out["simulation"] = slim
+    return out
+
+
 def split_person_card_static_and_dynamic(
     material: ContextContribution | None,
 ) -> tuple[ContextContribution | None, ContextContribution | None]:
@@ -670,6 +682,7 @@ __all__ = [
     "VOLATILE_PINNED_CONTEXT_KEYS",
     "render_daily_pinned_micro_card",
     "slim_group_participation_payload",
+    "slim_private_role_state",
     "slim_proactive_inspirations_material",
     "slim_sent_messages_after_last_user",
     "split_person_card_static_and_dynamic",

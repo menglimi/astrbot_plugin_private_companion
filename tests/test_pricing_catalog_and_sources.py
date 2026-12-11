@@ -9,10 +9,13 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
+from unittest.mock import patch
 
 import aiohttp
 
+from astrbot_host import pricing_sources
 from astrbot_host.pricing_sources import (
     MAX_CATALOG_RESPONSE_BYTES,
     PricingCatalogService,
@@ -712,6 +715,45 @@ class CatalogAdaptersAndScorerTests(unittest.TestCase):
 
 
 class PricingCatalogServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_snapshot_read_does_not_write_or_hold_the_sync_lock(self):
+        with TemporaryDirectory(prefix="companion-cat-cancel-") as tmp:
+            settings = PricingSettingsStore(Path(tmp))
+            catalog = PriceCatalogStore(Path(tmp))
+            session = _FakeHttpSession(lambda _url, _kwargs: _FakeHttpResponse(200, b'{"data": []}'))
+            service = PricingCatalogService(settings, catalog, session_factory=lambda _timeout: session)
+            loop = asyncio.get_running_loop()
+            loop_thread = threading.get_ident()
+            read_started = asyncio.Event()
+            release_read = threading.Event()
+            original_read = settings.read_safe
+
+            def block_read():
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                loop.call_soon_threadsafe(read_started.set)
+                if not release_read.wait(3):
+                    raise TimeoutError("cancelled catalog read was not released")
+                return original_read()
+
+            with patch.object(settings, "read_safe", side_effect=block_read):
+                task = asyncio.create_task(service.sync_sources(source_ids=["openrouter"]))
+                try:
+                    await asyncio.wait_for(read_started.wait(), 2)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertFalse(catalog.path.exists())
+                finally:
+                    release_read.set()
+
+            def adapt(payload, *, updated_at):
+                self.assertNotEqual(threading.get_ident(), loop_thread)
+                return adapt_openrouter(payload, updated_at=updated_at)
+
+            with patch.object(pricing_sources, "adapt_openrouter", side_effect=adapt) as adapter:
+                await asyncio.wait_for(service.sync_sources(source_ids=["openrouter"]), 2)
+                adapter.assert_called_once()
+            self.assertTrue(catalog.path.is_file())
+
     async def test_streaming_multi_chunk_no_truncation_and_16mb_cap(self):
         with TemporaryDirectory(prefix="companion-cat-stream-") as tmp:
             root = Path(tmp)

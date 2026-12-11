@@ -14,11 +14,7 @@ from .models import JournalKind
 
 COMMON = JOURNAL_GUIDANCE
 
-LIVING_JOURNAL_DIARY_GUIDANCE = """为目标日期写一篇私人日记：以角色自己这一天的生活轨迹、心境起伏与身体余温为底色，自然揉入今天真正留了心的一两处对话或小插曲；像睡前写给自己的私密随笔，不写成逐条盘点对方发言的聊天记录汇报。没有大事也可以只记一个细微瞬间或后知后觉的念头。
-涉及小说或创作时自然交代是在读稿、写作或联想，人物行动留在作品里。不强求感悟、成长、悬念或固定结尾，不按日期轮换模板。
-"""
-
-DIARY = LIVING_JOURNAL_DIARY_GUIDANCE + JOURNAL_DIARY_FORMAT
+DIARY = JOURNAL_DIARY_GUIDANCE + JOURNAL_DIARY_FORMAT
 
 DREAM = JOURNAL_DREAM_GUIDANCE + JOURNAL_DREAM_FORMAT
 
@@ -121,7 +117,7 @@ def request_for(job, entries, *, parent=None, dream=None, dream_fragments=(), st
             format_rule = format_rule.replace("本轮不附摘要、连续性总结或梦境素材。", "").strip()
         # Put the inner voice and sampled fragments after the static system prefix.
         rules = (overrides.get("journal_common", JOURNAL_GUIDANCE), JOURNAL_EVIDENCE,
-                 overrides.get("journal_diary", LIVING_JOURNAL_DIARY_GUIDANCE) if diary
+                 overrides.get("journal_diary", JOURNAL_DIARY_GUIDANCE) if diary
                  else overrides.get("journal_dream", JOURNAL_DREAM_GUIDANCE),
                  format_rule,
                  overrides.get("journal_derivatives", JOURNAL_DERIVE_GUIDANCE) if inline_derivatives else "",

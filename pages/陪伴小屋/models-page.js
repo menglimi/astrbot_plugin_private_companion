@@ -4543,6 +4543,7 @@ window.CompanionModelsPage = (() => {
         dry_run: "试测沙盒",
         role_intervention: "角色维护路由",
         private_debounce: "私聊补话判断",
+        private_reply_decision: "私聊接话判断",
         harassment_guard: "防骚扰语义分诊",
         harassment_triage: "防骚扰边界语义分诊",
         image_review_gate: "图片多模态预审",
@@ -4557,13 +4558,14 @@ window.CompanionModelsPage = (() => {
         expression_style_preseal: "表达风格预判",
         passive_cadence: "日常防单调节奏",
         multimodal_gate: "多模态触发门控",
-        state_background_gate: "后台状态与日记预筛",
+        state_background_gate: "后台状态维护预筛",
         qzone_gate: "QQ 空间动态分流",
         poke: "戳一戳智能决策",
         poke_decision: "戳一戳智能决策",
         poke_action: "戳一戳动作选择",
         poke_context_gate: "戳一戳语境门控",
         turn_intent_bundle: "单次意图汇总加速",
+        dsh_completion: "DSH 任务完成判断",
         recall_gate: "记忆召回门控",
         "memory_companion.recall_gate": "记忆召回门控（外部记忆插件）",
         external_plugin: "跨插件语义总线",
@@ -4873,25 +4875,31 @@ window.CompanionModelsPage = (() => {
   const imageQualityHelp = item => imageEffectivePlatform(item) === "xai"
     ? "xAI 仅 grok-imagine-image-2.0 接受 quality（自动/低/中）；1.0 或其它取值不会发送。"
     : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 只接受自动/低/中/高；升级前保存的「标准/高清」会按服务端默认处理，不会发送（保存一次即修正），返回格式也不会发送。"
+    ? "GPT Image 只接受自动/低/中/高。升级前保存的「标准/高清」在请求中采用服务端默认质量。"
     : "默认不发送 quality；standard/hd 只对 dall-e 系列有效。";
-  const imageResponseFormatHelp = item => imageEffectivePlatform(item) === "xai"
-    ? "xAI 默认返回图片 URL；也可选 b64_json 内联返回。"
-    : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 不支持 response_format；升级前保存的 b64_json 会被忽略（保存一次即修正）。"
-    : "默认不发送 response_format；base64 与图片 URL 都能读取。";
-  const imageLegacyQualityNote = item => item.legacy_protocol_defaults
-    || (imageModelFamily(item.model) === "gpt-image"
-      && (["standard", "hd"].includes(item.quality) || item.response_format === "b64_json"))
-    ? '<small class="model-img-legacy-note">升级前保存的「标准/高清」或 b64_json 在 GPT Image 上不会发送；保存一次即按服务端默认清理。</small>'
+  function imageEndpointHostname(endpoint) {
+    try { return new URL(String(endpoint?.base_url || "")).hostname.toLowerCase(); }
+    catch { return ""; }
+  }
+  const imageOfficialGptEndpoint = item =>
+    imageModelFamily(item.model) === "gpt-image" && imageEndpointHostname(item) === "api.openai.com";
+  function imageResponseFormatHelp(item) {
+    if (imageEffectivePlatform(item) === "xai") return "xAI 默认返回图片 URL，也可选 b64_json 内联返回。";
+    if (imageOfficialGptEndpoint(item)) {
+      return "OpenAI 官方 GPT Image 始终采用服务端默认格式。保存时会清除已选的 b64_json。";
+    }
+    return imageModelFamily(item.model) === "gpt-image"
+      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片。"
+      : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
+  }
+  const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
+    ? '<small class="model-img-legacy-note">已按官方接口规则调整旧版参数。保存后将采用当前显示的设置。</small>'
     : "";
   function imageEffectivePlatform(endpoint) {
     if (endpoint?.platform !== "auto") return endpoint?.platform;
     const url = String(endpoint?.base_url || "").toLowerCase(), model = String(endpoint?.model || "").toLowerCase();
-    try {
-      const host = new URL(String(endpoint?.base_url || "")).hostname.toLowerCase();
-      if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
-    } catch { /* a partial address falls through to the substring rules */ }
+    const host = imageEndpointHostname(endpoint);
+    if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
     if (url.includes("minimax") || ["image-01", "image-01-live"].includes(model)) return "minimax";
     if (url.includes("openrouter.ai")) return "openrouter";
     if (url.includes("agnes-ai.com") || model.startsWith("agnes-image-")) return "agnes";
@@ -5320,7 +5328,8 @@ window.CompanionModelsPage = (() => {
       const referenceHelp = xaiProtocol
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
         : "0 = 仅文生图；GPT Image 最多 16 张，按服务商实际上限填写";
-      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${[["", "按服务端默认（推荐）"], ["b64_json", "b64_json（旧式 dall-e 兼容）"]].map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
+      const formatChoices = [["", "按服务端默认（推荐）"], ["b64_json", "b64_json（内联 Base64 图片）"]];
+      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${formatChoices.map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
       const modelFields = `${imageConfigField("模型 ID", `${base}.model`, item.model, "text", 'maxlength="240" placeholder="服务商提供的模型 ID"', "")}${imageConfigField("尺寸标签", `${base}.size_label`, item.size_label || `${item.width}x${item.height}`, "text", 'maxlength="64" placeholder="如 1024x1024、1k、2k、auto"', sizeLabelHelp)}${imageConfigField("宽度", `${base}.width`, item.width, "number", 'min="64" max="8192" step="64"', "像素")}${imageConfigField("高度", `${base}.height`, item.height, "number", 'min="64" max="8192" step="64"', "像素")}${qualityField}${imageConfigField("最多参考图", `${base}.max_reference_images`, item.max_reference_images, "number", 'min="0" max="16" step="1"', referenceHelp)}<label class="model-img-field model-img-inline"><span>启用模型</span><input type="checkbox" data-img-config-field="${base}.enabled"${item.enabled ? " checked" : ""}${disabled ? " disabled" : ""}></label>`;
       const tone = IMAGE_ROUTE_TONES[index % IMAGE_ROUTE_TONES.length];
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));
@@ -5389,7 +5398,9 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
-        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
+          <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
+          ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -6169,7 +6180,7 @@ window.CompanionModelsPage = (() => {
           </div>
         </div>
         ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(rule))}">${Array.from({ length: 24 }, (_, hour) =>
-          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
+          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
         <div class="model-kwc">
           <span class="model-cap">开始</span><input class="model-num" data-rule-start="${ref}" value="${esc(window.start || "")}" maxlength="5" placeholder="09:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">结束</span><input class="model-num" data-rule-end="${ref}" value="${esc(window.end || "")}" maxlength="5" placeholder="18:00" ${locked ? "disabled" : ""}>
@@ -6224,7 +6235,7 @@ window.CompanionModelsPage = (() => {
         <div class="model-fd"><span class="model-cap">高价时段 <em>点击格子切换 · 每行一个区间 · 支持跨午夜</em></span>
           <div class="model-band" data-peak-band>${Array.from({ length: 24 }, (_, hour) => {
             const on = peakWindows(s.peak).has(hour);
-            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
+            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
           <div class="model-hrs">${Array.from({ length: 24 }, (_, hour) => `<span>${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
           <div class="model-hrl">
             <span class="lg"><i class="hi"></i>高价时段</span><span class="lg"><i class="lo"></i>默认路由</span>
@@ -7494,6 +7505,7 @@ window.CompanionModelsPage = (() => {
       size_label:'尺寸标签', width:'宽度', height:'高度', max_reference_images:'最多参考图',
       comfyui:'ComfyUI', sd_webui:'SD WebUI', network:'下载网络', download_proxy:'下载代理',
       clear_download_proxy:'清除已保存代理', use_environment_proxy:'使用系统代理',
+      proxy_api_requests:'生图提交也使用图片代理',
       parameters:'生图参数', operation_routes:'调用顺序', generate:'文生图', edit:'改图',
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
@@ -7678,5 +7690,12 @@ window.CompanionModelsPage = (() => {
     },
   ]);
 
-  return { mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
+  const MODEL_SUBS = Object.freeze(["cfg", "pol"]);
+  const MODEL_POL_MODES = Object.freeze(["kw", "peak", "refuse"]);
+  return {
+    mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges,
+    MODEL_TABS: Object.freeze([...MODEL_TABS]),
+    MODEL_SUBS,
+    MODEL_POL_MODES,
+  };
 })();

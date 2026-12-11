@@ -15,7 +15,6 @@ from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_perception import (
     _compact_private_reply_context,
-    format_compact_host_timeline_anchors,
     inject_core_reply_perception_context,
     inject_core_reply_perception_policy,
 )
@@ -161,6 +160,27 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(projected[4].content, "当前查询结果")
         self.assertTrue(tool_call_pairing_is_legal(projected))
 
+    def test_disabled_reasoning_trim_preserves_history_but_still_repairs_tool_pairs(self):
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-keep-history-think")
+        old_thought = ThinkPart(think="此前的推理")
+        old_call = ToolCall(
+            id="call_old",
+            function=ToolCall.FunctionBody(name="lookup", arguments="{}"),
+        )
+        messages = [
+            Message(role="assistant", content=[old_thought], tool_calls=[old_call]),
+            Message(role="user", content="当前问题"),
+        ]
+        request = NS(prompt="当前问题", func_tool=ToolSet(tools=[_DummyTool("lookup")]))
+        projected, stats = project_wire_messages(
+            messages, event=event, req=request, trim_historical_reasoning=False,
+        )
+        self.assertEqual(stats.reasoning_trimmed, 0)
+        self.assertEqual(projected[0].content, [old_thought])
+        self.assertTrue(tool_call_pairing_is_legal(projected))
+        self.assertEqual(len(messages), 2)
+
     async def test_managed_turn_projects_all_repairs_with_zero_context_rebased(self):
         from astrbot.core.astr_agent_runtime.history import ConversationHistoryObserver
 
@@ -305,6 +325,44 @@ class WireProjectionZeroRebaseTests(unittest.IsolatedAsyncioTestCase):
         restore_core_reply_wire_projection(event, runner.run_context)
         self.assertIsNone(event.get_extra(CORE_WIRE_PROJECTION_EXTRA))
 
+    async def test_projection_forwards_native_runner_options(self):
+        messages = [Message(role="user", content="本轮")]
+        request = NS(func_tool=ToolSet(tools=[]))
+        provider = object()
+
+        class RecordingRunner(_FakeRunner430):
+            async def _recorded_responses(self, payload, *, contexts, streaming, provider):
+                self.options = (streaming, provider)
+                self.wire_snapshots.append(list(contexts))
+                yield LLMResponse(role="assistant", completion_text="ok")
+
+        class SanitizingRunner(_FakeRunner429):
+            def _sanitize_contexts_for_provider(self, contexts, model, *, provider):
+                self.options = (model, provider)
+                return super()._sanitize_contexts_for_provider(contexts)
+
+        event = _FakeEvent()
+        mark_managed_turn(event, channel="private", event_ref="ev-projection-options")
+        recording = RecordingRunner(event, request, messages)
+        self.assertTrue(install_core_reply_wire_projection(event, recording.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, event, recording.run_context)
+        responses = [
+            response async for response in recording._recorded_responses(
+                {"func_tool": request.func_tool}, contexts=messages, streaming=True, provider=provider,
+            )
+        ]
+        self.assertEqual(len(responses), 1)
+        self.assertEqual(recording.options, (True, provider))
+        self.assertEqual(recording.wire_snapshots, [messages])
+
+        old_event = _FakeEvent()
+        mark_managed_turn(old_event, channel="private", event_ref="ev-sanitizer-options")
+        sanitizing = SanitizingRunner(old_event, request, messages)
+        self.assertTrue(install_core_reply_wire_projection(old_event, sanitizing.run_context))
+        self.addCleanup(restore_core_reply_wire_projection, old_event, sanitizing.run_context)
+        self.assertEqual(sanitizing._sanitize_contexts_for_provider(messages, "m1", provider=provider), messages)
+        self.assertEqual(sanitizing.options, ("m1", provider))
+
     def test_telegram_clean_history_avoids_copy_or_reassignment(self):
         token = "123456:SECRET_TG_TOKEN"
         event = NS(bot=NS(token=token), platform_meta=NS(name="telegram"))
@@ -347,7 +405,7 @@ class ReverseSuffixLCSAlignmentTests(unittest.TestCase):
             ("assistant", "走吧"),
         ]
         before_input = []
-        base_dt = datetime(2026, 12, 7, 11, 0, 0, tzinfo=timezone.utc)
+        base_dt = datetime(2026, 12, 7, 23, 59, 58, 123456, tzinfo=timezone.utc)
         for idx, (speaker, text) in enumerate(recent_pairs):
             host_contexts.append({"role": speaker, "content": text})
             before_input.append({
@@ -364,18 +422,68 @@ class ReverseSuffixLCSAlignmentTests(unittest.TestCase):
         }
         compacted = _compact_private_reply_context(context, NS(contexts=host_contexts, prompt="出发"))
 
-        # Every single repeated short utterance must match host history -> 0 double-injected text!
+        self.assertEqual(len(compacted["before_input"]), 2)
         for entry in compacted["before_input"]:
             self.assertTrue(entry.get("text_in_host_history"), f"Double-injected entry: {entry}")
             self.assertNotIn("text", entry)
 
-        anchors = format_compact_host_timeline_anchors(compacted)
-        self.assertEqual(len(anchors), len(recent_pairs))
-        self.assertTrue(anchors[0].startswith("t1@11:00:00(u)"))
-        self.assertTrue(anchors[1].startswith("t2@11:00:05(a)"))
-        full_json_len = len(json.dumps(compacted["before_input"], ensure_ascii=False))
-        anchor_json_len = len(json.dumps(anchors, ensure_ascii=False))
-        self.assertLess(anchor_json_len, full_json_len * 0.45)
+        anchors = compacted["earlier_host_history"]
+        self.assertEqual(len(anchors), len(recent_pairs) - 2)
+        self.assertEqual(anchors[0], "turn_1@2026-12-07T23:59:58.123456+00:00(user)")
+        self.assertEqual(anchors[1], "turn_2@2026-12-08T00:00:03.123456+00:00(assistant)")
+        self.assertEqual(compacted["last_sent_reply_turn_id"], compacted["before_input"][-1]["turn_id"])
+        old_rows = [
+            {"speaker": item["speaker"], "at": item["at"], "turn_id": f"turn_{i}",
+             "text_in_host_history": True}
+            for i, item in enumerate(before_input, 1)
+        ]
+        full_json_len = len(json.dumps({"before_input": old_rows}, separators=(",", ":")))
+        compact_json_len = len(json.dumps({
+            "before_input": compacted["before_input"], "earlier_host_history": anchors,
+        }, separators=(",", ":")))
+        self.assertLess(compact_json_len, full_json_len * 0.65)
+
+    def test_older_history_compaction_stops_at_distinct_evidence(self):
+        base = datetime(2026, 12, 7, 11, 0, tzinfo=timezone.utc)
+        original = [
+            {"speaker": "user", "text": "上一段话题", "turn_id": "old",
+             "at": base.isoformat()},
+            {"speaker": "assistant", "text": "确认消息", "turn_id": "receipt",
+             "at": (base + timedelta(seconds=1)).isoformat(), "sent_ref": "sent_1",
+             "part": {"sequence": 1, "part_count": 1}, "recipient_read": "unknown"},
+            {"speaker": "assistant", "text": "历史漏掉的转达", "turn_id": "missing",
+             "at": (base + timedelta(seconds=2)).isoformat()},
+            {"speaker": "user", "text": "上一条问题", "turn_id": "previous",
+             "at": (base + timedelta(seconds=3)).isoformat()},
+            {"speaker": "assistant", "text": "上一条回复", "turn_id": "previous",
+             "at": (base + timedelta(seconds=4)).isoformat()},
+        ]
+        context = {"before_input": original, "after_input": [],
+                   "current_inputs": [{"text": "继续", "received_at": (base + timedelta(seconds=5)).isoformat()}],
+                   "last_sent_reply_turn_id": "previous"}
+        history = [{"role": item["speaker"], "content": item["text"]}
+                   for item in original if item["turn_id"] != "missing"]
+        previous_context = copy.deepcopy(context)
+        previous_history = copy.deepcopy(history)
+
+        compacted = _compact_private_reply_context(context, NS(contexts=history, prompt="继续"))
+
+        self.assertEqual(len(compacted["earlier_host_history"]), 1)
+        receipt, missing, user, reply = compacted["before_input"]
+        self.assertEqual(receipt["sent_ref"], "sent_1")
+        self.assertEqual(receipt["recipient_read"], "unknown")
+        self.assertEqual(receipt["part"], {"sequence": 1, "part_count": 1})
+        self.assertEqual(missing["text"], "历史漏掉的转达")
+        self.assertEqual(user["turn_id"], reply["turn_id"])
+        self.assertEqual(compacted["current_inputs"][0]["text"], "继续")
+        self.assertEqual(context, previous_context)
+        self.assertEqual(history, previous_history)
+
+        history[0]["content"] = "上一段 话题"
+        original[0]["text"] = "上一段   话题"
+        normalized_only = _compact_private_reply_context(context, NS(contexts=history, prompt="继续"))
+        self.assertTrue(normalized_only["before_input"][0]["text_in_host_history"])
+        self.assertNotIn("earlier_host_history", normalized_only)
 
     def test_ambiguous_many_to_fewer_truncation_preserves_text_safely(self):
         context = {

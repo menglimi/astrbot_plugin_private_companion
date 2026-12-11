@@ -19,6 +19,7 @@ from .voice_markup import (
     VOICE_PROTOCOL_LT,
     VOICE_TAG_NAME_PATTERN,
     canonical_voice_tag,
+    extract_voice_delivery_cue,
     extract_voice_language,
 )
 
@@ -1058,6 +1059,10 @@ class InternalExpressionProtocolFilter:
             return
         spoken = "".join(self._voice_open["chunks"])
         if spoken.strip():
+            cue = self._voice_open.get("cue")
+            if cue is not None and not cue.is_default:
+                from .voice_reply import AuthoredSpeech
+                spoken = AuthoredSpeech(spoken, lang=cue.lang, cue=cue)
             self._voice_spans.append((
                 self._voice_open["start"],
                 spoken,
@@ -1091,6 +1096,10 @@ class InternalExpressionProtocolFilter:
         if self._voice_open is not None:
             spoken = "".join(self._voice_open["chunks"])
             if spoken.strip():
+                cue = self._voice_open.get("cue")
+                if cue is not None and not cue.is_default:
+                    from .voice_reply import AuthoredSpeech
+                    spoken = AuthoredSpeech(spoken, lang=cue.lang, cue=cue)
                 spans.append((
                     self._voice_open["start"],
                     spoken,
@@ -1149,9 +1158,11 @@ class InternalExpressionProtocolFilter:
                     self._close_active_voice()
                 elif not is_self:
                     self._close_active_voice()
+                    cue = extract_voice_delivery_cue(attrs)
                     self._voice_open = {
                         "start": self._visible_len,
-                        "lang": extract_voice_language(attrs),
+                        "lang": cue.lang,
+                        "cue": cue,
                         "singing": bool(_STREAM_STYLE_SING.search(attrs)),
                         "chunks": [],
                     }

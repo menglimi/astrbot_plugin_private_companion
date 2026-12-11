@@ -147,7 +147,8 @@ class ImageMaterialsWebAPI:
                 if action == "hide_album":
                     return manager.hide_album_images(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "open_album_folder":
-                    return manager.open_album_folder(operator, ctx, at=observed_at, role_id=body.get("role_id"))
+                    return manager.open_album_folder(
+                        operator, ctx, at=observed_at, role_id=body.get("role_id"), sync=body.get("sync", True))
                 if action == "register_reference":
                     return manager.register_from_album(operator, ctx, at=observed_at, **body)
                 if action == "upload_reference":
@@ -340,7 +341,7 @@ class ImageMaterialsWebAPI:
         return await self._post("hide_album", {"image_ids"})
 
     async def open_album_folder(self):
-        return await self._post("open_album_folder", set(), optional={"role_id"})
+        return await self._post("open_album_folder", set(), optional={"role_id", "sync"})
 
     async def register_reference(self):
         return await self._post("register_reference", {"image_id", "label", "roles", "operation_key"})

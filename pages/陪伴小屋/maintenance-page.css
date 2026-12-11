@@ -1513,7 +1513,7 @@
 .maint-prompt-field > span small { color: var(--t-text-faint); font-size:var(--fs-micro); font-weight: 500; white-space:nowrap; }
 .maint-prompt-field textarea { width: 100%; min-height: 320px; resize: vertical; padding:var(--sp-3); border: 1px solid var(--t-line-firm); border-radius:var(--r-xs); outline: 0; color: var(--t-text-strong); background: var(--t-surface-raised); font: inherit; font-size:var(--fs-tiny); line-height: 1.75; }
 .maint-prompt-field textarea:focus { border-color: var(--t-accent); box-shadow: 0 0 0 2px var(--t-accent-quiet); }
-.maint-prompt-editor-foot { position:sticky; bottom:0; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); margin-top:var(--sp-1); padding:var(--sp-2) 0; border-top:1px solid var(--t-line); background:var(--t-surface); }
+.maint-prompt-editor-foot { position:sticky; bottom:0; z-index:var(--z-sticky-savebar, 20); display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--sp-3); margin-top:var(--sp-1); padding:var(--sp-2) 0 calc(var(--sp-2) + env(safe-area-inset-bottom, 0px)); border-top:1px solid var(--t-line); background:var(--t-surface); }
 .maint-prompt-status { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); min-width:0; color:var(--t-text-faint); font-size:var(--fs-micro); line-height:1.5; }
 .maint-prompt-status b { color:var(--t-text-soft); font-size:var(--fs-micro); font-variant-numeric:tabular-nums; font-weight:600; white-space:nowrap; }
 .maint-prompt-status[data-state="dirty"] { color: var(--t-accent-ink); }
@@ -2135,8 +2135,11 @@
 .maint-usage-split-empty { margin:0; color:var(--t-text-faint); font-size:var(--fs-micro); }
 @media (max-width:640px) {
   .maint-usage-split { padding:var(--sp-3); }
-  .maint-usage-split-legend { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--sp-1); }
+  .maint-usage-split-legend { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--sp-2); }
   .maint-usage-split-legend > li { flex-wrap:wrap; }
+}
+@media (max-width:400px) {
+  .maint-usage-split-legend { grid-template-columns:minmax(0,1fr); }
 }
 @media (prefers-reduced-motion: reduce) {
   .maint-usage-split-track > i { transition:none; }
@@ -2930,7 +2933,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
   display:grid;
   grid-template-columns:minmax(0, 1fr);
   gap:2px;
-  max-height:min(68vh, 620px);
+  max-height:min(68dvh, 620px);
   overflow:auto;
   padding:0 3px 0 0;
   border:0;
@@ -3342,7 +3345,7 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 .maint-log-controls { display:flex; flex-wrap:wrap; gap:var(--sp-2); align-items:center; margin:var(--sp-3) 0; }
 .maint-log-controls select, .maint-log-controls input { min-height:32px; padding:0 var(--sp-3); border:1px solid var(--t-line); border-radius:var(--r-xs); background:var(--t-surface); color:var(--t-text); font:inherit; font-size:var(--fs-tiny); }
 .maint-log-controls input { flex:1 1 220px; min-width:0; }
-.maint-log-list { max-height:62vh; overflow:auto; border:1px solid var(--t-line); border-radius:var(--r-xs); background:var(--t-surface); }
+.maint-log-list { max-height:62dvh; overflow:auto; border:1px solid var(--t-line); border-radius:var(--r-xs); background:var(--t-surface); }
 .maint-log-row { display:grid; grid-template-columns:72px 64px minmax(120px,180px) minmax(0,1fr); gap:var(--sp-2); padding:var(--sp-2) var(--sp-3); border-bottom:1px solid color-mix(in srgb, var(--t-line) 70%, transparent); font-size:var(--fs-micro); line-height:1.5; }
 .maint-log-row:last-child { border-bottom:0; }
 .maint-log-time { color:var(--t-text-faint); font-variant-numeric:tabular-nums; }
@@ -4253,4 +4256,72 @@ button.maint-ranking-row:hover .maint-ranking-label { color: var(--t-text-strong
 @media (max-width:760px) {
   .maint-budget-module-grid { grid-template-columns:minmax(0, 1fr); }
   .maint-live-block-metrics { margin-left:0; width:100%; }
+}
+
+/* 宽表格与长时序条水平滚动边缘深度提示（纯 CSS，适配六套主题） */
+.maint-table-wrap,
+.maint-upstream-table-wrap,
+.maint-hour-chart-wrap,
+.maint-source-comparison {
+  -webkit-overflow-scrolling:touch;
+  background:
+    linear-gradient(to right, var(--t-surface) 30%, transparent) left center / 24px 100% no-repeat local,
+    linear-gradient(to left, var(--t-surface) 30%, transparent) right center / 24px 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) left center / 12px 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, color-mix(in srgb, var(--t-text) 12%, transparent), transparent) right center / 12px 100% no-repeat scroll;
+  background-color:var(--t-surface);
+}
+
+/* 治理与维护页移动端 44px 触控热区统一加固 */
+@media (max-width:760px), (pointer:coarse) {
+  .maint-refresh,
+  .maint-probe-button,
+  .maint-export,
+  .maint-periods button,
+  .maint-subnav button,
+  .maint-prompt-actions button,
+  .maint-currency-switch button,
+  .maint-rate-sync,
+  .maint-pricing-link,
+  .maint-balance-query,
+  .maint-token-dashboard-summary .maint-balance-query,
+  .maint-source-return,
+  .maint-text-action,
+  .maint-cache-low-table .maint-text-action,
+  .maint-preview-mode-tab,
+  .maint-live-turn-btn,
+  .maint-proactive-test-controls select,
+  .maint-proactive-test-controls button,
+  .maint-proactive-confirm-actions button,
+  .maint-log-controls select,
+  .maint-log-controls input,
+  .maint-date-control input,
+  .maint-trace-controls select,
+  .maint-trace-controls input[type="search"],
+  .maint-test-controls select,
+  .maint-probe-line select,
+  .maint-call-row summary,
+  .maint-evidence-drawer > summary,
+  .maint-storage-check .maint-probe-button,
+  .maint-diagnostic-categories button,
+  .maint-token-drill > summary,
+  .maint-system-preview-edit {
+    min-height:44px;
+  }
+  .maint-periods button,
+  .maint-currency-switch button {
+    min-width:44px;
+    padding:0 var(--sp-3);
+  }
+  .maint-text-action {
+    display:inline-flex;
+    align-items:center;
+    padding:0 var(--sp-2);
+  }
+  .maint-rate-sync {
+    padding:0 var(--sp-2);
+  }
+  .maint-pricing-link {
+    padding:0 var(--sp-3);
+  }
 }

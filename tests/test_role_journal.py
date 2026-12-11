@@ -4,15 +4,40 @@ import json
 import unittest
 
 from companion_v2.execution.models import TaskError, digest, encode
-from companion_v2.foundation.refs import ReferenceValidationError, VersionRef
+from companion_v2.foundation.refs import ReferenceValidationError, SubjectKind, SubjectRef, VersionRef
 from companion_v2.role_work import RoleActivity, RoleActivityState
 from companion_v2.role_work.journal import (DreamRecall, JournalContext, JournalDerivatives, JournalDraft, JournalKey,
     JournalKind, JournalOrigin, JournalRef, JournalState, RoleJournalService)
 from tests.journal_support import JournalFixture
-from tests.test_management_access import NOW, ROLE, SCOPE
+from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
 
 
 class RoleJournalTests(JournalFixture, unittest.TestCase):
+    def test_dependency_realign_does_not_expose_a_journal_after_its_upstream_is_recreated(self):
+        source = self.source()
+        self.save(replace(self.draft, sources=(source,)))
+        child_key = replace(self.key, local_date="2026-09-22")
+        child_context = replace(self.context, key=child_key)
+        at = NOW + timedelta(days=1)
+        child = JournalDraft(child_context, body="依赖旧日记的文字。", journals=(JournalRef(self.key, 1),))
+        self.save(child, operation="child", observed_at=at)
+        self.service.sources.revoke(source, expected_governance_revision=1, observed_at=at).unwrap()
+        self.service.delete(self.context, expected_revision=1, operation_id="remove-upstream", observed_at=at)
+        self.service.restore(self.draft, expected_revision=2, operation_id="recreate-upstream", observed_at=at)
+        recipient = SubjectRef(INSTALLATION, SubjectKind.HUMAN, "reader")
+
+        self.assertIsNone(self.service.preview_dependency_realign(
+            child_key, scope=SCOPE, recipient=recipient, observed_at=at,
+        ))
+        with self.assertRaises(TaskError) as rejected:
+            self.service.realign_journal_dependencies(
+                child_key, expected_revision=1, scope=SCOPE, recipient=recipient,
+                dependency_token="0" * 64, operation_id="attempt-realign", observed_at=at,
+            )
+        self.assertEqual(rejected.exception.code, "journal_realign_provenance_changed")
+        self.assertEqual(self.service.head(child_key).revision, 1)
+        self.assertIsNone(self.service.operation_receipt("attempt-realign", owner=self.owner))
+
     def test_existing_v17_records_and_operation_hashes_survive_optional_provenance_fields(self):
         saved = self.save()
         derived = JournalDerivatives(JournalRef(self.key, 1), dream_fragments=("一道颜色",))
