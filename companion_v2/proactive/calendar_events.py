@@ -12,6 +12,7 @@ from companion_v2.identity_policy.private_domain import source_ref
 from companion_v2.sources.dependencies import link, validation_batch
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
+from companion_v2.sources.privacy import redact_public_text
 
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
@@ -112,6 +113,14 @@ class CalendarContactEvents:
                 "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
                 "meaning": "这是双方此前已接受、且预定时间段已经结束的约定；这只证明原定时间已过，不证明双方线下见过面或完成了约定事项，结合期间实际聊天情况自然回味或轻声问候。"}
         if phase == "role_plan_finished":
+            planning = record.get("planning")
+            seed = ""
+            if (isinstance(planning, dict) and planning.get("share_seed_scope") == "role"
+                    and planning.get("mode") in ("daily", "horizon") and not record.get("sources")
+                    and not planning.get("reference_hints")):
+                value = planning.get("share_seed")
+                if isinstance(value, str):
+                    seed = " ".join(redact_public_text(value).split())[:48]
             return {"event": "role_plan_window_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
@@ -119,6 +128,7 @@ class CalendarContactEvents:
                 "local_end": ends.astimezone(schedule.zone()).isoformat(),
                 "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
                 "presence": record.get("presence", ""),
+                **({"share_seed": seed} if seed else {}),
                 "meaning": "这是角色自己日程表上刚到收尾时段的一项安排；日程代表原定生活节奏，不证明实际执行或已确认回执。可顺着此刻状态与近期对话，把它当作自然的生活切口随口分享或轻轻过渡。"}
         return {"event": "accepted_commitment_upcoming", "title": record["title"],
             "detail": record["detail"], "sequence": sequence,
