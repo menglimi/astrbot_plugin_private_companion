@@ -36,24 +36,25 @@ _HOST_EMPTY_MENTION_PROMPTS = {
 }
 
 
-def prefer_group_mention_continuation(event, request):
+def prefer_group_mention_continuation(event, request) -> bool:
     """Replace AstrBot's bare self-mention prompt on group requests only."""
     message = getattr(event, "message_obj", None)
     if not getattr(message, "group_id", None):
-        return
+        return False
     parts = getattr(message, "message", None) or ()
     if len(parts) != 1 or component_kind(parts[0]) != "At":
-        return
+        return False
     bot_id = getattr(message, "self_id", None)
     if not bot_id or str(getattr(parts[0], "qq", "")) != str(bot_id):
-        return
+        return False
     prompt = getattr(request, "prompt", None)
     if not isinstance(prompt, str):
-        return
+        return False
     for original, replacement in _HOST_EMPTY_MENTION_PROMPTS.items():
         if original in prompt:
             request.prompt = prompt.replace(original, replacement)
-            return
+            return True
+    return False
 
 
 async def _resolve_session_conversation(event, native_context):

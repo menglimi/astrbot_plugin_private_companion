@@ -579,7 +579,7 @@ class CoreReplyToolSession:
         self.native_response = self.native_run_context = None
         self.native_calls = []
         from .core_reply_media import frozen_image_locators
-        self.image_locators = frozen_image_locators(event)
+        self.image_locators = frozen_image_locators(event, include_recent=True)
         semantic = getattr(application.tools, "semantic", None)
         original = _field(self.prepared, "native_input")
         if semantic is not None and original is not None:

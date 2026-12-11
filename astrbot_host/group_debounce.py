@@ -311,6 +311,15 @@ def group_debounce_text(event, *, account_id=None):
     return (text, addressed) if text.strip() and len(text) <= MAX_MERGED_CHARS else None
 
 
+def is_bare_image_followup(event, trigger):
+    """Allow a recent photo candidate only on a textual or empty self mention."""
+    if (not trigger.get("mentioned") or trigger.get("mentions_others") or trigger.get("mentions_all")
+            or trigger.get("reply_ids") or trigger.get("has_image")):
+        return False
+    parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+    return bool(parts) and all(_part_kind(part) in {"At", "Plain"} for part in parts)
+
+
 def _part_kind(part: Any) -> str:
     raw = getattr(part, "type", None)
     kind = getattr(raw, "value", raw)
@@ -1338,11 +1347,12 @@ class RecentBareImageCache:
         group_target: str,
         sender_id: str,
         *,
+        message_id: str | None = None,
         now: float | None = None,
     ) -> tuple[RecentBareImageEntry, ...]:
         """Consume and return non-expired bare images for ``(group_target, sender_id)``."""
         entries = self.peek(group_target, sender_id, now=now)
-        if not entries:
+        if not entries or (message_id is not None and entries[-1].message_id != message_id):
             return ()
         for entry in entries:
             entry.consumed = True

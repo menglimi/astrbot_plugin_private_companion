@@ -758,6 +758,8 @@ class PrivateCompanionV2StagingPlugin(Star):
             return False
         msg_obj = getattr(event, "message_obj", None)
         mid = str(getattr(msg_obj, "message_id", "") or "").strip()
+        if not mid:
+            return False
         recorded = self._recent_bare_image_cache().record(
             group_target,
             group_sender,
@@ -771,44 +773,88 @@ class PrivateCompanionV2StagingPlugin(Star):
             )
         return recorded
 
-    def _consume_group_bare_image_candidates(self, event, *, group_target: str, group_sender: str) -> int:
-        if not group_target or not group_sender:
-            return 0
-        # Only attach cached recent bare images when this message carries neither
-        # direct Image components nor Reply components (explicitly referencing another bubble).
-        msg_parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
-        for part in msg_parts:
-            part_kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
-            if part_kind in ("Image", "Reply") or type(part).__name__ in ("Image", "Reply"):
-                return 0
+    async def _consume_group_bare_image_candidate(self, event, prepared, *, application) -> bool:
+        from .astrbot_host.group_debounce import RECENT_BARE_IMAGE_EXTRA, is_bare_image_followup
+        from .astrbot_host.turn_intent_router import get_event_turn_intent_bundle
+
+        admission = prepared.get("group_admission") or {}
+        trigger = prepared.get("group_trigger") or {}
+        message_id = admission.get("recent_bare_image_id")
+        cache = getattr(self, "_recent_bare_image_cache_store", None)
+        if not message_id or cache is None or not is_bare_image_followup(event, trigger):
+            return False
+        if not trigger.get("bare_mention"):
+            bundle = get_event_turn_intent_bundle(event)
+            if (bundle is None or not bundle.has_head("group_image_reference")
+                    or bundle.group_image_reference != "recent_image"):
+                return False
+
+        context = prepared["context"]
+        sender = prepared["native_input"].principal.native_account_id
+        recalls = application.messages.recalls
+        if await asyncio.to_thread(recalls.recalled, context.scope, message_id, sender):
+            cache.evict_message(message_id, group_target=prepared["target_id"])
+            return False
+        entries = cache.consume(prepared["target_id"], sender, message_id=message_id)
+        if not entries:
+            return False
+        latest = entries[-1]
+        event.set_extra(RECENT_BARE_IMAGE_EXTRA, {
+            "locators": latest.locators[-1:],
+            "message_ids": (latest.message_id,),
+            "age_seconds": max(1.0, time.monotonic() - latest.recorded_at),
+        })
+        return True
+
+    async def _attach_group_bare_image(self, event, request, prepared, application):
+        from .astrbot_host.core_reply_media import attach_recent_bare_images_to_request
+
+        sender = prepared["native_input"].principal.native_account_id
+        scope = prepared["context"].scope
+        recalls = application.messages.recalls
+
+        async def source_recalled(message_id):
+            return await asyncio.to_thread(recalls.recalled, scope, message_id, sender)
+
+        return await attach_recent_bare_images_to_request(event, request, source_recalled=source_recalled)
+
+    async def _attach_native_bare_mention_image(self, event, request):
         cache = getattr(self, "_recent_bare_image_cache_store", None)
         if cache is None:
-            return 0
-        entries = cache.consume(group_target, group_sender)
-        if not entries:
-            return 0
-        import time
-        from .astrbot_host.group_debounce import RECENT_BARE_IMAGE_EXTRA
-        now = time.monotonic()
-        locators = tuple(loc for entry in entries for loc in entry.locators)
-        if not locators:
-            return 0
-        age_seconds = max(1.0, now - entries[-1].recorded_at)
-        setter = getattr(event, "set_extra", None)
-        payload = {
-            "locators": locators,
-            "message_ids": tuple(entry.message_id for entry in entries if entry.message_id),
-            "age_seconds": age_seconds,
-            "sender_id": group_sender,
-            "group_target": group_target,
+            return
+        route = group_event_route(event)
+        target = self.staging.target_for_event(event)
+        if target is None:
+            return
+        entries = cache.peek(target.target_id, route.sender_id)
+        if not entries or not await self.staging.session_topology.reply_enabled(event):
+            return
+        candidate = await self.staging.group_reply_candidate(event)
+        if candidate.failure is not None:
+            return
+        admission = candidate.unwrap()
+        if not admission.get("admitted"):
+            return
+        result = await self.staging.prepare_core_reply_context(event, target, group_admission=admission)
+        if result.failure is not None:
+            return
+        plan = result.unwrap()
+        prepared = {
+            "target_id": target.target_id,
+            "context": plan.context,
+            "connection_lease": plan.connection_lease,
+            "event_id": plan.captured.event_id,
+            "instruction": plan.captured.instruction,
+            "native_input": plan.captured,
+            "group_admission": {"recent_bare_image_id": entries[-1].message_id},
+            "group_trigger": {**admission["trigger_facts"], "bare_mention": True},
         }
-        if callable(setter):
-            setter(RECENT_BARE_IMAGE_EXTRA, payload)
-        logger.info(
-            "[CompanionV2] 群聊同发言人近期裸图已挂入候选上下文 target=%s sender=%s count=%d age_s=%.1f",
-            group_target, group_sender, len(locators), age_seconds,
-        )
-        return len(locators)
+        authorize = await self.staging.authorize_core_reply(event, target, prepared)
+        if authorize.failure is not None:
+            return
+        application = self.staging.session.application
+        if await self._consume_group_bare_image_candidate(event, prepared, application=application):
+            await self._attach_group_bare_image(event, request, prepared, application)
 
     def _evict_recalled_group_bare_image(self, event) -> int:
         cache = getattr(self, "_recent_bare_image_cache_store", None)
@@ -818,10 +864,15 @@ class PrivateCompanionV2StagingPlugin(Star):
         record = getter("_companion_v2_authenticated_recall") if callable(getter) else None
         if record is None or getattr(getattr(record, "kind", None), "value", None) != "group":
             return 0
-        mid = getattr(record, "message_id", None)
-        removed = cache.evict_message(mid)
+        session = getattr(self.staging, "session", None)
+        groups = getattr(getattr(session, "bridge", None), "groups", None)
+        lookup = getattr(groups, "target_for_route", None)
+        target = lookup(record.platform, record.account_id, record.native_scope_id) if callable(lookup) else None
+        if target is None:
+            return 0
+        removed = cache.evict_message(record.message_id, group_target=target.target_id)
         if removed > 0:
-            logger.info("[CompanionV2] 撤回已清除群聊候选裸图缓存 message_id=%s removed=%d", mid, removed)
+            logger.info("[CompanionV2] 撤回已清除群聊候选裸图缓存 message_id=%s removed=%d", record.message_id, removed)
         return removed
 
     async def _resolve_group_debounce_settings(self, event, target):
@@ -2836,9 +2887,13 @@ class PrivateCompanionV2StagingPlugin(Star):
                             event_ref, group_admission.get("reason") or "role_choice",
                             bool(group_admission.get("mentioned")))
                 return
-            self._consume_group_bare_image_candidates(
-                event, group_target=group_target, group_sender=group_sender,
-            )
+            image_cache = getattr(self, "_recent_bare_image_cache_store", None)
+            if image_cache is not None:
+                from .astrbot_host.group_debounce import is_bare_image_followup
+                if is_bare_image_followup(event, group_admission.get("trigger_facts") or {}):
+                    recent = image_cache.peek(group_target, group_sender)
+                    if recent and recent[-1].message_id:
+                        group_admission = {**group_admission, "recent_bare_image_id": recent[-1].message_id}
             if candidate_kwargs.get("merged_event_ids"):
                 group_admission = dict(group_admission)
                 group_admission["debounced_event_ids"] = candidate_kwargs["merged_event_ids"]
@@ -3673,7 +3728,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if _is_host_wakeup_event(event):
             return
         # The built-in empty-mention handler can reach this hook before companion intake.
-        prefer_group_mention_continuation(event, req)
+        native_bare_mention = prefer_group_mention_continuation(event, req)
         # Never mutate req.contexts in place here: AstrBot 4.30's
         # ConversationHistoryObserver treats any in-place history rewrite as
         # context.rebased(origin="plugin"), which rewrites persisted history and
@@ -3681,6 +3736,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         # read-only wire projection in on_agent_begin (install_core_reply_wire_projection).
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         if not isinstance(state, dict):
+            if native_bare_mention:
+                try:
+                    await self._attach_native_bare_mention_image(event, req)
+                except Exception as error:
+                    logger.debug("[CompanionV2] 宿主单独提及的群图候选跳过 error_type=%s", type(error).__name__)
             prepare_native_host_request(self.staging, event, req)
             from .astrbot_host.qq_pre_reply_reaction import inject_pre_reply_reaction_turn_note
             inject_pre_reply_reaction_turn_note(event, req)
@@ -3739,6 +3799,11 @@ class PrivateCompanionV2StagingPlugin(Star):
             if not internal_report:
                 self._observe_core_phase(prepared, "running")
                 classify_functional_command(event, channel=str(prepared.get("channel") or ""), own_module=__name__)
+                if application is not None and prepared.get("channel") == "group":
+                    try:
+                        await self._consume_group_bare_image_candidate(event, prepared, application=application)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊近期裸图候选核验跳过 error_type=%s", type(error).__name__)
             # Stage 1: Concurrent read-only / non-mutating IO prefetch (no req/state writes,
             # no 300ms tool skip timeout, no detached orphan tasks).
             prefetched = await prefetch_core_reply_hotpath_io(
@@ -3801,11 +3866,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                         )
                 except Exception as error:
                     logger.warning("[CompanionV2] 群聊轮次语境提醒暂不可用 error_type=%s", type(error).__name__)
-                try:
-                    from .astrbot_host.core_reply_media import attach_recent_bare_images_to_request
-                    await attach_recent_bare_images_to_request(event, req)
-                except Exception as error:
-                    logger.debug("[CompanionV2] 群聊近期裸图候选注入跳过 error_type=%s", type(error).__name__)
+                from .astrbot_host.group_debounce import RECENT_BARE_IMAGE_EXTRA
+                if event.get_extra(RECENT_BARE_IMAGE_EXTRA):
+                    try:
+                        await self._attach_group_bare_image(event, req, prepared, application)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] 群聊近期裸图候选注入跳过 error_type=%s", type(error).__name__)
             inject_core_turn_notes(event, req)
             inject_functional_command_instruction(
                 event, req, channel=str(prepared.get("channel") or ""), own_module=__name__,

@@ -348,15 +348,13 @@ def recent_bare_image_locators(event) -> tuple[NativeImageLocator, ...]:
     return tuple(normalized)
 
 
-async def attach_recent_bare_images_to_request(event, request) -> int:
-    """Attach same-speaker recent bare images as temporary multimodal context.
+async def attach_recent_bare_images_to_request(event, request, *, source_recalled=None) -> int:
+    """Attach the latest same-speaker photo as temporary multimodal context.
 
-    Images and their factual one-line note are marked temporary (``_no_save``)
-    and placed strictly in ``extra_user_content_parts`` so the cached system
-    prompt prefix remains byte-identical and chat history never bloats.
+    Load through the native image path before handing bytes to AstrBot.
     """
-    import base64
     from astrbot.core.agent.message import ImageURLPart, TextPart
+    from companion_v2.conversation.native_tool_media import native_image_data
     from .group_debounce import RECENT_BARE_IMAGE_EXTRA
 
     if event is None or request is None:
@@ -375,54 +373,25 @@ async def attach_recent_bare_images_to_request(event, request) -> int:
     if not isinstance(parts, list):
         return 0
 
-    attached = 0
-    for idx, locator in enumerate(locators):
-        raw_loc = str(getattr(locator, "locator", "") or "").strip()
-        if not raw_loc:
-            continue
-        url = ""
-        if raw_loc.startswith(("http://", "https://", "data:")):
-            url = raw_loc
-        elif raw_loc.startswith("base64://"):
-            url = "data:image/png;base64," + raw_loc.removeprefix("base64://")
-        else:
-            try:
-                loaded = await load_native_image(replace(locator, position=idx))
-                b64 = base64.b64encode(loaded.content).decode("ascii")
-                url = f"data:{loaded.descriptor.mime_type};base64,{b64}"
-            except Exception as error:
-                logger.debug(
-                    "[CompanionV2] 近期裸图转多模态候选跳过 idx=%d error_type=%s",
-                    idx, type(error).__name__,
-                )
-                continue
-        if not url:
-            continue
-        parts.append(
-            ImageURLPart(
-                image_url=ImageURLPart.ImageURL(
-                    url=url,
-                    id=f"companion-recent-bare-image:{idx}",
-                )
-            ).mark_as_temp()
-        )
-        attached += 1
-
-    if attached > 0:
-        age_seconds = max(1, round(float(payload.get("age_seconds") or 1.0)))
-        parts.append(
-            TextPart(
-                text=(
-                    f"[近期附图上下文] 当前发言人约 {age_seconds} 秒前刚发过上述 {attached} 张裸图"
-                    "且本条未引用其他消息。若本句在指代该图，可直接查看或作为改图参考"
-                    "（reference_indices 从 0 起）；若是在开启新话题，直接忽略上述图片即可。"
-                )
-            ).mark_as_temp()
-        )
-    return attached
+    image_id = "companion-recent-bare-image:0"
+    if any(isinstance(part, ImageURLPart) and part.image_url.id == image_id for part in parts):
+        return 0
+    loaded = await load_native_image(locators[-1])
+    if getter(RECENT_BARE_IMAGE_EXTRA) is not payload:
+        return 0
+    if source_recalled is not None and await source_recalled(payload["message_ids"][-1]):
+        return 0
+    url = f"data:{loaded.descriptor.mime_type};base64,{native_image_data(loaded)}"
+    parts.append(ImageURLPart(image_url=ImageURLPart.ImageURL(url=url, id=image_id)).mark_as_temp())
+    age_seconds = max(1, round(float(payload.get("age_seconds") or 1.0)))
+    parts.append(TextPart(text=(
+        f"[近期附图上下文] 当前发言人约 {age_seconds} 秒前发过这张图。"
+        "本轮需要看图时可直接查看，改图时可用 reference_indices=[0]。"
+    )).mark_as_temp())
+    return 1
 
 
-def frozen_image_locators(event):
+def frozen_image_locators(event, *, include_recent=False):
     """Freeze current attachments and quotes, in AstrBot's attachment order."""
     images, quotes = [], []
     for position, part in enumerate(getattr(getattr(event, "message_obj", None), "message", ())):
@@ -455,7 +424,7 @@ def frozen_image_locators(event):
         return (*images, *quotes)
     # When this message carries neither direct images nor replies, expose any
     # same-speaker unconsumed bare images captured within the 45s window.
-    return recent_bare_image_locators(event)
+    return recent_bare_image_locators(event) if include_recent else ()
 
 
 def _quote_sender(context, sender):
@@ -635,6 +604,13 @@ async def prepare_native_input_images(session, wrapper):
         return
     async def authorize():
         await session.authorize(wrapper)
+        from .group_debounce import RECENT_BARE_IMAGE_EXTRA
+        payload = session.event.get_extra(RECENT_BARE_IMAGE_EXTRA)
+        if payload:
+            recalls = session.application.messages.recalls
+            message_id = payload["message_ids"][-1]
+            sender_id = session.prepared["native_input"].principal.native_account_id
+            await asyncio.to_thread(recalls.check, session.context.scope, message_id, sender_id)
     await _capture_native_images(session.application, session.prepared, session.image_locators,
                                  turn_id=session.turn_id, authorize_async=authorize)
 

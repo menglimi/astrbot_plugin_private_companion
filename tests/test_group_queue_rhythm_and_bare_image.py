@@ -182,13 +182,17 @@ class RecentBareImageCacheTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         # Both frozen_image_locators (for image.edit) and attach_recent_bare_images_to_request (for VLM) see it.
-        frozen = frozen_image_locators(followup_ev)
+        self.assertEqual(frozen_image_locators(followup_ev), ())
+        frozen = frozen_image_locators(followup_ev, include_recent=True)
         self.assertEqual(len(frozen), 1)
         self.assertIsInstance(frozen[0], NativeImageLocator)
         self.assertEqual(recent_bare_image_locators(followup_ev)[0].position, 0)
 
         req = ProviderRequest(prompt="cos这个", system_prompt="sys", extra_user_content_parts=[])
-        attached = await attach_recent_bare_images_to_request(followup_ev, req)
+        image = NS(content=b"image-data", descriptor=NS(mime_type="image/jpeg"))
+        with patch("astrbot_host.core_reply_media.load_native_image", AsyncMock(return_value=image)) as load:
+            attached = await attach_recent_bare_images_to_request(followup_ev, req)
+        load.assert_awaited_once_with(frozen[0])
         self.assertEqual(attached, 1)
         self.assertEqual(len(req.extra_user_content_parts), 2)
         self.assertTrue(getattr(req.extra_user_content_parts[0], "_no_save", False))
@@ -203,6 +207,133 @@ class RecentBareImageCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cache.record("g1", "200", message_id="m-img-3", locators=locators))
         now[0] = 171.0  # +46s
         self.assertEqual(cache.peek("g1", "200"), ())
+
+    async def test_unrelated_text_does_not_consume_recent_group_image(self):
+        from tests.test_main_no_reply import ENTRY
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        cache = plugin._recent_bare_image_cache()
+        older = NativeImageLocator(0, "https://example.invalid/older.png")
+        latest = NativeImageLocator(0, "https://example.invalid/latest.png")
+        cache.record("target", "200", message_id="older", locators=(older,))
+        cache.record("target", "200", message_id="latest", locators=(older, latest))
+        recalls = Mock()
+        recalls.recalled.return_value = False
+        application = NS(messages=NS(recalls=recalls))
+        prepared = {
+            "target_id": "target",
+            "context": NS(scope=object()),
+            "native_input": NS(principal=NS(native_account_id="200")),
+            "group_admission": {"recent_bare_image_id": "latest"},
+            "group_trigger": {"mentioned": False},
+        }
+        plain = _StubGroupEvent(sender_id="200", text="聊聊周末")
+        self.assertFalse(await plugin._consume_group_bare_image_candidate(
+            plain, prepared, application=application))
+        self.assertEqual(frozen_image_locators(plain, include_recent=True), ())
+        self.assertEqual(len(cache.peek("target", "200")), 2)
+        recalls.recalled.assert_not_called()
+
+        prepared["group_trigger"] = {"mentioned": True}
+        addressed = _StubGroupEvent(sender_id="200", components=[At(qq="100"), Plain("聊聊周末")])
+        self.assertFalse(await plugin._consume_group_bare_image_candidate(
+            addressed, prepared, application=application))
+        self.assertEqual(len(cache.peek("target", "200")), 2)
+
+        addressed.message_obj.message[-1] = Plain("把我刚发的图片转成线稿")
+        addressed.set_extra(TURN_INTENT_BUNDLE_EXTRA, TurnIntentBundle(
+            source="laya_bundle", scope_kind="group", group_image_reference="recent_image",
+            evaluated_heads=("group_image_reference",),
+        ))
+        self.assertTrue(await plugin._consume_group_bare_image_candidate(
+            addressed, prepared, application=application))
+        self.assertEqual(frozen_image_locators(addressed, include_recent=True), (latest,))
+        self.assertEqual(cache.peek("target", "200"), ())
+        recalls.recalled.assert_called_once_with(prepared["context"].scope, "latest", "200")
+
+    async def test_bare_mention_respects_explicit_quote_and_recall(self):
+        from tests.test_main_no_reply import ENTRY
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        cache = plugin._recent_bare_image_cache()
+        image = NativeImageLocator(0, "https://example.invalid/latest.png")
+        cache.record("target", "200", message_id="latest", locators=(image,))
+        recalls = Mock()
+        recalls.recalled.side_effect = (True, False)
+        application = NS(messages=NS(recalls=recalls))
+        prepared = {
+            "target_id": "target",
+            "context": NS(scope=object()),
+            "native_input": NS(principal=NS(native_account_id="200")),
+            "group_admission": {"recent_bare_image_id": "latest"},
+            "group_trigger": {"mentioned": True, "bare_mention": True},
+        }
+        quote = _StubGroupEvent(sender_id="200", components=[At(qq="100"), Reply(id="other")])
+        self.assertFalse(await plugin._consume_group_bare_image_candidate(
+            quote, prepared, application=application))
+        recalls.recalled.assert_not_called()
+
+        bare = _StubGroupEvent(sender_id="200", components=[At(qq="100")])
+        self.assertFalse(await plugin._consume_group_bare_image_candidate(
+            bare, prepared, application=application))
+        self.assertEqual(cache.peek("target", "200"), ())
+
+        cache.record("target", "200", message_id="latest", locators=(image,))
+        self.assertTrue(await plugin._consume_group_bare_image_candidate(
+            bare, prepared, application=application))
+        self.assertEqual(frozen_image_locators(bare, include_recent=True), (image,))
+
+    async def test_host_empty_mention_adds_image_only_after_group_authorization(self):
+        from astrbot_host.core_reply_mentions import _HOST_EMPTY_MENTION_PROMPTS
+        from companion_v2.foundation.outcome import Outcome
+        from tests.test_main_no_reply import ENTRY
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        cache = plugin._recent_bare_image_cache()
+        cache.record("target", "200", message_id="latest", locators=(
+            NativeImageLocator(0, "https://example.invalid/latest.png"),
+        ))
+        event = _StubGroupEvent(sender_id="200", components=[At(qq="100")])
+        event.message_obj.group_id = "1001"
+        event.message_obj.self_id = "100"
+        target = NS(target_id="target")
+        captured = NS(
+            event_id=event.message_obj.message_id, instruction="persona",
+            principal=NS(native_account_id="200"),
+        )
+        plan = NS(context=NS(scope=object()), captured=captured, connection_lease=object())
+        application = NS(messages=NS(recalls=NS(recalled=Mock(return_value=False))))
+        plugin.staging = NS(
+            session=NS(application=application),
+            target_for_event=Mock(return_value=target),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True)),
+            group_reply_candidate=AsyncMock(return_value=Outcome.success({
+                "admitted": True, "trigger_facts": {"mentioned": True},
+            })),
+            prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+            authorize_core_reply=AsyncMock(side_effect=(
+                Outcome.failed("host_not_claimed", "unavailable"),
+                Outcome.success(True),
+            )),
+        )
+        original_prompt = next(iter(_HOST_EMPTY_MENTION_PROMPTS))
+        image = NS(content=b"image-data", descriptor=NS(mime_type="image/jpeg"))
+        loader_path = f"{ENTRY.__package__}.astrbot_host.core_reply_media.load_native_image"
+        with patch.object(ENTRY, "group_event_route", return_value=NS(sender_id="200")), \
+                patch(loader_path, AsyncMock(return_value=image)) as load:
+            denied = ProviderRequest(prompt=original_prompt, extra_user_content_parts=[])
+            await plugin.prepare_companion_core_request(event, denied)
+            self.assertEqual(denied.extra_user_content_parts, [])
+            self.assertEqual(len(cache.peek("target", "200")), 1)
+            load.assert_not_awaited()
+
+            allowed = ProviderRequest(prompt=original_prompt, extra_user_content_parts=[])
+            await plugin.prepare_companion_core_request(event, allowed)
+
+        self.assertEqual(len(allowed.extra_user_content_parts), 2)
+        self.assertIn("近期附图上下文", allowed.extra_user_content_parts[-1].text)
+        load.assert_awaited_once()
+        self.assertEqual(cache.peek("target", "200"), ())
 
 
 class GroupQueueAndDedupTests(unittest.IsolatedAsyncioTestCase):

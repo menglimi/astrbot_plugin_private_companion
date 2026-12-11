@@ -53,6 +53,7 @@ CONDITIONAL_HEADS = (
     "reply_intent",
     "reply_style",
     "temporal_recall_scope",
+    "group_image_reference",
 )
 ALL_BUNDLE_HEADS = CORE_HEADS + CONDITIONAL_HEADS
 BUNDLE_SOURCES = frozenset({"laya_bundle", "prototype_router", "fallback"})
@@ -74,6 +75,7 @@ HEAD_CHOICES: dict[str, frozenset[str]] = {
     "reply_intent": REPLY_INTENTS,
     "reply_style": REPLY_STYLES,
     "temporal_recall_scope": frozenset(TEMPORAL_RECALL_SCOPE_CHOICES),
+    "group_image_reference": frozenset({"recent_image", "none"}),
 }
 
 # Hard safety crisis override: strictly scoped to acute self-harm / suicide /
@@ -223,6 +225,16 @@ _GROUP_MOOD_QUESTION: dict[str, Any] = {
         "help_request": "实质性的公开提问、排障或需要解答的真实求助。",
     },
 }
+
+_GROUP_IMAGE_REFERENCE_QUESTION = {
+    "type": "choice",
+    "instructions": "当前发言者刚发过一张图片且这条消息明确 @ 机器人。判断这条消息是否在请机器人继续处理发言者刚发的那张图片。",
+    "criteria": {
+        "recent_image": "明确指向发言者刚发的图，请求看图、讨论图中内容、修改该图或用该图作参考。",
+        "none": "找机器人聊其他内容、要求新图、指向机器人或其他人的图，或所指不清楚。",
+    },
+}
+
 
 _HOST_TOOL_HINT_CRITERIA: dict[str, str] = {
     "none": "普通聊天，不涉及下列宿主动作，或虽含相似词但语境无关（如“代码撤回”非查QQ消息撤回）。",
@@ -410,6 +422,7 @@ class TurnIntentBundle:
     evaluated_heads: tuple[str, ...] = ()
     host_tool_options: tuple[str, ...] = ()
     extension_control_options: tuple[str, ...] = ()
+    group_image_reference: str | None = None
 
     def __post_init__(self) -> None:
         if self.source not in BUNDLE_SOURCES:
@@ -518,6 +531,7 @@ def compose_turn_intent_questions(
     memory_provider_active: bool = False,
     affect_tracking_active: bool = False,
     active_extension_mode: str = "",
+    has_recent_group_image: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Compose one single-pass question dict with zero wasted conditional heads."""
     scope = _normalize_scope_kind(scope_kind)
@@ -548,6 +562,8 @@ def compose_turn_intent_questions(
 
     if scope == "group":
         questions["group_mood"] = deepcopy(_GROUP_MOOD_QUESTION)
+        if has_recent_group_image:
+            questions["group_image_reference"] = deepcopy(_GROUP_IMAGE_REFERENCE_QUESTION)
 
     if host_signals:
         criteria = {"none": _HOST_TOOL_HINT_CRITERIA["none"]}
@@ -808,6 +824,7 @@ def parse_turn_intent_bundle(
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
+        group_image_reference=parsed.get("group_image_reference"),
         source="laya_bundle",
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
@@ -873,6 +890,7 @@ def coerce_turn_intent_bundle(value: Any) -> TurnIntentBundle | None:
         reply_intent=parsed.get("reply_intent"),
         reply_style=parsed.get("reply_style"),
         temporal_recall_scope=parsed.get("temporal_recall_scope"),
+        group_image_reference=parsed.get("group_image_reference"),
         source=source,
         scope_kind=scope,
         evaluated_heads=tuple(evaluated),
