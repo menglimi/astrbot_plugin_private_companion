@@ -1166,7 +1166,7 @@
         next: "manage", tab: "expression", subtab: "platform", expressionModule: "expression-platform",
         root: "#pokePolicyWorkspace",
         targetField: field,
-        selector: `#qqEmojiReactPolicySection [data-wb-field="${field}"], #qqEmojiReactPolicySection`,
+        selector: `#qqEmojiReactPolicySection [data-wb-field="${field}"]`,
         hostConfigHint: "「QQ 主动贴表情」可在「表达 → 平台动作」中直接调整，也可在 AstrBot 后台「插件配置 → QQ 主动贴表情」中修改。",
       };
     }

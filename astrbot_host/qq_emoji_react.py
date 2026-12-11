@@ -982,6 +982,17 @@ def _check_onebot_response(response: Any) -> tuple[bool, Any, str]:
     return True, retcode if retcode is not None else 0, ""
 
 
+def _extract_error_retcode(error: Exception) -> Any:
+    """Extract numeric/raw retcode from aiocqhttp ActionFailed or similar adapter exceptions."""
+    retcode = getattr(error, "retcode", None)
+    if retcode is not None:
+        return retcode
+    info = getattr(error, "info", None)
+    if isinstance(info, Mapping) and "retcode" in info:
+        return info.get("retcode")
+    return None
+
+
 def _extract_protocol_error_code(retcode: Any, detail: str) -> int | None:
     """Detect QQ protocol codes 65001 / 65002 from either retcode or detail text."""
     if isinstance(retcode, int) and not isinstance(retcode, bool):
@@ -990,7 +1001,7 @@ def _extract_protocol_error_code(retcode: Any, detail: str) -> int | None:
     text = str(detail or "")
     if "65002" in text:
         return QQ_RETCODE_ALREADY_REACTED
-    if "65001" in text:
+    if "65001" in text or "表情已达上限" in text:
         return QQ_RETCODE_EMOJI_LIMIT_REACHED
     return None
 
@@ -1542,6 +1553,49 @@ class QQEmojiReactTool(FunctionTool):
                             "error": "当前频道的 OneBot 适配器不支持消息气泡贴表情。",
                         })
                     break
+                err_detail = _extract_error_detail(error)
+                err_retcode = _extract_error_retcode(error)
+                proto_code = _extract_protocol_error_code(err_retcode, err_detail)
+                if item.set_flag and proto_code == QQ_RETCODE_ALREADY_REACTED:
+                    reacted.add(triple)
+                    turn_messages.add(item.message_id)
+                    already_applied_count += 1
+                    logger.info(
+                        "[CompanionV2] QQ 消息贴表情已存在（幂等成功 65002）message_id=%s emoji_id=%s emoji_type=%s",
+                        item.message_id, item.emoji_id, item.emoji_type,
+                    )
+                    results.append({
+                        "ok": True,
+                        "status": "already_applied",
+                        "code": "already_reacted",
+                        "retcode": QQ_RETCODE_ALREADY_REACTED,
+                        "message_id": item.message_id,
+                        "emoji_id": item.emoji_id,
+                        "emoji_type": item.emoji_type,
+                        "set": True,
+                    })
+                    continue
+                if item.set_flag and proto_code == QQ_RETCODE_EMOJI_LIMIT_REACHED:
+                    full_messages.add(item.message_id)
+                    hit_65001 = True
+                    skipped_after_limit_count += 1
+                    logger.info(
+                        "[CompanionV2] QQ 消息表情位已达上限（65001），已提前收口 message_id=%s emoji_id=%s applied=%s",
+                        item.message_id, item.emoji_id, applied_count,
+                    )
+                    if single_mode:
+                        results.append({
+                            "ok": False,
+                            "status": "message_limit_reached",
+                            "code": "emoji_limit_reached",
+                            "retcode": QQ_RETCODE_EMOJI_LIMIT_REACHED,
+                            "message_id": item.message_id,
+                            "emoji_id": item.emoji_id,
+                            "emoji_type": item.emoji_type,
+                            "message_full_by_qq": True,
+                            "error": f"该消息已达 QQ 表情上限（65001）：{err_detail}",
+                        })
+                    continue
                 unconfirmed.add(triple)
                 failed_count += 1
                 logger.warning(

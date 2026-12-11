@@ -605,6 +605,69 @@ class QQMultiEmojiReactTests(unittest.IsolatedAsyncioTestCase):
         r_g = json.loads(await t_grp.call(NS(context=NS(event=group_same_bot)), emoji="赞"))
         self.assertTrue(r_g["ok"], r_g)
 
+    async def test_action_failed_65001_early_stops_on_21st_emoji_and_65002_idempotent_zero_warn(self):
+        class _ActionFailedWithInfo(Exception):
+            def __init__(self, info):
+                self.info = dict(info)
+                super().__init__(f"ActionFailed({info})")
+
+        # Simulate SnowLuma/aiocqhttp raising ActionFailed on emoji #21 with OIDB 65001 wording
+        applied_on_bubble = []
+
+        def snowluma_handler(_action, params):
+            if len(applied_on_bubble) >= 20:
+                raise _ActionFailedWithInfo({
+                    "retcode": 1200,
+                    "wording": "OIDB error 65001 on 0x9082_1: 表情已达上限，无法添加新的表情",
+                })
+            applied_on_bubble.append(params["emoji_id"])
+            return {"status": "ok", "retcode": 0}
+
+        bot = _FakeBot(handler=snowluma_handler)
+        event = _FakeGroupEvent(bot, message_id=1535517981, group_id="90088")
+        tool = QQEmojiReactTool(
+            event,
+            config={"qq_emoji_react": {"pacing_min_ms": 0, "pacing_max_ms": 0}},
+            recent_registry=RecentGroupMessageRegistry(),
+            rate_limiter=GroupEmojiRateLimiter(),
+            sleep_fn=AsyncMock(),
+        )
+        batch_26 = [str(0x1F600 + i) for i in range(26)]
+        with patch.object(mod.logger, "warning") as mock_warn, patch.object(mod.logger, "info") as mock_info:
+            res = json.loads(await tool.call(NS(context=NS(event=event)), emojis=batch_26))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["counts"]["applied"], 20)
+            self.assertEqual(res["counts"]["failed"], 0)
+            self.assertEqual(res["counts"]["skipped_after_limit"], 6)
+            self.assertTrue(res["message_full_by_qq"])
+            # Must stop immediately on emoji #21 — NEVER send #22..#26!
+            self.assertEqual(len(bot.calls), 21)
+            mock_warn.assert_not_called()
+            mock_info.assert_called()
+
+        # Also verify ActionFailed carrying 65002 is treated idempotently as already_applied with 0 WARN
+        def already_handler(_action, _params):
+            raise _ActionFailedWithInfo({
+                "retcode": 1200,
+                "wording": "OIDB error 65002: already reacted",
+            })
+
+        bot2 = _FakeBot(handler=already_handler)
+        event2 = _FakeGroupEvent(bot2, message_id=1535517982, group_id="90088")
+        tool2 = QQEmojiReactTool(
+            event2,
+            config={"qq_emoji_react": {"pacing_min_ms": 0, "pacing_max_ms": 0}},
+            recent_registry=RecentGroupMessageRegistry(),
+            rate_limiter=GroupEmojiRateLimiter(),
+            sleep_fn=AsyncMock(),
+        )
+        with patch.object(mod.logger, "warning") as mock_warn:
+            res2 = json.loads(await tool2.call(NS(context=NS(event=event2)), emoji="赞"))
+            self.assertTrue(res2["ok"], res2)
+            self.assertEqual(res2["counts"]["already_applied"], 1)
+            self.assertEqual(res2["counts"]["failed"], 0)
+            mock_warn.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
