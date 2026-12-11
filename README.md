@@ -30,7 +30,7 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 当前版本 | `7.5.3`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.6.0`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
