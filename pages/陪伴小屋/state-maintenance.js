@@ -584,9 +584,9 @@ window.CompanionStateMaintenance = (() => {
       const refresh=hasWindowTyping?configField("typing_refresh_seconds",values,e,{tile:true,
         help:"取值为 1–10 秒；只在当前会话有进行中的回复时刷新。"}):"";
       const priority=configField("presence_priority",{...values,presence_priority:values.presence_priority??"custom_first"},e,{
-        tile:true,help:"真实回复恢复在线优先，其次是日程公开文案。其余时段按所选策略展示。"});
+        tile:true,help:"回复时恢复在线优先，其次是日程公开文案。其余时段按所选策略展示。"});
       return configGroup(1,"展示开关","QQ 在线状态、自定义短状态和展示优先策略按角色保存。",
-        typing+configField("presence_enabled",values,e,{help:"将角色的公开短文案显示为 QQ 自定义短状态。"})
+        typing+configField("presence_enabled",values,e,{help:"在 QQ 显示角色的公开短文案。"})
         +configField("online_status_enabled",values,e,{help:"根据角色状态同步 QQ 在线或隐身。"})
         +`<div class="state-config-grid">${priority}${refresh}</div>`);
     }
