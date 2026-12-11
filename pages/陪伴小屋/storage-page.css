@@ -17,6 +17,9 @@
 .storage-usage-item>span:nth-child(2){color:var(--t-text-soft);font-size:var(--fs-tiny)}
 .storage-usage-item strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .storage-usage-item small{grid-column:2/4}
+.storage-image-usage{margin-top:var(--sp-3)}
+.storage-image-usage summary{cursor:pointer;color:var(--t-text-strong);font-size:var(--fs-tiny)}
+.storage-image-usage>div,.storage-image-usage>p{margin-top:var(--sp-2)}
 .storage-settings{display:grid;gap:var(--sp-3);min-width:0}
 .storage-panel{display:grid;gap:var(--sp-3)}
 .storage-panel h4{margin:0;color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}

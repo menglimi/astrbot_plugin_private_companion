@@ -439,10 +439,20 @@ window.CompanionOutputPage=(()=>{
     else if(!albumItems.length&&hasActiveOrigin)body=buildHeadBar()+'<div class="output-album-state"><strong>当前来源暂无可显示的图片</strong><span>可切换其他来源，或返回查看角色全部产出图。</span><button type="button" class="button small" data-output-native-action="album-origin" data-output-album-origin="all">查看全部来源</button></div>';
     else if(!albumItems.length)body='<div class="output-album-state"><strong>图库暂无可显示的图片</strong><span>新生成的图片会显示在这里。</span></div>';
     else body=buildHeadBar();
-    if(albumItems.length){
+    if(albumItems.length || (albumLoaded && !albumLoading && !albumError)){
       const selected=visibleSelectedIds().length;
       const all=visible.length>0&&visible.every(item=>albumSelectedIds.has(item.image_id));
-      body+='<div class="output-album-toolbar"><label class="output-album-check"><input type="checkbox" data-output-album-select-all'+(all?' checked':'')+' aria-label="全选产出图片">全选</label><span class="output-album-selected">已选 <b>'+selected+'</b> 张</span><div class="output-album-actions"><button type="button" class="button small primary" data-output-native-action="album-export"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='export'?'正在导出…':'导出选中')+'</button><button type="button" class="button small" data-output-native-action="album-reference"'+(selected===1&&!albumBusy?'':' disabled')+'>加入参考图</button><button type="button" class="button small danger" data-output-native-action="album-hide"'+(selected&&!albumBusy?'':' disabled')+'>'+(albumBusy==='hide'?'正在隐藏…':'隐藏选中')+'</button><button type="button" class="button small" data-output-native-action="album-open-folder"'+(albumBusy?' disabled':'')+'>'+(albumBusy==='folder'?'正在打开…':'打开图库目录')+'</button></div></div>';
+      const selection = albumItems.length ? `
+        <label class="output-album-check"><input type="checkbox" data-output-album-select-all${all ? " checked" : ""} aria-label="全选产出图片">全选</label>
+        <span class="output-album-selected">已选 <b>${selected}</b> 张</span>` : "";
+      const selectionActions = albumItems.length ? `
+        <button type="button" class="button small primary" data-output-native-action="album-export"${selected&&!albumBusy ? "" : " disabled"}>${albumBusy==="export" ? "正在导出…" : "导出选中"}</button>
+        <button type="button" class="button small" data-output-native-action="album-reference"${selected===1&&!albumBusy ? "" : " disabled"}>加入参考图</button>
+        <button type="button" class="button small danger" data-output-native-action="album-hide"${selected&&!albumBusy ? "" : " disabled"}>${albumBusy==="hide" ? "正在隐藏…" : "隐藏选中"}</button>` : "";
+      body += `<div class="output-album-toolbar">${selection}<div class="output-album-actions">${selectionActions}
+        <button type="button" class="button small" data-output-native-action="album-open-folder"${albumBusy ? " disabled" : ""}>${albumBusy==="folder" ? "正在打开…" : "打开图库目录"}</button>
+        ${albumItems.length ? `<button type="button" class="button small" data-output-native-action="album-sync-folder"${albumBusy ? " disabled" : ""} title="为当前账号的角色图库补齐本地文件副本">${albumBusy==="folder-sync" ? "正在同步…" : "同步副本并打开"}</button>` : ""}
+      </div></div>`;
     }
     body+=renderAlbumReference();
     if(albumNotice)body+='<div class="output-album-notice'+(albumError?' is-error':'')+'" role="status">'+esc(albumNotice)+'</div>';
@@ -919,24 +929,26 @@ window.CompanionOutputPage=(()=>{
     }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"隐藏失败";albumNotice=albumError;}}
     finally{if(live(id)){albumBusy="";renderAlbum();}}
   }
-  async function openAlbumFolder(){
+  async function openAlbumFolder(sync=false){
     if(albumBusy)return;
-    const id=ticket;albumBusy="folder";albumNotice="正在同步并打开图库目录…";albumError="";renderAlbum();
+    const id=ticket;
+    albumBusy=sync ? "folder-sync" : "folder";
+    albumNotice=sync ? "正在同步图库副本…" : "正在打开图库目录…";
+    albumError="";renderAlbum();
     try{
-      const data=await product().request("POST",albumEndpoint()+"/open-folder",{});
+      const data=await product().request("POST",albumEndpoint()+"/open-folder",{sync});
       if(!live(id))return;
       const total=typeof data?.total_count==="number"&&Number.isFinite(data.total_count)&&data.total_count>=0?data.total_count:NaN;
       const synced=typeof data?.synced_count==="number"&&Number.isFinite(data.synced_count)&&data.synced_count>0?data.synced_count:0;
-      const summary=Number.isFinite(total)?(synced?`（已同步 ${synced} 张，共 ${total} 张）`:`（共 ${total} 张）`):"";
+      const summary=sync&&Number.isFinite(total)?(synced?`（已同步 ${synced} 张，共 ${total} 张）`:`（共 ${total} 张可同步）`):"";
       const folderPath=data?.path||"产出图库目录";
       if(data?.opened===false){
-        if(data?.reason==="non_interactive_desktop"){
-          albumNotice=`图库已同步${summary}，但后端运行在非交互桌面/后台服务中，无法直接弹出资源管理器。目录路径：${folderPath}（也可使用「导出选中」下载）`;
-        }else{
-          albumNotice=`当前为无桌面/服务器环境，无法自动弹出文件管理器；图库已同步至服务端目录${summary}：${folderPath}（可直接查看路径，或使用「导出选中」下载）`;
-        }
+        const reason=data?.reason==="non_interactive_desktop" ? "后端运行在非交互桌面/后台服务中"
+          : "后端运行在无桌面/服务器环境中";
+        const result=sync ? `图库副本已同步${summary}。` : "";
+        albumNotice=`${result}${reason}，目录位于 ${folderPath}。也可使用「导出选中」下载。`;
       }else{
-        albumNotice=`已打开产出图库目录${summary}：${folderPath}`;
+        albumNotice=`已打开产出图库目录${summary} ${folderPath}`;
       }
     }catch(error){if(live(id)){albumError=ERRORS[error?.code]||ERRORS[error?.message]||error?.message||"无法打开产出图库目录";albumNotice=albumError;}}
     finally{if(live(id)){albumBusy="";renderAlbum();}}
@@ -1861,6 +1873,7 @@ window.CompanionOutputPage=(()=>{
     if(action==="album-reference-close"){closeAlbumReference();return;}
     if(action==="album-reference-save"){void saveAlbumReference();return;}
     if(action==="album-open-folder"){void openAlbumFolder();return;}
+    if(action==="album-sync-folder"){void openAlbumFolder(true);return;}
     if(action==="album-more"){void loadAlbum(true);return;}
     if(action==="album-load-batch"){void loadAlbumBatch(ALBUM_BATCH_PAGES);return;}
     if(action==="album-filter"){

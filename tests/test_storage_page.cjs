@@ -19,8 +19,10 @@ function setup({failedCleanup = false} = {}) {
         selected_path: "D:\\AstrBotData", desired_root: "D:\\AstrBotData\\astrbot_plugin_private_companion",
         selected_backup_path: "", backup_root: "D:\\AstrBotData\\astrbot_plugin_private_companion\\backups",
         restart_required: false, policy: {retention_count: 1, retention_days: 10},
-        inventory: {total_bytes: 2048, free_bytes: 4096, backup_free_bytes: 4096, categories: {
-          database: {bytes: 1024, files: 1}, backups: {bytes: 1024, files: 2}, other: {bytes: 0, files: 0}}},
+        inventory: {total_bytes: 6144, free_bytes: 4096, backup_free_bytes: 4096, categories: {
+          database: {bytes: 1024, files: 1}, backups: {bytes: 1024, files: 2}, other: {bytes: 4096, files: 6}},
+          image_files: {conversation_images: {bytes: 1024, files: 1}, generated_album: {bytes: 2048, files: 3},
+            native_images: {bytes: 1024, files: 2}}},
         cleanup_preview: {snapshot_count: 3, remove_count: 2, remove_bytes: 512, snapshot_ids: ["a", "b"], future_count: failedCleanup ? 1 : 0}};
     },
     async apiPost(route, body) {
@@ -50,6 +52,10 @@ test("storage view renders measured usage and editable location and retention", 
   assert.match(root.innerHTML, /插件资料占用/);
   assert.match(root.innerHTML, /运行资料/);
   assert.match(root.innerHTML, /备份快照/);
+  assert.match(root.innerHTML, /当前运行档的图片文件/);
+  assert.match(root.innerHTML, /会话与素材图片/);
+  assert.match(root.innerHTML, /图库导出副本<\/span>\s*<strong title="2048 字节">2\.0 KB · 3 个文件/);
+  assert.match(root.innerHTML, /生图产物文件/);
   assert.match(root.innerHTML, /name="path"/);
   assert.match(root.innerHTML, /name="backup_path"/);
   assert.match(root.innerHTML, /name="retention_count"/);

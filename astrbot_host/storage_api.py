@@ -128,8 +128,8 @@ class StorageWebAPI:
         selected_backup = storage.get("backup_path", "") if isinstance(storage, dict) else ""
         desired = selected_root(default_root, selected)
         active = Path(controller.data_root).resolve()
-        _, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
-        active_inventory = inventory(active, backup_directory=backup_root or backup_directory)
+        runtime_root, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
+        active_inventory = inventory(active, backup_directory=backup_root or backup_directory, runtime_root=runtime_root)
         desired_inventory = active_inventory if desired == active else inventory(desired)
         plan = cleanup_plan(active, **policy, backup_directory=backup_directory,
                             installation_id=installation_id)

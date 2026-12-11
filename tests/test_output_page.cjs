@@ -78,8 +78,8 @@ function fixture(nai = null, album = {}) {
         if (endpoint === "image-materials/album/open-folder") return {
           path: "C:\\data\\media\\generated-album\\role-a",
           opened: true,
-          synced_count: 1,
-          total_count: 1,
+          synced_count: body.sync ? 1 : 0,
+          total_count: body.sync ? 1 : null,
         };
         throw new Error(`unexpected request: ${method} ${endpoint}`);
       },
@@ -373,6 +373,7 @@ test("gallery supports selection, export, hide and open-folder actions", async (
   assert.match(gallery.innerHTML, /导出选中/);
   assert.match(gallery.innerHTML, /隐藏选中/);
   assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.match(gallery.innerHTML, /同步副本并打开/);
   assert.doesNotMatch(gallery.innerHTML, /打开数据目录/);
   assert.doesNotMatch(gallery.innerHTML, /data-output-native-action="album-refresh"/);
 
@@ -391,13 +392,16 @@ test("gallery supports selection, export, hide and open-folder actions", async (
   assert.doesNotMatch(gallery.innerHTML, /output-album-card/);
   assert.match(gallery.innerHTML, /图库暂无可显示的图片/);
   assert.match(gallery.innerHTML, /已在图库隐藏 1 张图片/);
+  assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.doesNotMatch(gallery.innerHTML, /同步副本并打开/);
   assert.equal(state.single.get(".output-image-status span").textContent, "暂无可预览的图片");
 
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
-  assert.ok(state.requests.some(request => request.method === "POST" &&
-    request.endpoint === "image-materials/album/open-folder"));
-  assert.match(gallery.innerHTML, /已打开产出图库目录（已同步 1 张，共 1 张）：C:\\data\\media\\generated-album\\role-a/);
+  const open = state.requests.find(request => request.method === "POST" &&
+    request.endpoint === "image-materials/album/open-folder");
+  assert.equal(open?.body.sync, false);
+  assert.match(gallery.innerHTML, /已打开产出图库目录 C:\\data\\media\\generated-album\\role-a/);
   state.page.unmount();
 });
 
@@ -426,15 +430,16 @@ test("album hide explains disk use, waits for confirmation and refuses a stale r
   state.page.unmount();
 });
 
-test("open-folder notice reports existing count without sync noise and maps album folder errors", async () => {
+test("only explicit folder sync reports copy counts and both actions map folder errors", async () => {
   let mode = "already-synced";
   const state = fixture(null, {
-    request: async (method, endpoint) => {
+    request: async (method, endpoint, body) => {
       if (method === "GET" && endpoint === "image-materials/album") {
         return {items: [{image_id: "img-1", thumbnail: "data:image/png;base64,AAA", width: 512, height: 512,
           created_at: "2026-10-12T04:05:00Z", action: "image.generate"}], next_cursor: null};
       }
       if (method === "POST" && endpoint === "image-materials/album/open-folder") {
+        assert.equal(body.sync, ["already-synced", "headless"].includes(mode));
         if (mode === "already-synced") {
           return {path: "C:\\data\\media\\generated-album\\role-a", opened: true, synced_count: 0, total_count: 3};
         }
@@ -464,13 +469,13 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   const gallery = state.single.get("#outputAlbumWorkspace");
-  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张）：C:\\data\\media\\generated-album\\role-a/);
+  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张可同步） C:\\data\\media\\generated-album\\role-a/);
 
   mode = "headless";
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无桌面\/服务器环境/);
   assert.match(gallery.innerHTML, /已同步 2 张，共 5 张/);
@@ -481,6 +486,7 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /非交互桌面\/后台服务/);
+  assert.doesNotMatch(gallery.innerHTML, /图库副本已同步/);
   assert.match(gallery.innerHTML, /C:\\data\\media\\generated-album\\role-a/);
 
   mode = "error";

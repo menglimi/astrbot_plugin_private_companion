@@ -16,6 +16,11 @@ window.CompanionStoragePage = (() => {
     return `${(size / 1024 ** 3).toFixed(2)} GB`;
   };
   const labels = {database: "运行资料", backups: "备份快照", other: "其他文件"};
+  const IMAGE_FILE_LABELS = {
+    conversation_images: "会话与素材图片",
+    generated_album: "图库导出副本",
+    native_images: "生图产物文件",
+  };
   const DB_LABELS = {
     main: "主数据库",
     semantic_catalog: "语义与表情库",
@@ -223,8 +228,18 @@ window.CompanionStoragePage = (() => {
     const inventory = status?.inventory || {};
     const diskFree = (status?.restart_required ? status.destination_free_bytes : inventory.free_bytes) == null
       ? "—" : formatBytes(status?.restart_required ? status.destination_free_bytes : inventory.free_bytes);
+    const media = inventory.image_files;
+    const imageRows = media ? Object.entries(IMAGE_FILE_LABELS).map(([key, label]) => {
+      const {bytes = 0, files = 0} = media[key] || {};
+      return `<div class="storage-health-opp"><span>${label}</span>
+        <strong title="${Number(bytes) || 0} 字节">${formatBytes(bytes)} · ${Number(files) || 0} 个文件</strong></div>`;
+    }).join("") : "";
     return `<header class="storage-usage-header"><div><span>插件资料占用</span><strong>${formatBytes(inventory.total_bytes)}</strong></div><div><span>${status?.restart_required ? "目标磁盘可用" : "所在磁盘可用"}</span><strong>${diskFree}</strong></div></header>
-        ${sizeBar(status)}`;
+        ${sizeBar(status)}
+        ${imageRows ? `<details class="storage-image-usage"><summary>当前运行档的图片文件</summary>
+          <div class="storage-health-opps">${imageRows}</div>
+          <p class="storage-health-hint">按文件大小统计，含已从图库隐藏的图片。库内图片可在数据库体检查看。</p>
+        </details>` : ""}`;
   }
 
   function renderMessageHtml() {
