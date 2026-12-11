@@ -453,6 +453,48 @@ def _field(prepared, name, default=None):
     return prepared.get(name, default) if isinstance(prepared, Mapping) else getattr(prepared, name, default)
 
 
+_DEFERRED_TOOL_INVOKE_NAME = "astrbot_invoke_tool"
+
+
+def unwrap_deferred_tool_call(name, arguments):
+    """Unwrap AstrBot deferred_tool_search proxy calls into (target_name, target_args)."""
+    if name != _DEFERRED_TOOL_INVOKE_NAME:
+        return name, arguments
+    parsed_outer = arguments
+    if isinstance(parsed_outer, str):
+        stripped_outer = parsed_outer.strip()
+        if not stripped_outer:
+            return name, arguments
+        try:
+            parsed_outer = json.loads(stripped_outer)
+        except (TypeError, ValueError):
+            return name, arguments
+    if not isinstance(parsed_outer, Mapping):
+        return name, arguments
+    raw_target = parsed_outer.get("name")
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        return name, arguments
+    raw_target_args = parsed_outer.get("arguments")
+    if raw_target_args is None:
+        parsed_inner: Any = {}
+    elif isinstance(raw_target_args, str):
+        stripped_inner = raw_target_args.strip()
+        if not stripped_inner:
+            parsed_inner = {}
+        else:
+            try:
+                parsed_inner = json.loads(stripped_inner)
+            except (TypeError, ValueError):
+                return name, arguments
+    elif isinstance(raw_target_args, Mapping):
+        parsed_inner = dict(raw_target_args)
+    else:
+        return name, arguments
+    if not isinstance(parsed_inner, dict):
+        return name, arguments
+    return raw_target.strip(), parsed_inner
+
+
 def native_call_id(wrapper, action, arguments):
     """Use the actual assistant tool call, never a model-supplied routing field."""
     event = getattr(getattr(wrapper, "context", None), "event", None)
@@ -476,14 +518,21 @@ def native_call_id(wrapper, action, arguments):
         matches = []
         for call in _field(message, "tool_calls", ()) or ():
             function = _field(call, "function")
-            if _field(function, "name") != native_tool_name(action):
-                continue
+            call_name = _field(function, "name")
+            raw_arguments = _field(function, "arguments")
             try:
-                requested = json.loads(_field(function, "arguments") or "{}")
+                requested = (
+                    dict(raw_arguments)
+                    if isinstance(raw_arguments, Mapping)
+                    else json.loads(raw_arguments or "{}")
+                )
             except (TypeError, ValueError):
                 continue
+            resolved_name, resolved_requested = unwrap_deferred_tool_call(call_name, requested)
+            if resolved_name != native_tool_name(action):
+                continue
             identifier = _field(call, "id")
-            if requested == arguments and isinstance(identifier, str) and identifier:
+            if resolved_requested == arguments and isinstance(identifier, str) and identifier:
                 matches.append(identifier)
         if matches:
             return next((identifier for identifier in matches if identifier not in completed), matches[0])
@@ -513,10 +562,18 @@ def observe_core_tool_calls(event, response, run_context):
                                          getattr(response, "tools_call_ids", ()) or ()):
         if not isinstance(identifier, str) or not identifier:
             continue
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except (TypeError, ValueError):
+                continue
         arguments = {} if arguments is None else arguments
         if not isinstance(arguments, dict):
             continue
-        calls.append({"name": name, "arguments": json.loads(encode(arguments)),
+        resolved_name, resolved_arguments = unwrap_deferred_tool_call(name, arguments)
+        if not isinstance(resolved_arguments, dict):
+            continue
+        calls.append({"name": resolved_name, "arguments": json.loads(encode(resolved_arguments)),
                       "id": identifier, "used": False})
     session.native_response, session.native_run_context = response, run_context
     session.native_calls = calls
