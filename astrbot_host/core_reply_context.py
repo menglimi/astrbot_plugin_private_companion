@@ -893,9 +893,26 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     optional("task_prompt", task_prompt, stable=True)
 
-    pin_cache = _ensure_daily_pin_cache(application) if context.scope.kind is ScopeKind.PRIVATE else None
+    pin_cache = (
+        _ensure_daily_pin_cache(application)
+        if context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)
+        else None
+    )
     pin_scope = context.scope.kind.value
-    pin_context_key = str(getattr(context, "key", "") or "")
+    pin_role_subject = str(
+        getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "")
+        or getattr(getattr(context, "role_binding", None), "role", "")
+        or ""
+    )
+    if context.scope.kind is ScopeKind.GROUP:
+        pin_context_key = (
+            f"group:{getattr(context.scope, 'platform', '')}:"
+            f"{getattr(context.scope, 'account_id', '')}:"
+            f"{getattr(context.scope, 'native_scope_id', '')}:"
+            f"role:{pin_role_subject}"
+        )
+    else:
+        pin_context_key = str(getattr(context, "key", "") or "")
     pin_day = ""
     if pin_cache is not None:
         try:
@@ -1417,6 +1434,37 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
+        from .group_roster import external_handles_group_people
+        if not external_handles_group_people(application):
+            def _group_regulars():
+                if runtime is None:
+                    return ""
+
+                def _load():
+                    from companion_v2.memory.person.service import read_group_person_clues
+                    from .group_roster import render_group_regulars_anchor
+
+                    clues = read_group_person_clues(
+                        runtime,
+                        str(context.scope.native_scope_id),
+                        role_id=pin_role_subject or None,
+                        include_msg_count=True,
+                    )
+                    return render_group_regulars_anchor(clues)
+
+                if pin_cache is not None and pin_context_key:
+                    return pin_cache.get_or_pin(
+                        role_key=pin_context_key,
+                        scope_kind=pin_scope,
+                        local_day=pin_day,
+                        section="group_regulars",
+                        loader=_load,
+                        pin_empty=True,
+                    )
+                return _load()
+
+            optional("group_regulars", _group_regulars, stable=True)
+
         def group_participation():
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP

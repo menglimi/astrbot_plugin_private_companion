@@ -101,6 +101,8 @@ class AstrBotMultiController:
         self._adopting_legacy_profile = False
         self.last_failure = None
         self._termination_task = None
+        from .group_roster import GroupRosterService
+        self._group_roster = GroupRosterService()
         self.poke_policy = PokePolicy()
         try:
             self.settings, self._storage_profile_root, self._adopting_legacy_profile = self._resolve_settings(config)
@@ -1287,7 +1289,8 @@ class AstrBotMultiController:
                 platform_ids=self._configured_qzone_platform_ids(),
             ),
             solar_term_port=configured_solar_term_port(
-                self.config.get("solar_terms") if isinstance(self.config, dict) else None))
+                self.config.get("solar_terms") if isinstance(self.config, dict) else None),
+            group_roster=self._group_roster)
         from .host_fault_notice import notify_host_fault
 
         session = self.session
@@ -1995,6 +1998,8 @@ class AstrBotMultiController:
         return Outcome.failed("host_client_offline", "this account's native client is not connected")
 
     async def receive_notice(self, event):
+        from .group_roster import group_roster_service
+        group_roster_service(self).handle_notice_event(event)
         from .pokes import is_poke_notice, receive_poke
         if is_poke_notice(event):
             return await receive_poke(self, event)

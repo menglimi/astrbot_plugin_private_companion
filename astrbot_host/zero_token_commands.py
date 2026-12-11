@@ -70,6 +70,10 @@ _PRIVATE_ALIASES: dict[str, str] = {
 _GROUP_ALIASES: dict[str, str] = {
     "状态": "group_status",
     "status": "group_status",
+    "成员": "group_members",
+    "群成员": "group_members",
+    "members": "group_members",
+    "people": "group_members",
     "开关": "group_toggle",
     "toggle": "group_toggle",
     "开启": "group_toggle_on",
@@ -110,6 +114,7 @@ _PRIVATE_HELP_TEXT = (
 _GROUP_HELP_TEXT = (
     "【陪伴群零 Token 快捷指令】\n"
     "• /陪伴群 状态 — 查看本群陪伴回复开关、语音状态与群记忆概况\n"
+    "• /陪伴群 成员 [关键词|管理|熟人|禁言] — 查看本群成员概览、管理、熟人、禁言或搜索群友\n"
     "• /陪伴群 开关 [开启|关闭] — 切换本群陪伴回复（仅安装管理员可用）\n"
     "• /陪伴群 帮助 — 显示本帮助\n"
     "提示：以上斜杠指令直接由程序执行（0 LLM Token）；正常 @ 聊天照常生效。"
@@ -976,6 +981,9 @@ async def receive_zero_token_command(
 
         if command.action == "group_help":
             text = _GROUP_HELP_TEXT
+        elif command.action == "group_members":
+            from .group_roster import format_group_members_command
+            text = await format_group_members_command(controller, event, target, command.argument)
         elif command.action == "group_status":
             group_context = None
             prepare = getattr(controller, "prepare_core_reply_context", None)

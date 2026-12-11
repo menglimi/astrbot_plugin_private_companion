@@ -434,6 +434,11 @@ class UnifiedCompanionExtensionAPI:
             owner=self.controller,
             claim=claim,
         )
+        if self._memory_providers.owner is self.controller or self._memory_providers.owner is None:
+            self._memory_providers.bind_group_people_hooks(
+                read_group_roster=self._read_group_roster_bridge,
+                read_group_person_clues=self._read_group_person_clues_bridge,
+            )
         bus_host = getattr(self.controller, "context", None)
         if bus_host is None:
             bus_host = self.controller
@@ -1015,16 +1020,82 @@ class UnifiedCompanionExtensionAPI:
             "synced_to_chat": synced,
         }
 
+    async def _read_group_roster_bridge(self, event, *, fresh: bool = False, user_id: str = "") -> dict | None:
+        if getattr(self.controller, "_terminated", False):
+            return None
+        try:
+            from .group_roster import group_roster_service, _extract_event_route
+            roster = group_roster_service(self.controller)
+            uid = str(user_id or "").strip()
+            if uid:
+                probed, in_group = await roster.probe_member(event, uid, fresh=bool(fresh))
+                family, platform_id, bot_self_id, group_id = _extract_event_route(event)
+                if not group_id:
+                    return None
+                cached = roster.peek_cached(platform_id, bot_self_id, group_id, allow_stale=True)
+                if cached is not None:
+                    return cached.to_dict(
+                        now_mono=roster._mono(),
+                        member=probed,
+                        member_in_group=in_group,
+                    )
+                if probed is not None or in_group is not None:
+                    from .group_roster import GroupRosterSnapshot
+                    stub = GroupRosterSnapshot(
+                        platform_family=family,
+                        group_id=group_id,
+                        members=(probed,) if probed is not None else (),
+                        by_id={probed.user_id: probed} if probed is not None else {},
+                        completeness="full" if in_group is not None else "observed_only",
+                        source="live",
+                        fetched_at_mono=roster._mono(),
+                        fetched_at_wall=roster._wall(),
+                        platform_roster_supported=True,
+                    )
+                    return stub.to_dict(
+                        now_mono=roster._mono(),
+                        member=probed,
+                        member_in_group=in_group,
+                    )
+            snapshot = await roster.get_snapshot(event, fresh=bool(fresh))
+            if not snapshot.group_id:
+                return None
+            return snapshot.to_dict(now_mono=roster._mono())
+        except Exception:
+            return None
+
+    def _read_group_person_clues_bridge(self, group_id: str, user_ids: list[str] | None = None) -> dict[str, dict]:
+        if getattr(self.controller, "_terminated", False):
+            return {}
+        try:
+            runtime = (
+                getattr(self.controller, "runtime", None)
+                or getattr(getattr(self.controller, "session", None), "runtime", None)
+            )
+            if runtime is None:
+                return {}
+            from companion_v2.memory.person.service import read_group_person_clues
+            return read_group_person_clues(runtime, group_id, user_ids)
+        except Exception:
+            return {}
+
+    async def read_group_roster(self, event, *, fresh: bool = False, user_id: str = "") -> dict | None:
+        return await self._memory_providers.read_group_roster(event, fresh=fresh, user_id=user_id)
+
+    def read_group_person_clues(self, group_id: str, user_ids: list[str] | None = None) -> dict[str, dict]:
+        return self._memory_providers.read_group_person_clues(group_id, user_ids)
+
     def register_memory_provider(self, provider_id, *, plugin, read=None, write=None, summary=None,
                                  display_name="", priority=0, handles_model_memory=False,
-                                 is_active=None, timeout_seconds=5.0, linked_memory_read=False):
+                                 is_active=None, timeout_seconds=5.0, linked_memory_read=False,
+                                 handles_group_people=False):
         """Register callbacks owned by a live Star; return an opaque removal token."""
         if getattr(self.controller, "_terminated", False):
             raise ValueError("memory provider host is stopped")
         return self._memory_providers.register(provider_id, plugin=plugin, read=read,
             write=write, summary=summary, display_name=display_name, priority=priority,
             handles_model_memory=handles_model_memory, is_active=is_active, timeout_seconds=timeout_seconds,
-            linked_memory_read=linked_memory_read)
+            linked_memory_read=linked_memory_read, handles_group_people=handles_group_people)
 
     def unregister_memory_provider(self, registration_id):
         return self._memory_providers.unregister(registration_id)

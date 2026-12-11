@@ -392,7 +392,7 @@ def slim_proactive_inspirations_material(
 
 
 class DailyPinnedHoistCache:
-    """Pin slow-changing blocks (growth/self_review/person_card_static/relationship_profile) per (role, scope_kind, local_day).
+    """Pin slow-changing Layer-2 blocks (private profile/growth/self_review and group_regulars) per (key, scope_kind, local_day).
 
     Once pinned for a local day, mid-day background updates are NOT injected into
     Layer-2 ``system_prompt`` until the next local day (or explicit invalidation),

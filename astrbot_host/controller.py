@@ -121,6 +121,8 @@ class AstrBotStagingController:
         # The product manifest is assembled from V2 core modules and public
         # extension APIs. It does not read another plugin's files or objects.
         self.integration = IntegrationRegistry(context)
+        from .group_roster import GroupRosterService
+        self._group_roster = GroupRosterService()
         self.native = NativeProbeService(context, self.native_types, self.now)
         self.web_api = StagingWebAPI(self)
         self.poke_policy = PokePolicy()
@@ -549,11 +551,14 @@ class AstrBotStagingController:
                                      voice_policy=self.settings.voice_reply_policy
                                          if self.settings.voice_reply_enabled else None,
                                      relay_tool_port_factory=lambda bridge: RelayToolPort(
-                                         bridge, native_types=self.native_types, enabled=not review_only))
+                                         bridge, native_types=self.native_types, enabled=not review_only,
+                                         group_roster=self._group_roster))
         if loaded.failure is not None:
             await self.native_extensions.aclose()
             raise TaskError(loaded.failure.code, loaded.failure.reason)
         self.session = loaded.unwrap()
+        self.session.application.group_roster = self._group_roster
+        self.session.application.host_context = self.context
         # 关键词材料：服务余额、当前模型与链接正文；读不到时各自判定不可用，登记本身不拦启动。
         try:
             from .service_balance import balance_keyword_material
@@ -1190,6 +1195,8 @@ class AstrBotStagingController:
             return ""
 
     async def receive_notice(self, event):
+        from .group_roster import group_roster_service
+        group_roster_service(self).handle_notice_event(event)
         if is_poke_notice(event):
             return await receive_poke(self, event)
         return await receive_notice(self, event)

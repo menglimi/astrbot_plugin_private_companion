@@ -37,15 +37,15 @@ _CONFIRMATIONS = frozenset(("确认", "确认发送", "确认递话", "发吧", 
 class RelayToolPort:
     """Keep configuration policy, operation audit and the authenticated OneBot route together."""
 
-    def __init__(self, bridge, *, native_types, enabled=True):
+    def __init__(self, bridge, *, native_types, enabled=True, group_roster=None):
         if bridge is None or not callable(getattr(bridge, "client", None)):
             raise ValueError("relay tools need the original authenticated account bridge")
         if native_types is None or not isinstance(getattr(native_types, "reverse_api", None), type):
             raise ValueError("relay tools need the installed reverse-WebSocket API type")
         self.bridge, self.native_types = bridge, native_types
         self.application = None
+        self.group_roster = group_roster
         self._group_list_cache = {}
-        self._member_cache = {}
         self._declarations = (tuple(AstrBotToolDeclaration("relay:" + item.tool.action, item)
                                     for item in tool_descriptors()) if enabled else ())
 
@@ -321,29 +321,30 @@ class RelayToolPort:
         if not group_id.isdigit():
             raise TaskError("relay_mention_unavailable",
                             "非数字群号无法读取群成员列表，请直接提供群友 QQ 号")
-        cache_key = (context.scope.platform, context.scope.account_id, group_id)
-        members = self._cache_get(self._member_cache, cache_key)
-        if members is None:
-            try:
-                api = self._native_api(context)
-                members = await api.call_action("get_group_member_list",
-                    self_id=context.scope.account_id, group_id=int(group_id))
-            except Exception:  # noqa: BLE001 - platform read failure is reported, not retried
-                raise TaskError("relay_mention_unavailable",
-                                "无法读取群成员列表，请直接提供群友 QQ 号") from None
-            self._cache_put(self._member_cache, cache_key, members, cache_minutes)
-        if not isinstance(members, list):
+        from .group_roster import group_roster_service
+        roster = self.group_roster
+        if roster is None:
+            roster = group_roster_service(self.application)
+            self.group_roster = roster
+        try:
+            api = self._native_api(context)
+            snapshot = await roster.get_snapshot_by_route(
+                platform_id=context.scope.platform,
+                bot_self_id=context.scope.account_id,
+                group_id=group_id,
+                call_action=api.call_action,
+            )
+        except Exception:  # noqa: BLE001 - platform read failure is reported, not retried
+            raise TaskError("relay_mention_unavailable",
+                            "无法读取群成员列表，请直接提供群友 QQ 号") from None
+        if not snapshot.platform_roster_supported and not snapshot.members:
             raise TaskError("relay_mention_unavailable",
                             "平台没有返回群成员列表，请直接提供群友 QQ 号")
-        detail = []
-        for item in members:
-            if not isinstance(item, dict):
-                continue
-            user_id = str(item.get("user_id") or "").strip()
-            if not user_id:
-                continue
-            detail.append((user_id, str(item.get("nickname") or "").strip(),
-                           str(item.get("card") or "").strip()))
+        detail = [
+            (member.user_id, member.nickname, member.card)
+            for member in snapshot.members
+            if member.user_id
+        ]
         network = self._network_aliases(context, group_id)
         network_exact = [user_id for user_id, aliases in network.items()
                          if text == user_id or text in aliases]

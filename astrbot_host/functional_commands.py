@@ -104,7 +104,8 @@ _ALIASES = {
         "切换语言": "voice_language", "语言切换": "voice_language",
         "语种": "voice_language", "语言": "voice_language",
         "状态": "group_context", "气氛": "group_context", "话题": "group_context", "线程": "group_context",
-        "群友": "group_context", "成员": "group_context", "画像": "group_context",
+        "群友": "group_context", "成员": "group_members", "群成员": "group_members",
+        "members": "group_members", "people": "group_members", "画像": "group_context",
         "黑话": "group_slang", "梗": "group_slang", "词": "group_slang",
         "片段": "group_memory", "群聊片段": "group_memory", "记忆": "group_memory",
         "插话判定": "manage_group", "插话反馈": "manage_group", "反馈": "manage_group", "关系网": "group_context",
@@ -155,7 +156,7 @@ _HELP = (
     "陪伴画图 <描述>、陪伴合照 <修改要求>；重要日期用 陪伴 日期列表、日期添加 <名称> <日期>、日期删除 <名称>；"
     "日期列表也会列出每日反思自动记下的互动纪念日；探索笔记用 陪伴 探索笔记 查看。\n"
     "语种：陪伴 切换语种 中文/日语/英语（只改当前私聊窗口）；群聊用 陪伴群 切换语种 日语。\n"
-    "群聊：陪伴群 状态、话题、黑话 <词>、片段 <线索>、LLM状态；关闭LLM / 开启LLM 需安装管理员；"
+    "群聊：陪伴群 状态、成员 [关键词|管理|熟人|禁言]、话题、黑话 <词>、片段 <线索>、LLM状态；关闭LLM / 开启LLM 需安装管理员；"
     "生图权限用 陪伴群 开启生图 / 关闭生图，需安装管理员。\n"
     "查询依赖本轮实际授权工具；其他配置、权限、清理与重置请在陪伴小屋对应页面操作。"
 )
@@ -281,6 +282,9 @@ def _base_instruction(
         return ("本轮「清空记忆」由程序判定并附独立回执。若回执显示尚未执行，只解释原因与确认方式，"
                 "不要声称已经清空；若回执显示已执行，只据实转述数量与逻辑遗忘性质——停止使用、保留修订记录、"
                 "未物理删除平台消息、日志或备份。不得改写数字，也不要再调用记忆工具重复清理。")
+    if intent == "group_members":
+        return ("用户输入的是只读群成员查询指令（陪伴群 成员）。该指令本应由程序直接执行；"
+                "若本轮没有独立回执，可调用当前群成员查询工具回答，不要编造名单。")
     if intent in GROUP_CONTROL_INTENTS:
         return ("用户输入的是群 LLM 临时封锁、恢复或状态指令。这条指令本应在模型之前由程序执行；"
                 "若本回合没有独立回执，说明拦截未生效：只说明「没有更改群开关」，不要模拟执行，"

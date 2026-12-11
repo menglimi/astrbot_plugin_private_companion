@@ -266,3 +266,143 @@ class PersonAcquaintance:
             payload["address_name"] = None
             payload["address_basis"] = None
         return {"speaker_id": native, "state": "known", **payload}
+
+
+def _sanitize_public_clue_text(value, *, max_graphemes: int = 48) -> str:
+    if not isinstance(value, str):
+        return ""
+    from companion_v2.foundation.display_names import sanitize_display_name, truncate_graphemes
+
+    escaped = value.replace("<", "&lt;").replace(">", "&gt;")
+    cleaned = sanitize_display_name(escaped, max_graphemes=max_graphemes)
+    if not cleaned:
+        return ""
+    return truncate_graphemes(cleaned.replace("<", "&lt;").replace(">", "&gt;"), max_graphemes)
+
+
+def read_group_person_clues(
+    runtime,
+    group_id: str,
+    user_ids=None,
+    *,
+    role_id: str | None = None,
+    include_msg_count: bool = False,
+) -> dict[str, dict]:
+    """Read strictly group-public person clues from ``person.acquaintance.v1``.
+
+    Only returns accounts with observed activity or a group card in ``group_id``.
+    Private-chat weights, private notes, private tags, ``legacy_private_contact``,
+    and ``contexts["private"]`` are NEVER read or returned.
+    """
+    gid = str(group_id or "").strip()
+    if runtime is None or not gid:
+        return {}
+    allowed_ids = None
+    if user_ids is not None:
+        allowed_ids = {str(uid).strip() for uid in user_ids if str(uid or "").strip()}
+        if not allowed_ids:
+            return {}
+    ctx_key = "group:" + gid
+    try:
+        rows = runtime.read_all(
+            "SELECT document_json, updated_at FROM memory_views WHERE kind = ? AND state = 'active'",
+            (KIND,),
+        )
+    except Exception:
+        return {}
+
+    merged: dict[str, tuple[tuple[int, int, str], dict]] = {}
+    for row in rows or ():
+        try:
+            document = json.loads(row["document_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        if role_id:
+            route = document.get("route")
+            if not isinstance(route, dict) or str(route.get("role_id") or "") != str(role_id):
+                continue
+        uid = str(document.get("native_account_id") or "").strip()
+        if not uid:
+            continue
+        if allowed_ids is not None and uid not in allowed_ids:
+            continue
+        contexts = document.get("contexts")
+        contexts = contexts if isinstance(contexts, dict) else {}
+        group_entry = contexts.get(ctx_key)
+        group_cards = document.get("group_cards")
+        group_cards = group_cards if isinstance(group_cards, dict) else {}
+        card_entry = group_cards.get(gid)
+        # Strict group isolation: private-only users (or users only seen in other groups)
+        # are NEVER disclosed in this group.
+        if not isinstance(group_entry, dict) and not isinstance(card_entry, dict):
+            continue
+
+        group_active_days = int(group_entry.get("active_days") or 0) if isinstance(group_entry, dict) else 0
+        group_msg_count = int(group_entry.get("msg_count") or 0) if isinstance(group_entry, dict) else 0
+        admin_nick = _sanitize_public_clue_text(document.get("admin_nickname") or "")
+        platform_nick = _sanitize_public_clue_text(document.get("platform_nickname") or "")
+        group_card = _sanitize_public_clue_text(
+            card_entry.get("card") if isinstance(card_entry, dict) else ""
+        )
+
+        renames = []
+        known: list[str] = []
+        for candidate in (group_card, platform_nick, admin_nick):
+            if candidate and candidate not in known:
+                known.append(candidate)
+
+        raw_events = document.get("display_name_events")
+        if isinstance(raw_events, list):
+            for ev in raw_events:
+                if not isinstance(ev, dict):
+                    continue
+                ev_kind = str(ev.get("kind") or "")
+                if ev_kind == "platform_nickname":
+                    pass
+                elif ev_kind == "group_card" and str(ev.get("group_id") or "") == gid:
+                    pass
+                else:
+                    continue
+                old_val = _sanitize_public_clue_text(ev.get("old") or "")
+                new_val = _sanitize_public_clue_text(ev.get("new") or "")
+                if not new_val:
+                    continue
+                for candidate in (new_val, old_val):
+                    if candidate and candidate not in known and len(known) < 8:
+                        known.append(candidate)
+                if len(renames) < 3:
+                    renames.append({
+                        "at": str(ev.get("at") or ""),
+                        "kind": ev_kind,
+                        "old": old_val,
+                        "new": new_val,
+                    })
+
+        clue: dict = {
+            "admin_nickname": admin_nick,
+            "platform_nickname": platform_nick,
+            "group_card": group_card,
+            "known_names": known[:8],
+            "recent_renames": renames,
+            "group_active_days": max(0, group_active_days),
+        }
+        if include_msg_count:
+            clue["group_msg_count"] = max(0, group_msg_count)
+
+        rank = (group_active_days, group_msg_count, str(row["updated_at"] or ""))
+        existing = merged.get(uid)
+        if existing is None or rank > existing[0]:
+            if existing is not None:
+                for prev_name in existing[1].get("known_names") or ():
+                    if prev_name and prev_name not in clue["known_names"] and len(clue["known_names"]) < 8:
+                        clue["known_names"].append(prev_name)
+            merged[uid] = (rank, clue)
+        else:
+            prev_known = existing[1].get("known_names") or []
+            for extra_name in clue["known_names"]:
+                if extra_name and extra_name not in prev_known and len(prev_known) < 8:
+                    prev_known.append(extra_name)
+
+    return {uid: item[1] for uid, item in merged.items()}
