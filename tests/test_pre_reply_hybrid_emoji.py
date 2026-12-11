@@ -50,6 +50,7 @@ from astrbot_host.kv_prefix_drift_guard import (
 )
 from companion_v2.decision.prototype_router import (
     DEFAULT_EMBED_BATCH_SIZE,
+    DEFAULT_EMBED_MAX_CONCURRENCY,
     PrototypeRoute,
     PrototypeRouterCache,
     SQLitePrototypeCentroidStore,
@@ -289,6 +290,147 @@ class BugAChunkedBuildAndSQLitePersistenceTests(unittest.IsolatedAsyncioTestCase
                     schema_hash="any",
                 )
             )
+
+    async def test_detached_shielded_build_survives_caller_wait_for_timeout_and_persists_sqlite(self):
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "semantic-catalog.sqlite3"
+            port = _HashEmbeddingPort(dims=48)
+            gateway = EmbeddingGateway(port, timeout=5)
+            embed_calls = 0
+
+            async def _slow_embed(texts: list[str]):
+                nonlocal embed_calls
+                embed_calls += 1
+                await asyncio.sleep(0.08)
+                _binding, vectors = await gateway.embed("qq-bubble-react", texts, "emb-1")
+                return vectors
+
+            cache = PrototypeRouterCache(db_path=db_path, router_namespace="qq_bubble_emoji:utterance")
+
+            # Caller 1 times out after 0.05s (< ~0.16s for 5 chunks @ concurrency=3),
+            # cancelling ONLY the caller's await while the detached single-flight task continues!
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    cache.get_or_build(
+                        model_id="gitee:Qwen3-Embedding-8B",
+                        routes=QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+                        embed_fn=_slow_embed,
+                    ),
+                    timeout=0.05,
+                )
+
+            # Detached task is still tracked in _inflight_builds right after timeout.
+            self.assertEqual(len(cache._inflight_builds), 1)
+            inflight_task = next(iter(cache._inflight_builds.values()))
+            self.assertFalse(inflight_task.cancelled())
+
+            # Wait for detached background build to complete and persist all 35 centroids to SQLite.
+            built_router = await inflight_task
+            self.assertTrue(built_router.is_ready)
+            self.assertEqual(len(built_router.route_names), 35)
+            self.assertEqual(embed_calls, 5)
+            self.assertEqual(cache._inflight_builds, {})
+
+            # Verify SQLite table actually persisted the centroid row!
+            conn = sqlite3.connect(str(db_path))
+            try:
+                row_count = conn.execute("SELECT COUNT(*) FROM prototype_router_centroids").fetchone()[0]
+            finally:
+                conn.close()
+            self.assertEqual(row_count, 1)
+
+            # Next get_or_build hits RAM cache immediately with 0 additional embedder calls.
+            poison_embed = AsyncMock(side_effect=AssertionError("must hit cache without calling embedder"))
+            r_ram = await cache.get_or_build(
+                model_id="gitee:Qwen3-Embedding-8B",
+                routes=QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+                embed_fn=poison_embed,
+            )
+            self.assertTrue(r_ram.is_ready)
+            self.assertEqual(len(r_ram.route_names), 35)
+            poison_embed.assert_not_awaited()
+
+            # Fresh PrototypeRouterCache hits SQLite immediately with 0 additional embedder calls.
+            fresh_cache = PrototypeRouterCache(db_path=db_path, router_namespace="qq_bubble_emoji:utterance")
+            r_sqlite = await fresh_cache.get_or_build(
+                model_id="gitee:Qwen3-Embedding-8B",
+                routes=QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+                embed_fn=poison_embed,
+            )
+            self.assertTrue(r_sqlite.is_ready)
+            self.assertEqual(r_sqlite.route_names, built_router.route_names)
+            poison_embed.assert_not_awaited()
+
+            # Error path after caller timeout: detached failure cleans up _inflight_builds
+            # and retrieves the task exception cleanly without unretrieved-exception warnings.
+            err_gate = asyncio.Event()
+
+            async def _failing_embed(texts: list[str]):
+                await err_gate.wait()
+                raise RuntimeError("transient remote 503")
+
+            with self.assertRaises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    cache.get_or_build(
+                        model_id="gitee:failing-model",
+                        routes=QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+                        embed_fn=_failing_embed,
+                    ),
+                    timeout=0.02,
+                )
+            self.assertEqual(len(cache._inflight_builds), 1)
+            fail_task = next(iter(cache._inflight_builds.values()))
+            err_gate.set()
+            await asyncio.gather(fail_task, return_exceptions=True)
+            await _settle()
+            self.assertEqual(cache._inflight_builds, {})
+
+    async def test_concurrent_chunked_build_respects_max_concurrency_3_chunk_size_32_and_order(self):
+        port = _HashEmbeddingPort(dims=48)
+        in_flight = 0
+        max_in_flight = 0
+        observed_sizes: list[int] = []
+
+        async def _tracked_embed(texts: list[str]):
+            nonlocal in_flight, max_in_flight
+            observed_sizes.append(len(texts))
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.03)
+                return await port.embed("emb-1", texts)
+            finally:
+                in_flight -= 1
+
+        router_concurrent = await SemanticPrototypeRouter.build_from_embedder(
+            QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+            _tracked_embed,
+            model_id="gitee:Qwen3-Embedding-8B",
+            batch_size=DEFAULT_EMBED_BATCH_SIZE,
+            max_concurrency=DEFAULT_EMBED_MAX_CONCURRENCY,
+        )
+        self.assertTrue(router_concurrent.is_ready)
+        self.assertEqual(len(router_concurrent.route_names), 35)
+        self.assertEqual(len(observed_sizes), 5)
+        self.assertTrue(all(1 <= sz <= 32 for sz in observed_sizes), observed_sizes)
+        self.assertEqual(sum(observed_sizes), 140)
+        self.assertGreaterEqual(max_in_flight, 2, "expected concurrent chunk execution")
+        self.assertLessEqual(max_in_flight, 3, f"max_concurrency=3 exceeded: {max_in_flight}")
+
+        # Exact centroid ordering & values match sequential build_from_embedder(max_concurrency=1).
+        router_seq = await SemanticPrototypeRouter.build_from_embedder(
+            QQ_BUBBLE_EMOJI_UTTERANCE_ROUTES,
+            lambda texts: port.embed("emb-1", texts),
+            model_id="gitee:Qwen3-Embedding-8B",
+            batch_size=DEFAULT_EMBED_BATCH_SIZE,
+            max_concurrency=1,
+        )
+        self.assertEqual(router_concurrent.route_names, router_seq.route_names)
+        c_par = router_concurrent.export_centroids()
+        c_seq = router_seq.export_centroids()
+        for name in router_seq.route_names:
+            for a, b in zip(c_par[name], c_seq[name]):
+                self.assertAlmostEqual(a, b, places=6)
 
 
 class DualPerspectiveAbstainSoftmaxAndBiasTests(unittest.TestCase):

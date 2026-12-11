@@ -42,7 +42,9 @@ except Exception:  # pragma: no cover - stdlib fallback when numpy is absent
 
 DEFAULT_PROTOTYPE_THRESHOLD: float = 0.62
 DEFAULT_EMBED_BATCH_SIZE: int = 32
+DEFAULT_EMBED_MAX_CONCURRENCY: int = 3
 _MAX_EMBED_BATCH_SIZE: int = 64
+_MAX_EMBED_CONCURRENCY: int = 8
 _DEFAULT_CACHE_SIZE: int = 32
 _CENTROID_BLOB_MAGIC: bytes = b"F32C\x01"
 _CENTROID_TABLE_NAME: str = "prototype_router_centroids"
@@ -475,8 +477,9 @@ class SemanticPrototypeRouter:
         model_id: str = "",
         min_margin: float = 0.0,
         batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
+        max_concurrency: int = DEFAULT_EMBED_MAX_CONCURRENCY,
     ) -> "SemanticPrototypeRouter":
-        """Embed all route anchors in bounded chunks (``<=32`` default) and compute centroids."""
+        """Embed all route anchors in bounded chunks (``<=32`` default) with bounded concurrency."""
         texts: list[str] = []
         slices: list[tuple[str, int, int]] = []
         for spec in routes:
@@ -486,12 +489,40 @@ class SemanticPrototypeRouter:
         if not texts:
             return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
         chunk_size = max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size or DEFAULT_EMBED_BATCH_SIZE)))
+        eff_concurrency = max(1, min(_MAX_EMBED_CONCURRENCY, int(max_concurrency or DEFAULT_EMBED_MAX_CONCURRENCY)))
+        chunks: list[list[str]] = [
+            texts[offset : offset + chunk_size]
+            for offset in range(0, len(texts), chunk_size)
+        ]
+        if len(chunks) <= 1 or eff_concurrency <= 1:
+            chunk_results: list[Sequence[Any]] = []
+            for chunk in chunks:
+                chunk_vectors = await embed_fn(chunk)
+                if not isinstance(chunk_vectors, Sequence) or len(chunk_vectors) != len(chunk):
+                    return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
+                chunk_results.append(chunk_vectors)
+        else:
+            semaphore = asyncio.Semaphore(eff_concurrency)
+
+            async def _embed_chunk(chunk: list[str]) -> Sequence[Any]:
+                async with semaphore:
+                    return await embed_fn(chunk)
+
+            tasks = [asyncio.create_task(_embed_chunk(chunk)) for chunk in chunks]
+            try:
+                chunk_results = list(await asyncio.gather(*tasks))
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            for chunk, chunk_vectors in zip(chunks, chunk_results):
+                if not isinstance(chunk_vectors, Sequence) or len(chunk_vectors) != len(chunk):
+                    return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
+
         raw_vectors: list[Any] = []
-        for offset in range(0, len(texts), chunk_size):
-            chunk = texts[offset : offset + chunk_size]
-            chunk_vectors = await embed_fn(chunk)
-            if not isinstance(chunk_vectors, Sequence) or len(chunk_vectors) != len(chunk):
-                return cls(routes=routes, centroids={}, threshold=threshold, model_id=model_id, min_margin=min_margin)
+        for chunk_vectors in chunk_results:
             raw_vectors.extend(chunk_vectors)
         grouped: dict[str, list[Any]] = {}
         for name, start, end in slices:
@@ -617,14 +648,20 @@ class PrototypeRouterCache:
         db_path: str | Path | None = None,
         router_namespace: str = "default",
         batch_size: int = DEFAULT_EMBED_BATCH_SIZE,
+        max_concurrency: int = DEFAULT_EMBED_MAX_CONCURRENCY,
     ) -> None:
         self._max_entries = max(4, int(max_entries))
         self._entries: OrderedDict[tuple[str, str, str], SemanticPrototypeRouter] = OrderedDict()
         self._db_path: Path | None = Path(db_path) if db_path else None
         self._router_namespace: str = str(router_namespace or "default").strip() or "default"
         self._batch_size: int = max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size or DEFAULT_EMBED_BATCH_SIZE)))
+        self._max_concurrency: int = max(
+            1,
+            min(_MAX_EMBED_CONCURRENCY, int(max_concurrency or DEFAULT_EMBED_MAX_CONCURRENCY)),
+        )
         self._stores: dict[str, SQLitePrototypeCentroidStore] = {}
-        self._inflight: dict[tuple[int, str, str, str], asyncio.Future] = {}
+        self._inflight_builds: dict[tuple[int, str, str, str], asyncio.Task[SemanticPrototypeRouter]] = {}
+        self._inflight = self._inflight_builds
 
     def configure_persistence(
         self,
@@ -688,6 +725,7 @@ class PrototypeRouterCache:
         db_path: str | Path | None = None,
         router_namespace: str | None = None,
         batch_size: int | None = None,
+        max_concurrency: int | None = None,
     ) -> SemanticPrototypeRouter:
         ns = str(router_namespace or self._router_namespace or "default").strip() or "default"
         model_fp = str(model_id or "").strip()
@@ -721,45 +759,57 @@ class PrototypeRouterCache:
 
         loop = asyncio.get_running_loop()
         inflight_key = (id(loop), ns, model_fp, schema_hash)
-        existing_future = self._inflight.get(inflight_key)
-        if existing_future is not None:
-            shared_router = await asyncio.shield(existing_future)
-            return self._with_thresholds(shared_router, routes=routes, threshold=threshold, min_margin=min_margin)
-
-        future: asyncio.Future = loop.create_future()
-        self._inflight[inflight_key] = future
-        eff_batch = self._batch_size if batch_size is None else max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size)))
-        try:
-            router = await SemanticPrototypeRouter.build_from_embedder(
-                routes,
-                embed_fn,
-                threshold=threshold,
-                model_id=model_fp,
-                min_margin=min_margin,
-                batch_size=eff_batch,
+        build_task = self._inflight_builds.get(inflight_key)
+        if build_task is None or build_task.done():
+            eff_batch = self._batch_size if batch_size is None else max(1, min(_MAX_EMBED_BATCH_SIZE, int(batch_size)))
+            eff_concurrency = (
+                self._max_concurrency
+                if max_concurrency is None
+                else max(1, min(_MAX_EMBED_CONCURRENCY, int(max_concurrency)))
             )
-            if router.is_ready:
-                self._remember(key, router)
-                if store is not None and model_fp:
-                    store.save(
-                        router_namespace=ns,
-                        model_fingerprint=model_fp,
-                        schema_hash=schema_hash,
-                        centroids=router.export_centroids(),
+            routes_snapshot = tuple(routes)
+
+            async def _run_detached_build() -> SemanticPrototypeRouter:
+                try:
+                    router = await SemanticPrototypeRouter.build_from_embedder(
+                        routes_snapshot,
+                        embed_fn,
+                        threshold=threshold,
+                        model_id=model_fp,
+                        min_margin=min_margin,
+                        batch_size=eff_batch,
+                        max_concurrency=eff_concurrency,
                     )
-            if not future.done():
-                future.set_result(router)
-            return router
-        except BaseException as exc:
-            if not future.done():
-                future.set_exception(exc)
-                # Mark exception retrieved in case no concurrent waiter awaits this future.
-                if not future.cancelled():
-                    future.exception()
-            raise
-        finally:
-            if self._inflight.get(inflight_key) is future:
-                self._inflight.pop(inflight_key, None)
+                    if router.is_ready:
+                        self._remember(key, router)
+                        if store is not None and model_fp:
+                            store.save(
+                                router_namespace=ns,
+                                model_fingerprint=model_fp,
+                                schema_hash=schema_hash,
+                                centroids=router.export_centroids(),
+                            )
+                    return router
+                finally:
+                    if self._inflight_builds.get(inflight_key) is build_task:
+                        self._inflight_builds.pop(inflight_key, None)
+
+            build_task = loop.create_task(_run_detached_build())
+            self._inflight_builds[inflight_key] = build_task
+
+            def _on_build_done(done_task: asyncio.Task[SemanticPrototypeRouter]) -> None:
+                if self._inflight_builds.get(inflight_key) is done_task:
+                    self._inflight_builds.pop(inflight_key, None)
+                if not done_task.cancelled():
+                    try:
+                        done_task.exception()
+                    except Exception:
+                        pass
+
+            build_task.add_done_callback(_on_build_done)
+
+        shared_router = await asyncio.shield(build_task)
+        return self._with_thresholds(shared_router, routes=routes, threshold=threshold, min_margin=min_margin)
 
     def clear(self) -> None:
         self._entries.clear()
@@ -1134,6 +1184,7 @@ def __getattr__(name: str):
 
 __all__ = [
     "DEFAULT_EMBED_BATCH_SIZE",
+    "DEFAULT_EMBED_MAX_CONCURRENCY",
     "DEFAULT_PROTOTYPE_THRESHOLD",
     "OFFLINE_AFFECT_CUE_ROUTES",
     "OFFLINE_DEBOUNCE_HOLD_ROUTES",
